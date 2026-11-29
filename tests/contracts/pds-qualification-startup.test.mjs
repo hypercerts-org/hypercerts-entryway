@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Secp256k1Keypair } from "@atproto/crypto";
+import { eq } from "drizzle-orm";
+import { openDatabase } from "../../dist/src/database/connection.js";
 
 const worker = fileURLToPath(
   new URL("../support/pds-qualification-startup-worker.mjs", import.meta.url),
@@ -51,12 +53,32 @@ async function startupFixture(t) {
   const pem = await readFile(clientCert, "utf8");
   const { publicKey } = generateKeyPairSync("ed25519");
   const recovery = await Secp256k1Keypair.create();
+  const rotation = await Secp256k1Keypair.create({ exportable: true });
+  const jwtJwk = {
+    ...generateKeyPairSync("ec", { namedCurve: "secp256k1" }).privateKey.export(
+      { format: "jwk" },
+    ),
+    alg: "ES256K",
+  };
   const operator = `ewqo_${randomBytes(32).toString("hex")}`;
   const serviceConfig = await save("service.json", {
     pds: [],
     issuer: "https://startup.example.test",
+    serviceDid: "did:web:startup.example.test",
+    clientUrl: "https://client.example.test",
+    plcUrl: "https://plc.example.test",
+    handleDomains: [".example.test"],
+    jwtJwk,
+    jwtPublicHex: `04${Buffer.from(jwtJwk.x, "base64url").toString("hex")}${Buffer.from(jwtJwk.y, "base64url").toString("hex")}`,
+    plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
+    plcRotationKeyDid: rotation.did(),
     plcRecoveryKeyDid: recovery.did(),
+    dpopSecret: randomBytes(32).toString("hex"),
+    betterAuthSecret: randomBytes(32).toString("hex"),
     adminPassword: randomBytes(32).toString("base64url"),
+  });
+  const registryTargets = await save("registry-targets.json", {
+    "https://startup-host.example.test": ["192.0.2.2"],
   });
   const registryKeyring = await save("keyring.json", {
     activeKeyId: "test-key",
@@ -93,6 +115,8 @@ async function startupFixture(t) {
     path,
     serviceConfig,
     registryKeyring,
+    registryTargets,
+    registryCa: clientCert,
     controller,
     malformedController,
     operators,
@@ -102,19 +126,45 @@ async function startupFixture(t) {
 
 test("main composes controller and qualification operator startup without opening a listener", async (t) => {
   const fixture = await startupFixture(t);
-  const run = (
+  const run = async (
     name,
-    { mode = "registry-bootstrap", controller, operators },
+    { mode = "registry-bootstrap", controller, operators, serving = false },
   ) => {
+    const stateDirectory = fixture.path(name);
+    if (serving) {
+      await mkdir(stateDirectory);
+      const db = await openDatabase(
+        {
+          backend: "sqlite",
+          path: join(stateDirectory, "account-authority.sqlite"),
+        },
+        "registry-bootstrap",
+      );
+      try {
+        // Set the persisted phase only in this disposable fixture; do not run activation.
+        assert.equal(
+          await db.update(
+            "authority_phase",
+            { phase: "registry-serving", generation: 2 },
+            eq(db.tables.authority_phase.id, 1),
+          ),
+          1,
+        );
+      } finally {
+        await db.close();
+      }
+    }
     const child = spawnSync(process.execPath, [worker], {
       encoding: "utf8",
       timeout: 8000,
       env: {
         SERVICE_CONFIG_PATH: fixture.serviceConfig,
-        STATE_DIRECTORY: fixture.path(name),
+        STATE_DIRECTORY: stateDirectory,
         DATABASE_BACKEND: "sqlite",
         AUTHORITY_MODE: mode,
         PDS_REGISTRY_KEYRING_FILE: fixture.registryKeyring,
+        PDS_REGISTRY_TARGETS_FILE: fixture.registryTargets,
+        PDS_REGISTRY_CA_FILE: fixture.registryCa,
         ...(controller
           ? { PDS_QUALIFICATION_CONTROLLER_FILE: controller }
           : {}),
@@ -133,6 +183,7 @@ test("main composes controller and qualification operator startup without openin
       {
         exit: 0,
         observed: {
+          healthRole: "registry-bootstrap",
           form: result(401, true),
           anonymousIssue: result(401),
           operatorIssue: result(400),
@@ -146,9 +197,28 @@ test("main composes controller and qualification operator startup without openin
       {
         exit: 0,
         observed: {
+          healthRole: "registry-bootstrap",
           form: result(404),
           anonymousIssue: result(404),
           operatorIssue: result(404),
+          consume: result(403),
+        },
+      },
+    ],
+    [
+      "registry-serving: main mounts qualification on the serving app",
+      {
+        controller: fixture.controller,
+        operators: fixture.operators,
+        serving: true,
+      },
+      {
+        exit: 0,
+        observed: {
+          healthRole: "entryway",
+          form: result(401, true),
+          anonymousIssue: result(401),
+          operatorIssue: result(400),
           consume: result(403),
         },
       },
@@ -180,8 +250,8 @@ test("main composes controller and qualification operator startup without openin
   ];
   for (const [index, [name, settings, expected]] of cases.entries()) {
     let passed = false;
-    await t.test(name, (caseContext) => {
-      const observed = run(`case-${index}`, settings);
+    await t.test(name, async (caseContext) => {
+      const observed = await run(`case-${index}`, settings);
       caseContext.diagnostic(JSON.stringify(observed));
       assert.deepEqual(observed, expected);
       passed = true;

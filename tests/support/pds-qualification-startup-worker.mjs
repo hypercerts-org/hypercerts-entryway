@@ -16,8 +16,10 @@ express.application.listen = function () {
 };
 
 async function request(method, url, authorization) {
+  const chunks = [];
   const transport = new Writable({
-    write(_chunk, _encoding, done) {
+    write(chunk, _encoding, done) {
+      chunks.push(chunk);
       done();
     },
   });
@@ -28,6 +30,7 @@ async function request(method, url, authorization) {
   req.httpVersionMinor = 1;
   req.complete = true;
   req.headers = {
+    host: "startup.example.test",
     ...(authorization ? { authorization } : {}),
     ...(method === "POST"
       ? { "content-type": "application/json", "content-length": "2" }
@@ -40,6 +43,18 @@ async function request(method, url, authorization) {
   const finished = once(res, "finish", { signal: AbortSignal.timeout(2000) });
   app(req, res);
   await finished;
+  if (url === "/_health") {
+    const response = Buffer.concat(chunks).toString("utf8");
+    const { role } = JSON.parse(
+      response.slice(response.indexOf("\r\n\r\n") + 4),
+    );
+    if (
+      res.statusCode !== 200 ||
+      !["entryway", "registry-bootstrap"].includes(role)
+    )
+      throw new Error("UnexpectedStartupHealthResponse");
+    return role;
+  }
   return {
     status: res.statusCode,
     challenge: Boolean(res.getHeader("www-authenticate")),
@@ -57,6 +72,7 @@ try {
       `Basic ${Buffer.from(`qualification:${process.env.STARTUP_FIXTURE_OPERATOR}`).toString("base64")}`;
     console.log(
       JSON.stringify({
+        healthRole: await request("GET", "/_health"),
         form: await request("GET", issuePath),
         anonymousIssue: await request("POST", issuePath),
         operatorIssue: await request("POST", issuePath, authorization),
