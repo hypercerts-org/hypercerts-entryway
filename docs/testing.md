@@ -55,6 +55,7 @@ and requires no host dependency install:
 | `./tests/local.sh incoming-two-node`          | The public incoming journey on the two-node PostgreSQL profile, once per node order; run it as `fresh-group incoming-two-node`. One-off evidence, not a CI gate; see below                                 |
 | `./tests/local.sh cross-entry-incoming-first` | Pending incoming arrival followed by managed console refusal on the other node; run as `fresh-group cross-entry-incoming-first`. One-off evidence, not a CI gate; see below                                |
 | `./tests/local.sh cross-entry-managed-first`  | Held managed migration followed by incoming refusal on the other node; run as `fresh-group cross-entry-managed-first`. One-off evidence, not a CI gate; see below                                             |
+| `./tests/local.sh transfer-history`           | Fresh stock-PDS managed moves A→B→C (empty and populated) and A→B→A (populated retained-host return), then restart and read back the results; see below.                                                        |
 | `./tests/local.sh account-lifecycle-two-node` | Cross-node grant revocation and access-token expiry on PostgreSQL; run `fresh-group account-lifecycle-two-node`. One-off evidence, not a CI gate; see below                                                |
 | `./tests/local.sh incoming-goat-journey`      | Second incoming client after up: the public goat CLI, patched to the Entryway incoming contract, migrates a fresh stock source account; see below                                                          |
 | `./tests/local.sh incoming-moover-journey`    | Third incoming client after up: a fork of the PDS MOOver web UI carrying the unmerged Entryway mode, driven in Chromium through the sandbox CORS ingress, migrates a fresh stock source account; see below |
@@ -250,6 +251,39 @@ arrival on one node and checks that the authenticated managed console on the
 other refuses it. It checks the incoming claim and saved arrival, PLC audit and
 destination repository status remain unchanged. This one-off check does not
 complete the incoming move or exercise a managed-first race, and is not a CI gate.
+
+These cross-entry checks are policy refusals, not competing successful admissions.
+Managed confirmation calls `createAccountMigration.importAccount`, which requires
+local active or deactivated authority for the DID before confirming the proof and
+committing the shared claim, target reservation (with registry placement), managed
+journal and checkpoint. Incoming preparation requires the DID to be unhosted;
+`createAuthenticatedArrival` also calls `claimArrival` inside the stock handoff
+or staged creation transaction. Even with a previously prepared arrival, that
+write rechecks the local account and binding before claiming the DID, refusing
+409 `IdentityConflict` if either is present. The earlier preparation does not
+waive that check. Two PostgreSQL connections do not make these conditions
+compatible on the same valid account state. The advisory lock order in
+`tests/contracts/active-did-transfer.test.mjs` tests the common store, not these
+admission transactions.
+
+### Managed transfer history and retained-host return
+
+Run `./tests/local.sh transfer-history` in a disposable AiaB project. The managed
+PDSes must run the same unchanged image. The existing empty and populated A→B→C
+journeys verify distinct completed operations. A separate account exercises A→B→A:
+A must still have a deactivated repo before the return, and B receives a new
+record and blob after the first move so reactivation alone cannot pass. After
+returning to A, the signed CAR must use A's original repository key and include
+both record CIDs; the exact blob inventory and bytes must match. B must remain
+deactivated. The PLC audit must add exactly one update extending B's head,
+restoring A's endpoint and key without changing rotation keys.
+
+After restarting the same Entryway container, the browser rechecks placement,
+repository state and audit. Read-only checks correlate the two persisted journals
+with the verified prior and retained source commits, canonical PLC operation,
+active account placement, released transfer claim and observed custody event.
+This is a return to the immediately preceding source, not a return to an arbitrary
+historical PDS, and is not a concurrent-admission or recovery test.
 
 ### Public incoming journey on two nodes
 

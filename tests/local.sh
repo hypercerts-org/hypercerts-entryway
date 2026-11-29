@@ -146,14 +146,45 @@ import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 const db = new Database('/data/account-authority.sqlite', { readonly: true, fileMustExist: true });
 const get = db.prepare('SELECT value FROM key_value_state WHERE namespace = ? AND key = ?');
-for (const shape of ['empty', 'populated']) {
+for (const shape of ['empty', 'populated', 'retained-host-return']) {
   const saved = JSON.parse(readFileSync(`/app/artifacts/transfer-history-${process.env.TRANSFER_HISTORY_RUN}-${shape}.json`, 'utf8'));
-  for (const operation of saved.operations) {
+  const histories = saved.operations.map(operation => {
     const row = get.get('migration:history', operation.id);
     assert.ok(row);
     const history = JSON.parse(row.value);
     for (const field of ['id', 'did', 'phase', 'sourcePdsId', 'targetPdsId']) assert.equal(history[field], operation[field]);
     assert.equal(history.phase, 'complete');
+    return history;
+  });
+  if (shape === 'retained-host-return') {
+    const [outbound, returned] = histories;
+    const { originalRepo, sourceRepo, audit } = saved.retainedReturn;
+    const head = audit.at(-1);
+    assert.deepEqual(outbound.retainedSource, { activated: false, repoCommit: originalRepo.repoCommit });
+    assert.equal(outbound.sourceSigningKey, originalRepo.signingKey);
+    assert.deepEqual(returned.returnIntent, {
+      priorOperationId: outbound.id,
+      targetPdsId: outbound.sourcePdsId,
+      targetPdsUrl: outbound.sourcePdsUrl,
+      targetPdsDid: outbound.sourcePdsDid,
+      ...originalRepo,
+    });
+    assert.deepEqual(returned.retainedSource, { activated: false, repoCommit: sourceRepo.repoCommit });
+    assert.equal(returned.sourceSigningKey, sourceRepo.signingKey);
+    assert.equal(returned.retainedPublicationCid, head.cid);
+    assert.equal(returned.plcOpCid, head.cid);
+    assert.deepEqual(returned.plcOp, head.operation);
+    const placement = db.prepare('SELECT pds_id, status FROM accounts WHERE did = ?').get(saved.did);
+    assert.deepEqual(placement, { pds_id: returned.targetPdsId, status: 'active' });
+    assert.equal(db.prepare('SELECT 1 FROM active_did_transfers WHERE did = ?').get(saved.did), undefined);
+    const { observation } = JSON.parse(db.prepare('SELECT value FROM migration_custody_inventory WHERE did = ?').get(saved.did).value);
+    assert.equal(observation.headCid, head.cid);
+    assert.deepEqual(observation.chain, audit.map(({ cid }) => cid));
+    assert.deepEqual(observation.nullified, []);
+    const events = db.prepare('SELECT operation_id, provenance FROM custody_history WHERE did = ? AND cid = ? AND kind = ? AND supporting_observation_id = ?').all(saved.did, head.cid, 'observed', observation.eventId);
+    assert.ok(returned.authorityOperationId);
+    assert.deepEqual(events, [{ operation_id: returned.authorityOperationId, provenance: 'directory-observed-publication' }]);
+    console.log('transfer-history retained-source-and-return-custody=verified');
   }
   console.log(`transfer-history shape=${shape} persisted-history=verified`);
 }

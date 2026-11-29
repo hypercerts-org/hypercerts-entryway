@@ -112,7 +112,7 @@ async function move(page, email, did, host) {
   expect(operation.id).toBeTruthy();
   return operation;
 }
-async function verifyInventory(page, did, host, fixture) {
+async function verifyInventory(page, did, host, fixtures) {
   const exported = await page.request.get(
     `${host.url}/xrpc/com.atproto.sync.getRepo`,
     { params: { did } },
@@ -162,29 +162,90 @@ async function verifyInventory(page, did, host, fixture) {
       seen.add(cursor);
     }
   } while (cursor);
-  if (!fixture) {
-    expect(verified.creates).toEqual([]);
-    expect(cids).toEqual([]);
-    return;
-  }
   expect(
-    verified.creates.map((record) => ({
-      path: `${record.collection}/${record.rkey}`,
-      cid: String(record.cid),
-    })),
-  ).toEqual([
-    { path: fixture.uri.slice(`at://${did}/`.length), cid: fixture.cid },
-  ]);
-  expect(fixture.uri.startsWith(`at://${did}/`)).toBe(true);
-  expect(cids).toEqual([fixture.blob]);
-  const blob = await page.request.get(
-    `${host.url}/xrpc/com.atproto.sync.getBlob`,
-    { params: { did, cid: fixture.blob } },
+    verified.creates
+      .map((record) => ({
+        uri: `at://${did}/${record.collection}/${record.rkey}`,
+        cid: String(record.cid),
+      }))
+      .sort((a, b) => a.uri.localeCompare(b.uri)),
+  ).toEqual(
+    fixtures
+      .map(({ uri, cid }) => ({ uri, cid }))
+      .sort((a, b) => a.uri.localeCompare(b.uri)),
   );
-  expect(blob.ok()).toBeTruthy();
-  expect(await blob.text()).toBe(fixture.bytes);
+  expect(cids.sort()).toEqual(fixtures.map((fixture) => fixture.blob).sort());
+  for (const fixture of fixtures) {
+    const blob = await page.request.get(
+      `${host.url}/xrpc/com.atproto.sync.getBlob`,
+      { params: { did, cid: fixture.blob } },
+    );
+    expect(blob.ok()).toBeTruthy();
+    expect(await blob.text()).toBe(fixture.bytes);
+  }
+  return { signingKey: key, repoCommit: String(verified.commit.cid) };
 }
-for (const shape of ["empty", "populated"]) {
+
+async function addBlobRecord(page, host, did, handle, bytes) {
+  await page.getByRole("link", { name: "Create app password" }).click();
+  await form(page, "app-password-create")
+    .getByLabel("App password name")
+    .fill(`transfer fixture ${host.id}`);
+  await form(page, "app-password-create").getByRole("button").click();
+  const password = await page.getByTestId("app-password").textContent();
+  const session = await page.request.post(
+    `${host.url}/xrpc/com.atproto.server.createSession`,
+    { data: { identifier: handle, password } },
+  );
+  expect(session.ok()).toBeTruthy();
+  const auth = { authorization: `Bearer ${(await session.json()).accessJwt}` };
+  const uploaded = await page.request.post(
+    `${host.url}/xrpc/com.atproto.repo.uploadBlob`,
+    { headers: { ...auth, "content-type": "text/plain" }, data: bytes },
+  );
+  expect(uploaded.ok()).toBeTruthy();
+  const { blob } = await uploaded.json();
+  const created = await page.request.post(
+    `${host.url}/xrpc/com.atproto.repo.createRecord`,
+    {
+      headers: auth,
+      data: {
+        repo: did,
+        collection: "org.hypercerts.spike.note",
+        validate: false,
+        record: {
+          $type: "org.hypercerts.spike.note",
+          text: bytes,
+          attachment: blob,
+          createdAt: new Date().toISOString(),
+        },
+      },
+    },
+  );
+  expect(created.ok()).toBeTruthy();
+  await page.goto(`${config.issuer}/account`);
+  const { uri, cid } = await created.json();
+  return { uri, cid, blob: blob.ref.$link, bytes };
+}
+
+async function expectRepoActive(page, did, host, active) {
+  const response = await page.request.get(
+    `${host.url}/xrpc/com.atproto.sync.getRepoStatus`,
+    { params: { did } },
+  );
+  expect(response.status(), `${host.id} repository status`).toBe(200);
+  expect(await response.json()).toMatchObject(
+    active ? { did, active } : { did, active, status: "deactivated" },
+  );
+}
+
+async function plcAudit(page, did) {
+  const response = await page.request.get(`${config.plcUrl}/${did}/log/audit`);
+  expect(response.ok()).toBeTruthy();
+  return await response.json();
+}
+
+for (const shape of ["empty", "populated", "retained-host-return"]) {
   test(`${shape} transfer history ${phase}`, async ({ page }) => {
     test.setTimeout(240000);
     expect(hosts.every(Boolean)).toBeTruthy();
@@ -196,11 +257,27 @@ for (const shape of ["empty", "populated"]) {
       expect(response.ok()).toBeTruthy();
       expect((await response.json()).did).toBe(host.did);
     }
+    const returning = shape === "retained-host-return";
+    const [a, b, c] = hosts;
+    const finalHost = returning ? a : c;
     if (phase === "after") {
       const saved = JSON.parse(readFileSync(receipt(shape), "utf8"));
       await signIn(page, saved.email, false);
-      await verifyPlacement(page, saved.did, hosts[2]);
-      await verifyInventory(page, saved.did, hosts[2], saved.fixture);
+      await verifyPlacement(page, saved.did, finalHost);
+      const repo = await verifyInventory(
+        page,
+        saved.did,
+        finalHost,
+        saved.fixtures,
+      );
+      if (returning) {
+        expect(repo).toEqual(saved.retainedReturn.returnedRepo);
+        await expectRepoActive(page, saved.did, a, true);
+        await expectRepoActive(page, saved.did, b, false);
+        expect(await plcAudit(page, saved.did)).toEqual(
+          saved.retainedReturn.audit,
+        );
+      }
       console.log(
         `transfer-history shape=${shape} restart-placement-and-inventory=verified`,
       );
@@ -214,63 +291,80 @@ for (const shape of ["empty", "populated"]) {
     const handle = `move-${label}.entryway.atmosbox.test`;
     await signIn(page, email, true, handle);
     const did = await page.getByTestId("account-did").textContent();
-    await verifyPlacement(page, did, hosts[0]);
-    let fixture;
-    if (shape === "populated") {
-      await page.getByRole("link", { name: "Create app password" }).click();
-      await form(page, "app-password-create")
-        .getByLabel("App password name")
-        .fill("transfer fixture");
-      await form(page, "app-password-create").getByRole("button").click();
-      const password = await page.getByTestId("app-password").textContent();
-      const session = await page.request.post(
-        `${hosts[0].url}/xrpc/com.atproto.server.createSession`,
-        { data: { identifier: handle, password } },
+    await verifyPlacement(page, did, a);
+    const fixtures = [];
+    if (shape !== "empty")
+      fixtures.push(
+        await addBlobRecord(
+          page,
+          a,
+          did,
+          handle,
+          `transfer history ${run} ${shape} on A`,
+        ),
       );
-      expect(session.ok()).toBeTruthy();
-      const auth = {
-        authorization: `Bearer ${(await session.json()).accessJwt}`,
-      };
-      const bytes = `transfer history ${run}`;
-      const uploaded = await page.request.post(
-        `${hosts[0].url}/xrpc/com.atproto.repo.uploadBlob`,
-        { headers: { ...auth, "content-type": "text/plain" }, data: bytes },
+    const originalRepo = await verifyInventory(page, did, a, fixtures);
+    const first = await move(page, email, did, b);
+    await verifyInventory(page, did, b, fixtures);
+    let retainedReturn;
+    let second;
+    if (returning) {
+      await expectRepoActive(page, did, a, false);
+      fixtures.push(
+        await addBlobRecord(
+          page,
+          b,
+          did,
+          handle,
+          `transfer history ${run} on B`,
+        ),
       );
-      expect(uploaded.ok()).toBeTruthy();
-      const { blob } = await uploaded.json();
-      const created = await page.request.post(
-        `${hosts[0].url}/xrpc/com.atproto.repo.createRecord`,
-        {
-          headers: auth,
-          data: {
-            repo: did,
-            collection: "org.hypercerts.spike.note",
-            validate: false,
-            record: {
-              $type: "org.hypercerts.spike.note",
-              text: bytes,
-              attachment: blob,
-              createdAt: new Date().toISOString(),
-            },
-          },
+      const sourceRepo = await verifyInventory(page, did, b, fixtures);
+      expect(sourceRepo.signingKey).not.toBe(originalRepo.signingKey);
+      const beforeAudit = await plcAudit(page, did);
+      const previous = beforeAudit.at(-1);
+      expect(previous).toMatchObject({
+        did,
+        nullified: false,
+        operation: { verificationMethods: { atproto: sourceRepo.signingKey } },
+      });
+      second = await move(page, email, did, a);
+      const returnedRepo = await verifyInventory(page, did, a, fixtures);
+      expect(returnedRepo.signingKey).toBe(originalRepo.signingKey);
+      expect(returnedRepo.repoCommit).not.toBe(originalRepo.repoCommit);
+      await expectRepoActive(page, did, a, true);
+      await expectRepoActive(page, did, b, false);
+      const audit = await plcAudit(page, did);
+      expect(audit.slice(0, -1)).toEqual(beforeAudit);
+      expect(audit.at(-1)).toMatchObject({
+        did,
+        nullified: false,
+        operation: {
+          prev: previous.cid,
+          services: { atproto_pds: { endpoint: a.url } },
+          verificationMethods: { atproto: originalRepo.signingKey },
         },
+      });
+      expect(audit.at(-1).operation.rotationKeys).toEqual(
+        previous.operation.rotationKeys,
       );
-      expect(created.ok()).toBeTruthy();
-      fixture = { ...(await created.json()), blob: blob.ref.$link, bytes };
-      await page.goto(`${config.issuer}/account`);
+      retainedReturn = { originalRepo, sourceRepo, returnedRepo, audit };
+    } else {
+      second = await move(page, email, did, c);
+      await verifyInventory(page, did, c, fixtures);
     }
-    await verifyInventory(page, did, hosts[0], fixture);
-    const operations = [];
-    for (const host of hosts.slice(1)) {
-      operations.push(await move(page, email, did, host));
-      await verifyInventory(page, did, host, fixture);
-    }
-    expect(operations[0].id).not.toBe(operations[1].id);
-    expect(operations[0].sourcePdsId).toBe(hosts[0].id);
-    expect(operations[1].sourcePdsId).toBe(hosts[1].id);
+    expect(first.id).not.toBe(second.id);
+    expect(first.sourcePdsId).toBe(a.id);
+    expect(second.sourcePdsId).toBe(b.id);
     writeFileSync(
       receipt(shape),
-      JSON.stringify({ email, did, fixture, operations }),
+      JSON.stringify({
+        email,
+        did,
+        fixtures,
+        operations: [first, second],
+        retainedReturn,
+      }),
     );
     console.log(
       `transfer-history shape=${shape} moves=complete distinct-operations=verified`,
