@@ -44,6 +44,8 @@ export const retryableCodeFailures = new Set([
 
 const proofFields = (ctx) =>
   hidden("csrf", ctx.browser.csrf) + hidden("did", ctx.account.did);
+const selectedAccount = (ctx) =>
+  `<p id="reconfirm-account">Account: <code>${esc(ctx.account.did)}</code></p>`;
 const cancelLink = (ctx) =>
   `<p><a href="${esc(accountUrl(ctx.account.did))}">Cancel and return to account settings</a></p>`;
 
@@ -56,7 +58,7 @@ export const startPage = (res, ctx, { returnTo, notMade = false }) => {
   return page(
     res,
     "Confirm it's you",
-    `${notice}<p id="reconfirm-help">For your security, changes to account security settings need a recent confirmation. We'll send an eight-digit code to <strong>${esc(ctx.account.email)}</strong>.</p><form method="post" action="/account/confirm/start">${proofFields(ctx)}${hidden("returnTo", returnTo)}<button aria-describedby="reconfirm-help">Send code</button></form>${cancelLink(ctx)}`,
+    `${notice}${selectedAccount(ctx)}<p id="reconfirm-help">For your security, changes to account security settings need a recent confirmation. We'll send an eight-digit code to <strong>${esc(ctx.account.email)}</strong>.</p><form method="post" action="/account/confirm/start">${proofFields(ctx)}${hidden("returnTo", returnTo)}<button aria-describedby="reconfirm-account reconfirm-help">Send code</button></form>${cancelLink(ctx)}`,
     notMade ? 403 : 200,
   );
 };
@@ -77,7 +79,7 @@ export const confirmPage = (
   return page(
     res,
     "Confirm it's you",
-    `${alert}<p id="reconfirm-help" role="status">${message}</p><form method="post" action="/account/confirm">${proofs}<label for="reconfirm-code">Confirmation code</label><input id="reconfirm-code" name="token" inputmode="numeric" autocomplete="one-time-code" minlength="8" maxlength="8" aria-describedby="reconfirm-help" required><button>Confirm and continue</button></form><form method="post" action="/account/confirm">${proofs}${hidden("resend", "1")}<button class="secondary">Send a new code</button></form>${cancelLink(ctx)}`,
+    `${alert}${selectedAccount(ctx)}<p id="reconfirm-help" role="status">${message}</p><form method="post" action="/account/confirm">${proofs}<label for="reconfirm-code">Confirmation code</label><input id="reconfirm-code" name="token" inputmode="numeric" autocomplete="one-time-code" minlength="8" maxlength="8" aria-describedby="reconfirm-account reconfirm-help" required><button>Confirm and continue</button></form><form method="post" action="/account/confirm">${proofs}${hidden("resend", "1")}<button class="secondary" aria-describedby="reconfirm-account">Send a new code</button></form>${cancelLink(ctx)}`,
     status,
   );
 };
@@ -93,7 +95,7 @@ export const endedPage = (
   page(
     res,
     title,
-    `<p role="alert">${esc(message)}</p><p>${settingsLink(ctx.account.did)}</p>${signIn ? '<p class="muted">You can also <a href="/login">sign in again</a>.</p>' : ""}`,
+    `<p role="alert">${esc(message)}</p>${selectedAccount(ctx)}<p>${settingsLink(ctx.account.did)}</p>${signIn ? '<p class="muted">You can also <a href="/login">sign in again</a>.</p>' : ""}`,
     status,
   );
 

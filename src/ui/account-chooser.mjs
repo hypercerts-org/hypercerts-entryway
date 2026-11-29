@@ -11,10 +11,9 @@ import { hidden } from "./forms.mjs";
  */
 const accountOption = ({ did, handle, status }, action, fields) => {
   const continueLabel = `Continue with this account: ${handle ?? did}, ${did}`;
-  const details = status
-    ? `${escapeHtml(did)} · ${escapeHtml(status)}`
-    : escapeHtml(did);
-  return `<div class="account"><strong>${escapeHtml(handle ?? did)}</strong><br><small>${details}</small><form method="post" action="${escapeHtml(action)}">${fields}${hidden("did", did)}<button aria-label="${escapeHtml(continueLabel)}">Continue with this account</button></form></div>`;
+  const identifier = escapeHtml(did);
+  const statusLabel = status ? ` · ${escapeHtml(status)}` : "";
+  return `<div class="account"><strong class="account-identifier">${escapeHtml(handle ?? did)}</strong><br><small><span class="account-identifier">${identifier}</span>${statusLabel}</small><form method="post" action="${escapeHtml(action)}">${fields}${hidden("did", did)}<button aria-label="${escapeHtml(continueLabel)}">Continue with this account</button></form></div>`;
 };
 
 export const accountChooser = ({ accounts, action, fields, prompt }) => {

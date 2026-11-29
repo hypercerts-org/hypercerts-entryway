@@ -605,6 +605,46 @@ test("a stale session confirms before a protected page shows its form, then retu
   assert.equal(f.reconfirmations.length, 1, "one confirmation covers both");
 });
 
+test("recent-login start, code, resend and retryable error display the exact shared-email account", async () => {
+  for (const [did, sibling] of [
+    [didA, didB],
+    [didB, didA],
+  ]) {
+    const f = fixture({ authenticatedAt: minutesAgo(11) });
+    const assertSelected = (res, status, forms) => {
+      assert.equal(res.statusCode, status);
+      assert.ok(
+        res.body.includes(`<code>${did}</code>`),
+        "DID in visible text",
+      );
+      assert.ok(!res.body.includes(sibling));
+      const hiddenDids = Array.from(
+        res.body.matchAll(/<input type="hidden" name="did" value="([^"]+)">/g),
+        ([, value]) => value,
+      );
+      assert.deepEqual(hiddenDids, Array(forms).fill(did));
+    };
+    assertSelected(await f.getManage("recovery", did), 200, 1);
+    const sent = await f.postStart({ did, body: { returnTo: "recovery" } });
+    assertSelected(sent, 200, 2);
+    const resent = await f.postConfirm({
+      did,
+      body: { challengeId: hiddenValue(sent.body, "challengeId"), resend: "1" },
+    });
+    assertSelected(resent, 200, 2);
+    assert.match(resent.body, /We sent a new code/);
+    const refused = await f.postConfirm({
+      did,
+      body: {
+        challengeId: hiddenValue(resent.body, "challengeId"),
+        token: "00000000",
+      },
+    });
+    assertSelected(refused, 400, 2);
+    assert.match(refused.body, /role="alert">Invalid or already used token/);
+  }
+});
+
 // The form each protected page shows to a recent session. The app-password
 // form comes from the connected-apps feature; the fixture renders a stub.
 const pageForms = {
@@ -774,6 +814,7 @@ const assertEnded = (
   assert.equal(res.statusCode, status);
   assert.ok(res.body.includes(`<h1>${heading}</h1>`));
   assert.ok(res.body.includes(`role="alert">${message}</p>`));
+  assert.ok(res.body.includes(`<code>${did}</code>`));
   assert.ok(
     res.body.includes(`href="/account?did=${encodeURIComponent(did)}"`),
   );

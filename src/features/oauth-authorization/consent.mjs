@@ -32,6 +32,15 @@ export function createConsent({
       : "";
   const consentForm = (flow, browser, account) =>
     `<div class="account"><strong>${escapeHtml(account.handle ?? account.did)}</strong><br><small>${escapeHtml(account.did)}</small>${otherMailboxForm(flow, browser)}</div><p><strong>${escapeHtml(flow.clientName ?? "Your application")}</strong> requests access:</p><p><code>${escapeHtml(flow.parameters?.scope)}</code></p><form method="post" action="/auth/consent">${fields(flow, browser)}${hidden("did", account.did)}<button name="decision" value="approve">Allow access</button> <button class="secondary" name="decision" value="deny">Cancel</button></form>`;
+  const getFreshDeviceAccount = async (deviceId, did) => {
+    const session = await provider.accountManager.getDeviceAccount(
+      deviceId,
+      did,
+    );
+    if (!session || provider.checkLoginRequired(session)) return null;
+    const { handle, deactivated } = session.account;
+    return { did: session.account.did, handle, deactivated };
+  };
   // Loads what completeAuthorization needs, then lets the caller's policy decide
   // whether this sign-in may issue the code without showing consent. Every
   // lookup that precedes issuing the code is inside the try, so any failure
@@ -229,5 +238,10 @@ export function createConsent({
       authorized.current,
     );
   };
-  return { consentForm, authenticated, priorConsentSkip };
+  return {
+    consentForm,
+    authenticated,
+    priorConsentSkip,
+    getFreshDeviceAccount,
+  };
 }
