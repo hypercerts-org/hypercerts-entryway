@@ -112,7 +112,8 @@ async function fixture(t) {
           configDigest: digest,
           launcherDigest: digest,
           incarnation: "pds-process",
-          observedAt: await connection.databaseTime(),
+          // The in-process signer and verifier share the Node clock.
+          observedAt: Date.now(),
           expiresAt,
           ...bindingChange,
         };
