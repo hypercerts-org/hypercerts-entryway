@@ -14,6 +14,7 @@ const unitContracts = new Set([
   "plc-policy.test.mjs",
   "plc-signing.test.mjs",
   "oauth-stores.test.mjs",
+  "oauth-authorization-redirect.test.mjs",
   "database-boundary.test.mjs",
   "lifecycle.test.mjs",
   "profile-evidence.test.mjs",
