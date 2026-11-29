@@ -202,7 +202,7 @@ export async function createApp({ config, db, mail, lifecycle }) {
     page(
       res,
       "Your identity, your data",
-      `<p>This entryway handles email sign-in and OAuth authorization for two stock personal data servers.</p><p><a href="/login">Sign in or create a test account</a></p><p><a href="${config.clientUrl}/client">Open the test application</a></p><p><a href="/account">Account settings</a></p><small>Focused local spike. Email codes are delivered to the private test mailbox.</small>`,
+      `<nav aria-label="Account"><p><a href="/login">Sign in</a></p><p><a href="/account">Account settings</a></p></nav>`,
     ),
   );
   app.use((_req, res) =>
