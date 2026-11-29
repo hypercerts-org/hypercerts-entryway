@@ -286,7 +286,10 @@ test("stock goat moves a populated managed account to the independent PDS", asyn
           value === `.${new URL(independentDestination.origin).hostname}`,
       );
       assert.ok(domain);
-      const destinationHandle = `outward-${randomUUID().slice(0, 16)}${domain}`;
+      const destinationLabel = `out-${randomUUID().replaceAll("-", "").slice(0, 14)}`;
+      assert.ok(destinationLabel.length <= 18);
+      assert.match(destinationLabel, /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/);
+      const destinationHandle = `${destinationLabel}${domain}`;
       assert.ok(destinationHandle !== sourceHandle);
       console.log(
         `outgoing-goat identity=source origin=${managedSource.origin} service-did=${managedSource.did}`,
