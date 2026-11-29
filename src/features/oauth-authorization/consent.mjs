@@ -78,6 +78,15 @@ export function createConsent({
       scopes: scopeGroups(flow.parameters?.scope),
       canChoose: Boolean(flow.authUserId && flow.authBindings > 1),
     }).body;
+  const getFreshDeviceAccount = async (deviceId, did) => {
+    const session = await provider.accountManager.getDeviceAccount(
+      deviceId,
+      did,
+    );
+    if (!session || provider.checkLoginRequired(session)) return null;
+    const { handle, deactivated } = session.account;
+    return { did: session.account.did, handle, deactivated };
+  };
   // Loads what completeAuthorization needs, then lets the caller's policy decide
   // whether this sign-in may issue the code without showing consent. Every
   // lookup that precedes issuing the code is inside the try, so any failure
@@ -275,5 +284,10 @@ export function createConsent({
       authorized.current,
     );
   };
-  return { consentForm, authenticated, priorConsentSkip };
+  return {
+    consentForm,
+    authenticated,
+    priorConsentSkip,
+    getFreshDeviceAccount,
+  };
 }

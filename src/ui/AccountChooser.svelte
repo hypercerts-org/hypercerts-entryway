@@ -31,7 +31,9 @@
       <Avatar name={account.handle ?? account.did} size="sm" />
       <span class="account-choice-details">
         <strong>{account.handle ?? account.did}</strong><small>
-          {account.did}{account.status ? ` · ${account.status}` : ""}
+          <span>{account.did}</span>{account.status
+            ? ` · ${account.status}`
+            : ""}
         </small>
       </span>
       <span aria-hidden="true">›</span>

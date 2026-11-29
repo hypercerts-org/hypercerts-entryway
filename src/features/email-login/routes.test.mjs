@@ -453,6 +453,7 @@ async function verificationFixture(
   // Overrides the signup-eligibility answer, modelling a mailbox whose
   // bindings change after the code was verified.
   let resolutionOverride = null;
+  let consentMembership;
   const checkedAccounts = [];
   const provider = {
     deviceManager: {
@@ -460,11 +461,14 @@ async function verificationFixture(
         return browser;
       },
     },
-    checkLoginRequired: () => false,
+    checkLoginRequired: (membership) => membership.loginRequired === true,
     requestManager: { async get() {} },
     accountManager: {
-      async getDeviceAccount(_device, did) {
-        return { account: { did, handle: "owner.example.test" } };
+      async getDeviceAccount(deviceId, did) {
+        assert.equal(deviceId, browser.deviceId);
+        return consentMembership === undefined
+          ? { account: { did, handle: row.handle } }
+          : consentMembership;
       },
       async upsertDeviceAccount(deviceId, did) {
         await db.set("fixture-device-accounts", deviceId, did);
@@ -508,7 +512,7 @@ async function verificationFixture(
             return account;
           },
         };
-  const { authenticated } = createConsent({
+  const { authenticated, getFreshDeviceAccount } = createConsent({
     pendingArrival: { isPending: async () => false },
     db,
     provider,
@@ -551,7 +555,7 @@ async function verificationFixture(
     db,
     flows,
     authenticated,
-    provider,
+    getFreshDeviceAccount,
     consentForm: (flow, _browser, account) =>
       `<form action="/auth/consent">${flow.id} ${account.did}</form>`,
     authentication: {
@@ -616,6 +620,9 @@ async function verificationFixture(
       return res;
     },
     gate,
+    setConsentMembership(membership) {
+      consentMembership = membership;
+    },
     get cookies() {
       return cookies;
     },
@@ -1212,7 +1219,38 @@ test("refresh restores OTP, verified chooser and selected consent without sendin
   const consent = await f.resume();
   assert.match(consent.body, /action="\/auth\/consent"/);
   assert.match(consent.body, new RegExp(did));
+  f.setConsentMembership({ account: { did }, loginRequired: true });
+  await assert.rejects(f.resume(), {
+    message: "Sign in to this account first",
+  });
   // No resume step queued or delivered a sign-in code.
+  assert.equal(f.sent, 0);
+});
+
+test("remembered consent resumes only for a fresh active device account matching the hint", async (t) => {
+  const f = await verificationFixture(t, "remembered-consent", {
+    loginHint: "owner.example.test",
+  });
+  const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+  await f.db.set("auth-flows", f.flow.id, { ...f.flow, consentDid: did });
+  const account = { did, handle: "owner.example.test", deactivated: false };
+  f.setConsentMembership({ account });
+  const resumed = await f.resume();
+  assert.equal(resumed.statusCode, 200);
+  assert.match(resumed.body, /action="\/auth\/consent"/);
+  assert.ok(resumed.body.includes(did));
+
+  for (const membership of [
+    null,
+    { account, loginRequired: true },
+    { account: { ...account, deactivated: true } },
+    { account: { ...account, handle: "changed.example.test" } },
+  ]) {
+    f.setConsentMembership(membership);
+    await assert.rejects(f.resume(), {
+      message: "Sign in to this account first",
+    });
+  }
   assert.equal(f.sent, 0);
 });
 

@@ -48,7 +48,12 @@ export async function createAuthentication({
     accounts,
     fields: flows.fields,
   });
-  const { consentForm, authenticated, priorConsentSkip } = createConsent({
+  const {
+    consentForm,
+    authenticated,
+    priorConsentSkip,
+    getFreshDeviceAccount,
+  } = createConsent({
     db,
     config,
     provider,
@@ -67,7 +72,7 @@ export async function createAuthentication({
     forms,
     signupForm,
     authenticated,
-    provider,
+    getFreshDeviceAccount,
     consentForm,
     getAccountSecurity,
     async forgetBrowserAccounts(deviceId) {

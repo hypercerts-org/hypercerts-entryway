@@ -248,7 +248,14 @@ test("OAuth code fits and pastes at 320 pixels without JavaScript", async ({
     const page = await context.newPage();
     await beginAuthorization(page, { prompt: "consent" });
     const message = await requestVisibleCode(page, pair.email);
-    const input = page.getByLabel("Sign-in code");
+    const input = page.getByRole("textbox", {
+      name: "Sign-in code",
+      exact: true,
+    });
+    await expect(
+      page.locator('form[action="/auth/verify"] input:not([type="hidden"])'),
+    ).toHaveCount(1);
+    await expect(input).toHaveAttribute("autocomplete", "one-time-code");
     await page.evaluate(
       (code) => navigator.clipboard.writeText(code),
       message.code,
@@ -391,7 +398,19 @@ test("OAuth code fits and pastes at 320 pixels without JavaScript", async ({
     await expect(
       page.getByRole("heading", { name: "Choose an account" }),
     ).toBeVisible();
-    await expect(selectionForm(page, pair.second.did)).toBeVisible();
+    const second = selectionForm(page, pair.second.did).getByRole("button");
+    await expect(second).toBeVisible();
+    await second.focus();
+    await expect(second).toBeFocused();
+    const selection = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === "/auth/select",
+    );
+    await page.keyboard.press("Enter");
+    expect((await selection).status()).toBe(200);
+    await expect(consentForm(page, pair.second.did)).toBeVisible();
+    await expect(consentForm(page, pair.first.did)).toHaveCount(0);
   } finally {
     await context.close();
   }

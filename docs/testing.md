@@ -227,6 +227,30 @@ INCOMING_PUBLIC_SHAPES=1 npx playwright test --config tests/playwright.config.mj
 same steps in one disposable project. A skipped, synthetic or negative-control
 result is not a public qualification; report only an executed managed run.
 
+### Visual gallery for the account and OAuth screens
+
+On the frozen candidate in a clean worktree, opt into gallery capture
+with a unique, nonsecret run ID. Use a new report directory for each run:
+
+```sh
+run=visual-$(date +%s)
+report="$PWD/tests/artifacts/$run"
+TECH685_RUN_ID="$run" ACCEPTANCE_REPORT_DIR="$report" \
+  ./tests/local.sh fresh-group browser contracts
+node tests/browser/support/visual-gallery.mjs \
+  "$report/visual-gallery" "$(git rev-parse HEAD)" "$run"
+```
+
+The browser phase renders every catalogued state at desktop (1440×900) and
+mobile (390×844) viewports and refuses a missing or stale pair. Gallery capture
+checks that OTP fields are empty and masks populated passwords and generated
+app-password results. Use synthetic accounts only and keep raw artifacts private.
+Open `visual-gallery/index.html` and confirm the missing-pairs list is empty.
+The mobile-menu state shows the open menu at mobile width and the persistent
+navigation at desktop width. Human visual review is separate: compare neutral screens to the pinned neutral
+ePDS references and trusted-client screens to their pinned trusted references;
+record adapted screens and the picker-label decision before handoff.
+
 ### Account lifecycle on two nodes
 
 Run `./tests/local.sh fresh-group account-lifecycle-two-node` in a fresh owned

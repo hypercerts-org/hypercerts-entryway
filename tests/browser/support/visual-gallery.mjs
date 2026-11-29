@@ -1,5 +1,4 @@
-import { expect } from "@playwright/test";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import journeys from "./visual-gallery.json" with { type: "json" };
 
@@ -25,10 +24,12 @@ export async function captureGallery(
 ) {
   if (!directory) return;
   if (
-    !/^[a-z0-9-]+$/.test(name) ||
+    !expectedStates.includes(name) ||
     !/^[a-zA-Z0-9 .,;:()/-]+$/.test(description)
   )
-    throw new Error("Gallery names and descriptions must be safe static text");
+    throw new Error(
+      "Gallery captures require a catalogued state and safe static description",
+    );
   const identity = process.env.TECH685_CANDIDATE_ID;
   const run = process.env.TECH685_RUN_ID;
   if (!run || !/^[a-zA-Z0-9._-]+$/.test(run))
@@ -37,6 +38,7 @@ export async function captureGallery(
     throw new Error(
       "Set TECH685_CANDIDATE_ID to the reviewed candidate identity",
     );
+  const { expect } = await import("@playwright/test");
   await expect(page.getByRole("heading").first()).toBeVisible();
   if (heading)
     await expect(
@@ -165,6 +167,54 @@ export async function captureGallery(
     join(directory, "index.html"),
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Entryway visual gallery</title><style>
 :root{font-family:system-ui,-apple-system,sans-serif;color:#17213a;background:#f2f5fa;line-height:1.5}*{box-sizing:border-box}body{margin:0}main{max-width:1500px;margin:auto;padding:1.5rem}article{background:white;border:1px solid #d5deec;border-radius:12px;margin:1rem 0 1.5rem;padding:1rem;box-shadow:0 2px 8px #2036560b}article h3{margin:0;font-size:1.15rem}article p{margin:.2rem 0 1rem;color:#526079}.previews{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:1rem;align-items:start}figure{margin:0;min-width:0}figcaption{font-weight:650;margin-bottom:.4rem}figcaption span{font-weight:400;color:#526079}.image-link{display:flex;justify-content:center;background:#e8edf5;border:1px solid #cbd7e8;border-radius:8px;overflow:hidden;padding:.35rem}.image-link img{display:block;width:100%;height:auto;object-fit:contain}figure:nth-child(2) img{max-width:420px}@media(max-width:650px){main{padding:1rem}.previews{grid-template-columns:1fr}}
-</style></head><body><main><h1>Entryway visual gallery</h1><p>Only states observed in this run are listed. Select a preview to open its original image.</p><nav aria-label="Gallery sections"><h2>Jump to a journey</h2><ul>${navigation}</ul></nav>${sections}<h2>Not observed in this run</h2><ul>${missing.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul></main></body></html>`,
+</style></head><body><main data-candidate="${escapeHtml(identity)}" data-run="${escapeHtml(run)}"><h1>Entryway visual gallery</h1><p>Only states observed in this run are listed. Select a preview to open its original image.</p><nav aria-label="Gallery sections"><h2>Jump to a journey</h2><ul>${navigation}</ul></nav>${sections}<h2>Not observed in this run</h2><ul id="missing-pairs" data-count="${missing.length}">${missing.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul></main></body></html>`,
   );
+}
+
+export async function verifyVisualGallery(directory, identity, run) {
+  const index = await readFile(join(directory, "index.html"), "utf8");
+  if (
+    !index.includes(
+      `<main data-candidate="${escapeHtml(identity)}" data-run="${escapeHtml(run)}">`,
+    )
+  )
+    throw new Error("Gallery index belongs to a different candidate or run");
+  const missing = [];
+  for (const name of expectedStates) {
+    for (const viewport of viewports) {
+      const stem = `${name}-${viewport.name}`;
+      const filename = `${stem}.png`;
+      const entry = await readFile(
+        join(directory, `${stem}.json`),
+        "utf8",
+      ).then(JSON.parse, () => null);
+      const image = await stat(join(directory, filename)).catch(() => null);
+      if (
+        entry?.name !== name ||
+        entry.identity !== identity ||
+        entry.run !== run ||
+        entry.viewport !== `${viewport.width} x ${viewport.height}` ||
+        entry.filename !== filename ||
+        !image?.isFile() ||
+        !image.size ||
+        !index.includes(`href="${filename}"`)
+      )
+        missing.push(stem);
+    }
+  }
+  if (missing.length)
+    throw new Error(`Missing or stale gallery pairs: ${missing.join(", ")}`);
+  if (!index.includes('<ul id="missing-pairs" data-count="0"></ul>'))
+    throw new Error("Gallery index reports missing pairs");
+  return expectedStates.length * viewports.length;
+}
+
+if (import.meta.main) {
+  const [directory, identity, run] = process.argv.slice(2);
+  if (!directory || !identity || !run)
+    throw new Error(
+      "Usage: node tests/browser/support/visual-gallery.mjs <directory> <candidate-sha> <run-id>",
+    );
+  const pairs = await verifyVisualGallery(directory, identity, run);
+  console.log(`Gallery complete: ${pairs} pairs, zero missing`);
 }

@@ -333,8 +333,11 @@ test("a form opened on one node cannot issue after a mailbox change on the other
           await expect(sibling.getByTestId("account-did")).toHaveText(
             pair.second.did,
           );
-          await expect(sibling.getByText(name, { exact: true })).toHaveCount(0);
           await openAccountView(sibling, "Apps");
+          await expect(
+            sibling.getByText("No app passwords.", { exact: true }),
+          ).toBeVisible();
+          await expect(sibling.getByText(name, { exact: true })).toHaveCount(0);
           await sibling
             .getByRole("link", { name: "Create app password" })
             .click();
@@ -363,11 +366,14 @@ test("a form opened on one node cannot issue after a mailbox change on the other
           await expect(owner.getByTestId("account-did")).toHaveText(
             pair.first.did,
           );
+          await openAccountView(owner, "Apps");
+          await expect(
+            owner.getByText("No app passwords.", { exact: true }),
+          ).toBeVisible();
           await expect(owner.getByText(name, { exact: true })).toHaveCount(0);
           await expect(
             owner.getByText(`control-${runId}`, { exact: true }),
           ).toHaveCount(0);
-          await openAccountView(owner, "Apps");
           await owner
             .getByRole("link", { name: "Create app password" })
             .click();

@@ -415,6 +415,20 @@ test("shared verified email keeps each tab and account action bound to its selec
       heading: "Account",
       did: second.did,
     });
+    await firstTab.reload();
+    await expect(firstTab.getByTestId("account-did")).toHaveText(first.did);
+    await openAccountView(firstTab, "Account");
+    await openAccountSection(firstTab, "Account status and deletion");
+    await expect(
+      firstTab.getByText("Status: active", { exact: true }),
+    ).toBeVisible();
+    await secondTab.reload();
+    await expect(secondTab.getByTestId("account-did")).toHaveText(second.did);
+    await openAccountSection(secondTab, "Account status and deletion");
+    await expect(
+      secondTab.getByText("Status: deactivated", { exact: true }),
+    ).toBeVisible();
+
     await secondTab.getByRole("link", { name: "Reactivate account" }).click();
     await captureGallery(secondTab, {
       name: "settings-reactivate-form",
@@ -562,8 +576,11 @@ test("an open app-password form stays bound to the account after a mailbox chang
     await expect(sibling.getByTestId("account-did")).toHaveText(
       pair.second.did,
     );
-    await expect(sibling.getByText(name, { exact: true })).toHaveCount(0);
     await openAccountView(sibling, "Apps");
+    await expect(
+      sibling.getByText("No app passwords.", { exact: true }),
+    ).toBeVisible();
+    await expect(sibling.getByText(name, { exact: true })).toHaveCount(0);
     await sibling.getByRole("link", { name: "Create app password" }).click();
     await sibling.getByLabel("App password name").fill(`sibling-${runId}`);
     await sibling.getByRole("button", { name: "Create app password" }).click();
@@ -583,11 +600,14 @@ test("an open app-password form stays bound to the account after a mailbox chang
     const owner = await freshContext.newPage();
     await signInSharedEmail(owner, nextEmail);
     await expect(owner.getByTestId("account-did")).toHaveText(pair.first.did);
+    await openAccountView(owner, "Apps");
+    await expect(
+      owner.getByText("No app passwords.", { exact: true }),
+    ).toBeVisible();
     await expect(owner.getByText(name, { exact: true })).toHaveCount(0);
     await expect(
       owner.getByText(`sibling-${runId}`, { exact: true }),
     ).toHaveCount(0);
-    await openAccountView(owner, "Apps");
     await owner.getByRole("link", { name: "Create app password" }).click();
     await owner.getByLabel("App password name").fill(`owner-${runId}`);
     await owner.getByRole("button", { name: "Create app password" }).click();

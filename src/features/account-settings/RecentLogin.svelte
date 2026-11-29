@@ -41,7 +41,7 @@
   );
 </script>
 
-<p>Account DID: <code>{did}</code></p>
+<p id="reconfirm-account">Account DID: <code>{did}</code></p>
 {#if mode === "start"}
   {#if notMade}<p role="alert">
       Your change was not made. It has been more than ten minutes since you
@@ -58,7 +58,7 @@
       name="did"
       value={did}
     /><input type="hidden" name="returnTo" value={returnTo} /><button
-      aria-describedby="reconfirm-help"
+      aria-describedby="reconfirm-account reconfirm-help"
     >
       Send code
     </button>
@@ -90,7 +90,7 @@
       autocomplete="one-time-code"
       minlength="8"
       maxlength="8"
-      aria-describedby="reconfirm-help"
+      aria-describedby="reconfirm-account reconfirm-help"
       required
     /><button>Confirm and continue</button>
   </form>
@@ -103,7 +103,10 @@
       type="hidden"
       name="returnTo"
       value={returnTo}
-    /><input type="hidden" name="resend" value="1" /><button class="secondary">
+    /><input type="hidden" name="resend" value="1" /><button
+      class="secondary"
+      aria-describedby="reconfirm-account"
+    >
       Send a new code
     </button>
   </form>

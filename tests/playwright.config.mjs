@@ -25,6 +25,7 @@ const defaultMatch = [
   "browser-oauth.spec.mjs",
   "oauth-lifecycle.spec.mjs",
   "account-chooser.spec.mjs",
+  "account-chooser-layout.spec.mjs",
   "oauth-remembered-device.spec.mjs",
   "oauth-signup-consent-skip.spec.mjs",
   "oauth-sign-in-hints.spec.mjs",

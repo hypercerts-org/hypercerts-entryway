@@ -64,7 +64,7 @@ export function mountEmailLogin({
   authenticated,
   getAccountSecurity,
   forgetBrowserAccounts,
-  provider,
+  getFreshDeviceAccount,
   consentForm,
 }) {
   const {
@@ -494,13 +494,10 @@ export function mountEmailLogin({
           (candidate) =>
             candidate.did === flow.authDid && candidate.status === "active",
         );
-        const session =
-          account &&
-          (await provider.accountManager.getDeviceAccount(
-            browser.deviceId,
-            account.did,
-          ));
-        if (!session || provider.checkLoginRequired(session))
+        if (
+          !account ||
+          !(await getFreshDeviceAccount(browser.deviceId, account.did))
+        )
           throw new InvalidRequestError("Sign in to this account first");
         return pageForFlow(
           res,
@@ -588,21 +585,16 @@ export function mountEmailLogin({
       return pageForFlow(res, "Create your account", body, flow);
     }
     if (flow.consentDid) {
-      const session = await provider.accountManager.getDeviceAccount(
+      const account = await getFreshDeviceAccount(
         browser.deviceId,
         flow.consentDid,
       );
-      if (
-        !session ||
-        session.account.deactivated ||
-        provider.checkLoginRequired(session) ||
-        !matchesLoginHint(flow, session.account)
-      )
+      if (!account || account.deactivated || !matchesLoginHint(flow, account))
         throw new InvalidRequestError("Sign in to this account first");
       return pageForFlow(
         res,
         "Authorize application",
-        consentForm(flow, browser, session.account),
+        consentForm(flow, browser, account),
         flow,
       );
     }
