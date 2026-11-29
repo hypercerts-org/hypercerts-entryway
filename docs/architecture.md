@@ -495,9 +495,11 @@ adapted to unchanged reference PDS support:
    PDS profile; Rust-only peer-secret settings are not requirements here.
 2. The PDS operator applies that configuration and restarts the PDS. A record
    staged before this step must stay disabled and unassociated.
-3. Verify the live PDS identity against the intended DID, its protected-resource
-   metadata against this Entryway issuer, and an authenticated outbound admin read.
-   This does not establish a PDS-originated callback.
+3. Verify the live PDS identity against the intended DID and its protected-resource
+   identifier and issuer at both endpoints. For unchanged stock PDS, the required
+   callback check is an authenticated admin read from Entryway to the PDS using
+   the outbound credential for that host revision. This does not establish a
+   PDS-originated callback or qualify staged migration.
 4. Only after configuration and verification may Entryway associate the PDS and
    make it eligible under the separate placement policy. Failed or incomplete
    verification must not activate an association or admit new placements.
@@ -505,8 +507,8 @@ adapted to unchanged reference PDS support:
 Protected registry staging, public trust export and outbound checks are available.
 For a fresh registry-bootstrap authority, a global administrator can separately
 record the PDS operator's empty-stock configuration confirmation and associate
-the exact checked revision with placement disabled. The callback remains unobserved;
-the attestation does not grant callback authority. Static host routing is unchanged. Whole-PDS conversion additionally
+the exact checked revision with placement disabled. Inbound use remains unobserved;
+the attestation does not grant inbound authority. Static host routing is unchanged. Whole-PDS conversion additionally
 needs its [account and custody import](data-custody.md#5-migration-and-whole-pds-joining);
 it does not waive this gate or permit early effective association.
 

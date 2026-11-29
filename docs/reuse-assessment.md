@@ -222,8 +222,11 @@ local PDS state. Other Entryway calls use `entrywayClient` with caller
 credentials, per-account service auth, or no credentials; they do not test the
 configured inbound admin token. The normal stock endpoints therefore provide no
 observed inbound proof for the exact host, revision and credential before
-association. An operator attestation or a direct request made by the operator
-cannot establish that the deployed PDS sent the credential.
+association. TECH-687 accepts the authenticated Entryway-to-stock-PDS read as
+its callback check, bound to the exact host, revision and outbound credential.
+An operator attestation confirms configuration only; neither it nor a direct
+request made by the operator can establish that the deployed PDS sent the inbound
+credential.
 
 Reuse the process, not Rust-only peer-secret files, private adoption APIs or
 session-cutoff extensions unsupported by unchanged reference PDS. In particular,

@@ -109,19 +109,29 @@ trust settings, capability claim and credential versions. An absent
 `stagedIncomingMigration` defaults to false. A true value is only an untrusted
 candidate claim and does not establish staged-migration support.
 
-The check compares the service DID and protected-resource issuer at both public
-and internal URLs, then performs an authenticated PDS admin read only when those
-checks match. It records a generation, receipt ID, fingerprint and bounded
-result for that revision, and returns nonzero on failure. Receipts expire ten
-minutes after the check starts. A new check immediately invalidates the previous
-result and supersedes an in-flight attempt; a late result cannot replace it. A successful outbound check does not
-prove a PDS-originated callback. On a fresh registry-bootstrap authority only,
-the operator may separately attest and associate an empty stock host as described
-below.
+The check verifies the service DID and OAuth protected-resource identifier and
+issuer at both public and internal URLs. Only if those checks pass does Entryway
+call the stock PDS's `com.atproto.admin.getAccountInfos` with the outbound admin
+credential stored for that host revision. This authenticated Entryway-to-PDS
+read is the required callback check for unchanged stock PDS. It neither sends
+nor proves receipt of a PDS-to-Entryway callback.
+
+The check records its direction, generation, receipt ID, manifest fingerprint
+and verifier policy for that revision, and returns nonzero on failure. Receipts
+expire ten minutes after the check starts. A new check immediately invalidates
+the previous result and supersedes an in-flight attempt; a late result cannot
+replace it. The empty-stock association procedure consumes this evidence but
+does not qualify staged migration.
 
 ### Associating an empty stock PDS
 
-In a fresh `registry-bootstrap` authority, use `show --host pds-new` with the same URL and admin file to inspect the host DID, both endpoints, manifest fingerprint, check results and expiry. The inbound callback is unobserved. Ask the PDS operator to confirm through your existing relationship that the host is empty, the exact manifest and callback credential version were applied, and the PDS was restarted before the check. The outbound read does not prove emptiness or physical equivalence of the two endpoints.
+In a fresh `registry-bootstrap` authority, use `show --host pds-new` with the
+same URL and admin file to inspect the host DID, both endpoints, manifest
+fingerprint, check results and expiry. Ask the PDS operator to confirm through
+your existing relationship that the host is empty, the exact manifest and
+inbound credential version were applied, and the PDS was restarted before the
+check. The outbound read does not prove emptiness, physical equivalence of the
+two endpoints, or inbound credential use; `inbound: "unproven"` is expected.
 
 Only after receiving all four confirmations, prepare a protected JSON file with `revision`, the displayed `receiptId`, a unique `idempotencyKey`, and the four explicitly affirmed fields `emptyStock`, `manifestApplied`, `callbackCredentialApplied` and `restartedBeforeCheck`, each set to `true`. Then run:
 
@@ -137,7 +147,15 @@ node scripts/pds-registry.mjs associate --url https://entryway.example.org --aut
 node scripts/pds-registry.mjs show --url https://entryway.example.org --auth-file /secure/admin --host pds-new
 ```
 
-The transaction rechecks the receipt, manifest, verifier policy and expiry, requires an empty authority with no product records or conflicting historical aliases, and records the association with placement disabled. The operator's assertion does not establish an observed callback. Exact retries return their original result; use new IDs for new requests. Unknown DID methods and encoded endpoint paths fail closed. Association is unavailable in static mode and does not enable account serving or placement.
+The transaction requires the current passing authenticated receipt for this host
+and revision, rechecks the manifest, verifier policy and expiry, and records the
+association with placement disabled. A missing, failed, expired, superseded or
+other-host receipt cannot be used, even with an operator confirmation. Bootstrap
+requires no product records; registry serving checks retained host references.
+Both reject conflicting historical aliases. Exact retries return their original
+result; use new IDs for new requests. Unknown DID methods and encoded endpoint
+paths fail closed. Association is unavailable in static mode and does not enable
+account serving or placement.
 
 For a new host use revision `0`. A retry with the same request ID and identical
 input returns the original revision; changed input conflicts. To stage a new

@@ -177,6 +177,40 @@ test("attestation and association consume exact fresh receipt once and preserve 
     enrollment.attest("first", { ...input, emptyStock: false }),
     /PdsEnrollmentConflict/,
   );
+  await registry.stageHostWithCredentials(
+    {
+      host: host("second", "did:web:second.example", "https://second.example"),
+      credentials: {
+        ...credentials,
+        inboundToken: randomBytes(32).toString("base64url"),
+      },
+    },
+    0,
+    "stage",
+  );
+  const otherCheck = await checks.begin("second", 1);
+  const otherReceipt = await checks.complete(
+    "second",
+    1,
+    otherCheck.attemptId,
+    {
+      publicDidOk: true,
+      internalDidOk: true,
+      publicMetadataOk: true,
+      internalMetadataOk: true,
+      adminAttempted: true,
+      adminOk: true,
+      reason: "ok",
+    },
+  );
+  assert.notEqual(
+    otherReceipt.manifestFingerprint,
+    receipt.manifestFingerprint,
+  );
+  await assert.rejects(
+    enrollment.attest("second", input),
+    /PdsEnrollmentConflict/,
+  );
   const attestation = await enrollment.attest("first", input);
   assert.equal((await registry.readHost("first")).association, "unassociated");
   const request = {
@@ -199,8 +233,14 @@ test("attestation and association consume exact fresh receipt once and preserve 
     { receipt_expires_at: receipt.expiresAt },
     eq(db.tables.pds_host_checks.host_id, "first"),
   );
+  await assert.rejects(
+    enrollment.associate("second", request),
+    /PdsEnrollmentConflict/,
+  );
+  assert.equal((await registry.readHost("second")).activeRevision, null);
   const result = await enrollment.associate("first", request);
   assert.equal(result.association, "associated");
+  assert.equal(result.inbound, "unproven");
   assert.equal((await registry.readHost("first")).lifecycle, "disabled");
   assert.deepEqual(
     (await enrollment.status("first")).associationReceipt,

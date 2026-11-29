@@ -159,6 +159,8 @@ export function createPdsEnrollment(
     const now = await db.databaseTime();
     if (
       !receipt ||
+      receipt.direction !== "entryway-to-pds" ||
+      receipt.verifierVersion !== 1 ||
       receipt.receiptId !== receiptId ||
       receipt.revision !== revision ||
       receipt.expired ||
