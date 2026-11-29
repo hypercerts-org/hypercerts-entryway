@@ -55,6 +55,7 @@ and requires no host dependency install:
 | `./tests/local.sh incoming-two-node`          | The public incoming journey on the two-node PostgreSQL profile, once per node order; run it as `fresh-group incoming-two-node`. One-off evidence, not a CI gate; see below                                 |
 | `./tests/local.sh account-lifecycle-two-node` | Cross-node grant revocation and access-token expiry on PostgreSQL; run `fresh-group account-lifecycle-two-node`. One-off evidence, not a CI gate; see below                                                |
 | `./tests/local.sh incoming-goat-journey`      | Second incoming client after up: the public goat CLI, patched to the Entryway incoming contract, migrates a fresh stock source account; see below                                                          |
+| `./tests/local.sh outgoing-goat-journey`     | Opt-in stock goat outward migration probe after up in a fresh named project; see the preferences blocker below                                                                                              |
 | `./tests/local.sh incoming-moover-journey`    | Third incoming client after up: a fork of the PDS MOOver web UI carrying the unmerged Entryway mode, driven in Chromium through the sandbox CORS ingress, migrates a fresh stock source account; see below |
 | `./tests/local.sh migration`                  | Fresh synthetic external-source migration, including two Entryway restarts                                                                                                                                 |
 | `./tests/local.sh migration-resume`           | Resume a reviewed interrupted fixture; inspect state before using                                                                                                                                          |
@@ -476,6 +477,57 @@ destination endpoint and handle, and a deactivated source. Unmodified stock goat
 not expected to work: it sends a password and skips the arrival code. The spec is
 selected only by `INCOMING_GOAT_JOURNEY=1`. Printed goat output has the arrival
 code, PLC token, source password, invite code and JWT-shaped strings redacted.
+
+### Public outward journey with stock goat
+
+In a fresh, explicitly named, isolated AiaB project, follow the [owned setup and
+cleanup](#development-automated-ci-checks) with `./tests/local.sh prepare`,
+`./tests/local.sh up`, and then `./tests/local.sh outgoing-goat-journey`. This
+selects exactly `stock goat moves a populated managed account to the independent PDS`,
+with zero retries and no skips. It is not part of `browser`, `fresh`, `all` or CI.
+The local `outgoing-goat-journey.log` records fixed stage names, tool exit and
+public state observations; raw child output and browser action details are not
+reported.
+
+The command builds the separate [unpatched `stock` target](reuse-assessment.md#goat-test-client-provenance)
+and mounts only `goat-stock` into the browser runner. A browser signup sets a
+real account password. The harness verifies the managed PDS against both the
+account's public PLC identity and the sandbox config; the standalone `pds3`
+(from the incoming projection's `sourceUrl`) is instead the **destination**.
+Only sandbox TLS and Mailpit are used. On the managed source, the harness seeds
+a profile referencing a PNG and a second record, then makes no further writes
+during the move. Stock goat logs in to the source by DID and password and uses
+a fresh source email PLC confirmation. The independent destination gets a
+different synthetic mailbox and password; the pinned `pds3` accepts ordinary
+signup without an invitation.
+
+A complete run requires more than the tool's exit: the public PLC audit and DID
+must identify the independent destination, new handle and destination key set;
+the destination must be active and serve all seeded record URIs, CIDs, values
+and blob bytes. The new account password must enable an authenticated write
+there while the old password is refused. The harness checks source deactivation
+separately and observes old-source login, refresh, access, write and signing
+behaviour without assuming immediate revocation of every credential.
+
+**Known source-level blocker in the default profile:** stock goat reads
+`app.bsky.actor.getPreferences` after destination creation and repo import, and
+stops if that source request fails. The managed sandbox PDS (`@atproto/pds`
+`0.5.36`) registers that route only with an AppView; this profile has none. If
+no earlier step fails, expect `reported-stage=source-preferences-read` before
+blob transfer or PLC publication. This is a source finding, not a live result.
+A nonzero exit fails the case even if the public observations show that PLC
+publication or activation already happened. Inspect those observations before
+any retry, especially if the tool reports `source-deactivate` after cutover.
+Do not bypass the failed stage, replay the move or delete the retained source
+repo to obtain a pass. This does not qualify recovery or establish a retention
+policy.
+
+Native-only checks for the harness (no sandbox or browser is launched):
+
+```sh
+node --test tests/support/helpers/outgoing-goat.test.mjs
+OUTGOING_GOAT_JOURNEY=1 npx --no-install playwright test --config tests/playwright.config.mjs --list
+```
 
 ### Public incoming journey with the PDS MOOver web UI
 

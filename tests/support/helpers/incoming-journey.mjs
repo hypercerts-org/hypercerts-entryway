@@ -19,7 +19,7 @@ export async function call(
   const post =
     body !== undefined ||
     bytes !== undefined ||
-    /(requestPlcOperationSignature|activateAccount|deactivateAccount)$/.test(
+    /(requestPlcOperationSignature|activateAccount|deactivateAccount|refreshSession)$/.test(
       method,
     );
   const response = await fetch(url, {
@@ -234,7 +234,7 @@ async function readPages(endpoint, method, params, field) {
   return items;
 }
 
-async function snapshot(endpoint, did) {
+export async function snapshotPublicRepo(endpoint, did) {
   const description = await call(endpoint, "com.atproto.repo.describeRepo", {
     params: { repo: did },
   });
@@ -330,7 +330,7 @@ export async function createSourceAccount(
         text: rkey,
         createdAt: new Date().toISOString(),
       });
-  const inventory = await snapshot(access.sourceUrl, source.did);
+  const inventory = await snapshotPublicRepo(access.sourceUrl, source.did);
   expect(inventory).toEqual({ records, blobs });
   return { source, inventory, handle };
 }
@@ -344,7 +344,7 @@ export async function expectDestinationServes(
   expect(new URL(endpoint).origin, "destination is not the source").not.toBe(
     new URL(access.sourceUrl).origin,
   );
-  expect(await snapshot(endpoint, did)).toEqual(inventory);
+  expect(await snapshotPublicRepo(endpoint, did)).toEqual(inventory);
   const document = await (
     await fetch(new URL(`/${did}`, access.plcUrl))
   ).json();
@@ -362,7 +362,7 @@ export async function expectInventoryRetained(
   endpoint,
   { did, inventory, writes = [] },
 ) {
-  const served = await snapshot(endpoint, did);
+  const served = await snapshotPublicRepo(endpoint, did);
   const byUri = new Map(served.records.map((record) => [record.uri, record]));
   for (const record of inventory.records)
     expect(byUri.get(record.uri), record.uri).toEqual(record);
