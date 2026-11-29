@@ -31,6 +31,16 @@ export function createAuthorityPhase(
   }
   return {
     read: () => db.transact(read),
+    transitionPdsLifecycle(
+      ...args: Parameters<PdsLifecycleStore["transition"]>
+    ) {
+      return db.transact(async () => {
+        const current = await read();
+        if (current.phase !== "registry-serving" || current.generation !== 2)
+          throw new Error("PdsLifecycleModeConflict");
+        return lifecycle.transition(...args);
+      });
+    },
     async activate(expectedGeneration: number, commandKey: string) {
       if (
         expectedGeneration !== 1 ||

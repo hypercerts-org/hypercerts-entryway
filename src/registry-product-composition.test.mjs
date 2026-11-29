@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import http from "node:http";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Writable } from "node:stream";
 import test from "node:test";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import { openDatabase } from "../dist/src/database/connection.js";
@@ -12,6 +13,32 @@ import { createRegistryBootstrap } from "../dist/src/compose-registry-bootstrap.
 import { createApp } from "../dist/src/app.mjs";
 import { createMailFeature } from "../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../dist/src/database/drizzle/mail-outbox.js";
+
+async function getInProcess(app, url, headers) {
+  const chunks = [];
+  const transport = new Writable({
+    write(chunk, _encoding, done) {
+      chunks.push(chunk);
+      done();
+    },
+  });
+  const req = new IncomingMessage(transport);
+  req.method = "GET";
+  req.url = url;
+  req.headers = headers;
+  req.httpVersionMajor = 1;
+  req.httpVersionMinor = 1;
+  const res = new ServerResponse(req);
+  res.assignSocket(transport);
+  const finished = once(res, "finish");
+  app(req, res);
+  await finished;
+  const response = Buffer.concat(chunks).toString("utf8");
+  return {
+    status: res.statusCode,
+    body: response.slice(response.indexOf("\r\n\r\n") + 4),
+  };
+}
 
 test("registry product assembly requires serving and discovers associated hosts", async (t) => {
   const rotation = await Secp256k1Keypair.create({ exportable: true });
@@ -178,25 +205,10 @@ test("registry product assembly requires serving and discovers associated hosts"
     /Invalid fixture PDS policy/,
   );
   const ordinary = await createApp(options);
-  const ordinaryServer = ordinary.app.listen(0, "127.0.0.1");
-  await once(ordinaryServer, "listening");
-  const ordinaryStatus = await new Promise((resolve, reject) => {
-    const request = http.get(
-      {
-        host: "127.0.0.1",
-        port: ordinaryServer.address().port,
-        path: "/client",
-        headers: { host: "client.example.test" },
-      },
-      (response) => {
-        response.resume();
-        response.on("end", () => resolve(response.statusCode));
-      },
-    );
-    request.on("error", reject);
+  const ordinaryClient = await getInProcess(ordinary.app, "/client", {
+    host: "client.example.test",
   });
-  await new Promise((resolve) => ordinaryServer.close(resolve));
-  assert.equal(ordinaryStatus, 404);
+  assert.equal(ordinaryClient.status, 404);
   const fetched = [];
   const { app } = await createApp({
     ...options,
@@ -211,48 +223,27 @@ test("registry product assembly requires serving and discovers associated hosts"
       },
     },
   });
-  const server = app.listen(0, "127.0.0.1");
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-  await once(server, "listening");
-  const metadata = await new Promise((resolve, reject) => {
-    const request = http.get(
-      {
-        host: "127.0.0.1",
-        port: server.address().port,
-        path: "/.well-known/oauth-authorization-server",
-        headers: { host: "entryway.example.test" },
-      },
-      (response) => {
-        let body = "";
-        response.on("data", (chunk) => {
-          body += chunk;
-        });
-        response.on("end", () =>
-          resolve({ status: response.statusCode, body: JSON.parse(body) }),
-        );
-      },
-    );
-    request.on("error", reject);
-  });
+  const metadata = await getInProcess(
+    app,
+    "/.well-known/oauth-authorization-server",
+    {
+      host: "entryway.example.test",
+    },
+  );
   assert.equal(metadata.status, 200);
-  assert.deepEqual(metadata.body.protected_resources, ["https://host.example"]);
+  assert.deepEqual(JSON.parse(metadata.body).protected_resources, [
+    "https://host.example",
+  ]);
   assert.deepEqual(await runtime.placement.choices(), []);
   const login = (identifier) =>
-    new Promise((resolve, reject) => {
-      const request = http.get(
-        {
-          host: "127.0.0.1",
-          port: server.address().port,
-          path: `/client/login?identifier=${encodeURIComponent(identifier)}`,
-          headers: { host: "client.example.test", accept: "application/json" },
-        },
-        (response) => {
-          response.resume();
-          response.on("end", () => resolve(response.statusCode));
-        },
-      );
-      request.on("error", reject);
-    });
+    getInProcess(
+      app,
+      `/client/login?identifier=${encodeURIComponent(identifier)}`,
+      {
+        host: "client.example.test",
+        accept: "application/json",
+      },
+    );
   await login("https://host.example");
   assert.ok(
     fetched.some(

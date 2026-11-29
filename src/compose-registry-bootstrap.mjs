@@ -98,21 +98,6 @@ export function createRegistryBootstrap({
       registryTargets,
     ),
   );
-  const lifecycleControl = {
-    transition: (hostId, command, revision, expectedVersion, key) =>
-      db.transact(async () => {
-        const current = await phase.read();
-        if (current.phase !== "registry-serving" || current.generation !== 2)
-          throw new Error("PdsLifecycleModeConflict");
-        return pdsLifecycle.transition(
-          hostId,
-          command,
-          revision,
-          expectedVersion,
-          key,
-        );
-      }),
-  };
   const sweep = createPdsHealthSweep(db, incidents);
   const sweepHealth = () => sweep.run();
   sweepHealth.stop = () => sweep.stop();
@@ -142,7 +127,6 @@ export function createRegistryBootstrap({
     health,
     incidents,
     phase,
-    lifecycleControl,
     keyStatus: () => pdsRegistryKeyStatus(db, registryKeyring),
     checks,
     outboundCheck: (revision, password) =>
@@ -180,7 +164,6 @@ export function createRegistryBootstrap({
     placement,
     phase,
     pdsLifecycle,
-    lifecycleControl,
     registryTargets,
   };
 }

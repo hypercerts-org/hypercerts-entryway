@@ -206,10 +206,24 @@ key provisioning and recovery procedures remain separate delivery work.
 Use the process in the same Rust revision's `docs/deploy-entryway.md` section 4:
 `keys show`, apply the supplied PDS settings and restart, then `pds add` and
 `pds check`. The check verifies the `describeServer` DID, protected-resource
-`authorization_servers` against the Entryway issuer, and authenticated
-`admin.getAccountInfos` callback access. Rust's `registry::add` checks input shape
-and stores the record; the live check is separate. It does not itself enforce our
+`authorization_servers` against the Entryway issuer, and the PDS admin password.
+Its [callback check](https://tangled.org/ngerakines.me/atproto-crates/blob/02421130930198fcc0c2636bcffd531c748ef9cf/crates/atproto-entryway/src/pds/check.rs#L129)
+is an Entryway-to-PDS `GET com.atproto.admin.getAccountInfos` using the PDS's
+admin password. It does not test a PDS-to-Entryway credential. Rust's
+`registry::add` checks input shape and stores the record; the live check is
+separate. It does not itself enforce our
 [configuration-before-association gate](architecture.md#operator-onboarding).
+
+In the pinned stock `@atproto/pds` 0.5.36 package, `dist/context.js` constructs
+`entrywayAdminClient` for `PDS_ENTRYWAY_URL` with Basic `admin` authentication
+from `PDS_ENTRYWAY_ADMIN_TOKEN` (falling back to the PDS admin password), but
+no shipped runtime handler calls that client. The stock `getAccountInfos` reads
+local PDS state. Other Entryway calls use `entrywayClient` with caller
+credentials, per-account service auth, or no credentials; they do not test the
+configured inbound admin token. The normal stock endpoints therefore provide no
+observed inbound proof for the exact host, revision and credential before
+association. An operator attestation or a direct request made by the operator
+cannot establish that the deployed PDS sent the credential.
 
 Reuse the process, not Rust-only peer-secret files, private adoption APIs or
 session-cutoff extensions unsupported by unchanged reference PDS. In particular,

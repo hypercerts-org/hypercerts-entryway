@@ -24,7 +24,6 @@ export function mountPdsRegistryRoutes({
   health,
   incidents,
   phase,
-  lifecycleControl,
   admin,
 }) {
   const guarded = (handler) => async (req, res, next) => {
@@ -98,7 +97,7 @@ export function mountPdsRegistryRoutes({
       return next(error);
     }
   };
-  if (phase && lifecycleControl) {
+  if (phase) {
     app.get(
       "/admin/pds-registry/phase",
       guarded(async (_req, res) => res.json(await phase.read())),
@@ -137,7 +136,7 @@ export function mountPdsRegistryRoutes({
         )
           throw invalid();
         res.json(
-          await lifecycleControl.transition(
+          await phase.transitionPdsLifecycle(
             req.params.hostId,
             req.body.command,
             req.body.revision,

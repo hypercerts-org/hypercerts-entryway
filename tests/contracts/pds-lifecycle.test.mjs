@@ -2096,6 +2096,31 @@ test("fresh serving phase requires intact association and records a single repla
   });
 });
 
+test("authority phase admits lifecycle transitions only while serving", async (t) => {
+  const { createAuthorityPhase } =
+    await import("../../dist/src/database/drizzle/authority-phase.js");
+  const { db, peer, first, second } = await fixture(t);
+  const phase = createAuthorityPhase(db, first.lifecycle, async () => {});
+  const other = createAuthorityPhase(peer, second.lifecycle, async () => {});
+  await onboard(first, "host");
+  await sample(first, "host", true);
+  await sample(first, "host", true);
+  const command = ["host", "enable", 1, 0, "enable"];
+
+  await assert.rejects(
+    other.transitionPdsLifecycle(...command),
+    /PdsLifecycleModeConflict/,
+  );
+  assert.equal((await first.registry.readHost("host")).lifecycle, "disabled");
+  assert.equal((await db.read("pds_host_lifecycle_events")).length, 0);
+
+  await phase.activate(1, "activate");
+  const enabled = await other.transitionPdsLifecycle(...command);
+  assert.equal(enabled.lifecycle, "enabled");
+  assert.deepEqual(await phase.transitionPdsLifecycle(...command), enabled);
+  assert.equal((await db.read("pds_host_lifecycle_events")).length, 1);
+});
+
 test("serving phase refuses superseded association policy and static authority", async (t) => {
   const { createAuthorityPhase } =
     await import("../../dist/src/database/drizzle/authority-phase.js");
