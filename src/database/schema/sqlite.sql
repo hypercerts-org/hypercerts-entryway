@@ -536,6 +536,20 @@ CREATE TABLE `pds_placement_reservations` (
 	CONSTRAINT `fk_pds_placement_reservations_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
 );
 --> statement-breakpoint
+CREATE TABLE `pds_qualification_attempts` (
+	`id` text PRIMARY KEY,
+	`host_id` text NOT NULL,
+	`request_key` text NOT NULL,
+	`method` text NOT NULL,
+	`intent_digest` text NOT NULL,
+	`scope` text NOT NULL,
+	`grant_digest` text NOT NULL,
+	`issued_at` integer NOT NULL,
+	`expires_at` integer NOT NULL,
+	`consumed_at` integer,
+	CONSTRAINT `fk_pds_qualification_attempts_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
+);
+--> statement-breakpoint
 CREATE TABLE `session` (
 	`id` text PRIMARY KEY,
 	`expiresAt` integer NOT NULL,
@@ -606,6 +620,8 @@ CREATE UNIQUE INDEX `pds_health_notice_role` ON `pds_health_notices` (`incident_
 CREATE UNIQUE INDEX `pds_host_enrollment_idempotency` ON `pds_host_enrollment_events` (`host_id`,`kind`,`idempotency_key`);--> statement-breakpoint
 CREATE UNIQUE INDEX `pds_host_lifecycle_command` ON `pds_host_lifecycle_events` (`host_id`,`command_key`);--> statement-breakpoint
 CREATE UNIQUE INDEX `pds_placement_operation` ON `pds_placement_reservations` (`operation_id`);--> statement-breakpoint
+CREATE UNIQUE INDEX `pds_qualification_request` ON `pds_qualification_attempts` (`host_id`,`request_key`);--> statement-breakpoint
+CREATE INDEX `pds_qualification_intent` ON `pds_qualification_attempts` (`host_id`,`method`,`intent_digest`);--> statement-breakpoint
 CREATE INDEX `session_user_id` ON `session` (`userId`);--> statement-breakpoint
 CREATE UNIQUE INDEX `user_email_ci` ON `user` (lower("email"));--> statement-breakpoint
 CREATE INDEX `verification_identifier` ON `verification` (`identifier`);

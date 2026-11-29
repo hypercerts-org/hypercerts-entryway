@@ -864,3 +864,25 @@ export const controller_challenges = table(
   },
   (t) => [index("controller_challenge_expiry").on(t.expires_at)],
 );
+
+export const pds_qualification_attempts = table(
+  "pds_qualification_attempts",
+  {
+    id: text("id").primaryKey(),
+    host_id: text("host_id")
+      .notNull()
+      .references(() => pds_hosts.id),
+    request_key: text("request_key").notNull(),
+    method: text("method").notNull(),
+    intent_digest: text("intent_digest").notNull(),
+    scope: text("scope").notNull(),
+    grant_digest: text("grant_digest").notNull(),
+    issued_at: count("issued_at").notNull(),
+    expires_at: count("expires_at").notNull(),
+    consumed_at: count("consumed_at"),
+  },
+  (t) => [
+    uniqueIndex("pds_qualification_request").on(t.host_id, t.request_key),
+    index("pds_qualification_intent").on(t.host_id, t.method, t.intent_digest),
+  ],
+);

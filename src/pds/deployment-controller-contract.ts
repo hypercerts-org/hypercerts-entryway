@@ -137,6 +137,52 @@ export const controllerRouteLeaseSchema = z.strictObject({
 });
 export type ControllerRouteLease = z.infer<typeof controllerRouteLeaseSchema>;
 
+export const controllerQualificationWriteRequestSchema =
+  controllerRouteRequestSchema.pick({
+    revision: true,
+    requestKey: true,
+    method: true,
+    intentDigest: true,
+  });
+export const controllerQualificationDeploymentSchema =
+  controllerBindingSchema.omit({
+    nonce: true,
+    keyId: true,
+    purpose: true,
+    observedAt: true,
+    expiresAt: true,
+    signature: true,
+  });
+export const controllerQualificationWriteScopeSchema =
+  controllerQualificationWriteRequestSchema.extend({
+    purpose: z.literal("staged-qualification"),
+    attemptId: id,
+    manifestDigest: digest,
+    deployment: controllerQualificationDeploymentSchema,
+  });
+export type ControllerQualificationWriteRequest = z.infer<
+  typeof controllerQualificationWriteRequestSchema
+>;
+export type ControllerQualificationWriteScope = z.infer<
+  typeof controllerQualificationWriteScopeSchema
+>;
+export const qualificationWriteGrantSchema = z
+  .string()
+  .regex(/^ewq_[A-Za-z0-9_-]{43}$/);
+
+export function qualificationDeployment(binding: ControllerBinding) {
+  const {
+    nonce: _nonce,
+    keyId: _keyId,
+    purpose: _purpose,
+    observedAt: _observedAt,
+    expiresAt: _expiresAt,
+    signature: _signature,
+    ...deployment
+  } = binding;
+  return controllerQualificationDeploymentSchema.parse(deployment);
+}
+
 export const controllerQualificationStartSchema = z.strictObject({
   version: z.literal(CONTROLLER_VERSION),
   authorityId: id,

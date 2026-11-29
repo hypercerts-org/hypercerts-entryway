@@ -42,6 +42,7 @@ export const databaseDomains = {
   registry: [
     "authority-mode",
     "controller-challenges",
+    "pds-qualification",
     "pds-registry",
     "pds-registry-enrollment",
     "pds-health",
