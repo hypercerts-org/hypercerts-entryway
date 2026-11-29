@@ -373,11 +373,16 @@ export function controllerQualificationResultDigest(
     .digest("hex")}`;
 }
 
+type ControllerSigningKeys = ReadonlyMap<
+  string,
+  ReadonlyMap<string, string | Buffer | KeyObject>
+>;
+
 /** Verify a completion against independently established context. This does not consume its run ID. */
 export function verifyControllerQualificationCompletion(
   raw: string,
   expected: ControllerQualificationExpectation,
-  keys: ReadonlyMap<string, ReadonlyMap<string, string | Buffer | KeyObject>>,
+  keys: ControllerSigningKeys,
   now: number,
   maximumAgeMs: number,
 ): ControllerQualificationCompletion {
@@ -434,6 +439,103 @@ export function verifyControllerQualificationCompletion(
   )
     throw new ControllerContractError("ControllerExpired");
   return completion;
+}
+
+type ControllerQualificationRunExpectation = {
+  // The credential reference digest is a supplied pin, not evidence of registry provenance.
+  completion: Omit<ControllerQualificationExpectation, "resultDigest">;
+  earliestStartedAt: number;
+  executedCases: readonly RequiredQualificationCase[];
+};
+
+/** Correlates a signed run only. It does not establish route continuity or a write outcome. */
+export function verifyControllerQualificationRunCorrelation(
+  rawCompletion: string,
+  runnerResult: unknown,
+  expected: ControllerQualificationRunExpectation,
+  keys: ControllerSigningKeys,
+  now: number,
+  maximumAgeMs: number,
+): "correlated" {
+  const { completion: context, earliestStartedAt, executedCases } = expected;
+  if (
+    !timestamp.safeParse(earliestStartedAt).success ||
+    earliestStartedAt >= context.deadline
+  )
+    return invalid();
+  const result = controllerQualificationResultSchema.safeParse(runnerResult);
+  if (!result.success) return invalid();
+  const resultDigest = controllerQualificationResultDigest(
+    result.data,
+    executedCases,
+  );
+  if (
+    result.data.runId !== context.runId ||
+    result.data.runnerId !== context.runnerId ||
+    result.data.challengeCommitment !== context.challengeCommitment ||
+    result.data.testPlanVersion !== context.testPlanVersion
+  )
+    throw new ControllerContractError("ControllerIdentityMismatch");
+  const completion = verifyControllerQualificationCompletion(
+    rawCompletion,
+    { ...context, resultDigest },
+    keys,
+    now,
+    maximumAgeMs,
+  );
+  if (completion.startedAt < earliestStartedAt)
+    throw new ControllerContractError("ControllerExpired");
+  return "correlated";
+}
+
+const qualificationWriteKeySchema = z.strictObject({
+  hostId: id,
+  attemptId: id,
+});
+// Select by key before full validation so a malformed same-key record cannot hide ambiguity.
+const qualificationWriteScopeKeySchema = z.object({
+  attemptId: id,
+  deployment: z.object({ hostId: id }),
+});
+const qualificationWriteOutcomeKeySchema = z.object({
+  scope: qualificationWriteScopeKeySchema,
+});
+const qualificationWriteOutcomeSchema = z.strictObject({
+  scope: controllerQualificationWriteScopeSchema,
+  state: z.literal("completed"),
+  resultDigest: digest,
+});
+
+/** In-memory comparison only. A matching outcome is not authenticated or safe to act on. */
+export function controllerQualificationWriteOutcomeCorrelates(
+  write: z.infer<typeof qualificationWriteKeySchema>,
+  associations: readonly unknown[],
+  outcomes: readonly unknown[],
+): boolean {
+  const key = qualificationWriteKeySchema.safeParse(write);
+  if (!key.success) return false;
+  const matches = (scope: z.infer<typeof qualificationWriteScopeKeySchema>) =>
+    scope.attemptId === key.data.attemptId &&
+    scope.deployment.hostId === key.data.hostId;
+  const associated = associations.filter((value) => {
+    const parsed = qualificationWriteScopeKeySchema.safeParse(value);
+    return parsed.success && matches(parsed.data);
+  });
+  const observed = outcomes.filter((value) => {
+    const parsed = qualificationWriteOutcomeKeySchema.safeParse(value);
+    return parsed.success && matches(parsed.data.scope);
+  });
+  if (associated.length !== 1 || observed.length !== 1) return false;
+  const scope = controllerQualificationWriteScopeSchema.safeParse(
+    associated[0],
+  );
+  const outcome = qualificationWriteOutcomeSchema.safeParse(observed[0]);
+  return (
+    scope.success &&
+    outcome.success &&
+    scope.data.revision === scope.data.deployment.revision &&
+    JSON.stringify(scope.data) === JSON.stringify(outcome.data.scope)
+  );
 }
 
 export const controllerFreezeStatusSchema = z.strictObject({

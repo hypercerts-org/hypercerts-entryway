@@ -7,10 +7,15 @@ import {
   controllerDispatchKey,
   controllerFreezeFactsComplete,
   controllerDispatchDisposition,
+  controllerQualificationCompletionBytes,
+  controllerQualificationResultDigest,
   controllerQualificationResultSchema,
+  controllerQualificationWriteOutcomeCorrelates,
   controllerRouteRequestSchema,
   parseControllerJson,
+  qualificationDeployment,
   validateControllerLease,
+  verifyControllerQualificationRunCorrelation,
 } from "../../dist/src/pds/deployment-controller-contract.js";
 
 const digest = `sha256:${"a".repeat(64)}`;
@@ -437,14 +442,15 @@ test("one trusted controller cannot sign as another trusted issuer", async () =>
   );
 });
 
-test("qualification result digest requires every distinct pinned passing case", async () => {
-  const { controllerQualificationResultDigest } =
-    await import("../../dist/src/pds/deployment-controller-contract.js");
-  const required = [
-    { project: "cutover-at-entryway", caseId: "migration", count: 1 },
-    { project: "cutover-at-destination", caseId: "migration", count: 1 },
-    { project: "cutover-at-entryway", caseId: "signup", count: 1 },
-  ];
+// Executed cases from staged-qualification-policy.mjs; destination signup is deliberately skipped.
+const executedCases = [
+  { project: "cutover-at-entryway", caseId: "migration", count: 1 },
+  { project: "cutover-at-destination", caseId: "migration", count: 1 },
+  { project: "cutover-at-entryway", caseId: "signup", count: 1 },
+];
+
+test("qualification result digest requires every distinct pinned passing case", () => {
+  const required = executedCases;
   const cases = required.map((item) => ({
     ...item,
     status: "passed",
@@ -522,10 +528,8 @@ test("qualification result digest requires every distinct pinned passing case", 
 });
 
 test("qualification completion signature is bound to exact run, deployment, runner and time", async () => {
-  const {
-    controllerQualificationCompletionBytes,
-    verifyControllerQualificationCompletion,
-  } = await import("../../dist/src/pds/deployment-controller-contract.js");
+  const { verifyControllerQualificationCompletion } =
+    await import("../../dist/src/pds/deployment-controller-contract.js");
   const unsigned = {
     version: 1,
     issuer: "controller",
@@ -696,10 +700,6 @@ test("qualification completion signature is bound to exact run, deployment, runn
 
 test("deployment qualification checks passing results against a newer authenticated live binding", async () => {
   const {
-    controllerQualificationCompletionBytes,
-    controllerQualificationResultDigest,
-  } = await import("../../dist/src/pds/deployment-controller-contract.js");
-  const {
     nonce: _nonce,
     purpose: _purpose,
     observedAt: _observedAt,
@@ -868,4 +868,382 @@ test("deployment qualification checks passing results against a newer authentica
     ),
     { code: "ControllerIdentityMismatch" },
   );
+});
+
+const differentDigest = `sha256:${"b".repeat(64)}`;
+const runExpectation = {
+  completion: {
+    ...qualificationDeployment(statement),
+    keyId: "key-a",
+    purpose: "qualification-complete",
+    runId: "run",
+    runnerId: "runner",
+    runnerDigest: digest,
+    fixtureDigest: digest,
+    entrywayDigest: digest,
+    manifestDigest: digest,
+    credentialRefsDigest: digest,
+    publicIngressDigest: digest,
+    testPlanVersion: "plan",
+    challengeCommitment: digest,
+    deadline: 2300,
+  },
+  earliestStartedAt: 1800,
+  executedCases,
+};
+const runResult = {
+  version: 1,
+  runId: "run",
+  runnerId: "runner",
+  challengeCommitment: digest,
+  testPlanVersion: "plan",
+  cases: executedCases.map((item) => ({
+    ...item,
+    status: "passed",
+    artifactDigest: digest,
+  })),
+};
+const completionStatement = {
+  ...runExpectation.completion,
+  resultDigest: controllerQualificationResultDigest(runResult, executedCases),
+  startedAt: 1800,
+  finishedAt: 2200,
+  expiresAt: 4100,
+};
+const signedCompletion = (changes = {}, key = privateKey) => {
+  const value = { ...completionStatement, ...changes };
+  return JSON.stringify({
+    ...value,
+    signature: sign(
+      null,
+      controllerQualificationCompletionBytes(value),
+      key,
+    ).toString("base64url"),
+  });
+};
+const completionKeys = new Map([
+  ["controller", new Map([["key-a", publicKey]])],
+]);
+const correlateRun = (
+  rawCompletion = signedCompletion(),
+  result = runResult,
+  expectation = runExpectation,
+) =>
+  verifyControllerQualificationRunCorrelation(
+    rawCompletion,
+    result,
+    expectation,
+    completionKeys,
+    3000,
+    2000,
+  );
+
+test("run correlation accepts the signed pinned run with exactly the executed late-cutover cases", () => {
+  assert.equal(correlateRun(), "correlated");
+  assert.equal(
+    correlateRun(signedCompletion(), {
+      ...runResult,
+      cases: [...runResult.cases].reverse(),
+    }),
+    "correlated",
+  );
+});
+
+test("run correlation rejects well-signed changes to the pinned run context", async (t) => {
+  for (const [field, value] of Object.entries({
+    runId: "other-run",
+    runnerId: "other-runner",
+    runnerDigest: differentDigest,
+    challengeCommitment: differentDigest,
+    publicIngressDigest: differentDigest,
+    manifestDigest: differentDigest,
+    testPlanVersion: "other-plan",
+    fixtureDigest: differentDigest,
+    entrywayDigest: differentDigest,
+    credentialRefsDigest: differentDigest,
+    imageDigest: differentDigest,
+    incarnation: "other-process",
+    deadline: 2301,
+  })) {
+    await t.test(field, () => {
+      assert.throws(() => correlateRun(signedCompletion({ [field]: value })), {
+        code: "ControllerIdentityMismatch",
+      });
+    });
+  }
+  await t.test("signature from an unconfigured key", () => {
+    const other = generateKeyPairSync("ed25519");
+    assert.throws(() => correlateRun(signedCompletion({}, other.privateKey)), {
+      code: "ControllerIdentityMismatch",
+    });
+  });
+});
+
+test("run correlation checks the runner report headers separately from its signed digest", async (t) => {
+  for (const [field, value] of Object.entries({
+    runId: "other-run",
+    runnerId: "other-runner",
+    challengeCommitment: differentDigest,
+    testPlanVersion: "other-plan",
+  })) {
+    await t.test(field, () => {
+      const result = { ...runResult, [field]: value };
+      const raw = signedCompletion({
+        resultDigest: controllerQualificationResultDigest(
+          result,
+          executedCases,
+        ),
+      });
+      assert.throws(() => correlateRun(raw, result), {
+        code: "ControllerIdentityMismatch",
+      });
+    });
+  }
+  await t.test("artifact digest changed after signing", () => {
+    const result = {
+      ...runResult,
+      cases: runResult.cases.map((item) => ({
+        ...item,
+        artifactDigest: differentDigest,
+      })),
+    };
+    assert.throws(() => correlateRun(signedCompletion(), result), {
+      code: "ControllerIdentityMismatch",
+    });
+  });
+});
+
+test("run correlation enforces the pinned start window and the signed finish order and deadline", async (t) => {
+  assert.equal(
+    correlateRun(signedCompletion({ startedAt: 2299, finishedAt: 2299 })),
+    "correlated",
+  );
+  for (const [name, changes] of Object.entries({
+    "start before the supplied window": { startedAt: 1799 },
+    "finish before start": { finishedAt: 1799 },
+    "start at the deadline": { startedAt: 2300, finishedAt: 2300 },
+    "finish at the deadline": { finishedAt: 2300 },
+    "finish after the deadline": { finishedAt: 2301 },
+  })) {
+    await t.test(name, () => {
+      assert.throws(() => correlateRun(signedCompletion(changes)), {
+        code: "ControllerExpired",
+      });
+    });
+  }
+  await t.test("malformed or empty expected window", () => {
+    for (const earliestStartedAt of [NaN, -1, 1800.5, 2300]) {
+      assert.throws(
+        () =>
+          correlateRun(signedCompletion(), runResult, {
+            ...runExpectation,
+            earliestStartedAt,
+          }),
+        { code: "ControllerInvalidResponse" },
+      );
+    }
+  });
+});
+
+test("run correlation preserves the canonical exact executed-case policy", async (t) => {
+  const [migration, destinationMigration, signup] = runResult.cases;
+  for (const [name, cases] of Object.entries({
+    "duplicate case": [migration, migration, signup],
+    "missing case": [migration, destinationMigration],
+    "extra case": [
+      migration,
+      destinationMigration,
+      signup,
+      { ...signup, caseId: "other" },
+    ],
+    "unexpected case at the correct list length": [
+      migration,
+      destinationMigration,
+      { ...signup, caseId: "other" },
+    ],
+    "skipped required case": [
+      migration,
+      destinationMigration,
+      { ...signup, status: "skipped" },
+    ],
+    "wrong count": [migration, destinationMigration, { ...signup, count: 2 }],
+    "intentionally skipped duplicate destination signup included": [
+      migration,
+      destinationMigration,
+      signup,
+      {
+        ...signup,
+        project: "cutover-at-destination",
+        status: "skipped",
+        count: 0,
+      },
+    ],
+  })) {
+    await t.test(name, () => {
+      assert.throws(
+        () => correlateRun(signedCompletion(), { ...runResult, cases }),
+        {
+          code: "ControllerInvalidResponse",
+        },
+      );
+    });
+  }
+});
+
+const qualificationScope = {
+  revision: 1,
+  requestKey: "qualification-request",
+  method: "com.atproto.server.createAccount",
+  intentDigest: digest,
+  purpose: "staged-qualification",
+  attemptId: "qualification-attempt-a",
+  manifestDigest: digest,
+  deployment: qualificationDeployment(statement),
+};
+const secondScope = {
+  ...qualificationScope,
+  attemptId: "qualification-attempt-b",
+  requestKey: "second-qualification-request",
+  intentDigest: differentDigest,
+};
+const writeKey = { hostId: "host", attemptId: "qualification-attempt-a" };
+const secondWriteKey = { ...writeKey, attemptId: "qualification-attempt-b" };
+const completedOutcome = (scope = qualificationScope) => ({
+  scope: structuredClone(scope),
+  state: "completed",
+  resultDigest: digest,
+});
+const assertWriteCorrelation = (key, associations, outcomes, expected) =>
+  assert.equal(
+    controllerQualificationWriteOutcomeCorrelates(key, associations, outcomes),
+    expected,
+  );
+
+test("per-write correlation isolates two attempts on the same host, revision and incarnation", () => {
+  const associations = [qualificationScope, secondScope];
+  const first = completedOutcome();
+  const second = completedOutcome(secondScope);
+  const swapped = completedOutcome({
+    ...qualificationScope,
+    attemptId: secondScope.attemptId,
+  });
+  assert.equal(correlateRun(), "correlated");
+  assertWriteCorrelation(writeKey, associations, [first], true);
+  assertWriteCorrelation(secondWriteKey, associations, [first], false);
+  assertWriteCorrelation(writeKey, associations, [second], false);
+  assertWriteCorrelation(secondWriteKey, associations, [second], true);
+  assertWriteCorrelation(secondWriteKey, [qualificationScope], [second], false);
+  assertWriteCorrelation(secondWriteKey, associations, [swapped], false);
+  assertWriteCorrelation(writeKey, associations, [], false);
+  assertWriteCorrelation(secondWriteKey, associations, [first, second], true);
+});
+
+test("per-write correlation requires both the host and qualification attempt ID", () => {
+  const otherHostScope = {
+    ...qualificationScope,
+    deployment: { ...qualificationScope.deployment, hostId: "other-host" },
+  };
+  const otherHostKey = { ...writeKey, hostId: "other-host" };
+  const first = completedOutcome();
+  const other = completedOutcome(otherHostScope);
+  const associations = [qualificationScope, otherHostScope];
+  assertWriteCorrelation(writeKey, associations, [other], false);
+  assertWriteCorrelation(otherHostKey, [qualificationScope], [other], false);
+  assertWriteCorrelation(writeKey, associations, [other, first], true);
+  assertWriteCorrelation(otherHostKey, associations, [other, first], true);
+});
+
+test("per-write correlation compares the full associated qualification scope", async (t) => {
+  for (const [field, value] of Object.entries({
+    requestKey: "other-request",
+    method: "com.atproto.repo.uploadBlob",
+    intentDigest: differentDigest,
+    purpose: "staged-arrival",
+    manifestDigest: differentDigest,
+    revision: 2,
+  })) {
+    await t.test(field, () => {
+      const outcome = completedOutcome({
+        ...qualificationScope,
+        [field]: value,
+      });
+      assertWriteCorrelation(writeKey, [qualificationScope], [outcome], false);
+    });
+  }
+  for (const [field, value] of Object.entries({
+    version: 2,
+    issuer: "other-controller",
+    audience: "other-fleet",
+    controllerEpoch: "other-epoch",
+    deploymentId: "other-deployment",
+    revision: 2,
+    serviceDid: "did:web:other.example",
+    publicEndpoint: "https://other.example/",
+    routeId: "other-route",
+    generation: 4,
+    imageDigest: differentDigest,
+    configDigest: differentDigest,
+    launcherDigest: differentDigest,
+    incarnation: "other-process",
+  })) {
+    await t.test(`deployment ${field}`, () => {
+      const scope = {
+        ...qualificationScope,
+        deployment: { ...qualificationScope.deployment, [field]: value },
+      };
+      assertWriteCorrelation(
+        writeKey,
+        [qualificationScope],
+        [completedOutcome(scope)],
+        false,
+      );
+    });
+  }
+});
+
+test("per-write correlation refuses missing, malformed or ambiguous associations", async (t) => {
+  const malformedScope = { ...qualificationScope, requestKey: undefined };
+  const inconsistentRevision = { ...qualificationScope, revision: 2 };
+  for (const [name, [associations, outcome]] of Object.entries({
+    "missing association": [[], completedOutcome()],
+    "ambiguous associations": [
+      [qualificationScope, qualificationScope],
+      completedOutcome(),
+    ],
+    "malformed same-key association": [
+      [qualificationScope, malformedScope],
+      completedOutcome(),
+    ],
+    "inconsistent associated revision": [
+      [inconsistentRevision],
+      completedOutcome(inconsistentRevision),
+    ],
+  })) {
+    await t.test(name, () => {
+      assertWriteCorrelation(writeKey, associations, [outcome], false);
+    });
+  }
+});
+
+test("per-write correlation refuses missing, unknown or ambiguous outcomes", async (t) => {
+  const first = completedOutcome();
+  const { resultDigest: _resultDigest, ...missingDigest } = first;
+  const pending = { ...missingDigest, state: "pending" };
+  for (const [name, outcomes] of Object.entries({
+    "missing outcome": [],
+    "unknown outcome state": [{ ...first, state: "unknown" }],
+    "pending outcome": [pending],
+    "uncertain outcome": [{ ...missingDigest, state: "uncertain" }],
+    "completed outcome without a digest": [missingDigest],
+    "ambiguous outcomes": [first, first],
+    "conflicting same-key outcome": [first, pending],
+    "unexpected outcome field": [{ ...first, authenticated: true }],
+    "unexpected scope field": [
+      completedOutcome({ ...qualificationScope, extra: true }),
+    ],
+  })) {
+    await t.test(name, () => {
+      assertWriteCorrelation(writeKey, [qualificationScope], outcomes, false);
+    });
+  }
 });
