@@ -177,6 +177,7 @@ try {
                       : command === "policy" || command === "policy-status"
                         ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/policy`
                         : "/admin/pds-registry/hosts";
+  const username = command === "qualify" ? "qualification" : "admin";
   const response = await fetch(new URL(path, base), {
     method: [
       "stage",
@@ -193,7 +194,7 @@ try {
       ? "POST"
       : "GET",
     headers: {
-      authorization: `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`,
+      authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`,
       ...(body === undefined ? {} : { "content-type": "application/json" }),
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),

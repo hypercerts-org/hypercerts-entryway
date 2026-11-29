@@ -33,6 +33,7 @@ export function createRegistryBootstrap({
   registryKeyring,
   registryTargets,
   describeQualificationCandidate,
+  authorizeQualificationHost,
   healthContacts,
   workerId,
 }) {
@@ -134,6 +135,7 @@ export function createRegistryBootstrap({
     registry,
     enrollment,
     qualification,
+    authorizeQualificationHost,
     health,
     incidents,
     phase,
@@ -170,6 +172,7 @@ export function createRegistryBootstrap({
     checks,
     enrollment,
     qualification,
+    authorizeQualificationHost,
     health,
     incidents,
     placement,

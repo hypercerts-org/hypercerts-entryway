@@ -23,6 +23,7 @@ export function mountPdsRegistryRoutes({
   outboundCheck,
   enrollment,
   qualification,
+  authorizeQualificationHost,
   health,
   incidents,
   phase,
@@ -105,7 +106,7 @@ export function mountPdsRegistryRoutes({
       config,
       registry,
       qualification,
-      admin,
+      authorizeQualificationHost,
     });
   if (phase) {
     app.get(

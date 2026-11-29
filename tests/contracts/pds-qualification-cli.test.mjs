@@ -10,6 +10,7 @@ const script = fileURLToPath(
   new URL("../../scripts/pds-registry.mjs", import.meta.url),
 );
 const grant = `ewq_${"A".repeat(43)}`;
+const operator = `ewqo_${"a".repeat(64)}`;
 const request = {
   requestKey: "request-cli-fixture",
   revision: 3,
@@ -24,6 +25,7 @@ const mockFetch = `data:text/javascript,${encodeURIComponent(`
     assert.equal(String(url), "https://entryway.example/admin/pds-registry/hosts/candidate/qualification");
     assert.equal(options.method, "POST");
     assert.equal(options.redirect, "error");
+    assert.equal(options.headers.authorization, ${JSON.stringify(`Basic ${Buffer.from(`qualification:${operator}`).toString("base64")}`)});
     assert.deepEqual(JSON.parse(options.body), ${JSON.stringify(request)});
     const pending = process.env.CLI_FIXTURE_STATE === "possibly-dispatched";
     return Response.json({ scope: { ...JSON.parse(options.body), purpose: "staged-qualification", attemptId: ${JSON.stringify(attemptId)}, deployment: { hostId: "candidate" } }, state: pending ? "possibly-dispatched" : "issued", expiresAt: ${expiresAt}, ...(pending ? {} : { grant: ${JSON.stringify(grant)} }) });
@@ -33,10 +35,10 @@ const mockFetch = `data:text/javascript,${encodeURIComponent(`
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), "pds-qualify-cli-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const adminFile = join(directory, "admin");
+  const authFile = join(directory, "qualification-operator");
   const requestFile = join(directory, "request");
   const grantFile = join(directory, "grant");
-  await writeFile(adminFile, "fixture-admin", { mode: 0o600 });
+  await writeFile(authFile, operator, { mode: 0o600 });
   await writeFile(requestFile, JSON.stringify(request), { mode: 0o600 });
   return {
     grantFile,
@@ -53,7 +55,7 @@ async function fixture(t) {
           "--host",
           "candidate",
           "--auth-file",
-          adminFile,
+          authFile,
           "--request-file",
           requestFile,
           "--grant-file",

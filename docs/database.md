@@ -168,9 +168,10 @@ global administrator authority.
 Entryway can issue one short-lived test-write grant for a current, disabled,
 unassociated revision that claims staged migration support. This operation does
 not associate a host, qualify its deployment, change its mode, or enable placement.
-It is absent unless `PDS_QUALIFICATION_CONTROLLER_FILE` is configured in registry
-mode on all Entryway nodes. Use only a production controller that owns the PDS
-route; the sandbox controller is not deployment evidence.
+Issuance is absent unless `PDS_QUALIFICATION_CONTROLLER_FILE` and
+`PDS_QUALIFICATION_OPERATORS_FILE` are configured in registry mode on all Entryway
+nodes. Use only a production controller that owns the PDS route; the sandbox
+controller is not deployment evidence.
 
 The file must be owner-private JSON containing `endpoint` (HTTPS origin),
 `dialAddress` (fixed IP), `ca`, `clientCertificate`, `clientPrivateKey` (PEM),
@@ -181,15 +182,26 @@ Ed25519 public PEM keys), `timeoutMs` (100–10,000), and `hosts` (entries with
 response against a one-time shared challenge. Trusted host/deployment mappings,
 CA, and keys are operator configuration, not values supplied by the test requester.
 
+`PDS_QUALIFICATION_OPERATORS_FILE` is owner-private JSON mapping host IDs to the
+lowercase SHA-256 hex digests of their qualification operator passwords. For each
+host, generate a distinct `ewqo_` password followed by 64 lowercase hexadecimal
+characters from 32 cryptographically random bytes. Hash the complete password,
+including `ewqo_`, without a trailing newline. Do not reuse a global admin,
+PDS admin, callback or other credential. Distribute each password only to the
+operator of that host. Change the digest or remove the host entry on all nodes
+and restart them to rotate or revoke issuance. Unset the file setting on all
+nodes to revoke the last operator. Neither action revokes issued grants.
+
 In the browser, open `/admin/pds-registry/hosts/<hostId>/qualification` on the
-Entryway origin and authenticate as an administrator. Select the exact test
-method and provide the `sha256:` intent digest supplied by the controller for
-that write. The result is a sensitive download. Use a private download directory
-and pass the grant only to the controller. The unattended command uses the same operation:
+Entryway origin and authenticate with username `qualification` and that host's
+operator password. Select the exact test method and provide the `sha256:` intent
+digest supplied by the controller for that write. The result is a sensitive
+download. Use a private download directory and pass the grant only to the
+controller. The unattended command uses the same operation and host password:
 
 ```sh
 node scripts/pds-registry.mjs qualify --url https://entryway.example.org --host pds-new \
-  --auth-file /secure/admin --request-file /secure/qualification.json --grant-file /secure/attempt.json
+  --auth-file /secure/pds-new-qualification --request-file /secure/qualification.json --grant-file /secure/attempt.json
 ```
 
 The protected request JSON contains `revision`, `requestKey`, `method` and

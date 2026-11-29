@@ -7,6 +7,7 @@ import { createMailFeature } from "./mail/create-mail.js";
 import { createMailOutbox } from "./database/drizzle/mail-outbox.js";
 import { createSmtpMailTransport } from "./mail/smtp.js";
 import { createLifecycle } from "./http/lifecycle.js";
+import { loadQualificationOperatorAuthorization } from "./features/pds-registry/qualification-operator.js";
 import { loadPdsQualificationController } from "./pds/qualification-controller-config.js";
 import { createControllerChallenges } from "./database/drizzle/controller-challenges.js";
 import { loadPdsRegistryVerifier } from "./pds/registry-targets.mjs";
@@ -20,7 +21,8 @@ const db = await openDatabase(config.database, config.authorityMode);
 let registryKeyring,
   registryTargets,
   healthContacts,
-  describeQualificationCandidate;
+  describeQualificationCandidate,
+  authorizeQualificationHost;
 try {
   ({ keyring: registryKeyring } = await bootstrapPdsRegistryKeyring(
     db,
@@ -44,6 +46,15 @@ try {
       challenges.consume,
     );
   }
+  const qualificationOperators = process.env.PDS_QUALIFICATION_OPERATORS_FILE;
+  if (qualificationOperators !== undefined) {
+    if (!describeQualificationCandidate)
+      throw new Error("InvalidPdsQualificationOperatorsConfiguration");
+    authorizeQualificationHost = await loadQualificationOperatorAuthorization(
+      qualificationOperators,
+      config.adminPassword,
+    );
+  }
 } catch (error) {
   await db.close();
   throw error;
@@ -61,6 +72,7 @@ if (config.authorityMode === "registry-bootstrap") {
     registryKeyring,
     registryTargets,
     describeQualificationCandidate,
+    authorizeQualificationHost,
     healthContacts,
     workerId: lifecycle.instanceId,
   });

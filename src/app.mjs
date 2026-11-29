@@ -260,6 +260,7 @@ export async function createApp({
       createPdsRegistry(db, registryKeyring, () => pdsPublicTrust(config)),
     enrollment: registryRuntime?.enrollment,
     qualification: registryRuntime?.qualification,
+    authorizeQualificationHost: registryRuntime?.authorizeQualificationHost,
     health: registryRuntime?.health,
     incidents: registryRuntime?.incidents,
     phase: registryRuntime?.phase,

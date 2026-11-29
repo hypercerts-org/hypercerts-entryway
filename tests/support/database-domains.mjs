@@ -43,6 +43,7 @@ export const databaseDomains = {
     "authority-mode",
     "controller-challenges",
     "pds-qualification",
+    "pds-qualification-routes",
     "pds-registry",
     "pds-registry-enrollment",
     "pds-health",

@@ -25,16 +25,24 @@ export function mountPdsQualificationRoutes({
   config,
   registry,
   qualification,
-  admin,
+  authorizeQualificationHost,
 }) {
   const origin = new URL(config.issuer).origin;
-  const handle = (requireAdmin, handler) => async (req, res, next) => {
+  const handle = (requiresHostOperator, handler) => async (req, res, next) => {
     res.set("Cache-Control", "no-store");
     try {
-      if (requireAdmin) await admin(req, undefined, true);
+      if (
+        requiresHostOperator &&
+        !authorizeQualificationHost(req.get("authorization"), req.params.hostId)
+      )
+        throw new HttpError(
+          401,
+          "AuthRequired",
+          "Qualification operator credentials required for this host",
+        );
       await handler(req, res);
     } catch (error) {
-      if (requireAdmin && error.status === 401 && req.method === "GET")
+      if (requiresHostOperator && error.status === 401 && req.method === "GET")
         res.set(
           "WWW-Authenticate",
           'Basic realm="PDS registry qualification", charset="UTF-8"',
@@ -68,6 +76,16 @@ export function mountPdsQualificationRoutes({
       return next(error);
     }
   };
+
+  app.post(
+    consumePath,
+    handle(false, async (req, res) => {
+      if (!req.is("application/json")) throw invalid();
+      const grant = schemeCredential(req.get("authorization"), "Bearer");
+      res.json(await qualification.consume(req.body, grant));
+    }),
+  );
+  if (!authorizeQualificationHost) return;
 
   app.get(
     issuePath,
@@ -120,14 +138,6 @@ export function mountPdsQualificationRoutes({
       const attempt = await qualification.request(req.params.hostId, body);
       if (fromForm) res.attachment("pds-qualification-attempt.json");
       res.json(attempt);
-    }),
-  );
-  app.post(
-    consumePath,
-    handle(false, async (req, res) => {
-      if (!req.is("application/json")) throw invalid();
-      const grant = schemeCredential(req.get("authorization"), "Bearer");
-      res.json(await qualification.consume(req.body, grant));
     }),
   );
 }
