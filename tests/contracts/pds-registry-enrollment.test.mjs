@@ -113,6 +113,79 @@ test("invalid staged identities cannot block enrollment of an unrelated host", a
   await guard(db, unrelated);
 });
 
+test("attestation and association refuse a staged stock host with no outbound receipt", async (t) => {
+  const { randomBytes, randomUUID } = await import("node:crypto");
+  const { parsePdsRegistryKeyring } =
+    await import("../../dist/src/database/pds-registry-crypto.js");
+  const { createPdsOutboundCheckStore } =
+    await import("../../dist/src/database/drizzle/pds-registry-checks.js");
+  const { createPdsEnrollment } =
+    await import("../../dist/src/database/drizzle/pds-registry-enrollment.js");
+  const db = await fixture(t);
+  const keys = parsePdsRegistryKeyring({
+    activeKeyId: "key",
+    keys: { key: randomBytes(32).toString("base64") },
+  });
+  const trust = {
+    issuer: "https://entryway.example",
+    serviceDid: "did:web:entryway.example",
+    jwtPublicKeyHex: "key",
+    plcRotationKeyDid: "did:key:fixture",
+  };
+  const registry = createPdsRegistry(db, keys, () => trust);
+  const checks = createPdsOutboundCheckStore(
+    db,
+    () => trust,
+    () => "policy",
+  );
+  const enrollment = createPdsEnrollment(db, registry, checks);
+  const { hostId, revision } = await registry.stageHostWithCredentials(
+    {
+      host: host("first", "did:web:first.example", "https://first.example"),
+      credentials: {
+        outboundPassword: randomBytes(32).toString("base64url"),
+        inboundToken: randomBytes(32).toString("base64url"),
+      },
+    },
+    0,
+    "stage",
+  );
+  const staged = await registry.readHost(hostId);
+  assert.equal(staged.stagedRevision, revision);
+  assert.equal(staged.lifecycle, "disabled");
+  assert.equal(staged.association, "unassociated");
+  assert.equal(staged.activeRevision, null);
+  assert.ok(await registry.readManifest(hostId, revision));
+  assert.deepEqual(await checks.status(hostId), { pending: false, last: null });
+
+  await assert.rejects(
+    enrollment.attest(hostId, {
+      revision,
+      receiptId: randomUUID(),
+      idempotencyKey: "attest",
+      emptyStock: true,
+      manifestApplied: true,
+      callbackCredentialApplied: true,
+      restartedBeforeCheck: true,
+    }),
+    /PdsEnrollmentConflict/,
+  );
+  await assert.rejects(
+    enrollment.associate(hostId, {
+      revision,
+      attestationId: randomUUID(),
+      idempotencyKey: "associate",
+    }),
+    /PdsEnrollmentConflict/,
+  );
+
+  assert.deepEqual(await registry.readHost(hostId), staged);
+  assert.equal(await enrollment.status(hostId), null);
+  assert.deepEqual(await db.read("pds_host_checks"), []);
+  assert.deepEqual(await db.read("pds_host_enrollment_events"), []);
+  assert.deepEqual(await db.read("pds_host_lifecycle_events"), []);
+});
+
 test("attestation and association consume exact fresh receipt once and preserve idempotent retries", async (t) => {
   const { randomBytes } = await import("node:crypto");
   const { parsePdsRegistryKeyring } =
