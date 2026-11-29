@@ -2,6 +2,7 @@ import { isValidDid } from "@atproto/syntax";
 import { HttpError } from "../../http/http-error.mjs";
 import { equalSecret } from "../../secret-equality.js";
 import { pdsPublicTrust } from "./trust.mjs";
+import { mountPdsQualificationRoutes } from "./qualification-routes.mjs";
 
 const record = (value, keys) =>
   value !== null &&
@@ -21,6 +22,7 @@ export function mountPdsRegistryRoutes({
   checks,
   outboundCheck,
   enrollment,
+  qualification,
   health,
   incidents,
   phase,
@@ -97,6 +99,14 @@ export function mountPdsRegistryRoutes({
       return next(error);
     }
   };
+  if (qualification)
+    mountPdsQualificationRoutes({
+      app,
+      config,
+      registry,
+      qualification,
+      admin,
+    });
   if (phase) {
     app.get(
       "/admin/pds-registry/phase",

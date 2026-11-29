@@ -163,6 +163,56 @@ revision, use the current revision and a new request ID. Store these IDs with
 the operator's deployment records. The staged credential has no callback or
 global administrator authority.
 
+### Authorizing a staged qualification write
+
+Entryway can issue one short-lived test-write grant for a current, disabled,
+unassociated revision that claims staged migration support. This operation does
+not associate a host, qualify its deployment, change its mode, or enable placement.
+It is absent unless `PDS_QUALIFICATION_CONTROLLER_FILE` is configured in registry
+mode on all Entryway nodes. Use only a production controller that owns the PDS
+route; the sandbox controller is not deployment evidence.
+
+The file must be owner-private JSON containing `endpoint` (HTTPS origin),
+`dialAddress` (fixed IP), `ca`, `clientCertificate`, `clientPrivateKey` (PEM),
+`issuer`, `authorityId`, `callerId`, `signingKeys` (controller key IDs mapped to
+Ed25519 public PEM keys), `timeoutMs` (100–10,000), and `hosts` (entries with
+`hostId`, `deploymentId` and `controllerEpoch`). Entryway uses the fixed
+`POST /v1/bindings/describe` mTLS control-plane contract and verifies a signed
+response against a one-time shared challenge. Trusted host/deployment mappings,
+CA, and keys are operator configuration, not values supplied by the test requester.
+
+In the browser, open `/admin/pds-registry/hosts/<hostId>/qualification` on the
+Entryway origin and authenticate as an administrator. Select the exact test
+method and provide the `sha256:` intent digest supplied by the controller for
+that write. The result is a sensitive download. Use a private download directory
+and pass the grant only to the controller. The unattended command uses the same operation:
+
+```sh
+node scripts/pds-registry.mjs qualify --url https://entryway.example.org --host pds-new \
+  --auth-file /secure/admin --request-file /secure/qualification.json --grant-file /secure/attempt.json
+```
+
+The protected request JSON contains `revision`, `requestKey`, `method` and
+`intentDigest`. The CLI creates a new mode-0600 grant file and prints the attempt
+ID and status, not the grant. An exact repeat returns status only, exits nonzero
+in the CLI, and cannot recover a lost grant. An unused expired grant requires a
+new explicit authorization. Grants expire no later than the original binding
+statement (at most 30 seconds); do not copy them to a report or log.
+
+Only the scoped bearer is accepted by `POST /admin/pds-registry/qualification/consume`,
+with the issued `scope` as its JSON body. The controller must match the actual
+method, intent and live route before using it. Entryway checks the current
+candidate and a fresh signed binding matching the saved route, generation,
+configuration, image, launcher and process incarnation. It records the attempt
+as `possibly-dispatched` before returning permission, even if the response is
+lost. Neither expiry nor a different request key can clear that obligation or
+reauthorize the same host/method/intent. Do not automatically retry that write.
+No Entryway grant bypasses the controller's deployment-route admission.
+
+The route-owning verifier, import of positive deployment-bound completion,
+reconciliation of uncertain writes and mode promotion remain separate gates.
+Qualification grants alone are not evidence for any of them.
+
 Schemas are fresh, explicit dialect assets in `src/database/schema/`. Startup
 serializes initialization, stores the schema asset hash in `schema_identity`, and
 rejects a mismatched identity. Better Auth never runs separate schema mutations.

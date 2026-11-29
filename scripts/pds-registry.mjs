@@ -44,6 +44,7 @@ function argumentsFor(argv) {
       "attest",
       "associate",
       "reauthorize",
+      "qualify",
       "revoke-callback",
     ].includes(command) ||
     rest.length % 2
@@ -57,6 +58,7 @@ function argumentsFor(argv) {
         "--url",
         "--auth-file",
         "--request-file",
+        "--grant-file",
         "--host",
         "--revision",
         "--expected-generation",
@@ -76,17 +78,20 @@ function argumentsFor(argv) {
     "attest",
     "associate",
     "reauthorize",
+    "qualify",
     "revoke-callback",
     "lifecycle",
   ].includes(command);
   if (
     !options["--url"] ||
     !options["--auth-file"] ||
+    (command === "qualify") !== Boolean(options["--grant-file"]) ||
     [
       "stage",
       "attest",
       "associate",
       "reauthorize",
+      "qualify",
       "activate",
       "lifecycle",
     ].includes(command) !== Boolean(options["--request-file"]) ||
@@ -132,6 +137,7 @@ try {
     "attest",
     "associate",
     "reauthorize",
+    "qualify",
     "activate",
     "lifecycle",
   ].includes(command)
@@ -152,23 +158,25 @@ try {
       ? "/admin/pds-registry/phase"
       : command === "activate"
         ? "/admin/pds-registry/activate"
-        : command === "lifecycle"
-          ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/lifecycle`
-          : command === "status"
-            ? "/admin/pds-registry/status"
-            : command === "trust"
-              ? "/admin/pds-registry/trust"
-              : command === "revoke-callback"
-                ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/callback/revoke`
-                : ["show", "attest", "associate", "reauthorize"].includes(
-                      command,
-                    )
-                  ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}${command === "show" ? "" : `/${command}`}`
-                  : command === "check"
-                    ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/check`
-                    : command === "policy" || command === "policy-status"
-                      ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/policy`
-                      : "/admin/pds-registry/hosts";
+        : command === "qualify"
+          ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/qualification`
+          : command === "lifecycle"
+            ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/lifecycle`
+            : command === "status"
+              ? "/admin/pds-registry/status"
+              : command === "trust"
+                ? "/admin/pds-registry/trust"
+                : command === "revoke-callback"
+                  ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/callback/revoke`
+                  : ["show", "attest", "associate", "reauthorize"].includes(
+                        command,
+                      )
+                    ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}${command === "show" ? "" : `/${command}`}`
+                    : command === "check"
+                      ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/check`
+                      : command === "policy" || command === "policy-status"
+                        ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/policy`
+                        : "/admin/pds-registry/hosts";
   const response = await fetch(new URL(path, base), {
     method: [
       "stage",
@@ -179,6 +187,7 @@ try {
       "attest",
       "associate",
       "reauthorize",
+      "qualify",
       "revoke-callback",
     ].includes(command)
       ? "POST"
@@ -189,14 +198,55 @@ try {
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     redirect: "error",
-    signal: AbortSignal.timeout(command === "check" ? 35_000 : 10_000),
+    signal: AbortSignal.timeout(
+      command === "check" ? 35_000 : command === "qualify" ? 12_000 : 10_000,
+    ),
   });
   if (!response.ok) {
     console.error(`Registry request failed (${response.status})`);
     process.exitCode = 1;
   } else {
     const result = await response.json();
-    if (command === "phase" || command === "activate") {
+    if (command === "qualify") {
+      const { scope, state, expiresAt, grant } = result;
+      if (
+        scope?.deployment?.hostId !== options["--host"] ||
+        scope.revision !== body.revision ||
+        scope.requestKey !== body.requestKey ||
+        scope.method !== body.method ||
+        scope.intentDigest !== body.intentDigest ||
+        scope.purpose !== "staged-qualification" ||
+        !/^[0-9a-f-]{36}$/.test(scope.attemptId ?? "") ||
+        !Number.isSafeInteger(expiresAt) ||
+        !["issued", "expired", "possibly-dispatched"].includes(state) ||
+        (grant !== undefined &&
+          (state !== "issued" ||
+            typeof grant !== "string" ||
+            !/^ewq_[A-Za-z0-9_-]{43}$/.test(grant)))
+      )
+        throw Error("UnexpectedQualificationResult");
+      if (grant !== undefined) {
+        const file = await open(
+          options["--grant-file"],
+          constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
+          0o600,
+        );
+        try {
+          await file.writeFile(JSON.stringify({ scope, expiresAt, grant }));
+        } finally {
+          await file.close();
+        }
+      }
+      console.log(
+        JSON.stringify({
+          attemptId: scope.attemptId,
+          state,
+          expiresAt,
+          grantSaved: grant !== undefined,
+        }),
+      );
+      if (grant === undefined) process.exitCode = 1;
+    } else if (command === "phase" || command === "activate") {
       if (
         !["bootstrap", "registry-serving"].includes(result.phase) ||
         !Number.isSafeInteger(result.generation)

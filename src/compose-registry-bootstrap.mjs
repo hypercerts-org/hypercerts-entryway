@@ -15,6 +15,8 @@ import { createPdsPlacement } from "./database/drizzle/pds-placement.js";
 import { createPdsLifecycle } from "./database/drizzle/pds-lifecycle.js";
 import { createAuthorityPhase } from "./database/drizzle/authority-phase.js";
 import { snapshotPdsRegistryVerifier } from "./pds/registry-targets.mjs";
+import { createPdsQualificationStore } from "./database/drizzle/pds-qualification.js";
+import { createPdsQualification } from "./features/pds-registry/qualification.js";
 import { createPdsEnrollment } from "./database/drizzle/pds-registry-enrollment.js";
 import { createPdsRegistry } from "./database/drizzle/pds-registry.js";
 import { createPdsOutboundCheckStore } from "./database/drizzle/pds-registry-checks.js";
@@ -30,6 +32,7 @@ export function createRegistryBootstrap({
   lifecycle,
   registryKeyring,
   registryTargets,
+  describeQualificationCandidate,
   healthContacts,
   workerId,
 }) {
@@ -75,6 +78,12 @@ export function createRegistryBootstrap({
     (revision) => registryTargets?.policyFor(revision),
   );
   const enrollment = createPdsEnrollment(db, registry, checks);
+  const qualification =
+    describeQualificationCandidate &&
+    createPdsQualification(
+      createPdsQualificationStore(db, registry, () => pdsPublicTrust(config)),
+      describeQualificationCandidate,
+    );
   const placement = createPdsPlacement(
     db,
     () => pdsPublicTrust(config),
@@ -124,6 +133,7 @@ export function createRegistryBootstrap({
     keyring: registryKeyring,
     registry,
     enrollment,
+    qualification,
     health,
     incidents,
     phase,
@@ -159,6 +169,7 @@ export function createRegistryBootstrap({
     registry,
     checks,
     enrollment,
+    qualification,
     health,
     incidents,
     placement,
