@@ -50,6 +50,14 @@ export function mountPdsRegistryRoutes({
             "Associated PDS hosts cannot be restaged",
           ),
         );
+      if (error.message === "PdsQualificationConflict")
+        return next(
+          new HttpError(
+            409,
+            "OperationConflict",
+            "A consumed qualification write for this host is still unresolved",
+          ),
+        );
       if (error.message === "PdsEnrollmentReferencesUnmapped")
         return next(
           new HttpError(

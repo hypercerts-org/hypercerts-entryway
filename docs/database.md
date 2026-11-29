@@ -221,6 +221,24 @@ lost. Neither expiry nor a different request key can clear that obligation or
 reauthorize the same host/method/intent. Do not automatically retry that write.
 No Entryway grant bypasses the controller's deployment-route admission.
 
+After Entryway records a consumed grant, operators cannot restage the host
+(including as stock), associate or reauthorize it as stock, enable it, or retire
+it. Registry commands that encounter this obligation return `409 OperationConflict`.
+Expiry, an outbound stock check, and confirmation by either operator cannot clear
+it. Do not use a configuration change, restart, or a new request ID to get past it.
+The host's revisions, credentials and attempt record are retained, and read-only
+lookups and exact retries remain available. Draining an already enabled host is
+not blocked. A blocked host does not count toward registry activation, but a
+separate trusted stock host can still be enrolled, used to activate the registry,
+and enabled.
+
+Before a grant is consumed, the global administrator can restage an unassociated
+host using the current revision and a new request ID. The old attempt is kept for
+lookup but its grant can no longer be consumed, even if the controller already
+started checking it. To authorize another test write, use the current revision
+and a new explicit qualification approval. An unexpired offer for the same
+host, method and intent still requires waiting for its original expiry.
+
 The route-owning verifier, import of positive deployment-bound completion,
 reconciliation of uncertain writes and mode promotion remain separate gates.
 Qualification grants alone are not evidence for any of them.
