@@ -166,6 +166,10 @@ export const controllerQualificationResultSchema = z.strictObject({
   testPlanVersion: id,
   cases: z.array(controllerQualificationCaseSchema).min(1).max(128),
 });
+type RequiredQualificationCase = Pick<
+  z.infer<typeof controllerQualificationCaseSchema>,
+  "project" | "caseId" | "count"
+>;
 /** A signature proves the controller's statement only; durable import and live route checks remain mandatory. */
 export const controllerQualificationCompletionSchema = controllerBindingSchema
   .pick({
@@ -265,10 +269,7 @@ export function controllerQualificationCompletionBytes(
 /** Validate the controller-pinned required cases before hashing a runner result. */
 export function controllerQualificationResultDigest(
   value: unknown,
-  required: readonly Pick<
-    z.infer<typeof controllerQualificationCaseSchema>,
-    "project" | "caseId" | "count"
-  >[],
+  required: readonly RequiredQualificationCase[],
 ): string {
   const result = controllerQualificationResultSchema.safeParse(value);
   const requiredCase = controllerQualificationCaseSchema.pick({
@@ -578,6 +579,74 @@ export class ControllerBindingVerifier {
     )
       throw new ControllerContractError("ControllerExpired");
     return binding;
+  }
+
+  /** Control-plane evidence only: not a route lease, durable import or admission. */
+  async verifyQualification(
+    rawBinding: string,
+    expectedBinding: ControllerBindingExpectation,
+    qualification: {
+      rawCompletion: string;
+      expectedCompletion: Omit<
+        ControllerQualificationExpectation,
+        "resultDigest"
+      >;
+      runnerResult: unknown;
+      requiredCases: readonly RequiredQualificationCase[];
+      maximumAgeMs: number;
+    },
+    clock: () => number,
+  ): Promise<ControllerQualificationCompletion> {
+    const binding = await this.verify(rawBinding, expectedBinding, clock);
+    const { expectedCompletion, runnerResult, requiredCases, maximumAgeMs } =
+      qualification;
+    const result = controllerQualificationResultSchema.safeParse(runnerResult);
+    if (!result.success) return invalid();
+    const resultDigest = controllerQualificationResultDigest(
+      result.data,
+      requiredCases,
+    );
+    if (
+      result.data.runId !== expectedCompletion.runId ||
+      result.data.runnerId !== expectedCompletion.runnerId ||
+      result.data.challengeCommitment !==
+        expectedCompletion.challengeCommitment ||
+      result.data.testPlanVersion !== expectedCompletion.testPlanVersion
+    )
+      throw new ControllerContractError("ControllerIdentityMismatch");
+    const now = clock();
+    const completion = verifyControllerQualificationCompletion(
+      qualification.rawCompletion,
+      { ...expectedCompletion, resultDigest },
+      this.keys,
+      now,
+      maximumAgeMs,
+    );
+    const bindingFields = [
+      "issuer",
+      "audience",
+      "controllerEpoch",
+      "deploymentId",
+      "hostId",
+      "revision",
+      "serviceDid",
+      "publicEndpoint",
+      "routeId",
+      "generation",
+      "imageDigest",
+      "configDigest",
+      "launcherDigest",
+      "incarnation",
+    ] as const;
+    if (bindingFields.some((field) => binding[field] !== completion[field]))
+      throw new ControllerContractError("ControllerIdentityMismatch");
+    if (
+      binding.observedAt < completion.finishedAt ||
+      binding.observedAt > now ||
+      binding.expiresAt <= now
+    )
+      throw new ControllerContractError("ControllerExpired");
+    return completion;
   }
 }
 

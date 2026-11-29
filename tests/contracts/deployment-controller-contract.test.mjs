@@ -693,3 +693,179 @@ test("qualification completion signature is bound to exact run, deployment, runn
     { code: "ControllerInvalidResponse" },
   );
 });
+
+test("deployment qualification checks passing results against a newer authenticated live binding", async () => {
+  const {
+    controllerQualificationCompletionBytes,
+    controllerQualificationResultDigest,
+  } = await import("../../dist/src/pds/deployment-controller-contract.js");
+  const {
+    nonce: _nonce,
+    purpose: _purpose,
+    observedAt: _observedAt,
+    expiresAt: _expiresAt,
+    ...identity
+  } = statement;
+  const matching = { ...statement, observedAt: 2400, expiresAt: 3500 };
+  const context = {
+    ...identity,
+    purpose: "qualification-complete",
+    runId: "run",
+    runnerId: "runner",
+    runnerDigest: digest,
+    fixtureDigest: digest,
+    entrywayDigest: digest,
+    manifestDigest: digest,
+    credentialRefsDigest: digest,
+    publicIngressDigest: digest,
+    testPlanVersion: "plan",
+    challengeCommitment: digest,
+    deadline: 2300,
+  };
+  const requiredCases = [
+    { project: "cutover-at-entryway", caseId: "migration", count: 1 },
+    { project: "cutover-at-destination", caseId: "migration", count: 1 },
+  ];
+  const runnerResult = {
+    version: 1,
+    runId: context.runId,
+    runnerId: context.runnerId,
+    challengeCommitment: context.challengeCommitment,
+    testPlanVersion: context.testPlanVersion,
+    cases: requiredCases.map((item) => ({
+      ...item,
+      status: "passed",
+      artifactDigest: digest,
+    })),
+  };
+  const completionFor = (result = runnerResult) => {
+    const payload = {
+      ...context,
+      resultDigest: controllerQualificationResultDigest(result, requiredCases),
+      startedAt: 1800,
+      finishedAt: 2200,
+      expiresAt: 4100,
+    };
+    return JSON.stringify({
+      ...payload,
+      signature: sign(
+        null,
+        controllerQualificationCompletionBytes(payload),
+        privateKey,
+      ).toString("base64url"),
+    });
+  };
+  const input = {
+    rawCompletion: completionFor(),
+    expectedCompletion: context,
+    runnerResult,
+    requiredCases,
+    maximumAgeMs: 2000,
+  };
+  const current = verifier();
+  assert.equal(
+    (
+      await current.verifyQualification(
+        signed(matching),
+        expected,
+        input,
+        () => 3000,
+      )
+    ).incarnation,
+    "process-a",
+  );
+  await assert.rejects(
+    current.verifyQualification(signed(matching), expected, input, () => 3000),
+    { code: "ControllerChallengeReplayed" },
+  );
+  for (const replacement of [
+    { controllerEpoch: "epoch-b" },
+    { deploymentId: "other-deployment" },
+    { hostId: "other-host" },
+    { revision: 2 },
+    { publicEndpoint: "https://other.example/" },
+    { routeId: "new-route" },
+    { generation: 4 },
+    { incarnation: "process-b" },
+    { imageDigest: `sha256:${"b".repeat(64)}` },
+    { configDigest: `sha256:${"b".repeat(64)}` },
+    { launcherDigest: `sha256:${"b".repeat(64)}` },
+  ]) {
+    const observed = { ...matching, ...replacement };
+    // This is a fresh, valid binding for the changed deployment, not bad signing.
+    const expectation = Object.fromEntries(
+      Object.keys(expected).map((key) => [key, observed[key]]),
+    );
+    await assert.rejects(
+      verifier().verifyQualification(
+        signed(observed),
+        expectation,
+        input,
+        () => 3000,
+      ),
+      { code: "ControllerIdentityMismatch" },
+    );
+  }
+  await assert.rejects(
+    verifier().verifyQualification(
+      signed({ ...matching, observedAt: 2199 }),
+      expected,
+      input,
+      () => 3000,
+    ),
+    { code: "ControllerExpired" },
+  );
+  await assert.rejects(
+    verifier().verifyQualification(
+      signed(matching),
+      expected,
+      input,
+      () => 3500,
+    ),
+    { code: "ControllerExpired" },
+  );
+  const otherRun = { ...runnerResult, runId: "other-run" };
+  await assert.rejects(
+    verifier().verifyQualification(
+      signed(matching),
+      expected,
+      {
+        ...input,
+        runnerResult: otherRun,
+        rawCompletion: completionFor(otherRun),
+      },
+      () => 3000,
+    ),
+    { code: "ControllerIdentityMismatch" },
+  );
+  await assert.rejects(
+    verifier().verifyQualification(
+      signed(matching),
+      expected,
+      {
+        ...input,
+        runnerResult: { ...runnerResult, cases: runnerResult.cases.slice(1) },
+      },
+      () => 3000,
+    ),
+    { code: "ControllerInvalidResponse" },
+  );
+  await assert.rejects(
+    verifier().verifyQualification(
+      signed(matching),
+      expected,
+      {
+        ...input,
+        runnerResult: {
+          ...runnerResult,
+          cases: runnerResult.cases.map((item) => ({
+            ...item,
+            artifactDigest: `sha256:${"b".repeat(64)}`,
+          })),
+        },
+      },
+      () => 3000,
+    ),
+    { code: "ControllerIdentityMismatch" },
+  );
+});
