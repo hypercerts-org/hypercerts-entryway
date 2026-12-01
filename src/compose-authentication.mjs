@@ -32,6 +32,7 @@ export async function createAuthentication({
     db,
     config,
     provider,
+    stores,
     redirectAuthorizationError: (res, error) =>
       authorizationRedirect(
         res,
@@ -47,7 +48,12 @@ export async function createAuthentication({
     accounts,
     fields: flows.fields,
   });
-  const { consentForm, authenticated, priorConsentSkip } = createConsent({
+  const {
+    consentForm,
+    authenticated,
+    priorConsentSkip,
+    getFreshDeviceAccount,
+  } = createConsent({
     db,
     config,
     provider,
@@ -57,7 +63,7 @@ export async function createAuthentication({
     pendingArrival: createPendingArrivalGuard(accounts.storage),
     clientRequestsSignupConsentSkip,
   });
-  const { startEmailCode } = mountEmailLogin({
+  const { startEmailCode, resumeFlow } = mountEmailLogin({
     app,
     db,
     authentication,
@@ -66,6 +72,8 @@ export async function createAuthentication({
     forms,
     signupForm,
     authenticated,
+    getFreshDeviceAccount,
+    consentForm,
     getAccountSecurity,
     async forgetBrowserAccounts(deviceId) {
       for (const entry of await provider.accountManager.listDeviceAccounts(
@@ -95,10 +103,12 @@ export async function createAuthentication({
     config,
     provider,
     runAuthorization: stores.runAuthorization,
+    admitAuthorization: stores.admitAuthorization,
     flows,
     loginForm: forms.loginForm,
     consentForm,
     startEmailCode,
+    resumeFlow,
     getAccountByHint: (hint) => accounts.get(hint),
     listAccountsByEmail: (email) => accounts.storage.listByEmail(email),
     priorConsentSkip,

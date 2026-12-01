@@ -6,6 +6,7 @@ import {
   invalidateAccountApprovals,
 } from "../oauth-approval.mjs";
 import {
+  AccessDeniedError,
   InvalidGrantError,
   InvalidRequestError,
 } from "@atproto/oauth-provider/errors";
@@ -14,6 +15,7 @@ import {
 export function createOAuthStores(db, accounts, config) {
   const exchange = new AsyncLocalStorage();
   const authorization = new AsyncLocalStorage();
+  const admission = new AsyncLocalStorage();
   const get = (ns, key) => db.get(`oauth:${ns}`, key);
   const set = (ns, key, value) => db.set(`oauth:${ns}`, key, value);
   const del = (ns, key) => db.delete(`oauth:${ns}`, key);
@@ -21,6 +23,13 @@ export function createOAuthStores(db, accounts, config) {
   const deviceAccountKeys = (filter) =>
     db.deviceAccountMemberships.findKeys(filter);
   const transaction = (operation) => db.transact(operation);
+  // Whether the active admission context may act on this request row. Outside
+  // an authorization entry (consumption, expiry cleanup) there is no context.
+  const ownsEntry = (entry, id, row) =>
+    !entry ||
+    (entry.requestId === id &&
+      row?.entryOwner === entry.owner &&
+      (!entry.flowId || row?.entryFlowId === entry.flowId));
   const unsupported = () => {
     throw new InvalidRequestError(
       "Use the entryway email sign-in and account settings pages",
@@ -100,6 +109,127 @@ export function createOAuthStores(db, accounts, config) {
     runExchange: (operation) => exchange.run({}, operation),
     runAuthorization: (clientId, operation) =>
       authorization.run({ clientId, memberships: new Map() }, operation),
+    async admitAuthorization(clientId, deviceId, peek, operation) {
+      const context = { clientId, deviceId, owner: crypto.randomUUID() };
+      return admission.run(context, async () => {
+        if ((await peek()) !== clientId || !context.requestId)
+          throw new InvalidRequestError("Unknown authorization request");
+        const existing = await transaction(async () => {
+          const row = await get("requests", context.requestId);
+          if (
+            !row ||
+            row.clientId !== clientId ||
+            (row.deviceId && row.deviceId !== deviceId) ||
+            row.did ||
+            row.code
+          )
+            throw new InvalidRequestError(
+              "Authorization request is unavailable",
+            );
+          if (row.entryOwner && row.entryDevice !== deviceId)
+            throw new InvalidRequestError(
+              "Authorization request belongs to another device",
+            );
+          if (new Date(row.expiresAt).getTime() <= Date.now()) {
+            if (row.deviceId !== deviceId && row.entryDevice !== deviceId)
+              throw new InvalidRequestError(
+                "Authorization request is unavailable",
+              );
+            await del("requests", context.requestId);
+            return { expiredParameters: row.parameters };
+          }
+          if (row.entryOwner && row.entryFlowId) {
+            // Resume only a bound flow that still exists on this device. A flow
+            // removed meanwhile (for example by account revocation) would
+            // otherwise dead-end every reopen until the request expires.
+            const bound = await db.get("auth-flows", row.entryFlowId);
+            if (bound?.deviceId === deviceId)
+              return { flowId: row.entryFlowId };
+          }
+          const { entryFlowId, ...unbound } = row;
+          await set("requests", context.requestId, {
+            ...unbound,
+            entryOwner: context.owner,
+            entryDevice: deviceId,
+          });
+          return null;
+        });
+        // Redirect only after the expired request's deletion has committed.
+        if (existing && "expiredParameters" in existing)
+          throw new AccessDeniedError(
+            existing.expiredParameters,
+            "This request has expired",
+          );
+        if (existing) return existing;
+        try {
+          return await operation({
+            requestId: context.requestId,
+            owner: context.owner,
+          });
+        } catch (error) {
+          // Release the unbound reservation. A failed release must not replace
+          // the original error: the same device reclaims the reservation on
+          // its next entry.
+          await transaction(async () => {
+            const row = await get("requests", context.requestId);
+            if (
+              row?.entryOwner === context.owner &&
+              !row.entryFlowId &&
+              !row.code
+            ) {
+              const { entryOwner, entryDevice, ...remaining } = row;
+              await set("requests", context.requestId, remaining);
+            }
+          }).catch(() => {});
+          throw error;
+        }
+      });
+    },
+    runAuthorizationFlow(flow, operation) {
+      if (!flow.requestRecordId) return operation();
+      return admission.run(
+        {
+          requestId: flow.requestRecordId,
+          owner: flow.requestOwner,
+          flowId: flow.id,
+        },
+        operation,
+      );
+    },
+    setAuthorizationFlow(flow, previousId) {
+      // Its own transaction (a savepoint inside the caller's), so the check and
+      // the bind stay atomic for any caller.
+      return transaction(async () => {
+        const row = await get("requests", flow.requestRecordId);
+        if (
+          !row ||
+          row.entryOwner !== flow.requestOwner ||
+          row.entryDevice !== flow.deviceId ||
+          row.clientId !== flow.clientId ||
+          (previousId ? row.entryFlowId !== previousId : row.entryFlowId)
+        )
+          throw new InvalidRequestError(
+            "Authorization attempt is no longer active",
+          );
+        await set("requests", flow.requestRecordId, {
+          ...row,
+          entryFlowId: flow.id,
+        });
+      });
+    },
+    async assertAuthorizationFlow(flow) {
+      const row = await get("requests", flow.requestRecordId);
+      if (
+        !row ||
+        row.entryOwner !== flow.requestOwner ||
+        row.entryFlowId !== flow.id ||
+        row.entryDevice !== flow.deviceId ||
+        row.clientId !== flow.clientId
+      )
+        throw new InvalidRequestError(
+          "Authorization attempt is no longer active",
+        );
+    },
     createAccount: unsupported,
     authenticateAccount: unsupported,
     async getAccount(did) {
@@ -208,12 +338,21 @@ export function createOAuthStores(db, accounts, config) {
     async createRequest(id, data) {
       await set("requests", id, data);
     },
-    readRequest: (id) => get("requests", id),
+    readRequest: (id) => {
+      const context = admission.getStore();
+      if (context && !context.requestId) context.requestId = id;
+      return get("requests", id);
+    },
     async updateRequest(id, data) {
       await transaction(async () => {
         const current = await get("requests", id);
         if (!current)
           throw new InvalidRequestError("Unknown authorization request");
+        const entry = admission.getStore();
+        if (!ownsEntry(entry, id, current))
+          throw new InvalidRequestError(
+            "Authorization attempt is no longer active",
+          );
         const context = authorization.getStore();
         let version = current.approvalVersion;
         if (data.code && data.did) {
@@ -251,7 +390,24 @@ export function createOAuthStores(db, accounts, config) {
     },
     async deleteRequest(id) {
       // Serialize with update and consume so a delayed update cannot recreate it.
-      await transaction(() => del("requests", id));
+      await transaction(async () => {
+        const entry = admission.getStore();
+        const current = await get("requests", id);
+        // A request that already carries a code or DID belongs to the attempt
+        // that completed consent. Owner and flow are unchanged after consent,
+        // so the provider's catch-block delete would otherwise remove the
+        // winner's issued code. Refuse by returning: callers run deletes from
+        // their own error paths and rethrow the original failure, and nobody
+        // may act on a completed request anyway. Pending requests keep the
+        // guarded cleanup path, and deletes outside an entry (consumption and
+        // expiry cleanup) are untouched.
+        if (entry && (current?.code || current?.did)) return;
+        if (!ownsEntry(entry, id, current))
+          throw new InvalidRequestError(
+            "Authorization attempt is no longer active",
+          );
+        await del("requests", id);
+      });
     },
     async consumeRequestCode(code) {
       return transaction(async () => {
