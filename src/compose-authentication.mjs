@@ -42,12 +42,7 @@ export async function createAuthentication({
       ),
   });
   const forms = createLoginForms(flows);
-  const signupForm = createSignupForm({
-    db,
-    config,
-    accounts,
-    fields: flows.fields,
-  });
+  const signupForm = createSignupForm({ db, config, accounts });
   const {
     consentForm,
     authenticated,

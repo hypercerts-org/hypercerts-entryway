@@ -80,7 +80,23 @@ JS
   fi
   mv -f -- "$temporary" "$sandbox/incoming-access.json"
 }
-browser() { compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" -e INCOMING_ACCESS_PATH=/run/incoming-access.json browser npx --no-install playwright test --config tests/playwright.config.mjs "$@"; }
+browser() {
+  local -a options=()
+  local candidate gallery status
+  if [[ -n ${VISUAL_GALLERY_RUN_ID:-} ]]; then
+    [[ "$VISUAL_GALLERY_RUN_ID" =~ ^[a-zA-Z0-9._-]+$ ]] || { echo 'Invalid visual gallery run ID' >&2; return 2; }
+    status=$(git -C "$root" status --porcelain) || return
+    [[ -z "$status" ]] || { echo 'Visual gallery requires a clean worktree' >&2; return 2; }
+    candidate=$(git -C "$root" rev-parse HEAD) || return
+    gallery="$artifacts/visual-gallery"
+    mkdir -- "$gallery" || return
+    options=(-e VISUAL_GALLERY_DIR=/app/artifacts/visual-gallery -e "VISUAL_GALLERY_CANDIDATE_ID=$candidate" -e "VISUAL_GALLERY_RUN_ID=$VISUAL_GALLERY_RUN_ID")
+  fi
+  compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" -e INCOMING_ACCESS_PATH=/run/incoming-access.json "${options[@]}" browser npx --no-install playwright test --config tests/playwright.config.mjs "$@" || return
+  if [[ -n ${VISUAL_GALLERY_RUN_ID:-} ]]; then
+    node "$root/tests/browser/support/visual-gallery.mjs" "$gallery" "$candidate" "$VISUAL_GALLERY_RUN_ID"
+  fi
+}
 external_browser() { local phase=$1; compose run --rm --no-deps -e "EXTERNAL_PHASE=$phase" browser npx --no-install playwright test --config tests/external.playwright.config.mjs 2>&1 | tee "$artifacts/external-browser-$phase.log" | python3 "$root/scripts/ci-summary.py"; }
 migration_command() { compose exec -T entryway node tests/support/external-migration.mjs "$@"; }
 case "$command" in

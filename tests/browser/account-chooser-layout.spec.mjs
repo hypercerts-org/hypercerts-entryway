@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { accountChooser } from "../../dist/src/ui/account-chooser.mjs";
+import { renderAccountChooser } from "#entryway-ssr/ui";
 import { renderExperiencePage } from "../../dist/src/ui/experience.js";
 
 for (const width of [320, 1440]) {
@@ -8,26 +8,32 @@ for (const width of [320, 1440]) {
   }) => {
     const accounts = [
       { did: `did:web:${"a".repeat(240)}`, handle: "owner.example.test" },
-      { did: `did:web:${"b".repeat(240)}` },
-    ].map((account) => ({ ...account, status: "active" }));
+      { did: `did:web:${"b".repeat(240)}`, status: "deactivated" },
+    ].map((account) => ({ status: "active", ...account }));
     await page.setViewportSize({ width, height: 900 });
     await page.setContent(
       renderExperiencePage({
         title: "Choose an account",
-        body: accountChooser({
+        policy: { layout: "standalone" },
+        body: renderAccountChooser({
           accounts,
           action: "/auth/select",
-          fields: "",
+          fields: [],
           prompt: "Choose the account to continue with.",
-        }),
+        }).body,
       }).html,
     );
 
-    for (const [index, account] of accounts.entries()) {
-      const card = page.locator(".account").nth(index);
-      await expect(
-        card.getByText(`${account.did} · active`, { exact: true }),
-      ).toBeVisible();
+    for (const account of accounts) {
+      const card = page.getByRole("button", {
+        // A status other than active is part of the accessible name, so a
+        // screen reader hears it before choosing the account.
+        name: `Continue with this account: ${account.handle ?? account.did}, ${account.did}${account.status === "active" ? "" : `, ${account.status}`}`,
+        exact: true,
+      });
+      await expect(card.locator("small")).toHaveText(
+        `${account.did} · ${account.status}`,
+      );
       const identifiers = card.getByText(account.did, { exact: true });
       await expect(identifiers).toHaveCount(account.handle ? 1 : 2);
       for (const identifier of await identifiers.all()) {
@@ -37,7 +43,9 @@ for (const width of [320, 1440]) {
             const range = document.createRange();
             range.selectNodeContents(element);
             const lines = Array.from(range.getClientRects());
-            const card = element.closest(".account").getBoundingClientRect();
+            const card = element
+              .closest(".account-choice")
+              .getBoundingClientRect();
             const identifier = element.getBoundingClientRect();
             // Measure the text fragments, not just the card or the button.
             return (

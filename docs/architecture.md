@@ -128,9 +128,23 @@ operations together. Shared accounts code owns common facts, validation and proo
 primitives. A shared account summary can display feature-owned panels supplied by
 composition without importing those features.
 
+Browser pages are Svelte 5 components rendered on the server inside Express.
+Each feature exposes its components through one `ssr.ts` module, imported as
+`#entryway-ssr/<feature>`; shared components live in `src/ui`. Express keeps
+routing, cookies, status codes, headers and redirects. A component receives
+typed display data, the CSRF token and the selected DID, and renders native
+forms that work without JavaScript. Binding checks, fresh proof and credential
+writes stay in the feature's handlers. The architecture check rejects a
+component importing database, HTTP, protocol or account modules, or server
+packages. Components escape their output; `createRawSnippet` only combines
+markup that Svelte has already rendered. `src/ui/page.ts` wraps the body in a
+shell chosen by the handler: `oauth` (497px), `standalone` (420px), `settings`
+(640px) or the full `account` console. The server selects the brand from the
+validated client ID; client metadata never changes the palette.
+
 Browser forms for emailed account proofs retain the opaque challenge ID separately
-from the visible code, then combine them server-side. Render selectors through the
-HTML-escaping hidden-field helper; never infer a selector by searching for a code.
+from the visible code, then combine them server-side. Render selectors as hidden
+fields; never infer a selector by searching for a code.
 The primary-email change flow is the reference for browser-only proof issuance.
 Keep default protocol/XRPC proof-token behavior unchanged.
 Changes to shared transaction contracts, browser identity, signing custody and
@@ -417,6 +431,15 @@ selectors are rejected. The DID does not persist selection authority: tabs
 remain independent, while a revoked session or unbound DID cannot reuse an old
 form or fall through to a sibling account. Settings and email proofs use only the selected DID. Browser app-password creation rechecks the selected DID's binding inside the credential transaction, so a mailbox change committed meanwhile cannot attach the new credential to a sibling account. No account
 schema or persistent selection state is added.
+
+The account console presents an overview and separate Account, Devices, Apps,
+and About views, following the information architecture of the [stock PDS
+account UI](https://github.com/bluesky-social/atproto/tree/main/packages/oauth/oauth-provider-ui/src/routes/account/u/%24accountId).
+Account owns identity, recovery, lifecycle and enrolled data-server actions;
+Devices owns browser sessions and remembered devices; Apps owns application
+grants, sessions and app passwords. Links and action destinations retain the
+selected DID. Completed sign-outs and changes that invalidate the session return
+to sign-in instead of assuming that account access remains available.
 
 ### Confirm it's you
 
