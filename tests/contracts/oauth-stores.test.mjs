@@ -536,7 +536,10 @@ test("one authorization attempt owns a request across replacement", async (t) =>
         requestRecordId: id,
         requestOwner: entry.owner,
       };
-      await f.db.transact(() => f.store.setAuthorizationFlow(winner));
+      await f.db.transact(async () => {
+        await f.db.set("auth-flows", winner.id, winner);
+        await f.store.setAuthorizationFlow(winner);
+      });
       return winner;
     },
   );
@@ -645,4 +648,161 @@ test("failed initial authorization releases its owned reservation", async (t) =>
     /initial failure/,
   );
   assert.equal((await f.store.readRequest(id)).entryOwner, undefined);
+});
+
+// A pending request for the admission tests below; `extra` overrides fields.
+async function pendingRequest(f, id, extra = {}) {
+  await f.store.createRequest(id, {
+    clientId: "https://client.example/metadata",
+    deviceId: null,
+    did: null,
+    code: null,
+    expiresAt: new Date(Date.now() + 60_000),
+    parameters: {
+      state: `state-${id}`,
+      redirect_uri: "https://client.example/cb",
+    },
+    ...extra,
+  });
+}
+
+const admitTo = (f, id, deviceId, operation) =>
+  f.store.admitAuthorization(
+    "https://client.example/metadata",
+    deviceId,
+    async () => (await f.store.readRequest(id))?.clientId,
+    operation,
+  );
+
+test("an expired request reopened by its own browser is deleted and denied with its parameters", async (t) => {
+  const f = await fixture(t);
+  await pendingRequest(f, "expired-own", {
+    deviceId: "browser",
+    expiresAt: new Date(Date.now() - 1_000),
+  });
+  await assert.rejects(
+    admitTo(f, "expired-own", "browser", () => {
+      throw new Error("expired request reran authorization");
+    }),
+    (error) => {
+      assert.equal(error.error, "access_denied");
+      assert.equal(error.parameters.state, "state-expired-own");
+      return true;
+    },
+  );
+  assert.equal(await f.store.readRequest("expired-own"), null);
+});
+
+test("an expired request is refused to another browser and kept", async (t) => {
+  const f = await fixture(t);
+  // Never opened by any browser.
+  await pendingRequest(f, "expired-unopened", {
+    expiresAt: new Date(Date.now() - 1_000),
+  });
+  // Opened by a different browser.
+  await pendingRequest(f, "expired-other", {
+    deviceId: "browser",
+    expiresAt: new Date(Date.now() - 1_000),
+  });
+  for (const id of ["expired-unopened", "expired-other"]) {
+    await assert.rejects(
+      admitTo(f, id, "intruder", () => {
+        throw new Error("refused request reran authorization");
+      }),
+      (error) => {
+        assert.match(error.message, /Authorization request is unavailable/);
+        assert.equal(error.parameters, undefined);
+        return true;
+      },
+    );
+    assert.ok(await f.store.readRequest(id), `${id} is kept`);
+  }
+});
+
+test("an unexpired request owned by one browser is refused to another and left untouched", async (t) => {
+  const f = await fixture(t);
+  await pendingRequest(f, "owned");
+  const flow = await admitTo(f, "owned", "browser", async (entry) => {
+    const created = {
+      id: "owned-flow",
+      clientId: "https://client.example/metadata",
+      deviceId: "browser",
+      requestRecordId: "owned",
+      requestOwner: entry.owner,
+    };
+    await f.db.transact(async () => {
+      await f.db.set("auth-flows", created.id, created);
+      await f.store.setAuthorizationFlow(created);
+    });
+    return created;
+  });
+  const before = await f.store.readRequest("owned");
+  await assert.rejects(
+    admitTo(f, "owned", "intruder", () => {
+      throw new Error("another device reran authorization");
+    }),
+    /belongs to another device/,
+  );
+  assert.deepEqual(await f.store.readRequest("owned"), before);
+  await f.store.assertAuthorizationFlow(flow);
+});
+
+test("a request whose bound flow was removed starts a new attempt on the same browser", async (t) => {
+  const f = await fixture(t);
+  await pendingRequest(f, "dangling");
+  const bind = (suffix) => async (entry) => {
+    const created = {
+      id: `dangling-${suffix}`,
+      clientId: "https://client.example/metadata",
+      deviceId: "browser",
+      requestRecordId: "dangling",
+      requestOwner: entry.owner,
+    };
+    await f.db.transact(async () => {
+      await f.db.set("auth-flows", created.id, created);
+      await f.store.setAuthorizationFlow(created);
+    });
+    return created;
+  };
+  const first = await admitTo(f, "dangling", "browser", bind("first"));
+  // A bound flow that still exists resumes without rerunning authorization.
+  assert.deepEqual(
+    await admitTo(f, "dangling", "browser", () => {
+      throw new Error("live flow reran authorization");
+    }),
+    { flowId: first.id },
+  );
+  // Revocation removes the flow row but leaves the request bound to it.
+  await f.db.delete("auth-flows", first.id);
+  const second = await admitTo(f, "dangling", "browser", bind("second"));
+  assert.notEqual(second.requestOwner, first.requestOwner);
+  await f.store.assertAuthorizationFlow(second);
+  await assert.rejects(
+    () => f.store.assertAuthorizationFlow(first),
+    /no longer active/,
+  );
+});
+
+test("a failed reservation release keeps the original authorization error", async (t) => {
+  const f = await fixture(t);
+  await pendingRequest(f, "release-fails");
+  const transact = f.db.transact.bind(f.db);
+  let calls = 0;
+  // The admission claim is the first transaction; fail the release after it.
+  f.db.transact = (operation) =>
+    ++calls === 2
+      ? Promise.reject(new Error("release unavailable"))
+      : transact(operation);
+  await assert.rejects(
+    admitTo(f, "release-fails", "browser", async () => {
+      throw new Error("original failure");
+    }),
+    /original failure/,
+  );
+  f.db.transact = transact;
+  // The same browser reclaims the reservation it could not release.
+  const flow = await admitTo(f, "release-fails", "browser", async (entry) => ({
+    owner: entry.owner,
+  }));
+  assert.ok(flow.owner);
 });

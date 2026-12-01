@@ -23,6 +23,13 @@ export function createOAuthStores(db, accounts, config) {
   const deviceAccountKeys = (filter) =>
     db.deviceAccountMemberships.findKeys(filter);
   const transaction = (operation) => db.transact(operation);
+  // Whether the active admission context may act on this request row. Outside
+  // an authorization entry (consumption, expiry cleanup) there is no context.
+  const ownsEntry = (entry, id, row) =>
+    !entry ||
+    (entry.requestId === id &&
+      row?.entryOwner === entry.owner &&
+      (!entry.flowId || row?.entryFlowId === entry.flowId));
   const unsupported = () => {
     throw new InvalidRequestError(
       "Use the entryway email sign-in and account settings pages",
@@ -131,10 +138,17 @@ export function createOAuthStores(db, accounts, config) {
             await del("requests", context.requestId);
             return { expiredParameters: row.parameters };
           }
-          if (row.entryOwner && row.entryFlowId)
-            return { flowId: row.entryFlowId };
+          if (row.entryOwner && row.entryFlowId) {
+            // Resume only a bound flow that still exists on this device. A flow
+            // removed meanwhile (for example by account revocation) would
+            // otherwise dead-end every reopen until the request expires.
+            const bound = await db.get("auth-flows", row.entryFlowId);
+            if (bound?.deviceId === deviceId)
+              return { flowId: row.entryFlowId };
+          }
+          const { entryFlowId, ...unbound } = row;
           await set("requests", context.requestId, {
-            ...row,
+            ...unbound,
             entryOwner: context.owner,
             entryDevice: deviceId,
           });
@@ -153,6 +167,9 @@ export function createOAuthStores(db, accounts, config) {
             owner: context.owner,
           });
         } catch (error) {
+          // Release the unbound reservation. A failed release must not replace
+          // the original error: the same device reclaims the reservation on
+          // its next entry.
           await transaction(async () => {
             const row = await get("requests", context.requestId);
             if (
@@ -163,7 +180,7 @@ export function createOAuthStores(db, accounts, config) {
               const { entryOwner, entryDevice, ...remaining } = row;
               await set("requests", context.requestId, remaining);
             }
-          });
+          }).catch(() => {});
           throw error;
         }
       });
@@ -179,21 +196,25 @@ export function createOAuthStores(db, accounts, config) {
         operation,
       );
     },
-    async setAuthorizationFlow(flow, previousId) {
-      const row = await get("requests", flow.requestRecordId);
-      if (
-        !row ||
-        row.entryOwner !== flow.requestOwner ||
-        row.entryDevice !== flow.deviceId ||
-        row.clientId !== flow.clientId ||
-        (previousId ? row.entryFlowId !== previousId : row.entryFlowId)
-      )
-        throw new InvalidRequestError(
-          "Authorization attempt is no longer active",
-        );
-      await set("requests", flow.requestRecordId, {
-        ...row,
-        entryFlowId: flow.id,
+    setAuthorizationFlow(flow, previousId) {
+      // Its own transaction (a savepoint inside the caller's), so the check and
+      // the bind stay atomic for any caller.
+      return transaction(async () => {
+        const row = await get("requests", flow.requestRecordId);
+        if (
+          !row ||
+          row.entryOwner !== flow.requestOwner ||
+          row.entryDevice !== flow.deviceId ||
+          row.clientId !== flow.clientId ||
+          (previousId ? row.entryFlowId !== previousId : row.entryFlowId)
+        )
+          throw new InvalidRequestError(
+            "Authorization attempt is no longer active",
+          );
+        await set("requests", flow.requestRecordId, {
+          ...row,
+          entryFlowId: flow.id,
+        });
       });
     },
     async assertAuthorizationFlow(flow) {
@@ -328,12 +349,7 @@ export function createOAuthStores(db, accounts, config) {
         if (!current)
           throw new InvalidRequestError("Unknown authorization request");
         const entry = admission.getStore();
-        if (
-          entry &&
-          (entry.requestId !== id ||
-            current.entryOwner !== entry.owner ||
-            (entry.flowId && current.entryFlowId !== entry.flowId))
-        )
+        if (!ownsEntry(entry, id, current))
           throw new InvalidRequestError(
             "Authorization attempt is no longer active",
           );
@@ -386,12 +402,7 @@ export function createOAuthStores(db, accounts, config) {
         // guarded cleanup path, and deletes outside an entry (consumption and
         // expiry cleanup) are untouched.
         if (entry && (current?.code || current?.did)) return;
-        if (
-          entry &&
-          (entry.requestId !== id ||
-            current?.entryOwner !== entry.owner ||
-            (entry.flowId && current?.entryFlowId !== entry.flowId))
-        )
+        if (!ownsEntry(entry, id, current))
           throw new InvalidRequestError(
             "Authorization attempt is no longer active",
           );

@@ -325,10 +325,6 @@ export function mountAuthorizationRoutes({
         },
       );
       if ("flowId" in admitted) {
-        if (!admitted.flowId)
-          throw new InvalidRequestError(
-            "Sign-in is still starting. Try again.",
-          );
         const flow = await flows.readFlow(admitted.flowId, browser);
         // Resume renews the provider request like getFlow does, so the
         // five-minute inactivity window still covers the pages ahead. An
