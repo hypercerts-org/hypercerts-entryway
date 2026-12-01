@@ -12,6 +12,13 @@ command=${1:-help}
 if [[ ${DATABASE_DOMAIN+x} ]]; then
   node "$root/tests/support/database-domains.mjs" --validate "$DATABASE_DOMAIN"
 fi
+# Test images `up` builds. Database-only runs use `test`, so they do not depend
+# on the browser image's Ubuntu package mirror.
+read -r -a test_images <<< "${TEST_IMAGES:-test browser}"
+(( ${#test_images[@]} > 0 )) || { echo 'TEST_IMAGES names no image' >&2; exit 2; }
+for image in "${test_images[@]}"; do
+  [[ "$image" == test || "$image" == browser ]] || { echo "Unknown test image: $image" >&2; exit 2; }
+done
 mkdir -p "$sandbox"
 cd "$sandbox"
 sandbox=$PWD
@@ -156,6 +163,10 @@ case "$command" in
         export DATABASE_URL=postgresql://authority_owner@entryway-postgres/account_authority
       fi
     done
+    # A group of only database contracts never runs the browser image.
+    database_only=1
+    for step in "$@"; do [[ "$step" == database-contracts ]] || database_only=0; done
+    if (( database_only )); then export TEST_IMAGES=${TEST_IMAGES:-test}; fi
     # Cleanup removes the project's volumes, so never target the persistent project.
     if [[ "$SANDBOX_PROJECT" == hypercerts-entryway ]]; then
       export SANDBOX_PROJECT="hypercerts-entryway-group-$(date +%s)-$$"
@@ -219,7 +230,7 @@ case "$command" in
     fi
     deno task sandbox up --build
     compose up -d --wait --no-deps pds3
-    compose build test browser
+    compose build "${test_images[@]}"
     deno task sandbox access --json > "$sandbox/access.json"
     node "$root/tests/atmosphere/validate-access.mjs" "$sandbox/access.json" "$project"
     ;;
