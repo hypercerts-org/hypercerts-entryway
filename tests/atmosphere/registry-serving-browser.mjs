@@ -36,7 +36,7 @@ try {
   await page.getByLabel("Personal data server").selectOption("pds-serving");
   await page.getByRole("button", { name: "Create account" }).click();
   await page
-    .getByRole("heading", { name: "Account settings" })
+    .getByRole("heading", { name: "Home", exact: true })
     .waitFor({ timeout: 30000 });
   const did = await page.getByTestId("account-did").textContent();
   assert.match(did, /^did:plc:/);
@@ -165,7 +165,7 @@ try {
   assert.equal(JSON.parse(drained.stdout).lifecycle, "draining");
   await context.setExtraHTTPHeaders({ "x-bootstrap-node": "bootstrap-b" });
   await page.reload();
-  await page.getByRole("heading", { name: "Account settings" }).waitFor();
+  await page.getByRole("heading", { name: "Home", exact: true }).waitFor();
   assert.equal(await page.getByTestId("account-did").textContent(), did);
   // The node-selection header is an ingress test control, not an OAuth client header.
   await context.setExtraHTTPHeaders({});
