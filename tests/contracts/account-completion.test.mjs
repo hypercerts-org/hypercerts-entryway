@@ -213,9 +213,11 @@ test("acknowledged pre-DID key allocation retains saved signup context and recon
     },
     fields: () => "",
   })({ authEmail: alice.email }, {});
-  assert.ok(html.includes(`value="${alice.handle}" readonly`));
+  const handleInput = /<input[^>]*\bid="handle"[^>]*>/.exec(html)?.[0] ?? "";
+  assert.ok(handleInput.includes(`value="${alice.handle}"`));
+  assert.match(handleInput, /\breadonly\b/);
   assert.ok(html.includes("Retry account setup"));
-  assert.ok(html.includes('value="pds1" selected'));
+  assert.match(html, /<option value="pds1" selected/);
   await assert.rejects(
     f.accounts.create({
       ...original,

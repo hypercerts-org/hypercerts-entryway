@@ -41,7 +41,7 @@ and requires no host dependency install:
 | `./tests/local.sh fresh`                      | Repeatable full run as four parallel disposable groups; cleanup follows success/failure                                                                                                                    |
 | `./tests/local.sh fresh-group <steps>`        | Run the named steps in order in one disposable project, for example `fresh-group browser contracts`                                                                                                        |
 | `./tests/local.sh prepare`                    | Install sandbox CLI dependencies and create/check project configuration                                                                                                                                    |
-| `./tests/local.sh up`                         | Build/start the sandbox and build test/browser images after prepare                                                                                                                                        |
+| `./tests/local.sh up`                         | Build/start the sandbox and build test/browser images after prepare; `TEST_IMAGES=test` skips the browser image                                                                                            |
 | `./tests/local.sh status`                     | Inspect this project's services after prepare                                                                                                                                                              |
 | `./tests/local.sh database-contracts`         | Run both database contract dialects, then the separate PostgreSQL login/restart/restore profile; see [database configuration](database.md)                                                                 |
 | `./tests/local.sh database-profile`           | Run the one-node PostgreSQL application profile in its own fresh project                                                                                                                                   |
@@ -232,6 +232,30 @@ INCOMING_PUBLIC_SHAPES=1 npx playwright test --config tests/playwright.config.mj
 `fresh-group incoming-public-mechanisms incoming-public-journey contracts` runs the
 same steps in one disposable project. A skipped, synthetic or negative-control
 result is not a public qualification; report only an executed managed run.
+
+### Visual gallery for the account and OAuth screens
+
+On the frozen candidate in a clean worktree, opt into gallery capture
+with a unique, nonsecret run ID. Use a new report directory for each run:
+
+```sh
+run=visual-$(date +%s)
+report="$PWD/tests/artifacts/$run"
+VISUAL_GALLERY_RUN_ID="$run" ACCEPTANCE_REPORT_DIR="$report" \
+  ./tests/local.sh fresh-group browser contracts
+node tests/browser/support/visual-gallery.mjs \
+  "$report/visual-gallery" "$(git rev-parse HEAD)" "$run"
+```
+
+The browser phase renders every catalogued state at desktop (1440×900) and
+mobile (390×844) viewports and refuses a missing or stale pair. Gallery capture
+checks that OTP fields are empty and masks populated passwords and generated
+app-password results. Use synthetic accounts only and keep raw artifacts private.
+Open `visual-gallery/index.html` and confirm the missing-pairs list is empty.
+The mobile-menu state shows the open menu at mobile width and the persistent
+navigation at desktop width. Human visual review is separate: compare neutral screens to the pinned neutral
+ePDS references and trusted-client screens to their pinned trusted references;
+record adapted screens and the picker-label decision before handoff.
 
 ### Account lifecycle on two nodes
 
@@ -694,7 +718,12 @@ npm run test:incoming-reconciliation
 npm run test:ci-lifecycle
 ```
 
-ESLint dependencies remain isolated under `scripts/lint`; these checks need no
+Svelte SSR entries are compiled into `dist/ssr` by `npm run build`; the same
+build runs in both service and browser images. `npm run typecheck` also runs
+Svelte type and accessibility diagnostics, while lint and formatting include
+components. Run the build before contract tests that load these renderers.
+
+ESLint and Svelte checking dependencies remain isolated under `scripts/lint`; these checks need no
 AiaB or Docker daemon. Script-disabled installation suppresses automatic lifecycle
 scripts, including Lefthook's hook installation. The explicit rebuild runs the
 reviewed native setup for better-sqlite3 and esbuild only. Do not run a plain root

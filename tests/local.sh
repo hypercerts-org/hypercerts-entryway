@@ -12,6 +12,13 @@ command=${1:-help}
 if [[ ${DATABASE_DOMAIN+x} ]]; then
   node "$root/tests/support/database-domains.mjs" --validate "$DATABASE_DOMAIN"
 fi
+# Test images `up` builds. Database-only runs use `test`, so they do not depend
+# on the browser image's Ubuntu package mirror.
+read -r -a test_images <<< "${TEST_IMAGES:-test browser}"
+(( ${#test_images[@]} > 0 )) || { echo 'TEST_IMAGES names no image' >&2; exit 2; }
+for image in "${test_images[@]}"; do
+  [[ "$image" == test || "$image" == browser ]] || { echo "Unknown test image: $image" >&2; exit 2; }
+done
 mkdir -p "$sandbox"
 cd "$sandbox"
 sandbox=$PWD
@@ -73,7 +80,23 @@ JS
   fi
   mv -f -- "$temporary" "$sandbox/incoming-access.json"
 }
-browser() { compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" -e INCOMING_ACCESS_PATH=/run/incoming-access.json browser npx --no-install playwright test --config tests/playwright.config.mjs "$@"; }
+browser() {
+  local -a options=()
+  local candidate gallery status
+  if [[ -n ${VISUAL_GALLERY_RUN_ID:-} ]]; then
+    [[ "$VISUAL_GALLERY_RUN_ID" =~ ^[a-zA-Z0-9._-]+$ ]] || { echo 'Invalid visual gallery run ID' >&2; return 2; }
+    status=$(git -C "$root" status --porcelain) || return
+    [[ -z "$status" ]] || { echo 'Visual gallery requires a clean worktree' >&2; return 2; }
+    candidate=$(git -C "$root" rev-parse HEAD) || return
+    gallery="$artifacts/visual-gallery"
+    mkdir -- "$gallery" || return
+    options=(-e VISUAL_GALLERY_DIR=/app/artifacts/visual-gallery -e "VISUAL_GALLERY_CANDIDATE_ID=$candidate" -e "VISUAL_GALLERY_RUN_ID=$VISUAL_GALLERY_RUN_ID")
+  fi
+  compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" -e INCOMING_ACCESS_PATH=/run/incoming-access.json "${options[@]}" browser npx --no-install playwright test --config tests/playwright.config.mjs "$@" || return
+  if [[ -n ${VISUAL_GALLERY_RUN_ID:-} ]]; then
+    node "$root/tests/browser/support/visual-gallery.mjs" "$gallery" "$candidate" "$VISUAL_GALLERY_RUN_ID"
+  fi
+}
 external_browser() { local phase=$1; compose run --rm --no-deps -e "EXTERNAL_PHASE=$phase" browser npx --no-install playwright test --config tests/external.playwright.config.mjs 2>&1 | tee "$artifacts/external-browser-$phase.log" | python3 "$root/scripts/ci-summary.py"; }
 migration_command() { compose exec -T entryway node tests/support/external-migration.mjs "$@"; }
 case "$command" in
@@ -140,6 +163,10 @@ case "$command" in
         export DATABASE_URL=postgresql://authority_owner@entryway-postgres/account_authority
       fi
     done
+    # A group of only database contracts never runs the browser image.
+    database_only=1
+    for step in "$@"; do [[ "$step" == database-contracts ]] || database_only=0; done
+    if (( database_only )); then export TEST_IMAGES=${TEST_IMAGES:-test}; fi
     # Cleanup removes the project's volumes, so never target the persistent project.
     if [[ "$SANDBOX_PROJECT" == hypercerts-entryway ]]; then
       export SANDBOX_PROJECT="hypercerts-entryway-group-$(date +%s)-$$"
@@ -203,7 +230,7 @@ case "$command" in
     fi
     deno task sandbox up --build
     compose up -d --wait --no-deps pds3
-    compose build test browser
+    compose build "${test_images[@]}"
     deno task sandbox access --json > "$sandbox/access.json"
     node "$root/tests/atmosphere/validate-access.mjs" "$sandbox/access.json" "$project"
     ;;

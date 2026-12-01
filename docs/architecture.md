@@ -128,9 +128,23 @@ operations together. Shared accounts code owns common facts, validation and proo
 primitives. A shared account summary can display feature-owned panels supplied by
 composition without importing those features.
 
+Browser pages are Svelte 5 components rendered on the server inside Express.
+Each feature exposes its components through one `ssr.ts` module, imported as
+`#entryway-ssr/<feature>`; shared components live in `src/ui`. Express keeps
+routing, cookies, status codes, headers and redirects. A component receives
+typed display data, the CSRF token and the selected DID, and renders native
+forms that work without JavaScript. Binding checks, fresh proof and credential
+writes stay in the feature's handlers. The architecture check rejects a
+component importing database, HTTP, protocol or account modules, or server
+packages. Components escape their output; `createRawSnippet` only combines
+markup that Svelte has already rendered. `src/ui/page.ts` wraps the body in a
+shell chosen by the handler: `oauth` (497px), `standalone` (420px), `settings`
+(640px) or the full `account` console. The server selects the brand from the
+validated client ID; client metadata never changes the palette.
+
 Browser forms for emailed account proofs retain the opaque challenge ID separately
-from the visible code, then combine them server-side. Render selectors through the
-HTML-escaping hidden-field helper; never infer a selector by searching for a code.
+from the visible code, then combine them server-side. Render selectors as hidden
+fields; never infer a selector by searching for a code.
 The primary-email change flow is the reference for browser-only proof issuance.
 Keep default protocol/XRPC proof-token behavior unchanged.
 Changes to shared transaction contracts, browser identity, signing custody and
@@ -368,14 +382,27 @@ version. Before publishing a code, the store checks the same membership ID,
 generations and requested grant scopes. Request deletion uses the same lock as
 update and consumption, preventing a delayed update from recreating it.
 
+For maintainers, one authorization request keeps one active attempt: admission
+records the entry owner, device and flow id, and replacing the flow retires the
+previous one and rebinds the same request instead of starting a new attempt.
+Reopening the authorization URL resumes that bound flow — consent, account
+choice or signup — without sending another code. If the bound flow no longer
+exists, for example after account revocation, the same browser starts a new
+attempt for the request instead. Choosing another mailbox
+answers with a redirect to the same entry and always requires fresh mailbox
+proof, so a reload cannot act on a retired flow id.
+
 The separate `runExchange` context carries the consumed code's DID, client and
 approval generations across provider awaits. Token insertion checks those
 generations atomically: grant revocation invalidates a consumed or published
 code, including after fresh consent. Device-forget blocks a pending remembered
 authorization but does not invalidate an already-published code. Provider
 validation remains in place. Failed authorization inside the outer transaction
-also rolls back the provider's request deletion; an expired request is rejected
-and cleaned on its next access.
+also rolls back the provider's request deletion. An expired request reopened by
+the browser that started it is deleted and answered with an `access_denied`
+callback to the client. Any other browser is refused without a callback, and the
+row is left in place, so the stored request parameters are released only to
+the browser that began the attempt.
 
 For operators upgrading a fleet, old codes without an approval version fail
 closed and clients must restart authorization. Legacy memberships without an ID
@@ -402,8 +429,17 @@ is revalidated with `accountAccess.requireBoundAccount` on every selected page
 request. Every settings action carries the DID; duplicate or conflicting
 selectors are rejected. The DID does not persist selection authority: tabs
 remain independent, while a revoked session or unbound DID cannot reuse an old
-form or fall through to a sibling account. Settings and email proofs use only the selected DID. No account
+form or fall through to a sibling account. Settings and email proofs use only the selected DID. Browser app-password creation rechecks the selected DID's binding inside the credential transaction, so a mailbox change committed meanwhile cannot attach the new credential to a sibling account. No account
 schema or persistent selection state is added.
+
+The account console presents an overview and separate Account, Devices, Apps,
+and About views, following the information architecture of the [stock PDS
+account UI](https://github.com/bluesky-social/atproto/tree/main/packages/oauth/oauth-provider-ui/src/routes/account/u/%24accountId).
+Account owns identity, recovery, lifecycle and enrolled data-server actions;
+Devices owns browser sessions and remembered devices; Apps owns application
+grants, sessions and app passwords. Links and action destinations retain the
+selected DID. Completed sign-outs and changes that invalidate the session return
+to sign-in instead of assuming that account access remains available.
 
 ### Confirm it's you
 

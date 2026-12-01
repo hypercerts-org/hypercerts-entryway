@@ -57,8 +57,10 @@ export function createLifecycle({
       const nonce = randomUUID();
       const rendered = renderExperiencePage({
         title: "Service temporarily unavailable",
-        body: `<p role="alert">This request was not started.</p><p>Return to the previous page and review your details. Retry when service resumes. Details you have not submitted are not saved by this response.</p><button id="go-back" type="button">Return to previous page</button><script nonce="${nonce}">document.getElementById("go-back").addEventListener("click",()=>{if(history.length>1)history.back();else location.assign("/")})</script>`,
-        policy: { scriptNonce: nonce },
+        body: `<p role="alert">This request was not started.</p><p>Return to the previous page and review your details. Retry when service resumes. Details you have not submitted are not saved by this response.</p><button id="go-back" class="primary-action" type="button">Return to previous page</button><script nonce="${nonce}">document.getElementById("go-back").addEventListener("click",()=>{if(history.length>1)history.back();else location.assign("/")})</script>`,
+        // A plain page in the standalone shell: it must render while the
+        // service is unavailable, without depending on feature components.
+        policy: { scriptNonce: nonce, layout: "standalone" },
       });
       response.setHeader(
         "Content-Security-Policy",

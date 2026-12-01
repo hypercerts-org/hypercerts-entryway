@@ -21,6 +21,7 @@ export interface ConnectedAppsDependencies<Request> {
     revokeBrowserSession(req: Request, sessionId: string): Promise<void>;
     stores: {
       listAccountTokens(did: string): Promise<Token[]>;
+      deleteToken(id: string): Promise<void>;
       listAccountGrants(did: string): Promise<Grant[]>;
       listDeviceAccounts(filter: { did: string }): Promise<Device[]>;
       revokeClientGrant(did: string, clientId: string): Promise<boolean>;
@@ -39,15 +40,18 @@ export async function queryConnectedApps<Request>(
   { oauth, legacy }: ConnectedAppsDependencies<Request>,
   req: Request,
   did: string,
+  view?: "apps" | "devices",
 ) {
   const [sessions, passwords, legacySessions, tokens, grants, devices] =
     await Promise.all([
-      oauth.listBrowserSessions(req),
-      legacy ? legacy.listAppPasswords(did) : { passwords: [] },
-      legacy ? legacy.listSessions(did) : [],
-      oauth.stores.listAccountTokens(did),
-      oauth.stores.listAccountGrants(did),
-      oauth.stores.listDeviceAccounts({ did }),
+      view === "apps" ? [] : oauth.listBrowserSessions(req),
+      legacy && view !== "devices"
+        ? legacy.listAppPasswords(did)
+        : { passwords: [] },
+      legacy && view !== "devices" ? legacy.listSessions(did) : [],
+      view === "devices" ? [] : oauth.stores.listAccountTokens(did),
+      view === "devices" ? [] : oauth.stores.listAccountGrants(did),
+      view === "apps" ? [] : oauth.stores.listDeviceAccounts({ did }),
     ]);
   return {
     baSessions: sessions.map(({ id, userAgent, createdAt }) => ({
@@ -109,6 +113,22 @@ export function forgetDevice<Request>(
   deviceId: string,
 ): Promise<boolean> {
   return oauth.stores.removeDeviceAccount(deviceId, did);
+}
+
+export async function revokeOAuthSession<Request>(
+  db: { transact<T>(operation: () => Promise<T>): Promise<T> },
+  oauth: ConnectedAppsDependencies<Request>["oauth"],
+  did: string,
+  sessionId: string,
+): Promise<boolean> {
+  return db.transact(async () => {
+    const token = (await oauth.stores.listAccountTokens(did)).find(
+      (item) => item.id === sessionId,
+    );
+    if (!token) return false;
+    await oauth.stores.deleteToken(token.id);
+    return true;
+  });
 }
 
 export function revokeGrant<Request>(

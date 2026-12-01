@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { renderMigrationPanel } from "../../../dist/src/features/pds-migration/page.mjs";
+import { renderMigrationPanel } from "#entryway-ssr/pds-migration";
 import { createMigrationProof } from "../../../dist/src/features/pds-migration/proof.mjs";
 import { createSignupForm } from "../../../dist/src/features/account-registration/page.mjs";
 
@@ -12,28 +12,27 @@ test("registry forms require an eligible choice and retain saved destination", a
     get: async () => null,
   };
   const db = { list: async () => [] };
-  const form = createSignupForm({ db, config, accounts, fields: () => "" });
+  const form = createSignupForm({ db, config, accounts });
   let html = await form({}, {});
   assert.match(html, /Choose a data server/);
   assert.match(html, /https:\/\/other.test/);
   hosts = [];
   html = await form({}, {});
   assert.match(html, /No data server is currently available/);
-  assert.match(html, /<button disabled>/);
+  assert.match(html, /<button[^>]*type="submit"[^>]*disabled/);
   const panel = renderMigrationPanel({
-    config,
-    a: { pdsId: "source" },
+    servers: [],
+    pdsId: "source",
     csrf: "x",
-    accountContext: { did: "did:plc:test" },
-    migration: {},
+    did: "did:plc:test",
     registry: true,
-    destinations: [],
+    recoveryRequired: false,
     migrationState: {
       targetPdsId: "retained",
       phase: "pending",
       updatedAt: new Date(),
     },
-  });
+  }).body;
   assert.match(panel, /retained/);
   assert.match(panel, /Resume data server migration/);
 });
@@ -117,16 +116,17 @@ test("static forms retain their default and completed move can be replayed", asy
     db: { list: async () => [] },
     config,
     accounts: { get: async () => null },
-    fields: () => "",
   });
   assert.doesNotMatch(await form({}, {}), /Choose a data server/);
   const staticPanel = renderMigrationPanel({
-    config,
-    a: { pdsId: "source" },
+    servers: config.pds,
+    pdsId: "source",
     csrf: "x",
-    accountContext: { did: "did:plc:test" },
-    migration: {},
-  });
+    did: "did:plc:test",
+    migrationState: null,
+    recoveryRequired: false,
+  }).body;
+  assert.match(staticPanel, /https:\/\/host.test/);
   assert.doesNotMatch(staticPanel, /Choose a data server/);
   const { createMigrationActions } =
     await import("../../../dist/src/features/pds-migration/actions.mjs");
