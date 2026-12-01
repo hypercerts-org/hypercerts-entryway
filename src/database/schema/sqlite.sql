@@ -550,6 +550,12 @@ CREATE TABLE `pds_qualification_attempts` (
 	CONSTRAINT `fk_pds_qualification_attempts_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
 );
 --> statement-breakpoint
+CREATE TABLE `request_limits` (
+	`key` text PRIMARY KEY,
+	`count` integer NOT NULL,
+	`window_ends_at` integer NOT NULL
+);
+--> statement-breakpoint
 CREATE TABLE `session` (
 	`id` text PRIMARY KEY,
 	`expiresAt` integer NOT NULL,
@@ -622,6 +628,7 @@ CREATE UNIQUE INDEX `pds_host_lifecycle_command` ON `pds_host_lifecycle_events` 
 CREATE UNIQUE INDEX `pds_placement_operation` ON `pds_placement_reservations` (`operation_id`);--> statement-breakpoint
 CREATE UNIQUE INDEX `pds_qualification_request` ON `pds_qualification_attempts` (`host_id`,`request_key`);--> statement-breakpoint
 CREATE INDEX `pds_qualification_intent` ON `pds_qualification_attempts` (`host_id`,`method`,`intent_digest`);--> statement-breakpoint
+CREATE INDEX `request_limit_window` ON `request_limits` (`window_ends_at`);--> statement-breakpoint
 CREATE INDEX `session_user_id` ON `session` (`userId`);--> statement-breakpoint
 CREATE UNIQUE INDEX `user_email_ci` ON `user` (lower("email"));--> statement-breakpoint
 CREATE INDEX `verification_identifier` ON `verification` (`identifier`);

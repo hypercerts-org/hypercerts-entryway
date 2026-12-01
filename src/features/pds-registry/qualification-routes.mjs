@@ -20,6 +20,8 @@ const methodOptions =
   controllerQualificationWriteRequestSchema.shape.method.options;
 const invalid = () =>
   new HttpError(400, "InvalidRequest", "Invalid qualification request");
+export const consumeBudget = { limit: 60, windowMs: 60_000 };
+export const issueBudget = { limit: 20, windowMs: 600_000 };
 
 export function mountPdsQualificationRoutes({
   app,
@@ -27,8 +29,47 @@ export function mountPdsQualificationRoutes({
   registry,
   qualification,
   authorizeQualificationHost,
+  limits,
 }) {
+  if (!limits) throw new Error("PdsQualificationLimitsUnavailable");
   const origin = new URL(config.issuer).origin;
+  // Budgets are shared across nodes and spent before authentication, so
+  // failed credentials and unknown grants count. The consume budget is per
+  // client address; issuance is also scoped to the requested host.
+  const limited = (budget, scope) => async (req, res, next) => {
+    try {
+      const { allowed, retryAfterMs } = await limits.spend(
+        scope(req),
+        budget.limit,
+        budget.windowMs,
+      );
+      if (allowed) return next();
+      res.set("Cache-Control", "no-store");
+      res.set(
+        "Retry-After",
+        String(Math.max(1, Math.ceil(retryAfterMs / 1000))),
+      );
+      return next(
+        new HttpError(
+          429,
+          "RateLimitExceeded",
+          "Please wait before trying again",
+        ),
+      );
+    } catch (error) {
+      return next(error);
+    }
+  };
+  const consumeLimit = limited(consumeBudget, (req) =>
+    JSON.stringify(["pds-qualification-consume", req.ip ?? ""]),
+  );
+  const issueLimit = limited(issueBudget, (req) =>
+    JSON.stringify([
+      "pds-qualification-issue",
+      String(req.params.hostId).slice(0, 128),
+      req.ip ?? "",
+    ]),
+  );
   const handle = (requiresHostOperator, handler) => async (req, res, next) => {
     res.set("Cache-Control", "no-store");
     try {
@@ -80,6 +121,7 @@ export function mountPdsQualificationRoutes({
 
   app.post(
     consumePath,
+    consumeLimit,
     handle(false, async (req, res) => {
       if (!req.is("application/json")) throw invalid();
       const grant = schemeCredential(req.get("authorization"), "Bearer");
@@ -90,6 +132,7 @@ export function mountPdsQualificationRoutes({
 
   app.get(
     issuePath,
+    issueLimit,
     handle(true, async (req, res) => {
       const host = await registry.readHost(req.params.hostId);
       if (!host) throw new HttpError(404, "NotFound", "Host not found");
@@ -109,6 +152,7 @@ export function mountPdsQualificationRoutes({
   );
   app.post(
     issuePath,
+    issueLimit,
     form,
     handle(true, async (req, res) => {
       const fromForm = Boolean(req.is("application/x-www-form-urlencoded"));

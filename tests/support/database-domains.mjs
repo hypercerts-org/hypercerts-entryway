@@ -52,6 +52,7 @@ export const databaseDomains = {
     "pds-lifecycle",
     "pds-registry-routes",
     "pds-registry-targets",
+    "request-limits",
   ],
   routes: [
     "src/features/email-login/routes.test.mjs",

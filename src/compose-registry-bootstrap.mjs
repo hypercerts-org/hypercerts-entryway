@@ -19,6 +19,7 @@ import { createPdsQualificationStore } from "./database/drizzle/pds-qualificatio
 import { createPdsQualification } from "./features/pds-registry/qualification.js";
 import { createPdsEnrollment } from "./database/drizzle/pds-registry-enrollment.js";
 import { createPdsRegistry } from "./database/drizzle/pds-registry.js";
+import { createRequestLimits } from "./database/drizzle/request-limits.js";
 import { createPdsOutboundCheckStore } from "./database/drizzle/pds-registry-checks.js";
 import { pdsRegistryKeyStatus } from "./database/pds-registry-bootstrap.js";
 import { pdsPublicTrust } from "./features/pds-registry/trust.mjs";
@@ -40,6 +41,8 @@ export function createRegistryBootstrap({
   registryTargets = snapshotPdsRegistryVerifier(registryTargets);
   const app = express();
   app.disable("x-powered-by");
+  // Match the serving app: one ingress hop supplies the client address.
+  app.set("trust proxy", 1);
   app.use((_req, res, next) => {
     res.locals.operationId = randomUUID();
     res.setHeader("x-request-id", res.locals.operationId);
@@ -127,6 +130,7 @@ export function createRegistryBootstrap({
     verifier: registryTargets,
     ...config.pdsHealth,
   });
+  const qualificationLimits = createRequestLimits(db);
   mountPdsRegistryRoutes({
     app,
     config,
@@ -136,6 +140,7 @@ export function createRegistryBootstrap({
     enrollment,
     qualification,
     authorizeQualificationHost,
+    qualificationLimits,
     health,
     incidents,
     phase,
@@ -173,6 +178,7 @@ export function createRegistryBootstrap({
     enrollment,
     qualification,
     authorizeQualificationHost,
+    qualificationLimits,
     health,
     incidents,
     placement,

@@ -865,6 +865,17 @@ export const controller_challenges = table(
   (t) => [index("controller_challenge_expiry").on(t.expires_at)],
 );
 
+/** Shared request budgets for unauthenticated or operator-scoped admin routes. */
+export const request_limits = table(
+  "request_limits",
+  {
+    key: text("key").primaryKey(),
+    count: count("count").notNull(),
+    window_ends_at: count("window_ends_at").notNull(),
+  },
+  (t) => [index("request_limit_window").on(t.window_ends_at)],
+);
+
 export const pds_qualification_attempts = table(
   "pds_qualification_attempts",
   {

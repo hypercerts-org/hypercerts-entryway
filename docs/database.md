@@ -211,6 +211,8 @@ in the CLI, and cannot recover a lost grant. An unused expired grant requires a
 new explicit authorization. Grants expire no later than the original binding
 statement (at most 30 seconds); do not copy them to a report or log.
 
+Both qualification routes spend a database-backed budget shared by all nodes before checking credentials, so failed attempts count. The issuance page and request allow 20 requests per client address and host in ten minutes; consumption allows 60 requests per client address per minute. Over budget, Entryway returns `429 RateLimitExceeded` with `Retry-After`; wait rather than retrying immediately. The registry-bootstrap service trusts one ingress hop for the client address, as the serving application does. These budget rows are operational state and do not block enrollment or retirement.
+
 Only the scoped bearer is accepted by `POST /admin/pds-registry/qualification/consume`,
 with the issued `scope` as its JSON body. The controller must match the actual
 method, intent and live route before using it. Entryway checks the current

@@ -262,6 +262,7 @@ export async function createApp({
     enrollment: registryRuntime?.enrollment,
     qualification: registryRuntime?.qualification,
     authorizeQualificationHost: registryRuntime?.authorizeQualificationHost,
+    qualificationLimits: registryRuntime?.qualificationLimits,
     health: registryRuntime?.health,
     incidents: registryRuntime?.incidents,
     phase: registryRuntime?.phase,

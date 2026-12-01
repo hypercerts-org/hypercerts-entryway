@@ -504,6 +504,65 @@ test("controller consumption continues to accept only the scoped bearer", async 
   assert.deepEqual(f.descriptions, [hostA, hostA]);
 });
 
+test("qualification routes spend shared budgets before authentication", async (t) => {
+  const f = await fixture(t);
+  const { consumeBudget, issueBudget } =
+    await import("../../dist/src/features/pds-registry/qualification-routes.mjs");
+  const wrong = { authorization: basic("qualification", operatorSecret()) };
+  for (let index = 0; index < issueBudget.limit; index++)
+    assert.equal(
+      (await call(f.app, "GET", issuePath(hostA), wrong)).status,
+      401,
+    );
+  // Failed credentials exhausted this host's budget, including for the
+  // right operator; another host keeps its own budget.
+  const limited = await call(f.app, "GET", issuePath(hostA), {
+    authorization: basic("qualification", f.operatorA),
+  });
+  assert.equal(limited.status, 429);
+  assert.equal(JSON.parse(limited.body).error, "RateLimitExceeded");
+  assert.ok(Number(limited.headers["retry-after"]) > 0);
+  assert.equal(
+    (
+      await call(
+        f.app,
+        "POST",
+        issuePath(hostA),
+        { ...json, authorization: basic("qualification", f.operatorA) },
+        JSON.stringify(writeIntent("limited")),
+      )
+    ).status,
+    429,
+  );
+  assert.equal((await call(f.app, "GET", issuePath(hostB), wrong)).status, 401);
+  assert.deepEqual(f.requests, []);
+  for (let index = 0; index < consumeBudget.limit; index++)
+    assert.equal(
+      (
+        await call(
+          f.app,
+          "POST",
+          consumePath,
+          { ...json, authorization: "Bearer wrong-grant" },
+          "{}",
+        )
+      ).status,
+      403,
+    );
+  assert.equal(
+    (
+      await call(
+        f.app,
+        "POST",
+        consumePath,
+        { ...json, authorization: "Bearer wrong-grant" },
+        "{}",
+      )
+    ).status,
+    429,
+  );
+});
+
 test("qualification operator configuration refuses shared admin or cross-host credentials", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "qualification-config-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
