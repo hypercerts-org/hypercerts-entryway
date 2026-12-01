@@ -170,7 +170,7 @@ test("acknowledged public projection resumes without replay and malformed persis
   await assert.rejects(
     owner.run("did:plc:projection", request, async () => {
       await owner.dispatch(input, callbacks);
-      throw Error("paused after acknowledgement");
+      throw new Error("paused after acknowledgement");
     }),
     /paused after acknowledgement/,
   );
@@ -188,7 +188,7 @@ test("acknowledged public projection resumes without replay and malformed persis
       await owner.dispatch(descriptor, {
         ...noExternalResult,
         send: async () => {
-          throw Error("response lost");
+          throw new Error("response lost");
         },
         observe: async () => ({ state: "diverged" }),
       });
@@ -221,7 +221,7 @@ test("operator-approved unapplied recovery records a new attempt; divergent obse
     ...noExternalResult,
     send: async () => {
       sends++;
-      if (sends === 1) throw Error("before acknowledgement");
+      if (sends === 1) throw new Error("before acknowledgement");
     },
     observe: async () => ({ state }),
   };
@@ -256,7 +256,7 @@ test("replay-safe recovery retains a truthful previous-attempt disposition", asy
   const callbacks = {
     ...noExternalResult,
     send: async () => {
-      if (++sends === 1) throw Error("response lost after effect");
+      if (++sends === 1) throw new Error("response lost after effect");
     },
     observe: async () => ({ state: "replay-safe" }),
   };
@@ -475,7 +475,7 @@ for (const disposition of ["unapplied", "replay-safe"])
     const callbacks = {
       ...noExternalResult,
       send: async () => {
-        if (++sends === 1) throw Error("Original response lost");
+        if (++sends === 1) throw new Error("Original response lost");
       },
       observe: async () => {
         observations++;
@@ -522,7 +522,7 @@ for (const disposition of ["unapplied", "replay-safe"])
     const active = successor.run(resource, request, async () => {
       entered.resolve();
       await release.promise;
-      throw Error("Paused owner ended");
+      throw new Error("Paused owner ended");
     });
     const rejected = assert.rejects(active, /Paused owner ended/);
     await entered.promise;
@@ -631,7 +631,7 @@ test(
         owner.dispatch(descriptor, {
           ...noExternalResult,
           send: async () => {
-            throw Error("Completed transport rejection");
+            throw new Error("Completed transport rejection");
           },
           observe: async () => ({ state: "unapplied" }),
         }),
@@ -709,7 +709,7 @@ test("attempt authorization refusal preserves the original approved uncertain ma
     ...noExternalResult,
     send: async () => {
       sends++;
-      throw Error("response lost");
+      throw new Error("response lost");
     },
     observe: async () => ({ state: "unapplied" }),
   };
@@ -727,7 +727,7 @@ test("attempt authorization refusal preserves the original approved uncertain ma
         {
           ...descriptor,
           authorizeAttempt: async () => {
-            throw Error("policy changed");
+            throw new Error("policy changed");
           },
         },
         callbacks,

@@ -52,7 +52,7 @@ test("registry application liveness does not read the unavailable authority", as
   let resourceReads = 0;
   accounts.associatedPds = async () => {
     resourceReads++;
-    throw Error("authority unavailable");
+    throw new Error("authority unavailable");
   };
   t.mock.module(
     new URL("../../dist/src/compose-accounts.mjs", import.meta.url),

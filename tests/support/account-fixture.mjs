@@ -127,7 +127,7 @@ export async function fixture(
   await boot();
   const recover = async (resource, action = "retry-if-safe") => {
     const attempt = await accounts.ownership.pendingExternal(resource);
-    if (!attempt) throw Error("Missing pending fixture attempt");
+    if (!attempt) throw new Error("Missing pending fixture attempt");
     // This controlled transport has already returned; there is no queued work.
     // Real process/upstream isolation is exercised separately by the AiaB drill.
     await accounts.ownership.approveRecovery({

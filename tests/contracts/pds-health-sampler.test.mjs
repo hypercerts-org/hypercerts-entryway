@@ -263,8 +263,8 @@ test("configuration conflicts are reported once while a retirement race stays qu
     timeoutMs: 500,
     health: {
       claim: async (id) => {
-        if (id === "retiring") throw Error("PdsHealthRevisionConflict");
-        if (!currentPolicyMatches) throw Error("PdsHealthPolicyConflict");
+        if (id === "retiring") throw new Error("PdsHealthRevisionConflict");
+        if (!currentPolicyMatches) throw new Error("PdsHealthPolicyConflict");
         return { hostId: id };
       },
       complete: async () => {},

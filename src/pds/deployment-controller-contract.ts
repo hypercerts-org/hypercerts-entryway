@@ -395,13 +395,13 @@ export function verifyControllerQualificationCompletion(
   let key: KeyObject;
   try {
     const configured = keys.get(completion.issuer)?.get(completion.keyId);
-    if (!configured) throw Error();
+    if (!configured) throw new Error();
     key =
       configured instanceof Object && "type" in configured
         ? (configured as KeyObject)
         : createPublicKey(configured);
     if (key.type !== "public" || key.asymmetricKeyType !== "ed25519")
-      throw Error();
+      throw new Error();
     if (
       Buffer.from(completion.signature, "base64url").toString("base64url") !==
         completion.signature ||
@@ -412,7 +412,7 @@ export function verifyControllerQualificationCompletion(
         Buffer.from(completion.signature, "base64url"),
       )
     )
-      throw Error();
+      throw new Error();
   } catch {
     throw new ControllerContractError("ControllerIdentityMismatch");
   }

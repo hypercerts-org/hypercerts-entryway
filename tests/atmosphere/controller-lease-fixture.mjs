@@ -16,7 +16,7 @@ function readJson(request) {
       size += chunk.length;
       if (size > 65_536) {
         request.destroy();
-        reject(Error("oversize"));
+        reject(new Error("oversize"));
         return;
       }
       chunks.push(chunk);
@@ -25,7 +25,7 @@ function readJson(request) {
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
       } catch {
-        reject(Error("invalid"));
+        reject(new Error("invalid"));
       }
     });
     request.on("error", reject);

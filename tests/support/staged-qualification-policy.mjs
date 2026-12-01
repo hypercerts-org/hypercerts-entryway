@@ -1,7 +1,8 @@
+const byCodeUnit = (a, b) => Number(a > b) - Number(a < b);
 /** A sandbox observation never authenticates code or configuration read at launch. */
 export function stagedObservation(before, after, cases) {
   if (JSON.stringify(before) !== JSON.stringify(after))
-    throw Error("Qualification destination changed during test");
+    throw new Error("Qualification destination changed during test");
   const expected = [
     {
       project: "cutover-at-entryway",
@@ -32,9 +33,10 @@ export function stagedObservation(before, after, cases) {
     `${entry.project}:${entry.name}:${entry.status}:${entry.retry}`;
   if (
     !Array.isArray(cases) ||
-    cases.map(key).sort().join("\n") !== expected.map(key).sort().join("\n")
+    cases.map(key).sort(byCodeUnit).join("\n") !==
+      expected.map(key).sort(byCodeUnit).join("\n")
   )
-    throw Error(
+    throw new Error(
       "Qualification did not execute the required cases successfully",
     );
   return {

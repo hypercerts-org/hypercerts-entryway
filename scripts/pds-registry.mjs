@@ -7,7 +7,7 @@ async function protectedFile(path) {
   try {
     const stat = await file.stat();
     if (!stat.isFile() || (stat.mode & 0o077) !== 0 || stat.size > 65_536)
-      throw Error("InvalidProtectedInput");
+      throw new Error("InvalidProtectedInput");
     const buffer = Buffer.alloc(65_537);
     let used = 0;
     while (used < buffer.length) {
@@ -20,7 +20,7 @@ async function protectedFile(path) {
       if (!bytesRead) break;
       used += bytesRead;
     }
-    if (used > 65_536) throw Error("InvalidProtectedInput");
+    if (used > 65_536) throw new Error("InvalidProtectedInput");
     return buffer.subarray(0, used).toString("utf8");
   } finally {
     await file.close();
@@ -49,7 +49,7 @@ function argumentsFor(argv) {
     ].includes(command) ||
     rest.length % 2
   )
-    throw Error("InvalidArguments");
+    throw new Error("InvalidArguments");
   const options = {};
   for (let i = 0; i < rest.length; i += 2) {
     const name = rest[i];
@@ -67,7 +67,7 @@ function argumentsFor(argv) {
       Object.hasOwn(options, name) ||
       !rest[i + 1]
     )
-      throw Error("InvalidArguments");
+      throw new Error("InvalidArguments");
     options[name] = rest[i + 1];
   }
   const hostCommand = [
@@ -112,7 +112,7 @@ function argumentsFor(argv) {
         !Number.isSafeInteger(Number(options["--expected-generation"])) ||
         !/^[a-f0-9]{64}$/.test(options["--fingerprint"])))
   )
-    throw Error("InvalidArguments");
+    throw new Error("InvalidArguments");
   const base = new URL(options["--url"]);
   if (
     base.protocol !== "https:" ||
@@ -122,7 +122,7 @@ function argumentsFor(argv) {
     base.hash ||
     base.pathname !== "/"
   )
-    throw Error("InvalidArguments");
+    throw new Error("InvalidArguments");
   return { command, options, base };
 }
 try {
@@ -131,7 +131,7 @@ try {
     /\r?\n$/,
     "",
   );
-  if (!password) throw Error("InvalidProtectedInput");
+  if (!password) throw new Error("InvalidProtectedInput");
   const body = [
     "stage",
     "attest",
@@ -225,7 +225,7 @@ try {
             typeof grant !== "string" ||
             !/^ewq_[A-Za-z0-9_-]{43}$/.test(grant)))
       )
-        throw Error("UnexpectedQualificationResult");
+        throw new Error("UnexpectedQualificationResult");
       if (grant !== undefined) {
         const file = await open(
           options["--grant-file"],
@@ -252,7 +252,7 @@ try {
         !["bootstrap", "registry-serving"].includes(result.phase) ||
         !Number.isSafeInteger(result.generation)
       )
-        throw Error("UnexpectedPhaseResult");
+        throw new Error("UnexpectedPhaseResult");
       console.log(
         JSON.stringify({ phase: result.phase, generation: result.generation }),
       );
@@ -264,7 +264,7 @@ try {
         ) ||
         !Number.isSafeInteger(result.lifecycleVersion)
       )
-        throw Error("UnexpectedLifecycleResult");
+        throw new Error("UnexpectedLifecycleResult");
       console.log(
         JSON.stringify({
           hostId: result.hostId,
@@ -274,7 +274,8 @@ try {
         }),
       );
     } else if (command === "revoke-callback") {
-      if (result.revoked !== true) throw Error("UnexpectedRevocationResult");
+      if (result.revoked !== true)
+        throw new Error("UnexpectedRevocationResult");
       console.log(JSON.stringify({ revoked: true }));
     } else if (command === "status")
       console.log(
@@ -315,14 +316,14 @@ try {
         revision !== Number(options["--revision"]) ||
         fingerprint !== options["--fingerprint"]
       )
-        throw Error("UnexpectedPolicyResult");
+        throw new Error("UnexpectedPolicyResult");
       console.log(
         JSON.stringify({ policy: { revision, generation, fingerprint } }),
       );
     } else if (command === "check") {
       const last = result.outbound?.last;
       if (!last || last.revision !== Number(options["--revision"]))
-        throw Error("UnexpectedCheckRevision");
+        throw new Error("UnexpectedCheckRevision");
       console.log(
         JSON.stringify({
           outbound: {

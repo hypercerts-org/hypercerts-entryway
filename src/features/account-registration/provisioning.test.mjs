@@ -432,7 +432,7 @@ test("registration maps malformed fields before signing or PDS mutation", async 
   let signatures = 0;
   f.accounts.plcSigner.signGenesis = async () => {
     signatures++;
-    throw Error("Unexpected signing");
+    throw new Error("Unexpected signing");
   };
   for (const [input, error] of [
     [null, "InvalidRequest"],
@@ -480,7 +480,7 @@ test("registration rejects invalid hosted handles before signing or PDS mutation
   let signatures = 0;
   f.accounts.plcSigner.signGenesis = async () => {
     signatures++;
-    throw Error("Unexpected signing");
+    throw new Error("Unexpected signing");
   };
   for (const handle of [
     "ab.entryway.atmosbox.test",
@@ -545,7 +545,7 @@ for (const domain of [".entryway.atmosbox.test", "entryway.atmosbox.test"]) {
     let signatures = 0;
     f.accounts.plcSigner.signGenesis = async () => {
       signatures++;
-      throw Error("Unexpected signing");
+      throw new Error("Unexpected signing");
     };
     for (const handle of [
       "aliceentryway.atmosbox.test",
@@ -1316,7 +1316,7 @@ test("reservation-time ineligibility keeps a stable pending refusal", async (t) 
       };
     },
     async beginFirstDispatch() {
-      throw Error("must not dispatch");
+      throw new Error("must not dispatch");
     },
   };
   const f = await fixture(t, undefined, { placement });

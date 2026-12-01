@@ -7,7 +7,7 @@ export async function loadPdsRegistryTargets(path) {
   try {
     const input = await readProtectedJson(path, 65_536);
     if (!input || typeof input !== "object" || Array.isArray(input))
-      throw Error();
+      throw new Error();
     const targets = new Map();
     for (const [origin, addresses] of Object.entries(input)) {
       const url = new URL(origin);
@@ -26,9 +26,9 @@ export async function loadPdsRegistryTargets(path) {
           (address) => typeof address !== "string" || !isIP(address),
         )
       )
-        throw Error();
+        throw new Error();
       const literal = url.hostname.replace(/^\[|\]$/g, "");
-      if (isIP(literal) && !addresses.includes(literal)) throw Error();
+      if (isIP(literal) && !addresses.includes(literal)) throw new Error();
       targets.set(origin, [...addresses]);
     }
     return targets;
@@ -87,7 +87,7 @@ export function pdsVerifierPolicy(revision, verifier) {
       new URL(revision.publicUrl).origin,
       new URL(revision.internalUrl).origin,
     ]),
-  ].sort();
+  ].sort((a, b) => Number(a > b) - Number(a < b));
   const entries = origins.map((origin) => [
     origin,
     verifier.targets.get(origin) ?? null,

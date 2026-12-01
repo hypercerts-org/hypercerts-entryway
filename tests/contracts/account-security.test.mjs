@@ -2030,7 +2030,7 @@ test("Better Auth verification and its queued mail roll back together on callbac
   const queue = f.mail.queueOtp;
   f.mail.queueOtp = async (input) => {
     await queue(input);
-    throw Error("forced queue failure");
+    throw new Error("forced queue failure");
   };
   await assert.rejects(
     f.oauth.sendSignInCode(f.alice.email),
@@ -2058,7 +2058,7 @@ test("stale saved deletion authorization cannot manufacture another deletion adm
   f.accounts.deleteAccount = async (did) => {
     if (fail) {
       fail = false;
-      throw Error("Controlled stop after local authorization");
+      throw new Error("Controlled stop after local authorization");
     }
     calls++;
     return perform(did);

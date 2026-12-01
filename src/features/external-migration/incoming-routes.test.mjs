@@ -543,7 +543,7 @@ test("published incoming offer cannot claim a different or drained revision", as
   let available = true;
   const placement = {
     async offer() {
-      if (!available) throw Error("PdsLifecycleIneligible");
+      if (!available) throw new Error("PdsLifecycleIneligible");
       return {
         id: "pds1",
         url: "https://destination.example.test",
@@ -552,7 +552,7 @@ test("published incoming offer cannot claim a different or drained revision", as
       };
     },
     async reserve() {
-      if (!available) throw Error("PdsLifecycleIneligible");
+      if (!available) throw new Error("PdsLifecycleIneligible");
       return { revision, public_target: "https://destination.example.test" };
     },
   };

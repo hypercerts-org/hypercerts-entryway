@@ -15,7 +15,8 @@ import {
 
 const directory = mkdtempSync(join(tmpdir(), "controller-mtls-"));
 const path = (name) => join(directory, name);
-const openssl = (...args) => execFileSync("openssl", args, { stdio: "ignore" });
+const openssl = (...args) =>
+  execFileSync("/usr/bin/openssl", args, { stdio: "ignore" });
 let server, db;
 try {
   openssl(
@@ -311,7 +312,10 @@ try {
       Promise.race([
         client({ ...base, timeoutMs: 80 }, wallShift).describe(context),
         new Promise((_, reject) =>
-          setTimeout(() => reject(Error("monotonic-deadline-exceeded")), 500),
+          setTimeout(
+            () => reject(new Error("monotonic-deadline-exceeded")),
+            500,
+          ),
         ),
       ]),
       { code: "ControllerUnavailable" },

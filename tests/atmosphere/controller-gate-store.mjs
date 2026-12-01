@@ -99,12 +99,12 @@ export function openControllerGate(path, options = {}) {
           old.binding !== identity &&
           (old.frozen || old.recovery || unresolved)
         )
-          throw Error("ControllerIsolationRequired");
+          throw new Error("ControllerIsolationRequired");
         const generation = old
           ? old.generation + Number(old.binding !== identity)
           : 1;
         if (!Number.isSafeInteger(generation))
-          throw Error("ControllerGenerationExhausted");
+          throw new Error("ControllerGenerationExhausted");
         const recovery = Boolean(old?.recovery || unresolved);
         db.prepare(
           "UPDATE dispatch_attempts SET state='uncertain' WHERE state='pending'",
@@ -127,7 +127,7 @@ export function openControllerGate(path, options = {}) {
   const assertBinding = (request, requireOpen = true) => {
     const current = state();
     if (!current || (requireOpen && (current.frozen || current.recovery)))
-      throw Error("ControllerAdmissionClosed");
+      throw new Error("ControllerAdmissionClosed");
     const [deployment, host, revision, incarnation] = JSON.parse(
       current.binding,
     );
@@ -139,7 +139,7 @@ export function openControllerGate(path, options = {}) {
       request.revision !== revision ||
       request.incarnation !== incarnation
     )
-      throw Error("ControllerBindingChanged");
+      throw new Error("ControllerBindingChanged");
   };
   const leaseRow = (request) =>
     db
@@ -166,11 +166,11 @@ export function openControllerGate(path, options = {}) {
       typeof token !== "string" ||
       !/^[A-Za-z0-9_-]{43}$/.test(token)
     )
-      throw Error("ControllerLeaseMismatch");
+      throw new Error("ControllerLeaseMismatch");
     const expected = Buffer.from(row.token_hash, "hex");
     const actual = tokenHash(token);
     if (expected.length !== actual.length || !timingSafeEqual(expected, actual))
-      throw Error("ControllerLeaseMismatch");
+      throw new Error("ControllerLeaseMismatch");
     if (
       !allowExpired &&
       (row.released ||
@@ -178,14 +178,14 @@ export function openControllerGate(path, options = {}) {
           BigInt(minimumBudgetMs) * 1_000_000n ||
         BigInt(row.expires_mono) <= monotonic())
     )
-      throw Error("ControllerLeaseExpired");
+      throw new Error("ControllerLeaseExpired");
     return row;
   };
   const admitWithin = (request) => {
     const prior = lookup(request);
     if (prior) {
       if (prior.immutable !== immutable(request))
-        throw Error("ControllerAttemptConflict");
+        throw new Error("ControllerAttemptConflict");
       return prior.state === "completed"
         ? { state: "completed", resultDigest: prior.result_digest }
         : { state: "hold" };
@@ -210,7 +210,7 @@ export function openControllerGate(path, options = {}) {
   return {
     snapshot() {
       const current = state();
-      if (!current) throw Error("ControllerNotStarted");
+      if (!current) throw new Error("ControllerNotStarted");
       return {
         generation: current.generation,
         epoch: current.epoch,
@@ -227,14 +227,14 @@ export function openControllerGate(path, options = {}) {
         lifetimeMs < 1 ||
         lifetimeMs > 30_000
       )
-        throw Error("InvalidControllerLease");
+        throw new Error("InvalidControllerLease");
       return transaction(db, () => {
         assertBinding(request);
         if (
           typeof qualificationCheck !== "function" ||
           qualificationCheck(request) !== true
         )
-          throw Error("ControllerUnqualified");
+          throw new Error("ControllerUnqualified");
         const existing = leaseRow(request);
         const token = tokenFor(request);
         if (existing) {
@@ -243,9 +243,9 @@ export function openControllerGate(path, options = {}) {
             existing.expires_at - existing.issued_at !== lifetimeMs ||
             existing.token_hash !== tokenHash(token).toString("hex")
           )
-            throw Error("ControllerLeaseConflict");
+            throw new Error("ControllerLeaseConflict");
           if (existing.released || BigInt(existing.expires_mono) <= monotonic())
-            throw Error("ControllerLeaseExpired");
+            throw new Error("ControllerLeaseExpired");
           return {
             ...request,
             capability: token,
@@ -259,7 +259,7 @@ export function openControllerGate(path, options = {}) {
           issuedAt < 0 ||
           !Number.isSafeInteger(issuedAt + lifetimeMs)
         )
-          throw Error("InvalidControllerClock");
+          throw new Error("InvalidControllerClock");
         const expiresMono = monotonic() + BigInt(lifetimeMs) * 1_000_000n;
         db.prepare(
           "INSERT INTO route_leases(authority,caller,request_key,request,token_hash,expires_mono,issued_at,expires_at,released) VALUES(?,?,?,?,?,?,?,?,0)",
@@ -298,14 +298,14 @@ export function openControllerGate(path, options = {}) {
         minimumBudgetMs < 0 ||
         minimumBudgetMs > 30_000
       )
-        throw Error("InvalidControllerLease");
+        throw new Error("InvalidControllerLease");
       return transaction(db, () => {
         assertBinding(request);
         if (
           typeof qualificationCheck !== "function" ||
           qualificationCheck(request) !== true
         )
-          throw Error("ControllerUnqualified");
+          throw new Error("ControllerUnqualified");
         authorizeLease(request, capability, minimumBudgetMs);
         return admitWithin(request);
       });
@@ -320,7 +320,7 @@ export function openControllerGate(path, options = {}) {
       return transaction(db, () => {
         const prior = lookup(request);
         if (!prior || prior.immutable !== immutable(request))
-          throw Error("ControllerAttemptConflict");
+          throw new Error("ControllerAttemptConflict");
         if (prior.state === "pending")
           db.prepare(
             "UPDATE dispatch_attempts SET state='uncertain' WHERE authority=? AND operation=? AND attempt=? AND state='pending'",
@@ -330,18 +330,18 @@ export function openControllerGate(path, options = {}) {
     complete(value, resultDigest) {
       const request = controllerRouteRequestSchema.parse(value);
       if (!/^sha256:[a-f0-9]{64}$/.test(resultDigest))
-        throw Error("InvalidControllerResult");
+        throw new Error("InvalidControllerResult");
       return transaction(db, () => {
         const prior = lookup(request);
         if (!prior || prior.immutable !== immutable(request))
-          throw Error("ControllerAttemptConflict");
+          throw new Error("ControllerAttemptConflict");
         if (prior.state === "completed") {
           if (prior.result_digest !== resultDigest)
-            throw Error("ControllerResultConflict");
+            throw new Error("ControllerResultConflict");
           return;
         }
         if (prior.state !== "pending")
-          throw Error("ControllerRecoveryRequired");
+          throw new Error("ControllerRecoveryRequired");
         db.prepare(
           "UPDATE dispatch_attempts SET state='completed',result_digest=? WHERE authority=? AND operation=? AND attempt=? AND state='pending'",
         ).run(
@@ -359,7 +359,7 @@ export function openControllerGate(path, options = {}) {
             "UPDATE controller_state SET frozen=1 WHERE id=1 AND generation=? AND epoch=?",
           )
           .run(expectedGeneration, expectedEpoch);
-        if (changed.changes !== 1) throw Error("ControllerBindingChanged");
+        if (changed.changes !== 1) throw new Error("ControllerBindingChanged");
       });
     },
     close() {

@@ -24,11 +24,11 @@ if (
   !/^hypercerts-entryway-[a-z0-9_-]+$/.test(project) ||
   !sandboxArg
 )
-  throw Error("Invalid controller launch invocation");
+  throw new Error("Invalid controller launch invocation");
 const sandbox = realpathSync(sandboxArg);
 const runtime = realpathSync(join(root, "tests/.runtime"));
 if (!sandbox.startsWith(`${runtime}/`))
-  throw Error("Sandbox is outside the owned runtime");
+  throw new Error("Sandbox is outside the owned runtime");
 const access = JSON.parse(readFileSync(join(sandbox, "access.json"), "utf8"));
 if (
   access.schemaVersion !== 1 ||
@@ -36,13 +36,16 @@ if (
   access.network?.internal !== true ||
   access.observations?.configuration !== "current"
 )
-  throw Error("Sandbox access identity mismatch");
-const env = { ...process.env };
+  throw new Error("Sandbox access identity mismatch");
+const env = {
+  ...process.env,
+  PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+};
 delete env.DOCKER_HOST;
 delete env.DOCKER_CONTEXT;
 const context = process.env.ENTRYWAY_DOCKER_CONTEXT ?? "rootless";
 if (!["rootless", "default"].includes(context))
-  throw Error("Unsupported Entryway Docker context");
+  throw new Error("Unsupported Entryway Docker context");
 const run = (args, options = {}) =>
   (
     execFileSync("docker", ["--context", context, ...args], {
@@ -67,7 +70,7 @@ const validContext =
       Array.isArray(security) &&
       security.includes("name=rootless")
     : endpoint === "unix:///var/run/docker.sock";
-if (!validContext) throw Error("Unexpected Entryway Docker endpoint");
+if (!validContext) throw new Error("Unexpected Entryway Docker endpoint");
 const stateDir = join(sandbox, ".controller-launch");
 const statePath = join(stateDir, "state.json");
 const overlay = join(stateDir, "compose.json");
@@ -77,7 +80,7 @@ if (
   (networkOverlay !== join(sandbox, ".controller-gateway", "network.yaml") ||
     realpathSync(networkOverlay) !== networkOverlay)
 )
-  throw Error("Invalid gateway network overlay");
+  throw new Error("Invalid gateway network overlay");
 const compose = (args, includeOverlay = true) =>
   run(
     [
@@ -95,7 +98,7 @@ const compose = (args, includeOverlay = true) =>
 function toolImage() {
   const images = JSON.parse(run(["image", "inspect", `${project}:local`]));
   if (images.length !== 1 || !/^sha256:[0-9a-f]{64}$/.test(images[0].Id))
-    throw Error("Controller tooling image unavailable");
+    throw new Error("Controller tooling image unavailable");
   return images[0].Id;
 }
 const sealedPath = "/app/services/pds/controller-sealed";
@@ -110,7 +113,7 @@ const bootstrap = [
   "launcher = readFileSync(launcherPath);",
   "config = readFileSync(configPath);",
   "const signature = readFileSync(configPath + '.sig');",
-  "if (createHash('sha256').update(launcher).digest('hex') !== digest || !verify(null, config, Buffer.from(publicKey, 'base64').toString(), signature)) throw Error();",
+  "if (createHash('sha256').update(launcher).digest('hex') !== digest || !verify(null, config, Buffer.from(publicKey, 'base64').toString(), signature)) throw new Error();",
   "} catch { console.log('ControllerLaunchInputMismatch'); process.exit(1); }",
   "const privateConfig = mkdtempSync('/tmp/controller-launch-') + '/config.json';",
   "writeFileSync(privateConfig, config, { mode: 0o400, flag: 'wx' });",
@@ -145,7 +148,7 @@ function current(command) {
   ])
     .split("\n")
     .filter(Boolean);
-  if (ids.length !== 1) throw Error("Expected one running destination");
+  if (ids.length !== 1) throw new Error("Expected one running destination");
   const value = JSON.parse(run(["inspect", ids[0]]))[0];
   if (
     !value.State.Running ||
@@ -153,7 +156,7 @@ function current(command) {
     value.Config.Labels?.["com.docker.compose.service"] !== "pds1" ||
     JSON.stringify(value.Config.Cmd) !== JSON.stringify(command)
   )
-    throw Error("Unexpected destination identity");
+    throw new Error("Unexpected destination identity");
   const processes = run(["top", value.Id, "-eo", "pid"])
     .split("\n")
     .map((line) => line.trim())
@@ -168,12 +171,13 @@ function current(command) {
         return false;
       }
     });
-  if (processes.length !== 1) throw Error("Destination process unavailable");
+  if (processes.length !== 1)
+    throw new Error("Destination process unavailable");
   const [pid] = processes;
   const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
   const processStarted = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
   if (!/^\d+$/.test(processStarted ?? ""))
-    throw Error("Destination process identity unavailable");
+    throw new Error("Destination process identity unavailable");
   return { value, pid, processStarted };
 }
 function privatePath(path, directory = false) {
@@ -184,7 +188,7 @@ function privatePath(path, directory = false) {
     file.uid !== process.getuid() ||
     (file.mode & (directory ? 0o077 : 0o277)) !== 0
   )
-    throw Error("Unsafe controller launch state");
+    throw new Error("Unsafe controller launch state");
 }
 if (networkOverlay) privatePath(networkOverlay);
 function volume(name, role) {
@@ -194,12 +198,12 @@ function volume(name, role) {
     info.Labels?.["com.docker.compose.project"] !== project ||
     info.Labels?.["entryway.controller.role"] !== role
   )
-    throw Error("Controller volume identity mismatch");
+    throw new Error("Controller volume identity mismatch");
 }
 const verifier = `const fs=require('node:fs'),crypto=require('node:crypto');const key=fs.readFileSync('/key/mac.key');const names=fs.readdirSync('/sealed');const launch=names.filter(n=>/^launcher-[0-9a-f]{64}\\.mjs$/.test(n));const config=names.filter(n=>/^config-[0-9a-f]{64}\\.json$/.test(n));if(key.length!==32||names.length!==3||launch.length!==1||config.length!==1||!names.includes(config[0]+'.sig'))process.exit(1);for(const name of names){const s=fs.lstatSync('/sealed/'+name);if(!s.isFile()||s.isSymbolicLink()||(s.mode&0o222)!==0)process.exit(1)}const d=crypto.createHash('sha256').update(fs.readFileSync('/sealed/'+launch[0])).digest('hex');const bytes=fs.readFileSync('/sealed/'+config[0]);const m=crypto.createHmac('sha256',key).update(bytes).digest('hex');if(!crypto.verify(null,bytes,Buffer.from(process.argv[1],'base64').toString(),fs.readFileSync('/sealed/'+config[0]+'.sig')))process.exit(1);if(launch[0]!=='launcher-'+d+'.mjs'||config[0]!=='config-'+m+'.json')process.exit(1);process.stdout.write(JSON.stringify({launcherDigest:d,configMac:m}));`;
 function checkSnapshot(state) {
   if (state.toolImage !== toolImage())
-    throw Error("Controller tooling image changed");
+    throw new Error("Controller tooling image changed");
   volume(state.inputVolume, "inputs");
   volume(state.keyVolume, "key");
   const observed = JSON.parse(
@@ -226,7 +230,7 @@ function checkSnapshot(state) {
     observed.launcherDigest !== state.launcherDigest ||
     observed.configMac !== state.configMac
   )
-    throw Error("Launch snapshot changed");
+    throw new Error("Launch snapshot changed");
 }
 function inspectBinding(state) {
   privatePath(stateDir, true);
@@ -239,7 +243,7 @@ function inspectBinding(state) {
     !state.inputVolume.startsWith(`${project}-sealed-input-`) ||
     !state.keyVolume.startsWith(`${project}-sealed-key-`)
   )
-    throw Error("Invalid snapshot identity");
+    throw new Error("Invalid snapshot identity");
   checkSnapshot(state);
   const command = launchCommand(state);
   const { value, pid, processStarted } = current(command);
@@ -251,7 +255,7 @@ function inspectBinding(state) {
     pid !== state.pid ||
     processStarted !== state.processStarted
   )
-    throw Error("Destination incarnation changed");
+    throw new Error("Destination incarnation changed");
   const mounts = value.Mounts.filter(
     (item) => item.Destination === "/app/services/pds/controller-sealed",
   );
@@ -261,7 +265,7 @@ function inspectBinding(state) {
     mounts[0].Name !== state.inputVolume ||
     value.Mounts.some((mount) => mount.Name === state.keyVolume)
   )
-    throw Error("Launch mount changed");
+    throw new Error("Launch mount changed");
 }
 if (action === "cleanup") {
   const directories = [stateDir, `${stateDir}-retired`].filter((directory) => {
@@ -292,7 +296,7 @@ if (action === "cleanup") {
         !name.startsWith(prefix) ||
         !/^[0-9a-f]{32}$/.test(name.slice(prefix.length))
       )
-        throw Error("Unexpected labelled controller volume");
+        throw new Error("Unexpected labelled controller volume");
       volume(name, role);
       volumes.push(name);
     }
@@ -331,7 +335,7 @@ if (action === "cleanup") {
       (pds) => pds.id === "pds1" && pds.stagedIncomingMigration === true,
     )
   )
-    throw Error("Staged destination unavailable");
+    throw new Error("Staged destination unavailable");
   const configBytes = Buffer.from(config);
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const configSignature = sign(null, configBytes, privateKey);
@@ -387,7 +391,7 @@ if (action === "cleanup") {
       createHash("sha256").update(launcher).digest("hex") ||
     !/^[0-9a-f]{64}$/.test(identity.configMac)
   )
-    throw Error("Invalid launch snapshot identity");
+    throw new Error("Invalid launch snapshot identity");
   identity.publicKey = Buffer.from(exportedKey).toString("base64");
   const command = launchCommand(identity);
   writeFileSync(
@@ -443,15 +447,15 @@ if (action === "cleanup") {
         "label=com.docker.compose.service=pds1",
       ]);
       if (!/^[0-9a-f]{64}$/.test(id) || id === before.value.Id)
-        throw Error("Expected a new destination for the launch probe");
+        throw new Error("Expected a new destination for the launch probe");
       if (
         run(["wait", id], { timeout: 15_000 }) !== "1" ||
         run(["logs", id]) !== "ControllerLaunchInputMismatch"
       )
-        throw Error("Changed startup configuration was accepted");
+        throw new Error("Changed startup configuration was accepted");
       const exited = JSON.parse(run(["inspect", id]))[0];
       if (exited.State.Running || exited.RestartCount !== 0)
-        throw Error("Unexpected launch probe process state");
+        throw new Error("Unexpected launch probe process state");
     } finally {
       changeConfig(true);
     }
@@ -484,7 +488,7 @@ if (action === "cleanup") {
     after.value.Id === before.value.Id ||
     after.value.Image !== before.value.Image
   )
-    throw Error("Unexpected destination replacement");
+    throw new Error("Unexpected destination replacement");
   writeFileSync(statePath, JSON.stringify(state), { mode: 0o400, flag: "wx" });
   inspectBinding(state);
   console.log(

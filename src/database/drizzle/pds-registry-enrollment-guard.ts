@@ -53,7 +53,7 @@ function canonicalDid(did: string): string {
     throw new Error("PdsEnrollmentIdentityInvalid");
   try {
     const [authority, ...path] = did.slice(8).split(":");
-    if (!authority || path.some((part) => !part)) throw Error();
+    if (!authority || path.some((part) => !part)) throw new Error();
     const decodedAuthority = decodeURIComponent(authority);
     const url = new URL(`https://${decodedAuthority}/`);
     if (
@@ -63,14 +63,14 @@ function canonicalDid(did: string): string {
       url.search ||
       url.hash
     )
-      throw Error();
+      throw new Error();
     const decodedPath = path.map((part) => decodeURIComponent(part));
     if (
       decodedPath.some(
         (part) => part.includes("/") || part === "." || part === "..",
       )
     )
-      throw Error();
+      throw new Error();
     return JSON.stringify(["did:web", url.host, ...decodedPath]);
   } catch {
     throw new Error("PdsEnrollmentIdentityInvalid");
@@ -87,7 +87,7 @@ function canonicalEndpoint(value: string): string {
       url.search ||
       url.hash
     )
-      throw Error();
+      throw new Error();
     return url.href;
   } catch {
     throw new Error("PdsEnrollmentIdentityInvalid");

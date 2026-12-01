@@ -5,7 +5,7 @@ import https from "node:https";
 
 const identity = process.env.CONTROLLER_GATEWAY_ID;
 if (!/^[a-f0-9]{64}$/.test(identity ?? ""))
-  throw Error("Invalid gateway identity");
+  throw new Error("Invalid gateway identity");
 const tls = {
   key: readFileSync("/gateway-key/key.pem"),
   cert: readFileSync("/gateway-key/cert.pem"),
@@ -22,8 +22,16 @@ const hop = new Set([
   "transfer-encoding",
   "upgrade",
 ]);
+const base = "http://gateway.invalid";
+function requestPath(url) {
+  if (typeof url !== "string" || !url.startsWith("/") || url.startsWith("//"))
+    return null;
+  const parsed = new URL(url, base);
+  return parsed.origin === base ? `${parsed.pathname}${parsed.search}` : null;
+}
 function forward(request, response) {
-  if (!request.url?.startsWith("/") || request.url.startsWith("//")) {
+  const path = requestPath(request.url);
+  if (!path) {
     response.writeHead(400).end();
     return;
   }
@@ -35,7 +43,7 @@ function forward(request, response) {
       host: "127.0.0.1",
       port: 3000,
       method: request.method,
-      path: request.url,
+      path,
       headers,
       agent: false,
     },

@@ -1002,7 +1002,7 @@ test("registration uses real registry reservation and pinned host for both targe
           assertNoPdsHostReferences(db, "second"),
           /PdsEnrollmentReferencesUnmapped/,
         );
-        throw Error("rollback-account-corruption");
+        throw new Error("rollback-account-corruption");
       }),
       /rollback-account-corruption/,
     );
@@ -1014,7 +1014,7 @@ test("registration uses real registry reservation and pinned host for both targe
         assertNoPdsHostReferences(db, "second"),
         /PdsEnrollmentReferencesUnmapped/,
       );
-      throw Error("rollback-missing-reference");
+      throw new Error("rollback-missing-reference");
     }),
     /rollback-missing-reference/,
   );
@@ -1029,7 +1029,7 @@ test("registration uses real registry reservation and pinned host for both targe
         assertNoPdsHostReferences(db, "second"),
         /PdsEnrollmentReferencesUnmapped/,
       );
-      throw Error("rollback-unknown");
+      throw new Error("rollback-unknown");
     }),
     /rollback-unknown/,
   );
@@ -1043,7 +1043,7 @@ test("registration uses real registry reservation and pinned host for both targe
         assertNoPdsHostReferences(db, "second"),
         /PdsEnrollmentReferencesUnmapped/,
       );
-      throw Error("rollback-corruption");
+      throw new Error("rollback-corruption");
     }),
     /rollback-corruption/,
   );
@@ -1719,7 +1719,7 @@ async function standalonePolicyFixture(t) {
     accounts,
     custody: accounts.custody,
     choosePds: () => {
-      throw Error("unexpected static host");
+      throw new Error("unexpected static host");
     },
   });
   const transition = async () => {
@@ -1741,7 +1741,7 @@ test("unbound key policy refusal at the marker releases unused authority for ret
   let calls = 0;
   t.mock.method(https, "request", () => {
     calls++;
-    throw Error("unexpected network");
+    throw new Error("unexpected network");
   });
   await assert.rejects(operations.reserveSigningKey({}), {
     code: "AccountUnavailable",
@@ -1779,7 +1779,7 @@ test("unbound key policy refusal after marker retains uncertainty and blocks ret
   let calls = 0;
   t.mock.method(https, "request", () => {
     calls++;
-    throw Error("unexpected network");
+    throw new Error("unexpected network");
   });
   await assert.rejects(operations.reserveSigningKey({}), {
     code: "AccountUnavailable",

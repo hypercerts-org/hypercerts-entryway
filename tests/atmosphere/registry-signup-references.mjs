@@ -24,7 +24,7 @@ try {
           assertNoPdsHostReferences(first, candidate),
           /PdsEnrollmentReferencesUnmapped|PdsEnrollmentReferencesExist/,
         );
-        throw Error("rollback-test");
+        throw new Error("rollback-test");
       }),
       /rollback-test/,
     );

@@ -197,7 +197,7 @@ test(
               incoming.on("error", reject);
             },
           );
-          outgoing.on("timeout", () => outgoing.destroy(Error("timeout")));
+          outgoing.on("timeout", () => outgoing.destroy(new Error("timeout")));
           outgoing.on("error", reject);
           outgoing.end(bytes);
         });

@@ -170,7 +170,7 @@ test("two independent gate connections admit one attempt before any side effect"
     const deadline = performance.now() + 5000;
     while (Atomics.load(shared, 0) < 2) {
       if (performance.now() >= deadline)
-        throw Error("Gate workers did not start");
+        throw new Error("Gate workers did not start");
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     Atomics.store(shared, 1, 1);
@@ -395,7 +395,7 @@ test("concurrent different attempts for one operation have one admission", async
     const deadline = performance.now() + 5000;
     while (Atomics.load(shared, 0) < 2) {
       if (performance.now() >= deadline)
-        throw Error("Gate workers did not start");
+        throw new Error("Gate workers did not start");
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     Atomics.store(shared, 1, 1);

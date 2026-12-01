@@ -233,7 +233,7 @@ test("application liveness survives an authority outage while readiness fails", 
   let reads = 0;
   t.mock.method(db, "read", async () => {
     reads++;
-    throw Error("authority unavailable");
+    throw new Error("authority unavailable");
   });
   const live = await call("/_health", { method: "GET" });
   assert.equal(live.status, 200);

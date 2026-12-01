@@ -153,7 +153,7 @@ test("signed binding is exact, fresh, single use across workers and scoped to ep
   );
   await assert.rejects(
     verifier(async () => {
-      throw Error("offline");
+      throw new Error("offline");
     }).verify(signed(), expected, () => 1500),
     { code: "ControllerUnavailable" },
   );

@@ -244,7 +244,7 @@ async function fixture(
         async checkpoint(claim, input) {
           if (interruptCompletion && input.phase === "complete") {
             interruptCompletion = false;
-            throw Error("Interrupted after migration local completion");
+            throw new Error("Interrupted after migration local completion");
           }
           return store.checkpoint(claim, input);
         },
@@ -375,7 +375,7 @@ async function fixture(
         );
         if (state.failures.get("probe-loss")) {
           state.failures.delete("probe-loss");
-          throw Error("fixture response lost");
+          throw new Error("fixture response lost");
         }
         if (drainAfterProbe) {
           await registryLifecycle.transition(
@@ -464,7 +464,7 @@ async function fixture(
       assert.ok(node.active && node.imported && node.blob);
       if (state.failures.get("before-empty-write")) {
         state.failures.delete("before-empty-write");
-        throw Error("Simulated empty write before dispatch completion");
+        throw new Error("Simulated empty write before dispatch completion");
       }
       if (state.failures.get("same-count-during-empty-write")) {
         state.failures.delete("same-count-during-empty-write");

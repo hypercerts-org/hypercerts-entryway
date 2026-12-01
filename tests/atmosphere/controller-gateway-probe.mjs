@@ -24,7 +24,7 @@ function request(options) {
         response.on("error", reject);
       },
     );
-    outbound.on("timeout", () => outbound.destroy(Error("timeout")));
+    outbound.on("timeout", () => outbound.destroy(new Error("timeout")));
     outbound.on("error", reject);
     outbound.end();
   });

@@ -56,7 +56,7 @@ export function createClientMetadataFetch({
       configured.hash ||
       configured.pathname !== "/oauth-client-metadata.json"
     ) {
-      throw Error("Invalid managed browser client metadata URL");
+      throw new Error("Invalid managed browser client metadata URL");
     }
   }
   return async (input, init) => {
@@ -76,14 +76,14 @@ export function createClientMetadataFetch({
           : AbortSignal.timeout(timeoutMs),
       });
       if (response.status >= 300 && response.status < 400) {
-        throw Error("Client metadata redirect refused");
+        throw new Error("Client metadata redirect refused");
       }
       const chunks = [];
       let size = 0;
       for await (const chunk of response.body ?? []) {
         size += chunk.byteLength;
         if (size > 100_000) {
-          throw Error("Client metadata exceeds size limit");
+          throw new Error("Client metadata exceeds size limit");
         }
         chunks.push(chunk);
       }

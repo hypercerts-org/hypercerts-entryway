@@ -7,7 +7,7 @@ const routes = [
   ],
   [
     "GET",
-    /^\/(?:|login|xrpc\/com\.atproto\.server\.createAccount|\.well-known\/(?:did\.json|oauth-authorization-server))$/,
+    /^\/(?:login|xrpc\/com\.atproto\.server\.createAccount|\.well-known\/(?:did\.json|oauth-authorization-server))?$/,
   ],
   [
     "POST",

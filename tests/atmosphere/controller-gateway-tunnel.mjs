@@ -2,7 +2,7 @@
 import net from "node:net";
 import { isIP } from "node:net";
 const address = process.env.CONTROLLER_GATEWAY_ADDRESS;
-if (isIP(address ?? "") !== 4) throw Error("Invalid gateway address");
+if (isIP(address ?? "") !== 4) throw new Error("Invalid gateway address");
 const server = net.createServer((client) => {
   const upstream = net.connect({ host: address, port: 3444 });
   client.on("error", () => upstream.destroy());

@@ -39,7 +39,8 @@ function pemCertificates(bytes: Buffer): void {
     /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
   const certificates = text.match(expression);
   if (!certificates?.length || text.replace(expression, "").trim()) invalid();
-  for (const certificate of certificates) new X509Certificate(certificate);
+  for (const certificate of certificates)
+    if (!new X509Certificate(certificate).raw.length) invalid();
 }
 
 /** Fixed-route control-plane client. It never forwards PDS traffic or grants admission. */

@@ -61,7 +61,7 @@ export const databaseDomains = {
 
 export function databaseFiles(domain) {
   if (domain && !Object.hasOwn(databaseDomains, domain))
-    throw Error(`Unknown database domain: ${domain}`);
+    throw new Error(`Unknown database domain: ${domain}`);
   return (
     domain ? databaseDomains[domain] : Object.values(databaseDomains).flat()
   ).map((name) =>
@@ -84,5 +84,7 @@ if (
   )
     databaseFiles(process.argv[3]);
   else
-    throw Error("Usage: database-domains.mjs --matrix | --validate <domain>");
+    throw new Error(
+      "Usage: database-domains.mjs --matrix | --validate <domain>",
+    );
 }

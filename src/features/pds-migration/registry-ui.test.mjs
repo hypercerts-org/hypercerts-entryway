@@ -72,7 +72,7 @@ test("saved move continues after its target leaves the eligible list", async () 
         dispatched++;
       },
       requestMigrationForBrowser: async () => {
-        throw Error("unexpected proof");
+        throw new Error("unexpected proof");
       },
     },
   });

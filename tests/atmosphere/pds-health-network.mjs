@@ -10,7 +10,7 @@ try {
   const key = join(directory, "key.pem"),
     certificate = join(directory, "cert.pem");
   execFileSync(
-    "openssl",
+    "/usr/bin/openssl",
     [
       "req",
       "-x509",

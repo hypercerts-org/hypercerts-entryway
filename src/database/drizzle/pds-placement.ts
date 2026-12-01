@@ -351,7 +351,9 @@ export function createPdsPlacement(
         throw new Error("InvalidPdsPlacementRequest");
       return db.transact(async () => {
         await db.assertOperationFence(claim);
-        const steps = JSON.stringify([...targetSteps].sort());
+        const steps = JSON.stringify(
+          [...targetSteps].sort((a, b) => Number(a > b) - Number(a < b)),
+        );
         const existing = await find(claim.operationId);
         if (existing) {
           if (
