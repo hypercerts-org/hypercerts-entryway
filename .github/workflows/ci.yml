@@ -295,11 +295,13 @@ jobs:
       - name: Install pinned AiaB dependencies and configure sandbox
         run: |
           bash tests/local.sh prepare
-      - name: Build and start managed application and test images
+      - name: Build and start managed application and test image
         env:
           DATABASE_BACKEND: postgresql
           DEPLOYMENT_MODE: single-node
           DATABASE_URL: postgresql://authority_owner@entryway-postgres/account_authority
+          # Database shards never run the browser image.
+          TEST_IMAGES: test
         run: |
           bash tests/local.sh up
       - name: SQLite and PostgreSQL contracts
