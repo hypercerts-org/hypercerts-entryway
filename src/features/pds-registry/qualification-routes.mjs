@@ -6,7 +6,8 @@ import {
   ControllerContractError,
   controllerQualificationWriteRequestSchema,
 } from "../../pds/deployment-controller-contract.js";
-import { escapeHtml, page } from "../../ui/html.mjs";
+import { renderQualificationForm } from "#entryway-ssr/pds-registry";
+import { page } from "../../ui/html.mjs";
 
 const issuePath = "/admin/pds-registry/hosts/:hostId/qualification";
 const consumePath = "/admin/pds-registry/qualification/consume";
@@ -92,20 +93,17 @@ export function mountPdsQualificationRoutes({
     handle(true, async (req, res) => {
       const host = await registry.readHost(req.params.hostId);
       if (!host) throw new HttpError(404, "NotFound", "Host not found");
-      const methods = methodOptions
-        .map((method) => `<option>${escapeHtml(method)}</option>`)
-        .join("");
       page(
         res,
         "Authorize a qualification write",
-        `<p>Candidate: <strong>${escapeHtml(host.hostId)}</strong>, revision ${host.stagedRevision}.</p>
-      <p>This issues a short-lived grant for one test write. It does not qualify or promote the deployment. Protect the downloaded grant and give it only to the route controller.</p>
-      <form method="post">
-      <input type="hidden" name="revision" value="${host.stagedRevision}">
-      <input type="hidden" name="requestKey" value="${randomUUID()}">
-      <label for="method">Test method</label><select id="method" name="method">${methods}</select>
-      <label for="intent">Test intent digest</label><input id="intent" name="intentDigest" required pattern="sha256:[0-9a-f]{64}" maxlength="71">
-      <button type="submit">Authorize test write</button></form>`,
+        renderQualificationForm({
+          hostId: host.hostId,
+          revision: host.stagedRevision,
+          requestKey: randomUUID(),
+          methods: methodOptions,
+        }).body,
+        200,
+        { layout: "standalone" },
       );
     }),
   );

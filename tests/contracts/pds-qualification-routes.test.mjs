@@ -295,7 +295,7 @@ test("browser qualification denies other hosts before lookup and issues only for
     rendered.body,
     /Candidate: <strong>candidate-a<\/strong>, revision 1/,
   );
-  assert.match(rendered.body, /does not qualify or promote the deployment/);
+  assert.match(rendered.body, /does not qualify or\s+promote the deployment/);
   assert.equal(rendered.headers["cache-control"], "no-store");
   assert.deepEqual(f.lookups, [hostA]);
   const requestKey = /name="requestKey" value="([a-f0-9-]+)"/.exec(
