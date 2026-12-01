@@ -372,7 +372,9 @@ For maintainers, one authorization request keeps one active attempt: admission
 records the entry owner, device and flow id, and replacing the flow retires the
 previous one and rebinds the same request instead of starting a new attempt.
 Reopening the authorization URL resumes that bound flow — consent, account
-choice or signup — without sending another code. Choosing another mailbox
+choice or signup — without sending another code. If the bound flow no longer
+exists, for example after account revocation, the same browser starts a new
+attempt for the request instead. Choosing another mailbox
 answers with a redirect to the same entry and always requires fresh mailbox
 proof, so a reload cannot act on a retired flow id.
 
@@ -382,8 +384,11 @@ generations atomically: grant revocation invalidates a consumed or published
 code, including after fresh consent. Device-forget blocks a pending remembered
 authorization but does not invalidate an already-published code. Provider
 validation remains in place. Failed authorization inside the outer transaction
-also rolls back the provider's request deletion; an expired request is rejected
-and cleaned on its next access.
+also rolls back the provider's request deletion. An expired request reopened by
+the browser that started it is deleted and answered with an `access_denied`
+callback to the client. Any other browser is refused without a callback, and the
+row is left in place, so the stored request parameters are released only to
+the browser that began the attempt.
 
 For operators upgrading a fleet, old codes without an approval version fail
 closed and clients must restart authorization. Legacy memberships without an ID
