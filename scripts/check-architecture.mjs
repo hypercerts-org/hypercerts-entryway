@@ -213,6 +213,16 @@ export function moduleViolations(source, filename, appRoot, options) {
       )
     )
       violations.push(`${specifier}: pure rules cannot depend on HTTP or SQL`);
+    if (
+      owner.endsWith(".svelte") &&
+      !typeOnly &&
+      /^(?:node:|(?:express|@atproto\/[^/]+|better-auth|@did-plc\/[^/]+|undici)(?:\/|$))/.test(
+        specifier,
+      )
+    )
+      violations.push(
+        `${specifier}: Svelte components cannot use server modules`,
+      );
     const resolved = resolveReference(specifier, filename, appRoot, options);
     if (!resolved) {
       if (
@@ -293,6 +303,28 @@ export function moduleViolations(source, filename, appRoot, options) {
       );
     if (pure && /^(?:database|http|pds|authentication)\//.test(target))
       violations.push(`${specifier}: pure rules depend on ${target}`);
+    // Components render display data only. Binding checks, proofs, protocol
+    // calls and credential writes stay with their feature owners.
+    if (owner.endsWith(".svelte") && !typeOnly) {
+      if (
+        packageName &&
+        !["svelte", "@hypercerts-org/ui-svelte", "@lucide/svelte"].includes(
+          packageName,
+        )
+      )
+        violations.push(
+          `${specifier}: Svelte components cannot depend on ${packageName}`,
+        );
+      if (
+        !packageName &&
+        /^(?:database|http|pds|plc|authentication|mail|oauth|accounts)\//.test(
+          target,
+        )
+      )
+        violations.push(
+          `${specifier}: Svelte components are display-only and cannot import ${target}`,
+        );
+    }
     if (target.startsWith("../tests/")) {
       const syntheticConcreteType =
         owner === "features/external-migration/import-account.ts" &&

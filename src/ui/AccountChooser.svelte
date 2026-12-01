@@ -26,7 +26,11 @@
     <input type="hidden" name="did" value={account.did} />
     <button
       class="account-choice"
-      aria-label={`Continue with this account: ${account.handle ?? account.did}, ${account.did}`}
+      aria-label={`Continue with this account: ${account.handle ?? account.did}, ${account.did}${
+        account.status && account.status !== "active"
+          ? `, ${account.status}`
+          : ""
+      }`}
     >
       <Avatar name={account.handle ?? account.did} size="sm" />
       <span class="account-choice-details">

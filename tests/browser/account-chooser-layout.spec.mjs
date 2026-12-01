@@ -8,8 +8,8 @@ for (const width of [320, 1440]) {
   }) => {
     const accounts = [
       { did: `did:web:${"a".repeat(240)}`, handle: "owner.example.test" },
-      { did: `did:web:${"b".repeat(240)}` },
-    ].map((account) => ({ ...account, status: "active" }));
+      { did: `did:web:${"b".repeat(240)}`, status: "deactivated" },
+    ].map((account) => ({ status: "active", ...account }));
     await page.setViewportSize({ width, height: 900 });
     await page.setContent(
       renderExperiencePage({
@@ -26,10 +26,14 @@ for (const width of [320, 1440]) {
 
     for (const account of accounts) {
       const card = page.getByRole("button", {
-        name: `Continue with this account: ${account.handle ?? account.did}, ${account.did}`,
+        // A status other than active is part of the accessible name, so a
+        // screen reader hears it before choosing the account.
+        name: `Continue with this account: ${account.handle ?? account.did}, ${account.did}${account.status === "active" ? "" : `, ${account.status}`}`,
         exact: true,
       });
-      await expect(card.locator("small")).toHaveText(`${account.did} · active`);
+      await expect(card.locator("small")).toHaveText(
+        `${account.did} · ${account.status}`,
+      );
       const identifiers = card.getByText(account.did, { exact: true });
       await expect(identifiers).toHaveCount(account.handle ? 1 : 2);
       for (const identifier of await identifiers.all()) {

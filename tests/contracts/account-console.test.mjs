@@ -870,7 +870,7 @@ const assertEnded = (
     // Only the rate-limit page points at sign-in, as one plain secondary line.
     assert.ok(
       res.body.includes(`href="/login?did=${encodeURIComponent(did)}"`) &&
-        res.body.split("/login?").length === 2,
+        res.body.match(/\/login\b/g).length === 1,
     );
   else assert.doesNotMatch(res.body, /sign in again|\/login/i);
 };

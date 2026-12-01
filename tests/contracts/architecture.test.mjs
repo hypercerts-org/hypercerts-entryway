@@ -581,3 +581,43 @@ test("exact and wildcard aliases resolve Svelte owners without matching near mis
     [],
   );
 });
+
+test("Svelte components stay display-only and use other features only through composition", (t) => {
+  const f = fixture(t, {
+    "src/features/account-settings/ssr.ts": "export const render = 1;",
+    "src/database/store.ts": "export const store = 1;",
+    "src/http/flows.mjs": "export const flows = 1;",
+    "src/features/email-login/types.ts": "export interface View { a: 1 }",
+  });
+  const ssr = f.check(
+    "src/features/email-login/page.mjs",
+    `import { render } from "#entryway-ssr/account-settings"; export { render };`,
+  );
+  assert.ok(
+    ssr.some((issue) =>
+      issue.includes("feature email-login imports account-settings internals"),
+    ),
+  );
+  for (const [specifier, expected] of [
+    ["../../database/store.js", "display-only and cannot import database/"],
+    ["../../http/flows.mjs", "display-only and cannot import http/"],
+    ["express", "Svelte components cannot use server modules"],
+    ["node:fs", "Svelte components cannot use server modules"],
+  ]) {
+    const violations = f.check(
+      "src/features/email-login/View.svelte",
+      `<script lang="ts">import value from "${specifier}";</script><p>{value}</p>`,
+    );
+    assert.ok(
+      violations.some((issue) => issue.includes(expected)),
+      `${specifier}: ${violations.join("; ")}`,
+    );
+  }
+  assert.deepEqual(
+    f.check(
+      "src/features/email-login/Typed.svelte",
+      `<script lang="ts">import type { View } from "./types.js"; import { Button } from "@hypercerts-org/ui-svelte"; let { view }: { view: View } = $props();</script><Button>{view.a}</Button>`,
+    ),
+    [],
+  );
+});

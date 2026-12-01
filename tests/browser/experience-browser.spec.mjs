@@ -304,15 +304,26 @@ test("resend invalidates the previous OTP and email correction binds the same fl
     const homeLink = page
       .getByRole("navigation", { name: "Account navigation" })
       .getByRole("link", { name: "Home", exact: true });
-    await homeLink.focus();
+    // Reach the navigation from page load with the keyboard alone, then check
+    // the focus indicator on the link Tab reached.
+    await page.reload();
+    for (
+      let tab = 0;
+      tab < 20 &&
+      !(await homeLink.evaluate(
+        (element) => element === document.activeElement,
+      ));
+      tab++
+    )
+      await page.keyboard.press("Tab");
     await expect(homeLink).toBeFocused();
     await expect(homeLink).toHaveCSS("outline-style", "solid");
     await page.keyboard.press("Tab");
-    await expect(
-      page
-        .getByRole("navigation", { name: "Account navigation" })
-        .getByRole("link", { name: "Account", exact: true }),
-    ).toBeFocused();
+    const accountLink = page
+      .getByRole("navigation", { name: "Account navigation" })
+      .getByRole("link", { name: "Account", exact: true });
+    await expect(accountLink).toBeFocused();
+    await expect(accountLink).toHaveCSS("outline-style", "solid");
 
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(new URL("/account", config.issuer).href);

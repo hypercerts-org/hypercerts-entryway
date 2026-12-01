@@ -2,7 +2,7 @@ import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import journeys from "./visual-gallery.json" with { type: "json" };
 
-const directory = process.env.TECH685_SCREEN_DIR;
+const directory = process.env.VISUAL_GALLERY_DIR;
 const expectedStates = journeys.flatMap((journey) => journey.states);
 const viewports = [
   { name: "desktop", width: 1440, height: 900 },
@@ -30,13 +30,15 @@ export async function captureGallery(
     throw new Error(
       "Gallery captures require a catalogued state and safe static description",
     );
-  const identity = process.env.TECH685_CANDIDATE_ID;
-  const run = process.env.TECH685_RUN_ID;
+  const identity = process.env.VISUAL_GALLERY_CANDIDATE_ID;
+  const run = process.env.VISUAL_GALLERY_RUN_ID;
   if (!run || !/^[a-zA-Z0-9._-]+$/.test(run))
-    throw new Error("Set TECH685_RUN_ID to a unique nonsecret run identifier");
+    throw new Error(
+      "Set VISUAL_GALLERY_RUN_ID to a unique nonsecret run identifier",
+    );
   if (!identity || !/^[a-zA-Z0-9._-]+$/.test(identity))
     throw new Error(
-      "Set TECH685_CANDIDATE_ID to the reviewed candidate identity",
+      "Set VISUAL_GALLERY_CANDIDATE_ID to the reviewed candidate identity",
     );
   const { expect } = await import("@playwright/test");
   await expect(page.getByRole("heading").first()).toBeVisible();

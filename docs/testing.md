@@ -235,7 +235,7 @@ with a unique, nonsecret run ID. Use a new report directory for each run:
 ```sh
 run=visual-$(date +%s)
 report="$PWD/tests/artifacts/$run"
-TECH685_RUN_ID="$run" ACCEPTANCE_REPORT_DIR="$report" \
+VISUAL_GALLERY_RUN_ID="$run" ACCEPTANCE_REPORT_DIR="$report" \
   ./tests/local.sh fresh-group browser contracts
 node tests/browser/support/visual-gallery.mjs \
   "$report/visual-gallery" "$(git rev-parse HEAD)" "$run"
