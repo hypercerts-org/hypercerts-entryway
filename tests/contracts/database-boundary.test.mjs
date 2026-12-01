@@ -134,6 +134,72 @@ test("provider and application reads share SQLite isolation and rollback; Postgr
   assert.equal(await reader, null);
 });
 
+test(
+  "a PostgreSQL authority transaction that waited for the lock reads the holder's commit under a repeatable-read session default",
+  {
+    skip: (process.env.CONTRACT_DATABASE_BACKEND ?? "sqlite") !== "postgresql",
+  },
+  async (t) => {
+    const configuration = await testDatabaseConfiguration();
+    const contenderName = `entryway-isolation-${randomUUID()}`;
+    const url = new URL(configuration.url);
+    url.searchParams.set("application_name", contenderName);
+    url.searchParams.set(
+      "options",
+      `${url.searchParams.get("options")} -c default_transaction_isolation=repeatable\\ read`,
+    );
+    const first = await openDatabase(configuration);
+    const second = await openDatabase({ ...configuration, url: String(url) });
+    t.after(async () => {
+      await second.close();
+      await first.close();
+    });
+    assert.equal(
+      (await query(second, "SHOW default_transaction_isolation", [], "get"))
+        .default_transaction_isolation,
+      "repeatable read",
+    );
+    const entered = deferred(),
+      release = deferred();
+    let holderPid;
+    const holder = first.transact(async () => {
+      holderPid = (
+        await query(first, "SELECT pg_backend_pid() AS pid", [], "get")
+      ).pid;
+      entered.resolve();
+      await release.promise;
+      await first.set("contract", "isolation", { committed: true });
+    });
+    await entered.promise;
+    const waiter = second.transact(async () => ({
+      isolation: (await query(second, "SHOW transaction_isolation", [], "get"))
+        .transaction_isolation,
+      value: await second.get("contract", "isolation"),
+    }));
+    try {
+      let waiting;
+      for (const deadline = Date.now() + 5000; Date.now() < deadline; ) {
+        waiting = await query(
+          first,
+          "SELECT pid FROM pg_stat_activity WHERE application_name=? AND wait_event='advisory' AND ? = ANY(pg_blocking_pids(pid))",
+          [contenderName, holderPid],
+          "get",
+        );
+        if (waiting) break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.ok(waiting, "the second transaction must wait for the holder");
+    } finally {
+      release.resolve();
+    }
+    await holder;
+    assert.deepEqual(await waiter, {
+      isolation: "read committed",
+      value: { committed: true },
+    });
+  },
+);
+
 test("close rejects new work while admitted transactions drain with nested provider operations", async () => {
   const db = await openTestDatabase();
   const entered = deferred(),

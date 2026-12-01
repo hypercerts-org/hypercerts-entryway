@@ -265,8 +265,13 @@ commit or rollback; nested operations reuse its connection with savepoints.
 Concurrent startup in one process is gated before opening the file. No async
 callback is passed to better-sqlite3's synchronous transaction API. PostgreSQL
 pins one client per transaction and takes an advisory transaction lock for
-multi-statement authority mutations. This deliberately serializes writes for the
-foundation; independent connections still read committed state. Closing rejects
+multi-statement authority mutations. Shared authority transactions, including Better
+Auth adapter calls within them, explicitly use `READ COMMITTED`, overriding even a
+nondefault session isolation level. A transaction waiting for the advisory lock
+must see the preceding holder's commit in its subsequent statements; a repeatable-read
+snapshot established while waiting could instead retain stale authority state. This
+deliberately serializes writes for the foundation; independent connections still read
+committed state. Closing rejects
 new work and drains admitted transactions before closing the driver or pool.
 
 OAuth rotation retains revocation-only links

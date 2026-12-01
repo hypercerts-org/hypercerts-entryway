@@ -333,7 +333,12 @@ async function connectDatabase(
     connected(async (current) => {
       const nested = current.transaction;
       const savepoint = `authority_${++current.savepoint}`;
-      let begin = backend === "sqlite" ? "BEGIN IMMEDIATE" : "BEGIN";
+      // The advisory-lock waiter must see the preceding commit even when the
+      // connection's configured default isolation is REPEATABLE READ.
+      let begin =
+        backend === "sqlite"
+          ? "BEGIN IMMEDIATE"
+          : "BEGIN ISOLATION LEVEL READ COMMITTED";
       if (nested) begin = `SAVEPOINT ${savepoint}`;
       await current.execute(sql.raw(begin), "run");
       current.transaction = true;
