@@ -7,6 +7,7 @@ import {
   sign,
 } from "node:crypto";
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -37,18 +38,20 @@ if (
   access.observations?.configuration !== "current"
 )
   throw new Error("Sandbox access identity mismatch");
-const env = {
-  ...process.env,
-  PATH: "/usr/sbin:/usr/bin:/sbin:/bin",
-};
+const env = { ...process.env };
 delete env.DOCKER_HOST;
 delete env.DOCKER_CONTEXT;
 const context = process.env.ENTRYWAY_DOCKER_CONTEXT ?? "rootless";
 if (!["rootless", "default"].includes(context))
   throw new Error("Unsupported Entryway Docker context");
+// Run the Docker CLI from a system location rather than a searchable PATH.
+const docker = ["/usr/bin/docker", "/usr/local/bin/docker"].find((path) =>
+  existsSync(path),
+);
+if (!docker) throw new Error("Docker CLI not found in a system location");
 const run = (args, options = {}) =>
   (
-    execFileSync("docker", ["--context", context, ...args], {
+    execFileSync(docker, ["--context", context, ...args], {
       encoding: "utf8",
       env,
       ...options,
