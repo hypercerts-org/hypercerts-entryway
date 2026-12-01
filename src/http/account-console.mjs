@@ -1,7 +1,6 @@
 import express from "express";
-import { page, escapeHtml as esc } from "../ui/html.mjs";
-import { accountUrl, manageUrl } from "../ui/account-forms.mjs";
-import { renderAccountChooser } from "#entryway-ssr/ui";
+import { page } from "../ui/html.mjs";
+import { renderAccountChooser, renderNotice } from "#entryway-ssr/ui";
 import { HttpError } from "./http-error.mjs";
 import {
   createPendingArrivalGuard,
@@ -12,6 +11,12 @@ import {
   retryableCodeFailures,
   createRecentLoginPages,
 } from "./recent-login.mjs";
+
+const accountUrl = (did) => `/account?did=${encodeURIComponent(did)}`;
+// A protected settings page opens its form only for a recent session; see
+// "Confirm it's you" in docs/architecture.md.
+const manageUrl = (name, did) =>
+  `/account/manage/${name}?did=${encodeURIComponent(did)}`;
 const invalidSelection = () =>
   new HttpError(
     400,
@@ -72,8 +77,12 @@ export function createAccountConsole({
     page(
       res,
       "No account",
-      '<p>No active account is linked to this email.</p><a href="/login">Sign in to another account</a>',
+      renderNotice({
+        details: ["No active account is linked to this email."],
+        action: { href: "/login", label: "Sign in to another account" },
+      }).body,
       404,
+      { layout: "standalone" },
     );
     return null;
   };
@@ -125,8 +134,15 @@ export function createAccountConsole({
       page(
         res,
         "Migration in progress",
-        `<p role="status">${esc(pendingArrivalMessage)}</p><p><a href="/incoming">Review your incoming migration</a></p>`,
+        renderNotice({
+          message: pendingArrivalMessage,
+          action: {
+            href: "/incoming",
+            label: "Review your incoming migration",
+          },
+        }).body,
         409,
+        { layout: "settings" },
       );
       return null;
     }

@@ -1,7 +1,6 @@
 import { InvalidRequestError } from "@atproto/oauth-provider/errors";
 import { HttpError } from "../../http/http-error.mjs";
 import { matchesFlowHints } from "../../accounts/rules.js";
-import { escapeHtml } from "../../ui/html.mjs";
 import { registrationAccountForEmail } from "./create-account.js";
 async function registrationInput({
   db,
@@ -154,7 +153,7 @@ export function mountSignupRoutes({
         return pageForFlow(
           res,
           "Create your account",
-          `<p role="alert">${escapeHtml(message)}</p>${await signupForm(flow, browser)}`,
+          await signupForm(flow, browser, { error: message }),
           flow,
           error.status >= 400 && error.status < 600 ? error.status : 503,
         );

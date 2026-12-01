@@ -7,6 +7,7 @@ import { createOAuth } from "./features/oauth-authorization/provider.mjs";
 import { mountXrpc } from "./compose-protocol.mjs";
 import { mountAccountUi } from "./compose-account-ui.mjs";
 import { page } from "./ui/html.mjs";
+import { renderNotice } from "#entryway-ssr/ui";
 import { createLegacy } from "./oauth/legacy-credentials.mjs";
 import { createAccountSecurity } from "./compose-account-security.mjs";
 import { createProtocolOperations } from "./compose-protocol-operations.mjs";
@@ -202,7 +203,22 @@ export async function createApp({ config, db, mail, lifecycle }) {
     page(
       res,
       "Your identity, your data",
-      `<p>This entryway handles email sign-in and OAuth authorization for two stock personal data servers.</p><p><a href="/login">Sign in or create a test account</a></p><p><a href="${config.clientUrl}/client">Open the test application</a></p><p><a href="/account">Account settings</a></p><small>Focused local spike. Email codes are delivered to the private test mailbox.</small>`,
+      renderNotice({
+        details: [
+          "This entryway handles email sign-in and OAuth authorization for two stock personal data servers.",
+        ],
+        action: { href: "/login", label: "Sign in or create a test account" },
+        links: [
+          {
+            href: `${config.clientUrl}/client`,
+            label: "Open the test application",
+          },
+          { href: "/account", label: "Account settings" },
+        ],
+        note: "Focused local spike. Email codes are delivered to the private test mailbox.",
+      }).body,
+      200,
+      { layout: "standalone" },
     ),
   );
   app.use((_req, res) =>

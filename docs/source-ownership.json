@@ -217,6 +217,11 @@
       "kind": "preserved/extracted MJS; checkJs remains false"
     },
     {
+      "path": "src/features/external-migration/page.mjs",
+      "owner": "external-migration",
+      "kind": "new MJS page wrapper for Svelte components; checkJs remains false"
+    },
+    {
       "path": "src/features/handle-change/actions.mjs",
       "owner": "handle-change",
       "kind": "preserved/extracted MJS; checkJs remains false"
@@ -354,11 +359,6 @@
     {
       "path": "src/reconcile-accounts.mjs",
       "owner": "application composition/lifecycle",
-      "kind": "preserved/extracted MJS; checkJs remains false"
-    },
-    {
-      "path": "src/ui/account-forms.mjs",
-      "owner": "ui",
       "kind": "preserved/extracted MJS; checkJs remains false"
     },
     {

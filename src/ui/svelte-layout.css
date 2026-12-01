@@ -7,16 +7,6 @@
   --hc-focus-ring: var(--focus);
   --hc-line-hairline: var(--border);
 }
-html[data-brand="entryway"] {
-  --page: #e7e7e7;
-  --surface: #f7f7f7;
-  --text: #1a130f;
-  --muted: #666;
-  --border: #dedede;
-  --accent: #1a130f;
-  --accent-text: #fff;
-  --focus: #1a130f;
-}
 body {
   background: var(--page);
 }
@@ -100,6 +90,9 @@ main[data-layout="standalone"] > h1 {
 .primary-action {
   width: 100%;
   justify-content: center;
+}
+a.primary-action {
+  text-decoration: none;
 }
 main[data-layout]:not([data-layout="oauth"])
   input[autocomplete="one-time-code"] {
@@ -652,4 +645,28 @@ main[data-layout="account"] .account-main > :not(header) {
   main[data-layout="account"] .account-mobile-header > strong {
     margin-left: auto;
   }
+}
+
+.handle-field {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+.handle-field {
+  flex-wrap: wrap;
+}
+.handle-field input {
+  flex: 1 1 10rem;
+  min-width: 0;
+}
+.handle-field #handle-suffix {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.notice-links {
+  list-style: none;
+  padding: 0;
+  margin: 16px 0 0;
+  display: grid;
+  gap: 8px;
 }

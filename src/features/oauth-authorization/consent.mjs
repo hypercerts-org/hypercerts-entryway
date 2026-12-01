@@ -7,7 +7,7 @@ import {
 } from "@atproto/oauth-scopes";
 import { approvalVersion } from "../../database/oauth-approval.mjs";
 import { InvalidRequestError } from "@atproto/oauth-provider/errors";
-import { escapeHtml } from "../../ui/html.mjs";
+import { renderNotice } from "#entryway-ssr/ui";
 import { renderConsent } from "#entryway-ssr/oauth-authorization";
 import { matchesAuthorizationHint } from "../../accounts/rules.js";
 import {
@@ -232,7 +232,13 @@ export function createConsent({
       return pageForFlow(
         res,
         "Migration in progress",
-        `<p role="status">${escapeHtml(pendingArrivalMessage)}</p><p><a href="/incoming">Review your incoming migration</a></p>`,
+        renderNotice({
+          message: pendingArrivalMessage,
+          action: {
+            href: "/incoming",
+            label: "Review your incoming migration",
+          },
+        }).body,
         authorized.current,
         409,
       );
@@ -240,7 +246,15 @@ export function createConsent({
       return pageForFlow(
         res,
         "Account unavailable",
-        `<p>This account is deactivated. <a href="/account?did=${encodeURIComponent(authorized.account.did)}">Open account settings</a> to reactivate it.</p>`,
+        renderNotice({
+          details: [
+            "This account is deactivated. Open account settings to reactivate it.",
+          ],
+          action: {
+            href: `/account?did=${encodeURIComponent(authorized.account.did)}`,
+            label: "Open account settings",
+          },
+        }).body,
         authorized.current,
         403,
       );
