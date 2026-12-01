@@ -6,7 +6,17 @@ const upstreams = new Map([
   ["bootstrap-a", "bootstrap-a"],
   ["bootstrap-b", "bootstrap-b"],
 ]);
-const base = "http://router.invalid";
+const base = "https://router.invalid";
+const hop = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+]);
 
 function requestPath(url) {
   if (typeof url !== "string" || !url.startsWith("/") || url.startsWith("//"))
@@ -40,11 +50,9 @@ createServer((incoming, outgoing) => {
       ),
     },
     (response) => {
-      // Bootstrap nodes serve administration and health only; a redirect is
-      // never part of that contract, so its target is not relayed.
       outgoing.writeHead(
         response.statusCode ?? 502,
-        forwardedHeaders(response.headers, new Set(["location"])),
+        forwardedHeaders(response.headers, hop),
       );
       response.pipe(outgoing);
     },

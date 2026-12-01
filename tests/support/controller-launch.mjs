@@ -39,7 +39,7 @@ if (
   throw new Error("Sandbox access identity mismatch");
 const env = {
   ...process.env,
-  PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+  PATH: "/usr/sbin:/usr/bin:/sbin:/bin",
 };
 delete env.DOCKER_HOST;
 delete env.DOCKER_CONTEXT;

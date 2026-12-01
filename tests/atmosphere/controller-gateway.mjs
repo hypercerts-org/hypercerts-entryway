@@ -22,7 +22,7 @@ const hop = new Set([
   "transfer-encoding",
   "upgrade",
 ]);
-const base = "http://gateway.invalid";
+const base = "https://gateway.invalid";
 function requestPath(url) {
   if (typeof url !== "string" || !url.startsWith("/") || url.startsWith("//"))
     return null;
