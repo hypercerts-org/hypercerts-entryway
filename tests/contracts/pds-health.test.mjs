@@ -193,3 +193,21 @@ test("sample interval and verifier policy are fenced across workers", async (t) 
   assert.equal(result.state, "unknown");
   assert.equal(result.successes, 1);
 });
+
+test("a sample under a superseded revision reads as unknown and stale instead of failing", async (t) => {
+  const { db, store } = await fixture(t);
+  await associate(db);
+  const observed = await sample(store, true, true);
+  await sample(store, true, true);
+  assert.equal(observed.revision, 1);
+  assert.equal((await store.status("host")).state, "healthy");
+  await db.update(
+    "pds_hosts",
+    { revision: 2, active_revision: 2 },
+    eq(db.tables.pds_hosts.id, "host"),
+  );
+  const status = await store.status("host");
+  assert.equal(status.state, "unknown");
+  assert.equal(status.fresh, false);
+  assert.equal(status.revision, 1);
+});

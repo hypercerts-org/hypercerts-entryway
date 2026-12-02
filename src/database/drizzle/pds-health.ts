@@ -257,8 +257,19 @@ export function createPdsHealthStore(
           where: eq(health.host_id, hostId),
         });
         if (!row) return null;
-        await active(hostId, row.revision, true);
         const result = project(row, await db.databaseTime());
+        const [host] = await db.read("pds_hosts", {
+          where: eq(hosts.id, hostId),
+        });
+        // A sample taken under a superseded revision says nothing about the
+        // active one: report it as unknown rather than failing the reader.
+        if (
+          host?.association === "associated" &&
+          host.active_revision !== null &&
+          host.active_revision !== row.revision
+        )
+          return { ...result, state: "unknown", fresh: false };
+        await active(hostId, row.revision, true);
         const [policy] = await db.read("pds_host_verifier_policies", {
           where: eq(policies.host_id, hostId),
         });

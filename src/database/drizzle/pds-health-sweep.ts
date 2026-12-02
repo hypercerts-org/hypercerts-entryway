@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, gt, ne } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, ne } from "drizzle-orm";
 import type { DatabaseExecutor } from "../executor.js";
 import type { PdsHealthIncidents } from "./pds-health-incidents.js";
 
@@ -103,7 +103,7 @@ export function createPdsHealthSweep(
           const [association] = await db.read("pds_host_enrollment_events", {
             where: and(
               eq(events.host_id, host.id),
-              eq(events.kind, "associate"),
+              inArray(events.kind, ["associate", "promote"]),
               eq(events.revision, host.active_revision),
             ),
             limit: 1,
