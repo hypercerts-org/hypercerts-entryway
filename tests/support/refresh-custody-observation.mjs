@@ -1,9 +1,9 @@
 // Privileged managed operator invocation, not an HTTP administrative endpoint.
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { openDatabase } from "../../dist/src/database/connection.js";
 import { loadDatabaseConfiguration } from "../../dist/src/config.mjs";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
+import { openSandboxDatabase, sandboxRegistry } from "./sandbox-registry.mjs";
 
 export async function refreshCustodyObservation(accounts, did) {
   if (typeof did !== "string" || !/^did:plc:[a-z2-7]{24}$/.test(did))
@@ -36,8 +36,14 @@ if (
     const config = JSON.parse(
       await readFile(process.env.SERVICE_CONFIG_PATH, "utf8"),
     );
-    db = await openDatabase(loadDatabaseConfiguration(process.env));
-    const accounts = await createAccounts({ db, config });
+    db = await openSandboxDatabase(loadDatabaseConfiguration(process.env));
+    const { placement, registryVerifier } = await sandboxRegistry(db, config);
+    const accounts = await createAccounts({
+      db,
+      config,
+      placement,
+      registryVerifier,
+    });
     console.log(
       JSON.stringify(
         await refreshCustodyObservation(accounts, process.argv[2]),

@@ -1,14 +1,13 @@
-import { bootstrapPdsRegistryKeyring } from "../../dist/src/database/pds-registry-bootstrap.js";
-import { createPdsPlacement } from "../../dist/src/database/drizzle/pds-placement.js";
-import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
-import { loadPdsRegistryVerifier } from "../../dist/src/pds/registry-targets.mjs";
-import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
+import {
+  openSandboxDatabase,
+  sandboxPlacementHosts,
+  sandboxRegistry,
+} from "./sandbox-registry.mjs";
 import { query } from "./database-inspection.mjs";
 // Privileged operator experiment for one synthetic source identity.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
-import { openDatabase } from "../../dist/src/database/connection.js";
 import { loadDatabaseConfiguration } from "../../dist/src/config.mjs";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
 import {
@@ -51,36 +50,11 @@ const fixtureToken = (
 const fixtureUrl =
   process.env.SOURCE_FIXTURE_URL ?? "http://source-fixture:3313";
 const reportPath = "/app/artifacts/external-migration.json";
-const db = await openDatabase(
-  loadDatabaseConfiguration(process.env),
-  config.authorityMode,
-);
-let placement, registryVerifier;
-let target = config.pds?.[0];
-if (config.authorityMode === "registry-bootstrap") {
-  const { keyring } = await bootstrapPdsRegistryKeyring(
-    db,
-    process.env.PDS_REGISTRY_KEYRING_FILE,
-  );
-  registryVerifier = await loadPdsRegistryVerifier(
-    process.env.PDS_REGISTRY_TARGETS_FILE,
-    process.env.PDS_REGISTRY_CA_FILE,
-  );
-  const trust = () => pdsPublicTrust(config);
-  const registry = createPdsRegistry(db, keyring, trust);
-  placement = createPdsPlacement(
-    db,
-    trust,
-    (revision) => registryVerifier?.policyFor(revision),
-    keyring,
-  );
-  const host = (await registry.listHosts()).find(
-    (item) => item.association === "associated" && item.lifecycle === "enabled",
-  );
-  if (!host?.activeRevision)
-    throw new Error("ExternalMigrationTargetUnavailable");
-  target = await placement.resolveMigration(host.hostId, host.activeRevision);
-}
+// Runs in the entryway container: the destination host and its admin
+// password come from the registry the sandbox Entryway serves.
+const db = await openSandboxDatabase(loadDatabaseConfiguration(process.env));
+const { placement, registryVerifier } = await sandboxRegistry(db, config);
+const [target] = await sandboxPlacementHosts(db, config);
 if (!target) throw new Error("ExternalMigrationTargetUnavailable");
 const accounts = await createAccounts({
   db,
@@ -182,9 +156,14 @@ async function actorFor(email) {
       return { userId: user.id, sessionId: session.id };
   throw new Error("A recent live verified destination session is required");
 }
+// The registry stores host URLs in canonical form (trailing slash); the
+// source fixture names its target as configured. Compare canonically.
+const canonicalUrl = (value) => new URL(value).href;
+// Reports name the target by origin, as the browser check compares it.
+const targetOrigin = new URL(target.url).origin;
 async function publicEvidence(status, requireUnhosted) {
   assert.equal(status.sourcePdsUrl, "https://pds3.atmosbox.test");
-  assert.equal(status.targetPdsUrl, target.url);
+  assert.equal(canonicalUrl(status.targetPdsUrl), canonicalUrl(target.url));
   assert.equal(status.rotationAuthorityKey, signer.publicKey());
   if (requireUnhosted)
     assert.equal(await accounts.storage.getByDid(status.did), null);
@@ -210,7 +189,7 @@ try {
         sourceHandle: status.sourceHandle,
       },
       source: status.sourcePdsUrl,
-      target: target.url,
+      target: targetOrigin,
       record: status.record,
       blobCid: status.blobCid,
       blobSha256: status.blobSha256,
@@ -252,7 +231,10 @@ try {
       assert.equal(workflow.ownerEmail, status.email);
       assert.equal(workflow.did, status.did);
       assert.equal(workflow.sourcePdsUrl, status.sourcePdsUrl);
-      assert.equal(workflow.targetPdsUrl, status.targetPdsUrl);
+      assert.equal(
+        canonicalUrl(workflow.targetPdsUrl),
+        canonicalUrl(status.targetPdsUrl),
+      );
       assert.equal(workflow.authority.sourcePlcHead, status.sourcePlcHead);
       assert.equal(status.head, workflow.expectedPlcHead);
       assert.equal(
@@ -273,7 +255,7 @@ try {
         status: "paused",
         identity,
         source: status.sourcePdsUrl,
-        target: target.url,
+        target: targetOrigin,
         workflowId: id,
         phase: recovered.phase,
         checks: [
@@ -315,7 +297,7 @@ try {
         status: workflow.phase === "complete" ? "passed" : "paused",
         identity,
         source: status.sourcePdsUrl,
-        target: target.url,
+        target: targetOrigin,
         record: status.record,
         blobCid: status.blobCid,
         blobSha256: status.blobSha256,
@@ -396,7 +378,7 @@ try {
         status: "passed",
         identity,
         source: status.sourcePdsUrl,
-        target: target.url,
+        target: targetOrigin,
         record: status.record,
         blobCid: status.blobCid,
         blobSha256: status.blobSha256,

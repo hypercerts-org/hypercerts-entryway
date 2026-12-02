@@ -283,11 +283,20 @@ async function snapshot(input) {
     blobs: [{ cid: state.blobCid, bytesBase64: blob.toString("base64") }],
   };
 }
+function sameUrl(left, right) {
+  try {
+    return new URL(left).href === new URL(right).href;
+  } catch {
+    return false;
+  }
+}
 async function sign(input) {
   if (
     input.did !== state.did ||
     input.rotationAuthorityKey !== rotation ||
-    input.targetPdsUrl !== target ||
+    // A registry target is stored in canonical URL form (trailing slash);
+    // the binding is to the same target URL, compared canonically.
+    !sameUrl(input.targetPdsUrl, target) ||
     input.expectedPreviousCid !== state.initialHead
   )
     throw new Error("UnboundHandoff");

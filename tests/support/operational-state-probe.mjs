@@ -6,6 +6,7 @@ import Database from "better-sqlite3";
 import { restoreAuthorityFiles } from "./authority-restore.mjs";
 import { Secp256k1Keypair, verifySignature } from "@atproto/crypto";
 import { SignJWT, importJWK } from "jose";
+import { readSandboxConfig } from "./sandbox-hosts.mjs";
 const [mode, run, stage] = process.argv.slice(2);
 assert.match(run ?? "", /^[a-z0-9-]+$/);
 const dir = `/data/verification-${run}`;
@@ -168,7 +169,10 @@ if (mode === "backup") {
   const fixture = JSON.parse(
     await readFile(`/app/artifacts/operations-${run}-fixture.json`, "utf8"),
   );
-  const rows = config.pds.map((p) =>
+  // Runs in the test container: the sandbox PDSs come from the fixture hosts
+  // file, never from the Entryway configuration this probe rotates.
+  const { pds: hosts } = await readSandboxConfig();
+  const rows = hosts.map((p) =>
     db
       .prepare(
         "SELECT did,handle FROM accounts WHERE pds_id=? AND did=? AND status='active'",
@@ -177,8 +181,8 @@ if (mode === "backup") {
   );
   db.close();
   const results = [];
-  for (let i = 0; i < config.pds.length; i++) {
-    const pds = config.pds[i],
+  for (let i = 0; i < hosts.length; i++) {
+    const pds = hosts[i],
       row = rows[i];
     assert.ok(row);
     for (const [label, jwk] of [

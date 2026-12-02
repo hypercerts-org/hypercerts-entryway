@@ -1,6 +1,9 @@
 import { expect } from "@playwright/test";
 import { createAccounts } from "../../../dist/src/compose-accounts.mjs";
-import { openDatabase } from "../../../dist/src/database/connection.js";
+import {
+  openSandboxDatabase,
+  sandboxRegistry,
+} from "../../support/sandbox-registry.mjs";
 import {
   beginAuthorization,
   config,
@@ -90,9 +93,16 @@ export async function bindAccountsToSharedEmail({
   databasePath,
   database = { backend: "sqlite", path: databasePath },
 }) {
-  const db = await openDatabase(database);
+  const db = await openSandboxDatabase(database);
   try {
-    const accounts = await createAccounts({ db, config });
+    // The fixture hosts are never a product host source under the registry.
+    const { placement, registryVerifier } = await sandboxRegistry(db, config);
+    const accounts = await createAccounts({
+      db,
+      config: placement ? { ...config, pds: [] } : config,
+      placement,
+      registryVerifier,
+    });
     // Ordinary email changes reject an occupied primary email, so share it the
     // way migration/import does: a direct primary claim plus an explicit
     // binding to the first account's verified user.

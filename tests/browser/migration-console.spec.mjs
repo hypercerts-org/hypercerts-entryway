@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
+import { sandboxUsesRegistry } from "../support/sandbox-registry.mjs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
 
 const config = await readSandboxConfig();
@@ -26,6 +27,13 @@ const identity = {
 };
 const source = config.pds.find((p) => p.id === "pds1");
 const target = config.pds.find((p) => p.id === "pds2");
+// A registry authority names a saved destination by its host ID and records
+// its canonical URL (trailing slash) as the dispatch target; a static
+// authority uses the configured URL for both.
+const targetLabel = sandboxUsesRegistry() ? target.id : target.url;
+const dispatchTarget = sandboxUsesRegistry()
+  ? new URL(target.url).href
+  : target.url;
 
 async function signIn(page, create = false, pendingMigration = false) {
   await page.goto(`${config.issuer}/login`);
@@ -212,7 +220,7 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
     await expect(page.getByTestId("account-did")).toHaveText(did);
     await openAccountView(page, "Account");
     await openAccountSection(page, "Data server");
-    await expect(page.locator("#migration")).toContainText(target.url);
+    await expect(page.locator("#migration")).toContainText(targetLabel);
     await expect(page.locator("#migration")).toContainText(
       "Contact the service operator",
     );
@@ -232,7 +240,7 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
       page.getByRole("heading", { name: "Data server migration is pending" }),
     ).toBeVisible();
     await expect(page.locator("main")).toContainText(did);
-    await expect(page.locator("main")).toContainText(target.url);
+    await expect(page.locator("main")).toContainText(targetLabel);
     await expect(page.getByRole("alert")).toContainText(
       "retrying alone cannot resolve",
     );
@@ -273,7 +281,7 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
     expect(status.status()).toBe(200);
     const pending = await status.json();
     expect(pending.status).toBe("recovery-required");
-    expect(pending.attempt.target).toBe(target.url);
+    expect(pending.attempt.target).toBe(dispatchTarget);
     expect(pending.attempt.method).toBe(proof.method);
     const { operationId, externalAttemptId, executionAttemptId } =
       pending.attempt;
@@ -281,7 +289,7 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
       operationId,
       externalAttemptId,
       executionAttemptId,
-      target: target.url,
+      target: dispatchTarget,
       action: "observe",
       dispatcherIsolationReference: `managed-recovery:${recoveryRun}:original-http-request-returned`,
       upstreamDrainReference: `managed-recovery:${recoveryRun}:original-response-consumed`,
@@ -305,7 +313,7 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
         page.getByRole("heading", { name: "Data server migration is pending" }),
       ).toBeVisible();
       await expect(page.locator("main")).toContainText(did);
-      await expect(page.locator("main")).toContainText(target.url);
+      await expect(page.locator("main")).toContainText(targetLabel);
       const inspected = await (
         await page.request.post(`${config.issuer}/_operations/status`, {
           headers,
@@ -383,7 +391,7 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
       `${prefix}-recovery.json`,
       JSON.stringify({
         did,
-        target: target.url,
+        target: dispatchTarget,
         operationId,
         externalAttemptId,
         originalHttpReturned: true,

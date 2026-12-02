@@ -3,9 +3,15 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { openDatabase } from "../../dist/src/database/connection.js";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
+import { registryPdsFetch } from "../../dist/src/pds/registry-transport.mjs";
 import { readSandboxConfig } from "./sandbox-hosts.mjs";
+import {
+  enrollPrivateRegistry,
+  openSandboxDatabase,
+  sandboxRegistry,
+  sandboxUsesRegistry,
+} from "./sandbox-registry.mjs";
 
 const [mode, run] = process.argv.slice(2);
 assert.ok(
@@ -28,8 +34,27 @@ const input = {
   pdsId: pds.id,
 };
 const path = `/tmp/plc-recovery-${run}.sqlite`;
-let db = await openDatabase({ backend: "sqlite", path });
-let accounts = await createAccounts({ db, config });
+// The private authority enrolls the live sandbox hosts into its own registry
+// (real stock check and health samples) before any product row is written;
+// the fixture hosts are then no product host source.
+const registry = sandboxUsesRegistry();
+const productConfig = registry ? { ...config, pds: [] } : config;
+let db = await openSandboxDatabase({ backend: "sqlite", path });
+const compose = async (registryTransport) => {
+  const { placement, registryVerifier } = registry
+    ? await sandboxRegistry(db, config)
+    : {};
+  return createAccounts({
+    db,
+    config: productConfig,
+    placement,
+    registryVerifier,
+    registryTransport,
+  });
+};
+if (registry) await enrollPrivateRegistry(db, config);
+// Registry calls reach the PDS at its public origin through the TLS gateway.
+const pdsOrigin = registry ? new URL(pds.url).origin : pds.internalUrl;
 const nativeFetch = globalThis.fetch;
 const report = { mode, run, status: "running", calls: [], cleanup: "pending" };
 let did,
@@ -57,12 +82,16 @@ const checkDocument = (doc) => {
     pds.url,
   );
 };
-globalThis.fetch = async (url, init) => {
+// Fault injection sees PDS calls on the registry transport and global fetch;
+// `send` performs the real request.
+let intercepting = true;
+const intercept = async (url, init, send) => {
+  if (!intercepting) return send();
   const href = String(url);
   if (
     mode === "plc-outage-before-create" &&
     hideReply &&
-    href === `${pds.internalUrl}/xrpc/com.atproto.server.createAccount`
+    href === `${pdsOrigin}/xrpc/com.atproto.server.createAccount`
   ) {
     hideReply = false;
     did = JSON.parse(init.body).did;
@@ -84,8 +113,8 @@ globalThis.fetch = async (url, init) => {
     assert.equal(unavailable.ok, false);
     await unavailable.arrayBuffer();
   }
-  const response = await nativeFetch(url, init);
-  if (href.startsWith(pds.internalUrl)) {
+  const response = await send();
+  if (href.startsWith(pdsOrigin)) {
     const method = new URL(href).pathname.split("/").at(-1);
     report.calls.push({ method, status: response.status });
     if (method === "com.atproto.server.createAccount" && hideReply) {
@@ -135,6 +164,13 @@ globalThis.fetch = async (url, init) => {
   await response.clone().arrayBuffer();
   return response;
 };
+globalThis.fetch = (url, init) =>
+  intercept(url, init, () => nativeFetch(url, init));
+let accounts = await compose((url, options, verifier, maxBytes) =>
+  intercept(url, options, () =>
+    registryPdsFetch(url, options, verifier, maxBytes),
+  ),
+);
 try {
   let creationError;
   try {
@@ -168,10 +204,11 @@ try {
   // This diagnostic received and consumed the real upstream response before
   // injecting response loss. The original callback has returned and cannot send
   // again; this is definitive response evidence, unlike a matching status read.
+  intercepting = false;
   globalThis.fetch = nativeFetch;
   await db.close();
-  db = await openDatabase({ backend: "sqlite", path });
-  accounts = await createAccounts({ db, config });
+  db = await openSandboxDatabase({ backend: "sqlite", path });
+  accounts = await compose();
   assert.equal(JSON.stringify((await accounts.get(did)).op), originalOperation);
   const attempt = await accounts.ownership.pendingExternal(did);
   assert.ok(attempt);
@@ -219,6 +256,7 @@ try {
   report.error = { name: error.name, message: error.message };
   process.exitCode = 1;
 } finally {
+  intercepting = false;
   globalThis.fetch = nativeFetch;
   try {
     if (did) await accounts.deleteAccount(did);
