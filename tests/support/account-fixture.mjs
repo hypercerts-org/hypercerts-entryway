@@ -1,11 +1,12 @@
 import { cidForCbor } from "@atproto/common";
-import { createHash } from "node:crypto";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
-import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { testDatabaseConfiguration } from "./database-fixture.mjs";
-import { seedRegistry } from "./registry-fixture.mjs";
+import {
+  insertPlacedAccount as insertPlacedAccountThroughPlacement,
+  seedRegistry,
+} from "./registry-fixture.mjs";
 
 export async function fixture(
   t,
@@ -194,46 +195,13 @@ export const alice = {
  * claim, reservation and first dispatch that registration itself performs —
  * so the storage host guard admits a test-written row. */
 export async function insertPlacedAccount(f, row) {
-  await f.accounts.ownership.run(
-    `account:${row.did}`,
-    { kind: "fixture-account", request: {}, completeOnReturn: true },
-    async () => {
-      const claim = f.accounts.ownership.currentClaim;
-      const reservation = await f.accounts.placement.reserve(
-        claim,
-        "registration",
-        createHash("sha256").update(row.did).digest("hex"),
-        ["create-account"],
-        row.pdsId,
-      );
-      const outcome = await f.accounts.placement.beginFirstDispatch(
-        claim,
-        reservation.id,
-        {
-          step: "create-account",
-          target: reservation.public_target,
-          method: "com.atproto.server.createAccount",
-          intent: {},
-          intentDigest: createHash("sha256")
-            .update(`fixture:${row.did}`)
-            .digest("hex"),
-        },
-      );
-      if (outcome.kind !== "dispatched")
-        throw new Error(`Fixture placement ${outcome.kind}`);
-      await f.accounts.storage.insertAccount({
-        ...row,
-        pdsId: reservation.host_id,
-        pdsUrl: reservation.public_target,
-        pdsRevision: reservation.revision,
-      });
-      // The dispatch is a fixture marker, not pending external work; settle it
-      // so the claim can complete.
-      await createOperationOwnershipStore(f.db).acknowledgeExternal(
-        claim,
-        outcome.attempt,
-        null,
-      );
+  await insertPlacedAccountThroughPlacement(
+    {
+      db: f.db,
+      placement: f.accounts.placement,
+      ownership: f.accounts.ownership,
+      storage: f.accounts.storage,
     },
+    row,
   );
 }

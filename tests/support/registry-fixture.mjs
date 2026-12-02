@@ -1,6 +1,8 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
+import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { createPdsOutboundCheckStore } from "../../dist/src/database/drizzle/pds-registry-checks.js";
 import { createPdsEnrollment } from "../../dist/src/database/drizzle/pds-registry-enrollment.js";
 import { createPdsHealthStore } from "../../dist/src/database/drizzle/pds-health.js";
@@ -20,6 +22,75 @@ export const passingRegistryObservation = {
   adminOk: true,
   reason: "ok",
 };
+
+/** The storage claim verifier the product composition builds: a row is
+ * admitted to a placement-guarded account storage only while the current
+ * ownership claim is a dispatched placement claim for that row's host. */
+export function placementClaimVerifier(placement, ownership) {
+  return async (row) => {
+    const claim = ownership.currentClaim;
+    if (!claim) return false;
+    const saved = await placement.read(claim);
+    return Boolean(
+      saved &&
+      saved.state === "dispatched" &&
+      saved.host_id === row.pdsId &&
+      saved.public_target === row.pdsUrl,
+    );
+  };
+}
+
+/** Insert a synthetic account row through the real placement authority — the
+ * claim, reservation and first dispatch that registration itself performs —
+ * so a placement-guarded account storage admits a test-written row. `ports`
+ * is { db, placement, ownership, storage }; `row.pdsId` must name a seeded,
+ * enabled host. A refused insert fails the claim and propagates to the
+ * caller, exactly like a refused registration. */
+export async function insertPlacedAccount(ports, row) {
+  const { db, placement, ownership, storage } = ports;
+  await ownership.run(
+    `account:${row.did}`,
+    { kind: "fixture-account", request: {}, completeOnReturn: true },
+    async () => {
+      const claim = ownership.currentClaim;
+      const reservation = await placement.reserve(
+        claim,
+        "registration",
+        createHash("sha256").update(row.did).digest("hex"),
+        ["create-account"],
+        row.pdsId,
+      );
+      const outcome = await placement.beginFirstDispatch(
+        claim,
+        reservation.id,
+        {
+          step: "create-account",
+          target: reservation.public_target,
+          method: "com.atproto.server.createAccount",
+          intent: {},
+          intentDigest: createHash("sha256")
+            .update(`fixture:${row.did}`)
+            .digest("hex"),
+        },
+      );
+      if (outcome.kind !== "dispatched")
+        throw new Error(`Fixture placement ${outcome.kind}`);
+      await storage.insertAccount({
+        ...row,
+        pdsId: reservation.host_id,
+        pdsUrl: reservation.public_target,
+        pdsRevision: reservation.revision,
+      });
+      // The dispatch is a fixture marker, not pending external work; settle it
+      // so the claim can complete.
+      await createOperationOwnershipStore(db).acknowledgeExternal(
+        claim,
+        outcome.attempt,
+        null,
+      );
+    },
+  );
+}
 
 /** Trust recorded in the seeded host manifests. Placements built through the
  * returned factory reuse it, so stored fingerprints stay verifiable. */
