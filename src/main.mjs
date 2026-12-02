@@ -1,7 +1,10 @@
 import { mkdirSync } from "node:fs";
 import { loadConfig } from "./config.mjs";
 import { createApp } from "./app.mjs";
-import { createRegistryBootstrap } from "./compose-registry-bootstrap.mjs";
+import {
+  createRegistryBootstrap,
+  sandboxTestClientOption,
+} from "./compose-registry-bootstrap.mjs";
 import { openDatabase } from "./database/connection.js";
 import { createMailFeature } from "./mail/create-mail.js";
 import { createMailOutbox } from "./database/drizzle/mail-outbox.js";
@@ -63,6 +66,9 @@ if (config.authorityMode === "registry-bootstrap") {
       registryKeyring,
       registryTargets,
       registryRuntime: runtime,
+      // Sandbox test client only (ENTRYWAY_TEST_CLIENT=1); never set it in a
+      // deployment.
+      testClient: await sandboxTestClientOption(process.env, runtime.placement),
     }));
   }
 } else {

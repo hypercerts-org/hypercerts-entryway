@@ -24,6 +24,21 @@ import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
 import { validateRegistryServingConfiguration } from "./pds/registry-serving-config.mjs";
 
+/** Sandbox test machinery, never deployment configuration: only when
+ * ENTRYWAY_TEST_CLIENT is exactly "1" does the serving app also host the
+ * synthetic OAuth test client on the client origin, limited to the origins of
+ * the hosts associated at start. Any other value, including unset, returns
+ * undefined and mounts nothing. Consent and session checks are unchanged. */
+export async function sandboxTestClientOption(env, placement) {
+  if (env.ENTRYWAY_TEST_CLIENT !== "1") return undefined;
+  const resources = await placement.associatedResources();
+  return {
+    pdsOrigins: [
+      ...new Set(resources.map((resource) => new URL(resource.url).origin)),
+    ],
+  };
+}
+
 export function createRegistryBootstrap({
   config,
   db,

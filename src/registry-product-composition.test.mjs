@@ -11,7 +11,10 @@ import { testDatabaseConfiguration } from "../tests/support/database-fixture.mjs
 import { parsePdsRegistryKeyring } from "../dist/src/database/pds-registry-crypto.js";
 import { createLifecycle } from "../dist/src/http/lifecycle.js";
 import { registryXrpc } from "../dist/src/pds/client.mjs";
-import { createRegistryBootstrap } from "../dist/src/compose-registry-bootstrap.mjs";
+import {
+  createRegistryBootstrap,
+  sandboxTestClientOption,
+} from "../dist/src/compose-registry-bootstrap.mjs";
 import { createApp } from "../dist/src/app.mjs";
 import { createMailFeature } from "../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../dist/src/database/drizzle/mail-outbox.js";
@@ -299,4 +302,39 @@ test("production composition pins the registry transport", async () => {
       `${file} must not reference a registry transport at all: no property,
        no shorthand, no assignment`,
     );
+});
+
+test("the sandbox test client is off unless ENTRYWAY_TEST_CLIENT is exactly 1", async () => {
+  let reads = 0;
+  const placement = {
+    async associatedResources() {
+      reads++;
+      return [
+        { url: "https://pds1.example/" },
+        { url: "https://pds1.example/" },
+        { url: "https://pds2.example" },
+      ];
+    },
+  };
+  for (const value of [undefined, "", "0", "true", "yes", " 1", "1 ", "01"])
+    assert.equal(
+      await sandboxTestClientOption(
+        value === undefined ? {} : { ENTRYWAY_TEST_CLIENT: value },
+        placement,
+      ),
+      undefined,
+      `ENTRYWAY_TEST_CLIENT=${JSON.stringify(value)} must not mount it`,
+    );
+  assert.equal(reads, 0);
+  assert.deepEqual(
+    await sandboxTestClientOption({ ENTRYWAY_TEST_CLIENT: "1" }, placement),
+    { pdsOrigins: ["https://pds1.example", "https://pds2.example"] },
+  );
+  // The production entry point passes only this gated option.
+  const main = readFileSync("src/main.mjs", "utf8");
+  assert.match(
+    main,
+    /testClient: await sandboxTestClientOption\(process\.env, runtime\.placement\)/,
+  );
+  assert.equal(main.match(/testClient/g).length, 1);
 });
