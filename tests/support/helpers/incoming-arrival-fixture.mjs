@@ -118,6 +118,14 @@ export async function fixture(
   // Registry staging normalizes host URLs; keep the configured entry identical
   // so the account storage host guard admits the placed account.
   const targetUrl = new URL(targetEndpoint).toString();
+  // Expected DID document endpoint, derived independently of the product's own
+  // policy helper so the stub stays a test oracle, not its mirror: the stock
+  // path publishes the bare origin, a staged revision keeps its exact URL
+  // including any path.
+  const expectedPlcEndpoint =
+    options.stagedIncomingMigration === true
+      ? targetUrl
+      : new URL(targetEndpoint).origin;
   const hosts = [
     {
       id: "pds1",
@@ -368,7 +376,10 @@ export async function fixture(
       assert.equal(body.handle, handle);
       assert.equal(body.did, did);
       assert.equal(body.plcOp.verificationMethods.atproto, repository.did());
-      assert.equal(body.plcOp.services.atproto_pds.endpoint, targetEndpoint);
+      assert.equal(
+        body.plcOp.services.atproto_pds.endpoint,
+        expectedPlcEndpoint,
+      );
       assert.equal(typeof body.plcOp.sig, "string");
       assert.ok(body.plcOp.sig.length > 0);
       backendState.exactMove = body.plcOp;
