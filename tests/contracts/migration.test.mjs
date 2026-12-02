@@ -1022,26 +1022,28 @@ test("managed migration uses real registry revisions and credentials through rec
     (await f.db.read("pds_placement_reservations"))[0].state,
     "dispatched",
   );
-  await assert.rejects(
-    f.registryClient.stageHostWithCredentials(
-      {
-        host: {
-          hostId: "pds2",
-          serviceDid: f.hosts[1].did,
-          publicUrl: f.hosts[1].url,
-          internalUrl: f.hosts[1].internalUrl,
-          order: 1,
-        },
-        credentials: {
-          outboundPassword: randomBytes(32).toString("base64url"),
-          inboundToken: randomBytes(32).toString("base64url"),
-        },
+  // An associated host accepts a successor revision; it keeps serving revision 1.
+  const candidate = await f.registryClient.stageHostWithCredentials(
+    {
+      host: {
+        hostId: "pds2",
+        serviceDid: f.hosts[1].did,
+        publicUrl: f.hosts[1].url,
+        internalUrl: f.hosts[1].internalUrl,
+        order: 1,
       },
-      1,
-      "rotate-candidate",
-    ),
-    /PdsAssociatedHostRestageUnsupported/,
+      credentials: {
+        outboundPassword: randomBytes(32).toString("base64url"),
+        inboundToken: randomBytes(32).toString("base64url"),
+      },
+    },
+    1,
+    "rotate-candidate",
   );
+  assert.equal(candidate.revision, 2);
+  const serving = await f.registryClient.readHost("pds2");
+  assert.equal(serving.activeRevision, 1);
+  assert.equal(serving.stagedRevision, 2);
   await f.registryLifecycle.transition(
     "pds2",
     "drain",

@@ -1,6 +1,9 @@
 import { and, asc, eq } from "drizzle-orm";
 import { equalSecret } from "../../secret-equality.js";
-import { assertNoAssociatedPdsAlias } from "./pds-registry-enrollment-guard.js";
+import {
+  assertNoAssociatedPdsAlias,
+  assertNoUnfinishedModeWork,
+} from "./pds-registry-enrollment-guard.js";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import {
   pdsRegistryManifest,
@@ -88,6 +91,12 @@ function normalize(
     order: input.order,
   };
 }
+/** Runs inside the stage transaction for an associated host. It validates the
+ * successor against the active revision and returns the writer that records
+ * the successor's manifest, credentials and replay row once it is numbered. */
+type StageSuccessor = (
+  active: PdsHostRevision,
+) => Promise<(created: PdsHostRevision) => Promise<void>>;
 export function createPdsRegistry(
   db: DatabaseExecutor,
   keyring?: PdsRegistryKeyring,
@@ -111,6 +120,7 @@ export function createPdsRegistry(
     idempotencyKey: string,
     onReplay?: (result: PdsHostRevision) => Promise<void>,
     onCreated?: (result: PdsHostRevision) => Promise<void>,
+    successor?: StageSuccessor,
   ): Promise<PdsHostRevision> {
     const value = normalize(input);
     if (
@@ -144,8 +154,32 @@ export function createPdsRegistry(
       const existingHost = (
         await db.read("pds_hosts", { where: eq(hosts.id, value.hostId) })
       )[0];
-      if (existingHost?.association === "associated")
-        throw new Error("PdsAssociatedHostRestageUnsupported");
+      let finish = onCreated;
+      if (existingHost?.association === "associated") {
+        if (!successor) throw new Error("PdsAssociatedHostRestageUnsupported");
+        if (existingHost.lifecycle === "retired")
+          throw new Error("PdsLifecycleConflict");
+        if (existingHost.revision !== expectedRevision)
+          throw new Error("PdsHostRevisionConflict");
+        const active =
+          existingHost.active_revision === null
+            ? undefined
+            : await readHostRevision(
+                value.hostId,
+                existingHost.active_revision,
+              );
+        if (!active) throw new Error("InvalidPdsHostState");
+        // Endpoint, service identity and order identify the host; changing
+        // them is a different host, not a successor.
+        if (
+          value.serviceDid !== active.serviceDid ||
+          value.publicUrl !== active.publicUrl ||
+          value.internalUrl !== active.internalUrl ||
+          value.order !== active.order
+        )
+          throw new Error("PdsSuccessorIdentityChanged");
+        finish = await successor(active);
+      }
       await assertNoAssociatedPdsAlias(db, value);
       if (expectedRevision === 0)
         await db.insert(
@@ -199,7 +233,7 @@ export function createPdsRegistry(
         revision: next,
       });
       const result = { ...value, revision: next };
-      await onCreated?.(result);
+      await finish?.(result);
       return result;
     });
   }
@@ -266,23 +300,37 @@ export function createPdsRegistry(
       throw new Error("InvalidPdsRegistryManifest");
     }
   }
+  async function readHost(hostId: string) {
+    const rows = await db.read("pds_hosts", { where: eq(hosts.id, hostId) });
+    return rows[0] && host(rows[0]);
+  }
   return {
     stageHost,
     readManifest,
     async stageHostWithCredentials(input, expectedRevision, idempotencyKey) {
       const keys = configuredKeyring();
       const hostInput = normalize(input.host);
-      const { outboundPassword, inboundToken } = input.credentials;
+      const outboundPassword = input.credentials.outboundPassword ?? null;
+      const inboundToken = input.credentials.inboundToken ?? null;
       if (
-        typeof outboundPassword !== "string" ||
-        !outboundPassword ||
-        Buffer.from(outboundPassword, "utf8").toString("utf8") !==
-          outboundPassword ||
-        typeof inboundToken !== "string" ||
-        !/^[A-Za-z0-9_-]{43}$/.test(inboundToken) ||
-        Buffer.from(inboundToken, "base64url").length !== 32 ||
-        Buffer.from(inboundToken, "base64url").toString("base64url") !==
-          inboundToken
+        (outboundPassword !== null &&
+          (typeof outboundPassword !== "string" ||
+            !outboundPassword ||
+            Buffer.from(outboundPassword, "utf8").toString("utf8") !==
+              outboundPassword)) ||
+        (inboundToken !== null &&
+          (typeof inboundToken !== "string" ||
+            !/^[A-Za-z0-9_-]{43}$/.test(inboundToken) ||
+            Buffer.from(inboundToken, "base64url").length !== 32 ||
+            Buffer.from(inboundToken, "base64url").toString("base64url") !==
+              inboundToken))
+      )
+        throw new Error("InvalidPdsRegistryCredential");
+      // Association is never undone, so a host seen as associated here is a
+      // successor in the stage transaction too; anything else needs both secrets.
+      if (
+        (outboundPassword === null || inboundToken === null) &&
+        (await readHost(hostInput.hostId))?.association !== "associated"
       )
         throw new Error("InvalidPdsRegistryCredential");
       const requestFor = (trust: PdsRegistryPublicTrust) => [
@@ -301,6 +349,91 @@ export function createPdsRegistry(
         outboundPassword,
         inboundToken,
       ];
+      /** The secrets a new revision stores: supplied here or carried forward. */
+      interface RevisionSecrets {
+        outboundPassword: string;
+        inboundDigest: string;
+        inboundRevokedAt: number | null;
+      }
+      const record = async (
+        result: PdsHostRevision,
+        secrets: RevisionSecrets,
+      ) => {
+        if (!publicTrust) throw new Error("PdsTrustConfigurationUnavailable");
+        const trust = publicTrust();
+        const encrypted = encryptPdsCredential(
+          keys,
+          result.hostId,
+          "outbound-admin",
+          result.revision,
+          secrets.outboundPassword,
+        );
+        const { manifest, fingerprint } = pdsRegistryManifest(result, trust);
+        await db.insert("pds_host_manifests", {
+          host_id: result.hostId,
+          revision: result.revision,
+          manifest: JSON.stringify(manifest),
+          fingerprint,
+        });
+        await db.insert("pds_host_credentials", {
+          host_id: result.hostId,
+          revision: result.revision,
+          key_id: encrypted.keyId,
+          nonce: encrypted.nonce,
+          ciphertext: encrypted.ciphertext,
+          tag: encrypted.tag,
+          inbound_digest: secrets.inboundDigest,
+          inbound_revoked_at: secrets.inboundRevokedAt,
+        });
+        await db.insert("pds_host_credential_requests", {
+          host_id: result.hostId,
+          idempotency_key: idempotencyKey,
+          key_id: keys.activeKeyId,
+          digest: pdsStageDigest(
+            keys,
+            keys.activeKeyId,
+            requestFor(trust),
+          ).toString("base64"),
+          revision: result.revision,
+        });
+      };
+      /** Supplied secrets may not collide with any stored credential. */
+      const assertSuppliedUnique = async (hostId: string) => {
+        // The enclosing authority transaction serializes writers across nodes.
+        for (const existing of await db.read("pds_host_credentials")) {
+          const existingInbound = Buffer.from(
+            existing.inbound_digest,
+            "base64",
+          );
+          const existingOutbound = decryptPdsCredential(
+            keys,
+            existing.host_id,
+            "outbound-admin",
+            existing.revision,
+            {
+              keyId: existing.key_id,
+              nonce: existing.nonce,
+              ciphertext: existing.ciphertext,
+              tag: existing.tag,
+            },
+          );
+          if (
+            (inboundToken !== null &&
+              ((existing.host_id !== hostId &&
+                equalPdsDigest(
+                  existingInbound,
+                  pdsInboundDigest(existing.host_id, inboundToken),
+                )) ||
+                equalSecret(existingOutbound, inboundToken))) ||
+            (outboundPassword !== null &&
+              equalPdsDigest(
+                existingInbound,
+                pdsInboundDigest(existing.host_id, outboundPassword),
+              ))
+          )
+            throw new Error("PdsInboundCredentialConflict");
+        }
+      };
       return stageHost(
         hostInput,
         expectedRevision,
@@ -330,78 +463,67 @@ export function createPdsRegistry(
             throw new Error("PdsHostIdempotencyConflict");
         },
         async (result) => {
-          if (!publicTrust) throw new Error("PdsTrustConfigurationUnavailable");
-          const trust = publicTrust();
-          // The enclosing authority transaction serializes writers across nodes.
-          const existingCredentials = await db.read("pds_host_credentials");
-          for (const existing of existingCredentials) {
-            const existingInbound = Buffer.from(
-              existing.inbound_digest,
-              "base64",
-            );
-            const existingOutbound = decryptPdsCredential(
-              keys,
-              existing.host_id,
-              "outbound-admin",
-              existing.revision,
-              {
-                keyId: existing.key_id,
-                nonce: existing.nonce,
-                ciphertext: existing.ciphertext,
-                tag: existing.tag,
-              },
-            );
-            if (
-              (existing.host_id !== result.hostId &&
-                equalPdsDigest(
-                  existingInbound,
-                  pdsInboundDigest(existing.host_id, inboundToken),
-                )) ||
-              equalPdsDigest(
-                existingInbound,
-                pdsInboundDigest(existing.host_id, outboundPassword),
-              ) ||
-              equalSecret(existingOutbound, inboundToken)
-            )
-              throw new Error("PdsInboundCredentialConflict");
-          }
-          const encrypted = encryptPdsCredential(
-            keys,
-            result.hostId,
-            "outbound-admin",
-            result.revision,
-            outboundPassword,
-          );
-          const { manifest, fingerprint } = pdsRegistryManifest(result, trust);
-          await db.insert("pds_host_manifests", {
-            host_id: result.hostId,
-            revision: result.revision,
-            manifest: JSON.stringify(manifest),
-            fingerprint,
-          });
-          await db.insert("pds_host_credentials", {
-            host_id: result.hostId,
-            revision: result.revision,
-            key_id: encrypted.keyId,
-            nonce: encrypted.nonce,
-            ciphertext: encrypted.ciphertext,
-            tag: encrypted.tag,
-            inbound_digest: pdsInboundDigest(
+          await assertSuppliedUnique(result.hostId);
+          await record(result, {
+            outboundPassword: outboundPassword!,
+            inboundDigest: pdsInboundDigest(
               result.hostId,
-              inboundToken,
+              inboundToken!,
             ).toString("base64"),
+            inboundRevokedAt: null,
           });
-          await db.insert("pds_host_credential_requests", {
-            host_id: result.hostId,
-            idempotency_key: idempotencyKey,
-            key_id: keys.activeKeyId,
-            digest: pdsStageDigest(
-              keys,
-              keys.activeKeyId,
-              requestFor(trust),
-            ).toString("base64"),
-            revision: result.revision,
-          });
+        },
+        async (active) => {
+          const activeCredential = await credentialRow(
+            active.hostId,
+            active.revision,
+          );
+          const activeOutbound = decryptPdsCredential(
+            keys,
+            active.hostId,
+            "outbound-admin",
+            active.revision,
+            {
+              keyId: activeCredential.key_id,
+              nonce: activeCredential.nonce,
+              ciphertext: activeCredential.ciphertext,
+              tag: activeCredential.tag,
+            },
+          );
+          const inboundDigest =
+            inboundToken === null
+              ? activeCredential.inbound_digest
+              : pdsInboundDigest(active.hostId, inboundToken).toString(
+                  "base64",
+                );
+          const changes = [
+            ...(hostInput.stagedIncomingMigration !==
+            active.stagedIncomingMigration
+              ? ["mode"]
+              : []),
+            ...(outboundPassword !== null &&
+            !equalSecret(outboundPassword, activeOutbound)
+              ? ["outbound"]
+              : []),
+            ...(inboundDigest !== activeCredential.inbound_digest
+              ? ["inbound"]
+              : []),
+          ];
+          if (!changes.length) throw new Error("PdsHostRevisionUnchanged");
+          // Early refusal; promotion checks again under its own transaction.
+          if (changes.includes("mode"))
+            await assertNoUnfinishedModeWork(db, active.hostId);
+          return async (result) => {
+            await assertSuppliedUnique(result.hostId);
+            await record(result, {
+              outboundPassword: outboundPassword ?? activeOutbound,
+              inboundDigest,
+              inboundRevokedAt:
+                inboundToken === null
+                  ? activeCredential.inbound_revoked_at
+                  : null,
+            });
+          };
         },
       );
     },
@@ -491,10 +613,7 @@ export function createPdsRegistry(
         return changed ? "rewrapped" : "conflict";
       });
     },
-    async readHost(hostId) {
-      const rows = await db.read("pds_hosts", { where: eq(hosts.id, hostId) });
-      return rows[0] && host(rows[0]);
-    },
+    readHost,
     async listHosts() {
       return (
         await db.read("pds_hosts", {

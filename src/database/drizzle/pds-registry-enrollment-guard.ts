@@ -212,6 +212,8 @@ export async function assertNoAssociatedPdsAlias(
   );
   if (!associated.size) return;
   for (const revision of await db.read("pds_host_revisions")) {
+    // A successor repeats its own host's frozen identity; only other hosts alias.
+    if (revision.host_id === candidate.hostId) continue;
     if (!associated.has(revision.host_id)) continue;
     if (
       canonicalDid(revision.service_did) === did ||

@@ -46,7 +46,9 @@ export interface PdsCredentialRegistryStore {
   stageHostWithCredentials(
     input: {
       host: PdsHostConfiguration;
-      credentials: { outboundPassword: string; inboundToken: string };
+      /** Both are required for an unassociated host. A successor of an associated
+       * host omits a secret to carry the active revision's forward. */
+      credentials: { outboundPassword?: string; inboundToken?: string };
     },
     expectedRevision: number,
     idempotencyKey: string,
