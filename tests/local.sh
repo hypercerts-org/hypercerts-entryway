@@ -115,6 +115,11 @@ restart_entryway_observed() {
   [[ -n "$started" && -n "$restarted" && "$restarted" != "$started" ]] || { echo 'code=RESTART_NOT_OBSERVED' >&2; return 1; }
   echo 'entryway-restart=observed'
 }
+# Readiness of the one Entryway container, asked explicitly (the health wait of
+# `up --wait` is not the same statement), without printing the body.
+assert_entryway_ready() {
+  compose exec -T entryway node -e 'fetch("http://localhost:3000/_readyz",{signal:AbortSignal.timeout(10000)}).then((r)=>{console.log("readyz="+r.status);process.exit(r.status===200?0:1)}).catch(()=>{console.log("readyz=unreachable");process.exit(1)})'
+}
 migration_command() { compose exec -T entryway node tests/support/external-migration.mjs "$@"; }
 case "$command" in
   fresh)
@@ -420,22 +425,26 @@ case "$command" in
     rotation_phase after-outbound
     # Inbound token: Entryway's stored verifier only. The reference PDS never
     # sends the token, so this does not prove inbound use by the PDS.
+    echo 'inbound-rotation=proves-stored-verifier-only inbound-use-by-pds=unproven'
     rotate_secret inbound pds2
     registry_admin stage pds2 inbound
     restart_pds2
     # Let health settle after the restart before the probe.
     registry_admin wait-healthy pds2
-    credential_probe inbound pds2 2 3 --expect staged
+    credential_probe inbound pds2 1 2 3 --expect staged
     promote_changing inbound
     registry_admin show pds2 activeRevision=3 lifecycle=enabled association=associated candidate=none
-    credential_probe inbound pds2 2 3 --expect promoted
-    registry_admin revoke-callback pds2 2 | grep -q '"revoked":true'
-    credential_probe inbound pds2 2 3 --expect revoked
+    credential_probe inbound pds2 1 2 3 --expect promoted
+    revoked=$(registry_admin revoke-callback pds2 2) || exit 1
+    echo "$revoked"
+    [[ "$revoked" == *'"revoked":true'* ]] || { echo 'code=CALLBACK_NOT_REVOKED' >&2; exit 1; }
+    credential_probe inbound pds2 1 2 3 --expect revoked
     # Keyring: a new active key, Entryway restarted with both keys, every
     # stored credential rewrapped, then restarted with only the new key.
     key_id=$(rotate_secret keyring-add | sed -n 's/^keyring active //p' | tr -d '\r')
     [[ "$key_id" =~ ^sandbox-[0-9]+$ ]] || { echo 'code=NEW_KEY_NOT_REPORTED' >&2; exit 1; }
     restart_entryway_observed
+    assert_entryway_ready
     rewrapped=$(registry_admin rewrap "$key_id")
     echo "$rewrapped"
     [[ "$rewrapped" == *'"conflicts":0'* ]] || { echo 'code=REWRAP_CONFLICTS' >&2; exit 1; }
@@ -449,6 +458,7 @@ case "$command" in
     [[ "$referenced" == *"\"referencedKeyIds\":[\"$key_id\"]"* ]] || { echo 'code=OLD_KEY_STILL_REFERENCED' >&2; exit 1; }
     rotate_secret keyring-retire sandbox
     restart_entryway_observed
+    assert_entryway_ready
     credential_probe outbound pds1
     credential_probe outbound pds2
     rotation_phase after-keyring

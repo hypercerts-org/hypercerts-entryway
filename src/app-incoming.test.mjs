@@ -18,7 +18,7 @@ import { createMailOutbox } from "../dist/src/database/drizzle/mail-outbox.js";
 /** The real application assembly (registration order, composition, error
  * handling) over an in-memory authority database. Nothing is stubbed except
  * outbound mail delivery; no request here reaches a PDS or the directory. */
-async function application(t, authorityState) {
+async function application(t, authorityState, seedOptions = {}) {
   const issuer = "https://entryway.example.test";
   const rotation = await Secp256k1Keypair.create({ exportable: true });
   const offline = await Secp256k1Keypair.create();
@@ -57,6 +57,7 @@ async function application(t, authorityState) {
   t.after(() => db.close());
   const seeded = await seedRegistry(db, hosts, {
     trust: pdsPublicTrust(config),
+    ...seedOptions,
   });
   const mail = createMailFeature({
     outbox: createMailOutbox(db),
@@ -295,5 +296,35 @@ test("through the real application, a registry refusal keeps its documented code
   assert.deepEqual(
     { status: invalid.status, error: invalid.body.error },
     { status: 400, error: "InvalidRequest" },
+  );
+});
+
+test("through the real application, an ineligible host's enable is a conflict named OperationConflict", async (t) => {
+  // Seeded without health samples, so the hosts are disabled and cannot be
+  // enabled: the store's PdsLifecycleIneligible is answered as an operation
+  // conflict, not under its own name.
+  const { call, config } = await application(t, undefined, { enable: false });
+  const events = [];
+  t.mock.method(console, "error", (line) => events.push(line));
+  const authorization = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+  const refused = await call("/admin/pds-registry/hosts/pds1/lifecycle", {
+    headers: { authorization },
+    json: {
+      command: "enable",
+      revision: 1,
+      expectedLifecycleVersion: 0,
+      commandKey: "enable-unhealthy",
+    },
+  });
+  assert.deepEqual(
+    { status: refused.status, error: refused.body.error },
+    { status: 409, error: "OperationConflict" },
+  );
+  assert.deepEqual(
+    events.map((line) => {
+      const { status, code } = JSON.parse(line);
+      return { status, code };
+    }),
+    [{ status: 409, code: "OperationConflict" }],
   );
 });

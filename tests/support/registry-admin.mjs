@@ -137,39 +137,65 @@ export function assertSummary(summary, expectations) {
 
 /**
  * What the stored inbound verifier must answer for the previous and the
- * current callback token on the old and the new revision, by stage of an
- * inbound rotation of an associated host. `stored` is the revision's own
- * verifier (revoked tokens fail it); `callback` is the placement check, which
- * accepts only the active revision. Keys are `<token>Rev<revision>`.
+ * current callback token on every revision of an inbound rotation, by stage.
+ * `revisions` lists the host's revisions in order; the last is the one that
+ * carries the new token and the one before it is the serving one before the
+ * promotion. Earlier revisions carry the previous token forward (a successor
+ * that omits `inboundToken` keeps it), so they must answer like the old
+ * serving revision except that they never serve a callback. `stored` is the
+ * revision's own verifier (revoked tokens fail it); `callback` is the placement
+ * check, which accepts only the active revision. Keys are `<token>Rev<revision>`.
  */
-export function inboundExpectation(stage, oldRevision, newRevision) {
+export function inboundExpectation(stage, revisions) {
+  assert.ok(
+    Array.isArray(revisions) &&
+      revisions.length >= 2 &&
+      revisions.every((value) => Number.isSafeInteger(value) && value > 0),
+    "InvalidRevisions",
+  );
   const no = { stored: false, callback: false };
+  const holdsOnly = { stored: true, callback: false };
   const table = {
-    // Staged, not promoted: the old token still serves the active revision;
-    // the new token is stored on the candidate but not yet accepted.
+    // Staged, not promoted: the old token still serves the active (old)
+    // revision and is stored on the earlier ones; the new token is stored on
+    // the candidate but not yet accepted.
     staged: {
-      previous: [{ stored: true, callback: true }, no],
-      current: [no, { stored: true, callback: false }],
+      previous: {
+        serving: { stored: true, callback: true },
+        earlier: holdsOnly,
+        next: no,
+      },
+      current: { serving: no, earlier: no, next: holdsOnly },
     },
-    // Promoted: the new token serves; the old revision no longer verifies a
-    // callback, though its verifier still holds the old token until revoked.
+    // Promoted: the new token serves; no old revision verifies a callback,
+    // though each verifier still holds the old token until revoked.
     promoted: {
-      previous: [{ stored: true, callback: false }, no],
-      current: [no, { stored: true, callback: true }],
+      previous: { serving: holdsOnly, earlier: holdsOnly, next: no },
+      current: {
+        serving: no,
+        earlier: no,
+        next: { stored: true, callback: true },
+      },
     },
-    // The old revision's token revoked: the old token is valid nowhere.
+    // The old token revoked (token-level, on every revision of the host).
     revoked: {
-      previous: [no, no],
-      current: [no, { stored: true, callback: true }],
+      previous: { serving: no, earlier: no, next: no },
+      current: {
+        serving: no,
+        earlier: no,
+        next: { stored: true, callback: true },
+      },
     },
   }[stage];
   assert.ok(table, "InvalidStage");
-  const revisions = [oldRevision, newRevision];
+  const last = revisions.length - 1;
   return Object.fromEntries(
     ["previous", "current"].flatMap((token) =>
       revisions.map((revision, index) => [
         `${token}Rev${revision}`,
-        table[token][index],
+        table[token][
+          index === last ? "next" : index === last - 1 ? "serving" : "earlier"
+        ],
       ]),
     ),
   );

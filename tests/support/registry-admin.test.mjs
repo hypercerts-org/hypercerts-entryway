@@ -269,25 +269,48 @@ test("a host summary carries the asserted facts and no credential", () => {
 });
 
 test("an inbound rotation's expected verifier answers follow its stages", () => {
-  const staged = inboundExpectation("staged", 2, 3);
+  const staged = inboundExpectation("staged", [1, 2, 3]);
   assert.deepEqual(Object.keys(staged), [
+    "previousRev1",
     "previousRev2",
     "previousRev3",
+    "currentRev1",
     "currentRev2",
     "currentRev3",
   ]);
+  // Revision 1 carries the old token forward but never serves a callback.
+  assert.deepEqual(staged.previousRev1, { stored: true, callback: false });
   assert.deepEqual(staged.previousRev2, { stored: true, callback: true });
   assert.deepEqual(staged.currentRev3, { stored: true, callback: false });
-  const promoted = inboundExpectation("promoted", 2, 3);
+  const promoted = inboundExpectation("promoted", [1, 2, 3]);
+  assert.deepEqual(promoted.previousRev1, { stored: true, callback: false });
   assert.deepEqual(promoted.previousRev2, { stored: true, callback: false });
   assert.deepEqual(promoted.currentRev3, { stored: true, callback: true });
-  const revoked = inboundExpectation("revoked", 2, 3);
+  const revoked = inboundExpectation("revoked", [1, 2, 3]);
+  // Revocation is token-level: revision 1 loses the old token too.
+  assert.deepEqual(revoked.previousRev1, { stored: false, callback: false });
   assert.deepEqual(revoked.previousRev2, { stored: false, callback: false });
   assert.deepEqual(revoked.currentRev3, { stored: true, callback: true });
+  assert.deepEqual(revoked.currentRev1, { stored: false, callback: false });
   assert.deepEqual(inboundMismatches(promoted, promoted), []);
   assert.deepEqual(inboundMismatches(staged, promoted), [
     "previousRev2",
     "currentRev3",
   ]);
-  assert.throws(() => inboundExpectation("other", 2, 3), /InvalidStage/);
+  // A revision-only revocation (revision 1 still holds the old token) shows.
+  assert.deepEqual(
+    inboundMismatches(
+      { ...revoked, previousRev1: { stored: true, callback: false } },
+      revoked,
+    ),
+    ["previousRev1"],
+  );
+  assert.deepEqual(Object.keys(inboundExpectation("staged", [2, 3])), [
+    "previousRev2",
+    "previousRev3",
+    "currentRev2",
+    "currentRev3",
+  ]);
+  assert.throws(() => inboundExpectation("other", [1, 2, 3]), /InvalidStage/);
+  assert.throws(() => inboundExpectation("staged", [3]), /InvalidRevisions/);
 });

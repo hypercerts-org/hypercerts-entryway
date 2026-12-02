@@ -3,8 +3,8 @@
 // entryway data volume is at /entryway-data; browser specs open the same
 // database the same way). It prints booleans and counts only.
 //
-//   inbound <host> <oldRevision> <newRevision> [--expect staged|promoted|revoked]
-//     For each revision and each of the previous and current callback tokens
+//   inbound <host> <revision> <revision> ... [--expect staged|promoted|revoked]
+//     The host's revisions in order (the last carries the new token). For each revision and each of the previous and current callback tokens
 //     (/fixture/previous-<host>-inbound and /fixture/hosts.json): whether
 //     registry.verifyInbound accepts it, and whether
 //     placement.verifyCallback (active revision only) accepts it.
@@ -41,7 +41,7 @@ try {
   const host = await registry.readHost(hostId);
   assert.ok(host, "UnknownRegistryHost");
   if (command === "inbound") {
-    assert.equal(revisions.length, 2, "InvalidArguments");
+    assert.ok(revisions.length >= 2, "InvalidArguments");
     const numbers = revisions.map(Number);
     assert.ok(
       numbers.every((value) => Number.isSafeInteger(value) && value > 0),
@@ -75,7 +75,7 @@ try {
     if (expectedStage !== undefined) {
       const wrong = inboundMismatches(
         result,
-        inboundExpectation(expectedStage, numbers[0], numbers[1]),
+        inboundExpectation(expectedStage, numbers),
       );
       if (wrong.length > 0) {
         console.error(`inbound ${expectedStage} mismatch: ${wrong.join(" ")}`);

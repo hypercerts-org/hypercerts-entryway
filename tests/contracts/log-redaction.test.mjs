@@ -57,6 +57,8 @@ test("registry and arrival refusal codes reach the log event, unknown codes do n
     "PdsRegistryKeyringMismatch",
     "PdsLifecycleIneligible",
     "ArrivalDestinationChanged",
+    "AccountSelectionRequired",
+    "RequiredSignerUnavailable",
   ])
     assert.deepEqual(
       requestFailureEvent(409, { error: code, message: "m" }, operationId),

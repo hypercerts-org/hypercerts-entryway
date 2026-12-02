@@ -230,12 +230,12 @@ esac
         rotation = block(local, "\n  registry-rotation)\n", "\n    ;;\n")
         order = ["rotation_phase seed", "rotate_secret outbound pds2", "registry_admin stage pds2 outbound",
                  "restart_pds2\n    promote_changing outbound", "rotation_phase after-outbound",
-                 "rotate_secret inbound pds2", "registry_admin stage pds2 inbound",
-                 "restart_pds2\n    # Let health settle after the restart before the probe.\n    registry_admin wait-healthy pds2\n    credential_probe inbound pds2 2 3 --expect staged",
-                 "promote_changing inbound", "--expect promoted", "revoke-callback pds2 2",
-                 "--expect revoked", "rotate_secret keyring-add", "restart_entryway_observed",
+                 "inbound-rotation=proves-stored-verifier-only", "rotate_secret inbound pds2", "registry_admin stage pds2 inbound",
+                 "restart_pds2\n    # Let health settle after the restart before the probe.\n    registry_admin wait-healthy pds2\n    credential_probe inbound pds2 1 2 3 --expect staged",
+                 "promote_changing inbound", "--expect promoted", "revoked=$(registry_admin revoke-callback pds2 2)", "CALLBACK_NOT_REVOKED",
+                 "--expect revoked", "rotate_secret keyring-add", "restart_entryway_observed\n    assert_entryway_ready",
                  "registry_admin rewrap", "rotate_secret keyring-retire sandbox",
-                 "restart_entryway_observed\n    credential_probe outbound pds1\n    credential_probe outbound pds2",
+                 "restart_entryway_observed\n    assert_entryway_ready\n    credential_probe outbound pds1\n    credential_probe outbound pds2",
                  "rotation_phase after-keyring"]
         positions = [rotation.index(step) for step in order]
         self.assertEqual(positions, sorted(positions))
