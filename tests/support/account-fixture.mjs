@@ -171,6 +171,7 @@ export async function fixture(
       return accounts;
     },
     config,
+    seeded,
     calls,
     recover,
     remote,

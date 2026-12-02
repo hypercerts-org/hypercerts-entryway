@@ -1,3 +1,9 @@
+import {
+  seedRegistry,
+  registryWorkerContext,
+  placementClaimVerifier,
+  insertPlacedAccount,
+} from "../support/registry-fixture.mjs";
 // Controlled transport, real database connections and explicit scheduler barriers.
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -35,8 +41,21 @@ async function pair(t, ownershipFactory, reply) {
     workerId: "independent-current-request",
   });
   const config = f.config;
-  const storage = createAccountStorage(db, config.pds);
-  const shared = createAccountPrimitives({ db, config, storage, ownership });
+  const placement = f.seeded.placement(db);
+  const storage = createAccountStorage(
+    db,
+    [],
+    placementClaimVerifier(placement, ownership),
+  );
+  const shared = createAccountPrimitives({
+    db,
+    config,
+    storage,
+    ownership,
+    placement,
+    registryVerifier: f.seeded.verifier,
+    registryTransport: (url, options) => fetch(url, options),
+  });
   const context = {
     custody: createCustodyInventoryStorage(db),
     db,
@@ -406,7 +425,7 @@ for (const nomination of ["pending-status", "scheduled-delete"])
       const { ownershipProcess } =
         await import("../support/ownership-process.mjs");
       const configuration = await testDatabaseConfiguration();
-      const db = await openDatabase(configuration);
+      const db = await openDatabase(configuration, "registry-bootstrap");
       t.after(() => db.close());
       const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
       let active = true,
@@ -453,28 +472,55 @@ for (const nomination of ["pending-status", "scheduled-delete"])
         pds: [
           {
             id: "pds1",
-            url: origin,
-            internalUrl: origin,
+            url: "https://pds.example.test/",
+            internalUrl: "https://pds.example.test/",
+            did: "did:web:pds.example.test",
             adminPassword: "fixture-only",
           },
         ],
       };
-      const storage = createAccountStorage(db, config.pds);
-      await storage.insertAccount({
-        did,
-        email: "owned@example.test",
-        handle: "owned.example.test",
-        pdsId: "pds1",
-        pdsUrl: origin,
-        status: "active",
-        createdAt: new Date().toISOString(),
+      const seeded = await seedRegistry(db, config.pds);
+      const placement = seeded.placement(db);
+      const ownership = createOperationOwnership({
+        store: createOperationOwnershipStore(db),
       });
-      const first = await ownershipProcess(t, configuration),
-        second = await ownershipProcess(t, configuration);
+      const storage = createAccountStorage(
+        db,
+        [],
+        placementClaimVerifier(placement, ownership),
+      );
+      const registry = registryWorkerContext(seeded);
+      config.pds = [];
+      await insertPlacedAccount(
+        { db, placement, ownership, storage },
+        {
+          did,
+          email: "owned@example.test",
+          handle: "owned.example.test",
+          pdsId: "pds1",
+          pdsUrl: origin,
+          status: "active",
+          createdAt: new Date().toISOString(),
+        },
+      );
+      const first = await ownershipProcess(t, configuration, {
+          registry: true,
+        }),
+        second = await ownershipProcess(t, configuration, { registry: true });
       assert.notEqual(first.identity.processId, second.identity.processId);
       assert.notEqual(first.identity.backendId, second.identity.backendId);
-      await first.command("accountOperationsOpen", { config, leaseMs: 30000 });
-      await second.command("accountOperationsOpen", { config, leaseMs: 30000 });
+      await first.command("accountOperationsOpen", {
+        config,
+        registry,
+        transportOrigin: origin,
+        leaseMs: 30000,
+      });
+      await second.command("accountOperationsOpen", {
+        config,
+        registry,
+        transportOrigin: origin,
+        leaseMs: 30000,
+      });
       if (nomination === "pending-status") {
         await first.command("accountInterruptAcknowledgement");
         await assert.rejects(

@@ -363,3 +363,42 @@ async function associateStagedRevision(db, hostId, revision, receipt) {
     });
   });
 }
+
+/** Test maintainers pass this synthetic registry context over worker IPC.
+ * It contains fixture credentials only; never use it for deployment keyrings. */
+export function registryWorkerContext(seeded) {
+  return {
+    keyring: {
+      activeKeyId: seeded.keyring.activeKeyId,
+      keys: Object.fromEntries(
+        [...seeded.keyring.keys].map(([id, key]) => [
+          id,
+          key.toString("base64"),
+        ]),
+      ),
+    },
+    trust: seeded.trust,
+    verifier: {
+      targets: [...seeded.verifier.targets],
+      ca: seeded.verifier.ca.toString("base64"),
+    },
+  };
+}
+
+/** Rebuild the same placement authority in an independent fixture worker. */
+export function restoreRegistryWorkerContext(db, context) {
+  const keyring = parsePdsRegistryKeyring(context.keyring);
+  const verifier = {
+    targets: new Map(context.verifier.targets),
+    ca: Buffer.from(context.verifier.ca, "base64"),
+  };
+  return {
+    verifier,
+    placement: createPdsPlacement(
+      db,
+      () => context.trust,
+      (revision) => pdsVerifierPolicy(revision, verifier),
+      keyring,
+    ),
+  };
+}

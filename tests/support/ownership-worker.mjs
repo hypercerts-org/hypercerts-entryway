@@ -1,3 +1,7 @@
+import {
+  restoreRegistryWorkerContext,
+  placementClaimVerifier,
+} from "./registry-fixture.mjs";
 import { xrpc } from "../../dist/src/pds/client.mjs";
 import { rejectedPlcSubmission } from "../../dist/src/pds/xrpc-response.js";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
@@ -38,7 +42,10 @@ process.on("message", async ({ id, command, args }) => {
     let result;
     switch (command) {
       case "open":
-        db = await openDatabase(args);
+        db = await openDatabase(
+          args.configuration,
+          args.registry ? "registry-bootstrap" : "static",
+        );
         ownership = createOperationOwnershipStore(db);
         mail = createMailOutbox(db);
         result = {
@@ -158,10 +165,29 @@ process.on("message", async ({ id, command, args }) => {
           leaseMs: args.leaseMs,
           heartbeatMs: args.heartbeatMs ?? 0,
         });
+        const seeded = args.registry
+          ? restoreRegistryWorkerContext(db, args.registry)
+          : undefined;
         accountOperations = await createAccounts({
           db,
           config: args.config,
           ownership: coordinator,
+          placement: seeded?.placement,
+          registryVerifier: seeded?.verifier,
+          registryTransport: seeded
+            ? (url, options) => {
+                // Controlled HTTP fixture only: product registry admission still
+                // pins the HTTPS host tuple; the test transport dials its server.
+                const target = new URL(url);
+                return fetch(
+                  new URL(
+                    target.pathname + target.search,
+                    args.transportOrigin,
+                  ),
+                  options,
+                );
+              }
+            : undefined,
         });
         result = { workerId: coordinator.workerId };
         break;
@@ -369,7 +395,13 @@ process.on("message", async ({ id, command, args }) => {
         break;
       }
       case "securityOpen": {
-        const storage = createAccountStorage(db, args.pds);
+        const seeded = restoreRegistryWorkerContext(db, args.registry);
+        const coordinator = createOperationOwnership({ store: ownership });
+        const storage = createAccountStorage(
+          db,
+          [],
+          placementClaimVerifier(seeded.placement, coordinator),
+        );
         accounts = {
           storage,
           async get(id) {

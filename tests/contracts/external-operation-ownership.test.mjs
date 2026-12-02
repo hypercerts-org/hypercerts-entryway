@@ -1,3 +1,9 @@
+import {
+  seedRegistry,
+  registryWorkerContext,
+  placementClaimVerifier,
+  insertPlacedAccount,
+} from "../support/registry-fixture.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { eq } from "drizzle-orm";
@@ -302,7 +308,7 @@ for (const fault of ["delayed-response", "paused-preflight"])
       const { ownershipProcess } =
         await import("../support/ownership-process.mjs");
       const configuration = await testDatabaseConfiguration();
-      const db = await openDatabase(configuration);
+      const db = await openDatabase(configuration, "registry-bootstrap");
       t.after(() => db.close());
       const store = createOperationOwnershipStore(db);
       const started = Promise.withResolvers();
@@ -353,34 +359,57 @@ for (const fault of ["delayed-response", "paused-preflight"])
         pds: [
           {
             id: "pds1",
-            url: origin,
-            internalUrl: origin,
+            url: "https://pds.example.test/",
+            internalUrl: "https://pds.example.test/",
+            did: "did:web:pds.example.test",
             adminPassword: "fixture-only",
           },
         ],
       };
       const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
-      await createAccountStorage(db, config.pds).insertAccount({
-        did,
-        email: "owned@example.test",
-        handle: "owned.example.test",
-        pdsId: "pds1",
-        pdsUrl: origin,
-        status: "deactivated",
-        createdAt: new Date().toISOString(),
-      });
-      const first = await ownershipProcess(t, configuration),
-        second = await ownershipProcess(t, configuration);
+      const seeded = await seedRegistry(db, config.pds);
+      const placement = seeded.placement(db);
+      const coordinator = createOperationOwnership({ store });
+      const storage = createAccountStorage(
+        db,
+        [],
+        placementClaimVerifier(placement, coordinator),
+      );
+      const registry = registryWorkerContext(seeded);
+      config.pds = [];
+      await insertPlacedAccount(
+        { db, placement, ownership: coordinator, storage },
+        {
+          did,
+          email: "owned@example.test",
+          handle: "owned.example.test",
+          pdsId: "pds1",
+          pdsUrl: origin,
+          status: "deactivated",
+          createdAt: new Date().toISOString(),
+        },
+      );
+      const first = await ownershipProcess(t, configuration, {
+          registry: true,
+        }),
+        second = await ownershipProcess(t, configuration, { registry: true });
       assert.notEqual(first.identity.processId, second.identity.processId);
       assert.notEqual(first.identity.backendId, second.identity.backendId);
       // Explicit test lease; production retains its default 120 seconds. Database
       // time is allowed to expire naturally, without altering persisted claims.
       await first.command("accountOperationsOpen", {
         config,
+        registry,
+        transportOrigin: origin,
         leaseMs: 2000,
         pausePreflight: fault === "paused-preflight",
       });
-      await second.command("accountOperationsOpen", { config, leaseMs: 10000 });
+      await second.command("accountOperationsOpen", {
+        config,
+        registry,
+        transportOrigin: origin,
+        leaseMs: 10000,
+      });
       const preflight =
         fault === "paused-preflight"
           ? first.event("external-preflight-paused")
@@ -432,9 +461,13 @@ for (const fault of ["delayed-response", "paused-preflight"])
             : "fixture:original-worker-call-returned",
         upstreamDrainReference: "fixture:controlled-http-request-completed",
       });
-      const restarted = await ownershipProcess(t, configuration);
+      const restarted = await ownershipProcess(t, configuration, {
+        registry: true,
+      });
       await restarted.command("accountOperationsOpen", {
         config,
+        registry,
+        transportOrigin: origin,
         leaseMs: 10000,
       });
       await assert.rejects(
@@ -447,10 +480,7 @@ for (const fault of ["delayed-response", "paused-preflight"])
       );
       assert.equal(sends, 1);
       assert.equal(await store.pendingExternal(did), null);
-      assert.equal(
-        (await createAccountStorage(db, config.pds).getByDid(did)).status,
-        "active",
-      );
+      assert.equal((await storage.getByDid(did)).status, "active");
       t.diagnostic(
         JSON.stringify({
           fault,
