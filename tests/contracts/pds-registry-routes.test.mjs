@@ -679,7 +679,7 @@ test("each stable successor failure maps to its documented status and code", asy
   });
   assert.deepEqual(
     [reused.status, reused.body.error],
-    [409, "PdsInboundCredentialConflict"],
+    [409, "OperationConflict"],
   );
   const stale = await stage(
     { inboundToken: randomBytes(32).toString("base64url") },
@@ -764,7 +764,7 @@ test("store failures without a route of their own map through the shared table",
     PdsSuccessorIdentityChanged: [409, "PdsSuccessorIdentityChanged"],
     PdsModeChangeBlocked: [409, "PdsModeChangeBlocked"],
     PdsRegistryKeyringMismatch: [409, "PdsRegistryKeyringMismatch"],
-    PdsInboundCredentialConflict: [409, "PdsInboundCredentialConflict"],
+    PdsInboundCredentialConflict: [409, "OperationConflict"],
     PdsEnrollmentConflict: [409, "OperationConflict"],
     PdsLifecycleConflict: [409, "OperationConflict"],
     PdsHostIdempotencyConflict: [409, "OperationConflict"],
