@@ -182,6 +182,8 @@ for (const cut of [...cases, "divergent", "tombstone", "uncertain"]) {
       const checkpoint = inspected.snapshot;
       assert.ok(checkpoint.aggregate);
       const aggregate = checkpoint.aggregate;
+      assert.equal(aggregate.arrival.pdsId, "pds1");
+      assert.equal(aggregate.arrival.pdsRevision, 1);
       if (cut === "intent-response-missing") {
         assert.ok(aggregate.reservation);
         assert.equal(aggregate.arrival.signingKey, null);
