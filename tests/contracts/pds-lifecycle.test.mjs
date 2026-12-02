@@ -563,6 +563,88 @@ test("placement reserves once and commits refusal before dispatch when host drai
   );
 });
 
+test("every node refuses a host whose health row is stale", async (t) => {
+  const { createPdsPlacement } =
+    await import("../../dist/src/database/drizzle/pds-placement.js");
+  const { createOperationOwnershipStore } =
+    await import("../../dist/src/database/drizzle/operation-ownership.js");
+  const { db, peer, trust, first } = await fixture(t);
+  for (const [order, id] of [
+    [1, "alpha"],
+    [2, "beta"],
+  ]) {
+    await onboard(first, id, order);
+    await sample(first, id, true);
+    await sample(first, id, true);
+    await first.lifecycle.transition(id, "enable", 1, 0, `enable-${id}`);
+  }
+  const nodes = [db, peer].map((connection) =>
+    createPdsPlacement(
+      connection,
+      () => trust,
+      () => "policy",
+    ),
+  );
+  const [placement, otherPlacement] = nodes;
+  const ownership = createOperationOwnershipStore(db);
+  const claim = await ownership.acquire({
+    resource: "stale-health",
+    kind: "registration",
+    requestDigest: "a".repeat(64),
+    workerId: "worker",
+    leaseMs: 60000,
+  });
+  const fresh = await ownership.acquire({
+    resource: "stale-health-fresh",
+    kind: "registration",
+    requestDigest: "a".repeat(64),
+    workerId: "worker",
+    leaseMs: 60000,
+  });
+  const reservation = await placement.reserve(
+    claim,
+    "registration",
+    "d".repeat(64),
+    ["reserve-key"],
+    "alpha",
+  );
+  assert.equal(reservation.host_id, "alpha");
+  assert.equal(await placement.select(), "alpha");
+  await db.update(
+    "pds_host_health",
+    { observed_at: (await db.databaseTime()) - 45_000 },
+    eq(db.tables.pds_host_health.host_id, "alpha"),
+  );
+  for (const node of nodes) {
+    assert.equal(await node.select(), "beta");
+    assert.deepEqual(
+      (await node.choices()).map((choice) => choice.id),
+      ["beta"],
+    );
+    await assert.rejects(
+      node.reserve(
+        fresh,
+        "registration",
+        "e".repeat(64),
+        ["other-key"],
+        "alpha",
+      ),
+      /PdsLifecycleIneligible/,
+    );
+    await assert.rejects(node.offer("alpha"), /PdsLifecycleIneligible/);
+    assert.equal((await node.offer("beta")).id, "beta");
+  }
+  assert.deepEqual(
+    await otherPlacement.beginFirstDispatch(claim, reservation.id, {
+      step: "reserve-key",
+      target: reservation.target,
+      method: "reserve",
+      intentDigest: "b".repeat(64),
+    }),
+    { kind: "refused" },
+  );
+});
+
 test("first placement dispatch commits its reservation and external marker atomically", async (t) => {
   const { createPdsPlacement } =
     await import("../../dist/src/database/drizzle/pds-placement.js");
