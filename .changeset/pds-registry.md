@@ -2,7 +2,7 @@
 "hypercerts-entryway": minor
 ---
 
-Add protected PDS registry staging and outbound checks through `/admin/pds-registry` and `scripts/pds-registry.mjs`. Operators configure `PDS_REGISTRY_KEYRING_FILE` and, for outbound checks, `PDS_REGISTRY_TARGETS_FILE` and `PDS_REGISTRY_CA_FILE` on every node and retain all keys referenced by stored credentials and request retries. Staging requires a supported `did:plc` or `did:web` service identity and HTTPS public and internal URLs. Staged hosts remain unassociated and ineligible for placement. Associated hosts cannot be restaged. See [database configuration](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/database.md#staging-a-pds-configuration) for protected input and staging instructions.
+Add protected PDS registry staging and outbound checks through `/admin/pds-registry` and `scripts/pds-registry.mjs`. Operators configure `PDS_REGISTRY_KEYRING_FILE` and, for outbound checks, `PDS_REGISTRY_TARGETS_FILE` and `PDS_REGISTRY_CA_FILE` on every node and retain all keys referenced by stored credentials and request retries. Staging requires a supported `did:plc` or `did:web` service identity and HTTPS public and internal URLs. Staged hosts remain unassociated and ineligible for placement. Change an associated host with a successor revision (see the host-revisions note). See [database configuration](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/database.md#staging-a-pds-configuration) for protected input and staging instructions.
 
 A fresh authority exposes only registry administration and health endpoints. It starts in an administration-only phase until an operator explicitly activates it.
 
