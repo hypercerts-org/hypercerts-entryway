@@ -187,7 +187,11 @@ async function stage(cli, hostId, kind, flags) {
   });
   if (flags.includes("--expect-blocked")) {
     const failure = await cli.runExpectingFailure("stage-successor", { body });
-    assert.deepEqual(failure, { status: 409, code: "PdsModeChangeBlocked" });
+    assert.deepEqual(
+      failure,
+      { status: 409, code: "PdsModeChangeBlocked" },
+      `Expected a blocked stage, got status=${failure.status} code=${failure.code} unfinished=${JSON.stringify(detail.unfinished)}`,
+    );
     const after = await cli.run("show", { host: hostId });
     assert.equal(after.candidate, null, "A blocked stage left a candidate");
     assert.equal(after.host.activeRevision, detail.host.activeRevision);

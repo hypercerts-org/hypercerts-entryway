@@ -56,6 +56,18 @@ if (
   !["accounts", "drained", "unhealthy", "recovered"].includes(placementPhase)
 )
   throw new Error("Unknown registry placement phase");
+// The mode-change gate is selected only by `./tests/local.sh
+// registry-mode-change`, which runs each phase separately and changes pds1's
+// mode and restarts services between them.
+const modeChange = process.env.REGISTRY_MODE_CHANGE === "1";
+const modeChangePhase = process.env.REGISTRY_MODE_CHANGE_PHASE ?? "";
+if (
+  modeChange &&
+  !["prepare", "finish-claimed", "after-staged", "after-stock"].includes(
+    modeChangePhase,
+  )
+)
+  throw new Error("Unknown registry mode-change phase");
 // Every preparation flow displays the one-time arrival code. Do not copy
 // their DOM into failure reports.
 if (
@@ -65,10 +77,16 @@ if (
   goatJourney ||
   mooverJourney ||
   failures ||
-  placement
+  placement ||
+  modeChange
 )
   process.env.PLAYWRIGHT_NO_COPY_PROMPT = "1";
 const selected = [
+  [
+    modeChange,
+    `registry-mode-change-${modeChangePhase}`,
+    "registry-mode-change.spec.mjs",
+  ],
   [
     placement,
     `registry-placement-${placementPhase}`,

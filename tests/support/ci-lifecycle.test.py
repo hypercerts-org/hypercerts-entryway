@@ -134,7 +134,8 @@ esac
         registry = workflow.split("\n  registry:\n", 1)[1].split("\n  incoming:\n", 1)[0]
         steps = ["run: *package-network-diagnostics", "ci-ownership.py register",
                  "run: bash tests/local.sh prepare", "run: bash tests/local.sh up",
-                 "run: bash tests/local.sh registry-placement", "if: always()",
+                 "run: bash tests/local.sh registry-placement",
+                 "run: bash tests/local.sh registry-mode-change", "if: always()",
                  "ci-ownership.py cleanup"]
         positions = [registry.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
@@ -199,11 +200,11 @@ esac
     def test_registry_gates_are_selectable_and_grouped(self):
         source = Path(__file__).resolve().parents[2]
         local = (source / "tests/local.sh").read_text()
-        self.assertIn("start_group registry registry-placement\n", local)
+        self.assertIn("start_group registry registry-placement registry-mode-change\n", local)
         top = block(local, "case \"$command\" in\n  fresh|", "\n")
         group = block(local, "    for step in \"$@\"; do\n      case \"$step\" in\n", "\n")
         usage = block(local, "Usage: ", "\n")
-        for target in ["registry-placement"]:
+        for target in ["registry-placement", "registry-mode-change"]:
             for where in [top, group, usage]:
                 self.assertRegex(where, rf"(?<![a-z-]){target}(?![a-z-])")
         phases = block(local, "\n  registry-placement)\n", "\n    ;;\n")
@@ -213,6 +214,20 @@ esac
         positions = [phases.rindex(step) for step in order]
         self.assertEqual(positions, sorted(positions))
         self.assertIn("placement_restore", phases.split("trap '", 1)[1].split("' EXIT", 1)[0])
+        change = block(local, "\n  registry-mode-change)\n", "\n    ;;\n")
+        order = ["mode_phase prepare", "stage pds1 mode staged --expect-blocked",
+                 "mode_phase finish-claimed", "change_mode staged", "activeRevision=2 staged=true",
+                 "mode_phase after-staged", "change_mode stock", "activeRevision=3 staged=false",
+                 "mode_phase after-stock"]
+        positions = [change.rindex(step) for step in order]
+        self.assertEqual(positions, sorted(positions))
+        steps = block(change, "    change_mode() {\n", "    }\n")
+        order = ["stage pds1 mode", "compose restart pds1", "compose up -d --wait pds1",
+                 "promote pds1 --mode-declared", "restart_entryway_observed", "wait-healthy pds1"]
+        positions = [steps.index(step) for step in order]
+        self.assertEqual(positions, sorted(positions))
+        restart = block(local, "restart_entryway_observed() {\n", "\n}\n")
+        self.assertIn("RESTART_NOT_OBSERVED", restart)
 
     def test_every_sandbox_enrolls_before_any_step(self):
         source = Path(__file__).resolve().parents[2]

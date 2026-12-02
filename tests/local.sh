@@ -26,7 +26,7 @@ export SANDBOX_CHECKOUT="$sandbox"
 mkdir -p "$artifacts"
 # Phase identity comes from the controller, never from a command or request body.
 case "$command" in
-  fresh|fresh-group|prepare|up|registry-enroll|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-stock-check|resilience-profiles|database-profile|browser|incoming-late-cutover|registry-placement|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help) ;;
+  fresh|fresh-group|prepare|up|registry-enroll|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-stock-check|resilience-profiles|database-profile|browser|incoming-late-cutover|registry-placement|registry-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help) ;;
   *) echo 'code=UNKNOWN_PHASE'; exit 2 ;;
 esac
 printf 'phase=%s status=started\n' "$command"
@@ -99,6 +99,22 @@ browser() {
 }
 external_browser() { local phase=$1; compose run --rm --no-deps -e "EXTERNAL_PHASE=$phase" browser npx --no-install playwright test --config tests/external.playwright.config.mjs 2>&1 | tee "$artifacts/external-browser-$phase.log" | python3 "$root/scripts/ci-summary.py"; }
 registry_admin() { compose run --rm --no-deps test node tests/support/registry-admin.mjs "$@"; }
+# The one Entryway container's start time, to prove a restart happened.
+entryway_started() {
+  local id
+  id=$(compose ps --quiet entryway) || return 1
+  [[ -n "$id" && "$id" != *$'\n'* ]] || { echo 'Expected exactly one Entryway container' >&2; return 1; }
+  docker --context "$DOCKER_CONTEXT" inspect --format '{{.State.StartedAt}}' "$id"
+}
+restart_entryway_observed() {
+  local started restarted
+  started=$(entryway_started) || return 1
+  compose restart entryway
+  compose up -d --wait entryway
+  restarted=$(entryway_started) || return 1
+  [[ -n "$started" && -n "$restarted" && "$restarted" != "$started" ]] || { echo 'code=RESTART_NOT_OBSERVED' >&2; return 1; }
+  echo 'entryway-restart=observed'
+}
 migration_command() { compose exec -T entryway node tests/support/external-migration.mjs "$@"; }
 case "$command" in
   fresh)
@@ -129,7 +145,7 @@ case "$command" in
     start_group incoming incoming-public-journey incoming-public-failures
     start_group journeys browser contracts resilience
     start_group migration migration interop-acceptance
-    start_group registry registry-placement
+    start_group registry registry-placement registry-mode-change
     start_group faults plc-recovery process-crash managed-recovery authority-drills
     result=0
     for i in "${!pids[@]}"; do
@@ -147,7 +163,7 @@ case "$command" in
     (( $# > 0 )) || { echo 'fresh-group needs at least one step' >&2; exit 2; }
     for step in "$@"; do
       case "$step" in
-        registry-bootstrap|registry-operator|registry-stock-check|registry-enroll|browser|contracts|incoming-late-cutover|registry-placement|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience) ;;
+        registry-bootstrap|registry-operator|registry-stock-check|registry-enroll|browser|contracts|incoming-late-cutover|registry-placement|registry-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience) ;;
         *) echo "Unknown fresh-group step: $step" >&2; exit 2 ;;
       esac
     done
@@ -320,6 +336,42 @@ case "$command" in
     compose up -d --wait pds1
     registry_admin wait-healthy pds1
     placement recovered
+    ;;
+  registry-mode-change)
+    require_state
+    prepare_incoming_access
+    # A real mode change of pds1 on stock hosts: stock to staged and back.
+    # Each change is successor, PDS restart, check, promote with the operator's
+    # declaration, Entryway restart. Cross-phase state is one private file
+    # outside the artifact directory, removed whatever the outcome.
+    mode_state=$(mktemp -d "$sandbox/.registry-mode-change.XXXXXX")
+    trap 'result=$?; rm -rf -- "$mode_state" || (( result )) || result=1; printf "phase=%s status=finished exit=%s\n" "$command" "$result"; exit "$result"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    mode_phase() {
+      printf 'mode-change-phase=%s status=started\n' "$1"
+      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$mode_state:/run/registry-mode-change" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_MODE_CHANGE=1 -e "REGISTRY_MODE_CHANGE_PHASE=$1" -e REGISTRY_MODE_CHANGE_STATE=/run/registry-mode-change/state.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/registry-mode-change-$1.log" | python3 "$root/scripts/ci-summary.py"
+    }
+    # The sandbox PDS reads no mode flag, so the restart applies no setting;
+    # the declaration is a fixture declaration (see registry-admin.mjs).
+    change_mode() {
+      registry_admin stage pds1 mode "$1"
+      compose restart pds1
+      compose up -d --wait pds1
+      registry_admin promote pds1 --mode-declared
+      restart_entryway_observed
+      registry_admin wait-healthy pds1
+    }
+    registry_admin show pds1 activeRevision=1 staged=false lifecycle=enabled candidate=none
+    mode_phase prepare
+    registry_admin stage pds1 mode staged --expect-blocked
+    mode_phase finish-claimed
+    change_mode staged
+    registry_admin show pds1 activeRevision=2 staged=true lifecycle=enabled candidate=none
+    mode_phase after-staged
+    change_mode stock
+    registry_admin show pds1 activeRevision=3 staged=false lifecycle=enabled candidate=none
+    mode_phase after-stock
     ;;
   contracts)
     require_state
@@ -576,7 +628,7 @@ JS
     deno task sandbox status
     ;;
   *)
-    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|registry-enroll|browser|incoming-late-cutover|registry-placement|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
+    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|registry-enroll|browser|incoming-late-cutover|registry-placement|registry-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
     echo 'all requires a fresh project fixture; down retains state and volumes. No implicit reset.'
     ;;
 esac

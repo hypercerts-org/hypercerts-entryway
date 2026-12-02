@@ -231,6 +231,8 @@ jobs:
         run: bash tests/local.sh up
       - name: Placement order, drain, health and requested host
         run: bash tests/local.sh registry-placement
+      - name: Mode change mechanics
+        run: bash tests/local.sh registry-mode-change
       - name: Clean only recorded projects and children
         if: always()
         run: |
