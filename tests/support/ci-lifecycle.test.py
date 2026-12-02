@@ -394,8 +394,16 @@ esac
                          ["node", "--test", *helpers])
         workflow = (source / ".github/workflows/ci.yml").read_text()
         checks = workflow.split("  integration:", 1)[0]
-        for script in ["test:unit", "test:incoming-helpers", "test:incoming-reconciliation"]:
+        for script in ["test:unit", "test:incoming-helpers", "test:incoming-reconciliation",
+                       "test:registry-transport"]:
             self.assertEqual(checks.count(f"run: npm run {script}\n"), 1)
+        transport = ["tests/atmosphere/existing-registry-routing.test.mjs",
+                     "tests/atmosphere/incoming-registry-stock.test.mjs",
+                     "tests/atmosphere/unbound-registry-key.test.mjs"]
+        self.assertEqual(package["scripts"]["test:registry-transport"].split(),
+                         ["node", "--test", *transport])
+        for transport_test in transport:
+            self.assertNotIn(transport_test, helpers)
         discovery = subprocess.run(["node", "--input-type=module", "-e",
             "import {discoverContracts} from './tests/support/discover-contracts.mjs';"
             "console.log(JSON.stringify(discoverContracts(undefined,{unit:true})))"],
