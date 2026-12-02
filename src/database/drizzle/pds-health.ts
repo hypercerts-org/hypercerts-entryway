@@ -54,8 +54,7 @@ export function createPdsHealthStore(
       !host ||
       host.association !== "associated" ||
       (!allowRetired && host.lifecycle === "retired") ||
-      host.active_revision !== revision ||
-      host.revision !== revision
+      host.active_revision !== revision
     )
       throw new Error("PdsHealthRevisionConflict");
   }

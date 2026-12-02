@@ -334,7 +334,6 @@ export function createPdsEnrollment(
           !host ||
           host.association !== "associated" ||
           host.lifecycle === "retired" ||
-          host.revision !== revision ||
           host.active_revision !== revision ||
           host.staged_revision !== revision
         )

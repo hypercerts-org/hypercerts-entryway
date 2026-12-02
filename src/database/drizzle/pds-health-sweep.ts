@@ -96,10 +96,7 @@ export function createPdsHealthSweep(
           );
           return false;
         }
-        if (
-          host.active_revision !== null &&
-          host.active_revision === host.revision
-        ) {
+        if (host.active_revision !== null) {
           const [association] = await db.read("pds_host_enrollment_events", {
             where: and(
               eq(events.host_id, host.id),

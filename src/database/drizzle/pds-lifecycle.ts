@@ -30,11 +30,7 @@ export function createPdsLifecycle(
     policies = db.tables.pds_host_verifier_policies,
     commands = db.tables.pds_host_lifecycle_events;
   async function trusted(row: StoredRow<"pds_hosts">): Promise<boolean> {
-    if (
-      row.association !== "associated" ||
-      row.active_revision === null ||
-      row.active_revision !== row.revision
-    )
+    if (row.association !== "associated" || row.active_revision === null)
       return false;
     const revision = await registry.readHostRevision(
       row.id,
@@ -136,7 +132,6 @@ export function createPdsLifecycle(
         if (
           !host ||
           host.association !== "associated" ||
-          host.revision !== expectedRevision ||
           host.active_revision !== expectedRevision ||
           host.lifecycle_version !== expectedLifecycleVersion
         )
@@ -178,7 +173,7 @@ export function createPdsLifecycle(
           { lifecycle: next, lifecycle_version: expectedLifecycleVersion + 1 },
           and(
             eq(hosts.id, hostId),
-            eq(hosts.revision, expectedRevision),
+            eq(hosts.active_revision, expectedRevision),
             eq(hosts.lifecycle_version, expectedLifecycleVersion),
           )!,
         );

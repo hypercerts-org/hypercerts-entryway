@@ -277,6 +277,84 @@ test("reauthorization restores the pinned revision only for the current verified
   );
 });
 
+const okObservation = {
+  publicDidOk: true,
+  internalDidOk: true,
+  publicMetadataOk: true,
+  internalMetadataOk: true,
+  adminAttempted: true,
+  adminOk: true,
+  reason: "ok",
+};
+test("a host whose revision counter exceeds the staged and active revisions keeps serving", async (t) => {
+  const { db, first } = await fixture(t);
+  await onboard(first, "host");
+  await sample(first, "host", true);
+  await sample(first, "host", true);
+  await first.lifecycle.transition("host", "enable", 1, 0, "enable");
+  const row = eq(db.tables.pds_hosts.id, "host");
+  await db.update("pds_hosts", { revision: 2, staged_revision: 2 }, row);
+  // Candidate pending: revision 2, staged 2, active 1.
+  assert.equal((await first.lifecycle.candidates("host"))[0].hostId, "host");
+  await sample(first, "host", true);
+  assert.equal((await first.registry.readHost("host")).revision, 2);
+  const drained = await first.lifecycle.transition(
+    "host",
+    "drain",
+    1,
+    1,
+    "candidate-drain",
+  );
+  assert.equal(drained.lifecycle, "draining");
+  const enabled = await first.lifecycle.transition(
+    "host",
+    "enable",
+    1,
+    2,
+    "candidate-enable",
+  );
+  assert.equal(enabled.lifecycle, "enabled");
+  assert.equal(enabled.lifecycleVersion, 3);
+  for (const version of [1, 2])
+    await assert.rejects(
+      first.checks.transitionPolicy("host", version, 1, "policy"),
+      /PdsHostRevisionConflict/,
+    );
+});
+test("a withdrawn candidate leaves the host enrollable and serving", async (t) => {
+  let fingerprint = "policy";
+  const { db, first } = await fixture(t, () => fingerprint);
+  await onboard(first, "host");
+  await sample(first, "host", true);
+  await sample(first, "host", true);
+  await first.lifecycle.transition("host", "enable", 1, 0, "enable");
+  // Withdrawn shape: revision 2, staged 1, active 1.
+  await db.update(
+    "pds_hosts",
+    { revision: 2 },
+    eq(db.tables.pds_hosts.id, "host"),
+  );
+  const { attemptId } = await first.checks.begin("host", 1);
+  const receipt = await first.checks.complete(
+    "host",
+    1,
+    attemptId,
+    okObservation,
+  );
+  assert.equal((await first.checks.status("host")).last.receiptId, attemptId);
+  assert.equal(receipt.revision, 1);
+  fingerprint = "replacement-policy";
+  const policy = await first.checks.transitionPolicy("host", 1, 1, fingerprint);
+  assert.deepEqual(policy, { revision: 1, generation: 2, fingerprint });
+  const drained = await first.lifecycle.transition(
+    "host",
+    "drain",
+    1,
+    1,
+    "withdrawn-drain",
+  );
+  assert.equal(drained.lifecycle, "draining");
+});
 test("enable, grace, drain and guarded retirement retain audited CAS semantics", async (t) => {
   const { db, first } = await fixture(t);
   await onboard(first, "host");
