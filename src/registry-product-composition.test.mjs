@@ -295,7 +295,8 @@ test("production composition pins the registry transport", async () => {
     "src/compose-registry-bootstrap.mjs",
   ])
     assert.ok(
-      !readFileSync(file, "utf8").match(/registryTransport: [^=]/),
-      `${file} must not inject a registry transport`,
+      !/\bregistryTransport\b/.test(readFileSync(file, "utf8")),
+      `${file} must not reference a registry transport at all: no property,
+       no shorthand, no assignment`,
     );
 });

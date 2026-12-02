@@ -140,6 +140,8 @@ export async function seedRegistry(db, hosts, options = {}) {
         emptyStock: true,
         manifestApplied: true,
         callbackCredentialApplied: true,
+        // Synthetic by construction: the fixture PDS never runs, so there is
+        // no restart; the declaration mirrors the sandbox enroller's.
         restartedBeforeCheck: true,
       });
       await enrollment.associate(host.id, {

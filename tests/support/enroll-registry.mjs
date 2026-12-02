@@ -62,14 +62,18 @@ try {
     if (current.phase === "registry-serving") {
       // Dial addresses are part of the stored verifier policy fingerprint. A
       // change after association is not harmless; refuse instead of silently
-      // re-authorizing, which would hide real configuration drift.
+      // re-authorizing, which would hide real configuration drift. A serving
+      // host without a recorded policy is the same kind of drift: the
+      // enrollment path always records one before activation.
       for (const host of hosts) {
         const status = await run("policy-status", { host: host.id });
-        if (
-          status.current &&
-          status.intended &&
-          status.current.fingerprint !== status.intended.fingerprint
-        ) {
+        if (!status.current?.fingerprint || !status.intended?.fingerprint) {
+          console.error(
+            `code=REGISTRY_POLICY_MISSING: no recorded verifier policy for ${host.id}; use a fresh Compose project`,
+          );
+          process.exit(1);
+        }
+        if (status.current.fingerprint !== status.intended.fingerprint) {
           console.error(
             "code=REGISTRY_TARGETS_CHANGED: recorded verifier policy no longer matches this runtime; use a fresh Compose project",
           );
@@ -114,6 +118,8 @@ try {
             emptyStock: true,
             manifestApplied: true,
             callbackCredentialApplied: true,
+            // Synthetic by construction: the sandbox PDS already runs with its
+            // declared configuration before the check, so no restart happens.
             restartedBeforeCheck: true,
           },
         });

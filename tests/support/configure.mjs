@@ -1,6 +1,6 @@
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { Secp256k1Keypair } from "@atproto/crypto";
 
@@ -156,7 +156,9 @@ if (persisted) {
   await writeFile(configPath, JSON.stringify(config, null, 2) + "\n", {
     mode: 0o600,
   });
-  await writeFile(hostsPath, JSON.stringify(hosts, null, 2));
+  // Fixture-only host secrets on a volume no product container mounts; still
+  // restrict to the owner like every other credential-bearing file.
+  await writeFile(hostsPath, JSON.stringify(hosts, null, 2), { mode: 0o600 });
   console.log("Generated persisted spike identity and credentials");
 }
 
@@ -187,7 +189,10 @@ if (updatedCallbackSecrets) {
 // Sandbox host facts for test and browser containers. This fixture volume is
 // never mounted in the entryway or PDS containers, so hosts reach the product
 // only through the configured authority.
-await writeFile(hostsPath, JSON.stringify(hosts, null, 2));
+await writeFile(hostsPath, JSON.stringify(hosts, null, 2), { mode: 0o600 });
+// writeFile only applies the mode at creation; tighten files a previous
+// version of this script may have written world-readable.
+await chmod(hostsPath, 0o600);
 
 // Registry authority inputs on the entryway config volume. The keyring is
 // written once so a reused project keeps its stored credential key. The empty
