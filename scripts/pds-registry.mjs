@@ -26,11 +26,25 @@ async function protectedFile(path) {
     await file.close();
   }
 }
+const requestFileCommands = [
+  "stage",
+  "stage-successor",
+  "attest",
+  "associate",
+  "reauthorize",
+  "promote",
+  "withdraw",
+  "activate",
+  "lifecycle",
+];
 function argumentsFor(argv) {
   const [command, ...rest] = argv;
   if (
     ![
       "stage",
+      "stage-successor",
+      "promote",
+      "withdraw",
       "phase",
       "activate",
       "lifecycle",
@@ -80,18 +94,14 @@ function argumentsFor(argv) {
     "reauthorize",
     "revoke-callback",
     "lifecycle",
+    "promote",
+    "withdraw",
   ].includes(command);
   if (
     !options["--url"] ||
     !options["--auth-file"] ||
-    [
-      "stage",
-      "attest",
-      "associate",
-      "reauthorize",
-      "activate",
-      "lifecycle",
-    ].includes(command) !== Boolean(options["--request-file"]) ||
+    requestFileCommands.includes(command) !==
+      Boolean(options["--request-file"]) ||
     hostCommand !== Boolean(options["--host"]) ||
     ["check", "policy", "revoke-callback"].includes(command) !==
       Boolean(options["--revision"]) ||
@@ -131,14 +141,7 @@ try {
     "",
   );
   if (!password) throw new Error("InvalidProtectedInput");
-  const body = [
-    "stage",
-    "attest",
-    "associate",
-    "reauthorize",
-    "activate",
-    "lifecycle",
-  ].includes(command)
+  const body = requestFileCommands.includes(command)
     ? JSON.parse(await protectedFile(options["--request-file"]))
     : command === "check"
       ? { expectedRevision: Number(options["--revision"]) }
@@ -168,9 +171,14 @@ try {
                 ? "/admin/pds-registry/trust"
                 : command === "revoke-callback"
                   ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/callback/revoke`
-                  : ["show", "attest", "associate", "reauthorize"].includes(
-                        command,
-                      )
+                  : [
+                        "show",
+                        "attest",
+                        "associate",
+                        "reauthorize",
+                        "promote",
+                        "withdraw",
+                      ].includes(command)
                     ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}${command === "show" ? "" : `/${command}`}`
                     : command === "check"
                       ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/check`
@@ -180,6 +188,7 @@ try {
   const response = await fetch(new URL(path, base), {
     method: [
       "stage",
+      "stage-successor",
       "activate",
       "lifecycle",
       "check",
@@ -187,6 +196,8 @@ try {
       "attest",
       "associate",
       "reauthorize",
+      "promote",
+      "withdraw",
       "revoke-callback",
       "rewrap",
     ].includes(command)
@@ -198,10 +209,27 @@ try {
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     redirect: "error",
-    signal: AbortSignal.timeout(command === "check" ? 35_000 : 10_000),
+    // Rewrap makes one transaction per stored row. If it times out it is safe
+    // to run again: finished rows stay valid and the repeat continues.
+    signal: AbortSignal.timeout(
+      command === "check" ? 35_000 : command === "rewrap" ? 120_000 : 10_000,
+    ),
   });
   if (!response.ok) {
-    console.error(`Registry request failed (${response.status})`);
+    // The stable error code is a fixed identifier chosen by the server; print
+    // it only when it has that shape, never a free-form message.
+    const code = await response
+      .json()
+      .then((failure) =>
+        typeof failure?.error === "string" &&
+        /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(failure.error)
+          ? failure.error
+          : undefined,
+      )
+      .catch(() => undefined);
+    console.error(
+      `Registry request failed (${response.status}${code ? ` ${code}` : ""})`,
+    );
     process.exitCode = 1;
   } else {
     const result = await response.json();
@@ -336,7 +364,36 @@ try {
       ["show", "attest", "associate", "reauthorize"].includes(command)
     ) {
       console.log(JSON.stringify(result));
-    } else if (command === "stage") {
+    } else if (command === "promote") {
+      const { hostId, revision, previousRevision, changes, lifecycle } = result;
+      if (
+        hostId !== options["--host"] ||
+        !Number.isSafeInteger(revision) ||
+        !Number.isSafeInteger(previousRevision) ||
+        !Array.isArray(changes)
+      )
+        throw new Error("UnexpectedPromoteResult");
+      console.log(
+        JSON.stringify({
+          hostId,
+          revision,
+          previousRevision,
+          changes: changes.filter((change) => typeof change === "string"),
+          lifecycle,
+        }),
+      );
+    } else if (command === "withdraw") {
+      if (result.hostId !== options["--host"])
+        throw new Error("UnexpectedWithdrawResult");
+      console.log(
+        JSON.stringify({
+          hostId: result.hostId,
+          revision: result.revision,
+          activeRevision: result.activeRevision,
+          stagedRevision: result.stagedRevision,
+        }),
+      );
+    } else if (command === "stage" || command === "stage-successor") {
       const {
         hostId,
         serviceDid,

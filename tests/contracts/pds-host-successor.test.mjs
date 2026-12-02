@@ -1741,7 +1741,12 @@ test("a registration reserved before a credential-only promotion is refused at f
   assert.equal(after.phase, "placement-refused");
 });
 
-test("promotion racing the first dispatch never dispatches a reservation under the promoted revision", async (t) => {
+// A smoke test: the two calls are started together but the order in which the
+// store commits them is not controlled, so each round records the outcome it
+// got and every outcome must satisfy the pin. It does not prove that both
+// orders occurred; the deterministic cases are the sequential tests above.
+test("smoke: promotion started alongside the first dispatch never dispatches under the promoted revision", async (t) => {
+  const outcomes = [];
   for (const [round, promoteFirst] of [
     [1, true],
     [2, false],
@@ -1762,6 +1767,7 @@ test("promotion racing the first dispatch never dispatches a reservation under t
       promoteFirst ? [promote(), begin()] : [begin(), promote()],
     );
     const outcome = promoteFirst ? second : first;
+    outcomes.push(outcome.kind);
     assert.equal((await seeded.registry.readHost("host")).activeRevision, 2);
     const raced = await savedWork(db);
     assert.equal(raced.reservation.revision, 1, `round ${round}`);
@@ -1783,6 +1789,11 @@ test("promotion racing the first dispatch never dispatches a reservation under t
     );
     assert.deepEqual(await savedWork(db), raced);
   }
+  assert.equal(
+    outcomes.every((kind) => ["dispatched", "refused"].includes(kind)),
+    true,
+    outcomes.join(),
+  );
 });
 
 test("a dispatched reservation on the old revision is refused by authorization without a request", async (t) => {

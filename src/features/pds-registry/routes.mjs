@@ -47,6 +47,22 @@ export function mountPdsRegistryRoutes({
             "This node's active registry key differs from the requested key",
           ),
         );
+      if (error.message === "PdsSuccessorIdentityChanged")
+        return next(
+          new HttpError(
+            409,
+            "PdsSuccessorIdentityChanged",
+            "A successor revision cannot change the host's identity",
+          ),
+        );
+      if (error.message === "PdsModeChangeBlocked")
+        return next(
+          new HttpError(
+            409,
+            "PdsModeChangeBlocked",
+            "Unfinished work on this host blocks a mode change",
+          ),
+        );
       if (error.message === "PdsAssociatedHostRestageUnsupported")
         return next(
           new HttpError(
@@ -98,7 +114,10 @@ export function mountPdsRegistryRoutes({
           "InvalidPdsHostUrl",
           "InvalidPdsHostRequest",
           "InvalidPdsRegistryCredential",
+          "InvalidPdsEnrollmentRequest",
           "PdsEnrollmentIdentityInvalid",
+          "PdsHostRevisionUnchanged",
+          "PdsModeDeclarationMismatch",
         ].includes(error.message)
       )
         return next(invalid());
@@ -291,12 +310,25 @@ export function mountPdsRegistryRoutes({
     guarded(async (req, res) => {
       const host = await registry.readHost(req.params.hostId);
       if (!host) throw new HttpError(404, "NotFound", "Host not found");
+      const successor = enrollment
+        ? await enrollment.successor(host.hostId)
+        : { candidate: null, unfinished: null };
       res.json({
         host,
         staged: await registry.readHostRevision(
           host.hostId,
           host.stagedRevision,
         ),
+        // `host.revision` is the high-water mark. `active` is the serving
+        // revision that lifecycle commands name; `candidate` is a pending
+        // successor and what it changes; `unfinished` is the saved work to
+        // review before promoting.
+        active:
+          host.activeRevision === null
+            ? null
+            : await registry.readHostRevision(host.hostId, host.activeRevision),
+        candidate: successor.candidate,
+        unfinished: successor.unfinished,
         outbound: checks
           ? await checks.status(host.hostId)
           : { pending: false, last: null },
@@ -356,6 +388,61 @@ export function mountPdsRegistryRoutes({
       }),
     );
   }
+  app.post(
+    "/admin/pds-registry/hosts/:hostId/promote",
+    guarded(async (req, res) => {
+      if (!enrollment)
+        throw new HttpError(
+          409,
+          "OperationConflict",
+          "Registry enrollment is not available in this authority mode",
+        );
+      const body = req.body;
+      const keys = [
+        "revision",
+        "receiptId",
+        "idempotencyKey",
+        "configurationApplied",
+        "restartedBeforeCheck",
+      ];
+      if (
+        !(record(body, keys) || record(body, [...keys, "modeDeclared"])) ||
+        !Number.isSafeInteger(body.revision) ||
+        body.revision < 2 ||
+        typeof body.receiptId !== "string" ||
+        !/^[0-9a-f-]{36}$/.test(body.receiptId) ||
+        typeof body.idempotencyKey !== "string" ||
+        !body.idempotencyKey ||
+        body.idempotencyKey.length > 128 ||
+        body.configurationApplied !== true ||
+        body.restartedBeforeCheck !== true ||
+        (body.modeDeclared !== undefined && body.modeDeclared !== true)
+      )
+        throw invalid();
+      res.json(await enrollment.promote(req.params.hostId, body));
+    }),
+  );
+  app.post(
+    "/admin/pds-registry/hosts/:hostId/withdraw",
+    guarded(async (req, res) => {
+      if (!enrollment)
+        throw new HttpError(
+          409,
+          "OperationConflict",
+          "Registry enrollment is not available in this authority mode",
+        );
+      if (
+        !record(req.body, ["revision", "commandKey"]) ||
+        !Number.isSafeInteger(req.body.revision) ||
+        req.body.revision < 2 ||
+        typeof req.body.commandKey !== "string" ||
+        !req.body.commandKey ||
+        req.body.commandKey.length > 128
+      )
+        throw invalid();
+      res.json(await enrollment.withdraw(req.params.hostId, req.body));
+    }),
+  );
   app.post(
     "/admin/pds-registry/hosts/:hostId/reauthorize",
     guarded(async (req, res) => {
@@ -423,15 +510,21 @@ export function mountPdsRegistryRoutes({
         ) ||
         (body.host.stagedIncomingMigration !== undefined &&
           typeof body.host.stagedIncomingMigration !== "boolean") ||
-        !record(body.credentials, ["outboundPassword", "inboundToken"]) ||
+        // Any subset of the two secrets, including none for a mode-only
+        // successor; the store requires both for an unassociated host.
+        body.credentials === null ||
+        typeof body.credentials !== "object" ||
+        Array.isArray(body.credentials) ||
+        !Object.keys(body.credentials).every((key) =>
+          ["outboundPassword", "inboundToken"].includes(key),
+        ) ||
         ![
           body.host.hostId,
           body.host.serviceDid,
           body.host.publicUrl,
           body.host.internalUrl,
           body.idempotencyKey,
-          body.credentials.outboundPassword,
-          body.credentials.inboundToken,
+          ...Object.values(body.credentials),
         ].every(
           (value) =>
             typeof value === "string" &&
@@ -449,12 +542,15 @@ export function mountPdsRegistryRoutes({
       const reserved = [config.adminPassword].filter(
         (value) => typeof value === "string" && value.length > 0,
       );
+      const supplied = [outboundPassword, inboundToken].filter(
+        (value) => value !== undefined,
+      );
       if (
-        equalSecret(outboundPassword, inboundToken) ||
-        reserved.some(
-          (value) =>
-            equalSecret(value, outboundPassword) ||
-            equalSecret(value, inboundToken),
+        (outboundPassword !== undefined &&
+          inboundToken !== undefined &&
+          equalSecret(outboundPassword, inboundToken)) ||
+        reserved.some((value) =>
+          supplied.some((secret) => equalSecret(value, secret)),
         )
       )
         throw new HttpError(

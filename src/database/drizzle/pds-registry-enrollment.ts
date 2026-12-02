@@ -15,6 +15,7 @@ import {
   assertFreshPdsEnrollment,
   assertNoUnfinishedModeWork,
   sameHostInboundDigest,
+  unfinishedModeWork,
 } from "./pds-registry-enrollment-guard.js";
 
 function receiptSnapshot(receipt: PdsOutboundReceipt) {
@@ -170,6 +171,42 @@ export function createPdsEnrollment(
     if (row.request !== request) throw new Error("PdsEnrollmentConflict");
     return JSON.parse(row.result) as Record<string, unknown>;
   }
+  /** What a successor revision changes against the revision it would replace. */
+  async function revisionChanges(
+    hostId: string,
+    from: number,
+    to: number,
+  ): Promise<string[]> {
+    const [before, after] = [
+      await registry.readManifest(hostId, from),
+      await registry.readManifest(hostId, to),
+    ];
+    if (!before || !after) throw new Error("PdsEnrollmentConflict");
+    const credentialRows = db.tables.pds_host_credentials;
+    const digestOf = async (version: number) => {
+      const [row] = await db.read("pds_host_credentials", {
+        where: and(
+          eq(credentialRows.host_id, hostId),
+          eq(credentialRows.revision, version),
+        ),
+      });
+      if (!row) throw new Error("PdsEnrollmentConflict");
+      return row.inbound_digest;
+    };
+    return [
+      ...(before.manifest.stagedIncomingMigration !==
+      after.manifest.stagedIncomingMigration
+        ? ["mode"]
+        : []),
+      ...(!equalSecret(
+        await registry.readOutbound(hostId, to),
+        await registry.readOutbound(hostId, from),
+      )
+        ? ["outbound"]
+        : []),
+      ...((await digestOf(to)) !== (await digestOf(from)) ? ["inbound"] : []),
+    ];
+  }
   async function currentReceipt(
     hostId: string,
     revision: number,
@@ -280,6 +317,36 @@ export function createPdsEnrollment(
             receipt.manifestFingerprint === attestation.manifest_fingerprint &&
             attestation.expires_at > now,
           ),
+        };
+      });
+    },
+    /**
+     * Read-only operator view: the pending candidate and what it changes, plus
+     * the unfinished saved work a mode change would strand. Operators check it
+     * before promoting; credential-only promotions do not refuse on it.
+     */
+    async successor(hostId: string) {
+      return db.transact(async () => {
+        const [host] = await db.read("pds_hosts", {
+          where: eq(hosts.id, hostId),
+        });
+        const candidate =
+          host?.association === "associated" &&
+          host.active_revision !== null &&
+          host.staged_revision !== null &&
+          host.staged_revision > host.active_revision
+            ? {
+                revision: host.staged_revision,
+                changes: await revisionChanges(
+                  hostId,
+                  host.active_revision,
+                  host.staged_revision,
+                ),
+              }
+            : null;
+        return {
+          candidate,
+          unfinished: await unfinishedModeWork(db, hostId),
         };
       });
     },
@@ -463,7 +530,7 @@ export function createPdsEnrollment(
         )
           throw new Error("PdsEnrollmentConflict");
         const previousRevision = host.active_revision;
-        const { manifest, receipt, now } = await currentReceipt(
+        const { receipt, now } = await currentReceipt(
           hostId,
           revision,
           receiptId,
@@ -479,8 +546,6 @@ export function createPdsEnrollment(
           receipt.verifierPolicyFingerprint !== policy.fingerprint
         )
           throw new Error("PdsEnrollmentConflict");
-        const active = await registry.readManifest(hostId, previousRevision);
-        if (!active) throw new Error("PdsEnrollmentConflict");
         const credentialRows = db.tables.pds_host_credentials;
         const credentialsFor = async (version: number) => {
           const [row] = await db.read("pds_host_credentials", {
@@ -507,22 +572,11 @@ export function createPdsEnrollment(
           if (sameToken.some((row) => row.inbound_revoked_at !== null))
             throw new Error("PdsInboundCredentialConflict");
         }
-        const changes = [
-          ...(manifest.manifest.stagedIncomingMigration !==
-          active.manifest.stagedIncomingMigration
-            ? ["mode"]
-            : []),
-          ...(!equalSecret(
-            await registry.readOutbound(hostId, revision),
-            await registry.readOutbound(hostId, previousRevision),
-          )
-            ? ["outbound"]
-            : []),
-          ...((await credentialsFor(revision)).inbound_digest !==
-          (await credentialsFor(previousRevision)).inbound_digest
-            ? ["inbound"]
-            : []),
-        ];
+        const changes = await revisionChanges(
+          hostId,
+          previousRevision,
+          revision,
+        );
         if (!changes.length) throw new Error("PdsEnrollmentConflict");
         if ((input.modeDeclared === true) !== changes.includes("mode"))
           throw new Error("PdsModeDeclarationMismatch");

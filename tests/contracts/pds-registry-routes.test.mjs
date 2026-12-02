@@ -10,6 +10,10 @@ import { pdsRegistryKeyStatus } from "../../dist/src/database/pds-registry-boots
 import { createProtocolRouting } from "../../dist/src/http/protocol-authentication.mjs";
 import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
 import { mountPdsRegistryRoutes } from "../../dist/src/features/pds-registry/routes.mjs";
+import {
+  passingRegistryObservation,
+  seedRegistry,
+} from "../support/registry-fixture.mjs";
 
 test("global admin alone can stage and staged credentials grant no normal authority", async (t) => {
   const db = await openTestDatabase();
@@ -386,4 +390,403 @@ test("keyring rewrap is admin-only, exact-keyed, refuses a mismatched node and r
   ).json();
   assert.deepEqual(after.referencedKeyIds, ["new"]);
   assert.equal(after.activeKeyId, "new");
+});
+
+const seededHosts = [
+  {
+    id: "host",
+    did: "did:web:host.example",
+    url: "https://host.example",
+    internalUrl: "https://internal.host.example",
+  },
+  {
+    id: "other",
+    did: "did:web:other.example",
+    url: "https://other.example",
+    internalUrl: "https://internal.other.example",
+  },
+];
+
+/** Routes over real stores on a registry-seeded database. `enrollment` may be
+ * replaced to inject a store failure. Every response body is kept in
+ * `transcript` so a test can prove no secret was returned. */
+async function successorRoutes(t, { enrollment } = {}) {
+  const db = await openTestDatabase();
+  t.after(() => db.close());
+  const seeded = await seedRegistry(db, seededHosts);
+  const publicKey = createECDH("secp256k1");
+  publicKey.generateKeys();
+  const config = {
+    issuer: "https://entryway.example",
+    serviceDid: "did:web:entryway.example",
+    jwtPublicHex: publicKey.getPublicKey("hex", "compressed"),
+    plcRotationKeyDid: (await Secp256k1Keypair.create()).did(),
+    adminPassword: "global-fixture",
+  };
+  const { admin } = await createProtocolRouting({
+    config,
+    db,
+    accounts: { get: async () => null },
+  });
+  const app = express();
+  app.use(express.json());
+  mountPdsRegistryRoutes({
+    app,
+    config,
+    registry: seeded.registry,
+    keyring: seeded.keyring,
+    checks: seeded.checks,
+    outboundCheck: async () => passingRegistryObservation,
+    enrollment: enrollment ?? seeded.enrollment,
+    keyStatus: () => pdsRegistryKeyStatus(db, seeded.keyring),
+    admin,
+  });
+  // eslint-disable-next-line no-unused-vars -- Express requires four error-handler arguments.
+  app.use((error, _req, res, _next) =>
+    res
+      .status(error.status ?? 500)
+      .json({ error: error.error ?? "Internal", message: error.message }),
+  );
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const transcript = [];
+  const call = async (path, body, password = "global-fixture") => {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}${path}`,
+      {
+        method: body === undefined ? "GET" : "POST",
+        headers: {
+          authorization: `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`,
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      },
+    );
+    const text = await response.text();
+    transcript.push(text);
+    return { status: response.status, body: text ? JSON.parse(text) : null };
+  };
+  const identity = {
+    hostId: "host",
+    serviceDid: "did:web:host.example",
+    publicUrl: "https://host.example",
+    internalUrl: "https://internal.host.example",
+    order: 0,
+  };
+  const stage = (
+    credentials,
+    overrides = {},
+    expectedRevision = 1,
+    key = "k",
+  ) =>
+    call("/admin/pds-registry/hosts", {
+      host: { ...identity, ...overrides },
+      credentials,
+      expectedRevision,
+      idempotencyKey: key,
+    });
+  const check = async (revision) => {
+    const checked = await call("/admin/pds-registry/hosts/host/check", {
+      expectedRevision: revision,
+    });
+    assert.equal(checked.status, 200);
+    return checked.body.outbound.last.receiptId;
+  };
+  const promotion = (receiptId, overrides = {}) => ({
+    revision: 2,
+    receiptId,
+    idempotencyKey: "promote-one",
+    configurationApplied: true,
+    restartedBeforeCheck: true,
+    ...overrides,
+  });
+  return { db, seeded, call, stage, check, promotion, transcript };
+}
+
+const unusedReceipt = "e90eb775-2c4e-4e87-b954-e7bafbe48a61";
+
+test("stage, check, promote and show a credential-only successor", async (t) => {
+  const { seeded, call, stage, check, promotion, transcript } =
+    await successorRoutes(t);
+  const newPassword = randomBytes(24).toString("base64url");
+  const staged = await stage({ outboundPassword: newPassword });
+  assert.equal(staged.status, 200);
+  assert.equal(staged.body.staged.revision, 2);
+  const pending = (await call("/admin/pds-registry/hosts/host")).body;
+  assert.equal(pending.host.revision, 2);
+  assert.equal(pending.host.activeRevision, 1);
+  assert.equal(pending.active.revision, 1);
+  assert.equal(pending.staged.revision, 2);
+  assert.deepEqual(pending.candidate, { revision: 2, changes: ["outbound"] });
+  assert.equal(pending.unfinished.claimedArrivals, 0);
+  const receiptId = await check(2);
+  const promoted = await call(
+    "/admin/pds-registry/hosts/host/promote",
+    promotion(receiptId),
+  );
+  assert.equal(promoted.status, 200);
+  assert.deepEqual(promoted.body, {
+    hostId: "host",
+    revision: 2,
+    previousRevision: 1,
+    changes: ["outbound"],
+    lifecycle: "enabled",
+  });
+  // The same request replays the same result.
+  assert.deepEqual(
+    (await call("/admin/pds-registry/hosts/host/promote", promotion(receiptId)))
+      .body,
+    promoted.body,
+  );
+  const settled = (await call("/admin/pds-registry/hosts/host")).body;
+  assert.equal(settled.host.activeRevision, 2);
+  assert.equal(settled.active.revision, 2);
+  assert.equal(settled.candidate, null);
+  for (const secret of [
+    newPassword,
+    seeded.credentials.host.adminPassword,
+    seeded.credentials.host.inboundToken,
+  ])
+    assert.equal(
+      transcript.some((text) => text.includes(secret)),
+      false,
+    );
+});
+
+test("withdraw abandons a pending successor and replays by command key", async (t) => {
+  const { call, stage } = await successorRoutes(t);
+  await stage({ inboundToken: randomBytes(32).toString("base64url") });
+  const path = "/admin/pds-registry/hosts/host/withdraw";
+  const withdrawn = await call(path, { revision: 2, commandKey: "withdraw-1" });
+  assert.equal(withdrawn.status, 200);
+  assert.equal(withdrawn.body.activeRevision, 1);
+  assert.equal(withdrawn.body.stagedRevision, 1);
+  assert.equal(withdrawn.body.revision, 2);
+  assert.deepEqual(
+    (await call(path, { revision: 2, commandKey: "withdraw-1" })).body,
+    withdrawn.body,
+  );
+  assert.equal(
+    (await call("/admin/pds-registry/hosts/host")).body.candidate,
+    null,
+  );
+  // Nothing is pending now.
+  const again = await call(path, { revision: 2, commandKey: "withdraw-2" });
+  assert.equal(again.status, 409);
+  assert.equal(again.body.error, "OperationConflict");
+});
+
+test("successor routes refuse non-admin callers and inexact bodies", async (t) => {
+  const { call, stage, promotion } = await successorRoutes(t);
+  const promote = "/admin/pds-registry/hosts/host/promote";
+  const withdraw = "/admin/pds-registry/hosts/host/withdraw";
+  const good = promotion(unusedReceipt);
+  const goodWithdraw = { revision: 2, commandKey: "w" };
+  for (const password of ["host-fixture", "wrong"]) {
+    assert.equal((await call(promote, good, password)).status, 401);
+    assert.equal((await call(withdraw, goodWithdraw, password)).status, 401);
+    assert.equal(
+      (await call("/admin/pds-registry/hosts/host", undefined, password))
+        .status,
+      401,
+    );
+    assert.equal(
+      (
+        await call(
+          "/admin/pds-registry/hosts",
+          {
+            host: { hostId: "host" },
+            credentials: { inboundToken: "t".repeat(32) },
+            expectedRevision: 1,
+            idempotencyKey: "k",
+          },
+          password,
+        )
+      ).status,
+      401,
+    );
+  }
+  const { revision: _revision, ...withoutRevision } = good;
+  for (const body of [
+    withoutRevision,
+    { ...good, extra: true },
+    { ...good, modeDeclared: false },
+    { ...good, modeDeclared: "true" },
+    { ...good, revision: 1 },
+    { ...good, revision: "2" },
+    { ...good, receiptId: "not-a-uuid" },
+    { ...good, idempotencyKey: "" },
+    { ...good, idempotencyKey: "k".repeat(129) },
+    { ...good, configurationApplied: false },
+    { ...good, restartedBeforeCheck: 1 },
+    [],
+    null,
+  ])
+    assert.equal((await call(promote, body)).status, 400, JSON.stringify(body));
+  for (const body of [
+    {},
+    { revision: 2 },
+    { ...goodWithdraw, extra: 1 },
+    { ...goodWithdraw, revision: 1 },
+    { ...goodWithdraw, revision: 2.5 },
+    { ...goodWithdraw, commandKey: "" },
+    { ...goodWithdraw, commandKey: "k".repeat(129) },
+    { ...goodWithdraw, commandKey: 7 },
+  ])
+    assert.equal(
+      (await call(withdraw, body)).status,
+      400,
+      JSON.stringify(body),
+    );
+  // Staged credentials are any subset of the two (none for a mode-only
+  // successor), nothing else.
+  for (const credentials of [
+    null,
+    [],
+    { other: "x" },
+    { inboundToken: "" },
+    { inboundToken: 3 },
+    { outboundPassword: "a", inboundToken: "b", extra: "c" },
+  ])
+    assert.equal((await stage(credentials)).status, 400);
+  assert.equal(
+    (await stage({ outboundPassword: "global-fixture" })).status,
+    409,
+  );
+});
+
+test("each stable successor failure maps to its documented status and code", async (t) => {
+  const { db, seeded, call, stage, check, promotion } =
+    await successorRoutes(t);
+  const unchanged = await stage({
+    outboundPassword: seeded.credentials.host.adminPassword,
+  });
+  assert.deepEqual(
+    [unchanged.status, unchanged.body.error],
+    [400, "InvalidRequest"],
+  );
+  const identity = await stage(
+    { inboundToken: randomBytes(32).toString("base64url") },
+    { publicUrl: "https://moved.example" },
+  );
+  assert.deepEqual(
+    [identity.status, identity.body.error],
+    [409, "PdsSuccessorIdentityChanged"],
+  );
+  const reused = await stage({
+    inboundToken: seeded.credentials.other.inboundToken,
+  });
+  assert.deepEqual(
+    [reused.status, reused.body.error],
+    [409, "OperationConflict"],
+  );
+  const stale = await stage(
+    { inboundToken: randomBytes(32).toString("base64url") },
+    {},
+    5,
+  );
+  assert.deepEqual(
+    [stale.status, stale.body.error],
+    [409, "OperationConflict"],
+  );
+  // A mode change needs its declaration, and is refused while work is claimed.
+  assert.equal(
+    (await stage({}, { stagedIncomingMigration: true }, 1, "mode")).status,
+    200,
+  );
+  const receiptId = await check(2);
+  const undeclared = await call(
+    "/admin/pds-registry/hosts/host/promote",
+    promotion(receiptId),
+  );
+  assert.deepEqual(
+    [undeclared.status, undeclared.body.error],
+    [400, "InvalidRequest"],
+  );
+  const now = await db.databaseTime();
+  const did = `did:plc:${"a".repeat(24)}`;
+  await db.insert("arrivals", {
+    operation_id: "claimed",
+    did,
+    did_root: did,
+    claim_operation_id: "claim",
+    active: 1,
+    user_id: "user",
+    email: "a@example.test",
+    handle: "a.example.test",
+    pds_id: "host",
+    pds_revision: 1,
+    staged_incoming_migration: false,
+    endpoint: "https://host.example",
+    plc_endpoint: null,
+    source_plc_head: "head",
+    source_endpoint: null,
+    source_predecessor: "{}",
+    source_facts: "{}",
+    approved_rotation_keys: "[]",
+    version: 1,
+    generation: 1,
+    created_at: now,
+    updated_at: now,
+  });
+  const shown = (await call("/admin/pds-registry/hosts/host")).body;
+  assert.equal(shown.unfinished.claimedArrivals, 1);
+  assert.deepEqual(shown.candidate.changes, ["mode"]);
+  const blocked = await call(
+    "/admin/pds-registry/hosts/host/promote",
+    promotion(receiptId, { modeDeclared: true, idempotencyKey: "declared" }),
+  );
+  assert.deepEqual(
+    [blocked.status, blocked.body.error],
+    [409, "PdsModeChangeBlocked"],
+  );
+  const early = await stage({}, { stagedIncomingMigration: true }, 2, "again");
+  assert.deepEqual(
+    [early.status, early.body.error],
+    [409, "PdsModeChangeBlocked"],
+  );
+});
+
+test("store failures without a route of their own map through the shared table", async (t) => {
+  const failing = (code) => ({
+    promote: async () => {
+      throw new Error(code);
+    },
+    withdraw: async () => {
+      throw new Error(code);
+    },
+  });
+  const expected = {
+    InvalidPdsEnrollmentRequest: [400, "InvalidRequest"],
+    PdsHostRevisionUnchanged: [400, "InvalidRequest"],
+    PdsModeDeclarationMismatch: [400, "InvalidRequest"],
+    PdsSuccessorIdentityChanged: [409, "PdsSuccessorIdentityChanged"],
+    PdsModeChangeBlocked: [409, "PdsModeChangeBlocked"],
+    PdsRegistryKeyringMismatch: [409, "PdsRegistryKeyringMismatch"],
+    PdsInboundCredentialConflict: [409, "OperationConflict"],
+    PdsEnrollmentConflict: [409, "OperationConflict"],
+    PdsLifecycleConflict: [409, "OperationConflict"],
+    PdsHostIdempotencyConflict: [409, "OperationConflict"],
+  };
+  for (const [code, [status, error]] of Object.entries(expected)) {
+    const { call, promotion } = await successorRoutes(t, {
+      enrollment: failing(code),
+    });
+    const promoted = await call(
+      "/admin/pds-registry/hosts/host/promote",
+      promotion(unusedReceipt),
+    );
+    const withdrawn = await call("/admin/pds-registry/hosts/host/withdraw", {
+      revision: 2,
+      commandKey: "w",
+    });
+    for (const response of [promoted, withdrawn]) {
+      assert.deepEqual([response.status, response.body.error], [status, error]);
+      assert.equal(
+        JSON.stringify(response.body).includes(code),
+        error === code,
+      );
+    }
+  }
 });
