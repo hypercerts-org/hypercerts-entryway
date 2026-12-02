@@ -2,10 +2,65 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
 import unittest
+
+
+LOCAL_TARGET = re.compile(r"tests/local\.sh (?!prepare\b|up\b)([a-z][a-z-]*)")
+LIVE_JOBS = ["integration", "incoming", "database-shards"]
+
+
+def block(text, start, end):
+    """Return the text after the first `start` and before the next `end`."""
+    if start not in text:
+        raise AssertionError(f"missing {start!r}")
+    return text.split(start, 1)[1].split(end, 1)[0]
+
+
+def increasing(text, markers):
+    positions = [text.find(marker) for marker in markers]
+    if -1 in positions or positions != sorted(set(positions)):
+        raise AssertionError(f"markers not strictly ordered: {markers}")
+
+
+def check_enrollment_ordering(local, workflow, profile_runner):
+    """Raise AssertionError unless every sandbox enrolls before any step."""
+    up = block(local, "\n  up)\n", "\n    ;;\n")
+    last = [line for line in up.splitlines() if line.strip()][-1].strip()
+    if last != '"$root/tests/local.sh" registry-enroll':
+        raise AssertionError("up must end with registry-enroll")
+    if up.count("registry-enroll") != 1 or up.find("compose build") > up.find("registry-enroll"):
+        raise AssertionError("registry-enroll must follow the build, once")
+    group = block(local, "\n  fresh-group)\n", "\n    ;;\n")
+    prepare, enter, step = ('"$root/tests/local.sh" prepare', '"$root/tests/local.sh" up', 'echo "== $step"')
+    if group.count(prepare) != 1 or group.count(enter) != 1:
+        raise AssertionError("fresh-group must prepare and enter once")
+    increasing(group, [prepare, enter, step])
+    for job in LIVE_JOBS:
+        match = re.search(rf"\n  {job}:\n(.*?)(?=\n  [a-z][a-z-]*:\n|\Z)", workflow, re.S)
+        if not match:
+            raise AssertionError(f"missing job {job}")
+        steps = match.group(1)
+        if steps.count("tests/local.sh prepare") != 1 or steps.count("tests/local.sh up") != 1:
+            raise AssertionError(f"{job} must prepare and enter once")
+        increasing(steps, ["tests/local.sh prepare", "tests/local.sh up"])
+        entered = steps.index("tests/local.sh up")
+        if any(target.start() < entered for target in LOCAL_TARGET.finditer(steps)):
+            raise AssertionError(f"{job} runs a target before up")
+    profiles = block(workflow, "\n  profiles:\n", "\n  profiles-assert:\n")
+    if "bash tests/support/run-resilience-profile.sh" not in profiles:
+        raise AssertionError("profiles must delegate to the profile runner")
+    runs = ['  run prepare "$root/tests/local.sh" prepare\n', '  run up "$root/tests/local.sh" up\n',
+            "  run exercise "]
+    if any(profile_runner.count(run) != 1 for run in runs):
+        raise AssertionError("profile runner must prepare, enter and exercise once")
+    increasing(profile_runner, runs)
+    state = block(local, "\n  registry-bootstrap|registry-operator|registry-stock-check)\n", "\n    ;;\n")
+    if "require_state" not in state:
+        raise AssertionError("registry bootstrap must require an entered sandbox")
 
 
 class LifecycleTests(unittest.TestCase):
@@ -124,6 +179,41 @@ esac
         self.assertEqual(positions, sorted(positions))
         self.assertTrue(block.rstrip().endswith('(( cases == 0 )) || exit "$cases"'))
         self.assertEqual(block.count("failures cases"), 1)
+
+    def test_every_sandbox_enrolls_before_any_step(self):
+        source = Path(__file__).resolve().parents[2]
+        local = (source / "tests/local.sh").read_text()
+        workflow = (source / ".github/workflows/ci.yml").read_text()
+        runner = (source / "tests/support/run-resilience-profile.sh").read_text()
+        check_enrollment_ordering(local, workflow, runner)
+        enroll = '    "$root/tests/local.sh" registry-enroll\n'
+        prepare = '    "$root/tests/local.sh" prepare\n'
+        enter = '    "$root/tests/local.sh" up\n'
+        mutations = {
+            "enroll before build": local.replace(enroll, "", 1).replace(
+                "    compose build ", enroll + "    compose build ", 1),
+            "swapped prepare and up": local.replace(prepare + enter, enter + prepare, 1),
+            "step before up": local.replace(enter, "    echo \"== $step\"\n" + enter, 1),
+            "bootstrap without state": local.replace(
+                "registry-stock-check)\n    require_state\n", "registry-stock-check)\n", 1),
+        }
+        for name, mutated in mutations.items():
+            self.assertNotEqual(mutated, local, name)
+            with self.assertRaises(AssertionError, msg=name):
+                check_enrollment_ordering(mutated, workflow, runner)
+        swapped = workflow.replace("run: bash tests/local.sh prepare", "run: bash tests/local.sh @", 1)
+        swapped = swapped.replace("run: bash tests/local.sh up", "run: bash tests/local.sh prepare", 1)
+        swapped = swapped.replace("tests/local.sh @", "tests/local.sh up", 1)
+        early = workflow.replace("          bash tests/local.sh up\n",
+                                 "          bash tests/local.sh browser\n          bash tests/local.sh up\n", 1)
+        for name, mutated in {"job order": swapped, "job target before up": early}.items():
+            self.assertNotEqual(mutated, workflow, name)
+            with self.assertRaises(AssertionError, msg=name):
+                check_enrollment_ordering(local, mutated, runner)
+        reordered = runner.replace('  run up "$root/tests/local.sh" up\n', "", 1).replace(
+            "  run prepare ", '  run up "$root/tests/local.sh" up\n  run prepare ', 1)
+        with self.assertRaises(AssertionError):
+            check_enrollment_ordering(local, workflow, reordered)
 
     def test_repeated_scoped_cleanup(self):
         for _ in range(2):
