@@ -33,9 +33,11 @@ async function fixture(t) {
   const configuration = await testDatabaseConfiguration(
     join(directory, "registry.sqlite"),
   );
-  const first = await openDatabase(configuration);
+  const first = await openDatabase(configuration, "registry-bootstrap");
   const second =
-    first.backend === "postgresql" ? await openDatabase(configuration) : first;
+    first.backend === "postgresql"
+      ? await openDatabase(configuration, "registry-bootstrap")
+      : first;
   t.after(async () => {
     if (first !== second) await second.close();
     await first.close();
@@ -64,7 +66,7 @@ test("staged revisions are immutable, ordered, and idempotent across restart", a
     ["beta", "alpha"],
   );
   assert.deepEqual(await registry.readHostRevision("alpha", 1), staged);
-  const restarted = await openDatabase(configuration);
+  const restarted = await openDatabase(configuration, "registry-bootstrap");
   try {
     assert.deepEqual(
       await registryWithTrust(restarted).readHostRevision("alpha", 1),
@@ -202,7 +204,7 @@ test("credential revisions remain private, idempotent, host scoped and rewrappab
     await rotating.readOutbound("credential", 1),
     request.credentials.outboundPassword,
   );
-  const restarted = await openDatabase(configuration);
+  const restarted = await openDatabase(configuration, "registry-bootstrap");
   try {
     assert.equal(
       await registryWithTrust(restarted, rotatingKeys).readOutbound(
@@ -943,7 +945,7 @@ test("inbound revocation is durable, idempotent and leaves outbound credentials 
     staged,
   );
   assert.equal(await registry.verifyInbound("revocation", 1, token), false);
-  const reopened = await openDatabase(configuration);
+  const reopened = await openDatabase(configuration, "registry-bootstrap");
   try {
     assert.equal(
       await registryWithTrust(reopened, keys).verifyInbound(
