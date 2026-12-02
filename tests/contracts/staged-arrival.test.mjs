@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import test from "node:test";
 import { eq } from "drizzle-orm";
 import { cidForCbor } from "@atproto/common";
@@ -544,6 +545,119 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
     assert.equal(f.backendState.activations, 1);
   });
 }
+
+test("a staged arrival offered before a credential-only promotion is refused as a changed destination", async (t) => {
+  let seeded;
+  const f = await fixture(t, "modern", "distinct-handle", "", {
+    stagedIncomingMigration: true,
+    onRegistry(value) {
+      seeded = value;
+    },
+  });
+  const destination = f.hosts[0];
+  const requests = [];
+  const ordinaryFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (new URL(url).origin === new URL(destination.url).origin)
+      requests.push(String(url));
+    return ordinaryFetch(url, options);
+  };
+  t.after(() => {
+    globalThis.fetch = ordinaryFetch;
+  });
+  const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
+    did: f.did,
+    handle,
+    retireRotationKeys: f.predecessor.rotationKeys,
+  });
+  const invitation = await createInvites({
+    db: f.db,
+    config: f.config,
+    accounts: { get: async () => null },
+  });
+  const { code } = await invitation.createInviteCode({ useCount: 1 });
+  const createInput = async () => ({
+    arrivalCode: prepared.arrivalCode,
+    presentation: await f.credential(create),
+    body: {
+      did: f.did,
+      handle,
+      inviteCode: code,
+      recoveryKey: (await Secp256k1Keypair.create()).did(),
+    },
+  });
+  const unclaimed = async () => {
+    assert.equal(await f.arrivals.readArrivalAccess(f.did), null);
+    const aggregate = await f.arrivals.readArrivalAggregate(
+      prepared.operationId,
+      f.principal.userId,
+    );
+    assert.equal(aggregate.arrival.claimOperationId, null);
+    assert.equal(aggregate.reservation, null);
+    assert.deepEqual(requests, []);
+    assert.equal((await f.db.read("external_operation_attempts")).length, 0);
+  };
+  // A drained host under the saved revision is only temporarily ineligible.
+  await seeded.lifecycle.transition("pds1", "drain", 1, 1, "drain-offer");
+  await assert.rejects(f.composed.createIncomingAccount(await createInput()), {
+    code: "PdsLifecycleIneligible",
+  });
+  await seeded.lifecycle.transition("pds1", "enable", 1, 2, "enable-offer");
+  await unclaimed();
+  // A credential-only promotion keeps the mode and endpoint but not the pin.
+  const candidate = await seeded.registry.stageHostWithCredentials(
+    {
+      host: {
+        hostId: "pds1",
+        serviceDid: destination.did,
+        publicUrl: new URL(destination.url).toString(),
+        internalUrl: new URL(destination.url).toString(),
+        order: 0,
+        stagedIncomingMigration: true,
+      },
+      credentials: { inboundToken: randomBytes(32).toString("base64url") },
+    },
+    1,
+    "stage-credential",
+  );
+  assert.equal(candidate.revision, 2);
+  const { attemptId } = await seeded.checks.begin("pds1", 2);
+  await seeded.checks.complete("pds1", 2, attemptId, {
+    publicDidOk: true,
+    internalDidOk: true,
+    publicMetadataOk: true,
+    internalMetadataOk: true,
+    adminAttempted: true,
+    adminOk: true,
+    reason: "ok",
+  });
+  const promoted = await seeded.enrollment.promote("pds1", {
+    revision: 2,
+    receiptId: attemptId,
+    idempotencyKey: "promote-credential",
+    configurationApplied: true,
+    restartedBeforeCheck: true,
+  });
+  assert.deepEqual(promoted.changes, ["inbound"]);
+  // Placement waits for samples under the promoted revision: still a change.
+  await assert.rejects(f.composed.createIncomingAccount(await createInput()), {
+    code: "ArrivalDestinationChanged",
+    status: 409,
+  });
+  await unclaimed();
+  // Healthy under the promoted revision, the saved pin is still refused.
+  const active = await seeded.registry.readHostRevision("pds1", 2);
+  for (let pass = 0; pass < 2; pass++)
+    await seeded.health.complete(
+      await seeded.health.claim("pds1", 2, 30_000, 0, seeded.policyFor(active)),
+      { publicOk: true, internalOk: true },
+    );
+  await assert.rejects(f.composed.createIncomingAccount(await createInput()), {
+    code: "ArrivalDestinationChanged",
+    status: 409,
+  });
+  await unclaimed();
+});
 
 test("staged custody retains non-ATProto services, methods and aliases and rejects unapproved removals", async () => {
   const source = await Secp256k1Keypair.create();

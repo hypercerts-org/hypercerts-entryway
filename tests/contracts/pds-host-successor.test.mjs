@@ -16,6 +16,11 @@ import {
 import { createPdsHealthIncidents } from "../../dist/src/database/drizzle/pds-health-incidents.js";
 import { createPdsHealthSweep } from "../../dist/src/database/drizzle/pds-health-sweep.js";
 import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
+import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
+import {
+  authorizeRegistryAttempt,
+  authorizeRegistryTarget,
+} from "../../dist/src/pds/registry-policy.mjs";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 import {
   passingRegistryObservation,
@@ -1502,4 +1507,151 @@ test("each composition root resolves settled accounts with the host and saved wo
     source("src/pds/registry-policy.mjs"),
     /resolveAuthenticatedCurrent/,
   );
+});
+
+/** A registration reserved on the serving revision, with the first dispatch it
+ * would make. `node` is the connection that dispatches. */
+async function reservedRegistration(seeded, db, node = db) {
+  const claim = await createOperationOwnershipStore(db).acquire({
+    resource: "account:saved-work",
+    kind: "registration",
+    requestDigest: "a".repeat(64),
+    workerId: "worker",
+    leaseMs: 60_000,
+  });
+  const reservation = await seeded
+    .placement(db)
+    .reserve(claim, "registration", "d".repeat(64), ["create-account"]);
+  assert.equal(reservation.revision, 1);
+  return {
+    claim,
+    reservation,
+    placement: seeded.placement(node),
+    dispatch: {
+      step: "create-account",
+      target: reservation.public_target,
+      method: "com.atproto.server.createAccount",
+      intentDigest: "b".repeat(64),
+    },
+  };
+}
+const promoteCredentialOnly = async (seeded) => {
+  const receiptId = await checkedCandidate(seeded);
+  const result = await seeded.enrollment.promote("host", promotion(receiptId));
+  assert.deepEqual(result.changes, ["inbound"]);
+};
+const savedWork = async (db) => ({
+  reservation: (await db.read("pds_placement_reservations"))[0],
+  attempts: (await db.read("external_operation_attempts")).length,
+  phase: (await db.read("authority_operations"))[0].phase,
+});
+
+test("a registration reserved before a credential-only promotion is refused at first dispatch", async (t) => {
+  const { db, seeded } = await modeFixture(t);
+  const saved = await reservedRegistration(seeded, db);
+  await promoteCredentialOnly(seeded);
+  // The promoted revision serves and is healthy: only the pin refuses.
+  await sampleUnder(seeded, 2, 2);
+  assert.deepEqual(await candidateIds(seeded), ["host", "other"]);
+  const begin = () =>
+    saved.placement.beginFirstDispatch(
+      saved.claim,
+      saved.reservation.id,
+      saved.dispatch,
+    );
+  // The refusal is recorded and replays unchanged.
+  assert.deepEqual(await begin(), { kind: "refused" });
+  assert.deepEqual(await begin(), { kind: "refused" });
+  const after = await savedWork(db);
+  assert.equal(after.reservation.state, "refused");
+  assert.equal(after.reservation.revision, 1);
+  assert.equal(after.attempts, 0);
+  assert.equal(after.phase, "placement-refused");
+});
+
+test("promotion racing the first dispatch never dispatches a reservation under the promoted revision", async (t) => {
+  for (const [round, promoteFirst] of [
+    [1, true],
+    [2, false],
+    [3, true],
+  ]) {
+    const { db, peer, seeded } = await modeFixture(t);
+    const saved = await reservedRegistration(seeded, db, peer);
+    const receiptId = await checkedCandidate(seeded);
+    const begin = () =>
+      saved.placement.beginFirstDispatch(
+        saved.claim,
+        saved.reservation.id,
+        saved.dispatch,
+      );
+    const promote = () =>
+      seeded.enrollment.promote("host", promotion(receiptId));
+    const [first, second] = await Promise.all(
+      promoteFirst ? [promote(), begin()] : [begin(), promote()],
+    );
+    const outcome = promoteFirst ? second : first;
+    assert.equal((await seeded.registry.readHost("host")).activeRevision, 2);
+    const raced = await savedWork(db);
+    assert.equal(raced.reservation.revision, 1, `round ${round}`);
+    if (outcome.kind === "dispatched") {
+      // The dispatch committed before the promotion: one marker, pinned to A.
+      assert.equal(raced.reservation.state, "dispatched");
+      assert.equal(raced.attempts, 1);
+    } else {
+      assert.deepEqual(outcome, { kind: "refused" });
+      assert.equal(raced.reservation.state, "refused");
+      assert.equal(raced.attempts, 0);
+    }
+    // Once the promoted revision is healthy no later call can dispatch under it.
+    await sampleUnder(seeded, 2, 2);
+    const later = await begin();
+    assert.equal(
+      later.kind,
+      outcome.kind === "dispatched" ? "existing" : "refused",
+    );
+    assert.deepEqual(await savedWork(db), raced);
+  }
+});
+
+test("a dispatched reservation on the old revision is refused by authorization without a request", async (t) => {
+  const { db, seeded } = await modeFixture(t);
+  const saved = await reservedRegistration(seeded, db);
+  const dispatched = await saved.placement.beginFirstDispatch(
+    saved.claim,
+    saved.reservation.id,
+    saved.dispatch,
+  );
+  assert.equal(dispatched.kind, "dispatched");
+  const old = await seeded.registry.readHostRevision("host", 1);
+  const pinned = {
+    id: "host",
+    revision: 1,
+    url: old.publicUrl,
+    internalUrl: old.internalUrl,
+    did: old.serviceDid,
+  };
+  const authorize = () =>
+    authorizeRegistryTarget(saved.placement, seeded.verifier, pinned);
+  assert.equal((await authorize()).revision, 1);
+  await promoteCredentialOnly(seeded);
+  await sampleUnder(seeded, 2, 2);
+  const before = await savedWork(db);
+  await assert.rejects(authorize(), { code: "PdsVerifierPolicyConflict" });
+  let marked = 0;
+  await assert.rejects(
+    authorizeRegistryAttempt(
+      db,
+      saved.placement,
+      seeded.verifier,
+      pinned,
+    )(saved.claim, saved.dispatch, async () => {
+      marked++;
+    }),
+    { code: "PdsVerifierPolicyConflict" },
+  );
+  assert.equal(marked, 0);
+  // Fail closed and pending: nothing was rewritten, released or sent.
+  assert.deepEqual(await savedWork(db), before);
+  assert.equal(before.reservation.state, "dispatched");
+  assert.equal((await db.read("authority_operations"))[0].pending, true);
 });

@@ -175,6 +175,9 @@ export async function fixture(
       registry: seeded.registry,
       placement,
       checks: seeded.checks,
+      enrollment: seeded.enrollment,
+      health: seeded.health,
+      policyFor: seeded.policyFor,
       keys: seeded.keyring,
       trust: seeded.trust,
     });
