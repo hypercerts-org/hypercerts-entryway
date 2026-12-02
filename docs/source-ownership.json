@@ -77,6 +77,11 @@
       "kind": "preserved/extracted MJS; checkJs remains false"
     },
     {
+      "path": "src/compose-registry-bootstrap.mjs",
+      "owner": "application composition/lifecycle",
+      "kind": "new MJS composition; checkJs remains false"
+    },
+    {
       "path": "src/config.mjs",
       "owner": "application composition/lifecycle",
       "kind": "preserved/extracted MJS; checkJs remains false"
@@ -297,6 +302,16 @@
       "kind": "preserved/extracted MJS; checkJs remains false"
     },
     {
+      "path": "src/features/pds-registry/routes.mjs",
+      "owner": "pds-registry",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
+      "path": "src/features/pds-registry/trust.mjs",
+      "owner": "pds-registry",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
       "path": "src/http/account-console.mjs",
       "owner": "http",
       "kind": "preserved/extracted MJS; checkJs remains false"
@@ -350,6 +365,46 @@
       "path": "src/pds/client.mjs",
       "owner": "pds",
       "kind": "preserved/extracted MJS; checkJs remains false"
+    },
+    {
+      "path": "src/pds/registry-check.mjs",
+      "owner": "pds",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
+      "path": "src/pds/registry-health-sampler.mjs",
+      "owner": "pds",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
+      "path": "src/pds/registry-health.mjs",
+      "owner": "pds",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
+      "path": "src/pds/registry-http.mjs",
+      "owner": "pds",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
+      "path": "src/pds/registry-policy.mjs",
+      "owner": "pds",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
+      "path": "src/pds/registry-serving-config.mjs",
+      "owner": "pds",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
+      "path": "src/pds/registry-targets.mjs",
+      "owner": "pds",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
+      "path": "src/pds/registry-transport.mjs",
+      "owner": "pds",
+      "kind": "new MJS; checkJs remains false"
     },
     {
       "path": "src/plc/xrpc-routes.mjs",

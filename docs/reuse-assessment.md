@@ -48,7 +48,7 @@ authentication now requires email OTP after seven days and keeps the selected
 account and OAuth `login_hint` binding through flow restart. Configured local
 public and confidential client flows have verified hint, freshness and consent
 behavior. Full ePDS production consent/freshness parity, production email
-delivery across the XRPC surface, fleet placement/drain/retirement, repeatable
+delivery across the XRPC surface, repeatable
 migration history and public-protocol migration still require work. Valid empty repositories and actual create-then-
 deactivate/PLC ordering must be covered by the complete migration contract.
 See [implementation limits](implementation-assessment.md#known-limits) for unresolved
@@ -232,8 +232,8 @@ Reuse the process, not Rust-only peer-secret files, private adoption APIs or
 session-cutoff extensions unsupported by unchanged reference PDS. In particular,
 the reference's section 9 stages an existing PDS before its configuration switch;
 that does not authorize effective association here. Any preconfiguration staging
-must remain disabled and unassociated. The local operator workflow, registry,
-conversion qualification and runbooks remain unimplemented delivery work.
+must remain disabled and unassociated. The operator workflow, registry
+and runbooks are implemented; conversion qualification remains.
 
 Separate organizations may operate isolated Entryways without shared login,
 custody or an inter-Entryway discovery router. This isolation does not discard
