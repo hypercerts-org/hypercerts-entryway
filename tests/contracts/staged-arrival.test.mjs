@@ -32,8 +32,9 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
       },
     });
     const target = f.hosts[0];
-    // The saved staged contract pins the normalized revision URL.
-    const savedEndpoint = new URL(endpoint).toString();
+    // A staged host nominated by a root URL publishes its origin, without a
+    // trailing slash, as the DID service endpoint.
+    const savedEndpoint = new URL(endpoint).origin;
     let missing = true;
     let creates = 0;
     let failAfterActivation = false;

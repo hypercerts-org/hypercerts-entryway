@@ -194,9 +194,7 @@ export function createIncomingPreparation({
       pdsRevision: pds.revision,
       stagedIncomingMigration: pds.stagedIncomingMigration,
       endpoint: pds.url,
-      ...(pds.stagedIncomingMigration
-        ? {}
-        : { plcEndpoint: registryPlcEndpoint(pds.url, false) }),
+      plcEndpoint: registryPlcEndpoint(pds.url, pds.stagedIncomingMigration),
       sourcePredecessor: observed.sourcePredecessor,
       sourcePlcHead: observed.sourcePlcHead,
       source: observed.source,

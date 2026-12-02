@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { EventEmitter } from "node:events";
+import https from "node:https";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -79,6 +81,10 @@ test("registry discovery retains the exact staged resource path", async () => {
   const stagedUrl = "https://staged.example/qualified/resource";
   assert.equal(registryProtectedResource(stagedUrl, true), stagedUrl);
   assert.equal(
+    registryProtectedResource("https://staged.example/", true),
+    "https://staged.example",
+  );
+  assert.equal(
     registryProtectedResource("https://stock.example/", false),
     "https://stock.example",
   );
@@ -106,4 +112,53 @@ test("registry discovery retains the exact staged resource path", async () => {
     },
   );
   assert.deepEqual(body.protected_resources, [stagedUrl]);
+});
+
+test("a staged root-URL host passes with its origin as the protected resource", async (t) => {
+  const { checkPdsOutbound } =
+    await import("../../dist/src/pds/registry-check.mjs");
+  const requested = [];
+  t.mock.method(https, "request", (url, _options, onResponse) => {
+    const request = new EventEmitter();
+    request.destroy = () => {};
+    request.end = () => {
+      const path = new URL(url).pathname;
+      requested.push(path);
+      const response = new EventEmitter();
+      response.statusCode = 200;
+      response.destroy = () => {};
+      onResponse(response);
+      const body = path.endsWith("describeServer")
+        ? { did: "did:web:staged.example" }
+        : path.endsWith("oauth-protected-resource")
+          ? {
+              resource: "https://staged.example",
+              authorization_servers: ["https://issuer.example"],
+            }
+          : { infos: [] };
+      response.emit("data", Buffer.from(JSON.stringify(body)));
+      response.emit("end");
+    };
+    return request;
+  });
+  const result = await checkPdsOutbound(
+    {
+      publicUrl: "https://staged.example/",
+      internalUrl: "https://staged.example/",
+      serviceDid: "did:web:staged.example",
+      stagedIncomingMigration: true,
+    },
+    "https://issuer.example",
+    "unused",
+    {
+      targets: new Map([["https://staged.example", ["192.0.2.1"]]]),
+      ca: Buffer.alloc(0),
+    },
+  );
+  assert.equal(result.publicMetadataOk, true);
+  assert.equal(result.internalMetadataOk, true);
+  assert.equal(result.reason, "ok");
+  assert.ok(
+    requested.some((path) => path.endsWith("oauth-protected-resource")),
+  );
 });

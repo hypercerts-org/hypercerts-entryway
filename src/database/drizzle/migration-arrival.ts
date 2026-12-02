@@ -828,14 +828,11 @@ export function createArrivalStorage(
       )
         throw immutableTuple();
       assertCodeLifetime(input.codeLifetimeMs);
-      const plcEndpoint =
-        input.stagedIncomingMigration === true
-          ? undefined
-          : registryPlcEndpoint(input.endpoint, false);
-      if (
-        input.plcEndpoint !== undefined &&
-        input.plcEndpoint !== (plcEndpoint ?? input.endpoint)
-      )
+      const plcEndpoint = registryPlcEndpoint(
+        input.endpoint,
+        input.stagedIncomingMigration,
+      );
+      if (input.plcEndpoint !== undefined && input.plcEndpoint !== plcEndpoint)
         throw immutableTuple();
       const saved = await row(input.operationId);
       if (saved) {
@@ -931,7 +928,7 @@ export function createArrivalStorage(
             pds_revision: input.pdsRevision,
             staged_incoming_migration: input.stagedIncomingMigration,
             endpoint: input.endpoint,
-            plc_endpoint: plcEndpoint ?? null,
+            plc_endpoint: plcEndpoint,
             source_plc_head: input.sourcePlcHead,
             source_endpoint: input.source.services.atproto_pds?.endpoint,
             source_predecessor: JSON.stringify(input.sourcePredecessor),
