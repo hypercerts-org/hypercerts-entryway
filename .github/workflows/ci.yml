@@ -201,6 +201,9 @@ jobs:
       SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-incoming-${{ github.run_id }}-${{ github.run_attempt }}
       ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-incoming-${{ github.run_id }}-${{ github.run_attempt }}/reports
       CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-incoming-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
+      # Transitional: `up` enrolls and enables both sandbox hosts in a
+      # bootstrapped registry before any journey (removed with static mode).
+      ENTRYWAY_SANDBOX_AUTHORITY: registry
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -227,7 +230,7 @@ jobs:
           mkdir -p "$SANDBOX_CHECKOUT" "$ACCEPTANCE_REPORT_DIR"
       - name: Install pinned AiaB dependencies and configure sandbox
         run: bash tests/local.sh prepare
-      - name: Build and start managed application and test images
+      - name: Build, start and enroll the registry
         run: bash tests/local.sh up
       - name: Public incoming journey
         run: bash tests/local.sh incoming-public-journey
