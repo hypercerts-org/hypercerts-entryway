@@ -402,3 +402,22 @@ export function restoreRegistryWorkerContext(db, context) {
     ),
   };
 }
+
+/** Test maintainers composing protocol-only account doubles reuse real registry
+ * lookups, including the saved revision/URL check; no account storage is faked
+ * by this projection. Callers remain responsible for their account rows. */
+export function registryAccountResources(placement) {
+  const resourceFor = async (row) => {
+    const resource = await placement.resolveLiveAssociated(
+      row.pdsId,
+      row.pdsRevision,
+    );
+    return resource?.url === row.pdsUrl ? resource : undefined;
+  };
+  return {
+    placement,
+    resourceFor,
+    associatedPds: () => placement.associatedResources(),
+    pdsFor: resourceFor,
+  };
+}

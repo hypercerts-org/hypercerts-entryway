@@ -1,3 +1,7 @@
+import {
+  seedRegistry,
+  registryAccountResources,
+} from "../support/registry-fixture.mjs";
 import { createApprovedOAuthToken } from "../support/approved-oauth-token.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -27,7 +31,10 @@ const deferred = () => {
 async function fixture(t, independent = false) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-database-boundary-"));
   const path = join(directory, "authority.sqlite");
-  const first = await openTestDatabase(path);
+  const first = await openDatabase(
+    await testDatabaseConfiguration(path),
+    "registry-bootstrap",
+  );
   let second = first;
   let contenderName;
   if (independent && first.backend === "postgresql") {
@@ -35,7 +42,10 @@ async function fixture(t, independent = false) {
     contenderName = `entryway-race-${randomUUID()}`;
     const url = new URL(configuration.url);
     url.searchParams.set("application_name", contenderName);
-    second = await openDatabase({ ...configuration, url: String(url) });
+    second = await openDatabase(
+      { ...configuration, url: String(url) },
+      "registry-bootstrap",
+    );
   }
   t.after(async () => {
     if (second !== first) await second.close();
@@ -232,18 +242,27 @@ test("code, refresh, replay and grant races preserve exactly one consumer and al
   const { first, second, contenderName } = await fixture(t, true);
   assert.equal(first === second, first.backend === "sqlite");
   const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+  const seeded = await seedRegistry(first, [
+    { id: "pds1", did: "did:web:pds.test", url: "https://pds.test/" },
+  ]);
   const accounts = {
     get: async () => ({
       did,
+      pdsUrl: "https://pds.test/",
+      pdsRevision: 1,
       email: "race@example.com",
       handle: "race.test",
       pdsId: "pds1",
       status: "active",
     }),
   };
-  const config = { pds: [{ id: "pds1", did: "did:web:pds.test" }] };
+  const config = { pds: [] };
   const stores = [first, second].map((db) =>
-    createOAuthStores(db, accounts, config),
+    createOAuthStores(
+      db,
+      { ...accounts, ...registryAccountResources(seeded.placement(db)) },
+      config,
+    ),
   );
   const observedBackends = [];
   const runTogether = async (operation) => {
@@ -421,12 +440,25 @@ test("nested Date and Map state round trips without changing provider shapes", a
 async function oauthRaceFixture(t) {
   const connections = await fixture(t, true);
   const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+  const seeded = await seedRegistry(connections.first, [
+    { id: "pds1", did: "did:web:pds.test", url: "https://pds.test/" },
+  ]);
   const accounts = {
-    get: async () => ({ did, pdsId: "pds1", status: "active" }),
+    get: async () => ({
+      did,
+      pdsId: "pds1",
+      pdsUrl: "https://pds.test/",
+      pdsRevision: 1,
+      status: "active",
+    }),
   };
-  const config = { pds: [{ id: "pds1", did: "did:web:pds.test" }] };
+  const config = { pds: [] };
   const stores = [connections.first, connections.second].map((db) =>
-    createOAuthStores(db, accounts, config),
+    createOAuthStores(
+      db,
+      { ...accounts, ...registryAccountResources(seeded.placement(db)) },
+      config,
+    ),
   );
   return { ...connections, did, stores };
 }

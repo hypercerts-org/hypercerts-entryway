@@ -1,3 +1,7 @@
+import {
+  seedRegistry,
+  registryAccountResources,
+} from "../support/registry-fixture.mjs";
 import { createApprovedOAuthToken } from "../support/approved-oauth-token.mjs";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
@@ -20,7 +24,7 @@ import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.
 
 async function fixture(t, { oauth = {} } = {}) {
   const databaseConfiguration = await testDatabaseConfiguration();
-  const db = await openDatabase(databaseConfiguration);
+  const db = await openDatabase(databaseConfiguration, "registry-bootstrap");
   t.after(async () => await db.close());
   const signer = await Secp256k1Keypair.create();
   const { did, op } = await plc.createOp({
@@ -30,11 +34,29 @@ async function fixture(t, { oauth = {} } = {}) {
     pds: "https://pds1.entryway.atmosbox.test",
     signer,
   });
+  const hosts = [
+    {
+      id: "pds1",
+      url: "https://pds1.entryway.atmosbox.test/",
+      did: "did:web:pds1.entryway.atmosbox.test",
+      adminPassword: "pds-one-admin",
+    },
+    {
+      id: "pds2",
+      url: "https://pds2.entryway.atmosbox.test/",
+      did: "did:web:pds2.entryway.atmosbox.test",
+      adminPassword: "pds-two-admin",
+    },
+  ];
+  const seeded = await seedRegistry(db, hosts);
+  const placement = seeded.placement(db);
   const alice = {
     did,
     handle: "alice.entryway.atmosbox.test",
     email: "alice@example.com",
     pdsId: "pds1",
+    pdsUrl: new URL(hosts[0].url).toString(),
+    pdsRevision: (await seeded.registry.readHost("pds1")).activeRevision,
     status: "active",
   };
   const bob = {
@@ -42,6 +64,8 @@ async function fixture(t, { oauth = {} } = {}) {
     handle: "bob.entryway.atmosbox.test",
     email: "bob@example.com",
     pdsId: "pds2",
+    pdsUrl: new URL(hosts[1].url).toString(),
+    pdsRevision: (await seeded.registry.readHost("pds2")).activeRevision,
     status: "active",
   };
   const config = {
@@ -56,24 +80,15 @@ async function fixture(t, { oauth = {} } = {}) {
       }),
       alg: "ES256K",
     },
-    pds: [
-      {
-        id: "pds1",
-        did: "did:web:pds1.entryway.atmosbox.test",
-        adminPassword: "pds-one-admin",
-      },
-      {
-        id: "pds2",
-        did: "did:web:pds2.entryway.atmosbox.test",
-        adminPassword: "pds-two-admin",
-      },
-    ],
+    pds: [],
   };
   const ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),
   });
   const statusChanges = [];
   const accounts = {
+    ...registryAccountResources(placement),
+    registryVerifier: seeded.verifier,
     ownership,
     async setStatus(did, status) {
       statusChanges.push({ did, status });
@@ -158,6 +173,7 @@ async function fixture(t, { oauth = {} } = {}) {
     alice,
     bob,
     config,
+    hosts,
     legacy,
     invoke,
     service,
@@ -234,22 +250,22 @@ test("waiting until quarantine ends cannot upgrade a service JWT issued during t
 });
 
 test("PDS admin credentials cannot mutate another PDS account and body principals never authorize", async (t) => {
-  const { alice, bob, config, invoke, adminCalls } = await fixture(t);
+  const { alice, bob, config, hosts, invoke, adminCalls } = await fixture(t);
   const basic = (password) =>
     `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`;
   await assert.rejects(
     invoke("admin.updateAccountPassword", {
-      authorization: basic(config.pds[0].adminPassword),
+      authorization: basic(hosts[0].adminPassword),
       body: { did: bob.did, password: "cross-pds takeover password" },
     }),
-    { status: 403, error: "Forbidden" },
+    { status: 401, error: "AuthRequired" },
   );
   await assert.rejects(
     invoke("admin.updateAccountEmail", {
-      authorization: basic(config.pds[1].adminPassword),
+      authorization: basic(hosts[1].adminPassword),
       body: { account: alice.handle, email: "attacker@example.com" },
     }),
-    { status: 403, error: "Forbidden" },
+    { status: 401, error: "AuthRequired" },
   );
   await assert.rejects(
     invoke("server.createAppPassword", {
@@ -264,7 +280,7 @@ test("PDS admin credentials cannot mutate another PDS account and body principal
   );
   assert.deepEqual(adminCalls, []);
   await invoke("admin.updateAccountPassword", {
-    authorization: basic(config.pds[0].adminPassword),
+    authorization: basic(config.adminPassword),
     body: { did: alice.did, password: "legitimate operator reset" },
   });
   assert.equal(adminCalls[0].actor.did, alice.did);
@@ -322,7 +338,7 @@ test("mounted credential mutation commits before a contending reset which revoke
   };
   const resetDb =
     db.backend === "postgresql"
-      ? await openDatabase(databaseConfiguration)
+      ? await openDatabase(databaseConfiguration, "registry-bootstrap")
       : db;
   if (resetDb !== db) t.after(() => resetDb.close());
   const resetLegacy = await createLegacy({ db: resetDb, config, accounts });
@@ -475,6 +491,7 @@ async function oauthFixture(t) {
     await createApprovedOAuthToken(oauth.stores, jti, { did }, null);
     payload = {
       sub: f.alice.did,
+      aud: f.hosts[0].did,
       jti,
       iat: Math.floor(Date.now() / 1000),
       scope: "atproto account:status?action=manage",
@@ -538,22 +555,22 @@ test("a lowercase Bearer scheme authenticates the same session credential", asyn
 });
 
 test("a lowercase Basic scheme authenticates the same administrator credential", async (t) => {
-  const { alice, bob, config, invoke, adminCalls } = await fixture(t);
+  const { alice, bob, config, hosts, invoke, adminCalls } = await fixture(t);
   const basic = (password, scheme) =>
     `${scheme} ${Buffer.from(`admin:${password}`).toString("base64")}`;
   await invoke("admin.updateAccountPassword", {
-    authorization: basic(config.pds[0].adminPassword, "basic"),
+    authorization: basic(config.adminPassword, "basic"),
     body: { did: alice.did, password: "lowercase scheme operator reset" },
   });
   assert.equal(adminCalls.length, 1);
   assert.equal(adminCalls[0].actor.kind, "admin");
-  // The credential and its PDS scope are checked exactly as before.
+  // The enrolled PDS credential is not an Entryway administrator.
   await assert.rejects(
     invoke("admin.updateAccountPassword", {
-      authorization: basic(config.pds[0].adminPassword, "BASIC"),
+      authorization: basic(hosts[0].adminPassword, "BASIC"),
       body: { did: bob.did, password: "cross-pds takeover password" },
     }),
-    { status: 403, error: "Forbidden" },
+    { status: 401, error: "AuthRequired" },
   );
   await assert.rejects(
     invoke("admin.updateAccountPassword", {

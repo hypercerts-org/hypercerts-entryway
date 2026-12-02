@@ -1,3 +1,9 @@
+import {
+  seedRegistry,
+  registryAccountResources,
+} from "../support/registry-fixture.mjs";
+import { openDatabase } from "../../dist/src/database/connection.js";
+import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 import { createApprovedOAuthToken } from "../support/approved-oauth-token.mjs";
 import { query } from "../support/database-fixture.mjs";
 import assert from "node:assert/strict";
@@ -5,29 +11,42 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { openTestDatabase } from "../support/database-fixture.mjs";
 import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
 
 async function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-oauth-store-"));
   const path = join(directory, "store.sqlite");
-  let db = await openTestDatabase(path);
+  let db = await openDatabase(
+    await testDatabaseConfiguration(path),
+    "registry-bootstrap",
+  );
+  const seeded = await seedRegistry(db, [
+    {
+      id: "pds1",
+      did: "did:web:pds1.entryway.atmosbox.test",
+      url: "https://pds1.entryway.atmosbox.test/",
+    },
+  ]);
+  let placement = seeded.placement(db);
   const row = {
     did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
     handle: "alice.entryway.atmosbox.test",
     email: "alice@example.com",
     pdsId: "pds1",
+    pdsUrl: "https://pds1.entryway.atmosbox.test/",
+    pdsRevision: 1,
     status: "active",
   };
   const rows = [row];
   const accounts = {
+    ...registryAccountResources(placement),
     get: (id) =>
       rows.find((candidate) =>
         [candidate.did, candidate.handle, candidate.email].includes(id),
       ) ?? null,
   };
   const config = {
-    pds: [{ id: "pds1", did: "did:web:pds1.entryway.atmosbox.test" }],
+    pds: [],
   };
   const fixture = {
     row,
@@ -36,7 +55,12 @@ async function fixture(t) {
     store: createOAuthStores(db, accounts, config),
     async reopen() {
       await db.close();
-      db = await openTestDatabase(path);
+      db = await openDatabase(
+        await testDatabaseConfiguration(path),
+        "registry-bootstrap",
+      );
+      placement = seeded.placement(db);
+      Object.assign(accounts, registryAccountResources(placement));
       fixture.db = db;
       fixture.store = createOAuthStores(db, accounts, config);
     },
@@ -89,6 +113,8 @@ test("device-account lookups use indexed DID and device membership without names
     handle: "bob.entryway.atmosbox.test",
     email: "bob@example.com",
     pdsId: "pds1",
+    pdsUrl: "https://pds1.entryway.atmosbox.test/",
+    pdsRevision: 1,
     status: "active",
   };
   const third = {
@@ -96,6 +122,8 @@ test("device-account lookups use indexed DID and device membership without names
     handle: "carol.entryway.atmosbox.test",
     email: "carol@example.com",
     pdsId: "pds1",
+    pdsUrl: "https://pds1.entryway.atmosbox.test/",
+    pdsRevision: 1,
     status: "active",
   };
   f.rows.push(second, third);
