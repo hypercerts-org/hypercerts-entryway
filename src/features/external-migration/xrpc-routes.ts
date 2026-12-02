@@ -4,6 +4,7 @@ import { z } from "zod";
 import { HttpError } from "../../http/http-error.mjs";
 import { schemeCredential } from "../../http/authorization-scheme.js";
 import type { TrackedArrivalSession } from "./arrival-credentials.js";
+import { arrivalDestinationChangedMessage } from "./submit-handoff.js";
 
 /** Tool-facing surfaces. Authentication here is never a browser cookie. */
 export interface IncomingToolOperations {
@@ -90,8 +91,7 @@ export function mountIncomingXrpc({
         ) {
           response.status(409).json({
             error: "ArrivalDestinationChanged",
-            message:
-              "The destination's configuration changed after this arrival was prepared. Prepare the arrival again.",
+            message: arrivalDestinationChangedMessage,
           });
           return;
         }

@@ -54,6 +54,9 @@ function acceptedReplay(
   return accepted;
 }
 
+export const arrivalDestinationChangedMessage =
+  "The destination's configuration changed after this arrival was prepared. Prepare the arrival again.";
+
 /** Internal composition consumes a trusted browser user separately from the
  * operation resource. No caller observation or digest can authorize publication. */
 export function createAuthenticatedArrival({
@@ -185,7 +188,7 @@ export function createAuthenticatedArrival({
         throw new DomainError(
           "ArrivalDestinationChanged",
           409,
-          "The destination's configuration changed after this arrival was prepared. Prepare the arrival again.",
+          arrivalDestinationChangedMessage,
         );
       throw new DomainError(
         "PdsLifecycleIneligible",
