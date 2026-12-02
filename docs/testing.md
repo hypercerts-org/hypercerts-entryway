@@ -30,6 +30,18 @@ then removes its temporary checkout. It does not change host DNS/trust or stop
 other projects. Failed state is retained when explicitly requested, or when scoped cleanup itself
 fails so the remaining project can be inspected.
 
+While static mode is being removed, `ENTRYWAY_SANDBOX_AUTHORITY=registry` runs a
+sandbox on a bootstrapped registry. `./tests/local.sh up` then ends with
+`registry-enroll`: it stages, checks, attests and associates both sandbox PDSs
+through `scripts/pds-registry.mjs`, activates the registry and enables both
+hosts before returning. Start no journey before it. The CI `incoming`,
+`database (<domain>)` and `profiles (<profile>)` jobs set it; `integration` still
+uses the static default. Harness code that opens the live authority database or
+composes product code goes through `tests/support/sandbox-registry.mjs`. The
+sandbox stack sets `ENTRYWAY_TEST_CLIENT=1` so the registry-serving Entryway
+hosts the synthetic OAuth test client for the associated hosts; it is sandbox
+test machinery, never deployment configuration.
+
 ## Commands
 
 Run these from the repository root. `npm run test:e2e:atmosphere` is an optional
