@@ -63,6 +63,14 @@ export function mountPdsRegistryRoutes({
             "Unfinished work on this host blocks a mode change",
           ),
         );
+      if (error.message === "PdsInboundCredentialConflict")
+        return next(
+          new HttpError(
+            409,
+            "PdsInboundCredentialConflict",
+            "The supplied inbound callback token is revoked or collides with another credential",
+          ),
+        );
       if (error.message === "PdsAssociatedHostRestageUnsupported")
         return next(
           new HttpError(
@@ -90,7 +98,6 @@ export function mountPdsRegistryRoutes({
           "PdsLifecycleIneligible",
           "PdsHostRevisionConflict",
           "PdsHostIdempotencyConflict",
-          "PdsInboundCredentialConflict",
           "PdsRegistryCredentialUnavailable",
           "PdsVerifierPolicyConflict",
           "PdsEnrollmentConflict",
