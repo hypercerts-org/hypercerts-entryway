@@ -265,3 +265,35 @@ test("application liveness survives an authority outage while readiness fails", 
   assert.equal(ready.status, 503);
   assert.equal(ready.body.status, "unavailable");
 });
+
+test("through the real application, a registry refusal keeps its documented code in the body and the log event", async (t) => {
+  const { call, config } = await application(t);
+  const events = [];
+  t.mock.method(console, "error", (line) => events.push(line));
+  const authorization = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+  const refused = await call("/admin/pds-registry/keyring/rewrap", {
+    headers: { authorization },
+    json: { activeKeyId: "not-this-nodes-active-key" },
+  });
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.error, "PdsRegistryKeyringMismatch");
+  const logged = events.map((line) => JSON.parse(line));
+  assert.deepEqual(
+    logged.map(({ status, code }) => ({ status, code })),
+    [{ status: 409, code: "PdsRegistryKeyringMismatch" }],
+  );
+  // Codes the routes deliberately map to InvalidRequest keep that mapping.
+  const invalid = await call("/admin/pds-registry/hosts/pds1/lifecycle", {
+    headers: { authorization },
+    json: {
+      command: "nonexistent-command",
+      revision: 1,
+      expectedLifecycleVersion: 1,
+      commandKey: "k",
+    },
+  });
+  assert.deepEqual(
+    { status: invalid.status, error: invalid.body.error },
+    { status: 400, error: "InvalidRequest" },
+  );
+});
