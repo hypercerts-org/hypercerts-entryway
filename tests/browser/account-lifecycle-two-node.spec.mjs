@@ -5,7 +5,8 @@ import {
 import { test, expect } from "@playwright/test";
 import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import { decodeJwt, exportJWK, importJWK, SignJWT } from "jose";
-import { openDatabase } from "../../dist/src/database/connection.js";
+import { openSandboxDatabase } from "../support/sandbox-registry.mjs";
+import { loadConfig } from "../../dist/src/config.mjs";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import { createAccount } from "../support/helpers/browser-oauth.mjs";
 import { nodeRouting } from "../support/helpers/incoming-nodes.mjs";
@@ -13,7 +14,11 @@ import { createSharedEmailPair } from "./support/email-chooser-fixture.mjs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
 import { beginAuthorization, finishConsent } from "./support/oauth-client.mjs";
 
-const config = await readSandboxConfig();
+// Process configuration (database selection) plus the fixture sandbox hosts.
+const config = {
+  ...(await loadConfig()),
+  pds: (await readSandboxConfig()).pds,
+};
 const nodes = nodeRouting(config.issuer, ["entryway", "entryway-replica"]);
 
 async function proof(jwk, url, method, nonce, token) {
@@ -111,7 +116,7 @@ test("cross-node grant revocation and held access token expiry", async ({
 }) => {
   test.setTimeout(480_000);
   await nodes.load();
-  const db = await openDatabase(config.database);
+  const db = await openSandboxDatabase(config.database);
   try {
     const identity = await createAccount(page, "lifecycle-live");
     for (const client of ["primary", "secondary"]) {
