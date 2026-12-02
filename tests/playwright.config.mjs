@@ -15,6 +15,7 @@ const twoNode = process.env.INCOMING_TWO_NODE === "1";
 const lifecycleTwoNode = process.env.ACCOUNT_LIFECYCLE_TWO_NODE === "1";
 // The goat journey is selected only by `./tests/local.sh incoming-goat-journey`.
 const goatJourney = process.env.INCOMING_GOAT_JOURNEY === "1";
+const outgoingGoat = process.env.OUTGOING_GOAT_JOURNEY === "1";
 const defaultMatch = [
   "browser.spec.mjs",
   "account-console.spec.mjs",
@@ -54,11 +55,13 @@ if (
   incomingJourney ||
   twoNode ||
   goatJourney ||
+  outgoingGoat ||
   mooverJourney ||
   failures
 )
   process.env.PLAYWRIGHT_NO_COPY_PROMPT = "1";
 const selected = [
+  [outgoingGoat, "outgoing-goat-journey", "outgoing-goat-journey.spec.mjs"],
   [lateCutover, "incoming-late-cutover", "incoming-late-cutover.spec.mjs"],
   [
     failures,
@@ -119,14 +122,17 @@ export default defineConfig({
   retries: 0,
   timeout: 90_000,
   expect: { timeout: 20_000 },
-  reporter: [
-    ["list"],
-    ["json", { outputFile: `artifacts/${artifactPrefix}-results.json` }],
-    [
-      "html",
-      { outputFolder: `artifacts/${artifactPrefix}-report`, open: "never" },
-    ],
-  ],
+  // Do not persist browser action details for the outward credentials flow.
+  reporter: outgoingGoat
+    ? [["list"]]
+    : [
+        ["list"],
+        ["json", { outputFile: `artifacts/${artifactPrefix}-results.json` }],
+        [
+          "html",
+          { outputFolder: `artifacts/${artifactPrefix}-report`, open: "never" },
+        ],
+      ],
   outputDir: `artifacts/${artifactPrefix}-output`,
   use: {
     browserName: "chromium",

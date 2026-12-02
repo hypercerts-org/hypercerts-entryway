@@ -111,18 +111,27 @@ the incoming flow.
 
 ### goat test client provenance
 
-The `incoming-goat-journey` live test builds the public goat CLI as a test-only
-third-party client stack. It is not shipped or reused in `src/`. goat's CLI and
-session handling and indigo's XRPC and auth client are independent code; the
-patch, including the whole Entryway migration flow, is authored in this repository
-against our contract.
+The two goat journeys build test-only binaries; neither is shipped or reused in
+`src/`. The outward journey uses unmodified goat and indigo. The incoming
+journey uses the same upstream CLI and indigo stack but applies a repository-owned
+implementation of the Entryway incoming contract.
 
 - Upstream: <https://github.com/bluesky-social/goat>, tag `v0.2.9`, commit
   `f6a214a184a206241ace7adbb88b43c620e4ff61`, licensed MIT or Apache-2.0.
-- Handling: `tests/support/goat/Dockerfile` fetches that commit, verifies it,
-  applies `tests/support/goat/entryway-incoming.patch` and runs `go build` in the
-  `golang:1.27.3-alpine` base image. Dependencies resolve from goat's `go.sum`
+- Build: `tests/support/goat/Dockerfile` fetches and verifies that commit and
+  builds in `golang:1.27.3-alpine`. Dependencies resolve from goat's `go.sum`
   (indigo `a41b056300f5`). The upstream tree is not vendored.
+- Outward target: `--target stock` verifies tree
+  `06a4c9bfb3f5977abf012f0c427ccee95ddf0889`, checks that the checkout is clean,
+  and verifies the built binary's VCS revision and `vcs.modified=false`.
+  It exports only `goat-stock`, before any patch stage. The controller reports
+  its SHA-256 at invocation. Upstream's pinned
+  [login](https://github.com/bluesky-social/goat/blob/f6a214a184a206241ace7adbb88b43c620e4ff61/account.go#L203-L235)
+  and [migration](https://github.com/bluesky-social/goat/blob/f6a214a184a206241ace7adbb88b43c620e4ff61/account_migrate.go#L60-L266)
+  are the code used by this journey. The CLI's exit alone does not establish
+  integrity (individual blob errors only warn) or prove live compatibility.
+- Incoming target: the default still exports `goat` from the build that applies
+  `tests/support/goat/entryway-incoming.patch`.
 - Patch: adds `account migrate --arrival-code/--handoff/--destination-endpoint`
   plus `--skip-preferences` and the test-only `--pause-after-import` (new
   `account_migrate_entryway.go`), and makes `--new-password` optional in
@@ -137,8 +146,10 @@ against our contract.
   activation and then deactivates the source. Blob failures are fatal there. The
   Docker build checks that `goat account migrate` with `--handoff` but without
   `--arrival-code` exits unsuccessfully and reports `--handoff requires --arrival-code`.
-- Status: reusable as a harness only; stock unmodified goat does not support the
-  Entryway surface.
+- Status: the patched binary is an incoming harness only; stock goat does not
+  speak the Entryway incoming contract. The stock outward harness is separate and
+  is not a passing qualification. The default AppView-free profile has a
+  [source preferences blocker](testing.md#public-outward-journey-with-stock-goat).
 
 ### PDS MOOver test client provenance
 
