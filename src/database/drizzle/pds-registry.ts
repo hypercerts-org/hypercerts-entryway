@@ -397,7 +397,8 @@ export function createPdsRegistry(
           revision: result.revision,
         });
       };
-      /** Supplied secrets may not collide with any stored credential. */
+      /** Supplied secrets may not collide with any stored credential, nor revive
+       * an inbound token revoked on any revision of the same host. */
       const assertSuppliedUnique = async (hostId: string) => {
         // The enclosing authority transaction serializes writers across nodes.
         for (const existing of await db.read("pds_host_credentials")) {
@@ -419,7 +420,9 @@ export function createPdsRegistry(
           );
           if (
             (inboundToken !== null &&
-              ((existing.host_id !== hostId &&
+              (((existing.host_id !== hostId ||
+                // A token revoked on any revision of this host stays revoked.
+                existing.inbound_revoked_at !== null) &&
                 equalPdsDigest(
                   existingInbound,
                   pdsInboundDigest(existing.host_id, inboundToken),

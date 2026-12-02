@@ -376,6 +376,50 @@ test("omitted secrets carry the active revision's forward", async (t) => {
   assert.notEqual(carried.inbound_revoked_at, null);
 });
 
+test("a revoked inbound token cannot be supplied again", async (t) => {
+  const { db, seeded } = await modeFixture(t);
+  const { registry, credentials } = seeded;
+  const revoked = credentials.host.inboundToken;
+  await registry.revokeInbound("host", 1);
+  const before = {
+    host: await registry.readHost("host"),
+    credentials: await db.read("pds_host_credentials"),
+    revisions: await db.read("pds_host_revisions"),
+  };
+  await assert.rejects(
+    stage(registry, {}, { inboundToken: revoked, outboundPassword: token() }),
+    /PdsInboundCredentialConflict/,
+  );
+  assert.deepEqual(await registry.readHost("host"), before.host);
+  assert.deepEqual(await db.read("pds_host_credentials"), before.credentials);
+  assert.deepEqual(await db.read("pds_host_revisions"), before.revisions);
+  // Omitting the token still carries the revocation forward.
+  await stage(registry, {}, { outboundPassword: token() }, 1, "carry");
+  assert.equal(await registry.verifyInbound("host", 2, revoked), false);
+});
+
+test("a token revoked on an older, no longer active revision stays revoked", async (t) => {
+  const { seeded } = await modeFixture(t);
+  const { registry, credentials, enrollment } = seeded;
+  const revoked = credentials.host.inboundToken;
+  await registry.revokeInbound("host", 1);
+  const receiptId = await checkedCandidate(seeded);
+  await enrollment.promote("host", promotion(receiptId));
+  assert.equal((await registry.readHost("host")).activeRevision, 2);
+  await assert.rejects(
+    stage(
+      registry,
+      {},
+      { inboundToken: revoked, outboundPassword: token() },
+      2,
+      "revive",
+    ),
+    /PdsInboundCredentialConflict/,
+  );
+  assert.equal((await registry.readHost("host")).revision, 2);
+  assert.equal(await registry.verifyInbound("host", 2, revoked), false);
+});
+
 test("an exact replay returns the staged successor and a changed secret conflicts", async (t) => {
   const { seeded } = await modeFixture(t);
   const { registry } = seeded;
@@ -499,7 +543,14 @@ test("a mode change is refused while blocking work exists and allowed without", 
   await stage(seeded.registry, {}, { inboundToken: token() }, 1, "credential");
   await fixture.db.update(
     "arrivals",
-    { active: 0, did_root: null, cancelled_at: 1 },
+    {
+      active: 0,
+      did_root: null,
+      deactivated_at: 1,
+      bound_at: 2,
+      activation_method: "fixture",
+      completed_at: 3,
+    },
     eq(fixture.db.tables.arrivals.pds_id, "host"),
   );
   const staged = await stage(
@@ -697,7 +748,7 @@ test("a withdrawn candidate can be neither checked nor enrolled", async (t) => {
       callbackCredentialApplied: true,
       restartedBeforeCheck: true,
     }),
-    /Pds/,
+    /PdsEnrollmentConflict/,
   );
   // Staging again supersedes it with the next revision number.
   assert.equal(
