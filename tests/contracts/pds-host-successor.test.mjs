@@ -426,6 +426,62 @@ test("a token revoked on an older, no longer active revision stays revoked", asy
   assert.equal(await registry.verifyInbound("host", 2, revoked), false);
 });
 
+test("revoking a superseded revision revokes its token on the active successor", async (t) => {
+  const { db, seeded } = await modeFixture(t);
+  const { registry, credentials, enrollment } = seeded;
+  const shared = credentials.host.inboundToken;
+  // The successor keeps the same inbound token and rotates only the password.
+  const receiptId = await checkedCandidate(
+    seeded,
+    {},
+    {
+      outboundPassword: token(),
+    },
+  );
+  await enrollment.promote("host", promotion(receiptId));
+  assert.equal((await registry.readHost("host")).activeRevision, 2);
+  assert.equal(await registry.verifyInbound("host", 2, shared), true);
+  assert.deepEqual(await registry.revokeInbound("host", 1), { revoked: true });
+  assert.equal(await registry.verifyInbound("host", 1, shared), false);
+  assert.equal(await registry.verifyInbound("host", 2, shared), false);
+  // Repeating the revocation, from any revision, remains a success.
+  assert.deepEqual(await registry.revokeInbound("host", 2), { revoked: true });
+  // Another host's identical token text is a different digest and unaffected.
+  const rows = await db.read("pds_host_credentials");
+  assert.equal(
+    rows
+      .filter((row) => row.host_id === "host")
+      .every((row) => row.inbound_revoked_at !== null),
+    true,
+  );
+  assert.equal(
+    rows
+      .filter((row) => row.host_id === "other")
+      .every((row) => row.inbound_revoked_at === null),
+    true,
+  );
+});
+
+test("revoking a token leaves a different token on another revision valid", async (t) => {
+  const { seeded } = await modeFixture(t);
+  const { registry, credentials, enrollment } = seeded;
+  const rotated = token();
+  const receiptId = await checkedCandidate(
+    seeded,
+    {},
+    {
+      inboundToken: rotated,
+    },
+  );
+  await enrollment.promote("host", promotion(receiptId));
+  await registry.revokeInbound("host", 1);
+  assert.equal(
+    await registry.verifyInbound("host", 1, credentials.host.inboundToken),
+    false,
+  );
+  assert.equal(await registry.verifyInbound("host", 2, rotated), true);
+});
+
 test("an exact replay returns the staged successor and a changed secret conflicts", async (t) => {
   const { seeded } = await modeFixture(t);
   const { registry } = seeded;
