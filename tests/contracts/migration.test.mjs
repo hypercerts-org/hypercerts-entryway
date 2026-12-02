@@ -29,7 +29,6 @@ async function fixture(
   t,
   {
     interruptCompletion = false,
-    placementFactory,
     drainAfterReserve = false,
     drainAfterProbe = false,
     drainAfterHint = false,
@@ -46,25 +45,26 @@ async function fixture(
   const { privateKey, publicKey } = await generateKeyPair("ES256K", {
     extractable: true,
   });
+  const hosts = [
+    {
+      id: "pds1",
+      did: "did:web:pds1.example",
+      url: "https://pds1.example/",
+      internalUrl: "https://pds1.example/",
+      adminPassword: randomBytes(16).toString("hex"),
+    },
+    {
+      id: "pds2",
+      did: "did:web:pds2.example",
+      url: "https://pds2.example/",
+      internalUrl: "https://pds2.example/",
+      adminPassword: randomBytes(16).toString("hex"),
+    },
+  ];
   const config = {
     issuer: "https://entryway.atmosbox.test",
     jwtJwk: { ...(await exportJWK(privateKey)), alg: "ES256K" },
-    pds: [
-      {
-        id: "pds1",
-        did: "did:web:pds1.example",
-        url: "https://pds1.example/",
-        internalUrl: "https://pds1.example/",
-        adminPassword: randomBytes(16).toString("hex"),
-      },
-      {
-        id: "pds2",
-        did: "did:web:pds2.example",
-        url: "https://pds2.example/",
-        internalUrl: "https://pds2.example/",
-        adminPassword: randomBytes(16).toString("hex"),
-      },
-    ],
+    pds: [],
   };
   const registryVerifier = {
     targets: new Map([
@@ -75,7 +75,7 @@ async function fixture(
   };
   const registryPolicy = (revision) =>
     pdsVerifierPolicy(revision, registryVerifier);
-  const seeded = await seedRegistry(db, config.pds, {
+  const seeded = await seedRegistry(db, hosts, {
     verifier: registryVerifier,
     policy: registryPolicy,
   });
@@ -121,7 +121,7 @@ async function fixture(
     signingKey: sourceKey.did(),
     rotationKeys: [rotation.did()],
     handle: "alice.entryway.atmosbox.test",
-    pds: config.pds[0].url,
+    pds: hosts[0].url,
     signer: rotation,
   });
   let currentOp = genesis.op;
@@ -130,8 +130,8 @@ async function fixture(
     handle: "alice.entryway.atmosbox.test",
     email: "alice@example.com",
     pdsId: "pds1",
-    pdsRevision: 1,
-    pdsUrl: config.pds[0].url,
+    pdsRevision: (await registryClient.readHost("pds1")).activeRevision,
+    pdsUrl: hosts[0].url,
     status: "active",
   };
   await db.set("accounts", row.did, row);
@@ -232,9 +232,7 @@ async function fixture(
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input, init = {}) => {
     const url = new URL(input);
-    const pds = config.pds.find(
-      (p) => new URL(p.internalUrl).host === url.host,
-    );
+    const pds = hosts.find((p) => new URL(p.internalUrl).host === url.host);
     assert.ok(pds, "No request may leave the configured PDS allowlist");
     const node = pds.id === "pds1" ? state.source : state.target;
     const method = url.pathname.split("/").at(-1);
@@ -400,6 +398,7 @@ async function fixture(
     accounts,
     row,
     config,
+    hosts,
     state,
     security,
     rotation,
@@ -446,9 +445,7 @@ async function fixture(
       config,
       accounts,
       security,
-      placement: placementFactory
-        ? placementFactory(db, config)
-        : registeredPlacement(db),
+      placement: registeredPlacement(db),
       registryTransport: (url, options) => fetch(url, options),
       registryVerifier,
       legacy: {},
@@ -769,7 +766,7 @@ test("a matching supplied signed PLC update is accepted and persisted unchanged"
         atproto_pds: {
           type: "AtprotoPersonalDataServer",
           // The registry reserves the non-staged PLC endpoint as the bare origin.
-          endpoint: new URL(f.config.pds[1].url).origin,
+          endpoint: new URL(f.hosts[1].url).origin,
         },
       },
     }),
@@ -783,7 +780,7 @@ test("a matching supplied signed PLC update is accepted and persisted unchanged"
   assert.deepEqual(f.getCurrent(), operation);
   assert.equal(
     operation.services.atproto_pds.endpoint,
-    new URL(f.config.pds[1].url).origin,
+    new URL(f.hosts[1].url).origin,
   );
   assert.notEqual(operation.prev, null);
 });
@@ -953,42 +950,7 @@ test("stale pending managed migration journal cannot create a new operation afte
 });
 
 test("managed migration retains its journal and sends no target request when admission becomes ineligible", async (t) => {
-  let saved;
-  const placementFactory = (_db, config) => ({
-    async resolve(id) {
-      const host = config.pds.find((item) => item.id === id);
-      return host && { ...host, revision: 1 };
-    },
-    async resolveMigration(id) {
-      return config.pds.find((item) => item.id === id);
-    },
-    async resolveAuthenticated(id) {
-      return config.pds.find((item) => item.id === id);
-    },
-    async read() {
-      return saved;
-    },
-    async eligible() {
-      return false;
-    },
-    async preflight() {
-      return "refused";
-    },
-    async reserve(claim, purpose, _intent, steps, hostId) {
-      assert.equal(purpose, "managed-migration");
-      assert.deepEqual(steps, ["managed-migration:v1"]);
-      return (saved = {
-        id: "reservation",
-        operation_id: claim.operationId,
-        host_id: hostId,
-        revision: 1,
-        state: "reserved",
-      });
-    },
-  });
-  const f = await fixture(t, { placementFactory });
-  f.row.pdsRevision = 1;
-  await f.db.set("accounts", f.row.did, f.row);
+  const f = await fixture(t, { drainAfterReserve: true });
   await assert.rejects(
     f.migration.importAccount(f.actor, {
       did: f.row.did,
@@ -1007,60 +969,7 @@ test("managed migration retains its journal and sends no target request when adm
 });
 
 test("managed migration pins target and credentials across a recovered target-create response", async (t) => {
-  let reservation;
-  let admittedCredential;
-  const placementFactory = (db, config) => ({
-    async resolve(id) {
-      const host = config.pds.find((item) => item.id === id);
-      return host && { ...host, revision: 1 };
-    },
-    async resolveMigration(id, revision) {
-      assert.equal(revision, 1);
-      return config.pds.find((item) => item.id === id);
-    },
-    async resolveAuthenticated(id) {
-      return config.pds.find((item) => item.id === id);
-    },
-    async read() {
-      return reservation;
-    },
-    async eligible() {
-      return true;
-    },
-    async preflight() {
-      return "eligible";
-    },
-    async reserve(claim, _purpose, _intent, _steps, hostId) {
-      admittedCredential = config.pds.find(
-        (item) => item.id === hostId,
-      ).adminPassword;
-      return (reservation ??= {
-        id: "reservation",
-        operation_id: claim.operationId,
-        host_id: hostId,
-        revision: 1,
-        state: "reserved",
-      });
-    },
-    async beginTargetRead(claim, _id, input) {
-      return {
-        kind: "dispatched",
-        attempt: await createOperationOwnershipStore(db).beginExternal(
-          claim,
-          input,
-        ),
-      };
-    },
-    async beginFirstDispatch(claim, _id, input) {
-      const attempt = await createOperationOwnershipStore(db).beginExternal(
-        claim,
-        input,
-      );
-      reservation.state = "dispatched";
-      return { kind: "dispatched", attempt };
-    },
-  });
-  const f = await fixture(t, { placementFactory });
+  const f = await fixture(t);
   f.state.failures.set("target-create-after-plc", true);
   await assert.rejects(
     f.migration.importAccount(f.actor, {
@@ -1069,11 +978,15 @@ test("managed migration pins target and credentials across a recovered target-cr
       token: "migration-proof",
     }),
   );
+  const [reservation] = await f.db.read("pds_placement_reservations");
   assert.equal(reservation.state, "dispatched");
   const saved = await f.db.get("migration:operations", `migrate:${f.row.did}`);
   assert.equal(saved.targetPdsId, "pds2");
   assert.equal(saved.sourcePdsRevision, 1);
-  assert.equal(admittedCredential, f.config.pds[1].adminPassword);
+  assert.equal(
+    reservation.revision,
+    (await f.registryClient.readHost("pds2")).activeRevision,
+  );
   await f.recover();
   await f.reopen();
   await f.migration.reconcile();
@@ -1109,9 +1022,9 @@ test("managed migration uses real registry revisions and credentials through rec
       {
         host: {
           hostId: "pds2",
-          serviceDid: f.config.pds[1].did,
-          publicUrl: f.config.pds[1].url,
-          internalUrl: f.config.pds[1].internalUrl,
+          serviceDid: f.hosts[1].did,
+          publicUrl: f.hosts[1].url,
+          internalUrl: f.hosts[1].internalUrl,
           order: 1,
         },
         credentials: {
@@ -1341,11 +1254,11 @@ for (const lifecycle of ["draining", "retired"])
       services: {
         atproto_pds: {
           type: "AtprotoPersonalDataServer",
-          endpoint: f.config.pds[1].url,
+          endpoint: f.hosts[1].url,
         },
       },
     });
-    assert.equal(operation.services.atproto_pds.endpoint, f.config.pds[1].url);
+    assert.equal(operation.services.atproto_pds.endpoint, f.hosts[1].url);
     assert.equal(
       (await f.db.read("custody_history")).filter(
         (event) => event.kind === "signed",
