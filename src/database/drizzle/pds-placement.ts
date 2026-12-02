@@ -190,6 +190,57 @@ export function createPdsPlacement(
         return this.resolveAssociated(hostId, version);
       });
     },
+    /**
+     * Settled account facts follow the host: a row saved under any evidenced
+     * revision of a live associated host resolves to the host's active
+     * revision. Saved work never uses this; it stays pinned (resolveMigration,
+     * resolveAuthenticated).
+     */
+    async resolveCurrent(hostId: string, savedRevision: number) {
+      return db.transact(async () => {
+        const host = await registry.readHost(hostId);
+        if (
+          !host ||
+          host.association !== "associated" ||
+          host.lifecycle === "retired" ||
+          host.activeRevision === null ||
+          !Number.isSafeInteger(savedRevision) ||
+          savedRevision < 1 ||
+          savedRevision > host.activeRevision
+        )
+          return undefined;
+        const [saved] = await db.read("pds_host_enrollment_events", {
+          where: and(
+            eq(db.tables.pds_host_enrollment_events.host_id, hostId),
+            eq(db.tables.pds_host_enrollment_events.revision, savedRevision),
+            or(
+              eq(db.tables.pds_host_enrollment_events.kind, "associate"),
+              eq(db.tables.pds_host_enrollment_events.kind, "promote"),
+            ),
+          ),
+          limit: 1,
+        });
+        if (!saved) return undefined;
+        return this.resolveAssociated(hostId, host.activeRevision);
+      });
+    },
+    /** resolveCurrent plus the full pinned authorization of the active revision. */
+    async resolveAuthenticatedCurrent(
+      hostId: string,
+      savedRevision: number,
+      actualPolicy: (revision: PdsHostRevision) => string | undefined,
+    ) {
+      return db.transact(async () => {
+        const current = await this.resolveCurrent(hostId, savedRevision);
+        if (!current) return undefined;
+        return this.resolveAuthenticated(
+          hostId,
+          current.revision,
+          actualPolicy,
+        );
+      });
+    },
+    /** The serving revision of each live associated host. */
     async associatedResources() {
       return db.transact(async () => {
         const result: {
@@ -201,33 +252,29 @@ export function createPdsPlacement(
           protectedResource: string;
         }[] = [];
         for (const host of await registry.listHosts()) {
-          if (host.association !== "associated" || host.lifecycle === "retired")
+          if (
+            host.association !== "associated" ||
+            host.lifecycle === "retired" ||
+            host.activeRevision === null
+          )
             continue;
-          const events = await db.read("pds_host_enrollment_events", {
-            where: and(
-              eq(db.tables.pds_host_enrollment_events.host_id, host.hostId),
-              eq(db.tables.pds_host_enrollment_events.kind, "associate"),
+          const resource = await this.resolveAssociated(
+            host.hostId,
+            host.activeRevision,
+          );
+          if (!resource) continue;
+          const revision = await registry.readHostRevision(
+            host.hostId,
+            host.activeRevision,
+          );
+          if (!revision) throw new Error("PdsHostRevisionConflict");
+          result.push({
+            ...resource,
+            protectedResource: registryProtectedResource(
+              revision.publicUrl,
+              revision.stagedIncomingMigration,
             ),
           });
-          for (const version of [
-            ...new Set(events.map((event) => event.revision)),
-          ].sort((a, b) => a - b)) {
-            const resource = await this.resolveAssociated(host.hostId, version);
-            if (resource) {
-              const revision = await registry.readHostRevision(
-                host.hostId,
-                version,
-              );
-              if (!revision) throw new Error("PdsHostRevisionConflict");
-              result.push({
-                ...resource,
-                protectedResource: registryProtectedResource(
-                  revision.publicUrl,
-                  revision.stagedIncomingMigration,
-                ),
-              });
-            }
-          }
         }
         return result;
       });

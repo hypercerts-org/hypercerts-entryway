@@ -108,7 +108,8 @@ export async function createAccounts({
     resourceFor: async (row) => {
       if (!Number.isSafeInteger(row.pdsRevision) || row.pdsRevision < 1)
         return undefined;
-      const resource = await placement.resolveLiveAssociated(
+      // A settled account follows its host's active revision.
+      const resource = await placement.resolveCurrent(
         row.pdsId,
         row.pdsRevision,
       );

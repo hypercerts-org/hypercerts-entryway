@@ -34,6 +34,8 @@ interface Account {
 interface Pds {
   internalUrl: string;
   url: string;
+  /** The host revision serving the account, which may be newer than the saved one. */
+  revision: number;
 }
 interface Context {
   db: AuthorityDatabase;
@@ -353,7 +355,7 @@ export function createPlcOperations({
           {
             ...pds,
             id: (existing as Account & { pdsId: string }).pdsId,
-            revision: existing.pdsRevision,
+            revision: pds.revision,
           },
         ),
       },

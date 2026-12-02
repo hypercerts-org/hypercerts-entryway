@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import { eq } from "drizzle-orm";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
@@ -1266,5 +1267,239 @@ test("a promoted revision is reauthorized on the promotion as its base, includin
   assert.deepEqual(
     (await lifecycle.candidates()).map((candidate) => candidate.hostId),
     ["host", "other"],
+  );
+});
+
+const policyOf = (seeded) => (revision) => seeded.policyFor(revision);
+
+test("a settled account on the old revision resolves and authorizes on the promoted one", async (t) => {
+  const { seeded } = await modeFixture(t);
+  const { enrollment, credentials } = seeded;
+  const placement = seeded.placement();
+  const outbound = token();
+  const receiptId = await checkedCandidate(
+    seeded,
+    {},
+    { outboundPassword: outbound },
+  );
+  // The candidate has no evidence and is not served.
+  assert.equal(await placement.resolveCurrent("host", 2), undefined);
+  await enrollment.promote("host", promotion(receiptId));
+  for (const saved of [1, 2]) {
+    const current = await placement.resolveCurrent("host", saved);
+    assert.equal(current.revision, 2);
+    assert.equal(current.did, "did:web:host.example");
+    const authorized = await placement.resolveAuthenticatedCurrent(
+      "host",
+      saved,
+      policyOf(seeded),
+    );
+    assert.equal(authorized.revision, 2);
+    assert.equal(authorized.did, "did:web:host.example");
+  }
+  // Admin calls use the serving revision's credential, not the saved one's.
+  assert.equal(
+    (await placement.resolveMigration("host", 2)).adminPassword,
+    outbound,
+  );
+  assert.equal(
+    (await placement.resolveMigration("host", 1)).adminPassword,
+    credentials.host.adminPassword,
+  );
+  // Saved work stays pinned: the old revision no longer authorizes (B4).
+  assert.equal(
+    await placement.resolveAuthenticated("host", 1, policyOf(seeded)),
+    undefined,
+  );
+  assert.equal(
+    (await placement.resolveAuthenticated("host", 2, policyOf(seeded)))
+      .revision,
+    2,
+  );
+});
+
+test("account resolution refuses revisions without evidence, newer ones, other hosts and retired hosts", async (t) => {
+  const { db, seeded } = await modeFixture(t);
+  const { enrollment } = seeded;
+  const placement = seeded.placement();
+  // Revision 2 is superseded before it is ever served.
+  await stage(seeded.registry, {}, { inboundToken: token() }, 1, "skipped");
+  const receiptId = await checkedCandidate(
+    seeded,
+    {},
+    { inboundToken: token() },
+    2,
+    "served",
+  );
+  await enrollment.promote("host", promotion(receiptId, { revision: 3 }));
+  assert.equal((await placement.resolveCurrent("host", 1)).revision, 3);
+  assert.equal((await placement.resolveCurrent("host", 3)).revision, 3);
+  for (const saved of [0, 2, 4, 1.5, Number.NaN])
+    assert.equal(await placement.resolveCurrent("host", saved), undefined);
+  assert.equal(
+    await placement.resolveAuthenticatedCurrent("host", 2, policyOf(seeded)),
+    undefined,
+  );
+  assert.equal(
+    await placement.resolveAuthenticatedCurrent("host", 4, policyOf(seeded)),
+    undefined,
+  );
+  // Another host's revision never satisfies this host's lineage.
+  assert.equal(
+    (await placement.resolveCurrent("other", 1)).did,
+    "did:web:other.example",
+  );
+  assert.equal(await placement.resolveCurrent("other", 3), undefined);
+  assert.equal(await placement.resolveCurrent("missing", 1), undefined);
+  // The authenticated form still needs the matching policy.
+  assert.equal(
+    await placement.resolveAuthenticatedCurrent(
+      "host",
+      1,
+      () => "other-policy",
+    ),
+    undefined,
+  );
+  await db.update(
+    "pds_hosts",
+    { lifecycle: "retired" },
+    eq(db.tables.pds_hosts.id, "host"),
+  );
+  assert.equal(await placement.resolveCurrent("host", 1), undefined);
+  assert.equal(
+    await placement.resolveAuthenticatedCurrent("host", 1, policyOf(seeded)),
+    undefined,
+  );
+});
+
+test("associated resources list the serving revision only and follow a mode change of a path URL", async (t) => {
+  const pathHost = {
+    id: "host",
+    did: "did:web:host.example",
+    url: "https://host.example/pds",
+    internalUrl: "https://internal.host.example",
+  };
+  const directory = mkdtempSync(join(tmpdir(), "entryway-resources-"));
+  const db = await openDatabase(
+    await testDatabaseConfiguration(join(directory, "authority.sqlite")),
+  );
+  t.after(async () => {
+    await db.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const seeded = await seedRegistry(db, [pathHost, hosts[1]]);
+  const placement = seeded.placement();
+  const advertised = async () =>
+    (await placement.associatedResources()).map((resource) => [
+      resource.id,
+      resource.revision,
+      resource.protectedResource,
+    ]);
+  assert.deepEqual(await advertised(), [
+    ["host", 1, "https://host.example"],
+    ["other", 1, "https://other.example"],
+  ]);
+  const candidate = await seeded.registry.stageHostWithCredentials(
+    {
+      host: {
+        hostId: "host",
+        serviceDid: pathHost.did,
+        publicUrl: pathHost.url,
+        internalUrl: pathHost.internalUrl,
+        order: 0,
+        stagedIncomingMigration: true,
+      },
+      credentials: {},
+    },
+    1,
+    "mode",
+  );
+  // A candidate is not advertised.
+  assert.equal((await advertised())[0][1], 1);
+  const { attemptId } = await seeded.checks.begin("host", candidate.revision);
+  await seeded.checks.complete(
+    "host",
+    candidate.revision,
+    attemptId,
+    passingRegistryObservation,
+  );
+  await seeded.enrollment.promote(
+    "host",
+    promotion(attemptId, { modeDeclared: true }),
+  );
+  assert.deepEqual(await advertised(), [
+    ["host", 2, "https://host.example/pds"],
+    ["other", 1, "https://other.example"],
+  ]);
+  // The audience is the frozen service DID of both revisions.
+  assert.equal((await placement.resolveCurrent("host", 1)).did, pathHost.did);
+});
+
+test("each composition root resolves settled accounts with the host and saved work with its pin", async (t) => {
+  const { db, seeded } = await modeFixture(t);
+  const placement = seeded.placement();
+  const receiptId = await checkedCandidate(seeded);
+  await seeded.enrollment.promote("host", promotion(receiptId));
+  const calls = [];
+  const recording = new Proxy(placement, {
+    get(target, name) {
+      const value = target[name];
+      return typeof value === "function"
+        ? (...args) => {
+            calls.push(name);
+            return value.apply(target, args);
+          }
+        : value;
+    },
+  });
+  const { createAccounts } =
+    await import("../../dist/src/compose-accounts.mjs");
+  const { Secp256k1Keypair } = await import("@atproto/crypto");
+  const signer = await Secp256k1Keypair.create({ exportable: true });
+  const offline = await Secp256k1Keypair.create();
+  const accounts = await createAccounts({
+    db,
+    placement: recording,
+    registryVerifier: seeded.verifier,
+    config: {
+      plcRecoveryKeyDid: offline.did(),
+      plcRotationKeyHex: Buffer.from(await signer.export()).toString("hex"),
+      plcUrl: "https://plc.example",
+      handleDomains: [".example"],
+    },
+  });
+  const row = {
+    pdsId: "host",
+    pdsRevision: 1,
+    pdsUrl: "https://host.example/",
+  };
+  calls.length = 0;
+  assert.equal((await accounts.resourceFor(row)).revision, 2);
+  assert.deepEqual(calls, ["resolveCurrent"]);
+  calls.length = 0;
+  assert.equal((await accounts.pdsFor(row)).revision, 2);
+  assert.deepEqual(calls, ["resolveAuthenticatedCurrent"]);
+  // Saved work keeps the pinned resolvers; the root text is the contract.
+  const source = (path) =>
+    readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
+  for (const path of [
+    "src/compose-incoming-arrival.mjs",
+    "src/features/pds-migration/move-between-pds.mjs",
+  ])
+    assert.doesNotMatch(
+      source(path),
+      /resolve(Current|AuthenticatedCurrent|LiveAssociated)\b/,
+    );
+  assert.match(
+    source("src/compose-incoming-arrival.mjs"),
+    /placement\.resolveMigration\(/,
+  );
+  assert.match(
+    source("src/pds/registry-policy.mjs"),
+    /placement\.resolveAuthenticated\(/,
+  );
+  assert.doesNotMatch(
+    source("src/pds/registry-policy.mjs"),
+    /resolveAuthenticatedCurrent/,
   );
 });

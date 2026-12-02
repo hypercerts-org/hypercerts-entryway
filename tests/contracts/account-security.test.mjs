@@ -128,7 +128,7 @@ async function fixture(t, { initialLogin = true, independent = false } = {}) {
       );
     },
     async resourceFor(row) {
-      const resource = await placement.resolveLiveAssociated(
+      const resource = await placement.resolveCurrent(
         row.pdsId,
         row.pdsRevision,
       );

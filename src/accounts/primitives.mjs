@@ -47,7 +47,8 @@ export function createAccountPrimitives({
         "AccountUnavailable",
         "The saved data server is unavailable",
       );
-    const pds = await placement.resolveAuthenticated(
+    // A settled account follows its host's active revision.
+    const pds = await placement.resolveAuthenticatedCurrent(
       row.pdsId,
       row.pdsRevision,
       (revision) => pdsVerifierPolicy(revision, registryVerifier),
@@ -62,10 +63,7 @@ export function createAccountPrimitives({
   };
   const admin = async (row, nsid, body, { previousHandle } = {}) => {
     const p = await pdsFor(row);
-    const credentials = await placement.resolveMigration(
-      row.pdsId,
-      row.pdsRevision,
-    );
+    const credentials = await placement.resolveMigration(row.pdsId, p.revision);
     if (
       !p ||
       !credentials ||

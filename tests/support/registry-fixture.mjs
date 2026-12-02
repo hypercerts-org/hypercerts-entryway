@@ -418,10 +418,7 @@ export function restoreRegistryWorkerContext(db, context) {
  * by this projection. Callers remain responsible for their account rows. */
 export function registryAccountResources(placement) {
   const resourceFor = async (row) => {
-    const resource = await placement.resolveLiveAssociated(
-      row.pdsId,
-      row.pdsRevision,
-    );
+    const resource = await placement.resolveCurrent(row.pdsId, row.pdsRevision);
     return resource?.url === row.pdsUrl ? resource : undefined;
   };
   return {
