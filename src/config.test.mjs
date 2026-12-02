@@ -188,7 +188,7 @@ test("startup rejects obsolete static hosts and invalid administrator passwords"
   for (const adminPassword of [undefined, "", "  ", "\ud800"]) {
     writeFileSync(path, JSON.stringify({ adminPassword }));
     await assert.rejects(loadConfig(), {
-      code: "InvalidAuthorityModeConfiguration",
+      code: "InvalidAdministratorConfiguration",
     });
   }
 });

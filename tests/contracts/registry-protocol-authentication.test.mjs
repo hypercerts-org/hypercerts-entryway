@@ -184,8 +184,8 @@ test("admin Basic credentials accept only the global password", async () => {
     });
   }
   for (const value of [
-    basic("host-fixturE"),
-    basic("host-fixture", "Bearer"),
+    basic("global-fixturE"),
+    basic("global-fixture", "Bearer"),
     undefined,
   ]) {
     await assert.rejects(admin(req(value), "a"), {

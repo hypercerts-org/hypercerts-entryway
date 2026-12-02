@@ -20,7 +20,7 @@ export async function loadConfig() {
     !config.adminPassword.isWellFormed()
   ) {
     const error = new Error("Invalid administrator password configuration");
-    error.code = "InvalidAuthorityModeConfiguration";
+    error.code = "InvalidAdministratorConfiguration";
     throw error;
   }
   if (process.env.BROWSER_CLIENT_METADATA_URL) {
