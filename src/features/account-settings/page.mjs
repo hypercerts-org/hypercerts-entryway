@@ -214,7 +214,8 @@ export function mountAccountSettingsPage({
           csrf,
           accountContext,
           migrationState,
-          destinations: await accounts.placement.choices(),
+          // Only the migration panel lists destinations; it requires the registry.
+          destinations: migration ? await accounts.placement.choices() : [],
           registry: true,
           migrationRecovery:
             migrationState && migrationState.phase !== "complete"
