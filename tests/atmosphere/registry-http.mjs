@@ -3,7 +3,7 @@ const sandboxOrigin = "https://entryway.atmosbox.test";
 const routes = [
   [
     "GET",
-    /^\/(?:_health|_readyz|admin\/pds-registry\/(?:status|phase)|admin\/pds-registry\/hosts\/(?:pds-monitor(?:\/policy)?|pds-serving|qualified-[a-f0-9]{16}))$/,
+    /^\/(?:_health|_readyz|admin\/pds-registry\/(?:status|phase)|admin\/pds-registry\/hosts\/(?:pds-monitor(?:\/policy)?|pds-serving|checked-[a-f0-9]{16}))$/,
   ],
   [
     "GET",
@@ -15,7 +15,7 @@ const routes = [
   ],
   [
     "POST",
-    /^\/admin\/pds-registry\/hosts\/(?:pds-monitor\/(?:check|policy|attest|associate|callback\/revoke)|pds-second\/(?:check|attest|associate|lifecycle)|pds-serving\/(?:check|attest|associate|lifecycle)|qualified-[a-f0-9]{16}\/callback\/revoke)$/,
+    /^\/admin\/pds-registry\/hosts\/(?:pds-monitor\/(?:check|policy|attest|associate|callback\/revoke)|pds-second\/(?:check|attest|associate|lifecycle)|pds-serving\/(?:check|attest|associate|lifecycle)|checked-[a-f0-9]{16}\/callback\/revoke)$/,
   ],
 ];
 

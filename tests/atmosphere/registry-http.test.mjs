@@ -61,7 +61,7 @@ test("registry fixture requests require the controller origin and exact route an
   }
 });
 
-test("registry fixture allows exact credential-bearing operator, qualification and serving requests", async () => {
+test("registry fixture allows exact credential-bearing operator, stock-check and serving requests", async () => {
   const originalFetch = globalThis.fetch;
   const requests = [];
   globalThis.fetch = async (url, options) => {
@@ -80,7 +80,7 @@ test("registry fixture allows exact credential-bearing operator, qualification a
       "/admin/pds-registry/hosts",
       "/ADMIN/PDS-REGISTRY/HOSTS",
       "/AdMiN/PdS-ReGiStRy/HoStS",
-      "/admin/pds-registry/hosts/qualified-0123456789abcdef/callback/revoke",
+      "/admin/pds-registry/hosts/checked-0123456789abcdef/callback/revoke",
       "/admin/pds-registry/activate",
       "/admin/pds-registry/hosts/pds-serving/check",
     ]) {
@@ -98,7 +98,7 @@ test("registry fixture allows exact credential-bearing operator, qualification a
     }
     await registryRequest(
       origin,
-      "/admin/pds-registry/hosts/qualified-0123456789abcdef",
+      "/admin/pds-registry/hosts/checked-0123456789abcdef",
       { headers },
       origin,
     );
@@ -107,7 +107,7 @@ test("registry fixture allows exact credential-bearing operator, qualification a
       () =>
         registryRequest(
           origin,
-          "/admin/pds-registry/hosts/qualified-0123456789abcdeg",
+          "/admin/pds-registry/hosts/checked-0123456789abcdeg",
           {},
           origin,
         ),

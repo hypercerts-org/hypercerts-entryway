@@ -14,7 +14,7 @@ const alternate = JSON.parse(
   await readFile("/config/outbound-pds1.json", "utf8"),
 );
 const pds = alternate.pds.find((host) => host.id === "pds1");
-const directory = await mkdtemp(join(tmpdir(), "entryway-qualification-"));
+const directory = await mkdtemp(join(tmpdir(), "entryway-stock-check-"));
 try {
   const authFile = join(directory, "auth"),
     requestFile = join(directory, "request");
@@ -41,7 +41,7 @@ try {
     jwtPublicKeyHex: config.jwtPublicHex,
     plcRotationKeyDid: config.plcRotationKeyDid,
   });
-  const good = `qualified-${randomBytes(8).toString("hex")}`;
+  const good = `checked-${randomBytes(8).toString("hex")}`;
   const inboundToken = pds.callbackToken;
   async function stage(serviceDid, outboundPassword, expectedRevision) {
     const body = {
