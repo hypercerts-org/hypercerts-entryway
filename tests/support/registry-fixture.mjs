@@ -119,7 +119,8 @@ const fixtureTrust = {
  *           stagedIncomingMigration? }]. `adminPassword` becomes the host's
  * outbound credential so fixtures can assert the sent Basic authorization.
  *
- * options: enable (health samples + lifecycle enable, default true),
+ * options: trust (public manifest trust; defaults to synthetic fixture trust),
+ * enable (health samples + lifecycle enable, default true),
  * activate (authority phase to registry-serving, default true), verifier
  * ({ targets, ca }; defaults to the host origins dialled at 127.0.0.1 with a
  * fixture CA), policy ((revision) => fingerprint override).
@@ -131,6 +132,7 @@ const fixtureTrust = {
  */
 export async function seedRegistry(db, hosts, options = {}) {
   const {
+    trust = fixtureTrust,
     enable = true,
     activate = true,
     verifier = {
@@ -155,15 +157,15 @@ export async function seedRegistry(db, hosts, options = {}) {
   });
   const policyFor =
     policy ?? ((revision) => pdsVerifierPolicy(revision, verifier));
-  const registry = createPdsRegistry(db, keyring, () => fixtureTrust);
-  const checks = createPdsOutboundCheckStore(db, () => fixtureTrust, policyFor);
+  const registry = createPdsRegistry(db, keyring, () => trust);
+  const checks = createPdsOutboundCheckStore(db, () => trust, policyFor);
   const enrollment = createPdsEnrollment(db, registry, checks);
   const health = createPdsHealthStore(db);
   const lifecycle = createPdsLifecycle(
     db,
     registry,
     health,
-    () => fixtureTrust,
+    () => trust,
     policyFor,
   );
   const phase = createAuthorityPhase(db, lifecycle, async () => {});
@@ -251,7 +253,7 @@ export async function seedRegistry(db, hosts, options = {}) {
     }
   return {
     keyring,
-    trust: fixtureTrust,
+    trust,
     verifier,
     policyFor,
     registry,
@@ -262,7 +264,7 @@ export async function seedRegistry(db, hosts, options = {}) {
     phase,
     credentials,
     placement: (connection = db) =>
-      createPdsPlacement(connection, () => fixtureTrust, policyFor, keyring),
+      createPdsPlacement(connection, () => trust, policyFor, keyring),
   };
 }
 

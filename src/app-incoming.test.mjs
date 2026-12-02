@@ -5,7 +5,11 @@ import http from "node:http";
 import test from "node:test";
 import { SignJWT, importJWK } from "jose";
 import { Secp256k1Keypair } from "@atproto/crypto";
-import { openTestDatabase } from "../tests/support/database-fixture.mjs";
+import { testDatabaseConfiguration } from "../tests/support/database-fixture.mjs";
+import { openDatabase } from "../dist/src/database/connection.js";
+import { seedRegistry } from "../tests/support/registry-fixture.mjs";
+import { createRegistryBootstrap } from "../dist/src/compose-registry-bootstrap.mjs";
+import { pdsPublicTrust } from "../dist/src/features/pds-registry/trust.mjs";
 import { createLifecycle } from "../dist/src/http/lifecycle.js";
 import { createApp } from "../dist/src/app.mjs";
 import { createMailFeature } from "../dist/src/mail/create-mail.js";
@@ -26,41 +30,61 @@ async function application(t, authorityState) {
   };
   const pds = (id) => ({
     id,
-    url: `https://${id}.example.test`,
-    internalUrl: `http://${id}:3000`,
+    url: `https://${id}.example.test/`,
+    internalUrl: `https://${id}.example.test/`,
     did: `did:web:${id}.example.test`,
     adminPassword: randomBytes(16).toString("hex"),
   });
+  const hosts = [pds("pds1"), pds("pds2")];
   const config = {
+    authorityMode: "registry-bootstrap",
     issuer,
     serviceDid: "did:web:entryway.example.test",
     clientUrl: "https://client.example.test",
     handleDomains: [".example.test"],
     plcUrl: "http://plc.invalid:2582",
     jwtJwk,
+    jwtPublicHex: `04${Buffer.from(jwtJwk.x, "base64url").toString("hex")}${Buffer.from(jwtJwk.y, "base64url").toString("hex")}`,
     plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
     plcRotationKeyDid: rotation.did(),
     plcRecoveryKeyDid: offline.did(),
     dpopSecret: randomBytes(32).toString("hex"),
     betterAuthSecret: randomBytes(32).toString("hex"),
     adminPassword: randomBytes(16).toString("hex"),
-    pds: [pds("pds1"), pds("pds2")],
+    pds: [],
+    mail: { host: "mail.invalid", port: 25 },
+    pdsHealth: { intervalMs: 30000, timeoutMs: 3000 },
   };
-  const db = await openTestDatabase(":memory:");
+  const db = await openDatabase(
+    await testDatabaseConfiguration(),
+    "registry-bootstrap",
+  );
   t.after(() => db.close());
+  const seeded = await seedRegistry(db, hosts, {
+    trust: pdsPublicTrust(config),
+  });
   const mail = createMailFeature({
     outbox: createMailOutbox(db),
     transport: { send: async () => {} },
   });
-  const lifecycle = authorityState
-    ? createLifecycle({
-        probe: async (timeout) =>
-          authorityState.available && (await db.probe(timeout)),
-        configuration: { probeTimeoutMs: 100, shutdownTimeoutMs: 1000 },
-      })
-    : undefined;
-  lifecycle?.initialize();
+  const lifecycle = createLifecycle({
+    probe: async (timeout) =>
+      (!authorityState || authorityState.available) &&
+      (await db.probe(timeout)),
+    configuration: { probeTimeoutMs: 100, shutdownTimeoutMs: 1000 },
+  });
+  lifecycle.initialize();
+  const runtime = createRegistryBootstrap({
+    config,
+    db,
+    lifecycle,
+    registryKeyring: seeded.keyring,
+    registryTargets: seeded.verifier,
+  });
   const { app } = await createApp({
+    registryKeyring: seeded.keyring,
+    registryTargets: seeded.verifier,
+    registryRuntime: runtime,
     config,
     db,
     mail,
@@ -120,7 +144,7 @@ async function application(t, authorityState) {
       .setIssuedAt(issuedAt)
       .setExpirationTime(issuedAt + (typ === "at+jwt" ? 300 : 3600))
       .sign(await importJWK(jwtJwk, "ES256K"));
-  return { call, config, sign, db };
+  return { call, config, hosts, sign, db };
 }
 
 test("through the real application, requests without an incoming selector keep the ordinary routes", async (t) => {
@@ -189,10 +213,10 @@ test("through the real application, the browser surfaces are registered and gate
 });
 
 test("through the real application, a genuine but untracked expired or revoked credential gets the ordinary route's answer", async (t) => {
-  const { call, config, sign } = await application(t);
+  const { call, config, hosts, sign } = await application(t);
   const stale = Math.floor(Date.now() / 1000) - 3600;
   const access = {
-    aud: config.pds[0].did,
+    aud: hosts[0].did,
   };
   const refresh = { aud: config.serviceDid, scope: "com.atproto.refresh" };
   const ordinary = {};
