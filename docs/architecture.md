@@ -48,7 +48,7 @@ public ATProto/OAuth discovery, endpoint compliance or account migration between
 hosts through the standard protocol. Earlier shared-discovery/router proposals
 are superseded historical context, not deferred implementation requirements.
 
-This is the target responsibility map. Fleet administration and public-protocol migration remain incomplete.
+This is the target responsibility map. Fleet registration, placement, drain, retirement guards, successor revisions and credential rotation are implemented; reference reconciliation (TECH-689), whole-PDS conversion and public-protocol migration acceptance remain incomplete.
 The account page is part of Entryway. Better Auth and the provider run inside each
 application instance; feature boundaries do not prescribe separately deployed services.
 PDS instances own repository data and private repository signing keys, distinct
@@ -110,18 +110,19 @@ Arrows describe interactions, not direct permission to read another component's 
 Each application instance contains the same vertical features. Each feature owns the operation that a
 user performs, its HTTP/XRPC handlers, feature-specific page and tests.
 
-| Feature              | Owns                                                                  |
-| -------------------- | --------------------------------------------------------------------- |
-| email-login          | Email proof, login flow and browser-session ending                    |
-| account-registration | Reservation/provisioning, signup proof, invitations and signup page   |
-| account-settings     | Email/backup/password changes, status and account summary             |
-| account-deletion     | Deletion proof and durable PDS deletion completion                    |
-| handle-change        | Hosted-handle validation, PLC publication and PDS callback            |
-| account-recovery     | Backup proof and replacement email recovery                           |
-| oauth-authorization  | Provider configuration, authorization/consent and scope references    |
-| connected-apps       | Grants, device memberships, browser sessions and app passwords        |
-| pds-migration        | Existing-account movement and its proof/progress                      |
-| external-migration   | Typed import journal/state machine and synthetic import orchestration |
+| Feature              | Owns                                                                                             |
+| -------------------- | ------------------------------------------------------------------------------------------------ |
+| email-login          | Email proof, login flow and browser-session ending                                               |
+| account-registration | Reservation/provisioning, signup proof, invitations and signup page                              |
+| account-settings     | Email/backup/password changes, status and account summary                                        |
+| account-deletion     | Deletion proof and durable PDS deletion completion                                               |
+| handle-change        | Hosted-handle validation, PLC publication and PDS callback                                       |
+| account-recovery     | Backup proof and replacement email recovery                                                      |
+| oauth-authorization  | Provider configuration, authorization/consent and scope references                               |
+| connected-apps       | Grants, device memberships, browser sessions and app passwords                                   |
+| pds-migration        | Existing-account movement and its proof/progress                                                 |
+| pds-registry         | Operator registry routes: staging, checks, association, lifecycle, successor revisions, rotation |
+| external-migration   | Typed import journal/state machine and synthetic import orchestration                            |
 
 A feature does not import another feature. Short root compose modules wire explicit
 operations together. Shared accounts code owns common facts, validation and proof
@@ -548,9 +549,17 @@ the attestation does not grant inbound authority. Whole-PDS conversion additiona
 needs its [account and custody import](data-custody.md#5-migration-and-whole-pds-joining);
 it does not waive this gate or permit early effective association.
 
-### Target registry lifecycle
+An associated host changes only by a successor revision: stage-successor, apply on
+the PDS, the stock check, then promote. A mode change of `stagedIncomingMigration`
+rests on the operator's declaration (`modeDeclared`); Entryway re-runs the stock check
+and performs no test write. The PDS is run by the Entryway operator or by an
+independent trusted operator; the global administrator runs every registry command
+and there is no narrower credential tier. Procedures and limits are in the
+[database guide](database.md#changing-an-associated-host).
 
-The proposed registry lifecycle is operator controlled:
+### Registry lifecycle
+
+The registry lifecycle is operator controlled:
 
 ```mermaid
 %%{init: {"theme":"base","themeVariables":{"primaryTextColor":"#172B4D","lineColor":"#45556C","edgeLabelBackground":"#FFFFFF","fontFamily":"Arial"}}}%%
@@ -558,7 +567,7 @@ flowchart LR
   configured["PDS configured<br/>Supplied settings applied and restarted"]
   registered["Associated after verification<br/>Not yet eligible for placement"]
   enabled["Enabled<br/>Accept new placements"]
-  draining["Draining<br/>Move existing accounts"]
+  draining["Draining<br/>No new placements; accounts stay"]
   retired["Retired<br/>Retain required history"]
   configured -->|"Verify outbound identity and attest configuration"| registered
   registered -->|"Operator enables healthy host"| enabled
@@ -578,7 +587,18 @@ flowchart LR
 Health is a separate observation from lifecycle state.
 An unhealthy enabled PDS must not receive new placements.
 A planned drain assumes a readable source. Disaster recovery requires a separate restore procedure.
-Removing a configuration entry is not retirement.
+An associated host in any lifecycle except retired accepts a successor revision;
+promotion keeps its lifecycle and association.
+Hosts leave service only by retirement; there is no host configuration file to edit.
+
+Placement and operator override: selection is deterministic, by configured order
+then host id, among enabled, healthy, trusted hosts. A signup may name a host (the
+signup form's `pdsId`, or `pdsId` in XRPC `createAccount`); an ineligible requested
+host is refused with `PdsLifecycleIneligible`, never redirected. `pdsId` is a
+user-supplied field accepted for any eligible host; app-to-host mapping is later work.
+No drain is needed for a restart, upgrade or mode change; a mode change is refused
+while the host has unfinished work (see the
+[database guide](database.md#changing-an-associated-host)).
 
 ## 7. Current baseline and delivery gaps
 
@@ -589,13 +609,13 @@ Keep shared contracts narrow while features own their operation bodies.
 Still required: joining-PDS association import, full ePDS production
 consent/freshness parity, complete XRPC adapters,
 production email delivery,
-operator onboarding and fleet lifecycle, implementation of the approved custody
+implementation of the approved custody
 model and public-protocol migration. The [Drizzle database boundary](database.md) provides asynchronous authority
 transactions. [Shared operation ownership](shared-operations.md) implements durable
 account/PDS admission, execution fences, operator-verified uncertain-write recovery,
 mail attempts and authentication ordering. [Deployment lifecycle](deployment-profiles.md)
-provides readiness/draining and three profile controllers. Fleet placement and
-complete production qualification remain separate work. The
+provides readiness/draining and three profile controllers. Reference reconciliation
+(TECH-689), conversion and complete production qualification remain separate work. The
 [implementation assessment](implementation-assessment.md#known-limits) records
 remaining limits, including moderation and the credential-lifetime defect.
 The typed external workflow is invoked by the synthetic harness; managed account moves live in pds-migration.
@@ -638,8 +658,8 @@ data-integrity and recovery requirements.
 ## Open design decisions
 
 The onboarding order and isolated-deployment model are settled above. Remaining
-work covers registry implementation, operational key management, conversion and
-recovery qualification, and operator runbooks. Delivery details are maintained in
+work covers conversion and recovery qualification and reference reconciliation
+(TECH-689). Delivery details are maintained in
 the [Linear project](https://linear.app/hypercerts/project/epds-entryway-888a35a63fe4) and [project document](https://linear.app/hypercerts/document/m1-acceptance-matrices-epds-parity-protocol-and-migration-196f21e01e71).
 There is no deferred inter-Entryway discovery-router requirement. These decisions
 do not authorize reference PDS changes. See [implementation assessment](implementation-assessment.md) for source-grounded
