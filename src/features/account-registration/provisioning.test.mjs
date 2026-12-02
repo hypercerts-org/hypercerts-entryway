@@ -9,7 +9,11 @@ import { cidForCbor } from "@atproto/common";
 import { createCustodyInventoryStorage } from "../../../dist/src/database/drizzle/migration-custody.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fixture, alice } from "../../../tests/support/account-fixture.mjs";
+import {
+  fixture,
+  alice,
+  insertPlacedAccount,
+} from "../../../tests/support/account-fixture.mjs";
 import { createAccountAccess } from "../../../dist/src/accounts/account-access.mjs";
 import {
   failureTrigger,
@@ -60,7 +64,7 @@ test("verified registration activates and binds the original browser user", asyn
 test("registration rereads an account whose arrival activation completes during the pending check", async (t) => {
   const f = await fixture(t);
   const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
-  await f.accounts.storage.insertAccount({
+  await insertPlacedAccount(f, {
     ...alice,
     did,
     emailVerified: true,
@@ -105,7 +109,7 @@ test("registration cannot acquire an already active unbound row by verified emai
     emailVerified: true,
     status: "active",
   };
-  await f.accounts.storage.insertAccount(unbound);
+  await insertPlacedAccount(f, unbound);
   const callsBeforeAttempt = f.calls.length;
   const userId = "unrelated-registration-owner";
   await verifiedUser(f.db, userId, alice.email);
@@ -234,7 +238,7 @@ test("registration reconciliation isolates shared-email intents and processes la
     ["did:plc:cccccccccccccccccccccccc", "shared-one.entryway.atmosbox.test"],
     ["did:plc:dddddddddddddddddddddddd", "shared-two.entryway.atmosbox.test"],
   ]) {
-    await f.accounts.storage.insertAccount({
+    await insertPlacedAccount(f, {
       did,
       email: sharedEmail,
       handle,
@@ -294,8 +298,8 @@ test("registration reconciliation recognizes a persisted intent account by handl
     pdsId: "pds1",
     status: "active",
   };
-  await f.accounts.storage.insertAccount(persisted);
-  await f.accounts.storage.insertAccount({
+  await insertPlacedAccount(f, persisted);
+  await insertPlacedAccount(f, {
     ...persisted,
     did: "did:plc:dddddddddddddddddddddddd",
     handle: "sibling.entryway.atmosbox.test",

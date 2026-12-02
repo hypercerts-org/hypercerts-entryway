@@ -5,7 +5,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fixture, alice } from "../support/account-fixture.mjs";
-import { openTestDatabase, query } from "../support/database-fixture.mjs";
+import {
+  query,
+  testDatabaseConfiguration,
+} from "../support/database-fixture.mjs";
+import { openDatabase } from "../../dist/src/database/connection.js";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
@@ -21,7 +25,10 @@ async function pair(t, ownershipFactory, reply) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const f = await fixture(t, reply, { path, ownershipFactory });
   const row = await f.accounts.create(alice);
-  const db = await openTestDatabase(path);
+  const db = await openDatabase(
+    await testDatabaseConfiguration(path),
+    "registry-bootstrap",
+  );
   t.after(() => db.close());
   const ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),

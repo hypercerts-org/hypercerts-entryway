@@ -1,7 +1,11 @@
 import { cidForCbor } from "@atproto/common";
+import { createHash } from "node:crypto";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
-import { openTestDatabase } from "./database-fixture.mjs";
+import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
+import { openDatabase } from "../../dist/src/database/connection.js";
+import { testDatabaseConfiguration } from "./database-fixture.mjs";
+import { seedRegistry } from "./registry-fixture.mjs";
 
 export async function fixture(
   t,
@@ -16,20 +20,19 @@ export async function fixture(
 ) {
   const rotation = await Secp256k1Keypair.create({ exportable: true });
   const offline = await Secp256k1Keypair.create();
+  const host = {
+    id: "pds1",
+    url: "https://pds1.entryway.atmosbox.test/",
+    internalUrl: "https://pds1.entryway.atmosbox.test/",
+    did: "did:web:pds1.entryway.atmosbox.test",
+    adminPassword: "test-admin",
+  };
   const config = {
     plcRecoveryKeyDid: offline.did(),
     plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
     plcUrl: "https://plc.invalid",
     handleDomains: [".entryway.atmosbox.test"],
-    pds: [
-      {
-        id: "pds1",
-        url: "https://pds1.entryway.atmosbox.test",
-        internalUrl: "http://pds1:3000",
-        did: "did:web:pds1.entryway.atmosbox.test",
-        adminPassword: "test-admin",
-      },
-    ],
+    pds: [host],
   };
   const calls = [];
   const remote = new Map();
@@ -90,22 +93,33 @@ export async function fixture(
     }
     return Response.json({});
   };
-  let db = await openTestDatabase(path);
+  let db = await openDatabase(
+    await testDatabaseConfiguration(path),
+    "registry-bootstrap",
+  );
   t.after(async () => {
     globalThis.fetch = previous;
     await db.close();
   });
+  // Tests may supply a stub placement; otherwise the fixture seeds a real
+  // registry host and composes the product over it through the controlled
+  // registry transport above.
+  const seeded =
+    placement || placementFactory
+      ? undefined
+      : await seedRegistry(
+          db,
+          [host],
+          ...(registryVerifier ? [{ verifier: registryVerifier }] : []),
+        );
   let accounts;
   const boot = async () => {
     accounts = await createAccounts({
       db,
       config,
-      registryVerifier,
-      ...(placementFactory
-        ? { placement: placementFactory(db) }
-        : placement
-          ? { placement }
-          : {}),
+      registryVerifier: registryVerifier ?? seeded?.verifier,
+      placement: placementFactory?.(db) ?? placement ?? seeded?.placement(db),
+      registryTransport: (url, options) => fetch(url, options),
       ...(ownershipFactory ? { ownership: ownershipFactory(db) } : {}),
     });
     accounts.plcClient.getLastOp = async (did) => plcHeads.get(did);
@@ -162,7 +176,10 @@ export async function fixture(
     plcHeads,
     async reopen() {
       await db.close();
-      db = await openTestDatabase(path);
+      db = await openDatabase(
+        await testDatabaseConfiguration(path),
+        "registry-bootstrap",
+      );
       await boot();
     },
   };
@@ -172,3 +189,51 @@ export const alice = {
   handle: "alice.entryway.atmosbox.test",
   pdsId: "pds1",
 };
+
+/** Insert a synthetic account row through the real placement authority — the
+ * claim, reservation and first dispatch that registration itself performs —
+ * so the storage host guard admits a test-written row. */
+export async function insertPlacedAccount(f, row) {
+  await f.accounts.ownership.run(
+    `account:${row.did}`,
+    { kind: "fixture-account", request: {}, completeOnReturn: true },
+    async () => {
+      const claim = f.accounts.ownership.currentClaim;
+      const reservation = await f.accounts.placement.reserve(
+        claim,
+        "registration",
+        createHash("sha256").update(row.did).digest("hex"),
+        ["create-account"],
+        row.pdsId,
+      );
+      const outcome = await f.accounts.placement.beginFirstDispatch(
+        claim,
+        reservation.id,
+        {
+          step: "create-account",
+          target: reservation.public_target,
+          method: "com.atproto.server.createAccount",
+          intent: {},
+          intentDigest: createHash("sha256")
+            .update(`fixture:${row.did}`)
+            .digest("hex"),
+        },
+      );
+      if (outcome.kind !== "dispatched")
+        throw new Error(`Fixture placement ${outcome.kind}`);
+      await f.accounts.storage.insertAccount({
+        ...row,
+        pdsId: reservation.host_id,
+        pdsUrl: reservation.public_target,
+        pdsRevision: reservation.revision,
+      });
+      // The dispatch is a fixture marker, not pending external work; settle it
+      // so the claim can complete.
+      await createOperationOwnershipStore(f.db).acknowledgeExternal(
+        claim,
+        outcome.attempt,
+        null,
+      );
+    },
+  );
+}
