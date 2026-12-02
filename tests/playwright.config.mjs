@@ -13,6 +13,9 @@ const lateCutover = process.env.INCOMING_LATE_CUTOVER === "1";
 // a CI gate.
 const twoNode = process.env.INCOMING_TWO_NODE === "1";
 const lifecycleTwoNode = process.env.ACCOUNT_LIFECYCLE_TWO_NODE === "1";
+// Concurrent placement on the two-node PostgreSQL profile is selected only by
+// `./tests/local.sh registry-placement-two-node`. Local acceptance, not a CI gate.
+const placementTwoNode = process.env.REGISTRY_PLACEMENT_TWO_NODE === "1";
 // The goat journey is selected only by `./tests/local.sh incoming-goat-journey`.
 const goatJourney = process.env.INCOMING_GOAT_JOURNEY === "1";
 const defaultMatch = [
@@ -126,6 +129,11 @@ const selected = [
     "incoming-moover-journey.spec.mjs",
   ],
   [goatJourney, "incoming-goat-journey", "incoming-goat-journey.spec.mjs"],
+  [
+    placementTwoNode,
+    "registry-placement-two-node",
+    "registry-placement-two-node.spec.mjs",
+  ],
   [
     lifecycleTwoNode,
     "account-lifecycle-two-node",

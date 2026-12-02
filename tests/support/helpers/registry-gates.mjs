@@ -17,12 +17,19 @@ export const accountLabel = (prefix) =>
   `${prefix}${randomUUID().replaceAll("-", "").slice(0, 8)}`;
 
 /**
- * An XRPC `createAccount` after an emailed signup code. Without `pdsId` the
- * service chooses the host (implicit placement, which the browser form cannot
- * express); with one it must use exactly that host or refuse. Returns the
- * status, the error name and, on success, the new account's DID and session.
+ * An emailed signup code requested and read, ready to be spent by one XRPC
+ * `createAccount`. Without `pdsId` the service chooses the host (implicit
+ * placement, which the browser form cannot express); with one it must use
+ * exactly that host or refuse. `headers` are added to every request to the
+ * issuer (the two-node ingress reads its pinning headers from them). `submit`
+ * returns the status, the error name and, on success, the new account's DID
+ * and session.
  */
-export async function xrpcSignup(config, access, { label, pdsId }) {
+export async function prepareXrpcSignup(
+  config,
+  access,
+  { label, headers = {} },
+) {
   const email = `${label}@example.com`;
   const handle = `${label}${config.handleDomains[0]}`;
   const password = `Placement-${randomUUID()}`;
@@ -31,7 +38,7 @@ export async function xrpcSignup(config, access, { label, pdsId }) {
     new URL("/signup/request-code", config.issuer),
     {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { ...headers, "content-type": "application/json" },
       body: JSON.stringify({ email }),
       signal: AbortSignal.timeout(30_000),
     },
@@ -42,32 +49,46 @@ export async function xrpcSignup(config, access, { label, pdsId }) {
     since,
     baseUrl: access.mailpitUrl,
   });
-  const response = await fetch(
-    new URL("/xrpc/com.atproto.server.createAccount", config.issuer),
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        email,
-        handle,
-        password,
-        verificationCode: code,
-        ...(pdsId === undefined ? {} : { pdsId }),
-        ...(await inviteFields(config)),
-      }),
-      redirect: "error",
-      signal: AbortSignal.timeout(60_000),
-    },
-  );
-  const content = Buffer.from(await response.arrayBuffer());
+  const inviteForm = await inviteFields(config);
   return {
-    status: response.status,
-    error: errorName({ content }),
     email,
     handle,
     password,
-    body: response.ok ? json({ content }) : undefined,
+    async submit({ pdsId } = {}) {
+      const response = await fetch(
+        new URL("/xrpc/com.atproto.server.createAccount", config.issuer),
+        {
+          method: "POST",
+          headers: { ...headers, "content-type": "application/json" },
+          body: JSON.stringify({
+            email,
+            handle,
+            password,
+            verificationCode: code,
+            ...(pdsId === undefined ? {} : { pdsId }),
+            ...inviteForm,
+          }),
+          redirect: "error",
+          signal: AbortSignal.timeout(60_000),
+        },
+      );
+      const content = Buffer.from(await response.arrayBuffer());
+      return {
+        status: response.status,
+        error: errorName({ content }),
+        email,
+        handle,
+        password,
+        body: response.ok ? json({ content }) : undefined,
+      };
+    },
   };
+}
+
+/** An XRPC `createAccount` after an emailed signup code (see prepareXrpcSignup). */
+export async function xrpcSignup(config, access, { label, pdsId, headers }) {
+  const prepared = await prepareXrpcSignup(config, access, { label, headers });
+  return prepared.submit({ pdsId });
 }
 
 const hostUrl = (config, hostId) => {
