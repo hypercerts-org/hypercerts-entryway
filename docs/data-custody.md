@@ -471,6 +471,14 @@ flowchart LR
   class handoff,bind violet;
 ```
 
+Operators recovering a synthetic external import must account for the first-target-dispatch
+eligibility check occurring **after** the source authority handoff. If the reserved
+host becomes ineligible before that dispatch, placement is refused and the workflow
+remains at `authority-handed-off`. Re-enabling the host does not resume a refused
+reservation, and starting another workflow for that DID is refused too. There is
+no supported automatic replacement destination or recovery for this state; this
+limit does not introduce a drain restriction or a cleanup policy.
+
 Target creation is not atomically inactive. Public identity can change before repository import.
 Investigate client and relay observations, interruption recovery and public-protocol compatibility around the known PDS contract.
 No PDS modification is proposed.

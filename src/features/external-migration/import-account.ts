@@ -134,13 +134,26 @@ export class ExternalMigrationService {
           authorityOperationId: this.d.ownership.currentClaim!.operationId,
         };
         if (this.d.placement) {
-          const saved = await this.d.placement.reserve(
-            this.d.ownership.currentClaim!,
-            "external-migration",
-            requestDigest(this.intent(workflow).request),
-            ["external-target-key"],
-            workflow.targetPdsId,
-          );
+          const saved = await this.d.placement
+            .reserve(
+              this.d.ownership.currentClaim!,
+              "external-migration",
+              requestDigest(this.intent(workflow).request),
+              ["external-target-key"],
+              workflow.targetPdsId,
+            )
+            .catch((error: unknown) => {
+              if (
+                error instanceof Error &&
+                error.message === "PdsLifecycleIneligible"
+              )
+                throw new DomainError(
+                  "PdsLifecycleIneligible",
+                  409,
+                  "The requested migration destination is unavailable",
+                );
+              throw error;
+            });
           if (saved.public_target !== workflow.targetPdsUrl)
             throw new DomainError(
               "InvalidAccount",

@@ -818,3 +818,31 @@ test("registry workflow pending resume cannot replace its saved authority operat
     1,
   );
 });
+
+test("registry import reservation refusal has a stable domain error and rolls back admission", async (t) => {
+  const f = await fixture({ registry: true });
+  t.after(() => f.sqlite.close());
+  const host = await f.seeded.registry.readHost("pds1");
+  await f.seeded.lifecycle.transition(
+    host.hostId,
+    "drain",
+    host.activeRevision,
+    host.lifecycleVersion,
+    "drain-before-import",
+  );
+  const { DomainError } = await import("../../dist/src/accounts/errors.js");
+  await assert.rejects(f.make().start(f.input), (error) => {
+    assert.ok(error instanceof DomainError);
+    assert.equal(error.code, "PdsLifecycleIneligible");
+    assert.equal(error.status, 409);
+    return true;
+  });
+  assert.equal(await f.workflows.getById(f.input.workflowId), null);
+  for (const table of [
+    "pds_placement_reservations",
+    "migration_reservations",
+    "external_operation_attempts",
+  ])
+    assert.equal((await query(f.sqlite, `SELECT * FROM ${table}`)).length, 0);
+  assert.equal(f.calls.length, 0);
+});
