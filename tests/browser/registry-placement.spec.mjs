@@ -72,12 +72,9 @@ async function expectExplicitRefused(prefix, hostId, { skip = [] } = {}) {
     label: accountLabel(prefix),
     pdsId: hostId,
   });
-  // The service's generic error handler answers a refusal that has no
-  // dedicated XRPC mapping with the name RequestFailed and the refusal's own
-  // sentence, so the sentence identifies this refusal.
-  expect({ status: refused.status, message: refused.message }).toEqual({
+  expect({ status: refused.status, error: refused.error }).toEqual({
     status: 409,
-    message: refusedMessage,
+    error: "PdsLifecycleIneligible",
   });
   await expectNoRepositoryForHandle(
     config,

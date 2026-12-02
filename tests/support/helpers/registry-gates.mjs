@@ -63,22 +63,11 @@ export async function xrpcSignup(config, access, { label, pdsId }) {
   return {
     status: response.status,
     error: errorName({ content }),
-    // The refusal sentence of a failed call (success bodies are not echoed).
-    message: response.ok ? undefined : errorMessage(content),
     email,
     handle,
     password,
     body: response.ok ? json({ content }) : undefined,
   };
-}
-
-function errorMessage(content) {
-  try {
-    const { message } = JSON.parse(content.toString("utf8"));
-    return typeof message === "string" ? message : null;
-  } catch {
-    return null;
-  }
 }
 
 const hostUrl = (config, hostId) => {
