@@ -1,0 +1,289 @@
+// Registry administration for sandbox gates, run in the test container through
+// the operator CLI (registry-cli.mjs). Every subcommand prints one JSON line of
+// host ids, revisions, lifecycle states, change names and stable codes; no
+// credential is ever printed. The shell restarts the PDS between `stage` and
+// `promote`, so the promotion's `restartedBeforeCheck` and
+// `configurationApplied` statements are true (runbook order: stage, apply and
+// restart, check, promote). A mode change needs no PDS configuration (the
+// reference PDS reads no mode flag); its declaration is a fixture declaration
+// and is labelled as such.
+//
+//   wait-healthy <host> | wait-unhealthy <host>
+//   lifecycle <host> enable|drain
+//   stage <host> mode <stock|staged> [--expect-blocked]
+//   stage <host> outbound|inbound
+//   promote <host> [--mode-declared]
+//   revoke-callback <host> <revision> | rewrap <keyId> | status
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { openRegistryCli, parseFailure } from "./registry-cli.mjs";
+import { readSandboxConfig } from "./sandbox-hosts.mjs";
+
+const MAX_KEY_LENGTH = 128;
+const HEALTH_WAIT_MS = 60_000;
+const FIXTURE_DECLARATION = "fixture-declaration=configurationApplied";
+
+/** A unique client key of at most 128 characters. */
+export function uniqueKey(label, hostId) {
+  const key = `admin-${label}-${hostId}-${randomBytes(8).toString("hex")}`;
+  assert.ok(key.length <= MAX_KEY_LENGTH, "KeyTooLong");
+  return key;
+}
+
+/**
+ * Body of `stage-successor` (POST /admin/pds-registry/hosts): exactly host,
+ * credentials, expectedRevision and idempotencyKey. The host identity comes
+ * from the serving revision in `detail` (the `show` result), never from the
+ * fixture, so normalization cannot see an identity change; the capability is
+ * always explicit.
+ */
+export function successorBody(
+  detail,
+  { stagedIncomingMigration, credentials, idempotencyKey },
+) {
+  const { active } = detail;
+  assert.ok(active, "NoActiveRevision");
+  assert.equal(typeof stagedIncomingMigration, "boolean");
+  assert.ok(
+    idempotencyKey.length > 0 && idempotencyKey.length <= MAX_KEY_LENGTH,
+    "InvalidIdempotencyKey",
+  );
+  return {
+    host: {
+      hostId: active.hostId,
+      serviceDid: active.serviceDid,
+      publicUrl: active.publicUrl,
+      internalUrl: active.internalUrl,
+      order: active.order,
+      stagedIncomingMigration,
+    },
+    credentials,
+    expectedRevision: detail.host.revision,
+    idempotencyKey,
+  };
+}
+
+/** Body of `promote`; `modeDeclared` is sent exactly when the mode changes. */
+export function promoteBody({
+  revision,
+  receiptId,
+  idempotencyKey,
+  modeDeclared,
+}) {
+  return {
+    revision,
+    receiptId,
+    idempotencyKey,
+    configurationApplied: true,
+    restartedBeforeCheck: true,
+    ...(modeDeclared ? { modeDeclared: true } : {}),
+  };
+}
+
+/** Body of `lifecycle`, from the host in a `show` result. */
+export function lifecycleBody(host, command, commandKey) {
+  return {
+    command,
+    revision: host.activeRevision,
+    expectedLifecycleVersion: host.lifecycleVersion,
+    commandKey,
+  };
+}
+
+/** Whether `show` reports the wanted health for the active revision. */
+export function healthReached(detail, wanted) {
+  const { health, host } = detail;
+  if (!health || health.revision !== host.activeRevision) return false;
+  return wanted === "healthy"
+    ? health.state === "healthy" && health.fresh === true
+    : health.state === "unhealthy";
+}
+
+async function waitForHealth(cli, hostId, wanted) {
+  const deadline = Date.now() + HEALTH_WAIT_MS;
+  for (;;) {
+    const detail = await cli.run("show", { host: hostId });
+    if (healthReached(detail, wanted)) return detail;
+    if (Date.now() > deadline)
+      throw new Error(`Host ${hostId} did not become ${wanted}`);
+    await delay(1_000);
+  }
+}
+
+async function fixtureHost(hostId) {
+  const host = (await readSandboxConfig()).pds.find(
+    (item) => item.id === hostId,
+  );
+  assert.ok(host, "UnknownFixtureHost");
+  return host;
+}
+
+async function stage(cli, hostId, kind, flags) {
+  const detail = await cli.run("show", { host: hostId });
+  const staged = detail.active.stagedIncomingMigration === true;
+  let successor;
+  if (kind === "stock" || kind === "staged") {
+    successor = {
+      stagedIncomingMigration: kind === "staged",
+      credentials: {},
+    };
+  } else {
+    const fixture = await fixtureHost(hostId);
+    successor = {
+      stagedIncomingMigration: staged,
+      credentials:
+        kind === "outbound"
+          ? { outboundPassword: fixture.adminPassword }
+          : { inboundToken: fixture.callbackToken },
+    };
+  }
+  const body = successorBody(detail, {
+    ...successor,
+    idempotencyKey: uniqueKey(`stage-${kind}`, hostId),
+  });
+  if (flags.includes("--expect-blocked")) {
+    const failure = await cli.runExpectingFailure("stage-successor", { body });
+    assert.deepEqual(failure, { status: 409, code: "PdsModeChangeBlocked" });
+    const after = await cli.run("show", { host: hostId });
+    assert.equal(after.candidate, null, "A blocked stage left a candidate");
+    assert.equal(after.host.activeRevision, detail.host.activeRevision);
+    return {
+      hostId,
+      blocked: failure.code,
+      activeRevision: after.host.activeRevision,
+      unfinished: after.unfinished,
+    };
+  }
+  try {
+    const result = await cli.run("stage-successor", { body });
+    return { hostId, stagedRevision: result.staged.revision, kind };
+  } catch (error) {
+    if (parseFailure(error.message).code === "PdsModeChangeBlocked")
+      error.message += ` unfinished=${JSON.stringify(detail.unfinished)}`;
+    throw error;
+  }
+}
+
+async function promote(cli, hostId, modeDeclared) {
+  const detail = await cli.run("show", { host: hostId });
+  assert.ok(detail.candidate, "NoCandidate");
+  const { revision } = detail.candidate;
+  const check = await cli.run("check", { host: hostId, revision });
+  const receipt = check.outbound.last;
+  assert.equal(
+    receipt.reason,
+    "ok",
+    `Outbound check failed: ${receipt.reason}`,
+  );
+  const result = await cli.run("promote", {
+    host: hostId,
+    body: promoteBody({
+      revision,
+      receiptId: receipt.receiptId,
+      idempotencyKey: uniqueKey("promote", hostId),
+      modeDeclared,
+    }),
+  });
+  assert.equal(
+    result.changes.includes("mode"),
+    modeDeclared,
+    "The promotion's mode change does not match --mode-declared",
+  );
+  await waitForHealth(cli, hostId, "healthy");
+  return {
+    hostId,
+    revision: result.revision,
+    previousRevision: result.previousRevision,
+    changes: result.changes,
+    lifecycle: result.lifecycle,
+    ...(modeDeclared ? { declaration: FIXTURE_DECLARATION } : {}),
+  };
+}
+
+async function execute(cli, [command, ...rest]) {
+  switch (command) {
+    case "wait-healthy":
+    case "wait-unhealthy": {
+      const wanted = command.slice("wait-".length);
+      const detail = await waitForHealth(cli, rest[0], wanted);
+      return {
+        hostId: rest[0],
+        health: detail.health.state,
+        activeRevision: detail.host.activeRevision,
+      };
+    }
+    case "lifecycle": {
+      const [hostId, action] = rest;
+      assert.ok(["enable", "drain"].includes(action), "InvalidLifecycle");
+      const { host } = await cli.run("show", { host: hostId });
+      const commandKey = uniqueKey(action, hostId);
+      const result = await cli.run("lifecycle", {
+        host: hostId,
+        body: lifecycleBody(host, action, commandKey),
+      });
+      return {
+        hostId,
+        lifecycle: result.lifecycle,
+        lifecycleVersion: result.lifecycleVersion,
+        commandKey,
+      };
+    }
+    case "stage": {
+      const [hostId, kind, ...flags] = rest;
+      if (kind === "mode") {
+        const [mode, ...modeFlags] = flags;
+        assert.ok(["stock", "staged"].includes(mode), "InvalidMode");
+        return stage(cli, hostId, mode, modeFlags);
+      }
+      assert.ok(["outbound", "inbound"].includes(kind), "InvalidStageKind");
+      assert.equal(flags.length, 0, "InvalidArguments");
+      return stage(cli, hostId, kind, flags);
+    }
+    case "promote": {
+      const [hostId, ...flags] = rest;
+      assert.ok(
+        flags.length === 0 ||
+          (flags.length === 1 && flags[0] === "--mode-declared"),
+        "InvalidArguments",
+      );
+      return promote(cli, hostId, flags.length === 1);
+    }
+    case "revoke-callback": {
+      const [hostId, revision] = rest;
+      assert.match(revision, /^[1-9][0-9]*$/, "InvalidRevision");
+      const result = await cli.run("revoke-callback", {
+        host: hostId,
+        revision: Number(revision),
+      });
+      return { hostId, revision: Number(revision), revoked: result.revoked };
+    }
+    case "rewrap":
+      return cli.run("rewrap", { args: ["--active-key-id", rest[0]] });
+    case "status":
+      return cli.run("status");
+    default:
+      throw new Error("InvalidArguments");
+  }
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  const config = await readSandboxConfig();
+  const cli = await openRegistryCli({
+    issuer: config.issuer,
+    adminPassword: config.adminPassword,
+  });
+  try {
+    console.log(JSON.stringify(await execute(cli, process.argv.slice(2))));
+  } catch (error) {
+    // Messages carry stable codes and counts only, never request bodies.
+    console.error(`registry-admin failed: ${error.message}`);
+    process.exitCode = 1;
+  } finally {
+    await cli.close();
+  }
+}

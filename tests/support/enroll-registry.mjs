@@ -5,14 +5,12 @@
 // activates the registry-serving phase. `enable` waits for a fresh healthy
 // sample per host and enables it. Fixed idempotency keys make a rerun after a
 // partial failure replay the original result; a changed host fixture needs a
-// fresh Compose project. Request and auth files live in a private mkdtemp
-// directory and are removed afterwards; nothing is written to test artifacts.
+// fresh Compose project. The CLI wrapper (registry-cli.mjs) keeps request and
+// auth files in a private directory and removes them; nothing is written to
+// test artifacts.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { openRegistryCli } from "./registry-cli.mjs";
 import { readSandboxConfig } from "./sandbox-hosts.mjs";
 
 const mode = process.argv[2];
@@ -24,38 +22,12 @@ const config = await readSandboxConfig();
 const hosts = config.pds;
 assert.ok(Array.isArray(hosts) && hosts.length > 0, "MissingSandboxHosts");
 
-const directory = await mkdtemp(join(tmpdir(), "registry-enroll-"));
+const cli = await openRegistryCli({
+  issuer: config.issuer,
+  adminPassword: config.adminPassword,
+});
 try {
-  const authFile = join(directory, "auth");
-  await writeFile(authFile, config.adminPassword, { mode: 0o600 });
-  const requestFile = join(directory, "request");
-  const run = async (command, { host, revision, body } = {}) => {
-    const args = [];
-    if (host !== undefined) args.push("--host", host);
-    if (revision !== undefined) args.push("--revision", String(revision));
-    if (body !== undefined) {
-      await writeFile(requestFile, JSON.stringify(body), { mode: 0o600 });
-      args.push("--request-file", requestFile);
-    }
-    const result = spawnSync(
-      process.execPath,
-      [
-        "scripts/pds-registry.mjs",
-        command,
-        "--url",
-        config.issuer,
-        "--auth-file",
-        authFile,
-        ...args,
-      ],
-      { encoding: "utf8", timeout: command === "check" ? 60_000 : 20_000 },
-    );
-    if (result.status !== 0)
-      throw new Error(
-        `Registry ${command} failed (${result.status}): ${result.stderr.trim()}`,
-      );
-    return JSON.parse(result.stdout);
-  };
+  const run = cli.run;
 
   if (mode === "associate") {
     const current = await run("phase");
@@ -187,5 +159,5 @@ try {
     );
   }
 } finally {
-  await rm(directory, { recursive: true, force: true });
+  await cli.close();
 }

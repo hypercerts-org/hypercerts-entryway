@@ -314,7 +314,8 @@ esac
                    "tests/support/helpers/incoming-journey.test.mjs",
                    "tests/support/registry-request-hook.test.mjs",
                    "tests/atmosphere/project-incoming-access.test.mjs",
-                   "tests/atmosphere/registry-http.test.mjs"]
+                   "tests/atmosphere/registry-http.test.mjs",
+                   "tests/support/registry-admin.test.mjs"]
         self.assertEqual(package["scripts"]["test:incoming-helpers"].split(),
                          ["node", "--test", *helpers])
         workflow = (source / ".github/workflows/ci.yml").read_text()
