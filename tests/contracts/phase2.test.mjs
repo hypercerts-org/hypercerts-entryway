@@ -527,20 +527,30 @@ integration(
     assert.equal(typeof status.repoCommit, "string");
     const key = await call("server.reserveSigningKey", { pdsId: "pds2" });
     assert.ok(key.signingKey.startsWith("did:key:"));
-    await call("server.reserveSigningKey", { pdsId: "untrusted" }, undefined, {
-      status: 400,
-    });
+    const registry = process.env.AUTHORITY_MODE === "registry-bootstrap";
+    const rejected = await call(
+      "server.reserveSigningKey",
+      { pdsId: "untrusted" },
+      undefined,
+      { status: registry ? 409 : 400 },
+    );
+    assert.equal(
+      rejected.error,
+      registry ? "AccountUnavailable" : "InvalidPds",
+    );
   },
 );
 integration(
   "admin mail/password/email operations authenticate and respect the selected PDS boundary",
   async () => {
-    await call(
+    const registry = process.env.AUTHORITY_MODE === "registry-bootstrap";
+    const deniedPassword = await call(
       "admin.updateAccountPassword",
       { did: adminAccount.did, password },
       admin(config.pds[0]),
-      { status: 403 },
+      { status: registry ? 401 : 403 },
     );
+    assert.equal(deniedPassword.error, registry ? "AuthRequired" : "Forbidden");
     await call(
       "admin.updateAccountPassword",
       { did: adminAccount.did, password: `${password}-admin` },
@@ -553,7 +563,7 @@ integration(
     });
     assert.equal(session.did, adminAccount.did);
     const adminMailSince = Date.now();
-    await call(
+    const deniedMail = await call(
       "admin.sendEmail",
       {
         recipientDid: adminAccount.did,
@@ -562,8 +572,9 @@ integration(
         content: "A denied local mail delivery test",
       },
       admin(config.pds[0]),
-      { status: 403 },
+      { status: registry ? 401 : 403 },
     );
+    assert.equal(deniedMail.error, registry ? "AuthRequired" : "Forbidden");
     await assert.rejects(
       waitForMailpitSubject({
         recipient: adminAccount.email,
