@@ -186,6 +186,109 @@ test("attestation and association refuse a staged stock host with no outbound re
   assert.deepEqual(await db.read("pds_host_lifecycle_events"), []);
 });
 
+test("a checked staged-mode revision is refused enrollment and restaging as stock enrolls normally", async (t) => {
+  const { randomBytes } = await import("node:crypto");
+  const { parsePdsRegistryKeyring } =
+    await import("../../dist/src/database/pds-registry-crypto.js");
+  const { createPdsOutboundCheckStore } =
+    await import("../../dist/src/database/drizzle/pds-registry-checks.js");
+  const { createPdsEnrollment } =
+    await import("../../dist/src/database/drizzle/pds-registry-enrollment.js");
+  const db = await fixture(t);
+  const keys = parsePdsRegistryKeyring({
+    activeKeyId: "key",
+    keys: { key: randomBytes(32).toString("base64") },
+  });
+  const trust = {
+    issuer: "https://entryway.example",
+    serviceDid: "did:web:entryway.example",
+    jwtPublicKeyHex: "key",
+    plcRotationKeyDid: "did:key:fixture",
+  };
+  const registry = createPdsRegistry(db, keys, () => trust);
+  const checks = createPdsOutboundCheckStore(
+    db,
+    () => trust,
+    () => "policy",
+  );
+  const enrollment = createPdsEnrollment(db, registry, checks);
+  const candidate = host(
+    "first",
+    "did:web:first.example",
+    "https://first.example",
+  );
+  const credentials = {
+    outboundPassword: randomBytes(32).toString("base64url"),
+    inboundToken: randomBytes(32).toString("base64url"),
+  };
+  const passing = {
+    publicDidOk: true,
+    internalDidOk: true,
+    publicMetadataOk: true,
+    internalMetadataOk: true,
+    adminAttempted: true,
+    adminOk: true,
+    reason: "ok",
+  };
+  const attestation = (revision, receiptId, idempotencyKey) => ({
+    revision,
+    receiptId,
+    idempotencyKey,
+    emptyStock: true,
+    manifestApplied: true,
+    callbackCredentialApplied: true,
+    restartedBeforeCheck: true,
+  });
+  await registry.stageHostWithCredentials(
+    { host: { ...candidate, stagedIncomingMigration: true }, credentials },
+    0,
+    "stage-staged",
+  );
+  const stagedCheck = await checks.begin("first", 1);
+  const stagedReceipt = await checks.complete(
+    "first",
+    1,
+    stagedCheck.attemptId,
+    passing,
+  );
+  await assert.rejects(
+    enrollment.attest(
+      "first",
+      attestation(1, stagedReceipt.receiptId, "attest-staged"),
+    ),
+    /PdsEnrollmentConflict/,
+  );
+  assert.equal((await registry.readHost("first")).association, "unassociated");
+
+  await registry.stageHostWithCredentials(
+    { host: candidate, credentials },
+    1,
+    "stage-stock",
+  );
+  await checks.transitionPolicy("first", 2, 1, "policy");
+  const stockCheck = await checks.begin("first", 2);
+  const stockReceipt = await checks.complete(
+    "first",
+    2,
+    stockCheck.attemptId,
+    passing,
+  );
+  const stockAttestation = await enrollment.attest(
+    "first",
+    attestation(2, stockReceipt.receiptId, "attest-stock"),
+  );
+  const result = await enrollment.associate("first", {
+    revision: 2,
+    attestationId: stockAttestation.attestationId,
+    idempotencyKey: "associate-stock",
+  });
+  assert.equal(result.association, "associated");
+  assert.equal(
+    (await registry.readManifest("first", 2)).manifest.stagedIncomingMigration,
+    false,
+  );
+});
+
 test("attestation and association consume exact fresh receipt once and preserve idempotent retries", async (t) => {
   const { randomBytes } = await import("node:crypto");
   const { parsePdsRegistryKeyring } =
