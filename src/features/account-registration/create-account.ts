@@ -86,6 +86,7 @@ interface Context {
   }): Promise<void>;
   ownership: ReturnType<typeof createOperationOwnership>;
   registryVerifier?: Parameters<typeof registryPdsFetch>[2];
+  registryTransport?: typeof registryPdsFetch;
   placement?: {
     select(): Promise<string | undefined>;
     resolveAuthenticated(
@@ -203,6 +204,7 @@ export function createRegistration({
   ownership,
   placement,
   registryVerifier,
+  registryTransport,
 }: Context) {
   const pending = new Map<
     string,
@@ -556,6 +558,7 @@ export function createRegistration({
               {},
               undefined,
               registryVerifier,
+              registryTransport,
             );
           }
           return xrpc(
@@ -825,6 +828,7 @@ export function createRegistration({
               body,
               undefined,
               registryVerifier,
+              registryTransport,
             );
           }
           return xrpc(
@@ -844,7 +848,7 @@ export function createRegistration({
               revision: saved.revision,
             });
           const probe = placement
-            ? await registryPdsFetch(
+            ? await (registryTransport ?? registryPdsFetch)(
                 probeUrl,
                 { signal: AbortSignal.timeout(5000) },
                 registryVerifier,

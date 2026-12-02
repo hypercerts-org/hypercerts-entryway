@@ -18,11 +18,9 @@ import * as plc from "@did-plc/lib";
 import { Secp256k1MigrationPlcSigner } from "../../dist/src/plc/signing.js";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import { cidForCbor } from "@atproto/common";
-import {
-  openTestDatabase,
-  testDatabaseConfiguration,
-} from "../support/database-fixture.mjs";
+import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
+import { seedRegistry } from "../support/registry-fixture.mjs";
 import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/migration-custody.js";
 import { pdsVerifierPolicy } from "../../dist/src/pds/registry-targets.mjs";
 import { createAccountMigration } from "../../dist/src/features/pds-migration/move-between-pds.mjs";
@@ -32,7 +30,6 @@ async function fixture(
   {
     interruptCompletion = false,
     placementFactory,
-    registryMode = false,
     drainAfterReserve = false,
     drainAfterProbe = false,
     drainAfterHint = false,
@@ -41,12 +38,7 @@ async function fixture(
   const directory = mkdtempSync(join(tmpdir(), "entryway-migration-"));
   const path = join(directory, "state.sqlite");
   const open = async () =>
-    registryMode
-      ? openDatabase(
-          await testDatabaseConfiguration(path),
-          "registry-bootstrap",
-        )
-      : openTestDatabase(path);
+    openDatabase(await testDatabaseConfiguration(path), "registry-bootstrap");
   let db = await open();
   const rotation = await Secp256k1Keypair.create({ exportable: true });
   const sourceKey = await Secp256k1Keypair.create({ exportable: true });
@@ -60,21 +52,20 @@ async function fixture(
     pds: [
       {
         id: "pds1",
-        did: "did:web:pds1.entryway.atmosbox.test",
-        url: "https://pds1.entryway.atmosbox.test",
-        internalUrl: "http://pds1:3000",
+        did: "did:web:pds1.example",
+        url: "https://pds1.example/",
+        internalUrl: "https://pds1.example/",
         adminPassword: randomBytes(16).toString("hex"),
       },
       {
         id: "pds2",
-        did: "did:web:pds2.entryway.atmosbox.test",
-        url: "https://pds2.entryway.atmosbox.test",
-        internalUrl: "http://pds2:3000",
+        did: "did:web:pds2.example",
+        url: "https://pds2.example/",
+        internalUrl: "https://pds2.example/",
         adminPassword: randomBytes(16).toString("hex"),
       },
     ],
   };
-  let registryLifecycle, registryClient, registryChecks;
   const registryVerifier = {
     targets: new Map([
       ["https://pds1.example", ["127.0.0.1"]],
@@ -84,140 +75,48 @@ async function fixture(
   };
   const registryPolicy = (revision) =>
     pdsVerifierPolicy(revision, registryVerifier);
-  if (registryMode) {
-    for (const host of config.pds) {
-      host.url = `https://${host.id}.example/`;
-      host.internalUrl = `https://${host.id}.example/`;
-      host.did = `did:web:${host.id}.example`;
-    }
-    const { createPdsRegistry } =
-      await import("../../dist/src/database/drizzle/pds-registry.js");
-    const { createPdsOutboundCheckStore } =
-      await import("../../dist/src/database/drizzle/pds-registry-checks.js");
-    const { createPdsEnrollment } =
-      await import("../../dist/src/database/drizzle/pds-registry-enrollment.js");
-    const { createPdsHealthStore } =
-      await import("../../dist/src/database/drizzle/pds-health.js");
-    const { createPdsLifecycle } =
-      await import("../../dist/src/database/drizzle/pds-lifecycle.js");
-    const { createPdsPlacement } =
-      await import("../../dist/src/database/drizzle/pds-placement.js");
-    const { parsePdsRegistryKeyring } =
-      await import("../../dist/src/database/pds-registry-crypto.js");
-    const keyring = parsePdsRegistryKeyring({
-      activeKeyId: "key",
-      keys: { key: randomBytes(32).toString("base64") },
-    });
-    const trust = {
-      issuer: "https://entryway.example",
-      serviceDid: "did:web:entryway.example",
-      jwtPublicKeyHex: "public",
-      plcRotationKeyDid: "did:key:fixture",
-    };
-    const registry = createPdsRegistry(db, keyring, () => trust);
-    const checks = createPdsOutboundCheckStore(db, () => trust, registryPolicy);
-    const enrollment = createPdsEnrollment(db, registry, checks);
-    const health = createPdsHealthStore(db);
-    const lifecycle = createPdsLifecycle(
-      db,
-      registry,
-      health,
-      () => trust,
-      registryPolicy,
-    );
-    for (const [order, host] of config.pds.entries()) {
-      await registry.stageHostWithCredentials(
-        {
-          host: {
-            hostId: host.id,
-            serviceDid: host.did,
-            publicUrl: host.url,
-            internalUrl: host.internalUrl,
-            order,
-          },
-          credentials: {
-            outboundPassword: host.adminPassword,
-            inboundToken: randomBytes(32).toString("base64url"),
-          },
-        },
-        0,
-        `stage-${host.id}`,
-      );
-      const attempt = await checks.begin(host.id, 1);
-      const receipt = await checks.complete(host.id, 1, attempt.attemptId, {
-        publicDidOk: true,
-        internalDidOk: true,
-        publicMetadataOk: true,
-        internalMetadataOk: true,
-        adminAttempted: true,
-        adminOk: true,
-        reason: "ok",
-      });
-      const attestation = await enrollment.attest(host.id, {
-        revision: 1,
-        receiptId: receipt.receiptId,
-        idempotencyKey: `attest-${host.id}`,
-        emptyStock: true,
-        manifestApplied: true,
-        callbackCredentialApplied: true,
-        restartedBeforeCheck: true,
-      });
-      await enrollment.associate(host.id, {
-        revision: 1,
-        attestationId: attestation.attestationId,
-        idempotencyKey: `associate-${host.id}`,
-      });
-      for (let count = 0; count < 2; count++)
-        await health.complete(
-          await health.claim(
-            host.id,
-            1,
-            30000,
-            0,
-            registryPolicy(await registry.readHostRevision(host.id, 1)),
-          ),
-          { publicOk: true, internalOk: true },
+  const seeded = await seedRegistry(db, config.pds, {
+    verifier: registryVerifier,
+    policy: registryPolicy,
+  });
+  const registryLifecycle = seeded.lifecycle;
+  const registryClient = seeded.registry;
+  const registryChecks = seeded.checks;
+  const registeredPlacement = (connection) => {
+    const placement = seeded.placement(connection);
+    if (drainAfterHint) {
+      const preflight = placement.preflight;
+      placement.preflight = async (...args) => {
+        const result = await preflight(...args);
+        await registryLifecycle.transition(
+          "pds2",
+          "drain",
+          1,
+          1,
+          "drain-after-hint",
         );
-      await lifecycle.transition(host.id, "enable", 1, 0, `enable-${host.id}`);
+        drainAfterHint = false;
+        placement.preflight = preflight;
+        return result;
+      };
     }
-    registryLifecycle = lifecycle;
-    registryClient = registry;
-    registryChecks = checks;
-    placementFactory = (connection) => {
-      const placement = createPdsPlacement(
-        connection,
-        () => trust,
-        registryPolicy,
-        keyring,
-      );
-      if (drainAfterHint) {
-        const preflight = placement.preflight;
-        placement.preflight = async (...args) => {
-          const result = await preflight(...args);
-          await lifecycle.transition("pds2", "drain", 1, 1, "drain-after-hint");
-          drainAfterHint = false;
-          placement.preflight = preflight;
-          return result;
-        };
-      }
-      if (drainAfterReserve) {
-        const reserve = placement.reserve;
-        placement.reserve = async (...args) => {
-          const saved = await reserve(...args);
-          await lifecycle.transition(
-            "pds2",
-            "drain",
-            1,
-            1,
-            "drain-after-reserve",
-          );
-          drainAfterReserve = false;
-          return saved;
-        };
-      }
-      return placement;
-    };
-  }
+    if (drainAfterReserve) {
+      const reserve = placement.reserve;
+      placement.reserve = async (...args) => {
+        const saved = await reserve(...args);
+        await registryLifecycle.transition(
+          "pds2",
+          "drain",
+          1,
+          1,
+          "drain-after-reserve",
+        );
+        drainAfterReserve = false;
+        return saved;
+      };
+    }
+    return placement;
+  };
   const genesis = await plc.createOp({
     signingKey: sourceKey.did(),
     rotationKeys: [rotation.did()],
@@ -231,7 +130,7 @@ async function fixture(
     handle: "alice.entryway.atmosbox.test",
     email: "alice@example.com",
     pdsId: "pds1",
-    ...(registryMode ? { pdsRevision: 1 } : {}),
+    pdsRevision: 1,
     pdsUrl: config.pds[0].url,
     status: "active",
   };
@@ -367,7 +266,7 @@ async function fixture(
       assert.ok(node.exists);
       node.active = !body.deactivated.applied;
     } else if (method === "com.atproto.admin.getAccountInfo") {
-      if (registryMode && pds.id === "pds2") {
+      if (pds.id === "pds2") {
         const attempts = await db.read("external_operation_attempts");
         state.probeMarkedBeforeRequest = attempts.some(
           (attempt) =>
@@ -397,8 +296,7 @@ async function fixture(
       result = {
         activated: node.active,
         validDid:
-          currentOp.services.atproto_pds.endpoint ===
-          (registryMode ? new URL(pds.url).origin : pds.url),
+          currentOp.services.atproto_pds.endpoint === new URL(pds.url).origin,
         indexedRecords: node.imported ? 1 : 0,
         expectedBlobs: node.imported ? 1 : 0,
         importedBlobs: node.blob ? 1 : 0,
@@ -548,13 +446,11 @@ async function fixture(
       config,
       accounts,
       security,
-      ...(placementFactory
-        ? {
-            placement: placementFactory(db, config),
-            registryTransport: (url, options) => fetch(url, options),
-            registryVerifier,
-          }
-        : {}),
+      placement: placementFactory
+        ? placementFactory(db, config)
+        : registeredPlacement(db),
+      registryTransport: (url, options) => fetch(url, options),
+      registryVerifier,
       legacy: {},
     });
   };
@@ -779,7 +675,7 @@ test("unknown or foreign DIDs, invalid target and missing email proof cannot sta
   assert.equal(await f.migration.status(f.actor), null);
 });
 
-test("an existing destination account is rejected before source freeze or proof consumption", async (t) => {
+test("an existing destination account is refused before any target write or source effect", async (t) => {
   const f = await fixture(t);
   f.state.target.exists = true;
   await assert.rejects(
@@ -790,12 +686,27 @@ test("an existing destination account is rejected before source freeze or proof 
     }),
     { error: "TargetAccountExists" },
   );
-  assert.equal(f.getProofUsed(), false);
+  // The registry path consumes the migration proof at admission, before the
+  // durable destination probe; the refusal must still precede every target
+  // write and source effect, and leave the journaled operation recoverable.
   assert.equal(f.state.source.active, true);
-  assert.equal(await f.migration.status(f.actor), null);
+  const status = await f.migration.status(f.actor);
+  assert.deepEqual(status, {
+    id: `migrate:${f.row.did}`,
+    did: f.row.did,
+    phase: "authorized",
+    lastError: "TargetAccountExists",
+    sourcePdsId: "pds1",
+    targetPdsId: "pds2",
+    updatedAt: status.updatedAt,
+  });
+  assert.deepEqual(
+    f.state.calls.filter((call) => call.startsWith("pds2/")),
+    ["pds2/com.atproto.admin.getAccountInfo"],
+  );
 });
 
-test("lost PLC authority and arbitrary signed operation are rejected before source deactivation", async (t) => {
+test("a lost PLC authority is rejected before source deactivation", async (t) => {
   const f = await fixture(t);
   const incorrect = await plc.createUpdateOp(
     f.getCurrent(),
@@ -814,7 +725,15 @@ test("lost PLC authority and arbitrary signed operation are rejected before sour
     }),
     { error: "InvalidPlcOperation" },
   );
-  assert.equal(f.getProofUsed(), false);
+  // Admission consumed the proof; the malformed operation must still have been
+  // rejected before any source or target effect.
+  assert.equal(f.getProofUsed(), true);
+  assert.equal(f.state.source.active, true);
+  assert.equal(f.state.target.exists, false);
+});
+
+test("a foreign rotation authority is rejected before source deactivation", async (t) => {
+  const f = await fixture(t);
   const foreign = await Secp256k1Keypair.create({ exportable: true });
   f.setCurrent(
     await plc.createUpdateOp(f.getCurrent(), f.rotation, (op) => ({
@@ -849,7 +768,8 @@ test("a matching supplied signed PLC update is accepted and persisted unchanged"
         ...op.services,
         atproto_pds: {
           type: "AtprotoPersonalDataServer",
-          endpoint: f.config.pds[1].url,
+          // The registry reserves the non-staged PLC endpoint as the bare origin.
+          endpoint: new URL(f.config.pds[1].url).origin,
         },
       },
     }),
@@ -861,6 +781,10 @@ test("a matching supplied signed PLC update is accepted and persisted unchanged"
     plcOp: operation,
   });
   assert.deepEqual(f.getCurrent(), operation);
+  assert.equal(
+    operation.services.atproto_pds.endpoint,
+    new URL(f.config.pds[1].url).origin,
+  );
   assert.notEqual(operation.prev, null);
 });
 
@@ -1137,8 +1061,6 @@ test("managed migration pins target and credentials across a recovered target-cr
     },
   });
   const f = await fixture(t, { placementFactory });
-  f.row.pdsRevision = 1;
-  await f.db.set("accounts", f.row.did, f.row);
   f.state.failures.set("target-create-after-plc", true);
   await assert.rejects(
     f.migration.importAccount(f.actor, {
@@ -1166,7 +1088,7 @@ test("managed migration pins target and credentials across a recovered target-cr
 });
 
 test("managed migration uses real registry revisions and credentials through recovery", async (t) => {
-  const f = await fixture(t, { registryMode: true });
+  const f = await fixture(t);
   f.state.failures.set("target-create-after-plc", true);
   await assert.rejects(
     f.migration.importAccount(f.actor, {
@@ -1221,7 +1143,7 @@ test("managed migration uses real registry revisions and credentials through rec
 });
 
 test("real registry drain preserves move intent and refuses before target requests", async (t) => {
-  const f = await fixture(t, { registryMode: true, drainAfterReserve: true });
+  const f = await fixture(t, { drainAfterReserve: true });
   await assert.rejects(
     f.migration.importAccount(f.actor, {
       did: f.row.did,
@@ -1257,7 +1179,7 @@ test("real registry drain preserves move intent and refuses before target reques
 });
 
 test("drain after admitted target read refuses key allocation without claiming zero reads", async (t) => {
-  const f = await fixture(t, { registryMode: true, drainAfterProbe: true });
+  const f = await fixture(t, { drainAfterProbe: true });
   await assert.rejects(
     f.migration.importAccount(f.actor, {
       did: f.row.did,
@@ -1292,7 +1214,7 @@ test("drain after admitted target read refuses key allocation without claiming z
 });
 
 test("lost target read remains uncertain and is recovered before drain refusal", async (t) => {
-  const f = await fixture(t, { registryMode: true });
+  const f = await fixture(t);
   f.state.failures.set("probe-loss", true);
   const input = { did: f.row.did, pdsId: "pds2", token: "migration-proof" };
   await assert.rejects(f.migration.importAccount(f.actor, input));
@@ -1331,7 +1253,7 @@ test("lost target read remains uncertain and is recovered before drain refusal",
 });
 
 test("drain between preflight and read admission prevents the target read", async (t) => {
-  const f = await fixture(t, { registryMode: true, drainAfterHint: true });
+  const f = await fixture(t, { drainAfterHint: true });
   await assert.rejects(
     f.migration.importAccount(f.actor, {
       did: f.row.did,
@@ -1357,7 +1279,7 @@ test("drain between preflight and read admission prevents the target read", asyn
 });
 
 test("managed migration refuses changed verifier policy before contacting a PDS", async (t) => {
-  const f = await fixture(t, { registryMode: true });
+  const f = await fixture(t);
   await f.supersedePolicy("pds2");
   await assert.rejects(
     f.migration.importAccount(f.actor, {
@@ -1374,7 +1296,7 @@ for (const lifecycle of ["draining", "retired"])
   test(`independent PLC signing stays available for a ${lifecycle} target while managed move refuses`, async (t) => {
     const { createProtocolOperations } =
       await import("../../dist/src/compose-protocol-operations.mjs");
-    const f = await fixture(t, { registryMode: true });
+    const f = await fixture(t);
     await f.registryLifecycle.transition(
       "pds2",
       "drain",
@@ -1402,6 +1324,7 @@ for (const lifecycle of ["draining", "retired"])
       db: f.db,
       config: f.config,
       accounts: f.accounts,
+      registryTransport: (url, options) => fetch(url, options),
       plcMail: {
         async queueOtp(request) {
           return {

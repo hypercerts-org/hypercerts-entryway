@@ -1,0 +1,287 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
+import { createPdsOutboundCheckStore } from "../../dist/src/database/drizzle/pds-registry-checks.js";
+import { createPdsEnrollment } from "../../dist/src/database/drizzle/pds-registry-enrollment.js";
+import { createPdsHealthStore } from "../../dist/src/database/drizzle/pds-health.js";
+import { createPdsLifecycle } from "../../dist/src/database/drizzle/pds-lifecycle.js";
+import { createAuthorityPhase } from "../../dist/src/database/drizzle/authority-phase.js";
+import { createPdsPlacement } from "../../dist/src/database/drizzle/pds-placement.js";
+import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
+import { pdsVerifierPolicy } from "../../dist/src/pds/registry-targets.mjs";
+
+/** Passing outbound stock-check observation shared by every seeded host. */
+export const passingRegistryObservation = {
+  publicDidOk: true,
+  internalDidOk: true,
+  publicMetadataOk: true,
+  internalMetadataOk: true,
+  adminAttempted: true,
+  adminOk: true,
+  reason: "ok",
+};
+
+/** Trust recorded in the seeded host manifests. Placements built through the
+ * returned factory reuse it, so stored fingerprints stay verifiable. */
+const fixtureTrust = {
+  issuer: "https://entryway.example",
+  serviceDid: "did:web:entryway.example",
+  jwtPublicKeyHex: "public",
+  plcRotationKeyDid: "did:key:fixture",
+};
+
+/**
+ * Seed an empty registry authority with associated, enabled hosts.
+ *
+ * Must run on a `registry-bootstrap` database before any product row is
+ * written: association in the bootstrap phase requires an empty product
+ * authority. Each host goes through stage → outbound check → attest →
+ * associate (or the fixture-only staged association below), then the phase
+ * activates and two passing health samples enable the host.
+ *
+ * hosts: [{ id, did, url, internalUrl, order?, adminPassword?,
+ *           stagedIncomingMigration? }]. `adminPassword` becomes the host's
+ * outbound credential so fixtures can assert the sent Basic authorization.
+ *
+ * options: enable (health samples + lifecycle enable, default true),
+ * activate (authority phase to registry-serving, default true), verifier
+ * ({ targets, ca }; defaults to the host origins dialled at 127.0.0.1 with a
+ * fixture CA), policy ((revision) => fingerprint override).
+ *
+ * Returns { keyring, trust, verifier, policyFor, registry, checks, enrollment,
+ * health, lifecycle, phase, credentials, placement }, where `credentials` maps
+ * host id to the effective { adminPassword, inboundToken } and
+ * `placement(connection = db)` builds a matching createPdsPlacement.
+ */
+export async function seedRegistry(db, hosts, options = {}) {
+  const {
+    enable = true,
+    activate = true,
+    verifier = {
+      targets: new Map(
+        [
+          ...new Set(
+            hosts.flatMap((host) =>
+              [host.url, host.internalUrl ?? host.url].map(
+                (value) => new URL(value).origin,
+              ),
+            ),
+          ),
+        ].map((origin) => [origin, ["127.0.0.1"]]),
+      ),
+      ca: Buffer.from("fixture"),
+    },
+    policy,
+  } = options;
+  const keyring = parsePdsRegistryKeyring({
+    activeKeyId: "seed",
+    keys: { seed: randomBytes(32).toString("base64") },
+  });
+  const policyFor =
+    policy ?? ((revision) => pdsVerifierPolicy(revision, verifier));
+  const registry = createPdsRegistry(db, keyring, () => fixtureTrust);
+  const checks = createPdsOutboundCheckStore(db, () => fixtureTrust, policyFor);
+  const enrollment = createPdsEnrollment(db, registry, checks);
+  const health = createPdsHealthStore(db);
+  const lifecycle = createPdsLifecycle(
+    db,
+    registry,
+    health,
+    () => fixtureTrust,
+    policyFor,
+  );
+  const phase = createAuthorityPhase(db, lifecycle, async () => {});
+  const credentials = {};
+  for (const [index, host] of hosts.entries()) {
+    const secret = {
+      adminPassword:
+        host.adminPassword ?? randomBytes(24).toString("base64url"),
+      inboundToken: randomBytes(32).toString("base64url"),
+    };
+    credentials[host.id] = secret;
+    await registry.stageHostWithCredentials(
+      {
+        host: {
+          hostId: host.id,
+          serviceDid: host.did,
+          publicUrl: host.url,
+          internalUrl: host.internalUrl ?? host.url,
+          order: host.order ?? index,
+          ...(host.stagedIncomingMigration === true
+            ? { stagedIncomingMigration: true }
+            : {}),
+        },
+        credentials: {
+          outboundPassword: secret.adminPassword,
+          inboundToken: secret.inboundToken,
+        },
+      },
+      0,
+      `seed-stage-${host.id}`,
+    );
+    const attempt = await checks.begin(host.id, 1);
+    const receipt = await checks.complete(
+      host.id,
+      1,
+      attempt.attemptId,
+      passingRegistryObservation,
+    );
+    if (host.stagedIncomingMigration === true) {
+      // Fixture-only: a staged revision cannot pass the operator attest or
+      // associate checks, so the association rows are written directly to
+      // model a host already associated under a staged contract. The operator
+      // path for staged mode is the mode change on an associated host.
+      await associateStagedRevision(db, host.id, 1, receipt);
+    } else {
+      const attestation = await enrollment.attest(host.id, {
+        revision: 1,
+        receiptId: receipt.receiptId,
+        idempotencyKey: `seed-attest-${host.id}`,
+        emptyStock: true,
+        manifestApplied: true,
+        callbackCredentialApplied: true,
+        restartedBeforeCheck: true,
+      });
+      await enrollment.associate(host.id, {
+        revision: 1,
+        attestationId: attestation.attestationId,
+        idempotencyKey: `seed-associate-${host.id}`,
+      });
+    }
+  }
+  if (activate) await phase.activate(1, "seed-activate");
+  if (enable)
+    for (const host of hosts) {
+      for (let pass = 0; pass < 2; pass++)
+        await health.complete(
+          await health.claim(
+            host.id,
+            1,
+            30_000,
+            0,
+            policyFor(await registry.readHostRevision(host.id, 1)),
+          ),
+          { publicOk: true, internalOk: true },
+        );
+      await lifecycle.transition(
+        host.id,
+        "enable",
+        1,
+        0,
+        `seed-enable-${host.id}`,
+      );
+    }
+  return {
+    keyring,
+    trust: fixtureTrust,
+    verifier,
+    policyFor,
+    registry,
+    checks,
+    enrollment,
+    health,
+    lifecycle,
+    phase,
+    credentials,
+    placement: (connection = db) =>
+      createPdsPlacement(connection, () => fixtureTrust, policyFor, keyring),
+  };
+}
+
+/** Fixture-only association of a staged revision, bypassing the operator
+ * attest/associate checks that refuse a staged manifest. */
+async function associateStagedRevision(db, hostId, revision, receipt) {
+  const snapshot = {
+    revision: receipt.revision,
+    direction: receipt.direction,
+    receiptId: receipt.receiptId,
+    generation: receipt.generation,
+    manifestFingerprint: receipt.manifestFingerprint,
+    verifierVersion: receipt.verifierVersion,
+    verifierPolicyFingerprint: receipt.verifierPolicyFingerprint,
+    verifierPolicyGeneration: receipt.verifierPolicyGeneration,
+    observedAt: receipt.observedAt,
+    completedAt: receipt.completedAt,
+    expiresAt: receipt.expiresAt,
+    expired: receipt.expired,
+    publicDidOk: receipt.publicDidOk,
+    internalDidOk: receipt.internalDidOk,
+    publicMetadataOk: receipt.publicMetadataOk,
+    internalMetadataOk: receipt.internalMetadataOk,
+    adminAttempted: receipt.adminAttempted,
+    adminOk: receipt.adminOk,
+    reason: receipt.reason,
+  };
+  await db.transact(async () => {
+    const now = await db.databaseTime();
+    const attestationId = randomUUID();
+    await db.insert("pds_host_enrollment_events", {
+      id: attestationId,
+      host_id: hostId,
+      revision,
+      kind: "attest",
+      principal_class: "global-admin",
+      idempotency_key: `seed-attest-${hostId}`,
+      request: JSON.stringify([
+        revision,
+        receipt.receiptId,
+        true,
+        true,
+        true,
+        true,
+      ]),
+      receipt_id: receipt.receiptId,
+      attestation_id: attestationId,
+      generation: receipt.generation,
+      policy_generation: receipt.verifierPolicyGeneration,
+      manifest_fingerprint: receipt.manifestFingerprint,
+      receipt_snapshot: JSON.stringify(snapshot),
+      expires_at: receipt.expiresAt,
+      created_at: now,
+      result: JSON.stringify({
+        attestationId,
+        hostId,
+        revision,
+        receiptId: receipt.receiptId,
+        expiresAt: receipt.expiresAt,
+        association: "unassociated",
+        inbound: "unproven",
+      }),
+    });
+    const changed = await db.update(
+      "pds_hosts",
+      { association: "associated", active_revision: revision },
+      and(
+        eq(db.tables.pds_hosts.id, hostId),
+        eq(db.tables.pds_hosts.revision, revision),
+        eq(db.tables.pds_hosts.association, "unassociated"),
+      ),
+    );
+    if (changed !== 1) throw new Error("PdsEnrollmentConflict");
+    await db.insert("pds_host_enrollment_events", {
+      id: randomUUID(),
+      host_id: hostId,
+      revision,
+      kind: "associate",
+      principal_class: "global-admin",
+      idempotency_key: `seed-associate-${hostId}`,
+      request: JSON.stringify([revision, attestationId]),
+      receipt_id: receipt.receiptId,
+      attestation_id: attestationId,
+      generation: receipt.generation,
+      policy_generation: receipt.verifierPolicyGeneration,
+      manifest_fingerprint: receipt.manifestFingerprint,
+      receipt_snapshot: JSON.stringify(snapshot),
+      expires_at: receipt.expiresAt,
+      created_at: now,
+      result: JSON.stringify({
+        hostId,
+        revision,
+        attestationId,
+        association: "associated",
+        lifecycle: "disabled",
+        inbound: "unproven",
+      }),
+    });
+  });
+}

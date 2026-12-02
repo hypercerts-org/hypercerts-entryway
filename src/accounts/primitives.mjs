@@ -5,7 +5,10 @@ import { HttpError } from "../http/http-error.mjs";
 import { xrpc, registryXrpc } from "../pds/client.mjs";
 import { authorizeRegistryAttempt } from "../pds/registry-policy.mjs";
 import { pdsVerifierPolicy } from "../pds/registry-targets.mjs";
-import { registryPdsTarget } from "../pds/registry-transport.mjs";
+import {
+  registryPdsTarget,
+  registryPdsFetch,
+} from "../pds/registry-transport.mjs";
 
 export function createAccountPrimitives({
   db,
@@ -14,6 +17,7 @@ export function createAccountPrimitives({
   ownership,
   placement,
   registryVerifier,
+  registryTransport = registryPdsFetch,
 }) {
   const claimHandle = async (handle, did) =>
     await storage.reserveHandle(handle, did);
@@ -82,6 +86,7 @@ export function createAccountPrimitives({
             input,
             authorization,
             registryVerifier,
+            registryTransport,
           )
         : xrpc(p.internalUrl, method, input, authorization);
     };

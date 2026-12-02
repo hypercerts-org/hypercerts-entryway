@@ -15,9 +15,18 @@ export async function xrpc(url, nsid, body, authorization) {
   return readXrpcResponse(res, url, nsid);
 }
 
-/** Bounded XRPC for a registry-owned target with pinned TLS and dial address. */
-export async function registryXrpc(url, nsid, body, authorization, verifier) {
-  const res = await registryPdsFetch(
+/** Bounded XRPC for a registry-owned target with pinned TLS and dial address.
+ * The transport defaults to the pinned registry transport; only tests inject a
+ * controlled one. */
+export async function registryXrpc(
+  url,
+  nsid,
+  body,
+  authorization,
+  verifier,
+  transport = registryPdsFetch,
+) {
+  const res = await transport(
     new URL(`/xrpc/${nsid}`, url),
     {
       method: body === undefined ? "GET" : "POST",

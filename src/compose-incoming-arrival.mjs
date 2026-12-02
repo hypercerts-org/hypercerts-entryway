@@ -69,6 +69,7 @@ export async function createIncomingArrival({
   accounts,
   legacy,
   oauth,
+  registryTransport = registryPdsFetch,
 }) {
   return composeIncomingArrival({
     db,
@@ -77,6 +78,7 @@ export async function createIncomingArrival({
     accounts,
     legacy,
     authentication: oauth,
+    registryTransport,
     browserFlow: {
       loadBrowser: (request) => oauth.loadBrowser(request, request.res),
       checkCsrf: oauth.checkCsrf,
@@ -92,6 +94,7 @@ export async function composeIncomingArrival({
   legacy,
   authentication,
   browserFlow,
+  registryTransport = registryPdsFetch,
 }) {
   const invitation = await createInvites({ db, config, accounts });
   const { rateLimit } = await createProtocolChallenges({
@@ -103,6 +106,7 @@ export async function composeIncomingArrival({
     db,
     config,
     accounts,
+    registryTransport,
   });
   const placement = async (pdsId, revision) =>
     revision === undefined
@@ -160,7 +164,7 @@ export async function composeIncomingArrival({
                   accounts.registryVerifier,
                   { ...pds, revision: saved.pdsRevision },
                 );
-                return registryPdsFetch(
+                return registryTransport(
                   url,
                   options,
                   accounts.registryVerifier,

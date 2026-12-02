@@ -1,4 +1,5 @@
 import { snapshotPdsRegistryVerifier } from "./pds/registry-targets.mjs";
+import { registryPdsFetch } from "./pds/registry-transport.mjs";
 import { createOperationOwnership } from "./accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "./database/drizzle/operation-ownership.js";
 import { genesisRotationKeys } from "./plc/policy.js";
@@ -23,6 +24,7 @@ export async function createAccounts({
   workerId,
   placement,
   registryVerifier,
+  registryTransport = registryPdsFetch,
   ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),
     workerId,
@@ -70,6 +72,7 @@ export async function createAccounts({
     ownership,
     placement,
     registryVerifier,
+    registryTransport,
   });
   const observeCustody = async (did) => {
     const observation = await readCustodyObservation(
@@ -92,6 +95,7 @@ export async function createAccounts({
     custody,
     placement,
     registryVerifier,
+    registryTransport,
     ...shared,
   };
   const registration = createRegistration(context);

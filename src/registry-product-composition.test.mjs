@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { once } from "node:events";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Writable } from "node:stream";
@@ -9,6 +10,7 @@ import { openDatabase } from "../dist/src/database/connection.js";
 import { testDatabaseConfiguration } from "../tests/support/database-fixture.mjs";
 import { parsePdsRegistryKeyring } from "../dist/src/database/pds-registry-crypto.js";
 import { createLifecycle } from "../dist/src/http/lifecycle.js";
+import { registryXrpc } from "../dist/src/pds/client.mjs";
 import { createRegistryBootstrap } from "../dist/src/compose-registry-bootstrap.mjs";
 import { createApp } from "../dist/src/app.mjs";
 import { createMailFeature } from "../dist/src/mail/create-mail.js";
@@ -255,4 +257,45 @@ test("registry product assembly requires serving and discovers associated hosts"
   const prior = fetched.length;
   await login("https://outside.example");
   assert.equal(fetched.length, prior);
+});
+
+test("production composition pins the registry transport", async () => {
+  // Without an injected transport the bounded XRPC refuses an origin outside
+  // the approved targets before dialing, which only the pinned registry
+  // transport does.
+  const verifier = {
+    targets: new Map([["https://host.example", ["127.0.0.1"]]]),
+    ca: Buffer.from("fixture"),
+  };
+  await assert.rejects(
+    registryXrpc(
+      "https://outside.example/",
+      "com.atproto.admin.getAccountInfo",
+      undefined,
+      undefined,
+      verifier,
+    ),
+    /PdsTargetNotAllowed/,
+  );
+  // No production entry point injects a test transport, and every composition
+  // that accepts a transport defaults to the pinned registry one.
+  for (const file of [
+    "src/compose-accounts.mjs",
+    "src/compose-incoming-arrival.mjs",
+    "src/compose-protocol-operations.mjs",
+  ])
+    assert.match(
+      readFileSync(file, "utf8"),
+      /registryTransport = registryPdsFetch/,
+      `${file} must default to the pinned registry transport`,
+    );
+  for (const file of [
+    "src/main.mjs",
+    "src/app.mjs",
+    "src/compose-registry-bootstrap.mjs",
+  ])
+    assert.ok(
+      !readFileSync(file, "utf8").match(/registryTransport: [^=]/),
+      `${file} must not inject a registry transport`,
+    );
 });
