@@ -1,4 +1,4 @@
-import { and, eq, ne, or } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
 import { isValidDid } from "@atproto/syntax";
 import type { DatabaseExecutor, TableName } from "../executor.js";
 import { assertCompletedSignupReferences } from "./pds-signup-reference-proof.js";
@@ -344,4 +344,78 @@ export async function assertNoPdsHostReferences(
       continue;
     throw new Error("PdsEnrollmentReferencesUnmapped");
   }
+}
+
+const modeWorkPurposes = [
+  "incoming-arrival",
+  "external-migration",
+  "managed-migration",
+  "registration",
+  "unbound-key",
+] as const;
+export type PdsModeWorkPurpose = (typeof modeWorkPurposes)[number];
+
+export interface PdsUnfinishedModeWork {
+  /** Claimed arrivals that are neither completed nor cancelled. */
+  claimedArrivals: number;
+  /**
+   * Reserved or dispatched destination reservations whose operation is missing
+   * or unfinished, by purpose. This covers incoming arrivals, external imports,
+   * managed moves into the host, signups and standalone signing keys.
+   */
+  reservations: Record<PdsModeWorkPurpose, number>;
+}
+
+/**
+ * Work on this host that a change of staged incoming migration capability
+ * would strand. Reads only; callers must share the authority transaction that
+ * changes the active revision.
+ */
+export async function unfinishedModeWork(
+  db: DatabaseExecutor,
+  hostId: string,
+): Promise<PdsUnfinishedModeWork> {
+  const arrivals = db.tables.arrivals,
+    reservations = db.tables.pds_placement_reservations,
+    operations = db.tables.authority_operations;
+  const claimedArrivals = (
+    await db.read("arrivals", {
+      where: and(
+        eq(arrivals.pds_id, hostId),
+        isNotNull(arrivals.claim_operation_id),
+        isNull(arrivals.completed_at),
+        isNull(arrivals.cancelled_at),
+      )!,
+    })
+  ).length;
+  const counts = Object.fromEntries(
+    modeWorkPurposes.map((purpose) => [purpose, 0]),
+  ) as Record<PdsModeWorkPurpose, number>;
+  for (const reservation of await db.read("pds_placement_reservations", {
+    where: and(
+      eq(reservations.host_id, hostId),
+      inArray(reservations.state, ["reserved", "dispatched"]),
+      inArray(reservations.purpose, [...modeWorkPurposes]),
+    )!,
+  })) {
+    const [operation] = await db.read("authority_operations", {
+      where: eq(operations.id, reservation.operation_id),
+    });
+    if (!operation || operation.pending || operation.state !== "complete")
+      counts[reservation.purpose as PdsModeWorkPurpose] += 1;
+  }
+  return { claimedArrivals, reservations: counts };
+}
+
+/** Refuses a mode change while any work counted by unfinishedModeWork remains. */
+export async function assertNoUnfinishedModeWork(
+  db: DatabaseExecutor,
+  hostId: string,
+): Promise<void> {
+  const work = await unfinishedModeWork(db, hostId);
+  if (
+    work.claimedArrivals ||
+    Object.values(work.reservations).some((count) => count)
+  )
+    throw new Error("PdsModeChangeBlocked");
 }
