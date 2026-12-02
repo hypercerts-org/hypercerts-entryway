@@ -24,10 +24,12 @@ import { join } from "node:path";
 import test from "node:test";
 import express from "express";
 import { exportJWK, generateKeyPair } from "jose";
+import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 import {
-  openTestDatabase,
-  testDatabaseConfiguration,
-} from "../support/database-fixture.mjs";
+  insertPlacedAccount,
+  placementClaimVerifier,
+  seedRegistry,
+} from "../support/registry-fixture.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createOAuth } from "../../dist/src/features/oauth-authorization/provider.mjs";
 import { createLegacy } from "../../dist/src/oauth/legacy-credentials.mjs";
@@ -50,29 +52,60 @@ async function fixture(t, { initialLogin = true, independent = false } = {}) {
     dpopSecret: randomBytes(32).toString("hex"),
     betterAuthSecret: randomBytes(32).toString("hex"),
     handleDomains: [".entryway.atmosbox.test"],
-    pds: [
-      {
-        id: "pds1",
-        did: "did:web:pds1.entryway.atmosbox.test",
-        url: "https://pds1.entryway.atmosbox.test",
-      },
-      {
-        id: "pds2",
-        did: "did:web:pds2.entryway.atmosbox.test",
-        url: "https://pds2.entryway.atmosbox.test",
-      },
-    ],
+    // Transitional provider constructor input; never a host source.
+    pds: [],
   };
-  let db = await openTestDatabase(path);
+  const hosts = [
+    {
+      id: "pds1",
+      did: "did:web:pds1.entryway.atmosbox.test",
+      // Canonical origin form: registry staging stores the normalized URL
+      // and placed rows carry it back.
+      url: "https://pds1.entryway.atmosbox.test/",
+    },
+    {
+      id: "pds2",
+      did: "did:web:pds2.entryway.atmosbox.test",
+      url: "https://pds2.entryway.atmosbox.test/",
+    },
+  ];
+  // Seeding the registry requires a registry-bootstrap authority, so the
+  // fixture opens the database the way the product does in that phase.
+  const open = async () =>
+    openDatabase(await testDatabaseConfiguration(path), "registry-bootstrap");
+  let db = await open();
   // Registered before anything can throw, so the database never leaks.
   t.after(async () => {
     await db.close();
     rmSync(directory, { recursive: true, force: true });
   });
+  // The host list is seeded into the real registry; the storage guard is the
+  // same placement claim verifier the product composition builds.
+  const seeded = await seedRegistry(db, hosts);
+  let placement = seeded.placement(db);
+  let ownership = createOperationOwnership({
+    store: createOperationOwnershipStore(db),
+    workerId: "account-security-fixture",
+  });
   // Local account authority is real SQLite; external PDS deletion is the only
   // mocked boundary. Better Auth, password hashing, and token stores are real.
-  let storage = createAccountStorage(db, config.pds);
+  let storage = createAccountStorage(
+    db,
+    hosts,
+    placementClaimVerifier(placement, ownership),
+  );
   const accounts = {
+    get placement() {
+      return placement;
+    },
+    associatedPds: () => placement.associatedResources(),
+    async resourceFor(row) {
+      const resource = await placement.resolveLiveAssociated(
+        row.pdsId,
+        row.pdsRevision,
+      );
+      return resource?.url === row.pdsUrl ? resource : undefined;
+    },
     get storage() {
       return storage;
     },
@@ -92,7 +125,8 @@ async function fixture(t, { initialLogin = true, independent = false } = {}) {
     },
     async save(row) {
       if (await storage.getByDid(row.did)) await storage.saveAccount(row);
-      else await storage.insertAccount(row);
+      else
+        await insertPlacedAccount({ db, placement, ownership, storage }, row);
     },
     async deleteAccount(did) {
       await accounts.save({ ...(await accounts.get(did)), status: "deleted" });
@@ -104,7 +138,9 @@ async function fixture(t, { initialLogin = true, independent = false } = {}) {
     handle: "alice.entryway.atmosbox.test",
     status: "active",
     pdsId: "pds1",
-    pdsUrl: config.pds[0].url,
+    pdsUrl: hosts[0].url,
+    // The seeded host's active revision, which the placed writer stores.
+    pdsRevision: 1,
   };
   const bob = {
     ...alice,
@@ -114,7 +150,18 @@ async function fixture(t, { initialLogin = true, independent = false } = {}) {
   };
   await accounts.save(alice);
   await accounts.save(bob);
-  const f = { accounts, config, alice, bob, failMail: false, sends: 0 };
+  const f = {
+    accounts,
+    config,
+    hosts,
+    alice,
+    bob,
+    failMail: false,
+    sends: 0,
+    get placement() {
+      return placement;
+    },
+  };
   if (independent && db.backend === "postgresql") {
     const configuration = await testDatabaseConfiguration(path);
     f.contenderName = `entryway-credential-${randomUUID()}`;
@@ -122,7 +169,16 @@ async function fixture(t, { initialLogin = true, independent = false } = {}) {
     url.searchParams.set("application_name", f.contenderName);
     f.secondDb = await openDatabase({ ...configuration, url: String(url) });
     t.after(() => f.secondDb.close());
-  } else f.secondDb = db;
+    f.secondPlacement = seeded.placement(f.secondDb);
+    f.secondOwnership = createOperationOwnership({
+      store: createOperationOwnershipStore(f.secondDb),
+      workerId: f.contenderName,
+    });
+  } else {
+    f.secondDb = db;
+    f.secondPlacement = placement;
+    f.secondOwnership = ownership;
+  }
   const messages = new Map();
   async function boot() {
     const read = db.get.bind(db);
@@ -206,10 +262,22 @@ async function fixture(t, { initialLogin = true, independent = false } = {}) {
     };
   };
   f.token = async (email) => (await db.get("outbox", email)).token;
+  // Registry-admitted row writer; the bindings track reopen().
+  f.insertPlaced = (row) =>
+    insertPlacedAccount({ db, placement, ownership, storage }, row);
   f.reopen = async () => {
     await db.close();
-    db = await openTestDatabase(path);
-    storage = createAccountStorage(db, config.pds);
+    db = await open();
+    placement = seeded.placement(db);
+    ownership = createOperationOwnership({
+      store: createOperationOwnershipStore(db),
+      workerId: "account-security-fixture",
+    });
+    storage = createAccountStorage(
+      db,
+      hosts,
+      placementClaimVerifier(placement, ownership),
+    );
     await boot();
   };
   await boot();
@@ -450,7 +518,11 @@ test(
       await Promise.allSettled([issuing]);
       throw error;
     }
-    const otherStorage = createAccountStorage(f.secondDb, f.config.pds);
+    const otherStorage = createAccountStorage(
+      f.secondDb,
+      f.hosts,
+      placementClaimVerifier(f.secondPlacement, f.secondOwnership),
+    );
     const otherAccounts = {
       storage: otherStorage,
       get: (did) => otherStorage.getByDid(did),
@@ -1021,7 +1093,7 @@ test("ordinary email change rejects another DID's normalized primary email and k
     did: "did:plc:cccccccccccccccccccccccc",
     handle: "shared-sibling.entryway.atmosbox.test",
   };
-  await f.accounts.storage.insertAccount(sibling);
+  await f.insertPlaced(sibling);
   await f.accounts.storage.bindVerifiedIdentity({
     did: sibling.did,
     email: sibling.email,
@@ -1101,7 +1173,7 @@ test("ordinary email change rejects another DID's primary even when a migration 
     userId: destination.user.id,
     sessionId: destination.actor.sessionId,
     targetPdsId: "pds1",
-    targetPdsUrl: f.config.pds[0].url,
+    targetPdsUrl: f.hosts[0].url,
   };
   await f.accounts.storage.reserveExternalMigration(reservation);
   const aliceBefore = await f.accounts.get(f.alice.did);
@@ -1177,7 +1249,7 @@ test("verified email change rejects mixed or stale migration reservation owners"
           userId: destination.user.id,
           sessionId: destination.actor.sessionId,
           targetPdsId: "pds1",
-          targetPdsUrl: f.config.pds[0].url,
+          targetPdsUrl: f.hosts[0].url,
         });
 
       if (scenario === "mixed-owners")
@@ -1267,7 +1339,7 @@ test("external reserved owner can renew verified sign-in while another user rema
     userId: owner.user.id,
     sessionId: owner.actor.sessionId,
     targetPdsId: "pds1",
-    targetPdsUrl: f.config.pds[0].url,
+    targetPdsUrl: f.hosts[0].url,
   });
   assert.deepEqual(
     await f.accounts.storage.getExternalReservationByEmail(email),
@@ -1321,7 +1393,7 @@ test("backup confirmation rechecks an address claimed as primary after the reque
     email,
     handle: "claimed.entryway.atmosbox.test",
   };
-  await f.accounts.storage.insertAccount(owner);
+  await f.insertPlaced(owner);
 
   await assert.rejects(
     f.security.confirmBackupEmail(f.actor, {
@@ -2096,10 +2168,17 @@ test("claimed arrivals reject email availability, pending, backup and final auth
   const email = "arrival@example.com";
   const userId = await f.accounts.storage.ensureVerifiedEmailUser(email);
   // Preparation only reads account authority; all writes below use the real helper.
-  const preparing = createArrivalStorage(f.db, f.config.pds, {
-    readAccount: (did) => f.accounts.storage.getByDid(did),
-    readBinding: (did) => f.accounts.storage.getVerifiedBinding(did),
-  });
+  // The registry offer is the arrival's host source: the tuple carries the
+  // seeded host's active revision instead of a configured-host lookup.
+  const preparing = createArrivalStorage(
+    f.db,
+    f.hosts,
+    {
+      readAccount: (did) => f.accounts.storage.getByDid(did),
+      readBinding: (did) => f.accounts.storage.getVerifiedBinding(did),
+    },
+    (hostId, revision) => f.placement.offer(hostId, revision),
+  );
   const sourceKey = await Secp256k1Keypair.create();
   const hotKey = await Secp256k1Keypair.create();
   const sourcePredecessor = await plc.signOperation(
@@ -2119,7 +2198,9 @@ test("claimed arrivals reject email availability, pending, backup and final auth
     email,
     handle: "incoming.entryway.atmosbox.test",
     pdsId: "pds1",
-    endpoint: f.config.pds[0].url,
+    endpoint: f.hosts[0].url,
+    pdsRevision: 1,
+    stagedIncomingMigration: false,
     sourcePlcHead: String(await cidForCbor(sourcePredecessor)),
     sourcePredecessor,
     source: {

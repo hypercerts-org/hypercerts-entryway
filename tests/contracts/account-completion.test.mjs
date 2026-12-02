@@ -207,8 +207,8 @@ test("acknowledged pre-DID key allocation retains saved signup context and recon
   const html = await createSignupForm({
     db: f.db,
     accounts: f.accounts,
+    // Host choices come from the seeded registry placement; no static list.
     config: {
-      pds: [{ id: "pds1", url: "https://pds1.entryway.atmosbox.test" }],
       handleDomains: [".entryway.atmosbox.test"],
     },
     fields: () => "",
