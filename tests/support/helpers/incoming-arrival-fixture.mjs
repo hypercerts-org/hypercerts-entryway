@@ -27,7 +27,12 @@ import { createOperationOwnership } from "../../../dist/src/accounts/operation-o
 import { createOperationOwnershipStore } from "../../../dist/src/database/drizzle/operation-ownership.js";
 import { createAccountStorage } from "../../../dist/src/database/drizzle/account-storage.js";
 import { openDatabase } from "../../../dist/src/database/connection.js";
-import { seedRegistry, placementClaimVerifier } from "../registry-fixture.mjs";
+import {
+  seedRegistry,
+  placementClaimVerifier,
+  registryAccountResources,
+  withPlacedAccountWrite,
+} from "../registry-fixture.mjs";
 
 export const endpoint = "https://destination.example.test";
 export const sourceEndpoint = "https://source.example.test";
@@ -181,7 +186,7 @@ export async function fixture(
   const arrivalStorage = () =>
     createIncomingArrivalStorage({
       db,
-      config: { pds: hosts },
+      config: { pds: [] },
       accounts: { storage, placement },
     });
   const arrivals = arrivalStorage();
@@ -215,7 +220,7 @@ export async function fixture(
   };
   const config = {
     inviteCodeRequired: true,
-    pds: hosts,
+    pds: [],
     issuer: "https://entryway.example.test",
     clientUrl: "https://client.example.test",
     serviceDid: "did:web:entryway.example.test",
@@ -244,6 +249,8 @@ export async function fixture(
   const publicationAttempts = [];
   const accounts = {
     placement,
+    resourceFor: (row) => registryAccountResources(placement).resourceFor(row),
+    associatedPds: () => placement.associatedResources(),
     registryVerifier: options.registryVerifier ?? seeded?.verifier,
     ownership,
     storage,
@@ -475,6 +482,14 @@ export async function fixture(
     },
     legacy,
     storage,
+    insertPlacedAccount: (row, userId) =>
+      withPlacedAccountWrite({ db, placement, ownership }, row, (placed) =>
+        storage.insertAccount({ ...row, ...placed }, userId),
+      ),
+    get placement() {
+      return placement;
+    },
+    registryVerifier: options.registryVerifier ?? seeded?.verifier,
     arrivals,
     backendState,
     async reopen() {
@@ -485,6 +500,7 @@ export async function fixture(
     },
     request,
     config,
+    hosts,
     principal,
     ownership,
     store,

@@ -31,7 +31,7 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
         registry = value;
       },
     });
-    const target = f.config.pds[0];
+    const target = f.hosts[0];
     // The saved staged contract pins the normalized revision URL.
     const savedEndpoint = new URL(endpoint).toString();
     let missing = true;

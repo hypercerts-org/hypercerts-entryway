@@ -1165,7 +1165,7 @@ test("administrator observation permits stock nonsecret additive account fields"
   const transport = new ArrivalPdsClient({
     endpoint,
     did: f.did,
-    pdsDid: f.config.pds[0].did,
+    pdsDid: f.hosts[0].did,
     issuer: f.config.serviceDid,
     jwtJwk: f.config.jwtJwk,
   });

@@ -752,7 +752,7 @@ test("a completed arrival is not reported on a repeat prepare", async (t) => {
 async function ordinaryFamily(f) {
   const minted = await f.legacy.arrivalSessions.prepare({
     did: f.did,
-    pdsId: f.config.pds[0].id,
+    pdsId: f.hosts[0].id,
   });
   await f.legacy.arrivalSessions.persist(minted);
   return minted;
@@ -955,7 +955,7 @@ for (const fault of ["unavailable", "head-race"])
 
 /** A hosted account that appeared after the arrival was prepared. */
 const host = (f, fields) =>
-  f.storage.insertAccount(
+  f.insertPlacedAccount(
     {
       did: `did:plc:${"b".repeat(24)}`,
       email: "someone-else@example.test",

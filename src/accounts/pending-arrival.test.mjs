@@ -123,7 +123,7 @@ test("an unclaimed preparation, including another user's for a hosted DID, never
     createdAt: new Date().toISOString(),
   };
   // Hosting the DID is not blocked by the preparation.
-  await f.storage.insertAccount(row, undefined);
+  await f.insertPlacedAccount(row, undefined);
   assert.equal(await f.storage.hasPendingExternalMigration(f.did), false);
   const guard = createPendingArrivalGuard(f.storage);
   assert.equal(await guard.isPending(row), false);
@@ -134,6 +134,8 @@ test("an unclaimed preparation, including another user's for a hosted DID, never
     config: f.config,
     storage: f.storage,
     ownership: f.ownership,
+    placement: f.placement,
+    registryVerifier: f.registryVerifier,
   });
   await primitives.assertNoMigration(f.did);
   // The preparation is untouched and still unclaimed.
@@ -148,6 +150,8 @@ test("ordinary setStatus cannot activate or deactivate a pending arrival", async
     config: f.config,
     storage: f.storage,
     ownership: f.ownership,
+    placement: f.placement,
+    registryVerifier: f.registryVerifier,
   });
   let adminCalls = 0;
   const setStatus = createStatusChange({
@@ -188,6 +192,8 @@ test("after the one activation the same operations apply to an ordinary account"
     config: f.config,
     storage: f.storage,
     ownership: f.ownership,
+    placement: f.placement,
+    registryVerifier: f.registryVerifier,
   });
   await primitives.assertNoMigration(f.did);
 });
@@ -199,6 +205,8 @@ test("ordinary registration for a pending arrival's email is refused", async (t)
     config: f.config,
     storage: f.storage,
     ownership: f.ownership,
+    placement: f.placement,
+    registryVerifier: f.registryVerifier,
   });
   const registration = createRegistration({
     db: f.db,
@@ -212,6 +220,8 @@ test("ordinary registration for a pending arrival's email is refused", async (t)
     validateHandle: async () => {},
     journal: primitives.journal,
     ownership: f.ownership,
+    placement: f.placement,
+    registryVerifier: f.registryVerifier,
   });
   await assert.rejects(
     registration.create({
@@ -362,6 +372,8 @@ test("the signup form never offers to retry or complete a pending arrival", asyn
     accounts: {
       storage: f.storage,
       ownership: f.ownership,
+      placement: f.placement,
+      registryVerifier: f.registryVerifier,
       get: (did) => f.storage.getByDid(did),
       pendingRegistration: async () => null,
     },
