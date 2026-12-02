@@ -44,11 +44,21 @@ export function placementClaimVerifier(placement, ownership) {
  * claim, reservation and first dispatch that registration itself performs —
  * so a placement-guarded account storage admits a test-written row. `ports`
  * is { db, placement, ownership, storage }; `row.pdsId` must name a seeded,
- * enabled host. A refused insert fails the claim and propagates to the
- * caller, exactly like a refused registration. */
+ * enabled host. Storage failures propagate after settling the fixture marker;
+ * no external PDS request is made by this helper. */
 export async function insertPlacedAccount(ports, row) {
-  const { db, placement, ownership, storage } = ports;
-  await ownership.run(
+  return withPlacedAccountWrite(ports, row, (placed) =>
+    ports.storage.insertAccount({ ...row, ...placed }),
+  );
+}
+
+/** Test maintainers exercising storage writes can use this admitted placement
+ * context for insert or import finalization. It dispatches a fixture marker,
+ * not a PDS request; the callback receives the reserved host tuple. Call the
+ * raw storage instead when testing absent or mismatched placement authority. */
+export async function withPlacedAccountWrite(ports, row, write) {
+  const { db, placement, ownership } = ports;
+  return ownership.run(
     `account:${row.did}`,
     { kind: "fixture-account", request: {}, completeOnReturn: true },
     async () => {
@@ -75,19 +85,25 @@ export async function insertPlacedAccount(ports, row) {
       );
       if (outcome.kind !== "dispatched")
         throw new Error(`Fixture placement ${outcome.kind}`);
-      await storage.insertAccount({
-        ...row,
-        pdsId: reservation.host_id,
-        pdsUrl: reservation.public_target,
-        pdsRevision: reservation.revision,
-      });
-      // The dispatch is a fixture marker, not pending external work; settle it
-      // so the claim can complete.
+      // No request leaves the fixture. Acknowledge the dispatch marker before
+      // the local storage transaction, including when that transaction fails.
       await createOperationOwnershipStore(db).acknowledgeExternal(
         claim,
         outcome.attempt,
         null,
       );
+      try {
+        return await write({
+          pdsId: reservation.host_id,
+          pdsUrl: reservation.public_target,
+          pdsRevision: reservation.revision,
+        });
+      } catch (error) {
+        // Storage owns its rollback. There is no uncertain PDS work to resume;
+        // settle this test admission while preserving the original failure.
+        await ownership.checkpoint("complete", null, false);
+        throw error;
+      }
     },
   );
 }

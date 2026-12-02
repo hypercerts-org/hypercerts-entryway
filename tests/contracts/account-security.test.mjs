@@ -167,7 +167,10 @@ async function fixture(t, { initialLogin = true, independent = false } = {}) {
     f.contenderName = `entryway-credential-${randomUUID()}`;
     const url = new URL(configuration.url);
     url.searchParams.set("application_name", f.contenderName);
-    f.secondDb = await openDatabase({ ...configuration, url: String(url) });
+    f.secondDb = await openDatabase(
+      { ...configuration, url: String(url) },
+      "registry-bootstrap",
+    );
     t.after(() => f.secondDb.close());
     f.secondPlacement = seeded.placement(f.secondDb);
     f.secondOwnership = createOperationOwnership({
