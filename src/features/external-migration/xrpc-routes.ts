@@ -82,6 +82,19 @@ export function mountIncomingXrpc({
           });
           return;
         }
+        if (
+          error &&
+          typeof error === "object" &&
+          "code" in error &&
+          error.code === "ArrivalDestinationChanged"
+        ) {
+          response.status(409).json({
+            error: "ArrivalDestinationChanged",
+            message:
+              "The destination's configuration changed after this arrival was prepared. Prepare the arrival again.",
+          });
+          return;
+        }
         next(error);
       }
     };

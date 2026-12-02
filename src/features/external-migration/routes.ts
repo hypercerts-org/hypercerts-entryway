@@ -196,7 +196,8 @@ export function mountIncomingRoutes({
     }
     if (
       request.is("application/json") &&
-      mapped?.code === "PdsLifecycleIneligible"
+      (mapped?.code === "PdsLifecycleIneligible" ||
+        mapped?.code === "ArrivalDestinationChanged")
     ) {
       response.set("Cache-Control", "no-store");
       return response

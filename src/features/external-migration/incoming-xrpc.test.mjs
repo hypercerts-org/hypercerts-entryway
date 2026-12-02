@@ -196,6 +196,44 @@ test("a superseded code fails like an unknown one and the renewed code works", a
   assert.equal(s.f.publicationAttempts.length, 1);
 });
 
+test("submitPlcOperation tells a changed destination from an unavailable one", async (t) => {
+  const s = await begin(t);
+  // Host revisions are immutable; a drifted saved contract is the registry
+  // form of a changed destination.
+  await query(
+    s.f.db,
+    "UPDATE arrivals SET endpoint = 'https://changed.example.test/' WHERE operation_id = ?",
+    [s.prepared.operationId],
+    "run",
+  );
+  const changed = await submit(s);
+  assert.equal(changed.status, 409);
+  assert.deepEqual(changed.json, {
+    error: "ArrivalDestinationChanged",
+    message:
+      "The destination's configuration changed after this arrival was prepared. Prepare the arrival again.",
+  });
+  assert.equal(s.f.publicationAttempts.length, 0);
+});
+
+test("submitPlcOperation keeps the temporary refusal for an unavailable host on the saved revision", async (t) => {
+  const s = await begin(t);
+  const { placement } = s.f;
+  const reserve = placement.reserve.bind(placement);
+  placement.reserve = async () => {
+    throw new Error("PdsLifecycleIneligible");
+  };
+  const refused = await submit(s);
+  placement.reserve = reserve;
+  assert.equal(refused.status, 409);
+  assert.deepEqual(refused.json, {
+    error: "PdsLifecycleIneligible",
+    message:
+      "The saved destination cannot accept this arrival. Keep the original offer and try again later.",
+  });
+  assert.equal(s.f.publicationAttempts.length, 0);
+});
+
 test("an unsigned or wrongly signed handoff is refused before publication", async (t) => {
   const s = await begin(t);
   const stranger = await Secp256k1Keypair.create();

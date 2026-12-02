@@ -9,6 +9,7 @@ export type DomainErrorCode =
   | "InvalidAccount"
   | "SchemaConflict"
   | "PdsLifecycleIneligible"
+  | "ArrivalDestinationChanged"
   | "OperationNoLongerEligible"
   | "OperationNoLongerPending"
   | "OperationPending"

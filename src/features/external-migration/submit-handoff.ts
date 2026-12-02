@@ -90,6 +90,15 @@ export function createAuthenticatedArrival({
       steps: readonly string[],
       hostId: string,
     ): Promise<{ revision: number; public_target: string }>;
+    /** The host's active revision, read without a revision argument. */
+    resolve(hostId: string): Promise<
+      | {
+          revision: number;
+          url: string;
+          stagedIncomingMigration: boolean;
+        }
+      | undefined
+    >;
     read(owner: OperationClaim): Promise<{ id: string } | undefined>;
     beginSourceHandoff(
       owner: OperationClaim,
@@ -164,6 +173,20 @@ export function createAuthenticatedArrival({
         error.message !== "PdsLifecycleIneligible"
       )
         throw error;
+      // Prepared under one configuration, claimed under another: a stable code
+      // tells the user to prepare again rather than wait.
+      const active = await placement.resolve(saved.pdsId);
+      if (
+        active &&
+        (active.revision !== saved.pdsRevision ||
+          active.url !== saved.endpoint ||
+          active.stagedIncomingMigration !== saved.stagedIncomingMigration)
+      )
+        throw new DomainError(
+          "ArrivalDestinationChanged",
+          409,
+          "The destination's configuration changed after this arrival was prepared. Prepare the arrival again.",
+        );
       throw new DomainError(
         "PdsLifecycleIneligible",
         409,
