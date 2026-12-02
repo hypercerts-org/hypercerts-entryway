@@ -1,4 +1,4 @@
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, gt, isNull } from "drizzle-orm";
 import { equalSecret } from "../../secret-equality.js";
 import {
   assertNoAssociatedPdsAlias,
@@ -608,15 +608,31 @@ export function createPdsRegistry(
       return db.transact(async () => {
         const row = await credentialRow(hostId, version);
         if (row.inbound_revoked_at !== null) return { revoked: true };
+        const [host] = await db.read("pds_hosts", {
+          where: eq(hosts.id, hostId),
+        });
+        const revokedAt = await db.databaseTime();
         const updated = await db.update(
           "pds_host_credentials",
-          { inbound_revoked_at: await db.databaseTime() },
+          { inbound_revoked_at: revokedAt },
           and(
             eq(credentials.host_id, hostId),
             eq(credentials.revision, version),
           )!,
         );
         if (updated !== 1) throw new Error("PdsRegistryCredentialUnavailable");
+        // A pending successor may carry this same token forward; it must not
+        // outlive the revocation on the revision that is promoted later.
+        await db.update(
+          "pds_host_credentials",
+          { inbound_revoked_at: revokedAt },
+          and(
+            eq(credentials.host_id, hostId),
+            eq(credentials.inbound_digest, row.inbound_digest),
+            gt(credentials.revision, host?.active_revision ?? 0),
+            isNull(credentials.inbound_revoked_at),
+          )!,
+        );
         return { revoked: true };
       });
     },

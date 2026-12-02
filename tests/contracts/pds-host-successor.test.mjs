@@ -1356,6 +1356,48 @@ test("account resolution refuses revisions without evidence, newer ones, other h
   );
   assert.equal(await placement.resolveCurrent("other", 3), undefined);
   assert.equal(await placement.resolveCurrent("missing", 1), undefined);
+  // Serve "other" at revision 4 without ever evidencing its revision 3, a
+  // revision "host" did serve: only the host filter separates them.
+  for (const [expected, key] of [
+    [1, "other-2"],
+    [2, "other-3"],
+    [3, "other-4"],
+  ])
+    await seeded.registry.stageHostWithCredentials(
+      {
+        host: identity(hosts[1]),
+        credentials: { inboundToken: token() },
+      },
+      expected,
+      key,
+    );
+  const { attemptId } = await seeded.checks.begin("other", 4);
+  await seeded.checks.complete(
+    "other",
+    4,
+    attemptId,
+    passingRegistryObservation,
+  );
+  await enrollment.promote("other", {
+    ...promotion(attemptId, { revision: 4 }),
+    idempotencyKey: "promote-other",
+  });
+  assert.equal((await seeded.registry.readHost("other")).activeRevision, 4);
+  assert.equal(
+    (await db.read("pds_host_enrollment_events")).some(
+      (event) =>
+        event.host_id === "other" &&
+        event.revision === 3 &&
+        ["associate", "promote"].includes(event.kind),
+    ),
+    false,
+  );
+  assert.equal(await placement.resolveCurrent("other", 3), undefined);
+  assert.equal(
+    await placement.resolveAuthenticatedCurrent("other", 3, policyOf(seeded)),
+    undefined,
+  );
+  assert.equal((await placement.resolveCurrent("other", 4)).revision, 4);
   // The authenticated form still needs the matching policy.
   assert.equal(
     await placement.resolveAuthenticatedCurrent(
@@ -1490,6 +1532,9 @@ test("each composition root resolves settled accounts with the host and saved wo
   for (const path of [
     "src/compose-incoming-arrival.mjs",
     "src/features/pds-migration/move-between-pds.mjs",
+    "src/features/account-registration/create-account.ts",
+    "src/features/external-migration/import-account.ts",
+    "src/plc/operations.ts",
   ])
     assert.doesNotMatch(
       source(path),
@@ -1498,6 +1543,20 @@ test("each composition root resolves settled accounts with the host and saved wo
   assert.match(
     source("src/compose-incoming-arrival.mjs"),
     /placement\.resolveMigration\(/,
+  );
+  // In-progress registration, import and signing-key reservations resolve the
+  // revision they saved.
+  assert.match(
+    source("src/features/account-registration/create-account.ts"),
+    /placement\.resolve\(pdsId, saved\?\.revision\)/,
+  );
+  assert.match(
+    source("src/features/external-migration/import-account.ts"),
+    /placement\.resolve\(\s*reserved\.host_id,\s*reserved\.revision/,
+  );
+  assert.match(
+    source("src/plc/operations.ts"),
+    /placement\.resolve\(\s*reservation\.host_id,\s*reservation\.revision,?\s*\)/,
   );
   assert.match(
     source("src/pds/registry-policy.mjs"),
@@ -1654,4 +1713,158 @@ test("a dispatched reservation on the old revision is refused by authorization w
   assert.deepEqual(await savedWork(db), before);
   assert.equal(before.reservation.state, "dispatched");
   assert.equal((await db.read("authority_operations"))[0].pending, true);
+});
+
+test("revoking the active token also revokes it on a pending successor that carries it", async (t) => {
+  const { seeded } = await modeFixture(t);
+  const { registry, enrollment, credentials } = seeded;
+  const carried = credentials.host.inboundToken;
+  // The successor changes only the outbound password and carries the token.
+  const receiptId = await checkedCandidate(
+    seeded,
+    {},
+    { outboundPassword: token() },
+  );
+  assert.equal(await registry.verifyInbound("host", 2, carried), true);
+  await registry.revokeInbound("host", 1);
+  assert.equal(await registry.verifyInbound("host", 1, carried), false);
+  assert.equal(await registry.verifyInbound("host", 2, carried), false);
+  await enrollment.promote("host", promotion(receiptId));
+  assert.equal((await registry.readHost("host")).activeRevision, 2);
+  assert.equal(await registry.verifyInbound("host", 2, carried), false);
+});
+
+test("a candidate cannot be promoted back onto a token revoked on the active revision", async (t) => {
+  const { db, seeded } = await modeFixture(t);
+  const { registry, enrollment, credentials } = seeded;
+  const carried = credentials.host.inboundToken;
+  const receiptId = await checkedCandidate(
+    seeded,
+    {},
+    { outboundPassword: token() },
+  );
+  // Revocation that predates the sweep: only the active revision is marked.
+  await db.update(
+    "pds_host_credentials",
+    { inbound_revoked_at: await db.databaseTime() },
+    eq(db.tables.pds_host_credentials.revision, 1),
+  );
+  const before = {
+    host: await registry.readHost("host"),
+    credentials: await db.read("pds_host_credentials"),
+    events: await db.read("pds_host_enrollment_events"),
+    policy: await rows(db, "pds_host_verifier_policies", "host_id"),
+  };
+  await assert.rejects(enrollment.promote("host", promotion(receiptId)), {
+    message: "PdsInboundCredentialConflict",
+  });
+  assert.deepEqual(await registry.readHost("host"), before.host);
+  assert.deepEqual(await db.read("pds_host_credentials"), before.credentials);
+  assert.deepEqual(await db.read("pds_host_enrollment_events"), before.events);
+  assert.deepEqual(
+    await rows(db, "pds_host_verifier_policies", "host_id"),
+    before.policy,
+  );
+  assert.equal(await registry.verifyInbound("host", 2, carried), true);
+});
+
+test("the signup reference proof maps a registration on a promoted revision and refuses one on a candidate", async (t) => {
+  const { createAccounts } =
+    await import("../../dist/src/compose-accounts.mjs");
+  const { Secp256k1Keypair } = await import("@atproto/crypto");
+  const { default: https } = await import("node:https");
+  const { EventEmitter } = await import("node:events");
+  const { Readable } = await import("node:stream");
+  const { db, seeded } = await modeFixture(t);
+  await promoteCredentialOnly(seeded);
+  await sampleUnder(seeded, 2, 2);
+  const signer = await Secp256k1Keypair.create({ exportable: true });
+  const offline = await Secp256k1Keypair.create();
+  const signingKey = await Secp256k1Keypair.create();
+  t.mock.method(https, "request", (url, _options, respond) => {
+    const request = new EventEmitter();
+    request.write = () => true;
+    request.end = () =>
+      queueMicrotask(() => {
+        const response = Readable.from([
+          JSON.stringify(
+            new URL(url).pathname.endsWith("reserveSigningKey")
+              ? { signingKey: signingKey.did() }
+              : {},
+          ),
+        ]);
+        response.statusCode = 200;
+        response.headers = { "content-type": "application/json" };
+        respond(response);
+      });
+    return request;
+  });
+  const accounts = await createAccounts({
+    db,
+    config: {
+      plcRecoveryKeyDid: offline.did(),
+      plcRotationKeyHex: Buffer.from(await signer.export()).toString("hex"),
+      plcUrl: "https://plc.example",
+      handleDomains: [".example"],
+    },
+    placement: seeded.placement(db),
+    registryVerifier: seeded.verifier,
+  });
+  accounts.plcClient.getAuditableLog = async () => {
+    throw Object.assign(new Error("offline"), { status: 503 });
+  };
+  const account = await accounts.create({
+    email: "alice@example.test",
+    handle: "alice.example",
+    pdsId: "host",
+    pdsSelection: "explicit",
+  });
+  assert.equal(account.pdsId, "host");
+  const [reservation] = await db.read("pds_placement_reservations");
+  assert.equal(reservation.revision, 2);
+  // Completed on the promoted stock revision: the history maps.
+  await db.transact(() => assertNoPdsHostReferences(db, "other"));
+  // The same registration saved on a staged candidate has no association.
+  await stage(seeded.registry, {}, { inboundToken: token() }, 2, "candidate");
+  const events = await db.read("pds_host_enrollment_events");
+  assert.equal(
+    events.some(
+      (event) =>
+        event.host_id === "host" &&
+        event.revision === 3 &&
+        ["associate", "promote"].includes(event.kind),
+    ),
+    false,
+  );
+  const [saved] = await db.read("key_value_state", {
+    where: eq(
+      db.tables.key_value_state.namespace,
+      "registration:host-references",
+    ),
+  });
+  await assert.rejects(
+    db.transact(async () => {
+      await db.update(
+        "pds_placement_reservations",
+        { revision: 3 },
+        eq(db.tables.pds_placement_reservations.id, reservation.id),
+      );
+      await db.update(
+        "key_value_state",
+        { value: JSON.stringify({ ...JSON.parse(saved.value), revision: 3 }) },
+        eq(db.tables.key_value_state.key, saved.key),
+      );
+      const [row] = await db.read("accounts");
+      await db.update(
+        "accounts",
+        { data: JSON.stringify({ ...JSON.parse(row.data), pdsRevision: 3 }) },
+        eq(db.tables.accounts.did, row.did),
+      );
+      await assert.rejects(assertNoPdsHostReferences(db, "other"), {
+        message: "PdsEnrollmentReferencesUnmapped",
+      });
+      throw new Error("rollback-candidate-registration");
+    }),
+    /rollback-candidate-registration/,
+  );
 });

@@ -491,6 +491,24 @@ export function createPdsEnrollment(
           if (!row) throw new Error("PdsEnrollmentConflict");
           return row;
         };
+        // A token revoked on any revision of this host stays revoked: refuse a
+        // candidate that would serve it again (for example one staged before a
+        // revocation of the active revision).
+        const candidateCredential = await credentialsFor(revision);
+        if (candidateCredential.inbound_revoked_at === null) {
+          const sameHost = await db.read("pds_host_credentials", {
+            where: eq(credentialRows.host_id, hostId),
+          });
+          if (
+            sameHost.some(
+              (row) =>
+                row.revision !== revision &&
+                row.inbound_revoked_at !== null &&
+                row.inbound_digest === candidateCredential.inbound_digest,
+            )
+          )
+            throw new Error("PdsInboundCredentialConflict");
+        }
         const changes = [
           ...(manifest.manifest.stagedIncomingMigration !==
           active.manifest.stagedIncomingMigration
