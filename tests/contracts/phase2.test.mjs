@@ -551,11 +551,20 @@ integration(
       { status: registry ? 401 : 403 },
     );
     assert.equal(deniedPassword.error, registry ? "AuthRequired" : "Forbidden");
+    if (registry) {
+      const deniedForwardedPassword = await call(
+        "admin.updateAccountPassword",
+        { did: adminAccount.did, password: `${password}-admin` },
+        admin(adminAccount.pds),
+        { origin: adminAccount.pds.url, status: 401 },
+      );
+      assert.equal(deniedForwardedPassword.error, "AuthRequired");
+    }
     await call(
       "admin.updateAccountPassword",
       { did: adminAccount.did, password: `${password}-admin` },
-      admin(adminAccount.pds),
-      { origin: adminAccount.pds.url },
+      registry ? admin() : admin(adminAccount.pds),
+      registry ? {} : { origin: adminAccount.pds.url },
     );
     const session = await call("server.createSession", {
       identifier: adminAccount.handle,
@@ -603,11 +612,20 @@ integration(
     });
     assert.equal(message.Text.includes("A local mail delivery test"), true);
     const newEmail = `api-${unique}-admin-new@example.com`;
+    if (registry) {
+      const deniedForwardedEmail = await call(
+        "admin.updateAccountEmail",
+        { account: adminAccount.did, email: newEmail },
+        admin(adminAccount.pds),
+        { origin: adminAccount.pds.url, status: 401 },
+      );
+      assert.equal(deniedForwardedEmail.error, "AuthRequired");
+    }
     await call(
       "admin.updateAccountEmail",
       { account: adminAccount.did, email: newEmail },
-      admin(adminAccount.pds),
-      { origin: adminAccount.pds.url },
+      registry ? admin() : admin(adminAccount.pds),
+      registry ? {} : { origin: adminAccount.pds.url },
     );
     const row = JSON.parse(
       db.prepare("SELECT data FROM accounts WHERE did=?").get(adminAccount.did)
