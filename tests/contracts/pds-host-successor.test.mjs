@@ -2009,6 +2009,17 @@ test("the signup reference proof maps a registration on a promoted revision and 
         { revision: 3 },
         eq(db.tables.pds_placement_reservations.id, reservation.id),
       );
+      await db.update(
+        "key_value_state",
+        { value: JSON.stringify({ ...JSON.parse(saved.value), revision: 3 }) },
+        eq(db.tables.key_value_state.key, saved.key),
+      );
+      const [row] = await db.read("accounts");
+      await db.update(
+        "accounts",
+        { data: JSON.stringify({ ...JSON.parse(row.data), pdsRevision: 3 }) },
+        eq(db.tables.accounts.did, row.did),
+      );
       await assert.rejects(proof("other"), {
         message: "PdsEnrollmentReferencesUnmapped",
       });

@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+
+// The throwaway certificate comes from the openssl command line tool.
+const skipWithoutOpenssl = spawnSync("openssl", ["version"]).error
+  ? "openssl is not on PATH; the CLI fixture needs it for a loopback certificate"
+  : false;
 
 /** Runs the operator CLI against a loopback HTTPS server with a throwaway
  * certificate: no external network and no real registry. */
@@ -73,126 +78,142 @@ async function cliFixture(t) {
 const generic =
   "Registry command failed; check protected inputs and connection";
 
-test("promote and withdraw post their request file to the host route", async (t) => {
-  const cli = await cliFixture(t);
-  const promotion = {
-    revision: 2,
-    receiptId: "e90eb775-2c4e-4e87-b954-e7bafbe48a61",
-    idempotencyKey: "one",
-    configurationApplied: true,
-    restartedBeforeCheck: true,
-  };
-  cli.respond(200, {
-    hostId: "host",
-    revision: 2,
-    previousRevision: 1,
-    changes: ["outbound"],
-    lifecycle: "enabled",
-    secret: "must-not-print",
-  });
-  const promoted = await cli.run(
-    ["promote", "--host", "host", ...cli.requestOption],
-    promotion,
-  );
-  assert.equal(promoted.code, 0);
-  assert.deepEqual(JSON.parse(promoted.stdout), {
-    hostId: "host",
-    revision: 2,
-    previousRevision: 1,
-    changes: ["outbound"],
-    lifecycle: "enabled",
-  });
-  assert.deepEqual(cli.requests.at(-1), {
-    method: "POST",
-    path: "/admin/pds-registry/hosts/host/promote",
-    body: promotion,
-  });
-  cli.respond(200, {
-    hostId: "host",
-    revision: 3,
-    activeRevision: 2,
-    stagedRevision: 2,
-    lifecycle: "enabled",
-  });
-  const withdrawn = await cli.run(
-    ["withdraw", "--host", "host", ...cli.requestOption],
-    { revision: 3, commandKey: "w" },
-  );
-  assert.equal(withdrawn.code, 0);
-  assert.deepEqual(JSON.parse(withdrawn.stdout), {
-    hostId: "host",
-    revision: 3,
-    activeRevision: 2,
-    stagedRevision: 2,
-  });
-  assert.equal(
-    cli.requests.at(-1).path,
-    "/admin/pds-registry/hosts/host/withdraw",
-  );
-});
+test(
+  "promote and withdraw post their request file to the host route",
+  { skip: skipWithoutOpenssl },
+  async (t) => {
+    const cli = await cliFixture(t);
+    const promotion = {
+      revision: 2,
+      receiptId: "e90eb775-2c4e-4e87-b954-e7bafbe48a61",
+      idempotencyKey: "one",
+      configurationApplied: true,
+      restartedBeforeCheck: true,
+    };
+    cli.respond(200, {
+      hostId: "host",
+      revision: 2,
+      previousRevision: 1,
+      changes: ["outbound"],
+      lifecycle: "enabled",
+      secret: "must-not-print",
+    });
+    const promoted = await cli.run(
+      ["promote", "--host", "host", ...cli.requestOption],
+      promotion,
+    );
+    assert.equal(promoted.code, 0);
+    assert.deepEqual(JSON.parse(promoted.stdout), {
+      hostId: "host",
+      revision: 2,
+      previousRevision: 1,
+      changes: ["outbound"],
+      lifecycle: "enabled",
+    });
+    assert.deepEqual(cli.requests.at(-1), {
+      method: "POST",
+      path: "/admin/pds-registry/hosts/host/promote",
+      body: promotion,
+    });
+    cli.respond(200, {
+      hostId: "host",
+      revision: 3,
+      activeRevision: 2,
+      stagedRevision: 2,
+      lifecycle: "enabled",
+    });
+    const withdrawn = await cli.run(
+      ["withdraw", "--host", "host", ...cli.requestOption],
+      { revision: 3, commandKey: "w" },
+    );
+    assert.equal(withdrawn.code, 0);
+    assert.deepEqual(JSON.parse(withdrawn.stdout), {
+      hostId: "host",
+      revision: 3,
+      activeRevision: 2,
+      stagedRevision: 2,
+    });
+    assert.equal(
+      cli.requests.at(-1).path,
+      "/admin/pds-registry/hosts/host/withdraw",
+    );
+  },
+);
 
-test("stage-successor posts to the staging route", async (t) => {
-  const cli = await cliFixture(t);
-  const request = {
-    host: { hostId: "host" },
-    credentials: {},
-    expectedRevision: 1,
-    idempotencyKey: "k",
-  };
-  cli.respond(200, { staged: { hostId: "host", revision: 2, secret: "x" } });
-  const staged = await cli.run(
-    ["stage-successor", ...cli.requestOption],
-    request,
-  );
-  assert.equal(staged.code, 0);
-  assert.equal(JSON.parse(staged.stdout).staged.revision, 2);
-  assert.equal(staged.stdout.includes('"secret"'), false);
-  assert.deepEqual(cli.requests.at(-1), {
-    method: "POST",
-    path: "/admin/pds-registry/hosts",
-    body: request,
-  });
-});
+test(
+  "stage-successor posts to the staging route",
+  { skip: skipWithoutOpenssl },
+  async (t) => {
+    const cli = await cliFixture(t);
+    const request = {
+      host: { hostId: "host" },
+      credentials: {},
+      expectedRevision: 1,
+      idempotencyKey: "k",
+    };
+    cli.respond(200, { staged: { hostId: "host", revision: 2, secret: "x" } });
+    const staged = await cli.run(
+      ["stage-successor", ...cli.requestOption],
+      request,
+    );
+    assert.equal(staged.code, 0);
+    assert.equal(JSON.parse(staged.stdout).staged.revision, 2);
+    assert.equal(staged.stdout.includes('"secret"'), false);
+    assert.deepEqual(cli.requests.at(-1), {
+      method: "POST",
+      path: "/admin/pds-registry/hosts",
+      body: request,
+    });
+  },
+);
 
-test("a failed request prints the status and the stable error code only", async (t) => {
-  const cli = await cliFixture(t);
-  const args = ["promote", "--host", "host", ...cli.requestOption];
-  const body = { revision: 2 };
-  cli.respond(409, {
-    error: "PdsModeChangeBlocked",
-    message: "operator-secret leaked here",
-  });
-  const blocked = await cli.run(args, body);
-  assert.equal(blocked.code, 1);
-  assert.equal(
-    blocked.stderr.trim(),
-    "Registry request failed (409 PdsModeChangeBlocked)",
-  );
-  cli.respond(400, { error: "not a code; free text" });
-  const free = await cli.run(args, body);
-  assert.equal(free.stderr.trim(), "Registry request failed (400)");
-  cli.respond(500, {});
-  assert.equal(
-    (await cli.run(args, body)).stderr.trim(),
-    "Registry request failed (500)",
-  );
-});
+test(
+  "a failed request prints the status and the stable error code only",
+  { skip: skipWithoutOpenssl },
+  async (t) => {
+    const cli = await cliFixture(t);
+    const args = ["promote", "--host", "host", ...cli.requestOption];
+    const body = { revision: 2 };
+    cli.respond(409, {
+      error: "PdsModeChangeBlocked",
+      message: "operator-secret leaked here",
+    });
+    const blocked = await cli.run(args, body);
+    assert.equal(blocked.code, 1);
+    assert.equal(
+      blocked.stderr.trim(),
+      "Registry request failed (409 PdsModeChangeBlocked)",
+    );
+    cli.respond(400, { error: "not a code; free text" });
+    const free = await cli.run(args, body);
+    assert.equal(free.stderr.trim(), "Registry request failed (400)");
+    cli.respond(500, {});
+    assert.equal(
+      (await cli.run(args, body)).stderr.trim(),
+      "Registry request failed (500)",
+    );
+  },
+);
 
-test("argument rules for the successor commands", async (t) => {
-  const cli = await cliFixture(t);
-  const file = cli.requestOption;
-  for (const args of [
-    ["promote", ...file],
-    ["promote", "--host", "host"],
-    ["promote", "--host", "host", "--revision", "2", ...file],
-    ["withdraw", "--host", "bad host", ...file],
-    ["withdraw", "--host", "host", ...file, "--host", "again"],
-    ["stage-successor", "--host", "host", ...file],
-    ["stage-successor"],
-  ]) {
-    const result = await cli.run(args, {});
-    assert.equal(result.code, 1, args.join(" "));
-    assert.equal(result.stderr.trim(), generic);
-  }
-  assert.equal(cli.requests.length, 0);
-});
+test(
+  "argument rules for the successor commands",
+  { skip: skipWithoutOpenssl },
+  async (t) => {
+    const cli = await cliFixture(t);
+    const file = cli.requestOption;
+    for (const args of [
+      ["promote", ...file],
+      ["promote", "--host", "host"],
+      ["promote", "--host", "host", "--revision", "2", ...file],
+      ["withdraw", "--host", "bad host", ...file],
+      ["withdraw", "--host", "host", ...file, "--host", "again"],
+      ["stage-successor", "--host", "host", ...file],
+      ["stage-successor"],
+    ]) {
+      const result = await cli.run(args, {});
+      assert.equal(result.code, 1, args.join(" "));
+      assert.equal(result.stderr.trim(), generic);
+    }
+    assert.equal(cli.requests.length, 0);
+  },
+);

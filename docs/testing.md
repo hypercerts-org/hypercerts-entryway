@@ -3,7 +3,9 @@
 ## Boundaries and prerequisites
 
 Use Docker Compose v2, Node.js 24, Deno 2.8.3, Python 3, Git, Bash and `flock` on
-the host for live integration tests. Contributors run dependency installs, format,
+the host for live integration tests. The operator CLI unit contract
+(`pds-registry-cli.test.mjs`) also needs `openssl` on `PATH` to make a throwaway loopback
+certificate and skips with that reason when it is absent. Contributors run dependency installs, format,
 lint, syntax, typecheck, build, unit, schema and architecture checks natively with
 Node 24. Only live integration/E2E requiring PDS, Entryway or other services uses
 AiaB containers, with Playwright 1.58.2. Do not start live application servers on
