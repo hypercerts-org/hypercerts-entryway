@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { before, after, test } from "node:test";
-import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { randomBytes } from "node:crypto";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   waitForMailpitCode,
   waitForMailpitSubject,
@@ -109,7 +109,7 @@ async function signup(label, pdsId = "pds1", extra = {}) {
 }
 before(async () => {
   if (!process.env.SERVICE_CONFIG_PATH) return;
-  config = JSON.parse(readFileSync(process.env.SERVICE_CONFIG_PATH, "utf8"));
+  config = await readSandboxConfig();
   db = new DatabaseSync("/entryway-data/account-authority.sqlite", {
     readOnly: true,
   });

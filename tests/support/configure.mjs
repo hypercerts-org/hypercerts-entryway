@@ -137,6 +137,12 @@ if (updatedCallbackSecrets)
     mode: 0o600,
   });
 
+// Sandbox host facts for test and browser containers. This fixture volume is
+// never mounted in the entryway or PDS containers, so hosts reach the product
+// only through the configured authority.
+await mkdir("/fixture", { recursive: true, mode: 0o755 });
+await writeFile("/fixture/hosts.json", JSON.stringify(config.pds, null, 2));
+
 // Each stock PDS receives only its own runtime configuration and no Entryway global secret.
 for (const host of config.pds) {
   const directory = `/${host.id}-config`;
@@ -197,47 +203,6 @@ if (process.env.SOURCE_FIXTURE_TOKEN_DIR) {
   }
 }
 
-// The internal CA and DNS zone deliberately stay within the Compose network.
-await writeFile(
-  `${dirname(configPath)}/Caddyfile`,
-  `{
-  admin off
-  persist_config off
-  auto_https disable_redirects
-}
-https://entryway.test, https://*.entryway.test, https://client.entryway.example.com {
-  tls internal
-  @pds1 host pds1.entryway.test
-  handle @pds1 {
-    reverse_proxy pds1:3000
-  }
-  @pds2 host pds2.entryway.test
-  handle @pds2 {
-    reverse_proxy pds2:3000
-  }
-  handle {
-    reverse_proxy entryway:3000
-  }
-}
-`,
-);
-await writeFile(
-  `${dirname(configPath)}/Corefile`,
-  `.:53 {
-  errors
-  template IN A entryway.test entryway.example.com {
-    match ^(?:.*\\.)?entryway\\.(test|example\\.com)\\.$
-    answer "{{ .Name }} 60 IN A 172.29.251.2"
-    fallthrough
-  }
-  template IN AAAA entryway.test entryway.example.com {
-    rcode NOERROR
-  }
-  forward . 127.0.0.11
-  cache 30
-}
-`,
-);
 // Persisted configuration can contain credential-bearing URLs. Keep startup
 // diagnostics independent of configuration values, including public projections.
 console.log("Sandbox identity configuration ready");

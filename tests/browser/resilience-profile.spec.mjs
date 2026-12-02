@@ -3,8 +3,8 @@ import { test, expect } from "@playwright/test";
 import { readFile, writeFile, mkdir, access } from "node:fs/promises";
 import { createPublicKey, randomUUID } from "node:crypto";
 import { SignJWT, importJWK, exportJWK } from "jose";
-import { loadConfig } from "../../dist/src/config.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
 import { candidateIdentity } from "../support/candidate-identity.mjs";
 import {
@@ -20,7 +20,7 @@ import {
   selectionForm,
   verifyVisibleCode,
 } from "./support/oauth-client.mjs";
-const config = await loadConfig();
+const config = await readSandboxConfig();
 const stage = process.env.PROFILE_STAGE;
 const label = process.env.PROFILE_LABEL ?? stage;
 const count = Number(process.env.ENTRYWAY_PROFILE_NODE_COUNT);

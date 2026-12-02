@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   call,
   createSourceAccount,
@@ -63,7 +64,7 @@ test.beforeAll(async ({ browser }) => {
   sdk = await import("../support/helpers/browser-oauth.mjs");
   access = JSON.parse(readFileSync(process.env.INCOMING_ACCESS_PATH, "utf8"));
   assert.equal(access.project, process.env.INCOMING_PROJECT);
-  config = JSON.parse(readFileSync(process.env.SERVICE_CONFIG_PATH, "utf8"));
+  config = await readSandboxConfig();
   // The destination owner's own browser, kept for the whole migration so its
   // verified session can read status, ask for codes and recover credentials.
   owner = await (await browser.newContext()).newPage();

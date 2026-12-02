@@ -10,6 +10,7 @@ import { createArrivalStorage } from "../../../dist/src/database/drizzle/migrati
 import { composeIncomingArrival } from "../../../dist/src/compose-incoming-arrival.mjs";
 import { createBetterAuthAuthentication } from "../../../dist/src/authentication/better-auth.mjs";
 import { createBrowserFlow } from "../../../dist/src/http/browser-flow.mjs";
+import { readSandboxConfig } from "../sandbox-hosts.mjs";
 import { createMailFeature } from "../../../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../../../dist/src/database/drizzle/mail-outbox.js";
 import { createSmtpMailTransport } from "../../../dist/src/mail/smtp.js";
@@ -39,9 +40,7 @@ export async function qualifyIncomingArrival(t, fault = "normal") {
     await readFile(process.env.INCOMING_ACCESS_PATH, "utf8"),
   );
   assert.equal(access.project, process.env.INCOMING_PROJECT);
-  const config = JSON.parse(
-    await readFile(process.env.SERVICE_CONFIG_PATH, "utf8"),
-  );
+  const config = await readSandboxConfig();
   const resume = process.env.INCOMING_RECOVERY === "1";
   const receiptPath = `/app/artifacts/incoming-live-recovery-${fault}.json`;
   const receipt = resume

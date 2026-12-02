@@ -43,6 +43,7 @@ services:
       - entryway-config:/config
       - pds1-config:/pds1-config
       - pds2-config:/pds2-config
+      - registry-fixture:/fixture
       - source-fixture-public:/run/fixture-public
       - source-fixture-token:/run/secrets
   entryway: &entryway-node
@@ -175,6 +176,7 @@ services:
       MAILPIT_URL: https://mailpit.atmosbox.test
     volumes:
       - entryway-config:/config:ro
+      - registry-fixture:/fixture:ro
       # Writable so contracts can record the access tokens they mint, as the
       # provider records the tokens it issues; the browser service is too.
       - entryway-data:/entryway-data
@@ -199,6 +201,7 @@ services:
       MAILPIT_URL: https://mailpit.atmosbox.test
     volumes:
       - entryway-config:/config:ro
+      - registry-fixture:/fixture:ro
       - entryway-data:/entryway-data
       - mail-capture-data:/capture:ro
       - ../artifacts:/app/artifacts:z
@@ -213,6 +216,7 @@ volumes:
   entryway-config: {}
   pds1-config: {}
   pds2-config: {}
+  registry-fixture: {}
   entryway-data: {}
   cluster1-data: {}
   cluster2-data: {}

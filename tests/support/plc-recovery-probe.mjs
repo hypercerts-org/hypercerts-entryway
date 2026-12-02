@@ -5,6 +5,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
+import { readSandboxConfig } from "./sandbox-hosts.mjs";
 
 const [mode, run] = process.argv.slice(2);
 assert.ok(
@@ -18,9 +19,7 @@ assert.ok(
 );
 assert.match(run ?? "", /^[a-z0-9-]+$/);
 const prefix = `/app/artifacts/plc-recovery-${run}`;
-const config = JSON.parse(
-  await readFile(process.env.SERVICE_CONFIG_PATH, "utf8"),
-);
+const config = await readSandboxConfig();
 const pds = config.pds.find((p) => p.id === "pds1");
 assert.ok(pds);
 const input = {

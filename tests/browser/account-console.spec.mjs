@@ -5,18 +5,14 @@ import {
 import { test, expect } from "@playwright/test";
 import { captureGallery } from "./support/visual-gallery.mjs";
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync, mkdirSync } from "node:fs";
+import { mkdirSync } from "node:fs";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   NoMailpitMessageError,
   waitForMailpitCode,
 } from "../support/helpers/mailpit.mjs";
 
-const config = JSON.parse(
-  readFileSync(
-    process.env.SERVICE_CONFIG_PATH ?? "./.runtime/config.json",
-    "utf8",
-  ),
-);
+const config = await readSandboxConfig();
 const mailbox = new DatabaseSync(
   process.env.TEST_ACCOUNT_DATABASE_PATH ??
     "/entryway-data/account-authority.sqlite",

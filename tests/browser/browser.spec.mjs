@@ -4,20 +4,16 @@ import {
 } from "./support/account-navigation.mjs";
 import { test, expect } from "@playwright/test";
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { createPublicKey, randomUUID } from "node:crypto";
 import { SignJWT, importJWK, exportJWK } from "jose";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   NoMailpitMessageError,
   waitForMailpitCode,
 } from "../support/helpers/mailpit.mjs";
 
-const config = JSON.parse(
-  readFileSync(
-    process.env.SERVICE_CONFIG_PATH ?? "./.runtime/config.json",
-    "utf8",
-  ),
-);
+const config = await readSandboxConfig();
 const mailbox = new DatabaseSync(
   process.env.TEST_ACCOUNT_DATABASE_PATH ??
     "/entryway-data/account-authority.sqlite",

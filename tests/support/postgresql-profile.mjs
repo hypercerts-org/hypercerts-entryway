@@ -5,12 +5,16 @@ import { existsSync } from "node:fs";
 import { loadConfig } from "../../dist/src/config.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
+import { readSandboxConfig } from "./sandbox-hosts.mjs";
 import { waitForMailpitCode } from "./helpers/mailpit.mjs";
 import { candidateIdentity } from "./candidate-identity.mjs";
 import { query } from "./database-inspection.mjs";
 const stage = process.argv[2];
 assert.ok(["login", "restart", "restore"].includes(stage));
-const config = await loadConfig();
+const config = {
+  ...(await loadConfig()),
+  pds: (await readSandboxConfig()).pds,
+};
 assert.equal(config.database.backend, "postgresql");
 assert.equal(process.env.DEPLOYMENT_MODE, "single-node");
 assert.equal(

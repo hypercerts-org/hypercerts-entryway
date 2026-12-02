@@ -5,15 +5,15 @@ import {
 import { test, expect } from "@playwright/test";
 import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import { decodeJwt, exportJWK, importJWK, SignJWT } from "jose";
-import { loadConfig } from "../../dist/src/config.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import { createAccount } from "../support/helpers/browser-oauth.mjs";
 import { nodeRouting } from "../support/helpers/incoming-nodes.mjs";
 import { createSharedEmailPair } from "./support/email-chooser-fixture.mjs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
 import { beginAuthorization, finishConsent } from "./support/oauth-client.mjs";
 
-const config = await loadConfig();
+const config = await readSandboxConfig();
 const nodes = nodeRouting(config.issuer, ["entryway", "entryway-replica"]);
 
 async function proof(jwk, url, method, nonce, token) {

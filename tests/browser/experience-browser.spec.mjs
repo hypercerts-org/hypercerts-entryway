@@ -1,10 +1,11 @@
 import { test, expect } from "@playwright/test";
 import { captureGallery } from "./support/visual-gallery.mjs";
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { openDatabase } from "../../dist/src/database/connection.js";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   countMailpitMessages,
   NoMailpitMessageError,
@@ -13,12 +14,7 @@ import {
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
 
-const config = JSON.parse(
-  readFileSync(
-    process.env.SERVICE_CONFIG_PATH ?? "./.runtime/config.json",
-    "utf8",
-  ),
-);
+const config = await readSandboxConfig();
 const databasePath =
   process.env.TEST_ACCOUNT_DATABASE_PATH ??
   "/entryway-data/account-authority.sqlite";
