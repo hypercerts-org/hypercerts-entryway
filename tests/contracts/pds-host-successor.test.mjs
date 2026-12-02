@@ -13,6 +13,7 @@ import {
   createPdsEnrollment,
   hasPdsPolicyEvidence,
 } from "../../dist/src/database/drizzle/pds-registry-enrollment.js";
+import { createPdsHealthStore } from "../../dist/src/database/drizzle/pds-health.js";
 import { createPdsHealthIncidents } from "../../dist/src/database/drizzle/pds-health-incidents.js";
 import { createPdsHealthSweep } from "../../dist/src/database/drizzle/pds-health-sweep.js";
 import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
@@ -56,7 +57,9 @@ const hosts = [
 ];
 const none = Object.fromEntries(purposes.map((purpose) => [purpose, 0]));
 
-async function modeFixture(t, options) {
+/** `stagedHost` seeds "host" already associated under a staged contract, so
+ * the mode changes tested from it run staged to stock. */
+async function modeFixture(t, options, stagedHost = false) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-successor-"));
   const configuration = await testDatabaseConfiguration(
     join(directory, "authority.sqlite"),
@@ -68,13 +71,24 @@ async function modeFixture(t, options) {
     await db.close();
     rmSync(directory, { recursive: true, force: true });
   });
-  const seeded = await seedRegistry(db, hosts, options);
+  const seeded = await seedRegistry(
+    db,
+    stagedHost
+      ? hosts.map((host) =>
+          host.id === "host"
+            ? { ...host, stagedIncomingMigration: true }
+            : host,
+        )
+      : hosts,
+    options,
+  );
   const now = await db.databaseTime();
   let serial = 0;
   const next = (prefix) => `${prefix}-${++serial}`;
   return {
     db,
     peer,
+    configuration,
     seeded,
     async arrival(overrides = {}) {
       const id = next("arrival");
@@ -147,6 +161,15 @@ async function modeFixture(t, options) {
         state,
         created_at: now,
       });
+      return operationId;
+    },
+    /** Finish a reservation's operation so it no longer counts as work. */
+    finishOperation(operationId) {
+      return db.update(
+        "authority_operations",
+        { state: "complete", pending: false },
+        eq(db.tables.authority_operations.id, operationId),
+      );
     },
   };
 }
@@ -1266,6 +1289,414 @@ test("a mode change that gained blocking work after staging is refused at promot
     3,
   );
 });
+
+const finishedArrival = {
+  active: 0,
+  did_root: null,
+  deactivated_at: 1,
+  bound_at: 2,
+  activation_method: "fixture",
+  completed_at: 3,
+};
+const directions = [
+  { name: "stock to staged", staged: false },
+  { name: "staged to stock", staged: true },
+];
+
+for (const { name, staged } of directions)
+  test(`the mode declaration is required and forbidden accordingly, ${name}`, async (t) => {
+    const { seeded } = await modeFixture(t, undefined, staged);
+    const { enrollment } = seeded;
+    // A credential-only successor keeps the saved mode explicit.
+    const credentialOnly = await checkedCandidate(
+      seeded,
+      { stagedIncomingMigration: staged },
+      { inboundToken: token() },
+    );
+    await assert.rejects(
+      enrollment.promote(
+        "host",
+        promotion(credentialOnly, { modeDeclared: true }),
+      ),
+      /PdsModeDeclarationMismatch/,
+    );
+    await enrollment.promote("host", promotion(credentialOnly));
+    const modeChange = await checkedCandidate(
+      seeded,
+      { stagedIncomingMigration: !staged },
+      {},
+      2,
+      "mode",
+    );
+    const request = { revision: 3, idempotencyKey: "mode" };
+    await assert.rejects(
+      enrollment.promote("host", promotion(modeChange, request)),
+      /PdsModeDeclarationMismatch/,
+    );
+    assert.equal((await seeded.registry.readHost("host")).activeRevision, 2);
+    const result = await enrollment.promote(
+      "host",
+      promotion(modeChange, { ...request, modeDeclared: true }),
+    );
+    assert.deepEqual(result.changes, ["mode"]);
+    const served = await seeded.registry.readHostRevision("host", 3);
+    assert.equal(served.stagedIncomingMigration, !staged);
+  });
+
+const blockers = [
+  {
+    name: "a claimed arrival",
+    add: (fixture) => fixture.claimedArrival(),
+    finish: (fixture) =>
+      fixture.db.update(
+        "arrivals",
+        finishedArrival,
+        eq(fixture.db.tables.arrivals.pds_id, "host"),
+      ),
+  },
+  ...purposes.flatMap((purpose) =>
+    ["reserved", "dispatched"].map((state) => ({
+      name: `a ${state} ${purpose} reservation`,
+      add: async (fixture) => {
+        fixture.operationId = await fixture.reservation(
+          purpose,
+          state,
+          "pending",
+        );
+      },
+      finish: (fixture) => fixture.finishOperation(fixture.operationId),
+    })),
+  ),
+];
+
+for (const { name, staged } of directions)
+  for (const blocker of blockers)
+    test(`${name}: ${blocker.name} refuses the mode change at promotion until it finishes`, async (t) => {
+      const fixture = await modeFixture(t, undefined, staged);
+      const { seeded } = fixture;
+      const receiptId = await checkedCandidate(
+        seeded,
+        { stagedIncomingMigration: !staged },
+        {},
+      );
+      await blocker.add(fixture);
+      const promote = () =>
+        seeded.enrollment.promote(
+          "host",
+          promotion(receiptId, { modeDeclared: true }),
+        );
+      await assert.rejects(promote(), /PdsModeChangeBlocked/);
+      // Atomic: nothing moved and the receipt is still the current one.
+      const host = await seeded.registry.readHost("host");
+      assert.equal(host.activeRevision, 1);
+      assert.equal(host.stagedRevision, 2);
+      assert.equal(
+        (await seeded.checks.status("host")).last.receiptId,
+        receiptId,
+      );
+      assert.deepEqual(
+        (await fixture.db.read("pds_host_enrollment_events")).filter(
+          (event) => event.kind === "promote",
+        ),
+        [],
+      );
+      await blocker.finish(fixture);
+      const result = await promote();
+      assert.deepEqual(result.changes, ["mode"]);
+      assert.equal((await seeded.registry.readHost("host")).activeRevision, 2);
+    });
+
+/** The claim step of an incoming arrival as submit-handoff performs it inside
+ * one authority transaction: reserve and re-offer the saved pin (naming a
+ * changed destination rather than an unavailable one), then record the claim
+ * on the arrival. `node` is the connection that claims. */
+async function claimOffer(fixture, node, arrival, saved) {
+  const claim = await createOperationOwnershipStore(node).acquire({
+    resource: `arrival:${arrival.did}:${randomBytes(4).toString("hex")}`,
+    kind: "incoming-arrival",
+    requestDigest: "c".repeat(64),
+    workerId: "worker",
+    leaseMs: 60_000,
+  });
+  const placement = fixture.seeded.placement(node);
+  return node.transact(async () => {
+    try {
+      await placement.reserve(
+        claim,
+        "incoming-arrival",
+        "d".repeat(64),
+        ["incoming-reservation"],
+        "host",
+      );
+      const current = await placement.offer("host", saved.revision);
+      if (current.stagedIncomingMigration !== saved.staged)
+        throw new Error("PdsLifecycleIneligible");
+    } catch (error) {
+      if (error.message !== "PdsLifecycleIneligible") throw error;
+      const active = await placement.resolve("host");
+      throw new Error(
+        active &&
+          (active.revision !== saved.revision ||
+            active.stagedIncomingMigration !== saved.staged)
+          ? "ArrivalDestinationChanged"
+          : "PdsLifecycleIneligible",
+      );
+    }
+    await node.update(
+      "arrivals",
+      { claim_operation_id: claim.operationId, did_root: arrival.did },
+      eq(node.tables.arrivals.operation_id, arrival.operation_id),
+    );
+  });
+}
+const unclaimedOffer = async (fixture, staged) => {
+  await fixture.arrival({ staged_incoming_migration: staged });
+  return (await fixture.db.read("arrivals"))[0];
+};
+const arrivalState = async (db) => ({
+  claimed: (await db.read("arrivals"))[0].claim_operation_id !== null,
+  reservations: (await db.read("pds_placement_reservations")).length,
+});
+
+for (const { name, staged } of directions) {
+  test(`${name}: a claim committed first blocks the promotion`, async (t) => {
+    const fixture = await modeFixture(t, undefined, staged);
+    const { seeded } = fixture;
+    const arrival = await unclaimedOffer(fixture, staged);
+    const receiptId = await checkedCandidate(
+      seeded,
+      { stagedIncomingMigration: !staged },
+      {},
+    );
+    await claimOffer(fixture, fixture.peer, arrival, { revision: 1, staged });
+    await assert.rejects(
+      seeded.enrollment.promote(
+        "host",
+        promotion(receiptId, { modeDeclared: true }),
+      ),
+      /PdsModeChangeBlocked/,
+    );
+    assert.equal((await seeded.registry.readHost("host")).activeRevision, 1);
+    assert.deepEqual(await arrivalState(fixture.db), {
+      claimed: true,
+      reservations: 1,
+    });
+  });
+
+  test(`${name}: a promotion committed first refuses the claim as a changed destination`, async (t) => {
+    const fixture = await modeFixture(t, undefined, staged);
+    const { seeded } = fixture;
+    const arrival = await unclaimedOffer(fixture, staged);
+    const receiptId = await checkedCandidate(
+      seeded,
+      { stagedIncomingMigration: !staged },
+      {},
+    );
+    await seeded.enrollment.promote(
+      "host",
+      promotion(receiptId, { modeDeclared: true }),
+    );
+    // Refused before the promoted revision is healthy, and after.
+    for (const samples of [0, 2]) {
+      await sampleUnder(seeded, 2, samples);
+      await assert.rejects(
+        claimOffer(fixture, fixture.peer, arrival, { revision: 1, staged }),
+        { message: "ArrivalDestinationChanged" },
+      );
+    }
+    assert.deepEqual(await arrivalState(fixture.db), {
+      claimed: false,
+      reservations: 0,
+    });
+  });
+}
+
+// Both nodes start together, so the store decides the order. Whichever commits
+// first, the other must observe it: a claim then blocks the promotion, or the
+// promotion then refuses the claim. The sequential cases above pin each order.
+test("a claim racing a mode-change promotion on two connections admits exactly one", async (t) => {
+  const outcomes = [];
+  for (const [round, promoteFirst] of [
+    [1, true],
+    [2, false],
+    [3, true],
+  ]) {
+    const fixture = await modeFixture(t);
+    const { seeded } = fixture;
+    const arrival = await unclaimedOffer(fixture, false);
+    const receiptId = await checkedCandidate(
+      seeded,
+      { stagedIncomingMigration: true },
+      {},
+    );
+    const promote = () =>
+      seeded.enrollment.promote(
+        "host",
+        promotion(receiptId, { modeDeclared: true }),
+      );
+    const claim = () =>
+      claimOffer(fixture, fixture.peer, arrival, {
+        revision: 1,
+        staged: false,
+      });
+    const settled = await Promise.allSettled(
+      promoteFirst ? [promote(), claim()] : [claim(), promote()],
+    );
+    const [promoted, claimed] = promoteFirst
+      ? settled
+      : [settled[1], settled[0]];
+    const state = await arrivalState(fixture.db);
+    const active = (await seeded.registry.readHost("host")).activeRevision;
+    if (promoted.status === "fulfilled") {
+      assert.equal(claimed.status, "rejected", `round ${round}`);
+      assert.equal(claimed.reason.message, "ArrivalDestinationChanged");
+      assert.equal(active, 2);
+      assert.deepEqual(state, { claimed: false, reservations: 0 });
+      outcomes.push("promoted-first");
+    } else {
+      assert.match(promoted.reason.message, /PdsModeChangeBlocked/);
+      assert.equal(claimed.status, "fulfilled", `round ${round}`);
+      assert.equal(active, 1);
+      assert.deepEqual(state, { claimed: true, reservations: 1 });
+      outcomes.push("claimed-first");
+    }
+  }
+  assert.equal(outcomes.length, 3);
+});
+
+for (const { name, staged } of directions)
+  test(`${name}: an unclaimed offer is refused after the change and fresh preparation waits for health under it`, async (t) => {
+    const fixture = await modeFixture(t, undefined, staged);
+    const { seeded } = fixture;
+    const placement = seeded.placement();
+    const offered = await placement.offer("host");
+    assert.deepEqual(
+      [offered.revision, offered.stagedIncomingMigration],
+      [1, staged],
+    );
+    const receiptId = await checkedCandidate(
+      seeded,
+      { stagedIncomingMigration: !staged },
+      {},
+    );
+    await seeded.enrollment.promote(
+      "host",
+      promotion(receiptId, { modeDeclared: true }),
+    );
+    const refused = (...args) =>
+      assert.rejects(placement.offer(...args), /PdsLifecycleIneligible/);
+    // Health is not carried forward: the pin and a fresh offer are both
+    // refused until two passing samples under the promoted revision.
+    await refused("host", 1);
+    await refused("host");
+    await sampleUnder(seeded, 2, 1);
+    await refused("host");
+    await sampleUnder(seeded, 2, 1);
+    await refused("host", 1);
+    const fresh = await placement.offer("host");
+    assert.deepEqual(
+      [fresh.revision, fresh.stagedIncomingMigration],
+      [2, !staged],
+    );
+    assert.deepEqual(await placement.offer("host", 2), fresh);
+    const active = await placement.resolve("host");
+    assert.deepEqual(
+      [active.revision, active.stagedIncomingMigration],
+      [2, !staged],
+    );
+  });
+
+/** Registry stores on a connection opened after the first one: a restart. */
+async function restarted(t, fixture) {
+  const db = await openDatabase(fixture.configuration);
+  t.after(() => db.close());
+  const { seeded } = fixture;
+  const registry = createPdsRegistry(db, seeded.keyring, () => seeded.trust);
+  const checks = createPdsOutboundCheckStore(
+    db,
+    () => seeded.trust,
+    seeded.policyFor,
+  );
+  return {
+    db,
+    registry,
+    checks,
+    enrollment: createPdsEnrollment(db, registry, checks),
+    placement: seeded.placement(db),
+    async sample(passes) {
+      const revision = await registry.readHostRevision("host", 2);
+      const health = createPdsHealthStore(db);
+      for (let pass = 0; pass < passes; pass++)
+        await health.complete(
+          await health.claim("host", 2, 30_000, 0, seeded.policyFor(revision)),
+          { publicOk: true, internalOk: true },
+        );
+    },
+  };
+}
+
+for (const { name, staged } of directions)
+  test(`${name}: the candidate, the refusal and the promoted state survive reopening the database`, async (t) => {
+    const fixture = await modeFixture(t, undefined, staged);
+    const { seeded } = fixture;
+    const receiptId = await checkedCandidate(
+      seeded,
+      { stagedIncomingMigration: !staged },
+      {},
+    );
+    await fixture.claimedArrival();
+    // A reopened database still holds the candidate and its receipt, and
+    // still refuses the promotion while the claimed arrival is unfinished.
+    const first = await restarted(t, fixture);
+    const candidate = await first.registry.readHost("host");
+    assert.deepEqual(
+      [candidate.activeRevision, candidate.stagedRevision],
+      [1, 2],
+    );
+    assert.equal((await first.checks.status("host")).last.receiptId, receiptId);
+    await assert.rejects(
+      first.enrollment.promote(
+        "host",
+        promotion(receiptId, { modeDeclared: true }),
+      ),
+      /PdsModeChangeBlocked/,
+    );
+    await fixture.db.update(
+      "arrivals",
+      finishedArrival,
+      eq(fixture.db.tables.arrivals.pds_id, "host"),
+    );
+    const second = await restarted(t, fixture);
+    await second.enrollment.promote(
+      "host",
+      promotion(receiptId, { modeDeclared: true }),
+    );
+    // After another reopening the promoted state and its refusals are the same.
+    const third = await restarted(t, fixture);
+    assert.equal((await third.registry.readHost("host")).activeRevision, 2);
+    const refused = (...args) =>
+      assert.rejects(third.placement.offer(...args), /PdsLifecycleIneligible/);
+    await refused("host", 1);
+    await refused("host");
+    await third.sample(2);
+    await refused("host", 1);
+    const fresh = await third.placement.offer("host");
+    assert.deepEqual(
+      [fresh.revision, fresh.stagedIncomingMigration],
+      [2, !staged],
+    );
+    // Replaying the promotion after a reopening returns the same result.
+    const fourth = await restarted(t, fixture);
+    assert.equal(
+      (
+        await fourth.enrollment.promote(
+          "host",
+          promotion(receiptId, { modeDeclared: true }),
+        )
+      ).revision,
+      2,
+    );
+  });
 
 test("a withdrawn candidate cannot be promoted", async (t) => {
   const { seeded } = await modeFixture(t);
