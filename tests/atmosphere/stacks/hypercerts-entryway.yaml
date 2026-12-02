@@ -188,6 +188,9 @@ services:
     command: node tests/support/run-contracts.mjs
     environment:
       <<: *runtime-env
+      # Transitional: the mode the sandbox Entryway records, so harness code
+      # opens its authority database the same way (tests/support/sandbox-registry.mjs).
+      AUTHORITY_MODE: ${ENTRYWAY_SANDBOX_AUTHORITY:+registry-bootstrap}
       MAILPIT_URL: https://mailpit.atmosbox.test
     volumes:
       - entryway-config:/config:ro
@@ -212,6 +215,8 @@ services:
     working_dir: /app
     environment:
       <<: *runtime-env
+      # Transitional; see the test service.
+      AUTHORITY_MODE: ${ENTRYWAY_SANDBOX_AUTHORITY:+registry-bootstrap}
       CI: "1"
       MAILPIT_URL: https://mailpit.atmosbox.test
     volumes:

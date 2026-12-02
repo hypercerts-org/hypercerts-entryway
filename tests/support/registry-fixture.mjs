@@ -123,7 +123,13 @@ const fixtureTrust = {
  * enable (health samples + lifecycle enable, default true),
  * activate (authority phase to registry-serving, default true), verifier
  * ({ targets, ca }; defaults to the host origins dialled at 127.0.0.1 with a
- * fixture CA), policy ((revision) => fingerprint override).
+ * fixture CA), policy ((revision) => fingerprint override), keyring (parsed
+ * registry keyring; defaults to a fresh random key), outboundCheck
+ * ((revision, outboundPassword) => observation; defaults to a passing
+ * synthetic observation) and healthProbe ((revision) => { publicOk,
+ * internalOk }; defaults to passing samples). Live harnesses pass the product
+ * check and probe so the seeded rows record real observations; a check that
+ * does not report `ok` fails the seed.
  *
  * Returns { keyring, trust, verifier, policyFor, registry, checks, enrollment,
  * health, lifecycle, phase, credentials, placement }, where `credentials` maps
@@ -150,11 +156,13 @@ export async function seedRegistry(db, hosts, options = {}) {
       ca: Buffer.from("fixture"),
     },
     policy,
+    keyring = parsePdsRegistryKeyring({
+      activeKeyId: "seed",
+      keys: { seed: randomBytes(32).toString("base64") },
+    }),
+    outboundCheck = async () => passingRegistryObservation,
+    healthProbe = async () => ({ publicOk: true, internalOk: true }),
   } = options;
-  const keyring = parsePdsRegistryKeyring({
-    activeKeyId: "seed",
-    keys: { seed: randomBytes(32).toString("base64") },
-  });
   const policyFor =
     policy ?? ((revision) => pdsVerifierPolicy(revision, verifier));
   const registry = createPdsRegistry(db, keyring, () => trust);
@@ -202,8 +210,12 @@ export async function seedRegistry(db, hosts, options = {}) {
       host.id,
       1,
       attempt.attemptId,
-      passingRegistryObservation,
+      await outboundCheck(attempt.revision, secret.adminPassword),
     );
+    if (receipt.reason !== "ok")
+      throw new Error(
+        `Registry check failed for ${host.id}: ${receipt.reason}`,
+      );
     if (host.stagedIncomingMigration === true) {
       // Fixture-only: a staged revision cannot pass the operator attest or
       // associate checks, so the association rows are written directly to
@@ -232,16 +244,11 @@ export async function seedRegistry(db, hosts, options = {}) {
   if (activate) await phase.activate(1, "seed-activate");
   if (enable)
     for (const host of hosts) {
+      const revision = await registry.readHostRevision(host.id, 1);
       for (let pass = 0; pass < 2; pass++)
         await health.complete(
-          await health.claim(
-            host.id,
-            1,
-            30_000,
-            0,
-            policyFor(await registry.readHostRevision(host.id, 1)),
-          ),
-          { publicOk: true, internalOk: true },
+          await health.claim(host.id, 1, 30_000, 0, policyFor(revision)),
+          await healthProbe(revision),
         );
       await lifecycle.transition(
         host.id,

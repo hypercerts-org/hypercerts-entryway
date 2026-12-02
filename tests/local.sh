@@ -9,8 +9,11 @@ export SANDBOX_CHECKOUT="$sandbox" SANDBOX_PROJECT="$project" ACCEPTANCE_REPORT_
 [[ "$project" =~ ^hypercerts-entryway(-[a-z0-9_-]+)?$ ]] || { echo "Invalid Entryway project name" >&2; exit 2; }
 command=${1:-help}
 # Transitional sandbox authority toggle (deleted with the static mode).
+# The stack maps any non-empty value to the registry authority mode, so an
+# explicit static selection is unset here.
 case "${ENTRYWAY_SANDBOX_AUTHORITY:-static}" in
-  static|registry) ;;
+  static) unset ENTRYWAY_SANDBOX_AUTHORITY ;;
+  registry) ;;
   *) echo 'ENTRYWAY_SANDBOX_AUTHORITY must be static or registry' >&2; exit 2 ;;
 esac
 # Reject invalid selectors before Docker or sandbox provisioning.
