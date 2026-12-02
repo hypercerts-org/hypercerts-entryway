@@ -36,6 +36,7 @@ services:
       SERVICE_CONFIG_PATH: /config/config.json
       SERVICE_HANDLE_DOMAINS: .entryway.atmosbox.test
       OAUTH_CLIENT_URL: https://client.entryway.example.com
+      ENTRYWAY_SANDBOX_AUTHORITY: ${ENTRYWAY_SANDBOX_AUTHORITY:-static}
       ENTRYWAY_LATE_CUTOVER: ${ENTRYWAY_LATE_CUTOVER:-0}
       SOURCE_FIXTURE_PUBLIC_DIR: /run/fixture-public
       SOURCE_FIXTURE_TOKEN_DIR: /run/secrets
@@ -54,9 +55,13 @@ services:
       - ../artifacts:/app/artifacts:z
       - entryway-config:/config:ro
       - entryway-data:/data
+      - public-ca:/ca:ro
       - source-fixture-token:/run/secrets:ro
     environment:
       <<: *runtime-env
+      # Transitional: the registry toggle runs the bootstrapped registry
+      # authority; static remains until the registry-only commit.
+      AUTHORITY_MODE: ${ENTRYWAY_SANDBOX_AUTHORITY:+registry-bootstrap}
       MAIL_SMTP_HOST: mail-capture
       MAIL_SMTP_PORT: "2525"
       BROWSER_CLIENT_METADATA_URL: https://browser.atmosbox.internal/oauth-client-metadata.json
@@ -64,6 +69,16 @@ services:
       OAUTH_TRUSTED_CLIENTS: https://client.entryway.example.com/client-metadata.json,https://client.entryway.example.com/client-metadata-secondary.json
       SOURCE_FIXTURE_URL: http://source-fixture:3313
       SOURCE_FIXTURE_TOKEN_FILE: /run/secrets/source-fixture-token
+      # Registry authority inputs on the entryway config volume (written by the
+      # configure service); /ca holds the sandbox TLS gateway root.
+      PDS_REGISTRY_KEYRING_FILE: /config/registry-keyring.json
+      PDS_REGISTRY_TARGETS_FILE: /config/registry-targets.json
+      PDS_REGISTRY_CA_FILE: /ca/root.crt
+      PDS_HEALTH_CONTACTS_FILE: /config/health-contacts.json
+      PDS_HEALTH_INTERVAL_MS: "1000"
+      PDS_HEALTH_TIMEOUT_MS: "500"
+      # Sandbox test machinery only; never set it in a deployment.
+      ENTRYWAY_TEST_CLIENT: "1"
     depends_on:
       configure: { condition: service_completed_successfully }
       plc: { condition: service_healthy }

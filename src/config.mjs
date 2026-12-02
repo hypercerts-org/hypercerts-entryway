@@ -9,7 +9,10 @@ export async function loadConfig() {
       "utf8",
     ),
   );
-  config.authorityMode = process.env.AUTHORITY_MODE ?? "static";
+  // Transitional: compose emits an empty AUTHORITY_MODE unless the registry
+  // toggle maps it to registry-bootstrap. The registry-only commit deletes the
+  // variable entirely.
+  config.authorityMode = process.env.AUTHORITY_MODE || "static";
   if (
     !["static", "registry-bootstrap"].includes(config.authorityMode) ||
     (config.authorityMode === "registry-bootstrap" &&

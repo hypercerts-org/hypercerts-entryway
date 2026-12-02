@@ -8,6 +8,11 @@ artifacts=${ACCEPTANCE_REPORT_DIR:-"$root/tests/artifacts"}
 export SANDBOX_CHECKOUT="$sandbox" SANDBOX_PROJECT="$project" ACCEPTANCE_REPORT_DIR="$artifacts"
 [[ "$project" =~ ^hypercerts-entryway(-[a-z0-9_-]+)?$ ]] || { echo "Invalid Entryway project name" >&2; exit 2; }
 command=${1:-help}
+# Transitional sandbox authority toggle (deleted with the static mode).
+case "${ENTRYWAY_SANDBOX_AUTHORITY:-static}" in
+  static|registry) ;;
+  *) echo 'ENTRYWAY_SANDBOX_AUTHORITY must be static or registry' >&2; exit 2 ;;
+esac
 # Reject invalid selectors before Docker or sandbox provisioning.
 if [[ ${DATABASE_DOMAIN+x} ]]; then
   node "$root/tests/support/database-domains.mjs" --validate "$DATABASE_DOMAIN"
@@ -26,7 +31,7 @@ export SANDBOX_CHECKOUT="$sandbox"
 mkdir -p "$artifacts"
 # Phase identity comes from the controller, never from a command or request body.
 case "$command" in
-  fresh|fresh-group|prepare|up|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-stock-check|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help) ;;
+  fresh|fresh-group|prepare|up|registry-enroll|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-stock-check|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help) ;;
   *) echo 'code=UNKNOWN_PHASE'; exit 2 ;;
 esac
 printf 'phase=%s status=started\n' "$command"
@@ -145,7 +150,7 @@ case "$command" in
     (( $# > 0 )) || { echo 'fresh-group needs at least one step' >&2; exit 2; }
     for step in "$@"; do
       case "$step" in
-        registry-bootstrap|registry-operator|registry-stock-check|browser|contracts|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience) ;;
+        registry-bootstrap|registry-operator|registry-stock-check|registry-enroll|browser|contracts|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience) ;;
         *) echo "Unknown fresh-group step: $step" >&2; exit 2 ;;
       esac
     done
@@ -233,6 +238,40 @@ case "$command" in
     compose build "${test_images[@]}"
     deno task sandbox access --json > "$sandbox/access.json"
     node "$root/tests/atmosphere/validate-access.mjs" "$sandbox/access.json" "$project"
+    # Transitional gate: the registry toggle enrolls and enables every sandbox
+    # host before any journey runs (decision 9 ordering). The registry-only
+    # commit removes the toggle and always enrolls.
+    case "${ENTRYWAY_SANDBOX_AUTHORITY:-static}" in
+      registry) "$root/tests/local.sh" registry-enroll ;;
+    esac
+    ;;
+  registry-enroll)
+    require_state
+    registry_gateway=$(node --input-type=module -e 'import {readFileSync} from "node:fs"; const access=JSON.parse(readFileSync(process.argv[1], "utf8")); console.log(access.network.httpsGatewayAddress)' "$sandbox/access.json")
+    registry_nodes=(entryway)
+    [[ "${ENTRYWAY_PROFILE_NODE_COUNT:-1}" == 2 ]] && registry_nodes+=(entryway-replica)
+    registry_prepare=$(mktemp "$sandbox/.registry-prepare.XXXXXX")
+    compose run --rm --no-deps -e "REGISTRY_TEST_GATEWAY_IP=$registry_gateway" configure node tests/support/prepare-registry.mjs > "$registry_prepare"
+    cat "$registry_prepare"
+    if grep -q '^registry-targets=updated$' "$registry_prepare"; then
+      # The verifier snapshot is taken at process start; dial-address changes
+      # take effect only after a restart of every Entryway node.
+      echo 'registry-targets changed; restarting entryway nodes'
+      compose restart "${registry_nodes[@]}"
+      compose up -d --wait "${registry_nodes[@]}"
+    fi
+    rm -f "$registry_prepare"
+    registry_associate=$(mktemp "$sandbox/.registry-enroll.XXXXXX")
+    compose run --rm --no-deps test node tests/support/enroll-registry.mjs associate > "$registry_associate"
+    cat "$registry_associate"
+    if grep -q 'activated=true' "$registry_associate"; then
+      # A node started in the bootstrap phase serves administration only until
+      # restarted into the serving phase.
+      compose restart "${registry_nodes[@]}"
+      compose up -d --wait "${registry_nodes[@]}"
+    fi
+    rm -f "$registry_associate"
+    compose run --rm --no-deps test node tests/support/enroll-registry.mjs enable
     ;;
   incoming-late-cutover)
     exec "$root/tests/local.sh" fresh-group incoming-late-cutover
@@ -499,7 +538,7 @@ JS
     deno task sandbox status
     ;;
   *)
-    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
+    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|registry-enroll|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
     echo 'all requires a fresh project fixture; down retains state and volumes. No implicit reset.'
     ;;
 esac

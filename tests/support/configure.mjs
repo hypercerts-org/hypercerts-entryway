@@ -1,4 +1,5 @@
 import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { Secp256k1Keypair } from "@atproto/crypto";
@@ -45,22 +46,64 @@ const pdsUrls = [
 ];
 const serviceDid = (url) =>
   `did:web:${new URL(url).host.replaceAll(":", "%3A")}`;
+// Transitional sandbox authority toggle (deleted with the static mode):
+// "registry" persists the sandbox hosts only in the fixture file, configures
+// the registry keyring and verifier files, and leaves the service
+// configuration without host entries for the bootstrapped registry.
+if (
+  process.env.ENTRYWAY_SANDBOX_AUTHORITY !== undefined &&
+  !["static", "registry"].includes(process.env.ENTRYWAY_SANDBOX_AUTHORITY)
+)
+  throw new Error("ENTRYWAY_SANDBOX_AUTHORITY must be static or registry");
+const registryAuthority = process.env.ENTRYWAY_SANDBOX_AUTHORITY === "registry";
+const hostsPath = "/fixture/hosts.json";
+await mkdir(dirname(hostsPath), { recursive: true, mode: 0o755 });
+let hosts;
+let persisted = false;
 try {
   config = JSON.parse(await readFile(configPath, "utf8"));
+  persisted = true;
+} catch (error) {
+  if (error.code !== "ENOENT") throw error;
+}
+if (persisted) {
   if (
     process.env.OAUTH_ISSUER_URL &&
-    (config.issuer !== issuer ||
-      config.clientUrl !== clientUrl ||
-      config.pds.length !== pdsUrls.length ||
-      config.pds.some((p, i) => p.url !== pdsUrls[i]))
+    (config.issuer !== issuer || config.clientUrl !== clientUrl)
   ) {
     throw new Error(
       "Persisted identities use different public URLs. Keep the current tunnel processes or start a fresh Compose project; do not silently rewrite live DIDs.",
     );
   }
+  if (registryAuthority) {
+    try {
+      hosts = JSON.parse(await readFile(hostsPath, "utf8"));
+    } catch {
+      throw new Error(
+        "Persisted sandbox hosts are missing; start a fresh Compose project",
+      );
+    }
+    if (
+      !Array.isArray(hosts) ||
+      hosts.length !== pdsUrls.length ||
+      hosts.some((host, i) => host.url !== pdsUrls[i])
+    )
+      throw new Error(
+        "Persisted identities use different public URLs. Keep the current tunnel processes or start a fresh Compose project; do not silently rewrite live DIDs.",
+      );
+  } else {
+    if (
+      config.pds.length !== pdsUrls.length ||
+      config.pds.some((p, i) => p.url !== pdsUrls[i])
+    ) {
+      throw new Error(
+        "Persisted identities use different public URLs. Keep the current tunnel processes or start a fresh Compose project; do not silently rewrite live DIDs.",
+      );
+    }
+    hosts = config.pds;
+  }
   console.log("Reusing persisted spike identity and credentials");
-} catch (error) {
-  if (error.code !== "ENOENT") throw error;
+} else {
   const { privateKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
   const jwtJwk = { ...privateKey.export({ format: "jwk" }), alg: "ES256K" };
   const jwtKey = await Secp256k1Keypair.import(
@@ -70,6 +113,24 @@ try {
   // Qualification uses a public offline reference only. Its private material
   // is neither persisted nor mounted into the application containers.
   const offline = await Secp256k1Keypair.create();
+  hosts = await Promise.all(
+    ["pds1", "pds2"].map(async (id, i) => {
+      const plcKey = await Secp256k1Keypair.create({ exportable: true });
+      return {
+        id,
+        ...(id === "pds1" && process.env.ENTRYWAY_LATE_CUTOVER === "1"
+          ? { stagedIncomingMigration: true }
+          : {}),
+        url: pdsUrls[i],
+        internalUrl: `http://${id}:3000`,
+        did: serviceDid(pdsUrls[i]),
+        adminPassword: randomBytes(32).toString("hex"),
+        callbackToken: randomBytes(32).toString("base64url"),
+        jwtSecret: randomBytes(32).toString("hex"),
+        plcRotationKeyHex: Buffer.from(await plcKey.export()).toString("hex"),
+      };
+    }),
+  );
   config = {
     version: 1,
     issuer,
@@ -90,39 +151,23 @@ try {
     dpopSecret: randomBytes(32).toString("hex"),
     betterAuthSecret: randomBytes(32).toString("hex"),
     adminPassword: randomBytes(32).toString("hex"),
-    pds: await Promise.all(
-      ["pds1", "pds2"].map(async (id, i) => {
-        const plcKey = await Secp256k1Keypair.create({ exportable: true });
-        return {
-          id,
-          ...(id === "pds1" && process.env.ENTRYWAY_LATE_CUTOVER === "1"
-            ? { stagedIncomingMigration: true }
-            : {}),
-          url: pdsUrls[i],
-          internalUrl: `http://${id}:3000`,
-          did: serviceDid(pdsUrls[i]),
-          adminPassword: randomBytes(32).toString("hex"),
-          callbackToken: randomBytes(32).toString("base64url"),
-          jwtSecret: randomBytes(32).toString("hex"),
-          plcRotationKeyHex: Buffer.from(await plcKey.export()).toString("hex"),
-        };
-      }),
-    ),
+    pds: registryAuthority ? [] : hosts,
   };
   await writeFile(configPath, JSON.stringify(config, null, 2) + "\n", {
     mode: 0o600,
   });
+  await writeFile(hostsPath, JSON.stringify(hosts, null, 2));
   console.log("Generated persisted spike identity and credentials");
 }
 
 // A reused sandbox configuration receives its own callback secret per PDS.
 let updatedCallbackSecrets = false;
-for (const host of config.pds) {
+for (const host of hosts) {
   if (
     typeof host.callbackToken !== "string" ||
     !/^[A-Za-z0-9_-]{43}$/.test(host.callbackToken) ||
     host.callbackToken === config.adminPassword ||
-    config.pds.some(
+    hosts.some(
       (other) =>
         host.callbackToken === other.adminPassword ||
         (other !== host && host.callbackToken === other.callbackToken),
@@ -132,19 +177,48 @@ for (const host of config.pds) {
     updatedCallbackSecrets = true;
   }
 }
-if (updatedCallbackSecrets)
+if (updatedCallbackSecrets) {
+  if (!registryAuthority) config.pds = hosts;
   await writeFile(configPath, JSON.stringify(config, null, 2) + "\n", {
     mode: 0o600,
   });
+}
 
 // Sandbox host facts for test and browser containers. This fixture volume is
 // never mounted in the entryway or PDS containers, so hosts reach the product
 // only through the configured authority.
-await mkdir("/fixture", { recursive: true, mode: 0o755 });
-await writeFile("/fixture/hosts.json", JSON.stringify(config.pds, null, 2));
+await writeFile(hostsPath, JSON.stringify(hosts, null, 2));
+
+// Registry authority inputs on the entryway config volume. The keyring is
+// written once so a reused project keeps its stored credential key. The empty
+// target placeholder lets the authority start before prepare-registry.mjs
+// records the real dial addresses for the TLS gateway.
+const registryDirectory = dirname(configPath);
+if (!existsSync(`${registryDirectory}/registry-keyring.json`))
+  await writeFile(
+    `${registryDirectory}/registry-keyring.json`,
+    JSON.stringify({
+      activeKeyId: "sandbox",
+      keys: { sandbox: randomBytes(32).toString("base64") },
+    }),
+    { mode: 0o600 },
+  );
+if (!existsSync(`${registryDirectory}/registry-targets.json`))
+  await writeFile(`${registryDirectory}/registry-targets.json`, "{}", {
+    mode: 0o600,
+  });
+if (!existsSync(`${registryDirectory}/health-contacts.json`))
+  await writeFile(
+    `${registryDirectory}/health-contacts.json`,
+    JSON.stringify({
+      fleet: `fleet-${randomBytes(8).toString("hex")}@example.test`,
+      hosts: {},
+    }),
+    { mode: 0o600 },
+  );
 
 // Each stock PDS receives only its own runtime configuration and no Entryway global secret.
-for (const host of config.pds) {
+for (const host of hosts) {
   const directory = `/${host.id}-config`;
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const {
