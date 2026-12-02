@@ -3,6 +3,7 @@ import { equalSecret } from "../../secret-equality.js";
 import {
   assertNoAssociatedPdsAlias,
   assertNoUnfinishedModeWork,
+  sameHostInboundDigest,
 } from "./pds-registry-enrollment-guard.js";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import {
@@ -469,9 +470,7 @@ export function createPdsRegistry(
           );
           if (
             (inboundToken !== null &&
-              (((existing.host_id !== hostId ||
-                // A token revoked on any revision of this host stays revoked.
-                existing.inbound_revoked_at !== null) &&
+              ((existing.host_id !== hostId &&
                 equalPdsDigest(
                   existingInbound,
                   pdsInboundDigest(existing.host_id, inboundToken),
@@ -483,6 +482,18 @@ export function createPdsRegistry(
                 pdsInboundDigest(existing.host_id, outboundPassword),
               ))
           )
+            throw new Error("PdsInboundCredentialConflict");
+        }
+        if (inboundToken !== null) {
+          // A token revoked on any revision of this host stays revoked.
+          const sameToken = await db.read("pds_host_credentials", {
+            where: sameHostInboundDigest(
+              db,
+              hostId,
+              pdsInboundDigest(hostId, inboundToken).toString("base64"),
+            ),
+          });
+          if (sameToken.some((row) => row.inbound_revoked_at !== null))
             throw new Error("PdsInboundCredentialConflict");
         }
       };
@@ -615,8 +626,7 @@ export function createPdsRegistry(
           "pds_host_credentials",
           { inbound_revoked_at: revokedAt },
           and(
-            eq(credentials.host_id, hostId),
-            eq(credentials.inbound_digest, row.inbound_digest),
+            sameHostInboundDigest(db, hostId, row.inbound_digest),
             isNull(credentials.inbound_revoked_at),
           )!,
         );

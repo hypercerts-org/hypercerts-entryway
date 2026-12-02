@@ -14,6 +14,7 @@ import { equalSecret } from "../../secret-equality.js";
 import {
   assertFreshPdsEnrollment,
   assertNoUnfinishedModeWork,
+  sameHostInboundDigest,
 } from "./pds-registry-enrollment-guard.js";
 
 function receiptSnapshot(receipt: PdsOutboundReceipt) {
@@ -496,17 +497,14 @@ export function createPdsEnrollment(
         // revocation of the active revision).
         const candidateCredential = await credentialsFor(revision);
         if (candidateCredential.inbound_revoked_at === null) {
-          const sameHost = await db.read("pds_host_credentials", {
-            where: eq(credentialRows.host_id, hostId),
+          const sameToken = await db.read("pds_host_credentials", {
+            where: sameHostInboundDigest(
+              db,
+              hostId,
+              candidateCredential.inbound_digest,
+            ),
           });
-          if (
-            sameHost.some(
-              (row) =>
-                row.revision !== revision &&
-                row.inbound_revoked_at !== null &&
-                row.inbound_digest === candidateCredential.inbound_digest,
-            )
-          )
+          if (sameToken.some((row) => row.inbound_revoked_at !== null))
             throw new Error("PdsInboundCredentialConflict");
         }
         const changes = [

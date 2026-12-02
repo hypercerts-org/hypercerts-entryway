@@ -7,6 +7,23 @@ import type {
   PdsHostRevision,
 } from "../pds-registry.port.js";
 
+/**
+ * Credential rows of one host that carry one inbound digest, on any revision.
+ * Inbound token identity and revocation are host-wide: stage, promote and
+ * revoke all select the rows through this one predicate.
+ */
+export function sameHostInboundDigest(
+  db: DatabaseExecutor,
+  hostId: string,
+  inboundDigest: string,
+) {
+  const credentials = db.tables.pds_host_credentials;
+  return and(
+    eq(credentials.host_id, hostId),
+    eq(credentials.inbound_digest, inboundDigest),
+  )!;
+}
+
 // This first-enrollment guard deliberately requires an empty product authority.
 // It does not attempt to interpret or migrate historical workflow journals.
 const productTables: TableName[] = [

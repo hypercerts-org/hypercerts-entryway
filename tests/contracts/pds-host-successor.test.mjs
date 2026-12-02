@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
 import { createPdsOutboundCheckStore } from "../../dist/src/database/drizzle/pds-registry-checks.js";
@@ -26,6 +26,7 @@ import {
   passingRegistryObservation,
   seedRegistry,
 } from "../support/registry-fixture.mjs";
+import { assertCompletedSignupReferences } from "../../dist/src/database/drizzle/pds-signup-reference-proof.js";
 import {
   assertNoPdsHostReferences,
   assertNoUnfinishedModeWork,
@@ -458,6 +459,62 @@ test("revoking a superseded revision revokes its token on the active successor",
     rows
       .filter((row) => row.host_id === "other")
       .every((row) => row.inbound_revoked_at === null),
+    true,
+  );
+});
+
+test("revoking the active revision revokes its token on the superseded one", async (t) => {
+  const { seeded } = await modeFixture(t);
+  const { registry, credentials, enrollment } = seeded;
+  const shared = credentials.host.inboundToken;
+  const receiptId = await checkedCandidate(
+    seeded,
+    {},
+    {
+      outboundPassword: token(),
+    },
+  );
+  await enrollment.promote("host", promotion(receiptId));
+  await registry.revokeInbound("host", 2);
+  assert.equal(await registry.verifyInbound("host", 1, shared), false);
+  assert.equal(await registry.verifyInbound("host", 2, shared), false);
+});
+
+test("revoking again finishes a partially revoked host", async (t) => {
+  const { db, seeded } = await modeFixture(t);
+  const { registry, credentials, enrollment } = seeded;
+  const shared = credentials.host.inboundToken;
+  const receiptId = await checkedCandidate(
+    seeded,
+    {},
+    {
+      outboundPassword: token(),
+    },
+  );
+  await enrollment.promote("host", promotion(receiptId));
+  await registry.revokeInbound("host", 2);
+  // Simulate data revoked only on the older revision before this sweep existed.
+  await db.update(
+    "pds_host_credentials",
+    { inbound_revoked_at: null },
+    and(
+      eq(db.tables.pds_host_credentials.host_id, "host"),
+      eq(db.tables.pds_host_credentials.revision, 2),
+    ),
+  );
+  assert.equal(await registry.verifyInbound("host", 2, shared), true);
+  // Re-revoking the already revoked revision still revokes every same-digest row.
+  assert.deepEqual(await registry.revokeInbound("host", 1), { revoked: true });
+  assert.equal(await registry.verifyInbound("host", 2, shared), false);
+  const stored = await db.read("pds_host_credentials");
+  assert.equal(
+    stored
+      .filter((row) => row.host_id === "host")
+      .every((row) => row.inbound_revoked_at !== null),
+    true,
+  );
+  assert.equal(
+    await registry.verifyInbound("other", 1, credentials.other.inboundToken),
     true,
   );
 });
@@ -1922,5 +1979,30 @@ test("the signup reference proof maps a registration on a promoted revision and 
       throw new Error("rollback-candidate-registration");
     }),
     /rollback-candidate-registration/,
+  );
+  // Only the signup proof can refuse here: no account or journal is touched.
+  const proof = (hostId) =>
+    assertCompletedSignupReferences(
+      db,
+      hostId,
+      new Set(),
+      new Set(),
+      (value) => value,
+      (value) => value,
+    );
+  await db.transact(() => proof("other"));
+  await assert.rejects(
+    db.transact(async () => {
+      await db.update(
+        "pds_placement_reservations",
+        { revision: 3 },
+        eq(db.tables.pds_placement_reservations.id, reservation.id),
+      );
+      await assert.rejects(proof("other"), {
+        message: "PdsEnrollmentReferencesUnmapped",
+      });
+      throw new Error("rollback-proof-only");
+    }),
+    /rollback-proof-only/,
   );
 });
