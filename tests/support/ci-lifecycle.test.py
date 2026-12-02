@@ -14,7 +14,7 @@ import unittest
 LOCAL_TARGET = re.compile(r"tests/local\.sh[\"']? +[\"']?([^\s\"']+)")
 # Jobs that must be live jobs (they run `tests/local.sh up`); the check derives
 # the live jobs from the workflow and requires at least these.
-EXPECTED_LIVE_JOBS = {"integration", "incoming", "database-shards"}
+EXPECTED_LIVE_JOBS = {"integration", "registry", "incoming", "database-shards"}
 
 
 def block(text, start, end):
@@ -130,7 +130,15 @@ esac
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
         script = shell.split("python3 - <<'PYTHON'\n", 1)[1].rsplit("PYTHON", 1)[0]
         compiled = compile(script, "hosted-network-diagnostics", "exec")
-        self.assertEqual(workflow.count("run: *package-network-diagnostics"), 3)
+        self.assertEqual(workflow.count("run: *package-network-diagnostics"), 4)
+        registry = workflow.split("\n  registry:\n", 1)[1].split("\n  incoming:\n", 1)[0]
+        steps = ["run: *package-network-diagnostics", "ci-ownership.py register",
+                 "run: bash tests/local.sh prepare", "run: bash tests/local.sh up",
+                 "run: bash tests/local.sh registry-placement", "if: always()",
+                 "ci-ownership.py cleanup"]
+        positions = [registry.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("timeout-minutes: 40", registry)
         incoming = workflow.split("\n  incoming:\n", 1)[1].split("\n  database-inventory:\n", 1)[0]
         steps = ["run: *package-network-diagnostics", "ci-ownership.py register",
                  "run: bash tests/local.sh prepare", "run: bash tests/local.sh up",
@@ -187,6 +195,24 @@ esac
         self.assertEqual(positions, sorted(positions))
         self.assertTrue(block.rstrip().endswith('(( cases == 0 )) || exit "$cases"'))
         self.assertEqual(block.count("failures cases"), 1)
+
+    def test_registry_gates_are_selectable_and_grouped(self):
+        source = Path(__file__).resolve().parents[2]
+        local = (source / "tests/local.sh").read_text()
+        self.assertIn("start_group registry registry-placement\n", local)
+        top = block(local, "case \"$command\" in\n  fresh|", "\n")
+        group = block(local, "    for step in \"$@\"; do\n      case \"$step\" in\n", "\n")
+        usage = block(local, "Usage: ", "\n")
+        for target in ["registry-placement"]:
+            for where in [top, group, usage]:
+                self.assertRegex(where, rf"(?<![a-z-]){target}(?![a-z-])")
+        phases = block(local, "\n  registry-placement)\n", "\n    ;;\n")
+        order = ["placement accounts", "lifecycle pds1 drain", "placement drained",
+                 "lifecycle pds1 enable", "compose stop pds1", "wait-unhealthy pds1",
+                 "placement unhealthy", "compose up -d --wait pds1", "placement recovered"]
+        positions = [phases.rindex(step) for step in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("placement_restore", phases.split("trap '", 1)[1].split("' EXIT", 1)[0])
 
     def test_every_sandbox_enrolls_before_any_step(self):
         source = Path(__file__).resolve().parents[2]

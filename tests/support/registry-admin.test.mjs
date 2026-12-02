@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  assertSummary,
   healthReached,
   lifecycleBody,
   promoteBody,
   successorBody,
+  summarize,
   uniqueKey,
 } from "./registry-admin.mjs";
 import {
@@ -227,4 +229,39 @@ test("a failed invocation names status, signal, error code and a check reason", 
     failureMessage("stage-successor", { status: 1, stdout: "{", stderr: "x" }),
     "Registry stage-successor failed (status=1): x",
   );
+});
+
+test("a host summary carries the asserted facts and no credential", () => {
+  const summary = summarize({
+    ...detail,
+    host: { ...detail.host, lifecycle: "enabled", association: "associated" },
+    candidate: null,
+    health: { state: "healthy", revision: 2, fresh: true },
+    unfinished: { incoming: 0 },
+  });
+  assert.deepEqual(summary, {
+    hostId: "pds1",
+    revision: 3,
+    activeRevision: 2,
+    lifecycle: "enabled",
+    association: "associated",
+    staged: false,
+    candidate: "none",
+    health: "healthy",
+    unfinished: { incoming: 0 },
+  });
+  assertSummary(summary, [
+    "activeRevision=2",
+    "staged=false",
+    "candidate=none",
+  ]);
+  assert.throws(
+    () => assertSummary(summary, ["activeRevision=3", "lifecycle=enabled"]),
+    /activeRevision: expected 3, got 2/,
+  );
+  assert.throws(
+    () => assertSummary(summary, ["unfinished=x"]),
+    /InvalidExpectation/,
+  );
+  assert.throws(() => assertSummary(summary, ["nokey"]), /InvalidExpectation/);
 });

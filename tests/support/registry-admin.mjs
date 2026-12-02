@@ -8,6 +8,9 @@
 // reference PDS reads no mode flag); its declaration is a fixture declaration
 // and is labelled as such.
 //
+//   show <host> [key=value ...]   prints a summary; each key=value must hold
+//     (activeRevision, revision, lifecycle, association, staged, candidate
+//     none|present, health)
 //   wait-healthy <host> | wait-unhealthy <host>
 //   lifecycle <host> enable|drain
 //   stage <host> mode <stock|staged> [--expect-blocked]
@@ -90,6 +93,45 @@ export function lifecycleBody(host, command, commandKey) {
     expectedLifecycleVersion: host.lifecycleVersion,
     commandKey,
   };
+}
+
+/** The non-secret facts of a `show` result that the gates assert on. */
+export function summarize(detail) {
+  const { host, active, candidate, health, unfinished } = detail;
+  return {
+    hostId: host.hostId,
+    revision: host.revision,
+    activeRevision: host.activeRevision,
+    lifecycle: host.lifecycle,
+    association: host.association,
+    staged: active?.stagedIncomingMigration === true,
+    candidate: candidate ? "present" : "none",
+    health: health?.state ?? null,
+    unfinished,
+  };
+}
+
+/** Throws a message naming each expectation (`key=value`) that does not hold. */
+export function assertSummary(summary, expectations) {
+  const failed = [];
+  for (const expectation of expectations) {
+    const separator = expectation.indexOf("=");
+    assert.ok(separator > 0, "InvalidExpectation");
+    const key = expectation.slice(0, separator);
+    assert.ok(
+      Object.hasOwn(summary, key) && key !== "unfinished" && key !== "hostId",
+      "InvalidExpectation",
+    );
+    if (String(summary[key]) !== expectation.slice(separator + 1))
+      failed.push(
+        `${key}: expected ${expectation.slice(separator + 1)}, got ${summary[key]}`,
+      );
+  }
+  assert.equal(
+    failed.length,
+    0,
+    `Unexpected host state (${failed.join("; ")})`,
+  );
 }
 
 /** Whether `show` reports the wanted health for the active revision. */
@@ -204,6 +246,12 @@ async function promote(cli, hostId, modeDeclared) {
 
 async function execute(cli, [command, ...rest]) {
   switch (command) {
+    case "show": {
+      const [hostId, ...expectations] = rest;
+      const summary = summarize(await cli.run("show", { host: hostId }));
+      assertSummary(summary, expectations);
+      return summary;
+    }
     case "wait-healthy":
     case "wait-unhealthy": {
       const wanted = command.slice("wait-".length);

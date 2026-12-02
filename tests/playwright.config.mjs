@@ -47,6 +47,15 @@ if (
   !["cases", "before-restart", "after-restart"].includes(failurePhase)
 )
   throw new Error("Unknown incoming failure phase");
+// Node placement is selected only by `./tests/local.sh registry-placement`,
+// which runs each phase separately and changes the hosts between them.
+const placement = process.env.REGISTRY_PLACEMENT === "1";
+const placementPhase = process.env.REGISTRY_PLACEMENT_PHASE ?? "";
+if (
+  placement &&
+  !["accounts", "drained", "unhealthy", "recovered"].includes(placementPhase)
+)
+  throw new Error("Unknown registry placement phase");
 // Every preparation flow displays the one-time arrival code. Do not copy
 // their DOM into failure reports.
 if (
@@ -55,10 +64,16 @@ if (
   twoNode ||
   goatJourney ||
   mooverJourney ||
-  failures
+  failures ||
+  placement
 )
   process.env.PLAYWRIGHT_NO_COPY_PROMPT = "1";
 const selected = [
+  [
+    placement,
+    `registry-placement-${placementPhase}`,
+    "registry-placement.spec.mjs",
+  ],
   [lateCutover, "incoming-late-cutover", "incoming-late-cutover.spec.mjs"],
   [
     failures,
