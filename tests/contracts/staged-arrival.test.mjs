@@ -24,9 +24,16 @@ const create = "com.atproto.server.createAccount";
 for (const scenario of ["interrupted", "acknowledged", "direct"]) {
   const direct = scenario === "direct";
   test(`staged arrival keeps the source canonical through transfer and validates ${scenario} cutover`, async (t) => {
-    const f = await fixture(t, "modern", "distinct-handle");
+    let registry;
+    const f = await fixture(t, "modern", "distinct-handle", "", {
+      stagedIncomingMigration: true,
+      onRegistry(value) {
+        registry = value;
+      },
+    });
     const target = f.config.pds[0];
-    target.stagedIncomingMigration = true;
+    // The saved staged contract pins the normalized revision URL.
+    const savedEndpoint = new URL(endpoint).toString();
     let missing = true;
     let creates = 0;
     let failAfterActivation = false;
@@ -88,7 +95,8 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
         return Response.json({
           activated: !f.backendState.deactivated,
           validDid:
-            f.audit.at(-1).operation.services.atproto_pds.endpoint === endpoint,
+            f.audit.at(-1).operation.services.atproto_pds.endpoint ===
+            savedEndpoint,
         });
       if (method === "com.atproto.identity.getRecommendedDidCredentials")
         return Response.json({
@@ -126,9 +134,11 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
       }),
     );
     assert.equal(await f.arrivals.readArrivalAccess(f.did), null);
-    target.stagedIncomingMigration = false;
+    // A saved offer whose destination can no longer accept it is refused
+    // before any destination request and leaves nothing claimed.
+    await registry.lifecycle.transition("pds1", "drain", 1, 1, "drain-staged");
     await assert.rejects(f.composed.createIncomingAccount(createInput), {
-      code: "OperationConflict",
+      code: "PdsLifecycleIneligible",
     });
     assert.equal(await f.arrivals.readArrivalAccess(f.did), null);
     assert.equal(
@@ -141,7 +151,13 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
       null,
     );
     assert.deepEqual(intercepted, []);
-    target.stagedIncomingMigration = true;
+    await registry.lifecycle.transition(
+      "pds1",
+      "enable",
+      1,
+      2,
+      "enable-staged",
+    );
     if (!direct) {
       const retiredKey = f.predecessor.rotationKeys[0];
       await assert.rejects(
@@ -176,7 +192,7 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
       plc.formatAtprotoOp({
         signingKey: f.repository.did(),
         handle,
-        pds: endpoint,
+        pds: savedEndpoint,
         rotationKeys: [userKey, ...approved],
         prev: f.head,
       }),
@@ -493,8 +509,8 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
       );
       assert.equal(f.publicationAttempts.length, 0);
       changedSigner.mock.restore();
-      // The saved mode governs this arrival even if the operator changes placement capability.
-      target.stagedIncomingMigration = false;
+      // The saved contract governs this arrival: the seeded revision is
+      // immutable, so no later capability change can alter this cutover.
       await f.composed.submitIncomingHandoff(submission);
       await f.composed.submitIncomingHandoff(submission);
       assert.equal(f.publicationAttempts.length, 1);

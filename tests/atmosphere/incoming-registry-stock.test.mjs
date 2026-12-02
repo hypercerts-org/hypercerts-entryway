@@ -1,4 +1,5 @@
 import { pdsVerifierPolicy } from "../../dist/src/pds/registry-targets.mjs";
+import { registryPdsFetch } from "../../dist/src/pds/registry-transport.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import https from "node:https";
@@ -84,11 +85,11 @@ test("stock incoming claim and first destination effects use saved registry revi
     ca: readFileSync(cert),
   };
   let firstLifecycle;
-  const f = await fixture(t, "modern", "", "", undefined, {
-    registry: true,
+  const f = await fixture(t, "modern", "", "", {
     targetEndpoint: `${origin}/`,
     registryVerifier: verifier,
     registryPolicy: (revision) => pdsVerifierPolicy(revision, verifier),
+    registryTransport: registryPdsFetch,
     onRegistry(value) {
       firstLifecycle = value.lifecycle;
     },
@@ -149,11 +150,11 @@ test("stock incoming claim and first destination effects use saved registry revi
   assert.equal(f.reservations(), 1);
   assert.equal(f.backendState.creates, 1);
   let lifecycle;
-  const f2 = await fixture(t, "modern", "", "", undefined, {
-    registry: true,
+  const f2 = await fixture(t, "modern", "", "", {
     targetEndpoint: `${origin}/`,
     registryVerifier: verifier,
     registryPolicy: (revision) => pdsVerifierPolicy(revision, verifier),
+    registryTransport: registryPdsFetch,
     onRegistry(value) {
       lifecycle = value.lifecycle;
     },
@@ -191,11 +192,11 @@ test("stock incoming claim and first destination effects use saved registry revi
     "refused",
   );
   let thirdRegistry;
-  const f3 = await fixture(t, "modern", "", "", undefined, {
-    registry: true,
+  const f3 = await fixture(t, "modern", "", "", {
     targetEndpoint: `${origin}/`,
     registryVerifier: verifier,
     registryPolicy: (revision) => pdsVerifierPolicy(revision, verifier),
+    registryTransport: registryPdsFetch,
     onRegistry(value) {
       thirdRegistry = value;
     },
@@ -255,11 +256,11 @@ test("stock incoming claim and first destination effects use saved registry revi
     ca: Buffer.from(verifier.ca),
   };
   let fourthRegistry;
-  const f4 = await fixture(t, "modern", "", "", undefined, {
-    registry: true,
+  const f4 = await fixture(t, "modern", "", "", {
     targetEndpoint: `${origin}/`,
     registryVerifier: nodeVerifier,
     registryPolicy: (revision) => pdsVerifierPolicy(revision, nodeVerifier),
+    registryTransport: registryPdsFetch,
     onRegistry(value) {
       fourthRegistry = value;
     },

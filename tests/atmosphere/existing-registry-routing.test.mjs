@@ -12,6 +12,7 @@ import { createPdsPlacement } from "../../dist/src/database/drizzle/pds-placemen
 import { createPlcOperations } from "../../dist/src/plc/operations.js";
 import { createPdsOutboundCheckStore } from "../../dist/src/database/drizzle/pds-registry-checks.js";
 import { pdsVerifierPolicy } from "../../dist/src/pds/registry-targets.mjs";
+import { registryPdsFetch } from "../../dist/src/pds/registry-transport.mjs";
 import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
 
 test("saved account routes to its historical registry revision after drain and restart", async (t) => {
@@ -70,11 +71,11 @@ test("saved account routes to its historical registry revision after drain and r
     ca: readFileSync(cert),
   };
   let registry;
-  const f = await fixture(t, "modern", "", "", undefined, {
-    registry: true,
+  const f = await fixture(t, "modern", "", "", {
     targetEndpoint: `${origin}/`,
     registryVerifier: verifier,
     registryPolicy: (revision) => pdsVerifierPolicy(revision, verifier),
+    registryTransport: registryPdsFetch,
     onRegistry(value) {
       registry = value;
     },

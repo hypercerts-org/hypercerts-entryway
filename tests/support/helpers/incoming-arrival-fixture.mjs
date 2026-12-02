@@ -9,6 +9,11 @@ import {
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import {
+  testDatabaseConfiguration,
+  verifiedUser,
+  query,
+} from "../database-fixture.mjs";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import { cidForCbor } from "@atproto/common";
 import * as plc from "@did-plc/lib";
@@ -21,13 +26,8 @@ import { createBrowserFlow } from "../../../dist/src/http/browser-flow.mjs";
 import { createOperationOwnership } from "../../../dist/src/accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "../../../dist/src/database/drizzle/operation-ownership.js";
 import { createAccountStorage } from "../../../dist/src/database/drizzle/account-storage.js";
-import {
-  openTestDatabase,
-  testDatabaseConfiguration,
-  verifiedUser,
-  query,
-} from "../database-fixture.mjs";
 import { openDatabase } from "../../../dist/src/database/connection.js";
+import { seedRegistry } from "../registry-fixture.mjs";
 
 export const endpoint = "https://destination.example.test";
 export const sourceEndpoint = "https://source.example.test";
@@ -39,19 +39,13 @@ export async function fixture(
   mode = "modern",
   mutation = "",
   fault = "",
-  placement,
   options = {},
 ) {
   const directory = mkdtempSync(join(tmpdir(), "arrival-preparation-"));
   const path = join(directory, "authority.sqlite");
   const targetEndpoint = options.targetEndpoint ?? endpoint;
   const open = async () =>
-    options.registry
-      ? openDatabase(
-          await testDatabaseConfiguration(path),
-          "registry-bootstrap",
-        )
-      : openTestDatabase(path);
+    openDatabase(await testDatabaseConfiguration(path), "registry-bootstrap");
   let db = await open();
   t.after(async () => {
     await db.close();
@@ -121,11 +115,14 @@ export async function fixture(
       createdAt: new Date().toISOString(),
     });
   }
+  // Registry staging normalizes host URLs; keep the configured entry identical
+  // so the account storage host guard admits the placed account.
+  const targetUrl = new URL(targetEndpoint).toString();
   const hosts = [
     {
       id: "pds1",
-      url: targetEndpoint,
-      internalUrl: targetEndpoint,
+      url: targetUrl,
+      internalUrl: targetUrl,
       did: "did:web:destination.example.test",
     },
     {
@@ -134,117 +131,48 @@ export async function fixture(
       did: "did:web:other.example.test",
     },
   ];
-  if (options.registry) {
-    const { randomBytes } = await import("node:crypto");
-    const { createPdsRegistry } =
-      await import("../../../dist/src/database/drizzle/pds-registry.js");
-    const { createPdsOutboundCheckStore } =
-      await import("../../../dist/src/database/drizzle/pds-registry-checks.js");
-    const { createPdsEnrollment } =
-      await import("../../../dist/src/database/drizzle/pds-registry-enrollment.js");
-    const { createPdsHealthStore } =
-      await import("../../../dist/src/database/drizzle/pds-health.js");
-    const { createPdsLifecycle } =
-      await import("../../../dist/src/database/drizzle/pds-lifecycle.js");
-    const { createPdsPlacement } =
-      await import("../../../dist/src/database/drizzle/pds-placement.js");
-    const { parsePdsRegistryKeyring } =
-      await import("../../../dist/src/database/pds-registry-crypto.js");
-    const keys = parsePdsRegistryKeyring({
-      activeKeyId: "key",
-      keys: { key: randomBytes(32).toString("base64") },
-    });
-    const trust = {
-      issuer: "https://entryway.example.test",
-      serviceDid: "did:web:entryway.example.test",
-      jwtPublicKeyHex: "public",
-      plcRotationKeyDid: "did:key:fixture",
-    };
-    const policyFor = options.registryPolicy ?? (() => "policy");
-    const registry = createPdsRegistry(db, keys, () => trust);
-    const checks = createPdsOutboundCheckStore(db, () => trust, policyFor);
-    const health = createPdsHealthStore(db);
-    const enrollment = createPdsEnrollment(db, registry, checks);
-    const lifecycle = createPdsLifecycle(
-      db,
-      registry,
-      health,
-      () => trust,
-      policyFor,
-    );
-    await registry.stageHostWithCredentials(
-      {
-        host: {
-          hostId: "pds1",
-          serviceDid: hosts[0].did,
-          publicUrl: targetEndpoint,
-          internalUrl: targetEndpoint,
-          order: 0,
-        },
-        credentials: {
-          outboundPassword: "fixture-admin-password",
-          inboundToken: randomBytes(32).toString("base64url"),
-        },
-      },
-      0,
-      "stage",
-    );
-    const attempt = await checks.begin("pds1", 1);
-    const receipt = await checks.complete("pds1", 1, attempt.attemptId, {
-      publicDidOk: true,
-      internalDidOk: true,
-      publicMetadataOk: true,
-      internalMetadataOk: true,
-      adminAttempted: true,
-      adminOk: true,
-      reason: "ok",
-    });
-    const attestation = await enrollment.attest("pds1", {
-      revision: 1,
-      receiptId: receipt.receiptId,
-      idempotencyKey: "attest",
-      emptyStock: true,
-      manifestApplied: true,
-      callbackCredentialApplied: true,
-      restartedBeforeCheck: true,
-    });
-    await enrollment.associate("pds1", {
-      revision: 1,
-      attestationId: attestation.attestationId,
-      idempotencyKey: "associate",
-    });
-    for (let index = 0; index < 2; index++)
-      await health.complete(
-        await health.claim(
-          "pds1",
-          1,
-          30000,
-          0,
-          policyFor(await registry.readHostRevision("pds1", 1)),
-        ),
+  // The destination host is a seeded, enabled registry host. Tests may supply
+  // a stub placement instead; only its operator CLI path differs from this
+  // fixture: an unassociated staged revision cannot pass the operator checks,
+  // so a staged fixture seed writes the association rows directly (see
+  // seedRegistry).
+  const seeded = options.placement
+    ? undefined
+    : await seedRegistry(
+        db,
+        [
+          {
+            ...hosts[0],
+            adminPassword: "fixture-admin-password",
+            ...(options.stagedIncomingMigration === true
+              ? { stagedIncomingMigration: true }
+              : {}),
+          },
+        ],
         {
-          publicOk: true,
-          internalOk: true,
+          ...(options.registryVerifier
+            ? { verifier: options.registryVerifier }
+            : {}),
+          ...(options.registryPolicy ? { policy: options.registryPolicy } : {}),
         },
       );
-    await lifecycle.transition("pds1", "enable", 1, 0, "enable");
-    placement = createPdsPlacement(db, () => trust, policyFor, keys);
+  let placement = options.placement ?? seeded?.placement(db);
+  if (seeded)
     options.onRegistry?.({
-      lifecycle,
-      registry,
+      lifecycle: seeded.lifecycle,
+      registry: seeded.registry,
       placement,
-      checks,
-      keys,
-      trust,
+      checks: seeded.checks,
+      keys: seeded.keyring,
+      trust: seeded.trust,
     });
-  }
   const storage = createAccountStorage(db, hosts);
   // The application's own arrival persistence, never a fixture copy.
   const arrivalStorage = () =>
     createIncomingArrivalStorage({
       db,
       config: { pds: hosts },
-      accounts: { storage, ...(placement ? { placement } : {}) },
+      accounts: { storage, placement },
     });
   const arrivals = arrivalStorage();
   await verifiedUser(db, "destination-user", email);
@@ -305,10 +233,8 @@ export async function fixture(
   let credentialsIssued = 0;
   const publicationAttempts = [];
   const accounts = {
-    ...(placement ? { placement } : {}),
-    ...(options.registryVerifier
-      ? { registryVerifier: options.registryVerifier }
-      : {}),
+    placement,
+    registryVerifier: options.registryVerifier ?? seeded?.verifier,
     ownership,
     storage,
     get: (value) => storage.getByDid(value),
@@ -525,6 +451,10 @@ export async function fixture(
     legacy,
     authentication,
     browserFlow,
+    // Registry destinations speak through the controlled transport; the
+    // TLS atmosphere fixtures pass the pinned transport instead.
+    registryTransport:
+      options.registryTransport ?? ((url, request) => fetch(url, request)),
   });
   return {
     get db() {
@@ -537,6 +467,7 @@ export async function fixture(
     async reopen() {
       await db.close();
       db = await open();
+      placement = options.placement ?? seeded?.placement(db);
       return arrivalStorage();
     },
     request,

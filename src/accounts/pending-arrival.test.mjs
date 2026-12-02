@@ -118,7 +118,7 @@ test("an unclaimed preparation, including another user's for a hosted DID, never
     emailVerified: true,
     handle: "hosted.example.test",
     pdsId: "pds1",
-    pdsUrl: "https://destination.example.test",
+    pdsUrl: "https://destination.example.test/",
     status: "provisioning",
     createdAt: new Date().toISOString(),
   };

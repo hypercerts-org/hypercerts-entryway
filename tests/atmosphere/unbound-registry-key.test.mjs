@@ -1,4 +1,5 @@
 import { pdsVerifierPolicy } from "../../dist/src/pds/registry-targets.mjs";
+import { registryPdsFetch } from "../../dist/src/pds/registry-transport.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import https from "node:https";
@@ -68,11 +69,11 @@ test("standalone keys use a pinned TLS target and retain retirement obligations"
     ca: readFileSync(cert),
   };
   let registry;
-  const f = await fixture(t, "modern", "", "", undefined, {
-    registry: true,
+  const f = await fixture(t, "modern", "", "", {
     targetEndpoint: `${origin}/`,
     registryVerifier: verifier,
     registryPolicy: (revision) => pdsVerifierPolicy(revision, verifier),
+    registryTransport: registryPdsFetch,
     onRegistry(value) {
       registry = value;
     },

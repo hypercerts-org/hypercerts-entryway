@@ -962,7 +962,7 @@ const host = (f, fields) =>
       emailVerified: true,
       handle: "someone.example.test",
       pdsId: "pds1",
-      pdsUrl: "https://destination.example.test",
+      pdsUrl: "https://destination.example.test/",
       status: "active",
       createdAt: new Date().toISOString(),
       ...fields,
@@ -1255,6 +1255,9 @@ test("the password commitment is keyed: the digest depends on the server key and
               handle: saved.handle,
               pdsId: saved.pdsId,
               endpoint: saved.endpoint,
+              ...(saved.plcEndpoint === undefined
+                ? {}
+                : { plcEndpoint: saved.plcEndpoint }),
               sourcePlcHead: saved.sourcePlcHead,
               generation: aggregate.admissions.find(
                 (item) => item.method === incomingCreationMethod,

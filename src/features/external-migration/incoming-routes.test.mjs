@@ -483,7 +483,7 @@ test("unavailable placement is recoverable and reveals a claimed arrival only to
       };
     },
   };
-  f = await fixture(t, "modern", "", "", placement);
+  f = await fixture(t, "modern", "", "", { placement });
   const h = await incomingHttp(t, f);
   available = false;
   const empty = await h.browser("/incoming/prepare", prepareBody(f));
@@ -519,7 +519,7 @@ test("a placement race keeps the earlier unclaimed offer and returns a stable re
       };
     },
   };
-  const f = await fixture(t, "modern", "", "", placement);
+  const f = await fixture(t, "modern", "", "", { placement });
   const h = await incomingHttp(t, f);
   const first = await h.browser("/incoming/prepare", prepareBody(f));
   assert.equal(first.status, 200);
@@ -556,7 +556,7 @@ test("published incoming offer cannot claim a different or drained revision", as
       return { revision, public_target: "https://destination.example.test" };
     },
   };
-  const f = await fixture(t, "modern", "", "", placement);
+  const f = await fixture(t, "modern", "", "", { placement });
   const h = await incomingHttp(t, f);
   const prepared = (await h.browser("/incoming/prepare", prepareBody(f))).json;
   const operation = await plc.signOperation(prepared.handoff, f.source);
@@ -587,11 +587,19 @@ test("published incoming offer cannot claim a different or drained revision", as
   assert.equal(f.publicationAttempts.length, 0);
 });
 
-test("changed static destination is refused before a new PLC dispatch marker", async (t) => {
+test("a saved destination that no longer matches the host is refused before a new PLC dispatch marker", async (t) => {
   const f = await fixture(t);
   const prepared = await f.prepare();
   const operation = await plc.signOperation(prepared.handoff, f.source);
-  f.config.pds[0].url = "https://changed.example.test";
+  // Host revisions are immutable; a drifted saved contract is the registry
+  // form of a changed destination.
+  await query(
+    f.db,
+    "UPDATE arrivals SET endpoint = 'https://changed.example.test/' WHERE operation_id = ?",
+    [prepared.operationId],
+    "run",
+  );
+  // The saved-offer check precedes the claim, so nothing is recorded at all.
   await assert.rejects(
     f.composed.admitIncoming(f.request, {
       operationId: prepared.operationId,
@@ -600,11 +608,16 @@ test("changed static destination is refused before a new PLC dispatch marker", a
       presentation: await f.credential(),
       arrivalCode: prepared.arrivalCode,
     }),
-    { code: "OperationConflict" },
+    { code: "PdsLifecycleIneligible" },
   );
   assert.equal(f.publicationAttempts.length, 0);
   assert.equal((await f.db.read("external_operation_attempts")).length, 0);
-  assert.equal((await f.db.read("arrival_signed_operations")).length, 1);
+  assert.equal((await f.db.read("arrival_signed_operations")).length, 0);
+  assert.equal(
+    (await f.arrivals.readArrival(prepared.operationId, f.principal.userId))
+      .claimOperationId,
+    null,
+  );
 });
 
 test("changed static destination after key allocation writes no creation marker", async (t) => {
@@ -625,7 +638,14 @@ test("changed static destination after key allocation writes no creation marker"
   globalThis.fetch = async (url, options) => {
     const response = await existingFetch(url, options);
     if (new URL(url).pathname.endsWith("reserveSigningKey"))
-      f.config.pds[0].url = "https://changed.example.test";
+      // Host revisions are immutable; drift the saved contract instead of the
+      // configured host list.
+      await query(
+        f.db,
+        "UPDATE arrivals SET endpoint = 'https://changed.example.test/'",
+        [],
+        "run",
+      );
     return response;
   };
   const response = await h.tool("/xrpc/com.atproto.server.createAccount", {
