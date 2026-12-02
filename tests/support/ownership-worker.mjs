@@ -165,29 +165,22 @@ process.on("message", async ({ id, command, args }) => {
           leaseMs: args.leaseMs,
           heartbeatMs: args.heartbeatMs ?? 0,
         });
-        const seeded = args.registry
-          ? restoreRegistryWorkerContext(db, args.registry)
-          : undefined;
+        const seeded = restoreRegistryWorkerContext(db, args.registry);
         accountOperations = await createAccounts({
           db,
           config: args.config,
           ownership: coordinator,
-          placement: seeded?.placement,
-          registryVerifier: seeded?.verifier,
-          registryTransport: seeded
-            ? (url, options) => {
-                // Controlled HTTP fixture only: product registry admission still
-                // pins the HTTPS host tuple; the test transport dials its server.
-                const target = new URL(url);
-                return fetch(
-                  new URL(
-                    target.pathname + target.search,
-                    args.transportOrigin,
-                  ),
-                  options,
-                );
-              }
-            : undefined,
+          placement: seeded.placement,
+          registryVerifier: seeded.verifier,
+          registryTransport: (url, options) => {
+            // Controlled HTTP fixture only: product registry admission still
+            // pins the HTTPS host tuple; the test transport dials its server.
+            const target = new URL(url);
+            return fetch(
+              new URL(target.pathname + target.search, args.transportOrigin),
+              options,
+            );
+          },
         });
         result = { workerId: coordinator.workerId };
         break;
