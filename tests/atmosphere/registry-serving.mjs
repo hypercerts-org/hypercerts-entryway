@@ -139,7 +139,10 @@ try {
       generation: 2,
     });
     for (const node of ["bootstrap-a", "bootstrap-b"]) {
-      assert.equal((await request(node, "/_health")).body.role);
+      assert.equal(
+        (await request(node, "/_health")).body.role,
+        "registry-bootstrap",
+      );
       assert.equal((await request(node, "/_readyz")).status, 503);
       assert.equal((await request(node, "/login")).status, 404);
     }
