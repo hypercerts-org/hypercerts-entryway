@@ -166,7 +166,10 @@ export function createPdsPlacement(
           where: and(
             eq(db.tables.pds_host_enrollment_events.host_id, hostId),
             eq(db.tables.pds_host_enrollment_events.revision, version),
-            eq(db.tables.pds_host_enrollment_events.kind, "associate"),
+            or(
+              eq(db.tables.pds_host_enrollment_events.kind, "associate"),
+              eq(db.tables.pds_host_enrollment_events.kind, "promote"),
+            ),
           ),
         });
         if (!host || host.association !== "associated" || !revision || !event)

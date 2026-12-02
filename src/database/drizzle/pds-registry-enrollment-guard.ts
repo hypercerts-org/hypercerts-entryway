@@ -283,7 +283,10 @@ export async function assertNoPdsHostReferences(
       where: and(
         eq(db.tables.pds_host_enrollment_events.host_id, account.pds_id),
         eq(db.tables.pds_host_enrollment_events.revision, record.pdsRevision),
-        eq(db.tables.pds_host_enrollment_events.kind, "associate"),
+        or(
+          eq(db.tables.pds_host_enrollment_events.kind, "associate"),
+          eq(db.tables.pds_host_enrollment_events.kind, "promote"),
+        ),
       ),
     });
     if (

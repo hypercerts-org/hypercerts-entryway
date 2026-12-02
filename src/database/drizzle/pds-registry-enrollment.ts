@@ -10,7 +10,11 @@ import type {
   PdsOutboundCheckStore,
   PdsOutboundReceipt,
 } from "../pds-registry-checks.port.js";
-import { assertFreshPdsEnrollment } from "./pds-registry-enrollment-guard.js";
+import { equalSecret } from "../../secret-equality.js";
+import {
+  assertFreshPdsEnrollment,
+  assertNoUnfinishedModeWork,
+} from "./pds-registry-enrollment-guard.js";
 
 function receiptSnapshot(receipt: PdsOutboundReceipt) {
   const {
@@ -70,7 +74,11 @@ export async function hasPdsPolicyEvidence(
       eq(events.host_id, hostId),
       eq(events.revision, revision),
       eq(events.policy_generation, policy.generation),
-      or(eq(events.kind, "associate"), eq(events.kind, "reauthorize")),
+      or(
+        eq(events.kind, "associate"),
+        eq(events.kind, "promote"),
+        eq(events.kind, "reauthorize"),
+      ),
     ),
     limit: 2,
   });
@@ -121,6 +129,16 @@ type AssociateInput = {
   attestationId: string;
   idempotencyKey: string;
 };
+type PromoteInput = {
+  revision: number;
+  receiptId: string;
+  idempotencyKey: string;
+  configurationApplied: true;
+  restartedBeforeCheck: true;
+  /** Present, and true, exactly when the candidate changes the staged
+   * incoming migration capability. */
+  modeDeclared?: true;
+};
 type ReauthorizeInput = {
   revision: number;
   policyGeneration: number;
@@ -155,9 +173,13 @@ export function createPdsEnrollment(
     hostId: string,
     revision: number,
     receiptId: string,
+    options: { allowStaged?: boolean } = {},
   ) {
     const manifest = await registry.readManifest(hostId, revision);
-    if (!manifest || manifest.manifest.stagedIncomingMigration)
+    if (
+      !manifest ||
+      (manifest.manifest.stagedIncomingMigration && !options.allowStaged)
+    )
       throw new Error("PdsEnrollmentConflict");
     const receipt = (await checks.status(hostId)).last;
     const now = await db.databaseTime();
@@ -342,17 +364,23 @@ export function createPdsEnrollment(
           host.staged_revision !== revision
         )
           throw new Error("PdsEnrollmentConflict");
+        // Settled hosts only; the active revision's manifest may be staged
+        // after a mode change.
         const { manifest, receipt, now } = await currentReceipt(
           hostId,
           revision,
           receiptId,
+          { allowStaged: true },
         );
         const scope = and(
           eq(events.host_id, hostId),
           eq(events.revision, revision),
         )!;
         const [association] = await db.read("pds_host_enrollment_events", {
-          where: and(scope, eq(events.kind, "associate")),
+          where: and(
+            scope,
+            or(eq(events.kind, "associate"), eq(events.kind, "promote")),
+          ),
         });
         if (
           !association ||
@@ -383,6 +411,148 @@ export function createPdsEnrollment(
           generation: receipt.generation,
           policy_generation: policyGeneration,
           manifest_fingerprint: manifest.fingerprint,
+          receipt_snapshot: JSON.stringify(receiptSnapshot(receipt)),
+          expires_at: receipt.expiresAt,
+          created_at: now,
+          result: JSON.stringify(result),
+        });
+        return result;
+      });
+    },
+    /**
+     * Makes the staged candidate the serving revision. The operator declares
+     * the configuration applied (and, for a mode change, the capability); no
+     * request reaches the PDS. Lifecycle is untouched and no health carries
+     * forward, so the host is placed again after fresh samples under the new
+     * revision. Saved work stays pinned to the revision it started under.
+     */
+    async promote(hostId: string, input: PromoteInput) {
+      const { revision, receiptId, idempotencyKey } = input;
+      const request = JSON.stringify([
+        revision,
+        receiptId,
+        input.configurationApplied,
+        input.restartedBeforeCheck,
+        input.modeDeclared ?? null,
+      ]);
+      return db.transact(async () => {
+        const previous = await replay(
+          hostId,
+          "promote",
+          idempotencyKey,
+          request,
+        );
+        if (previous) return previous;
+        if (
+          input.configurationApplied !== true ||
+          input.restartedBeforeCheck !== true ||
+          (input.modeDeclared !== undefined && input.modeDeclared !== true)
+        )
+          throw new Error("PdsEnrollmentConflict");
+        const [host] = await db.read("pds_hosts", {
+          where: eq(hosts.id, hostId),
+        });
+        if (
+          !host ||
+          host.association !== "associated" ||
+          host.lifecycle === "retired" ||
+          host.active_revision === null ||
+          host.staged_revision !== revision ||
+          host.active_revision >= revision
+        )
+          throw new Error("PdsEnrollmentConflict");
+        const previousRevision = host.active_revision;
+        const { manifest, receipt, now } = await currentReceipt(
+          hostId,
+          revision,
+          receiptId,
+          { allowStaged: true },
+        );
+        const [policy] = await db.read("pds_host_verifier_policies", {
+          where: eq(db.tables.pds_host_verifier_policies.host_id, hostId),
+        });
+        if (
+          !policy ||
+          policy.revision !== previousRevision ||
+          receipt.verifierPolicyGeneration !== policy.generation ||
+          receipt.verifierPolicyFingerprint !== policy.fingerprint
+        )
+          throw new Error("PdsEnrollmentConflict");
+        const active = await registry.readManifest(hostId, previousRevision);
+        if (!active) throw new Error("PdsEnrollmentConflict");
+        const credentialRows = db.tables.pds_host_credentials;
+        const credentialsFor = async (version: number) => {
+          const [row] = await db.read("pds_host_credentials", {
+            where: and(
+              eq(credentialRows.host_id, hostId),
+              eq(credentialRows.revision, version),
+            ),
+          });
+          if (!row) throw new Error("PdsEnrollmentConflict");
+          return row;
+        };
+        const changes = [
+          ...(manifest.manifest.stagedIncomingMigration !==
+          active.manifest.stagedIncomingMigration
+            ? ["mode"]
+            : []),
+          ...(!equalSecret(
+            await registry.readOutbound(hostId, revision),
+            await registry.readOutbound(hostId, previousRevision),
+          )
+            ? ["outbound"]
+            : []),
+          ...((await credentialsFor(revision)).inbound_digest !==
+          (await credentialsFor(previousRevision)).inbound_digest
+            ? ["inbound"]
+            : []),
+        ];
+        if (!changes.length) throw new Error("PdsEnrollmentConflict");
+        if ((input.modeDeclared === true) !== changes.includes("mode"))
+          throw new Error("PdsModeDeclarationMismatch");
+        // Authoritative: claims or reservations may have committed since staging.
+        if (changes.includes("mode"))
+          await assertNoUnfinishedModeWork(db, hostId);
+        const promoted = await db.update(
+          "pds_hosts",
+          { active_revision: revision },
+          and(
+            eq(hosts.id, hostId),
+            eq(hosts.active_revision, previousRevision),
+            eq(hosts.staged_revision, revision),
+          )!,
+        );
+        if (promoted !== 1) throw new Error("PdsEnrollmentConflict");
+        const moved = await db.update(
+          "pds_host_verifier_policies",
+          { revision },
+          and(
+            eq(db.tables.pds_host_verifier_policies.host_id, hostId),
+            eq(db.tables.pds_host_verifier_policies.revision, previousRevision),
+          )!,
+        );
+        if (moved !== 1) throw new Error("PdsEnrollmentConflict");
+        const id = randomUUID();
+        const result = {
+          hostId,
+          revision,
+          previousRevision,
+          changes,
+          lifecycle: host.lifecycle,
+        };
+        await db.insert("pds_host_enrollment_events", {
+          id,
+          host_id: hostId,
+          revision,
+          kind: "promote",
+          principal_class: "global-admin",
+          idempotency_key: idempotencyKey,
+          request,
+          receipt_id: receipt.receiptId,
+          attestation_id: id,
+          generation: receipt.generation,
+          policy_generation: receipt.verifierPolicyGeneration,
+          manifest_fingerprint: receipt.manifestFingerprint,
           receipt_snapshot: JSON.stringify(receiptSnapshot(receipt)),
           expires_at: receipt.expiresAt,
           created_at: now,

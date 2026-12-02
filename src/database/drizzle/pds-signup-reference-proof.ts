@@ -60,7 +60,7 @@ export async function assertCompletedSignupReferences(
   );
   const associated = new Set(
     associations
-      .filter((row) => row.kind === "associate")
+      .filter((row) => row.kind === "associate" || row.kind === "promote")
       .map((row) => revisionKey(row.host_id, row.revision)),
   );
   const accountsByDid = new Map(accounts.map((row) => [row.did, row]));

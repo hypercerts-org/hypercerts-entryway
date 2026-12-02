@@ -7,12 +7,21 @@ import test from "node:test";
 import { eq } from "drizzle-orm";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
+import { createPdsOutboundCheckStore } from "../../dist/src/database/drizzle/pds-registry-checks.js";
+import {
+  createPdsEnrollment,
+  hasPdsPolicyEvidence,
+} from "../../dist/src/database/drizzle/pds-registry-enrollment.js";
+import { createPdsHealthIncidents } from "../../dist/src/database/drizzle/pds-health-incidents.js";
+import { createPdsHealthSweep } from "../../dist/src/database/drizzle/pds-health-sweep.js";
+import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 import {
   passingRegistryObservation,
   seedRegistry,
 } from "../support/registry-fixture.mjs";
 import {
+  assertNoPdsHostReferences,
   assertNoUnfinishedModeWork,
   unfinishedModeWork,
 } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
@@ -761,4 +770,450 @@ test("after a withdrawal the active revision is checked, reauthorized and manage
   current = await registry.readHost("host");
   assert.equal(current.revision, 2);
   assert.equal(current.stagedRevision, 1);
+});
+
+const unusedReceipt = "00000000-0000-4000-8000-000000000000";
+const promotion = (receiptId, overrides = {}) => ({
+  revision: 2,
+  receiptId,
+  idempotencyKey: "promote",
+  configurationApplied: true,
+  restartedBeforeCheck: true,
+  ...overrides,
+});
+/** Stage a successor, run its outbound check and return the receipt id. */
+async function checkedCandidate(
+  seeded,
+  overrides = {},
+  credentials = { inboundToken: token() },
+  expected = 1,
+  key = "stage",
+) {
+  const candidate = await stage(
+    seeded.registry,
+    overrides,
+    credentials,
+    expected,
+    key,
+  );
+  const { attemptId } = await seeded.checks.begin("host", candidate.revision);
+  await seeded.checks.complete(
+    "host",
+    candidate.revision,
+    attemptId,
+    passingRegistryObservation,
+  );
+  return attemptId;
+}
+const sampleUnder = async (seeded, version, passes = 1) => {
+  const revision = await seeded.registry.readHostRevision("host", version);
+  for (let pass = 0; pass < passes; pass++)
+    await seeded.health.complete(
+      await seeded.health.claim(
+        "host",
+        version,
+        30_000,
+        0,
+        seeded.policyFor(revision),
+      ),
+      { publicOk: true, internalOk: true },
+    );
+};
+const candidateIds = async (seeded) =>
+  (await seeded.lifecycle.candidates()).map((candidate) => candidate.hostId);
+
+test("promotion serves the candidate without touching lifecycle and waits for health under it", async (t) => {
+  const { db, seeded } = await modeFixture(t);
+  const { registry, enrollment } = seeded;
+  const receiptId = await checkedCandidate(seeded);
+  const before = await registry.readHost("host");
+  const [policyBefore] = await rows(
+    db,
+    "pds_host_verifier_policies",
+    "host_id",
+  );
+  const result = await enrollment.promote("host", promotion(receiptId));
+  assert.deepEqual(result, {
+    hostId: "host",
+    revision: 2,
+    previousRevision: 1,
+    changes: ["inbound"],
+    lifecycle: "enabled",
+  });
+  assert.deepEqual(await registry.readHost("host"), {
+    ...before,
+    activeRevision: 2,
+  });
+  const [policy] = await rows(db, "pds_host_verifier_policies", "host_id");
+  assert.deepEqual(policy, { ...policyBefore, revision: 2 });
+  const events = (await db.read("pds_host_enrollment_events")).filter(
+    (event) => event.host_id === "host" && event.revision === 2,
+  );
+  assert.deepEqual(
+    events.map((event) => event.kind),
+    ["promote"],
+  );
+  assert.equal(
+    await db.transact(async () =>
+      hasPdsPolicyEvidence(
+        db,
+        "host",
+        2,
+        (await registry.readManifest("host", 2)).fingerprint,
+        policy,
+      ),
+    ),
+    true,
+  );
+  assert.equal((await db.read("pds_host_lifecycle_events")).length, 2);
+  // Placement waits for two passing samples under the promoted revision.
+  assert.deepEqual(await candidateIds(seeded), ["other"]);
+  await sampleUnder(seeded, 2);
+  assert.deepEqual(await candidateIds(seeded), ["other"]);
+  await sampleUnder(seeded, 2);
+  assert.deepEqual(await candidateIds(seeded), ["host", "other"]);
+  assert.equal(
+    (await registry.readHost("host")).lifecycleVersion,
+    before.lifecycleVersion,
+  );
+});
+
+test("a promotion replays by key and a different request under that key conflicts", async (t) => {
+  const { seeded } = await modeFixture(t);
+  const { enrollment } = seeded;
+  const receiptId = await checkedCandidate(seeded);
+  const first = await enrollment.promote("host", promotion(receiptId));
+  assert.deepEqual(
+    await enrollment.promote("host", promotion(receiptId)),
+    first,
+  );
+  await assert.rejects(
+    enrollment.promote("host", promotion(unusedReceipt)),
+    /PdsEnrollmentConflict/,
+  );
+  // A new key finds nothing left to promote.
+  await assert.rejects(
+    enrollment.promote(
+      "host",
+      promotion(receiptId, { idempotencyKey: "again" }),
+    ),
+    /PdsEnrollmentConflict/,
+  );
+});
+
+test("a promotion needs this revision's fresh, passing, current receipt", async (t) => {
+  const { db, seeded } = await modeFixture(t);
+  const { enrollment, checks } = seeded;
+  const receiptId = await checkedCandidate(seeded);
+  const refused = (input) =>
+    assert.rejects(enrollment.promote("host", input), /PdsEnrollmentConflict/);
+  await refused(promotion(unusedReceipt, { idempotencyKey: "wrong-id" }));
+  await refused(promotion(receiptId, { revision: 3, idempotencyKey: "other" }));
+  await refused(
+    promotion(receiptId, { configurationApplied: false, idempotencyKey: "a" }),
+  );
+  await refused(
+    promotion(receiptId, { restartedBeforeCheck: false, idempotencyKey: "b" }),
+  );
+  await refused(
+    promotion(receiptId, { modeDeclared: false, idempotencyKey: "c" }),
+  );
+  const checksTable = db.tables.pds_host_checks;
+  // Expired.
+  await db.update(
+    "pds_host_checks",
+    { receipt_expires_at: (await db.databaseTime()) - 1 },
+    eq(checksTable.host_id, "host"),
+  );
+  await refused(promotion(receiptId, { idempotencyKey: "expired" }));
+  // Superseded by a later check.
+  const { attemptId } = await checks.begin("host", 2);
+  await refused(promotion(receiptId, { idempotencyKey: "superseded" }));
+  // A failing observation.
+  await checks.complete("host", 2, attemptId, {
+    ...passingRegistryObservation,
+    adminOk: false,
+    reason: "admin-rejected",
+  });
+  await refused(promotion(attemptId, { idempotencyKey: "failed" }));
+  assert.equal((await seeded.registry.readHost("host")).activeRevision, 1);
+  // A passing receipt is enough once it is current.
+  const retry = await checks.begin("host", 2);
+  await checks.complete("host", 2, retry.attemptId, passingRegistryObservation);
+  const result = await enrollment.promote(
+    "host",
+    promotion(retry.attemptId, { idempotencyKey: "retry" }),
+  );
+  assert.equal(result.revision, 2);
+});
+
+test("a receipt for another revision cannot promote", async (t) => {
+  const { seeded } = await modeFixture(t);
+  const { enrollment, registry, checks } = seeded;
+  await checkedCandidate(seeded);
+  // The serving revision's receipt belongs to revision 1.
+  await stage(registry, {}, { inboundToken: token() }, 2, "second");
+  const { attemptId } = await checks.begin("host", 3);
+  await checks.complete("host", 3, attemptId, passingRegistryObservation);
+  await assert.rejects(
+    enrollment.promote("host", promotion(attemptId)),
+    /PdsEnrollmentConflict/,
+  );
+  assert.equal(
+    (await enrollment.promote("host", promotion(attemptId, { revision: 3 })))
+      .revision,
+    3,
+  );
+});
+
+test("concurrent promotions admit one result and the other replays or conflicts", async (t) => {
+  const { peer, seeded } = await modeFixture(t);
+  const receiptId = await checkedCandidate(seeded);
+  const otherRegistry = createPdsRegistry(
+    peer,
+    seeded.keyring,
+    () => seeded.trust,
+  );
+  const other = createPdsEnrollment(
+    peer,
+    otherRegistry,
+    createPdsOutboundCheckStore(peer, () => seeded.trust, seeded.policyFor),
+  );
+  const same = await Promise.all([
+    seeded.enrollment.promote("host", promotion(receiptId)),
+    other.promote("host", promotion(receiptId)),
+  ]);
+  assert.deepEqual(same[0], same[1]);
+  assert.equal((await seeded.registry.readHost("host")).activeRevision, 2);
+  const again = await modeFixture(t);
+  const second = await checkedCandidate(again.seeded);
+  const peerEnrollment = createPdsEnrollment(
+    again.peer,
+    createPdsRegistry(
+      again.peer,
+      again.seeded.keyring,
+      () => again.seeded.trust,
+    ),
+    createPdsOutboundCheckStore(
+      again.peer,
+      () => again.seeded.trust,
+      again.seeded.policyFor,
+    ),
+  );
+  const results = await Promise.allSettled([
+    again.seeded.enrollment.promote(
+      "host",
+      promotion(second, { idempotencyKey: "left" }),
+    ),
+    peerEnrollment.promote(
+      "host",
+      promotion(second, { idempotencyKey: "right" }),
+    ),
+  ]);
+  assert.deepEqual(results.map((result) => result.status).sort(), [
+    "fulfilled",
+    "rejected",
+  ]);
+  assert.match(
+    results.find((result) => result.status === "rejected").reason.message,
+    /PdsEnrollmentConflict/,
+  );
+});
+
+test("the mode declaration is present exactly when the mode changes", async (t) => {
+  const { seeded } = await modeFixture(t);
+  const { enrollment } = seeded;
+  const credentialOnly = await checkedCandidate(seeded);
+  await assert.rejects(
+    enrollment.promote(
+      "host",
+      promotion(credentialOnly, { modeDeclared: true }),
+    ),
+    /PdsModeDeclarationMismatch/,
+  );
+  await enrollment.promote("host", promotion(credentialOnly));
+  const modeChange = await checkedCandidate(
+    seeded,
+    { stagedIncomingMigration: true },
+    {},
+    2,
+    "mode",
+  );
+  const request = { revision: 3, idempotencyKey: "mode" };
+  await assert.rejects(
+    enrollment.promote("host", promotion(modeChange, request)),
+    /PdsModeDeclarationMismatch/,
+  );
+  const result = await enrollment.promote(
+    "host",
+    promotion(modeChange, { ...request, modeDeclared: true }),
+  );
+  assert.deepEqual(result.changes, ["mode"]);
+  assert.equal(
+    (await seeded.registry.readHostRevision("host", 3)).stagedIncomingMigration,
+    true,
+  );
+  assert.equal(
+    (await seeded.registry.readHostRevision("host", 2)).stagedIncomingMigration,
+    false,
+  );
+});
+
+test("a mode change that gained blocking work after staging is refused at promotion", async (t) => {
+  const fixture = await modeFixture(t);
+  const { seeded } = fixture;
+  const receiptId = await checkedCandidate(
+    seeded,
+    { stagedIncomingMigration: true },
+    {},
+  );
+  await fixture.claimedArrival();
+  await assert.rejects(
+    seeded.enrollment.promote(
+      "host",
+      promotion(receiptId, { modeDeclared: true }),
+    ),
+    /PdsModeChangeBlocked/,
+  );
+  const host = await seeded.registry.readHost("host");
+  assert.equal(host.activeRevision, 1);
+  assert.equal((await seeded.checks.status("host")).last.receiptId, receiptId);
+  // Credential-only promotions are not refused for unfinished work.
+  const credential = await checkedCandidate(
+    seeded,
+    {},
+    { inboundToken: token() },
+    2,
+    "credential",
+  );
+  assert.equal(
+    (
+      await seeded.enrollment.promote(
+        "host",
+        promotion(credential, { revision: 3, idempotencyKey: "credential" }),
+      )
+    ).revision,
+    3,
+  );
+});
+
+test("a withdrawn candidate cannot be promoted", async (t) => {
+  const { seeded } = await modeFixture(t);
+  const receiptId = await checkedCandidate(seeded);
+  await seeded.enrollment.withdraw("host", withdrawal(2, "withdraw"));
+  await assert.rejects(
+    seeded.enrollment.promote("host", promotion(receiptId)),
+    /PdsEnrollmentConflict/,
+  );
+  assert.equal((await seeded.registry.readHost("host")).activeRevision, 1);
+});
+
+test("a promotion leaves the health sweep anchored at the promotion", async (t) => {
+  const { db, seeded } = await modeFixture(t);
+  const contacts = {
+    fleet: "fleet@example.test",
+    hosts: { host: "host@example.test", other: "other@example.test" },
+  };
+  const incidents = createPdsHealthIncidents(
+    db,
+    createMailOutbox(db),
+    contacts,
+  );
+  const sweep = createPdsHealthSweep(db, incidents);
+  const receiptId = await checkedCandidate(seeded);
+  await seeded.enrollment.promote("host", promotion(receiptId));
+  const events = db.tables.pds_host_enrollment_events;
+  // Backdate everything earlier than the promotion and the old samples.
+  const old = (await db.databaseTime()) - 90_000;
+  await db.update(
+    "pds_host_enrollment_events",
+    { created_at: old },
+    eq(events.kind, "associate"),
+  );
+  await db.update(
+    "pds_host_health",
+    { observed_at: old, monitor_observed_at: old },
+    eq(db.tables.pds_host_health.host_id, "host"),
+  );
+  await sweep.run();
+  assert.equal(await incidents.status("host"), null);
+  await db.update(
+    "pds_host_enrollment_events",
+    { created_at: (await db.databaseTime()) - 45_000 },
+    eq(events.kind, "promote"),
+  );
+  await sweep.run();
+  assert.equal((await incidents.status("host")).cause, "monitoring-stale");
+});
+
+test("host references map an account on a promoted revision and not one on a candidate", async (t) => {
+  const { db, seeded } = await modeFixture(t);
+  const account = (revision) => ({
+    did: `did:plc:${"b".repeat(24)}`,
+    email: "promoted@example.test",
+    handle: "promoted.example.test",
+    pds_id: "host",
+    status: "active",
+    sequence: 1,
+    data: JSON.stringify({
+      pdsId: "host",
+      pdsUrl: "https://host.example",
+      pdsRevision: revision,
+    }),
+  });
+  const receiptId = await checkedCandidate(seeded);
+  await db.insert("accounts", account(2));
+  await assert.rejects(
+    db.transact(() => assertNoPdsHostReferences(db, "other")),
+    /PdsEnrollmentReferencesUnmapped/,
+  );
+  await seeded.enrollment.promote("host", promotion(receiptId));
+  await db.transact(() => assertNoPdsHostReferences(db, "other"));
+  await assert.rejects(
+    db.transact(() => assertNoPdsHostReferences(db, "host")),
+    /PdsEnrollmentReferencesExist/,
+  );
+});
+
+test("a promoted revision is reauthorized on the promotion as its base, including a staged one", async (t) => {
+  let fingerprint = "policy-1";
+  const { seeded } = await modeFixture(t, {
+    policy: (revision) =>
+      revision.hostId === "host" ? fingerprint : "policy-other",
+  });
+  const { enrollment, checks, lifecycle } = seeded;
+  const receiptId = await checkedCandidate(
+    seeded,
+    { stagedIncomingMigration: true },
+    {},
+  );
+  await enrollment.promote(
+    "host",
+    promotion(receiptId, { modeDeclared: true }),
+  );
+  fingerprint = "policy-2";
+  await checks.transitionPolicy("host", 2, 1, fingerprint);
+  assert.deepEqual(await candidateIds(seeded), ["other"]);
+  const { attemptId } = await checks.begin("host", 2);
+  await checks.complete("host", 2, attemptId, passingRegistryObservation);
+  await assert.rejects(
+    enrollment.reauthorize("host", {
+      revision: 2,
+      policyGeneration: 2,
+      receiptId: unusedReceipt,
+      idempotencyKey: "wrong-receipt",
+    }),
+    /PdsEnrollmentConflict/,
+  );
+  await enrollment.reauthorize("host", {
+    revision: 2,
+    policyGeneration: 2,
+    receiptId: attemptId,
+    idempotencyKey: "reauthorize-promoted",
+  });
+  await sampleUnder(seeded, 2, 2);
+  assert.deepEqual(
+    (await lifecycle.candidates()).map((candidate) => candidate.hostId),
+    ["host", "other"],
+  );
 });
