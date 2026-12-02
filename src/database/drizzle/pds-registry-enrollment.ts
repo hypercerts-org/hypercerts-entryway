@@ -6,10 +6,7 @@ import type {
   PdsOutboundCheckStore,
   PdsOutboundReceipt,
 } from "../pds-registry-checks.port.js";
-import {
-  assertFreshPdsEnrollment,
-  assertNoConsumedPdsQualification,
-} from "./pds-registry-enrollment-guard.js";
+import { assertFreshPdsEnrollment } from "./pds-registry-enrollment-guard.js";
 
 function receiptSnapshot(receipt: PdsOutboundReceipt) {
   const {
@@ -349,7 +346,6 @@ export function createPdsEnrollment(
           host.staged_revision !== revision
         )
           throw new Error("PdsEnrollmentConflict");
-        await assertNoConsumedPdsQualification(db, hostId);
         const { manifest, receipt, now } = await currentReceipt(
           hostId,
           revision,
@@ -437,7 +433,6 @@ export function createPdsEnrollment(
           attestation.manifest_fingerprint !== receipt.manifestFingerprint
         )
           throw new Error("PdsEnrollmentConflict");
-        await assertNoConsumedPdsQualification(db, hostId);
         const changed = await db.update(
           "pds_hosts",
           { association: "associated", active_revision: input.revision },

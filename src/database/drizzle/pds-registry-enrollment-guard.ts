@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, ne, or } from "drizzle-orm";
+import { and, eq, ne, or } from "drizzle-orm";
 import { isValidDid } from "@atproto/syntax";
 import type { DatabaseExecutor, TableName } from "../executor.js";
 import { assertCompletedSignupReferences } from "./pds-signup-reference-proof.js";
@@ -92,27 +92,6 @@ function canonicalEndpoint(value: string): string {
   } catch {
     throw new Error("PdsEnrollmentIdentityInvalid");
   }
-}
-
-/** A consumed attempt is unresolved even on an older revision. Check under the authority transaction shared with consume. */
-export async function hasConsumedPdsQualification(
-  db: DatabaseExecutor,
-  hostId: string,
-): Promise<boolean> {
-  const attempts = db.tables.pds_qualification_attempts;
-  const [attempt] = await db.read("pds_qualification_attempts", {
-    where: and(eq(attempts.host_id, hostId), isNotNull(attempts.consumed_at)),
-    limit: 1,
-  });
-  return Boolean(attempt);
-}
-
-export async function assertNoConsumedPdsQualification(
-  db: DatabaseExecutor,
-  hostId: string,
-): Promise<void> {
-  if (await hasConsumedPdsQualification(db, hostId))
-    throw new Error("PdsQualificationConflict");
 }
 
 /** Conservative reference proof for fresh-only lifecycle operations. */

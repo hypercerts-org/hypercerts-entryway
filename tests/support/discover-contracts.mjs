@@ -3,10 +3,6 @@ import { join, relative, resolve } from "node:path";
 
 const unitContracts = new Set([
   "authority-restore.test.mjs",
-  "pds-qualification.test.mjs",
-  "pds-qualification-routes.test.mjs",
-  "pds-qualification-cli.test.mjs",
-  "pds-qualification-startup.test.mjs",
   "external-workflow.test.mjs",
   "incoming-arrival-storage.test.mjs",
   "staged-arrival.test.mjs",

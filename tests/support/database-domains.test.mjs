@@ -16,7 +16,7 @@ import { databaseDomains, databaseFiles } from "./database-domains.mjs";
 
 test("database domains partition the complete database contract suite", () => {
   const expected =
-    `custody-history plc-policy plc-signing account-access account-schema account-security account-completion reconciliation-admission oauth-stores database-boundary lifecycle operation-ownership external-operation-ownership repository-verification migration migration-payload mail-ownership shared-authentication synthetic-client legacy service-auth experience entryway-extras plc-rejection xrpc-security external-workflow migration-boundary migration-custody incoming-arrival-storage authority-mode controller-challenges pds-qualification pds-qualification-routes pds-registry pds-registry-enrollment pds-health pds-health-incidents pds-health-sweep pds-lifecycle pds-registry-routes pds-registry-targets request-limits`
+    `custody-history plc-policy plc-signing account-access account-schema account-security account-completion reconciliation-admission oauth-stores database-boundary lifecycle operation-ownership external-operation-ownership repository-verification migration migration-payload mail-ownership shared-authentication synthetic-client legacy service-auth experience entryway-extras plc-rejection xrpc-security external-workflow migration-boundary migration-custody incoming-arrival-storage authority-mode pds-registry pds-registry-enrollment pds-health pds-health-incidents pds-health-sweep pds-lifecycle pds-registry-routes pds-registry-targets`
       .split(" ")
       .map((name) => `tests/contracts/${name}.test.mjs`)
       .concat([

@@ -1,9 +1,6 @@
 import { and, asc, eq } from "drizzle-orm";
 import { equalSecret } from "../../secret-equality.js";
-import {
-  assertNoAssociatedPdsAlias,
-  assertNoConsumedPdsQualification,
-} from "./pds-registry-enrollment-guard.js";
+import { assertNoAssociatedPdsAlias } from "./pds-registry-enrollment-guard.js";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import {
   pdsRegistryManifest,
@@ -149,8 +146,6 @@ export function createPdsRegistry(
       )[0];
       if (existingHost?.association === "associated")
         throw new Error("PdsAssociatedHostRestageUnsupported");
-      if (existingHost)
-        await assertNoConsumedPdsQualification(db, value.hostId);
       await assertNoAssociatedPdsAlias(db, value);
       if (expectedRevision === 0)
         await db.insert(

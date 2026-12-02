@@ -15,10 +15,8 @@ import {
   type PdsRegistryPublicTrust,
 } from "../pds-registry-manifest.js";
 import {
-  assertNoConsumedPdsQualification,
   assertNoPdsAuthorityReferences,
   assertNoPdsHostReferences,
-  hasConsumedPdsQualification,
 } from "./pds-registry-enrollment-guard.js";
 
 export function createPdsLifecycle(
@@ -100,11 +98,7 @@ export function createPdsLifecycle(
       return db.transact(async () => {
         await requireMode();
         for (const host of await db.read("pds_hosts")) {
-          if (
-            host.lifecycle !== "retired" &&
-            (await trusted(host)) &&
-            !(await hasConsumedPdsQualification(db, host.id))
-          )
+          if (host.lifecycle !== "retired" && (await trusted(host)))
             return true;
         }
         return false;
@@ -158,8 +152,6 @@ export function createPdsLifecycle(
           host.lifecycle_version !== expectedLifecycleVersion
         )
           throw new Error("PdsLifecycleConflict");
-        if (command !== "drain")
-          await assertNoConsumedPdsQualification(db, hostId);
         let next: PdsHost["lifecycle"];
         if (command === "enable") {
           if (

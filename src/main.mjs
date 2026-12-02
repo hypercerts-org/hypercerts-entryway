@@ -7,9 +7,6 @@ import { createMailFeature } from "./mail/create-mail.js";
 import { createMailOutbox } from "./database/drizzle/mail-outbox.js";
 import { createSmtpMailTransport } from "./mail/smtp.js";
 import { createLifecycle } from "./http/lifecycle.js";
-import { loadQualificationOperatorAuthorization } from "./features/pds-registry/qualification-operator.js";
-import { loadPdsQualificationController } from "./pds/qualification-controller-config.js";
-import { createControllerChallenges } from "./database/drizzle/controller-challenges.js";
 import { loadPdsRegistryVerifier } from "./pds/registry-targets.mjs";
 import { loadPdsHealthContacts } from "./mail/pds-health-contacts.js";
 import { bootstrapPdsRegistryKeyring } from "./database/pds-registry-bootstrap.js";
@@ -18,11 +15,7 @@ const config = await loadConfig();
 const dataDir = process.env.STATE_DIRECTORY ?? "/data";
 mkdirSync(dataDir, { recursive: true });
 const db = await openDatabase(config.database, config.authorityMode);
-let registryKeyring,
-  registryTargets,
-  healthContacts,
-  describeQualificationCandidate,
-  authorizeQualificationHost;
+let registryKeyring, registryTargets, healthContacts;
 try {
   ({ keyring: registryKeyring } = await bootstrapPdsRegistryKeyring(
     db,
@@ -35,26 +28,6 @@ try {
     process.env.PDS_REGISTRY_TARGETS_FILE,
     process.env.PDS_REGISTRY_CA_FILE,
   );
-  const qualificationConfig = process.env.PDS_QUALIFICATION_CONTROLLER_FILE;
-  if (qualificationConfig !== undefined) {
-    if (config.authorityMode !== "registry-bootstrap" || !registryKeyring)
-      throw new Error("InvalidPdsQualificationControllerConfiguration");
-    const challenges = createControllerChallenges(db);
-    describeQualificationCandidate = await loadPdsQualificationController(
-      qualificationConfig,
-      challenges.issue,
-      challenges.consume,
-    );
-  }
-  const qualificationOperators = process.env.PDS_QUALIFICATION_OPERATORS_FILE;
-  if (qualificationOperators !== undefined) {
-    if (!describeQualificationCandidate)
-      throw new Error("InvalidPdsQualificationOperatorsConfiguration");
-    authorizeQualificationHost = await loadQualificationOperatorAuthorization(
-      qualificationOperators,
-      config.adminPassword,
-    );
-  }
 } catch (error) {
   await db.close();
   throw error;
@@ -71,8 +44,6 @@ if (config.authorityMode === "registry-bootstrap") {
     lifecycle,
     registryKeyring,
     registryTargets,
-    describeQualificationCandidate,
-    authorizeQualificationHost,
     healthContacts,
     workerId: lifecycle.instanceId,
   });

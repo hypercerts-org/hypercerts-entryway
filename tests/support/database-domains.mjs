@@ -41,9 +41,6 @@ export const databaseDomains = {
   ],
   registry: [
     "authority-mode",
-    "controller-challenges",
-    "pds-qualification",
-    "pds-qualification-routes",
     "pds-registry",
     "pds-registry-enrollment",
     "pds-health",
@@ -52,7 +49,6 @@ export const databaseDomains = {
     "pds-lifecycle",
     "pds-registry-routes",
     "pds-registry-targets",
-    "request-limits",
   ],
   routes: [
     "src/features/email-login/routes.test.mjs",

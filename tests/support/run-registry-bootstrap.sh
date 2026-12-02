@@ -37,7 +37,6 @@ compose exec -T pds1 node tests/support/check-pds-config.mjs
 compose up -d --no-deps bootstrap-router
 compose up -d --no-deps --wait entryway-ingress
 compose run --rm --no-deps test node tests/atmosphere/pds-health-network.mjs
-compose run --rm --no-deps test node tests/atmosphere/controller-mtls.mjs
 if [[ "$mode" == qualification ]]; then
   compose run --rm --no-deps -e SERVICE_CONFIG_PATH=/config/bootstrap.json -e "REGISTRY_TEST_ENTRYWAY_ORIGIN=$registry_origin" test node tests/atmosphere/registry-qualification.mjs
   exit 0

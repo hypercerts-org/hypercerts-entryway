@@ -2,7 +2,6 @@ import { isValidDid } from "@atproto/syntax";
 import { HttpError } from "../../http/http-error.mjs";
 import { equalSecret } from "../../secret-equality.js";
 import { pdsPublicTrust } from "./trust.mjs";
-import { mountPdsQualificationRoutes } from "./qualification-routes.mjs";
 
 const record = (value, keys) =>
   value !== null &&
@@ -22,9 +21,6 @@ export function mountPdsRegistryRoutes({
   checks,
   outboundCheck,
   enrollment,
-  qualification,
-  authorizeQualificationHost,
-  qualificationLimits,
   health,
   incidents,
   phase,
@@ -49,14 +45,6 @@ export function mountPdsRegistryRoutes({
             409,
             "OperationConflict",
             "Associated PDS hosts cannot be restaged",
-          ),
-        );
-      if (error.message === "PdsQualificationConflict")
-        return next(
-          new HttpError(
-            409,
-            "OperationConflict",
-            "A consumed qualification write for this host is still unresolved",
           ),
         );
       if (error.message === "PdsEnrollmentReferencesUnmapped")
@@ -109,15 +97,6 @@ export function mountPdsRegistryRoutes({
       return next(error);
     }
   };
-  if (qualification)
-    mountPdsQualificationRoutes({
-      app,
-      config,
-      registry,
-      qualification,
-      authorizeQualificationHost,
-      limits: qualificationLimits,
-    });
   if (phase) {
     app.get(
       "/admin/pds-registry/phase",
