@@ -535,7 +535,7 @@ adapted to unchanged reference PDS support:
    identifier and issuer at both endpoints. For unchanged stock PDS, the required
    callback check is an authenticated admin read from Entryway to the PDS using
    the outbound credential for that host revision. This does not establish a
-   PDS-originated callback or qualify staged migration.
+   PDS-originated callback.
 4. Only after configuration and verification may Entryway associate the PDS and
    make it eligible under the separate placement policy. Failed or incomplete
    verification must not activate an association or admit new placements.

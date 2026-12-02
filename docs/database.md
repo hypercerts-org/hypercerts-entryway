@@ -120,8 +120,7 @@ The check records its direction, generation, receipt ID, manifest fingerprint
 and verifier policy for that revision, and returns nonzero on failure. Receipts
 expire ten minutes after the check starts. A new check immediately invalidates
 the previous result and supersedes an in-flight attempt; a late result cannot
-replace it. The empty-stock association procedure consumes this evidence but
-does not qualify staged migration.
+replace it. The empty-stock association procedure consumes this evidence.
 
 ### Associating an empty stock PDS
 
@@ -162,88 +161,6 @@ input returns the original revision; changed input conflicts. To stage a new
 revision, use the current revision and a new request ID. Store these IDs with
 the operator's deployment records. The staged credential has no callback or
 global administrator authority.
-
-### Authorizing a staged qualification write
-
-Entryway can issue one short-lived test-write grant for a current, disabled,
-unassociated revision that claims staged migration support. This operation does
-not associate a host, qualify its deployment, change its mode, or enable placement.
-Issuance is absent unless `PDS_QUALIFICATION_CONTROLLER_FILE` and
-`PDS_QUALIFICATION_OPERATORS_FILE` are configured in registry mode on all Entryway
-nodes. Use only a production controller that owns the PDS route; the sandbox
-controller is not deployment evidence.
-
-The file must be owner-private JSON containing `endpoint` (HTTPS origin),
-`dialAddress` (fixed IP), `ca`, `clientCertificate`, `clientPrivateKey` (PEM),
-`issuer`, `authorityId`, `callerId`, `signingKeys` (controller key IDs mapped to
-Ed25519 public PEM keys), `timeoutMs` (100–10,000), and `hosts` (entries with
-`hostId`, `deploymentId` and `controllerEpoch`). Entryway uses the fixed
-`POST /v1/bindings/describe` mTLS control-plane contract and verifies a signed
-response against a one-time shared challenge. Trusted host/deployment mappings,
-CA, and keys are operator configuration, not values supplied by the test requester.
-
-`PDS_QUALIFICATION_OPERATORS_FILE` is owner-private JSON mapping host IDs to the
-lowercase SHA-256 hex digests of their qualification operator passwords. For each
-host, generate a distinct `ewqo_` password followed by 64 lowercase hexadecimal
-characters from 32 cryptographically random bytes. Hash the complete password,
-including `ewqo_`, without a trailing newline. Do not reuse a global admin,
-PDS admin, callback or other credential. Distribute each password only to the
-operator of that host. Change the digest or remove the host entry on all nodes
-and restart them to rotate or revoke issuance. Unset the file setting on all
-nodes to revoke the last operator. Neither action revokes issued grants.
-
-In the browser, open `/admin/pds-registry/hosts/<hostId>/qualification` on the
-Entryway origin and authenticate with username `qualification` and that host's
-operator password. Select the exact test method and provide the `sha256:` intent
-digest supplied by the controller for that write. The result is a sensitive
-download. Use a private download directory and pass the grant only to the
-controller. The unattended command uses the same operation and host password:
-
-```sh
-node scripts/pds-registry.mjs qualify --url https://entryway.example.org --host pds-new \
-  --auth-file /secure/pds-new-qualification --request-file /secure/qualification.json --grant-file /secure/attempt.json
-```
-
-The protected request JSON contains `revision`, `requestKey`, `method` and
-`intentDigest`. The CLI creates a new mode-0600 grant file and prints the attempt
-ID and status, not the grant. An exact repeat returns status only, exits nonzero
-in the CLI, and cannot recover a lost grant. An unused expired grant requires a
-new explicit authorization. Grants expire no later than the original binding
-statement (at most 30 seconds); do not copy them to a report or log.
-
-Both qualification routes spend a database-backed budget shared by all nodes before checking credentials, so failed attempts count. The issuance page and request allow 20 requests per client address and host in ten minutes; consumption allows 60 requests per client address per minute. Over budget, Entryway returns `429 RateLimitExceeded` with `Retry-After`; wait rather than retrying immediately. The registry-bootstrap service trusts one ingress hop for the client address, as the serving application does. These budget rows are operational state and do not block enrollment or retirement.
-
-Only the scoped bearer is accepted by `POST /admin/pds-registry/qualification/consume`,
-with the issued `scope` as its JSON body. The controller must match the actual
-method, intent and live route before using it. Entryway checks the current
-candidate and a fresh signed binding matching the saved route, generation,
-configuration, image, launcher and process incarnation. It records the attempt
-as `possibly-dispatched` before returning permission, even if the response is
-lost. Neither expiry nor a different request key can clear that obligation or
-reauthorize the same host/method/intent. Do not automatically retry that write.
-No Entryway grant bypasses the controller's deployment-route admission.
-
-After Entryway records a consumed grant, operators cannot restage the host
-(including as stock), associate or reauthorize it as stock, enable it, or retire
-it. Registry commands that encounter this obligation return `409 OperationConflict`.
-Expiry, an outbound stock check, and confirmation by either operator cannot clear
-it. Do not use a configuration change, restart, or a new request ID to get past it.
-The host's revisions, credentials and attempt record are retained, and read-only
-lookups and exact retries remain available. Draining an already enabled host is
-not blocked. A blocked host does not count toward registry activation, but a
-separate trusted stock host can still be enrolled, used to activate the registry,
-and enabled.
-
-Before a grant is consumed, the global administrator can restage an unassociated
-host using the current revision and a new request ID. The old attempt is kept for
-lookup but its grant can no longer be consumed, even if the controller already
-started checking it. To authorize another test write, use the current revision
-and a new explicit qualification approval. An unexpired offer for the same
-host, method and intent still requires waiting for its original expiry.
-
-The route-owning verifier, import of positive deployment-bound completion,
-reconciliation of uncertain writes and mode promotion remain separate gates.
-Qualification grants alone are not evidence for any of them.
 
 Schemas are fresh, explicit dialect assets in `src/database/schema/`. Startup
 serializes initialization, stores the schema asset hash in `schema_identity`, and
