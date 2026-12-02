@@ -33,7 +33,9 @@ export async function fixture(
     plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
     plcUrl: "https://plc.invalid",
     handleDomains: [".entryway.atmosbox.test"],
-    pds: [host],
+    // Hosts come only from the seeded registry; the static list stays empty
+    // until static mode is removed from the product configuration.
+    pds: [],
   };
   const calls = [];
   const remote = new Map();
@@ -171,6 +173,7 @@ export async function fixture(
       return accounts;
     },
     config,
+    hosts: [host],
     seeded,
     calls,
     recover,
