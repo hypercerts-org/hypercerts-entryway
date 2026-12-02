@@ -246,7 +246,7 @@ try {
   assert.equal(unhealthy.publicOk, false);
   assert.equal(unhealthy.internalOk, false);
   const contacts = JSON.parse(
-    await readFile("/config/health-contacts.json", "utf8"),
+    await readFile("/config/bootstrap-health-contacts.json", "utf8"),
   );
   async function waitForMail(subject) {
     const deadline = Date.now() + 15_000;

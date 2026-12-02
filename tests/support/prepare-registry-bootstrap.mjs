@@ -59,15 +59,18 @@ if (!second) throw new Error("MissingSecondSandboxPds");
 const secondOrigin = new URL(second.url).origin;
 for (const [name, contents] of Object.entries({
   "bootstrap.json": config,
-  "health-contacts.json": {
+  "bootstrap-health-contacts.json": {
     fleet: `fleet-${randomBytes(8).toString("hex")}@example.test`,
     hosts: {
       "pds-monitor": `pds-${randomBytes(8).toString("hex")}@example.test`,
     },
   },
   "outbound-pds1.json": pdsConfig,
-  "registry-keyring.json": keyring,
-  "registry-targets.json": { [origin]: [address], [secondOrigin]: [address] },
-  "registry-targets-other.json": { [origin]: ["127.0.0.2"] },
+  "bootstrap-registry-keyring.json": keyring,
+  "bootstrap-registry-targets.json": {
+    [origin]: [address],
+    [secondOrigin]: [address],
+  },
+  "bootstrap-registry-targets-other.json": { [origin]: ["127.0.0.2"] },
 }))
   await writeFile(`/config/${name}`, JSON.stringify(contents), { mode: 0o600 });

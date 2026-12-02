@@ -10,8 +10,22 @@ base=(-f "$SANDBOX_CHECKOUT/compose.yaml" -f "$root/tests/atmosphere/stacks/inco
 registry=(-f "$root/tests/atmosphere/stacks/registry-bootstrap.yaml")
 compose() { docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" "${base[@]}" "${registry[@]}" "$@"; }
 stale_compose() { docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" "${base[@]}" "${registry[@]}" -f "$root/tests/atmosphere/stacks/registry-stale.yaml" "$@"; }
+main_keyring_digest=
+# SHA-256 of the main authority's keyring, computed in the configure container
+# and never printed; the bootstrap fixture must not replace that file.
+main_keyring_hash() {
+  compose run --rm --no-deps --entrypoint sha256sum configure /config/registry-keyring.json | cut -d' ' -f1
+}
 restore() {
   result=$?
+  if [[ -n "$main_keyring_digest" ]]; then
+    if [[ "$(main_keyring_hash)" == "$main_keyring_digest" ]]; then
+      echo 'main-keyring=unchanged'
+    else
+      echo 'main-keyring=changed'
+      result=1
+    fi
+  fi
   compose stop bootstrap-a bootstrap-b bootstrap-router || result=1
   docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" "${base[@]}" up -d --no-deps --wait entryway-ingress pds1 || result=1
   exit "$result"
@@ -30,6 +44,7 @@ actual=$(docker --context "$DOCKER_CONTEXT" run --rm --entrypoint sha256sum "$SA
 [[ "$actual" == "$expected" ]] || { echo 'Candidate fixture image mismatch' >&2; exit 1; }
 echo 'candidate-fixture-image=verified'
 compose run --rm --no-deps configure
+main_keyring_digest=$(main_keyring_hash)
 compose exec -T entryway-postgres createdb -U authority_owner "$REGISTRY_BOOTSTRAP_DATABASE"
 compose run --rm --no-deps --entrypoint node -e "REGISTRY_TEST_GATEWAY_IP=$gateway" configure tests/support/prepare-registry-bootstrap.mjs
 compose up -d --no-deps --wait bootstrap-a bootstrap-b pds1 pds2

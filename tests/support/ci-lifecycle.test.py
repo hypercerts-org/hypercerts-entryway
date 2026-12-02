@@ -215,6 +215,16 @@ esac
         with self.assertRaises(AssertionError):
             check_enrollment_ordering(local, workflow, reordered)
 
+    def test_registry_bootstrap_fixture_leaves_main_registry_files_alone(self):
+        source = Path(__file__).resolve().parents[2]
+        fixture = (source / "tests/support/prepare-registry-bootstrap.mjs").read_text()
+        for main_file in ["registry-keyring.json", "registry-targets.json", "health-contacts.json"]:
+            self.assertNotRegex(fixture, rf'"{re.escape(main_file)}"', main_file)
+            self.assertIn(f'"bootstrap-{main_file}"', fixture)
+        runner = (source / "tests/support/run-registry-bootstrap.sh").read_text()
+        self.assertIn("main-keyring=unchanged", runner)
+        self.assertIn("main-keyring=changed", runner)
+
     def test_repeated_scoped_cleanup(self):
         for _ in range(2):
             self.assertEqual(self.ownership("cleanup", COMPOSE_PROFILES="unrelated").returncode, 0)

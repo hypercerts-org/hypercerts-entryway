@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 const config = JSON.parse(await readFile("/config/bootstrap.json", "utf8"));
 validateRegistryOrigin(config.issuer);
 const contacts = JSON.parse(
-  await readFile("/config/health-contacts.json", "utf8"),
+  await readFile("/config/bootstrap-health-contacts.json", "utf8"),
 );
 assert.equal(new URL(config.issuer).protocol, "https:");
 const auth = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
