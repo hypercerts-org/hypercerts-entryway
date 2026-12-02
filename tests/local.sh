@@ -274,7 +274,8 @@ case "$command" in
     # Enrollment is stock; a real mode change (successor, restart, check,
     # promote with the operator's declaration) makes pds1 stage-capable.
     compose run --rm --no-deps test node tests/support/registry-admin.mjs stage pds1 mode staged
-    compose restart pds1 && compose up -d --wait pds1
+    compose restart pds1
+    compose up -d --wait pds1
     compose run --rm --no-deps test node tests/support/registry-admin.mjs promote pds1 --mode-declared
     compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" \
       -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e INCOMING_LATE_CUTOVER=1 \

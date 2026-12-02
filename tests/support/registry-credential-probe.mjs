@@ -64,15 +64,15 @@ try {
     assert.equal(revisions.length, 0, "InvalidArguments");
     let decrypted = 0;
     for (let revision = 1; revision <= host.revision; revision += 1) {
-      const password = await registry.readOutbound(hostId, revision);
-      if (typeof password === "string" && password.length > 0) decrypted += 1;
+      try {
+        const password = await registry.readOutbound(hostId, revision);
+        if (typeof password === "string" && password.length > 0) decrypted += 1;
+      } catch {
+        // Counted as a failure; the error text is never printed.
+      }
     }
     console.log(`decrypted=${decrypted}/${host.revision}`);
-    assert.equal(
-      decrypted,
-      host.revision,
-      "A stored credential did not decrypt",
-    );
+    if (decrypted !== host.revision) process.exitCode = 1;
   } else throw new Error("InvalidArguments");
 } finally {
   await db.close();

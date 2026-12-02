@@ -32,6 +32,31 @@ export function parseFailure(stderr) {
   };
 }
 
+/**
+ * Message for a failed invocation: exit status, signal and spawn error code
+ * (a timeout has no status), the CLI's stderr and, for `check`, the receipt
+ * reason from its stdout (the CLI exits 1 with the receipt printed). Only a
+ * short token of reason characters is copied from stdout, never other fields.
+ */
+export function failureMessage(command, result) {
+  const details = [
+    `status=${result.status}`,
+    ...(result.signal ? [`signal=${result.signal}`] : []),
+    ...(result.error?.code ? [`error=${result.error.code}`] : []),
+  ].join(" ");
+  let reason = "";
+  if (command === "check") {
+    try {
+      const value = JSON.parse(result.stdout ?? "").outbound?.last?.reason;
+      if (typeof value === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(value))
+        reason = ` reason=${value}`;
+    } catch {
+      // No receipt was printed.
+    }
+  }
+  return `Registry ${command} failed (${details})${reason}: ${(result.stderr ?? "").trim()}`;
+}
+
 /** CLI argument list for one command. */
 export function commandArguments(
   command,
@@ -81,10 +106,7 @@ export async function openRegistryCli({ issuer, adminPassword }) {
   return {
     async run(command, options) {
       const result = await invoke(command, options);
-      if (result.status !== 0)
-        throw new Error(
-          `Registry ${command} failed (${result.status}): ${result.stderr.trim()}`,
-        );
+      if (result.status !== 0) throw new Error(failureMessage(command, result));
       return JSON.parse(result.stdout);
     },
     async runExpectingFailure(command, options) {

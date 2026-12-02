@@ -10,6 +10,7 @@ import {
 import {
   commandArguments,
   commandTimeout,
+  failureMessage,
   parseFailure,
 } from "./registry-cli.mjs";
 
@@ -191,5 +192,39 @@ test("CLI arguments carry the host, revision and request file", () => {
     })
       .join(" ")
       .includes("--revision 2"),
+  );
+});
+
+test("a failed invocation names status, signal, error code and a check reason", () => {
+  assert.equal(
+    failureMessage("promote", {
+      status: null,
+      signal: "SIGTERM",
+      error: { code: "ETIMEDOUT" },
+      stderr: "late\n",
+    }),
+    "Registry promote failed (status=null signal=SIGTERM error=ETIMEDOUT): late",
+  );
+  assert.equal(
+    failureMessage("check", {
+      status: 1,
+      stdout: JSON.stringify({
+        outbound: { last: { reason: "unreachable", receiptId: "r1" } },
+      }),
+      stderr: "",
+    }),
+    "Registry check failed (status=1) reason=unreachable: ",
+  );
+  assert.equal(
+    failureMessage("check", {
+      status: 1,
+      stdout: JSON.stringify({ outbound: { last: { reason: "a b secret" } } }),
+      stderr: "",
+    }),
+    "Registry check failed (status=1): ",
+  );
+  assert.equal(
+    failureMessage("stage-successor", { status: 1, stdout: "{", stderr: "x" }),
+    "Registry stage-successor failed (status=1): x",
   );
 });

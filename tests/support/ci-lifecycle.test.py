@@ -9,8 +9,12 @@ import tempfile
 import unittest
 
 
-LOCAL_TARGET = re.compile(r"tests/local\.sh (?!prepare\b|up\b)([a-z][a-z-]*)")
-LIVE_JOBS = ["integration", "incoming", "database-shards"]
+# The word after `tests/local.sh`, with optional quotes. A target given as a
+# variable or expression cannot be checked statically, so it fails the check.
+LOCAL_TARGET = re.compile(r"tests/local\.sh[\"']? +[\"']?([^\s\"']+)")
+# Jobs that must be live jobs (they run `tests/local.sh up`); the check derives
+# the live jobs from the workflow and requires at least these.
+EXPECTED_LIVE_JOBS = {"integration", "incoming", "database-shards"}
 
 
 def block(text, start, end):
@@ -39,17 +43,21 @@ def check_enrollment_ordering(local, workflow, profile_runner):
     if group.count(prepare) != 1 or group.count(enter) != 1:
         raise AssertionError("fresh-group must prepare and enter once")
     increasing(group, [prepare, enter, step])
-    for job in LIVE_JOBS:
-        match = re.search(rf"\n  {job}:\n(.*?)(?=\n  [a-z][a-z-]*:\n|\Z)", workflow, re.S)
-        if not match:
-            raise AssertionError(f"missing job {job}")
-        steps = match.group(1)
+    slices = dict(re.findall(r"\n  ([a-z][a-z-]*):\n(.*?)(?=\n  [a-z][a-z-]*:\n|\Z)", workflow, re.S))
+    live = {job for job, steps in slices.items() if "tests/local.sh up" in steps}
+    if not EXPECTED_LIVE_JOBS <= live:
+        raise AssertionError(f"jobs that do not run up: {sorted(EXPECTED_LIVE_JOBS - live)}")
+    for job in sorted(live):
+        steps = slices[job]
         if steps.count("tests/local.sh prepare") != 1 or steps.count("tests/local.sh up") != 1:
             raise AssertionError(f"{job} must prepare and enter once")
         increasing(steps, ["tests/local.sh prepare", "tests/local.sh up"])
         entered = steps.index("tests/local.sh up")
-        if any(target.start() < entered for target in LOCAL_TARGET.finditer(steps)):
-            raise AssertionError(f"{job} runs a target before up")
+        for target in LOCAL_TARGET.finditer(steps):
+            if target.group(1).startswith(("$", "`", "(")):
+                raise AssertionError(f"{job} names a target the check cannot read")
+            if target.group(1) not in ("prepare", "up") and target.start() < entered:
+                raise AssertionError(f"{job} runs a target before up")
     profiles = block(workflow, "\n  profiles:\n", "\n  profiles-assert:\n")
     if "bash tests/support/run-resilience-profile.sh" not in profiles:
         raise AssertionError("profiles must delegate to the profile runner")
@@ -206,7 +214,17 @@ esac
         swapped = swapped.replace("tests/local.sh @", "tests/local.sh up", 1)
         early = workflow.replace("          bash tests/local.sh up\n",
                                  "          bash tests/local.sh browser\n          bash tests/local.sh up\n", 1)
-        for name, mutated in {"job order": swapped, "job target before up": early}.items():
+        quoted = workflow.replace("          bash tests/local.sh up\n",
+                                  "          bash tests/local.sh \"browser\"\n          bash tests/local.sh up\n", 1)
+        expression = workflow.replace("          bash tests/local.sh up\n",
+                                      "          bash tests/local.sh \"$target\"\n          bash tests/local.sh up\n", 1)
+        extra_job = workflow.replace("\n  database-inventory:\n",
+                                     "\n  extra:\n    steps:\n      - run: bash tests/local.sh up\n      - run: bash tests/local.sh prepare\n"
+                                     "\n  database-inventory:\n", 1)
+        no_up = workflow.replace("run: bash tests/local.sh up", "run: bash tests/local.sh enroll", 1)
+        for name, mutated in {"job order": swapped, "job target before up": early,
+                              "quoted target before up": quoted, "unreadable target": expression,
+                              "a new live job is checked": extra_job, "a job stops entering": no_up}.items():
             self.assertNotEqual(mutated, workflow, name)
             with self.assertRaises(AssertionError, msg=name):
                 check_enrollment_ordering(local, mutated, runner)
