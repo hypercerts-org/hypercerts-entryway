@@ -46,7 +46,6 @@ try {
     const child = spawn(process.execPath, ["dist/src/main.mjs"], {
       env: {
         ...process.env,
-        AUTHORITY_MODE: "registry-bootstrap",
         SERVICE_CONFIG_PATH: configPath,
         STATE_DIRECTORY: statePath,
         DATABASE_BACKEND: "sqlite",
@@ -65,7 +64,6 @@ try {
   }
   const env = {
     ...process.env,
-    AUTHORITY_MODE: "registry-bootstrap",
     SERVICE_CONFIG_PATH: join(directory, "valid.json"),
     STATE_DIRECTORY: join(directory, "valid"),
     DATABASE_BACKEND: "sqlite",

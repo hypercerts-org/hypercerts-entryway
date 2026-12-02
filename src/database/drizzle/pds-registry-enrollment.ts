@@ -327,13 +327,6 @@ export function createPdsEnrollment(
           request,
         );
         if (previous) return previous;
-        const modes = await db.read("authority_mode", { limit: 2 });
-        if (
-          modes.length !== 1 ||
-          modes[0]?.id !== 1 ||
-          modes[0].mode !== "registry-bootstrap"
-        )
-          throw new Error("PdsEnrollmentModeConflict");
         const [host] = await db.read("pds_hosts", {
           where: eq(hosts.id, hostId),
         });

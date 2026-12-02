@@ -19,7 +19,6 @@ export async function createArrivalStorageFixture(db, hosts) {
   let arrivalClaim;
   const storage = createAccountStorage(
     db,
-    [],
     placementClaimVerifier(placement, {
       get currentClaim() {
         return ownership.currentClaim ?? arrivalClaim;

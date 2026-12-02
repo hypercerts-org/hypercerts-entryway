@@ -33,8 +33,7 @@ export async function fixture(
     plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
     plcUrl: "https://plc.invalid",
     handleDomains: [".entryway.atmosbox.test"],
-    // Hosts come only from the seeded registry; the static list stays empty
-    // until static mode is removed from the product configuration.
+    // Hosts come only from the seeded registry; this key is inert.
     pds: [],
   };
   const calls = [];
@@ -96,10 +95,7 @@ export async function fixture(
     }
     return Response.json({});
   };
-  let db = await openDatabase(
-    await testDatabaseConfiguration(path),
-    "registry-bootstrap",
-  );
+  let db = await openDatabase(await testDatabaseConfiguration(path));
   t.after(async () => {
     globalThis.fetch = previous;
     await db.close();
@@ -181,10 +177,7 @@ export async function fixture(
     plcHeads,
     async reopen() {
       await db.close();
-      db = await openDatabase(
-        await testDatabaseConfiguration(path),
-        "registry-bootstrap",
-      );
+      db = await openDatabase(await testDatabaseConfiguration(path));
       await boot();
     },
   };

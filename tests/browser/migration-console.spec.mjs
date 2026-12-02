@@ -7,7 +7,6 @@ import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
-import { sandboxUsesRegistry } from "../support/sandbox-registry.mjs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
 
 const config = await readSandboxConfig();
@@ -27,13 +26,10 @@ const identity = {
 };
 const source = config.pds.find((p) => p.id === "pds1");
 const target = config.pds.find((p) => p.id === "pds2");
-// A registry authority names a saved destination by its host ID and records
-// its canonical URL (trailing slash) as the dispatch target; a static
-// authority uses the configured URL for both.
-const targetLabel = sandboxUsesRegistry() ? target.id : target.url;
-const dispatchTarget = sandboxUsesRegistry()
-  ? new URL(target.url).href
-  : target.url;
+// The registry names a saved destination by its host ID and records its
+// canonical URL (trailing slash) as the dispatch target.
+const targetLabel = target.id;
+const dispatchTarget = new URL(target.url).href;
 
 async function signIn(page, create = false, pendingMigration = false) {
   await page.goto(`${config.issuer}/login`);

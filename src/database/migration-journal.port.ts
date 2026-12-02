@@ -121,8 +121,8 @@ export interface ArrivalTransactor {
       email: string;
       handle: string;
       pdsId: string;
-      pdsRevision?: number;
-      stagedIncomingMigration?: boolean;
+      pdsRevision: number;
+      stagedIncomingMigration: boolean;
       endpoint: string;
       plcEndpoint?: string;
       sourcePlcHead: string;

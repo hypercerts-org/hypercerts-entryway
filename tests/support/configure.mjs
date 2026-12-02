@@ -46,16 +46,6 @@ const pdsUrls = [
 ];
 const serviceDid = (url) =>
   `did:web:${new URL(url).host.replaceAll(":", "%3A")}`;
-// Transitional sandbox authority toggle (deleted with the static mode):
-// "registry" persists the sandbox hosts only in the fixture file, configures
-// the registry keyring and verifier files, and leaves the service
-// configuration without host entries for the bootstrapped registry.
-if (
-  process.env.ENTRYWAY_SANDBOX_AUTHORITY !== undefined &&
-  !["static", "registry"].includes(process.env.ENTRYWAY_SANDBOX_AUTHORITY)
-)
-  throw new Error("ENTRYWAY_SANDBOX_AUTHORITY must be static or registry");
-const registryAuthority = process.env.ENTRYWAY_SANDBOX_AUTHORITY === "registry";
 const hostsPath = "/fixture/hosts.json";
 await mkdir(dirname(hostsPath), { recursive: true, mode: 0o755 });
 let hosts;
@@ -75,33 +65,21 @@ if (persisted) {
       "Persisted identities use different public URLs. Keep the current tunnel processes or start a fresh Compose project; do not silently rewrite live DIDs.",
     );
   }
-  if (registryAuthority) {
-    try {
-      hosts = JSON.parse(await readFile(hostsPath, "utf8"));
-    } catch {
-      throw new Error(
-        "Persisted sandbox hosts are missing; start a fresh Compose project",
-      );
-    }
-    if (
-      !Array.isArray(hosts) ||
-      hosts.length !== pdsUrls.length ||
-      hosts.some((host, i) => host.url !== pdsUrls[i])
-    )
-      throw new Error(
-        "Persisted identities use different public URLs. Keep the current tunnel processes or start a fresh Compose project; do not silently rewrite live DIDs.",
-      );
-  } else {
-    if (
-      config.pds.length !== pdsUrls.length ||
-      config.pds.some((p, i) => p.url !== pdsUrls[i])
-    ) {
-      throw new Error(
-        "Persisted identities use different public URLs. Keep the current tunnel processes or start a fresh Compose project; do not silently rewrite live DIDs.",
-      );
-    }
-    hosts = config.pds;
+  try {
+    hosts = JSON.parse(await readFile(hostsPath, "utf8"));
+  } catch {
+    throw new Error(
+      "Persisted sandbox hosts are missing; start a fresh Compose project",
+    );
   }
+  if (
+    !Array.isArray(hosts) ||
+    hosts.length !== pdsUrls.length ||
+    hosts.some((host, i) => host.url !== pdsUrls[i])
+  )
+    throw new Error(
+      "Persisted identities use different public URLs. Keep the current tunnel processes or start a fresh Compose project; do not silently rewrite live DIDs.",
+    );
   console.log("Reusing persisted spike identity and credentials");
 } else {
   const { privateKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
@@ -151,7 +129,6 @@ if (persisted) {
     dpopSecret: randomBytes(32).toString("hex"),
     betterAuthSecret: randomBytes(32).toString("hex"),
     adminPassword: randomBytes(32).toString("hex"),
-    pds: registryAuthority ? [] : hosts,
   };
   await writeFile(configPath, JSON.stringify(config, null, 2) + "\n", {
     mode: 0o600,
@@ -160,7 +137,6 @@ if (persisted) {
 }
 
 // A reused sandbox configuration receives its own callback secret per PDS.
-let updatedCallbackSecrets = false;
 for (const host of hosts) {
   if (
     typeof host.callbackToken !== "string" ||
@@ -173,14 +149,7 @@ for (const host of hosts) {
     )
   ) {
     host.callbackToken = randomBytes(32).toString("base64url");
-    updatedCallbackSecrets = true;
   }
-}
-if (updatedCallbackSecrets) {
-  if (!registryAuthority) config.pds = hosts;
-  await writeFile(configPath, JSON.stringify(config, null, 2) + "\n", {
-    mode: 0o600,
-  });
 }
 
 // Sandbox host facts for test and browser containers. This fixture volume is

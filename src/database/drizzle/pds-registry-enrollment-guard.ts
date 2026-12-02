@@ -171,13 +171,6 @@ export async function assertFreshPdsEnrollment(
   db: DatabaseExecutor,
   candidate: PdsHostRevision,
 ): Promise<void> {
-  const modes = await db.read("authority_mode");
-  if (
-    modes.length !== 1 ||
-    modes[0]?.id !== 1 ||
-    modes[0].mode !== "registry-bootstrap"
-  )
-    throw new Error("PdsEnrollmentModeConflict");
   const phases = await db.read("authority_phase");
   if (phases.length !== 1 || phases[0]?.id !== 1)
     throw new Error("PdsEnrollmentModeConflict");

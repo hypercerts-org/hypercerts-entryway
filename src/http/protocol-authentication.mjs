@@ -138,12 +138,7 @@ export async function createProtocolRouting({
           req.headers,
           {
             audience: [
-              ...new Set(
-                (accounts.associatedPds
-                  ? await accounts.associatedPds()
-                  : config.pds
-                ).map((p) => p.did),
-              ),
+              ...new Set((await accounts.associatedPds()).map((p) => p.did)),
             ],
             scope: ["atproto"],
           },
@@ -162,20 +157,18 @@ export async function createProtocolRouting({
       const account = await accounts.get(payload.sub);
       if (!account || ["deleted", "provisioning"].includes(account.status))
         throw new HttpError(403, "AccountUnavailable", "Account unavailable");
-      if (accounts.placement && accounts.resourceFor) {
-        const resource = await accounts.resourceFor(account);
-        if (
-          !resource ||
-          !(Array.isArray(payload.aud)
-            ? payload.aud.includes(resource.did)
-            : payload.aud === resource.did)
-        )
-          throw new HttpError(
-            401,
-            "InvalidToken",
-            "Token audience does not match the account PDS",
-          );
-      }
+      const resource = await accounts.resourceFor(account);
+      if (
+        !resource ||
+        !(Array.isArray(payload.aud)
+          ? payload.aud.includes(resource.did)
+          : payload.aud === resource.did)
+      )
+        throw new HttpError(
+          401,
+          "InvalidToken",
+          "Token audience does not match the account PDS",
+        );
       if (req.body?.did && req.body.did !== account.did)
         throw new HttpError(
           403,
@@ -357,35 +350,18 @@ export async function createProtocolRouting({
       );
     return req.auth;
   };
-  const admin = async (req, did, global = false) => {
+  const admin = async (req, did) => {
     const supplied = canonicalBasic(req.headers.authorization);
-    const candidates = [
-      { password: config.adminPassword },
-      ...(global
-        ? []
-        : config.pds.map((p) => ({ password: p.adminPassword, pdsId: p.id }))),
-    ];
-    const matched = candidates.find((c) =>
-      equalSecret(
+    if (
+      !equalSecret(
         supplied,
-        `Basic ${Buffer.from(`admin:${c.password}`).toString("base64")}`,
-      ),
-    );
-    if (!matched)
+        `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`,
+      )
+    )
       throw new HttpError(
         401,
         "AuthRequired",
         "Administrator credentials required",
-      );
-    if (
-      did &&
-      matched.pdsId &&
-      (await accounts.get(did))?.pdsId !== matched.pdsId
-    )
-      throw new HttpError(
-        403,
-        "Forbidden",
-        "Administrator credential belongs to a different PDS",
       );
     return { did, kind: "admin", authenticatedAt: new Date() };
   };

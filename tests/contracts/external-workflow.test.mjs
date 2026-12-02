@@ -44,10 +44,7 @@ import {
 } from "../../dist/src/features/external-migration/import-account.js";
 
 async function fixture({ concreteKey = false } = {}) {
-  const sqlite = await openDatabase(
-    await testDatabaseConfiguration(),
-    "registry-bootstrap",
-  );
+  const sqlite = await openDatabase(await testDatabaseConfiguration());
   const host = {
     id: "pds1",
     did: "did:web:target.test",

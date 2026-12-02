@@ -31,16 +31,17 @@ assert.equal(
   "PostgreSQL profile must not create a SQLite fallback",
 );
 const db = await openSandboxDatabase(config.database);
-// Under the registry the account row is admitted through the served
-// placement (registry-fixture insertPlacedAccount); the fixture hosts are not
-// a product host source.
+// The account row is admitted through the served placement
+// (registry-fixture insertPlacedAccount); the fixture hosts are not a product
+// host source.
 const { placement } = await sandboxRegistry(db, config);
 const ownership = createOperationOwnership({
   store: createOperationOwnershipStore(db),
 });
-const storage = placement
-  ? createAccountStorage(db, [], placementClaimVerifier(placement, ownership))
-  : createAccountStorage(db, config.pds);
+const storage = createAccountStorage(
+  db,
+  placementClaimVerifier(placement, ownership),
+);
 const [host] = await sandboxPlacementHosts(db, config);
 assert.ok(host, "No enabled sandbox host");
 const account = {
@@ -95,9 +96,7 @@ try {
   if (stage === "login") {
     // This profile starts from an existing hosted account. Seed its trusted
     // Better Auth owner explicitly; login must not infer the binding by email.
-    if (placement)
-      await insertPlacedAccount({ db, placement, ownership, storage }, account);
-    else await storage.insertAccount(account);
+    await insertPlacedAccount({ db, placement, ownership, storage }, account);
     const userId = await storage.ensureVerifiedEmailUser(account.email);
     await storage.bindVerifiedIdentity({
       did: account.did,

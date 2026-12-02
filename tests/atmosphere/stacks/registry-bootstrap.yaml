@@ -4,7 +4,6 @@ x-bootstrap: &bootstrap
   command: node dist/src/main.mjs
   networks: [atmosinabox]
   environment: &bootstrap-env
-    AUTHORITY_MODE: registry-bootstrap
     SERVICE_CONFIG_PATH: /config/bootstrap.json
     DATABASE_BACKEND: postgresql
     DATABASE_URL: postgresql://authority_owner@entryway-postgres/${REGISTRY_BOOTSTRAP_DATABASE}

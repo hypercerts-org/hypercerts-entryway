@@ -8,14 +8,6 @@ artifacts=${ACCEPTANCE_REPORT_DIR:-"$root/tests/artifacts"}
 export SANDBOX_CHECKOUT="$sandbox" SANDBOX_PROJECT="$project" ACCEPTANCE_REPORT_DIR="$artifacts"
 [[ "$project" =~ ^hypercerts-entryway(-[a-z0-9_-]+)?$ ]] || { echo "Invalid Entryway project name" >&2; exit 2; }
 command=${1:-help}
-# Transitional sandbox authority toggle (deleted with the static mode).
-# The stack maps any non-empty value to the registry authority mode, so an
-# explicit static selection is unset here.
-case "${ENTRYWAY_SANDBOX_AUTHORITY:-static}" in
-  static) unset ENTRYWAY_SANDBOX_AUTHORITY ;;
-  registry) ;;
-  *) echo 'ENTRYWAY_SANDBOX_AUTHORITY must be static or registry' >&2; exit 2 ;;
-esac
 # Reject invalid selectors before Docker or sandbox provisioning.
 if [[ ${DATABASE_DOMAIN+x} ]]; then
   node "$root/tests/support/database-domains.mjs" --validate "$DATABASE_DOMAIN"
@@ -241,12 +233,9 @@ case "$command" in
     compose build "${test_images[@]}"
     deno task sandbox access --json > "$sandbox/access.json"
     node "$root/tests/atmosphere/validate-access.mjs" "$sandbox/access.json" "$project"
-    # Transitional gate: the registry toggle enrolls and enables every sandbox
-    # host before any journey runs (decision 9 ordering). The registry-only
-    # commit removes the toggle and always enrolls.
-    case "${ENTRYWAY_SANDBOX_AUTHORITY:-static}" in
-      registry) "$root/tests/local.sh" registry-enroll ;;
-    esac
+    # Every sandbox enrolls and enables all its hosts in a bootstrapped
+    # registry before any journey runs.
+    "$root/tests/local.sh" registry-enroll
     ;;
   registry-enroll)
     require_state

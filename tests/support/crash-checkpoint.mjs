@@ -6,7 +6,6 @@ const run = process.env.CRASH_PROBE_RUN;
 const mode = process.env.CRASH_PROBE_MODE;
 assert.match(run ?? "", /^[a-z0-9-]+$/);
 assert.ok(["before-pds", "after-pds"].includes(mode));
-const nativeFetch = globalThis.fetch;
 let armed = true;
 const parse = (body) =>
   typeof body === "string"
@@ -25,7 +24,7 @@ const checkpoint = async (body) => {
   );
   await new Promise(() => {}); // Host kills this whole container, including the actual HTTP process.
 };
-// Registry sandbox: the first pds1 creation goes through the pinned registry
+// The first pds1 creation goes through the pinned registry
 // transport at pds1's public origin.
 interceptRegistryXrpc(
   "com.atproto.server.createAccount",
@@ -47,19 +46,3 @@ interceptRegistryXrpc(
     };
   },
 );
-globalThis.fetch = async (url, init) => {
-  const target = String(url);
-  const body = parse(init?.body);
-  const match =
-    armed &&
-    target === "http://pds1:3000/xrpc/com.atproto.server.createAccount" &&
-    body.handle?.startsWith("crash-");
-  if (match && mode === "before-pds") await checkpoint(body);
-  const response = await nativeFetch(url, init);
-  if (match && mode === "after-pds") {
-    assert.equal(response.status, 200);
-    await response.clone().arrayBuffer();
-    await checkpoint(body);
-  }
-  return response;
-};

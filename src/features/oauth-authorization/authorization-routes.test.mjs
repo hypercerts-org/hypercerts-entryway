@@ -63,7 +63,7 @@ async function fixture(
   const db = await openTestDatabase();
   t.after(() => db.close());
   const stores = realAdmission
-    ? createOAuthStores(db, { get: async () => null }, { pds: [] })
+    ? createOAuthStores(db, { get: async () => null }, {})
     : null;
   if (stores)
     await stores.createRequest("request-id", {

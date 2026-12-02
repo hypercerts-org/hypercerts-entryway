@@ -74,8 +74,7 @@ async function fixture(t, { initialLogin = true, independent = false } = {}) {
   ];
   // Seeding the registry requires a registry-bootstrap authority, so the
   // fixture opens the database the way the product does in that phase.
-  const open = async () =>
-    openDatabase(await testDatabaseConfiguration(path), "registry-bootstrap");
+  const open = async () => openDatabase(await testDatabaseConfiguration(path));
   let db = await open();
   // Registered before anything can throw, so the database never leaks.
   t.after(async () => {
@@ -94,7 +93,6 @@ async function fixture(t, { initialLogin = true, independent = false } = {}) {
   // mocked boundary. Better Auth, password hashing, and token stores are real.
   let storage = createAccountStorage(
     db,
-    hosts,
     placementClaimVerifier(placement, ownership),
   );
   const accounts = {
@@ -196,10 +194,7 @@ async function fixture(t, { initialLogin = true, independent = false } = {}) {
     f.contenderName = `entryway-credential-${randomUUID()}`;
     const url = new URL(configuration.url);
     url.searchParams.set("application_name", f.contenderName);
-    f.secondDb = await openDatabase(
-      { ...configuration, url: String(url) },
-      "registry-bootstrap",
-    );
+    f.secondDb = await openDatabase({ ...configuration, url: String(url) });
     t.after(() => f.secondDb.close());
     f.secondPlacement = seeded.placement(f.secondDb);
     f.secondOwnership = createOperationOwnership({
@@ -307,7 +302,6 @@ async function fixture(t, { initialLogin = true, independent = false } = {}) {
     });
     storage = createAccountStorage(
       db,
-      hosts,
       placementClaimVerifier(placement, ownership),
     );
     await boot();
@@ -552,7 +546,6 @@ test(
     }
     const otherStorage = createAccountStorage(
       f.secondDb,
-      f.hosts,
       placementClaimVerifier(f.secondPlacement, f.secondOwnership),
     );
     const otherAccounts = {
@@ -2204,7 +2197,6 @@ test("claimed arrivals reject email availability, pending, backup and final auth
   // seeded host's active revision instead of a configured-host lookup.
   const preparing = createArrivalStorage(
     f.db,
-    f.hosts,
     {
       readAccount: (did) => f.accounts.storage.getByDid(did),
       readBinding: (did) => f.accounts.storage.getVerifiedBinding(did),

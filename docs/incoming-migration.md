@@ -26,7 +26,7 @@ binding change. The two-update handoff described below is the default for existi
 
 ## Stage the transfer before moving the DID
 
-Set `stagedIncomingMigration` to `true` on the selected entry in the service configuration’s `pds` array when that server supports authenticated, deactivated creation for an existing DID. The sandbox profile builds this capability from [upstream PDS PR #5831](https://github.com/bluesky-social/atproto/pull/5831). The default is `false`. Each arrival records its mode at preparation.
+Set `stagedIncomingMigration` to `true` on the host’s staged registry revision when that server supports authenticated, deactivated creation for an existing DID. The sandbox profile builds this capability from [upstream PDS PR #5831](https://github.com/bluesky-social/atproto/pull/5831). The default is `false`. Each arrival records its mode at preparation.
 
 1. Verify the destination email and prepare the arrival at `/incoming`. A staged response contains `migrationMode: "staged"`, `expectedPlcHead`, `approvedRotationKeys`, the destination endpoint and the one-time arrival code. To remove source keys at cutover, supply their public DIDs as `retireRotationKeys` during preparation. The default preserves the original keys in order. Entryway includes its configured rotation key in the approved list.
 2. Call Entryway’s `com.atproto.server.createAccount` with the arrival code and the source’s service JWT for that method. Entryway creates the destination already deactivated. The returned migration credentials work against the selected PDS for repository and blob import. The DID and its rotation keys still belong to the source configuration.

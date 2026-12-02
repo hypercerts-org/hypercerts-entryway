@@ -24,11 +24,12 @@ import { createArrivalStorage } from "./database/drizzle/migration-arrival.js";
  * placed account, saved-user binding and the later `provisioning` -> `active`
  * flip all go through the reviewed account authority, in the arrival's own
  * transactions. */
-export function createIncomingArrivalStorage({ db, config, accounts }) {
+export function createIncomingArrivalStorage({ db, accounts }) {
+  if (!accounts.placement) throw new Error("RegistryServingUnavailable");
   const storage = accounts.storage;
+  // The registry offer is the only host authority for an arrival.
   return createArrivalStorage(
     db,
-    config.pds,
     {
       readAccount: (did) => storage.getByDid(did),
       readBinding: (did) => storage.getVerifiedBinding(did),
@@ -46,18 +47,14 @@ export function createIncomingArrivalStorage({ db, config, accounts }) {
             handle: input.handle,
             pdsId: input.pdsId,
             pdsUrl: input.pdsUrl,
-            ...(input.pdsRevision === undefined
-              ? {}
-              : { pdsRevision: input.pdsRevision }),
+            pdsRevision: input.pdsRevision,
             status: "provisioning",
             createdAt: new Date().toISOString(),
           },
           input.userId,
         ),
     },
-    accounts.placement
-      ? (hostId, revision) => accounts.placement.offer(hostId, revision)
-      : undefined,
+    (hostId, revision) => accounts.placement.offer(hostId, revision),
   );
 }
 
@@ -102,16 +99,18 @@ export async function composeIncomingArrival({
     config,
     accounts,
   });
-  const { choosePds, internalAccess } = await createPdsAccountClient({
+  const { internalAccess } = await createPdsAccountClient({
     db,
     config,
     accounts,
     registryTransport,
   });
-  const placement = async (pdsId, revision) =>
-    revision === undefined
-      ? config.pds.find((pds) => pds.id === pdsId)
-      : accounts.placement?.resolve(pdsId, revision);
+  if (!accounts.placement || !accounts.registryVerifier)
+    throw new Error("RegistryServingUnavailable");
+  const placement = async (pdsId, revision) => {
+    if (!Number.isSafeInteger(revision) || revision < 1) return undefined;
+    return accounts.placement.resolve(pdsId, revision);
+  };
   const arrivalBackend = (saved) => {
     if (
       saved.staged &&
@@ -123,55 +122,56 @@ export async function composeIncomingArrival({
         "Restore the approved Entryway rotation key to continue this arrival",
       );
     const host = async () => {
-      const pds =
-        saved.pdsRevision === undefined
-          ? choosePds(saved.pdsId)
-          : await accounts.placement?.resolveMigration(
-              saved.pdsId,
-              saved.pdsRevision,
-            );
       if (
-        !pds ||
-        pds.url !== saved.endpoint ||
-        (saved.pdsRevision !== undefined &&
-          pds.stagedIncomingMigration !== saved.stagedIncomingMigration)
+        !Number.isSafeInteger(saved.pdsRevision) ||
+        saved.pdsRevision < 1 ||
+        typeof saved.stagedIncomingMigration !== "boolean" ||
+        Boolean(saved.staged) !== saved.stagedIncomingMigration
       )
         throw new DomainError(
           "OperationConflict",
           409,
           "Arrival placement changed",
         );
-      if (saved.pdsRevision !== undefined)
-        await authorizeRegistryTarget(
-          accounts.placement,
-          accounts.registryVerifier,
-          { ...pds, revision: saved.pdsRevision },
+      const pds = await accounts.placement.resolveMigration(
+        saved.pdsId,
+        saved.pdsRevision,
+      );
+      if (
+        !pds ||
+        pds.url !== saved.endpoint ||
+        pds.stagedIncomingMigration !== saved.stagedIncomingMigration
+      )
+        throw new DomainError(
+          "OperationConflict",
+          409,
+          "Arrival placement changed",
         );
+      await authorizeRegistryTarget(
+        accounts.placement,
+        accounts.registryVerifier,
+        { ...pds, revision: saved.pdsRevision },
+      );
       return pds;
     };
     const withClient = async (work) => {
       const pds = await host();
       const transport = new ArrivalPdsClient({
-        endpoint:
-          saved.pdsRevision === undefined ? saved.endpoint : pds.internalUrl,
+        endpoint: pds.internalUrl,
         did: saved.did,
-        ...(saved.pdsRevision === undefined
-          ? {}
-          : {
-              fetch: async (url, options) => {
-                await authorizeRegistryTarget(
-                  accounts.placement,
-                  accounts.registryVerifier,
-                  { ...pds, revision: saved.pdsRevision },
-                );
-                return registryTransport(
-                  url,
-                  options,
-                  accounts.registryVerifier,
-                  1_000_000,
-                );
-              },
-            }),
+        fetch: async (url, options) => {
+          await authorizeRegistryTarget(
+            accounts.placement,
+            accounts.registryVerifier,
+            { ...pds, revision: saved.pdsRevision },
+          );
+          return registryTransport(
+            url,
+            options,
+            accounts.registryVerifier,
+            1_000_000,
+          );
+        },
       });
       const authorization = () =>
         `Basic ${Buffer.from(`admin:${pds.adminPassword}`).toString("base64")}`;
@@ -188,30 +188,22 @@ export async function composeIncomingArrival({
       });
     };
     return {
-      ...(saved.pdsRevision === undefined
-        ? {}
-        : {
-            authorizeAttempt: async (_claim, descriptor, begin) =>
-              db.transact(async () => {
-                const current = await host();
-                if (descriptor.target !== current.url)
-                  throw new DomainError(
-                    "OperationConflict",
-                    409,
-                    "Arrival placement changed",
-                  );
-                return begin();
-              }),
-          }),
+      authorizeAttempt: async (_claim, descriptor, begin) =>
+        db.transact(async () => {
+          const current = await host();
+          if (descriptor.target !== current.url)
+            throw new DomainError(
+              "OperationConflict",
+              409,
+              "Arrival placement changed",
+            );
+          return begin();
+        }),
       validate: async () => {
         await host();
       },
       assertStagingEnabled: () => {
-        const enabled =
-          saved.pdsRevision === undefined
-            ? choosePds(saved.pdsId).stagedIncomingMigration
-            : saved.stagedIncomingMigration;
-        if (enabled !== true)
+        if (saved.stagedIncomingMigration !== true)
           throw new DomainError(
             "OperationConflict",
             409,
@@ -281,9 +273,7 @@ export async function composeIncomingArrival({
     checkCsrf: browserFlow.checkCsrf,
     loadBrowser: browserFlow.loadBrowser,
     rateLimit,
-    choosePds: accounts.placement
-      ? () => accounts.placement.offer()
-      : choosePds,
+    offerPds: () => accounts.placement.offer(),
     plcClient: accounts.plcClient,
     entrywayKey: accounts.plcSigner.publicKey(),
     entrywayDid: config.serviceDid,
@@ -327,14 +317,12 @@ export async function composeIncomingArrival({
     receipts: createOperationOwnershipStore(db),
     placement: accounts.placement,
     validateDestination: (saved) => arrivalBackend(saved).validate(),
-    authorizeDestinationAttempt: (saved) =>
-      saved.pdsRevision === undefined
-        ? undefined
-        : async (_claim, _descriptor, begin) =>
-            db.transact(async () => {
-              await arrivalBackend(saved).validate();
-              return begin();
-            }),
+    authorizeDestinationAttempt:
+      (saved) => async (_claim, _descriptor, begin) =>
+        db.transact(async () => {
+          await arrivalBackend(saved).validate();
+          return begin();
+        }),
   });
   // Browser callables: browser authentication supplies the saved user, never
   // claim.resource or a user ID from the request body.

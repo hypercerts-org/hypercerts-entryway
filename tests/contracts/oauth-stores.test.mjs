@@ -16,10 +16,7 @@ import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.
 async function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-oauth-store-"));
   const path = join(directory, "store.sqlite");
-  let db = await openDatabase(
-    await testDatabaseConfiguration(path),
-    "registry-bootstrap",
-  );
+  let db = await openDatabase(await testDatabaseConfiguration(path));
   const seeded = await seedRegistry(db, [
     {
       id: "pds1",
@@ -55,10 +52,7 @@ async function fixture(t) {
     store: createOAuthStores(db, accounts, config),
     async reopen() {
       await db.close();
-      db = await openDatabase(
-        await testDatabaseConfiguration(path),
-        "registry-bootstrap",
-      );
+      db = await openDatabase(await testDatabaseConfiguration(path));
       placement = seeded.placement(db);
       Object.assign(accounts, registryAccountResources(placement));
       fixture.db = db;

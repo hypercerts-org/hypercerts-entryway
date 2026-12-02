@@ -18,10 +18,6 @@ import type {
 } from "../../accounts/types.js";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 
-export interface ConfiguredPds {
-  id: string;
-  url: string;
-}
 function parseAccount(
   row: StoredRow<"accounts"> | undefined,
 ): AccountRow | null {
@@ -69,8 +65,7 @@ export function translateConstraint(
 
 export function createAccountStorage(
   db: DatabaseExecutor,
-  configuredPds: readonly ConfiguredPds[],
-  registryPds?: (
+  registryPds: (
     row: AccountRow,
     state?: "reserved" | "dispatched",
   ) => Promise<boolean>,
@@ -315,29 +310,20 @@ export function createAccountStorage(
       }
     });
   const assertPds = async (row: AccountRow, allowExisting = false) => {
-    if (registryPds) {
-      if (!Number.isSafeInteger(row.pdsRevision) || Number(row.pdsRevision) < 1)
-        throw new DomainError(
-          "InvalidAccount",
-          400,
-          "Unknown account data host",
-        );
-      if (allowExisting) {
-        const previous = await getByDid(row.did);
-        if (
-          previous &&
-          previous.pdsId === row.pdsId &&
-          previous.pdsUrl === row.pdsUrl &&
-          previous.pdsRevision === row.pdsRevision
-        )
-          return;
-      }
-      if (await registryPds(row)) return;
+    if (!Number.isSafeInteger(row.pdsRevision) || Number(row.pdsRevision) < 1)
       throw new DomainError("InvalidAccount", 400, "Unknown account data host");
+    if (allowExisting) {
+      const previous = await getByDid(row.did);
+      if (
+        previous &&
+        previous.pdsId === row.pdsId &&
+        previous.pdsUrl === row.pdsUrl &&
+        previous.pdsRevision === row.pdsRevision
+      )
+        return;
     }
-    const pds = configuredPds.find((item) => item.id === row.pdsId);
-    if (!pds || (row.pdsUrl !== undefined && row.pdsUrl !== pds.url))
-      throw new DomainError("InvalidAccount", 400, "Unknown account data host");
+    if (await registryPds(row)) return;
+    throw new DomainError("InvalidAccount", 400, "Unknown account data host");
   };
   const indexed = (row: AccountRow) => ({
     did: row.did,
@@ -609,25 +595,20 @@ export function createAccountStorage(
           "Handle is already hosted",
         );
       if (
-        registryPds
-          ? !(await registryPds(
-              {
-                did: input.did,
-                email,
-                handle: input.handle,
-                status: "provisioning",
-                pdsId: input.targetPdsId,
-                pdsUrl: input.targetPdsUrl,
-                ...(input.targetPdsRevision !== undefined
-                  ? { pdsRevision: input.targetPdsRevision }
-                  : {}),
-              },
-              "reserved",
-            ))
-          : !configuredPds.some(
-              (pds) =>
-                pds.id === input.targetPdsId && pds.url === input.targetPdsUrl,
-            )
+        !Number.isSafeInteger(input.targetPdsRevision) ||
+        Number(input.targetPdsRevision) < 1 ||
+        !(await registryPds(
+          {
+            did: input.did,
+            email,
+            handle: input.handle,
+            status: "provisioning",
+            pdsId: input.targetPdsId,
+            pdsUrl: input.targetPdsUrl,
+            pdsRevision: input.targetPdsRevision,
+          },
+          "reserved",
+        ))
       )
         throw new DomainError(
           "InvalidAccount",
@@ -770,7 +751,7 @@ export function createAccountStorage(
           reservation.user_id !== input.userId ||
           reservation.target_pds_id !== input.pdsId ||
           reservation.target_pds_url !== input.pdsUrl ||
-          reservation.target_pds_revision !== (input.pdsRevision ?? null)
+          reservation.target_pds_revision !== input.pdsRevision
         )
           throw new DomainError(
             "IdentityConflict",
@@ -819,9 +800,7 @@ export function createAccountStorage(
           handle: input.handle,
           pdsId: input.pdsId,
           pdsUrl: input.pdsUrl,
-          ...(input.pdsRevision !== undefined
-            ? { pdsRevision: input.pdsRevision }
-            : {}),
+          pdsRevision: input.pdsRevision,
           status: "provisioning",
           createdAt: new Date().toISOString(),
         };

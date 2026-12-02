@@ -89,9 +89,6 @@ test("standalone keys use a pinned TLS target and retain retirement obligations"
   const operations = createPlcOperations({
     db: f.db,
     accounts,
-    choosePds: () => {
-      throw new Error("Unexpected static selection");
-    },
   });
   let handler;
   mountPlcXrpc({

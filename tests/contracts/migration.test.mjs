@@ -36,8 +36,7 @@ async function fixture(
 ) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-migration-"));
   const path = join(directory, "state.sqlite");
-  const open = async () =>
-    openDatabase(await testDatabaseConfiguration(path), "registry-bootstrap");
+  const open = async () => openDatabase(await testDatabaseConfiguration(path));
   let db = await open();
   const rotation = await Secp256k1Keypair.create({ exportable: true });
   const sourceKey = await Secp256k1Keypair.create({ exportable: true });

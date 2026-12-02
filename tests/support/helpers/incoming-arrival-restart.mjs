@@ -74,13 +74,10 @@ const userId = "destination-user";
 const hosts = [
   { id: "pds1", url: endpoint, did: "did:web:destination.example.test" },
 ];
-const db = await openDatabase(
-  {
-    backend: "sqlite",
-    path: join(directory, "authority.sqlite"),
-  },
-  "registry-bootstrap",
-);
+const db = await openDatabase({
+  backend: "sqlite",
+  path: join(directory, "authority.sqlite"),
+});
 let registryContext;
 if (phase === "initial") {
   registryContext = registryWorkerContext(await seedRegistry(db, hosts));
@@ -135,12 +132,11 @@ const { placement, verifier } = restoreRegistryWorkerContext(
   initialRemote.registryContext,
 );
 let ownership;
-const storage = createAccountStorage(db, [], (row, state) =>
+const storage = createAccountStorage(db, (row, state) =>
   placementClaimVerifier(placement, ownership)(row, state),
 );
 const arrivals = createIncomingArrivalStorage({
   db,
-  config: { pds: [] },
   accounts: { storage, placement },
 });
 const store = createOperationOwnershipStore(db);

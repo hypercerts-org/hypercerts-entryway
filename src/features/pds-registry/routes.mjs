@@ -419,13 +419,9 @@ export function mountPdsRegistryRoutes({
       )
         throw invalid();
       const { outboundPassword, inboundToken } = body.credentials;
-      const reserved = [
-        config.adminPassword,
-        ...config.pds.flatMap((host) => [
-          host.adminPassword,
-          host.callbackToken,
-        ]),
-      ].filter((value) => typeof value === "string" && value.length > 0);
+      const reserved = [config.adminPassword].filter(
+        (value) => typeof value === "string" && value.length > 0,
+      );
       if (
         equalSecret(outboundPassword, inboundToken) ||
         reserved.some(

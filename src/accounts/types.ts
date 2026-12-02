@@ -101,7 +101,7 @@ export interface FinalizeImportedAccount {
   handle: string;
   pdsId: string;
   pdsUrl: string;
-  pdsRevision?: number;
+  pdsRevision: number;
 }
 
 export interface ActivateImportedAccount {

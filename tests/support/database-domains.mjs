@@ -40,7 +40,7 @@ export const databaseDomains = {
     "incoming-arrival-storage",
   ],
   registry: [
-    "authority-mode",
+    "authority-phase",
     "pds-registry",
     "pds-registry-enrollment",
     "pds-health",

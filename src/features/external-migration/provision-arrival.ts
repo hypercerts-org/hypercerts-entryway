@@ -68,7 +68,7 @@ export function createDurableArrivalProvisioning({
     reserveSigningKey(): Promise<string>;
   };
   bindPending: ArrivalTransactor["bindProvisionedArrival"];
-  placement?: {
+  placement: {
     read(
       owner: OperationClaim,
     ): Promise<
@@ -175,16 +175,12 @@ export function createDurableArrivalProvisioning({
         if (intent.kind === "reconciliation-required")
           return pending("The saved arrival allocation is uncertain");
       }
-      const registryReservation =
-        saved.pdsRevision === undefined
-          ? undefined
-          : await placement?.read(owner);
+      const registryReservation = await placement.read(owner);
       if (
-        saved.pdsRevision !== undefined &&
-        (!registryReservation ||
-          registryReservation.host_id !== saved.pdsId ||
-          registryReservation.revision !== saved.pdsRevision ||
-          registryReservation.public_target !== saved.endpoint)
+        !registryReservation ||
+        registryReservation.host_id !== saved.pdsId ||
+        registryReservation.revision !== saved.pdsRevision ||
+        registryReservation.public_target !== saved.endpoint
       )
         return pending("The saved destination reservation is unavailable");
       const reserved = await ownership.dispatch(
@@ -197,19 +193,15 @@ export function createDurableArrivalProvisioning({
             ? { authorizeAttempt: target.authorizeAttempt }
             : {}),
           ...(target.validate ? { beforeFirst: () => target.validate!() } : {}),
-          ...(placement && registryReservation
-            ? {
-                authorizeFirst: (
-                  claim: OperationClaim,
-                  descriptor: import("../../database/operation-ownership.port.js").ExternalAttemptInput,
-                ) =>
-                  placement.beginFirstDispatch(
-                    claim,
-                    registryReservation.id,
-                    descriptor,
-                  ),
-              }
-            : {}),
+          authorizeFirst: (
+            claim: OperationClaim,
+            descriptor: import("../../database/operation-ownership.port.js").ExternalAttemptInput,
+          ) =>
+            placement.beginFirstDispatch(
+              claim,
+              registryReservation.id,
+              descriptor,
+            ),
         },
         {
           send: async () => ({ signingKey: await target.reserveSigningKey() }),

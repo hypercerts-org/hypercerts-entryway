@@ -24,7 +24,7 @@ import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.
 
 async function fixture(t, { oauth = {} } = {}) {
   const databaseConfiguration = await testDatabaseConfiguration();
-  const db = await openDatabase(databaseConfiguration, "registry-bootstrap");
+  const db = await openDatabase(databaseConfiguration);
   t.after(async () => await db.close());
   const signer = await Secp256k1Keypair.create();
   const { did, op } = await plc.createOp({
@@ -338,7 +338,7 @@ test("mounted credential mutation commits before a contending reset which revoke
   };
   const resetDb =
     db.backend === "postgresql"
-      ? await openDatabase(databaseConfiguration, "registry-bootstrap")
+      ? await openDatabase(databaseConfiguration)
       : db;
   if (resetDb !== db) t.after(() => resetDb.close());
   const resetLegacy = await createLegacy({ db: resetDb, config, accounts });

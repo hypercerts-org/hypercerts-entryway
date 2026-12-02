@@ -31,10 +31,7 @@ const deferred = () => {
 async function fixture(t, independent = false) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-database-boundary-"));
   const path = join(directory, "authority.sqlite");
-  const first = await openDatabase(
-    await testDatabaseConfiguration(path),
-    "registry-bootstrap",
-  );
+  const first = await openDatabase(await testDatabaseConfiguration(path));
   let second = first;
   let contenderName;
   if (independent && first.backend === "postgresql") {
@@ -42,10 +39,7 @@ async function fixture(t, independent = false) {
     contenderName = `entryway-race-${randomUUID()}`;
     const url = new URL(configuration.url);
     url.searchParams.set("application_name", contenderName);
-    second = await openDatabase(
-      { ...configuration, url: String(url) },
-      "registry-bootstrap",
-    );
+    second = await openDatabase({ ...configuration, url: String(url) });
   }
   t.after(async () => {
     if (second !== first) await second.close();

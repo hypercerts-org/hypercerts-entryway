@@ -8,7 +8,6 @@ const run = process.env.MANAGED_RECOVERY_RUN;
 assert.match(run ?? "", /^[a-z0-9-]+$/);
 const mode = process.env.MANAGED_RECOVERY_MODE ?? "consumed-success";
 assert.ok(["consumed-success", "rejected-request"].includes(mode));
-const nativeFetch = globalThis.fetch;
 let armed = true;
 const handle = `migration-${createHash("sha256").update(run).digest("hex").slice(0, 8)}.entryway.atmosbox.test`;
 const parse = (body) =>
@@ -29,7 +28,7 @@ const lost = () =>
     "Injected loss after consuming target create response",
     "TimeoutError",
   );
-// Registry sandbox: the target creation goes through the pinned registry
+// The target creation goes through the pinned registry
 // transport at pds2's public origin (the source signup on pds1 reuses the
 // same handle, so the host matters).
 interceptRegistryXrpc(
@@ -75,26 +74,3 @@ interceptRegistryXrpc(
     };
   },
 );
-globalThis.fetch = async (url, init) => {
-  const target = String(url);
-  const body = parse(init?.body);
-  const match =
-    armed &&
-    target === "http://pds2:3000/xrpc/com.atproto.server.createAccount" &&
-    body.handle === handle;
-  if (match) armed = false;
-  let request = init;
-  if (match && mode === "rejected-request") {
-    const headers = new Headers(init?.headers);
-    headers.set("authorization", "Bearer fixture-invalid-authorization");
-    request = { ...init, headers };
-  }
-  const response = await nativeFetch(url, request);
-  if (match) {
-    assert.equal(response.status, mode === "consumed-success" ? 200 : 401);
-    await response.arrayBuffer();
-    recordConsumed(body.did, response.status);
-    throw lost();
-  }
-  return response;
-};

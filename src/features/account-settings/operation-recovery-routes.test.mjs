@@ -13,10 +13,7 @@ import { mountOperationRecoveryRoutes } from "../../../dist/src/features/account
 import { createSignupForm } from "../../../dist/src/features/account-registration/page.mjs";
 
 test("operator recovery requires Entryway authorization and exact nonreplayable attempt while preserving saved signup context", async (t) => {
-  const db = await openDatabase(
-    await testDatabaseConfiguration(),
-    "registry-bootstrap",
-  );
+  const db = await openDatabase(await testDatabaseConfiguration());
   t.after(() => db.close());
   const seeded = await seedRegistry(db, [
     {
@@ -146,7 +143,6 @@ test("operator recovery requires Entryway authorization and exact nonreplayable 
       },
     },
     config: {
-      pds: [],
       handleDomains: [".example.test"],
     },
     fields: () => "",
@@ -232,10 +228,7 @@ test("operator recovery requires Entryway authorization and exact nonreplayable 
 });
 
 test("status accepts the arrival resource and refuses other resource shapes", async (t) => {
-  const db = await openDatabase(
-    await testDatabaseConfiguration(),
-    "registry-bootstrap",
-  );
+  const db = await openDatabase(await testDatabaseConfiguration());
   t.after(() => db.close());
   const ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),

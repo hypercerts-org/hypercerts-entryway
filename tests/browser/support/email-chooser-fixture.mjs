@@ -95,11 +95,11 @@ export async function bindAccountsToSharedEmail({
 }) {
   const db = await openSandboxDatabase(database);
   try {
-    // The fixture hosts are never a product host source under the registry.
+    // The fixture hosts are never a product host source.
     const { placement, registryVerifier } = await sandboxRegistry(db, config);
     const accounts = await createAccounts({
       db,
-      config: placement ? { ...config, pds: [] } : config,
+      config,
       placement,
       registryVerifier,
     });

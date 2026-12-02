@@ -308,7 +308,7 @@ for (const fault of ["delayed-response", "paused-preflight"])
       const { ownershipProcess } =
         await import("../support/ownership-process.mjs");
       const configuration = await testDatabaseConfiguration();
-      const db = await openDatabase(configuration, "registry-bootstrap");
+      const db = await openDatabase(configuration);
       t.after(() => db.close());
       const store = createOperationOwnershipStore(db);
       const started = Promise.withResolvers();
@@ -372,7 +372,6 @@ for (const fault of ["delayed-response", "paused-preflight"])
       const coordinator = createOperationOwnership({ store });
       const storage = createAccountStorage(
         db,
-        [],
         placementClaimVerifier(placement, coordinator),
       );
       const registry = registryWorkerContext(seeded);
@@ -389,10 +388,8 @@ for (const fault of ["delayed-response", "paused-preflight"])
           createdAt: new Date().toISOString(),
         },
       );
-      const first = await ownershipProcess(t, configuration, {
-          registry: true,
-        }),
-        second = await ownershipProcess(t, configuration, { registry: true });
+      const first = await ownershipProcess(t, configuration),
+        second = await ownershipProcess(t, configuration);
       assert.notEqual(first.identity.processId, second.identity.processId);
       assert.notEqual(first.identity.backendId, second.identity.backendId);
       // Explicit test lease; production retains its default 120 seconds. Database
@@ -461,9 +458,7 @@ for (const fault of ["delayed-response", "paused-preflight"])
             : "fixture:original-worker-call-returned",
         upstreamDrainReference: "fixture:controlled-http-request-completed",
       });
-      const restarted = await ownershipProcess(t, configuration, {
-        registry: true,
-      });
+      const restarted = await ownershipProcess(t, configuration);
       await restarted.command("accountOperationsOpen", {
         config,
         registry,

@@ -3,10 +3,6 @@
 // code over a private database. Runs in the entryway, test and browser
 // containers; all three mount the Entryway config volume at /config (keyring
 // and dial targets) and the sandbox CA at /ca.
-//
-// Transitional: the stack maps ENTRYWAY_SANDBOX_AUTHORITY=registry to
-// AUTHORITY_MODE=registry-bootstrap in those containers. The registry-only
-// commit removes the static branches and the mode argument.
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { bootstrapPdsRegistryKeyring } from "../../dist/src/database/pds-registry-bootstrap.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
@@ -17,23 +13,15 @@ import { probePdsHealth } from "../../dist/src/pds/registry-health.mjs";
 import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
 import { seedRegistry } from "./registry-fixture.mjs";
 
-export function sandboxAuthorityMode() {
-  return process.env.AUTHORITY_MODE || "static";
-}
-
-export const sandboxUsesRegistry = () =>
-  sandboxAuthorityMode() === "registry-bootstrap";
-
-/** Open an authority database with the mode the sandbox Entryway records. */
+/** Open the sandbox Entryway authority database. */
 export function openSandboxDatabase(configuration) {
-  return openDatabase(configuration, sandboxAuthorityMode());
+  return openDatabase(configuration);
 }
 
 /** Registry stores over `db` with the keyring and dial verifier the sandbox
  * Entryway uses. `config` is the Entryway service configuration (public
- * trust). Returns {} for a static sandbox. */
+ * trust). */
 export async function sandboxRegistry(db, config) {
-  if (!sandboxUsesRegistry()) return {};
   const { keyring } = await bootstrapPdsRegistryKeyring(
     db,
     process.env.PDS_REGISTRY_KEYRING_FILE ?? "/config/registry-keyring.json",
@@ -53,11 +41,9 @@ export async function sandboxRegistry(db, config) {
 }
 
 /** Associated, enabled hosts of the live authority in configured order, as
- * { id, did, url, internalUrl, revision, adminPassword }. A static sandbox
- * returns `config.pds`. */
+ * { id, did, url, internalUrl, revision, adminPassword }. */
 export async function sandboxPlacementHosts(db, config) {
   const { registry, placement } = await sandboxRegistry(db, config);
-  if (!registry) return config.pds;
   const hosts = [];
   for (const host of await registry.listHosts()) {
     if (
@@ -83,8 +69,6 @@ export async function sandboxPlacementHosts(db, config) {
  * `config` is readSandboxConfig() (fixture hosts). Returns sandboxRegistry(). */
 export async function enrollPrivateRegistry(db, config) {
   const inputs = await sandboxRegistry(db, config);
-  if (!inputs.registry)
-    throw new Error("Private registry enrollment needs a registry sandbox");
   const { keyring, registryVerifier } = inputs;
   await seedRegistry(
     db,

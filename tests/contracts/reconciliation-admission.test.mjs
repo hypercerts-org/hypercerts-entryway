@@ -31,10 +31,7 @@ async function pair(t, ownershipFactory, reply) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const f = await fixture(t, reply, { path, ownershipFactory });
   const row = await f.accounts.create(alice);
-  const db = await openDatabase(
-    await testDatabaseConfiguration(path),
-    "registry-bootstrap",
-  );
+  const db = await openDatabase(await testDatabaseConfiguration(path));
   t.after(() => db.close());
   const ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),
@@ -44,7 +41,6 @@ async function pair(t, ownershipFactory, reply) {
   const placement = f.seeded.placement(db);
   const storage = createAccountStorage(
     db,
-    [],
     placementClaimVerifier(placement, ownership),
   );
   const shared = createAccountPrimitives({
@@ -425,7 +421,7 @@ for (const nomination of ["pending-status", "scheduled-delete"])
       const { ownershipProcess } =
         await import("../support/ownership-process.mjs");
       const configuration = await testDatabaseConfiguration();
-      const db = await openDatabase(configuration, "registry-bootstrap");
+      const db = await openDatabase(configuration);
       t.after(() => db.close());
       const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
       let active = true,
@@ -486,7 +482,6 @@ for (const nomination of ["pending-status", "scheduled-delete"])
       });
       const storage = createAccountStorage(
         db,
-        [],
         placementClaimVerifier(placement, ownership),
       );
       const registry = registryWorkerContext(seeded);
@@ -503,10 +498,8 @@ for (const nomination of ["pending-status", "scheduled-delete"])
           createdAt: new Date().toISOString(),
         },
       );
-      const first = await ownershipProcess(t, configuration, {
-          registry: true,
-        }),
-        second = await ownershipProcess(t, configuration, { registry: true });
+      const first = await ownershipProcess(t, configuration),
+        second = await ownershipProcess(t, configuration);
       assert.notEqual(first.identity.processId, second.identity.processId);
       assert.notEqual(first.identity.backendId, second.identity.backendId);
       await first.command("accountOperationsOpen", {

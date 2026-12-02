@@ -5,12 +5,7 @@ import {
 import { page } from "../../ui/html.mjs";
 import { HttpError } from "../../http/http-error.mjs";
 
-export function createMigrationActions({
-  config,
-  migration,
-  console,
-  accounts,
-}) {
+export function createMigrationActions({ migration, console, accounts }) {
   const perform =
     (action) =>
     async ({
@@ -31,23 +26,18 @@ export function createMigrationActions({
         );
       const requestedId = value("pdsId");
       const saved =
-        action === "migration-confirm" && accounts?.placement
+        action === "migration-confirm"
           ? await migration.status(principal, { did: account.did })
           : null;
       const continuing =
         saved &&
         saved.targetPdsId === requestedId &&
         (saved.phase !== "complete" || account.pdsId === requestedId);
-      const choices = accounts?.placement
-        ? await accounts.placement.choices()
-        : config.pds;
+      const choices = await accounts.placement.choices();
       const target = continuing
         ? { id: saved.targetPdsId }
         : choices.find(
-            (pds) =>
-              pds.id === requestedId &&
-              (pds.id !== account.pdsId ||
-                (!accounts?.placement && action === "migration-confirm")),
+            (pds) => pds.id === requestedId && pds.id !== account.pdsId,
           );
       if (!target)
         throw new HttpError(
@@ -83,9 +73,6 @@ export function createMigrationActions({
       } catch (failure) {
         const saved = await migration.status(principal, { did: account.did });
         if (!saved || saved.phase === "complete") throw failure;
-        const savedTarget =
-          !accounts?.placement &&
-          config.pds.find((pds) => pds.id === saved.targetPdsId);
         const recovery = await migration.pendingRecovery(account.did);
         const required = recovery?.state === "dispatched";
         return page(
@@ -96,7 +83,7 @@ export function createMigrationActions({
             required,
             did: account.did,
             handle: account.handle,
-            target: savedTarget?.url ?? saved.targetPdsId,
+            target: saved.targetPdsId,
             pdsId: saved.targetPdsId,
             csrf: browser.csrf,
           }).body,

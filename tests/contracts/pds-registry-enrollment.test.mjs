@@ -7,12 +7,12 @@ import { openDatabase } from "../../dist/src/database/connection.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
 import { assertFreshPdsEnrollment } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
-async function fixture(t, mode = "registry-bootstrap") {
+async function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-enrollment-"));
   const config = await testDatabaseConfiguration(
     join(directory, "authority.sqlite"),
   );
-  const db = await openDatabase(config, mode);
+  const db = await openDatabase(config);
   t.after(async () => {
     await db.close();
     rmSync(directory, { recursive: true, force: true });
@@ -71,17 +71,7 @@ test("fresh enrollment rejects historical identity and cross-role endpoint alias
   );
   await assert.rejects(guard(db, first), /PdsEnrollmentAliasConflict/);
 });
-test("fresh enrollment refuses static mode and any retained product journal", async (t) => {
-  const staticDb = await fixture(t, "static");
-  const staticHost = await createPdsRegistry(staticDb).stageHost(
-    host("one", "did:web:one.example", "https://one.example"),
-    0,
-    "a",
-  );
-  await assert.rejects(
-    guard(staticDb, staticHost),
-    /PdsEnrollmentModeConflict/,
-  );
+test("fresh enrollment refuses any retained product journal", async (t) => {
   const db = await fixture(t);
   const candidate = await createPdsRegistry(db).stageHost(
     host("one", "did:web:one.example", "https://one.example"),
@@ -555,11 +545,9 @@ test("competing alias staging and association serialize across connections", asy
   const config = await testDatabaseConfiguration(
     join(directory, "authority.sqlite"),
   );
-  const first = await openDatabase(config, "registry-bootstrap"),
+  const first = await openDatabase(config),
     second =
-      first.backend === "postgresql"
-        ? await openDatabase(config, "registry-bootstrap")
-        : first;
+      first.backend === "postgresql" ? await openDatabase(config) : first;
   t.after(async () => {
     if (second !== first) await second.close();
     await first.close();

@@ -21,10 +21,6 @@ const time = customType<{ data: Date; driverData: string }>({
   fromDriver: (value) => new Date(Number(value)),
 });
 const count = (name: string) => bigint(name, { mode: "number" });
-export const authority_mode = table("authority_mode", {
-  id: integer("id").primaryKey(),
-  mode: text("mode").notNull(),
-});
 export const authority_phase = table("authority_phase", {
   id: integer("id").primaryKey(),
   phase: text("phase").notNull(),

@@ -18,7 +18,7 @@ import { signingKeyResult } from "../accounts/operation-ownership.js";
 import type { CustodyInventoryTransactor } from "../database/custody.port.js";
 
 import { fail } from "../accounts/input.mjs";
-import { xrpc, registryXrpc } from "../pds/client.mjs";
+import { registryXrpc } from "../pds/client.mjs";
 
 import type { AuthorityDatabase } from "../database/connection.js";
 import type { createOperationOwnership } from "../accounts/operation-ownership.js";
@@ -44,7 +44,7 @@ interface Context {
     plcClient: Client;
     observeCustody?(did: string): Promise<unknown>;
     ownership: ReturnType<typeof createOperationOwnership>;
-    placement?: {
+    placement: {
       reserve(
         owner: OperationClaim,
         purpose: string,
@@ -88,7 +88,7 @@ interface Context {
         | { kind: "prior-dispatch" }
       >;
     };
-    registryVerifier?: Parameters<typeof registryPdsFetch>[2];
+    registryVerifier: Parameters<typeof registryPdsFetch>[2];
     get(did: string): Promise<Account | null>;
     pdsFor(row: Account): Pds | Promise<Pds>;
     assertNoMigration?(did: string): Promise<void>;
@@ -111,7 +111,6 @@ interface Context {
     code: unknown,
   ): Promise<boolean>;
   pdsCall(row: Account, method: string, body: unknown): Promise<unknown>;
-  choosePds(id?: string): Pds;
 }
 function inputRecord(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value))
@@ -130,7 +129,6 @@ export function createPlcOperations({
   sendCode,
   consumeCode,
   pdsCall,
-  choosePds,
 }: Context) {
   const signer = accounts.plcSigner;
   const reserveSigningKey = async ({
@@ -138,7 +136,7 @@ export function createPlcOperations({
     pdsId,
   }: { did?: string; pdsId?: string } = {}) => {
     const existing = did && (await accounts.get(did));
-    if (!existing && accounts.placement) {
+    if (!existing) {
       if (pdsId !== undefined && (typeof pdsId !== "string" || !pdsId.trim()))
         throw new DomainError(
           "InvalidAccount",
@@ -155,7 +153,7 @@ export function createPlcOperations({
           );
         let reservation;
         try {
-          reservation = await accounts.placement!.reserve(
+          reservation = await accounts.placement.reserve(
             claim,
             "unbound-key",
             claim.requestDigest,
@@ -168,14 +166,14 @@ export function createPlcOperations({
             error.message !== "PdsLifecycleIneligible"
           )
             throw error;
-          if (!did) await accounts.placement!.finishUnusedUnboundKey(claim);
+          if (!did) await accounts.placement.finishUnusedUnboundKey(claim);
           throw new DomainError(
             "AccountUnavailable",
             409,
             "No eligible data server is available",
           );
         }
-        const target = await accounts.placement!.resolve(
+        const target = await accounts.placement.resolve(
           reservation.host_id,
           reservation.revision,
         );
@@ -184,7 +182,7 @@ export function createPlcOperations({
           target.url !== reservation.public_target ||
           target.internalUrl !== reservation.target
         ) {
-          if (!did) await accounts.placement!.finishUnusedUnboundKey(claim);
+          if (!did) await accounts.placement.finishUnusedUnboundKey(claim);
           throw new DomainError(
             "OperationRecoveryRequired",
             409,
@@ -198,12 +196,12 @@ export function createPlcOperations({
         };
         try {
           await authorizeRegistryTarget(
-            accounts.placement!,
+            accounts.placement,
             accounts.registryVerifier,
             boundTarget,
           );
         } catch {
-          if (!did) await accounts.placement!.finishUnusedUnboundKey(claim);
+          if (!did) await accounts.placement.finishUnusedUnboundKey(claim);
           throw new DomainError(
             "AccountUnavailable",
             409,
@@ -218,8 +216,8 @@ export function createPlcOperations({
           registryPdsTarget(targetUrl, accounts.registryVerifier, 65536);
         } catch {
           if (did)
-            await accounts.placement!.releaseUnused(claim, reservation.id);
-          else await accounts.placement!.finishUnusedUnboundKey(claim);
+            await accounts.placement.releaseUnused(claim, reservation.id);
+          else await accounts.placement.finishUnusedUnboundKey(claim);
           throw new DomainError(
             "AccountUnavailable",
             409,
@@ -240,7 +238,7 @@ export function createPlcOperations({
                 boundTarget,
               ),
               authorizeFirst: (owner, descriptor) =>
-                accounts.placement!.beginFirstDispatch(
+                accounts.placement.beginFirstDispatch(
                   owner,
                   reservation.id,
                   descriptor,
@@ -250,7 +248,7 @@ export function createPlcOperations({
               ...signingKeyResult,
               send: async () => {
                 await authorizeRegistryTarget(
-                  accounts.placement!,
+                  accounts.placement,
                   accounts.registryVerifier,
                   boundTarget,
                 );
@@ -285,7 +283,7 @@ export function createPlcOperations({
             error.code === "PdsVerifierPolicyConflict"
           ) {
             try {
-              await accounts.placement!.finishUnusedUnboundKey(claim);
+              await accounts.placement.finishUnusedUnboundKey(claim);
             } catch (finalizationError) {
               if (
                 !(finalizationError instanceof Error) ||
@@ -303,7 +301,7 @@ export function createPlcOperations({
             error instanceof DomainError &&
             error.code === "PdsLifecycleIneligible"
           ) {
-            if (!did) await accounts.placement!.finishUnusedUnboundKey(claim);
+            if (!did) await accounts.placement.finishUnusedUnboundKey(claim);
             throw new DomainError(
               "AccountUnavailable",
               409,
@@ -325,16 +323,15 @@ export function createPlcOperations({
             perform,
           );
     }
-    const pds = existing ? await accounts.pdsFor(existing) : choosePds(pdsId);
-    if (existing && accounts.placement)
-      registryPdsTarget(
-        new URL("/xrpc/com.atproto.server.reserveSigningKey", pds.internalUrl),
-        accounts.registryVerifier,
-        1024 * 1024,
-      );
+    const pds = await accounts.pdsFor(existing);
+    registryPdsTarget(
+      new URL("/xrpc/com.atproto.server.reserveSigningKey", pds.internalUrl),
+      accounts.registryVerifier,
+      1024 * 1024,
+    );
     const send = async () => {
-      if (existing && accounts.placement) await accounts.pdsFor(existing);
-      return (existing && accounts.placement ? registryXrpc : xrpc)(
+      await accounts.pdsFor(existing);
+      return registryXrpc(
         pds.internalUrl,
         "com.atproto.server.reserveSigningKey",
         did ? { did } : {},
@@ -349,20 +346,16 @@ export function createPlcOperations({
         target: pds.url ?? pds.internalUrl,
         method: "com.atproto.server.reserveSigningKey",
         intent: { did },
-        ...(existing && accounts.placement
-          ? {
-              authorizeAttempt: authorizeRegistryAttempt(
-                db,
-                accounts.placement,
-                accounts.registryVerifier,
-                {
-                  ...pds,
-                  id: (existing as Account & { pdsId: string }).pdsId,
-                  revision: existing.pdsRevision,
-                },
-              ),
-            }
-          : {}),
+        authorizeAttempt: authorizeRegistryAttempt(
+          db,
+          accounts.placement,
+          accounts.registryVerifier,
+          {
+            ...pds,
+            id: (existing as Account & { pdsId: string }).pdsId,
+            revision: existing.pdsRevision,
+          },
+        ),
       },
       {
         ...signingKeyResult,

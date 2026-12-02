@@ -65,7 +65,7 @@ export class ExternalMigrationService {
   public constructor(
     private readonly d: {
       readonly ownership: OperationOwnership;
-      readonly placement?: ExternalMigrationPlacement;
+      readonly placement: ExternalMigrationPlacement;
       readonly transact: <T>(operation: () => Promise<T>) => Promise<T>;
       readonly workflows: MigrationWorkflowReader & MigrationWorkflowTransactor;
       readonly start: MigrationStartTransactor;
@@ -134,35 +134,33 @@ export class ExternalMigrationService {
           ...workflow,
           authorityOperationId: this.d.ownership.currentClaim!.operationId,
         };
-        if (this.d.placement) {
-          const saved = await this.d.placement
-            .reserve(
-              this.d.ownership.currentClaim!,
-              "external-migration",
-              requestDigest(this.intent(workflow).request),
-              ["external-target-key"],
-              workflow.targetPdsId,
+        const saved = await this.d.placement
+          .reserve(
+            this.d.ownership.currentClaim!,
+            "external-migration",
+            requestDigest(this.intent(workflow).request),
+            ["external-target-key"],
+            workflow.targetPdsId,
+          )
+          .catch((error: unknown) => {
+            if (
+              error instanceof Error &&
+              error.message === "PdsLifecycleIneligible"
             )
-            .catch((error: unknown) => {
-              if (
-                error instanceof Error &&
-                error.message === "PdsLifecycleIneligible"
-              )
-                throw new DomainError(
-                  "PdsLifecycleIneligible",
-                  409,
-                  "The requested migration destination is unavailable",
-                );
-              throw error;
-            });
-          if (saved.public_target !== workflow.targetPdsUrl)
-            throw new DomainError(
-              "InvalidAccount",
-              400,
-              "Migration placement changed",
-            );
-          workflow = { ...workflow, targetPdsRevision: saved.revision };
-        }
+              throw new DomainError(
+                "PdsLifecycleIneligible",
+                409,
+                "The requested migration destination is unavailable",
+              );
+            throw error;
+          });
+        if (saved.public_target !== workflow.targetPdsUrl)
+          throw new DomainError(
+            "InvalidAccount",
+            400,
+            "Migration placement changed",
+          );
+        workflow = { ...workflow, targetPdsRevision: saved.revision };
         const reservation = {
           workflowId: workflow.id,
           did: workflow.did,
@@ -232,13 +230,11 @@ export class ExternalMigrationService {
         this.intent(workflow),
         execute,
       );
-    if (this.d.placement)
-      throw new DomainError(
-        "InvalidAccount",
-        400,
-        "Migration operation is missing",
-      );
-    return this.d.ownership.run(workflow.did, this.intent(workflow), execute);
+    throw new DomainError(
+      "InvalidAccount",
+      400,
+      "Migration operation is missing",
+    );
   }
   private intent(w: MigrationWorkflow) {
     return {
@@ -410,28 +406,24 @@ export class ExternalMigrationService {
               await this.assertHead(w);
               const k = await this.d.target.reserveTargetRepositoryKey(
                 w.did,
-                this.d.placement
-                  ? async (claim, descriptor) => {
-                      const saved = await this.requirePlacement(w);
-                      return this.d.placement!.beginFirstDispatch(
-                        claim,
-                        saved!.id,
-                        descriptor,
-                      );
-                    }
-                  : undefined,
+                async (claim, descriptor) => {
+                  const saved = await this.requirePlacement(w);
+                  return this.d.placement.beginFirstDispatch(
+                    claim,
+                    saved.id,
+                    descriptor,
+                  );
+                },
               );
               // A registry destination publishes the PLC form of its reserved
               // revision (the bare origin for a stock host), as registration,
               // arrivals and managed moves do; the stored URL stays canonical.
               const reserved = await this.requirePlacement(w);
-              const revision =
-                reserved &&
-                (await this.d.placement!.resolve(
-                  reserved.host_id,
-                  reserved.revision,
-                ));
-              if (reserved && revision?.url !== w.targetPdsUrl)
+              const revision = await this.d.placement.resolve(
+                reserved.host_id,
+                reserved.revision,
+              );
+              if (revision?.url !== w.targetPdsUrl)
                 throw new DomainError(
                   "InvalidAccount",
                   400,
@@ -442,12 +434,10 @@ export class ExternalMigrationService {
                   workflowId: w.id,
                   did: w.did,
                   handoffOperation: w.handoffOperation,
-                  targetPdsUrl: revision
-                    ? registryPlcEndpoint(
-                        revision.url,
-                        revision.stagedIncomingMigration,
-                      )
-                    : w.targetPdsUrl,
+                  targetPdsUrl: registryPlcEndpoint(
+                    revision.url,
+                    revision.stagedIncomingMigration,
+                  ),
                   targetRepositoryKey: k,
                   handle: w.handle,
                 },
@@ -549,9 +539,16 @@ export class ExternalMigrationService {
               w = n;
             }
             break;
-          case "complete-binding":
+          case "complete-binding": {
             await this.requireOwner(w, currentSessionId);
             await this.assertHead(w);
+            const targetPdsRevision = w.targetPdsRevision;
+            if (targetPdsRevision === undefined)
+              throw new DomainError(
+                "InvalidAccount",
+                400,
+                "Migration placement unavailable",
+              );
             {
               const n = advance(w, "account-bound");
               await this.d.transact(async () => {
@@ -563,9 +560,7 @@ export class ExternalMigrationService {
                   handle: w.handle,
                   pdsId: w.targetPdsId,
                   pdsUrl: w.targetPdsUrl,
-                  ...(w.targetPdsRevision !== undefined
-                    ? { pdsRevision: w.targetPdsRevision }
-                    : {}),
+                  pdsRevision: targetPdsRevision,
                 });
                 await this.d.workflows.transition(
                   w,
@@ -581,6 +576,7 @@ export class ExternalMigrationService {
               w = n;
             }
             break;
+          }
           case "activate-target":
             await this.requireOwner(w, currentSessionId);
             await this.assertHead(w);
@@ -660,15 +656,6 @@ export class ExternalMigrationService {
         400,
         "Migration operation changed",
       );
-    if (!this.d.placement) {
-      if (w.targetPdsRevision !== undefined)
-        throw new DomainError(
-          "InvalidAccount",
-          400,
-          "Migration placement unavailable",
-        );
-      return undefined;
-    }
     const saved = await this.d.placement.read(this.d.ownership.currentClaim!);
     if (
       w.authorityOperationId !== this.d.ownership.currentClaim!.operationId ||

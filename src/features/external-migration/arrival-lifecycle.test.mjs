@@ -81,15 +81,11 @@ async function sourceAuthority() {
 }
 
 async function fixture() {
-  const db = await openDatabase(
-    await testDatabaseConfiguration(),
-    "registry-bootstrap",
-  );
+  const db = await openDatabase(await testDatabaseConfiguration());
   const registryFixture = await createArrivalStorageFixture(db, hosts);
   const { storage: accounts } = registryFixture;
   const arrivals = createArrivalStorage(
     db,
-    [],
     {
       readAccount: (value) => accounts.getByDid(value),
       readBinding: (value) => accounts.getVerifiedBinding(value),

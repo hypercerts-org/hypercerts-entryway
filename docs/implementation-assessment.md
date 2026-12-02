@@ -24,8 +24,8 @@ delivery priorities and approvals belong in the
 
 - **Operator onboarding:** the approved order is operator-supplied PDS
   configuration, PDS apply/restart, live identity/issuer/callback verification,
-  then effective association. Static host configuration is implemented; the
-  onboarding CLI/registry workflow is not. Existing-PDS conversion qualification
+  then effective association. The registry is the only host source; the
+  onboarding CLI/registry workflow covers staging, checks, attestation and association. Existing-PDS conversion qualification
   and operator runbooks remain later work. Separate organizations may operate
   isolated Entryways; inter-Entryway federation and an email-discovery router are
   not requirements. Public protocol and migration compatibility remain required.

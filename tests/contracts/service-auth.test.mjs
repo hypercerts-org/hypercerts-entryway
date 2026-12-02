@@ -13,10 +13,7 @@ import {
 } from "../support/registry-fixture.mjs";
 
 test("entryway verifies real service JWT signature, audience, method, subject and replay", async () => {
-  const db = await openDatabase(
-    await testDatabaseConfiguration(),
-    "registry-bootstrap",
-  );
+  const db = await openDatabase(await testDatabaseConfiguration());
   try {
     const signer = await Secp256k1Keypair.create();
     const { did, op } = await plc.createOp({

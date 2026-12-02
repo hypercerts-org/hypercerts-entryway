@@ -40,12 +40,9 @@ export async function mountClient({
   const hostname = new URL(origin).hostname;
   const issuer = new URL(config.issuer).origin;
   const plcOrigin = new URL(config.plcUrl).origin;
-  const fixturePdsOrigins =
-    pdsOrigins ?? config.pds.map((p) => new URL(p.url).origin);
-  if (!Array.isArray(fixturePdsOrigins))
-    throw new Error("Invalid fixture PDS policy");
+  if (!Array.isArray(pdsOrigins)) throw new Error("Invalid fixture PDS policy");
   const allowedOrigins = new Set([origin, issuer]);
-  for (const value of fixturePdsOrigins) {
+  for (const value of pdsOrigins) {
     if (typeof value !== "string")
       throw new Error("Invalid fixture PDS policy");
     const url = new URL(value);

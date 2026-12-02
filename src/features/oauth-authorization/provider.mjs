@@ -129,7 +129,7 @@ export async function createOAuth({
   accountAccess,
   mail,
 }) {
-  const stores = createOAuthStores(db, accounts, config);
+  const stores = createOAuthStores(db, accounts);
   const clientFetch = createClientMetadataFetch({
     config,
     safeFetch: safeFetchWrap(),
@@ -145,7 +145,7 @@ export async function createOAuth({
       secure: new URL(config.issuer).protocol === "https:",
       sameSite: "lax",
     },
-    metadata: { protected_resources: config.pds.map((p) => p.url) },
+    metadata: { protected_resources: [] },
     inviteCodeRequired: Boolean(config.inviteCodeRequired),
     availableUserDomains: config.handleDomains,
     safeFetch: clientFetch,
@@ -180,8 +180,7 @@ export async function createOAuth({
   });
   // Mount the supported provider middleware after our authorization page and
   // before any global Express body parser. No provider routers are mutated.
-  if (accounts.placement)
-    mountAssociatedResourceMetadata(app, provider, accounts);
+  mountAssociatedResourceMetadata(app, provider, accounts);
   const protocol = oauthMiddleware(provider, {
     onError(_req, _res, error, message) {
       console.error(message, error.message);

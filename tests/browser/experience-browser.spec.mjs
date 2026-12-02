@@ -10,7 +10,6 @@ import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/o
 import {
   openSandboxDatabase,
   sandboxRegistry,
-  sandboxUsesRegistry,
 } from "../support/sandbox-registry.mjs";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
@@ -342,12 +341,8 @@ test("resend invalidates the previous OTP and email correction binds the same fl
     expect(widths.page).toBeLessThanOrEqual(widths.viewport + 1);
     await expect(
       page.getByText(
-        `Your account data is hosted at ${
-          // The registry stores the host URL in canonical form.
-          sandboxUsesRegistry()
-            ? new URL(config.pds[0].url).href
-            : config.pds[0].url
-        }.`,
+        // The registry stores the host URL in canonical form.
+        `Your account data is hosted at ${new URL(config.pds[0].url).href}.`,
       ),
     ).toBeVisible();
   } finally {
@@ -529,12 +524,13 @@ test("reserved external migration email remains usable by its verified owner", a
   const ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),
   });
-  // Under the registry the reservation is admitted the way external
-  // migration admits it: inside its own operation, against a placement
-  // reservation on the target host. The fixture hosts are not a host source.
-  const accountStorage = placement
-    ? createAccountStorage(db, [], placementClaimVerifier(placement, ownership))
-    : createAccountStorage(db, config.pds);
+  // The reservation is admitted the way external migration admits it: inside
+  // its own operation, against a placement reservation on the target host.
+  // The fixture hosts are not a host source.
+  const accountStorage = createAccountStorage(
+    db,
+    placementClaimVerifier(placement, ownership),
+  );
   let reservationCreated = false;
   try {
     const ownerContext = await browser.newContext({ ignoreHTTPSErrors: false });

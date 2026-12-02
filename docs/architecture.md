@@ -541,10 +541,10 @@ adapted to unchanged reference PDS support:
    verification must not activate an association or admit new placements.
 
 Protected registry staging, public trust export and outbound checks are available.
-For a fresh registry-bootstrap authority, a global administrator can separately
+For a fresh authority, a global administrator can separately
 record the PDS operator's empty-stock configuration confirmation and associate
 the exact checked revision with placement disabled. Inbound use remains unobserved;
-the attestation does not grant inbound authority. Static host routing is unchanged. Whole-PDS conversion additionally
+the attestation does not grant inbound authority. Whole-PDS conversion additionally
 needs its [account and custody import](data-custody.md#5-migration-and-whole-pds-joining);
 it does not waive this gate or permit early effective association.
 

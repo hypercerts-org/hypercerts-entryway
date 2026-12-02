@@ -15,10 +15,7 @@ import { createMailFeature } from "../../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
 
 test("registry application liveness does not read the unavailable authority", async (t) => {
-  const db = await openDatabase(
-    await testDatabaseConfiguration(),
-    "registry-bootstrap",
-  );
+  const db = await openDatabase(await testDatabaseConfiguration());
   t.after(() => db.close());
   const rotation = await Secp256k1Keypair.create({ exportable: true });
   const offline = await Secp256k1Keypair.create();
@@ -40,11 +37,9 @@ test("registry application liveness does not read the unavailable authority", as
     dpopSecret: randomBytes(32).toString("hex"),
     betterAuthSecret: randomBytes(32).toString("hex"),
     adminPassword: randomBytes(32).toString("hex"),
-    pds: [],
     mail: { host: "mail.invalid", port: 25 },
     pdsHealth: { intervalMs: 30000, timeoutMs: 3000 },
   };
-  config.authorityMode = "registry-bootstrap";
   config.jwtPublicHex = `04${Buffer.from(config.jwtJwk.x, "base64url").toString("hex")}${Buffer.from(config.jwtJwk.y, "base64url").toString("hex")}`;
   const seeded = await seedRegistry(
     db,
@@ -171,7 +166,7 @@ test("registry application liveness does not read the unavailable authority", as
   state.available = false;
   const live = await call("/_health");
   assert.equal(live.status, 200);
-  assert.deepEqual(live.body, { status: "ok", role: "entryway", pds: [] });
+  assert.deepEqual(live.body, { status: "ok", role: "entryway" });
   assert.equal(resourceReads, 0);
   const ready = await call("/_readyz");
   assert.equal(ready.status, 503);

@@ -36,10 +36,10 @@ test(
   async (t) => {
     const configuration = await testDatabaseConfiguration();
     assert.equal(configuration.backend, "postgresql");
-    const db = await openDatabase(configuration, "registry-bootstrap");
+    const db = await openDatabase(configuration);
     t.after(() => db.close());
-    const first = await ownershipProcess(t, configuration, { registry: true }),
-      second = await ownershipProcess(t, configuration, { registry: true });
+    const first = await ownershipProcess(t, configuration),
+      second = await ownershipProcess(t, configuration);
     assert.notEqual(first.identity.processId, second.identity.processId);
     assert.notEqual(first.identity.backendId, second.identity.backendId);
     const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
@@ -73,7 +73,7 @@ test(
     );
     const target = `http://127.0.0.1:${remote.address().port}`;
     const destination = "https://controlled.example.test/";
-    const config = { ...(await loadConfig()), pds: [] };
+    const config = await loadConfig();
     const seeded = await seedRegistry(db, [
       {
         id: "controlled",
@@ -89,7 +89,6 @@ test(
     });
     const storage = createAccountStorage(
       db,
-      [],
       placementClaimVerifier(placement, ownership),
     );
     for (const [index, identity] of [did, unrelated, uncertain].entries())

@@ -12,7 +12,7 @@ import {
 } from "@atproto/oauth-provider/errors";
 
 /** Constructor-injected upstream persistence, with database-owned transactions. */
-export function createOAuthStores(db, accounts, config) {
+export function createOAuthStores(db, accounts) {
   const exchange = new AsyncLocalStorage();
   const authorization = new AsyncLocalStorage();
   const admission = new AsyncLocalStorage();
@@ -39,9 +39,7 @@ export function createOAuthStores(db, accounts, config) {
     const row = await accounts.get(did);
     if (!row || row.status === "deleted")
       throw new InvalidRequestError("Unknown account");
-    const pds = accounts.placement
-      ? await accounts.resourceFor(row)
-      : config.pds.find((candidate) => candidate.id === row.pdsId);
+    const pds = await accounts.resourceFor(row);
     if (!pds) throw new InvalidRequestError("Unknown account PDS");
     return {
       did: row.did,

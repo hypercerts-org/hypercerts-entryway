@@ -24,9 +24,8 @@ separate work.
 ## Staging a PDS configuration
 
 For operators preparing a host, staging records its configuration and credentials
-without associating it or making it eligible for placement. Existing static host
-routing remains in effect. A fresh registry-bootstrap authority also supports
-explicit operator-attested association for an empty stock PDS. Inbound pairing
+without associating it or making it eligible for placement. A fresh authority
+supports explicit operator-attested association for an empty stock PDS. Inbound pairing
 remains unobserved. Stage requires a supported `did:plc` or `did:web` service identity and HTTPS public and internal URLs. Associated hosts cannot be restaged. For the stock PDS profile, the public URL must be an HTTPS origin with no path. Entryway uses the canonical URL for transport and OAuth resources and its origin without a trailing slash as the exact PLC service endpoint required by the reference PDS. Previously saved offers and signed operations keep their recorded endpoint.
 
 Mount a protected JSON keyring on every Entryway node and set
@@ -37,8 +36,7 @@ group and others; symlinks to a protected mount are supported. Its format is
 Supply keys through your secret manager. Retain every referenced encryption and
 request-replay key on every node, including after changing the active key;
 startup refuses to serve if a stored reference is unavailable. A key-rotation
-operator command is not yet available. Static deployments with no staged
-credentials can start without a keyring.
+operator command is not yet available.
 
 Use the global Entryway administrator password in a protected file with mode
 `0600`. Prepare a second protected file containing the stage request as JSON:
@@ -124,7 +122,7 @@ replace it. The empty-stock association procedure consumes this evidence.
 
 ### Associating an empty stock PDS
 
-In a fresh `registry-bootstrap` authority, use `show --host pds-new` with the
+In a fresh authority, use `show --host pds-new` with the
 same URL and admin file to inspect the host DID, both endpoints, manifest
 fingerprint, check results and expiry. Ask the PDS operator to confirm through
 your existing relationship that the host is empty, the exact manifest and
@@ -153,8 +151,7 @@ other-host receipt cannot be used, even with an operator confirmation. Bootstrap
 requires no product records; registry serving checks retained host references.
 Both reject conflicting historical aliases. Exact retries return their original
 result; use new IDs for new requests. Unknown DID methods and encoded endpoint
-paths fail closed. Association is unavailable in static mode and does not enable
-account serving or placement.
+paths fail closed. Association does not enable account serving or placement.
 
 For a new host use revision `0`. A retry with the same request ID and identical
 input returns the original revision; changed input conflicts. To stage a new
@@ -232,17 +229,17 @@ raw interoperability moderation blocker reported separately.
 
 ### Registry bootstrap authority
 
-Operators preparing a fresh authority can set `AUTHORITY_MODE=registry-bootstrap` with an empty `pds` array in the service configuration. This starts health, readiness and globally authenticated registry administration only; account routes, synthetic clients, product mail and reconciliation workers are absent. A separate worker delivers health notifications. Staging, outbound checks and attestation do not associate a host or enable placement; the separate association operation retains disabled placement.
+The registry is the only authority mode. The service configuration carries no `pds` list, and startup refuses a configuration that has a `pds` key; the former mode environment variable is no longer read. Hosts exist only as registry records. A fresh authority starts in a bootstrap phase that starts health, readiness and globally authenticated registry administration only; account routes, synthetic clients, product mail and reconciliation workers are absent. A separate worker delivers health notifications. Staging, outbound checks and attestation do not associate a host or enable placement; the separate association operation retains disabled placement.
 
-The authority mode is recorded when the fresh schema is created. Every process must use the same mode when opening that database; missing or mismatched markers fail startup. `AUTHORITY_MODE` defaults to `static`. Changing an existing static authority to registry bootstrap is not supported, and this mode does not provide a production cutover. Use a fresh database and consistent configuration for all participating processes.
+The schema records a single authority phase row, `bootstrap` until an operator explicitly activates the registry and `registry-serving` afterwards. A missing, duplicated or unrecognized phase fails startup. There is no static-to-registry conversion: use a fresh database for a new authority.
 
 ### Observing registered host health
 
-In `registry-bootstrap` mode Entryway samples an associated host's public and internal `/xrpc/_health` routes without credentials. The same approved IP allowlist and explicit CA bundle used for registry verification apply; redirects are rejected. Configure `PDS_HEALTH_INTERVAL_MS` (default 10000; at least 1000) and `PDS_HEALTH_TIMEOUT_MS` (default 3000; 100–10000) on each node. Twice the interval plus the timeout must be less than 45000 milliseconds, allowing for a scheduler tick immediately before the database due time. Use matching settings across nodes. Each process probes at most four hosts concurrently and rotates their starting order. For N associated hosts, allow at least `ceil(N / 4) * timeout` plus database and scheduling overhead for a full cycle; if this plus twice the interval approaches 45 seconds, observations can go stale. Add capacity or reduce the host count and monitor freshness; the interval and deadline bounds alone do not guarantee fleet capacity. The database fences duplicate samplers and records the sample start time, outcome and freshness; `show` includes the safe health status. Two successful aggregate observations establish or restore healthy status, three consecutive failures establish unhealthy, and observations expire after 45 seconds. A split result reports which route failed. No health result enables placement or changes lifecycle. Placement integration remains outstanding.
+Entryway samples an associated host's public and internal `/xrpc/_health` routes without credentials. The same approved IP allowlist and explicit CA bundle used for registry verification apply; redirects are rejected. Configure `PDS_HEALTH_INTERVAL_MS` (default 10000; at least 1000) and `PDS_HEALTH_TIMEOUT_MS` (default 3000; 100–10000) on each node. Twice the interval plus the timeout must be less than 45000 milliseconds, allowing for a scheduler tick immediately before the database due time. Use matching settings across nodes. Each process probes at most four hosts concurrently and rotates their starting order. For N associated hosts, allow at least `ceil(N / 4) * timeout` plus database and scheduling overhead for a full cycle; if this plus twice the interval approaches 45 seconds, observations can go stale. Add capacity or reduce the host count and monitor freshness; the interval and deadline bounds alone do not guarantee fleet capacity. The database fences duplicate samplers and records the sample start time, outcome and freshness; `show` includes the safe health status. Two successful aggregate observations establish or restore healthy status, three consecutive failures establish unhealthy, and observations expire after 45 seconds. A split result reports which route failed. No health result enables placement or changes lifecycle; enabling placement is a separate lifecycle command.
 
 ### Health incident notifications
 
-Operators should mount a protected JSON file on every registry-bootstrap node and set `PDS_HEALTH_CONTACTS_FILE` to its path. Use the same file contents on every node, for example `{"fleet":"entryway-ops@example.org","hosts":{"pds-new":"pds-ops@example.org"}}`. The file must be a regular file unreadable and unwritable by group and others, like the registry keyring. Restart each node after updating it. Configure the existing SMTP transport for delivery.
+Operators should mount a protected JSON file on every Entryway node and set `PDS_HEALTH_CONTACTS_FILE` to its path. Use the same file contents on every node, for example `{"fleet":"entryway-ops@example.org","hosts":{"pds-new":"pds-ops@example.org"}}`. The file must be a regular file unreadable and unwritable by group and others, like the registry keyring. Restart each node after updating it. Configure the existing SMTP transport for delivery.
 
 The first failed aggregate health observation opens an incident and creates a durable notice obligation for each role. Further failures while open create no additional opening notice. Two passing aggregate observations close it and create recovery obligations. If both roles have the same normalized email address, one message is sent to that address per transition. A recovery waits until that recipient's opening notice is delivered or permanently failed, and uses its recorded opening recipient. A missing contact remains an unresolved obligation visible through `show`; after the contact is configured and nodes restart, the worker reconciles it.
 
@@ -264,4 +261,4 @@ For operators, `scripts/pds-registry.mjs revoke-callback --url <entryway-origin>
 
 For operators bringing a fresh, empty registry authority into service, first stage, verify, attest and associate at least one empty stock host. Association leaves placement disabled. Write `{"expectedGeneration":1,"commandKey":"<unique-key>"}` to a protected file and run `node scripts/pds-registry.mjs activate --url <entryway-origin> --auth-file <operator-secret-file> --request-file <request-file>`. The command changes the shared phase once; use `phase` with the same URL and auth file to inspect it. Stop and drain all bootstrap nodes, then restart every node with the same registry keyring, target allowlist, CA and public signing configuration. Old bootstrap processes continue to expose only administration and health until restarted. A fresh registry authority may serve with zero eligible hosts; new placement requests then refuse until an operator enables a healthy associated host.
 
-To enable, drain or retire a host, write `{"command":"enable","revision":1,"expectedLifecycleVersion":0,"commandKey":"<unique-key>"}` to a protected file and run `node scripts/pds-registry.mjs lifecycle --url <entryway-origin> --auth-file <operator-secret-file> --host <host-id> --request-file <request-file>`. Use the current revision and lifecycle version shown by `show`; replace `enable` with `drain` or `retire` as appropriate. Enable requires fresh passing health checks and matching consumed trust evidence. Drain immediately stops new placements while retained accounts and operations keep their saved target. Retirement refuses known or unmapped retained references. Host callback credentials do not grant global administrator access. This fresh-authority procedure does not convert an existing static deployment.
+To enable, drain or retire a host, write `{"command":"enable","revision":1,"expectedLifecycleVersion":0,"commandKey":"<unique-key>"}` to a protected file and run `node scripts/pds-registry.mjs lifecycle --url <entryway-origin> --auth-file <operator-secret-file> --host <host-id> --request-file <request-file>`. Use the current revision and lifecycle version shown by `show`; replace `enable` with `drain` or `retire` as appropriate. Enable requires fresh passing health checks and matching consumed trust evidence. Drain immediately stops new placements while retained accounts and operations keep their saved target. Retirement refuses known or unmapped retained references. Host callback credentials do not grant global administrator access. This procedure applies to a fresh authority.

@@ -51,8 +51,7 @@ export async function createAccounts({
   const plcClient = new CustodyPlcClient(config.plcUrl);
   const storage = createAccountStorage(
     db,
-    config.pds,
-    placement && placementClaimVerifier(placement, ownership),
+    placementClaimVerifier(placement, ownership),
   );
   const custody = createCustodyInventoryStorage(db);
   const shared = createAccountPrimitives({
@@ -105,10 +104,8 @@ export async function createAccounts({
     ...operations,
     placement,
     registryVerifier,
-    associatedPds: () =>
-      placement ? placement.associatedResources() : Promise.resolve(config.pds),
+    associatedPds: () => placement.associatedResources(),
     resourceFor: async (row) => {
-      if (!placement) return config.pds.find((pds) => pds.id === row.pdsId);
       if (!Number.isSafeInteger(row.pdsRevision) || row.pdsRevision < 1)
         return undefined;
       const resource = await placement.resolveLiveAssociated(
@@ -117,8 +114,7 @@ export async function createAccounts({
       );
       return resource && resource.url === row.pdsUrl ? resource : undefined;
     },
-    selectRegistrationPds: () =>
-      placement ? placement.select() : Promise.resolve(config.pds[0]?.id),
+    selectRegistrationPds: () => placement.select(),
     plcSigner,
     plcClient,
     observeCustody,

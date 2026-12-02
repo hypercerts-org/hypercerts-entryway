@@ -134,9 +134,6 @@ test("saved account routes to its historical registry revision after drain and r
   const plc = createPlcOperations({
     db: f.db,
     accounts,
-    choosePds: () => {
-      throw new Error("Unexpected placement selection");
-    },
   });
   assert.deepEqual(await plc.reserveSigningKey({ did: row.did }), {
     signingKey: "did:key:z123456789",

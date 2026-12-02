@@ -84,7 +84,7 @@ export function createArrivalActivation({
   accounts: Pick<AccountTransactor, "getByDid" | "getVerifiedBinding">;
   placement: (
     pdsId: string,
-    revision?: number,
+    revision: number,
   ) => { url: string } | undefined | Promise<{ url: string } | undefined>;
   backend: (saved: ArrivalAggregate["arrival"]) => {
     inspect(): Promise<{

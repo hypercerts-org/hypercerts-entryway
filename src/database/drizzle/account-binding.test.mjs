@@ -25,10 +25,7 @@ const hosts = [
 ];
 
 test("a placed arrival binds once and fails closed for a different user", async () => {
-  const db = await openDatabase(
-    await testDatabaseConfiguration(),
-    "registry-bootstrap",
-  );
+  const db = await openDatabase(await testDatabaseConfiguration());
   try {
     const seeded = await seedRegistry(db, hosts);
     const placement = seeded.placement(db);
@@ -37,7 +34,6 @@ test("a placed arrival binds once and fails closed for a different user", async 
     });
     const storage = createAccountStorage(
       db,
-      [],
       placementClaimVerifier(placement, ownership),
     );
     await verifiedUser(db, "user-a", "a@example.test");

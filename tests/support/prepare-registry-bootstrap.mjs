@@ -4,7 +4,12 @@ import { isIP } from "node:net";
 const address = process.env.REGISTRY_TEST_GATEWAY_IP;
 if (!address || !isIP(address)) throw new Error("InvalidSandboxGateway");
 const config = JSON.parse(await readFile("/config/config.json", "utf8"));
-const pdsConfig = structuredClone(config);
+// The Entryway configuration carries no hosts. PDS-side configuration and the
+// registry enrollment inputs take them from the sandbox fixture file.
+const pdsConfig = {
+  ...structuredClone(config),
+  pds: JSON.parse(await readFile("/fixture/hosts.json", "utf8")),
+};
 for (const host of pdsConfig.pds) {
   if (
     typeof host.callbackToken !== "string" ||
@@ -23,7 +28,6 @@ if (!pds) throw new Error("MissingSandboxPds");
 pds.adminPassword = randomBytes(32).toString("base64url");
 if (pds.callbackToken === pds.adminPassword)
   pds.callbackToken = randomBytes(32).toString("base64url");
-config.pds = [];
 const keyId = "sandbox";
 const keyring = {
   activeKeyId: keyId,

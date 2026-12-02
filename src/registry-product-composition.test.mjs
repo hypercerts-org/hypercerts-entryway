@@ -55,8 +55,6 @@ test("registry product assembly requires serving and discovers associated hosts"
     alg: "ES256K",
   };
   const config = {
-    authorityMode: "registry-bootstrap",
-    pds: [],
     issuer: "https://entryway.example.test",
     serviceDid: "did:web:entryway.example.test",
     clientUrl: "https://client.example.test",
@@ -73,10 +71,7 @@ test("registry product assembly requires serving and discovers associated hosts"
     mail: { host: "mail.invalid", port: 25 },
     pdsHealth: { intervalMs: 30000, timeoutMs: 3000 },
   };
-  const db = await openDatabase(
-    await testDatabaseConfiguration(),
-    "registry-bootstrap",
-  );
+  const db = await openDatabase(await testDatabaseConfiguration());
   t.after(() => db.close());
   const lifecycle = createLifecycle({
     probe: db.probe,

@@ -10,7 +10,6 @@ import {
   enrollPrivateRegistry,
   openSandboxDatabase,
   sandboxRegistry,
-  sandboxUsesRegistry,
 } from "./sandbox-registry.mjs";
 
 const [mode, run] = process.argv.slice(2);
@@ -37,24 +36,20 @@ const path = `/tmp/plc-recovery-${run}.sqlite`;
 // The private authority enrolls the live sandbox hosts into its own registry
 // (real stock check and health samples) before any product row is written;
 // the fixture hosts are then no product host source.
-const registry = sandboxUsesRegistry();
-const productConfig = registry ? { ...config, pds: [] } : config;
 let db = await openSandboxDatabase({ backend: "sqlite", path });
 const compose = async (registryTransport) => {
-  const { placement, registryVerifier } = registry
-    ? await sandboxRegistry(db, config)
-    : {};
+  const { placement, registryVerifier } = await sandboxRegistry(db, config);
   return createAccounts({
     db,
-    config: productConfig,
+    config,
     placement,
     registryVerifier,
     registryTransport,
   });
 };
-if (registry) await enrollPrivateRegistry(db, config);
+await enrollPrivateRegistry(db, config);
 // Registry calls reach the PDS at its public origin through the TLS gateway.
-const pdsOrigin = registry ? new URL(pds.url).origin : pds.internalUrl;
+const pdsOrigin = new URL(pds.url).origin;
 const nativeFetch = globalThis.fetch;
 const report = { mode, run, status: "running", calls: [], cleanup: "pending" };
 let did,

@@ -10,10 +10,7 @@ import { mountAccountRegistrationXrpc } from "../../../dist/src/features/account
 test("createAccount rejects JSON email coercion before signup, invite or provisioning work", async (t) => {
   const app = express();
   app.use(express.json());
-  const db = await openDatabase(
-    await testDatabaseConfiguration(),
-    "registry-bootstrap",
-  );
+  const db = await openDatabase(await testDatabaseConfiguration());
   t.after(() => db.close());
   const seeded = await seedRegistry(db, [
     {
@@ -33,7 +30,7 @@ test("createAccount rejects JSON email coercion before signup, invite or provisi
     };
   mountAccountRegistrationXrpc({
     app,
-    config: { pds: [] },
+    config: {},
     accounts: {
       placement,
       selectRegistrationPds: () => placement.select(),

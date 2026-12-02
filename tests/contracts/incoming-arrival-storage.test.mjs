@@ -103,10 +103,7 @@ const signed = async (tag = "a", overrides = {}) => {
 };
 
 async function fixture() {
-  const db = await openRegistryDatabase(
-    await registryDatabaseConfiguration(),
-    "registry-bootstrap",
-  );
+  const db = await openRegistryDatabase(await registryDatabaseConfiguration());
   const registryFixture = await createArrivalStorageFixture(db, hosts);
   const { accounts, storage } = registryFixture;
   const authority = {
@@ -139,12 +136,7 @@ async function fixture() {
         input.userId,
       ),
   };
-  const arrivals = createArrivalStorage(
-    db,
-    [],
-    authority,
-    registryFixture.offer,
-  );
+  const arrivals = createArrivalStorage(db, authority, registryFixture.offer);
   const ownership = createOperationOwnershipStore(db);
   const claim = await ownership.acquire({
     resource: `arrival:${did}`,
@@ -428,7 +420,6 @@ for (const [index, code] of [
             });
       const blind = createArrivalStorage(
         blindArrivalReads(db),
-        [],
         authority,
         registryFixture.offer,
       );
@@ -2161,8 +2152,8 @@ test(
     const { createOperationOwnershipStore } =
       await import("../../dist/src/database/drizzle/operation-ownership.js");
     const configuration = await testDatabaseConfiguration();
-    const first = await openDatabase(configuration, "registry-bootstrap");
-    const second = await openDatabase(configuration, "registry-bootstrap");
+    const first = await openDatabase(configuration);
+    const second = await openDatabase(configuration);
     try {
       assert.notEqual(first, second);
       const registryFixture = await createArrivalStorageFixture(first, hosts);
@@ -2200,13 +2191,11 @@ test(
       };
       const initial = createArrivalStorage(
         first,
-        [],
         authority,
         registryFixture.offer,
       );
       const contender = createArrivalStorage(
         second,
-        [],
         authority,
         (hostId, revision) =>
           registryFixture.seeded.placement(second).offer(hostId, revision),
@@ -2303,8 +2292,8 @@ test(
     const { testDatabaseConfiguration } =
       await import("../support/database-fixture.mjs");
     const configuration = await testDatabaseConfiguration();
-    const dispatcher = await openDatabase(configuration, "registry-bootstrap");
-    const canceler = await openDatabase(configuration, "registry-bootstrap");
+    const dispatcher = await openDatabase(configuration);
+    const canceler = await openDatabase(configuration);
     const gate = { open: false, resume: () => {} };
     try {
       assert.notEqual(dispatcher, canceler);
@@ -2346,13 +2335,11 @@ test(
       };
       const dispatching = createArrivalStorage(
         dispatcher,
-        [],
         authority,
         registryFixture.offer,
       );
       const canceling = createArrivalStorage(
         canceler,
-        [],
         authority,
         (hostId, revision) =>
           registryFixture.seeded.placement(canceler).offer(hostId, revision),
@@ -2454,7 +2441,8 @@ test(
 );
 
 test("access projection prefers the active arrival and breaks identical milliseconds by operation id", async () => {
-  const { db, arrivals, claim, prepare, allocate, bind } = await fixture();
+  const { db, registryFixture, arrivals, claim, prepare, allocate, bind } =
+    await fixture();
   try {
     const prepared = await prepare();
     const version = await allocate(prepared.version);
@@ -2481,13 +2469,14 @@ test("access projection prefers the active arrival and breaks identical millisec
     for (const operationId of ["op-0", "op-2"]) {
       await query(
         db,
-        "INSERT INTO arrivals (operation_id, did, claim_operation_id, did_root, active, user_id, email, handle, pds_id, endpoint, source_plc_head, source_predecessor, source_facts, approved_rotation_keys, version, generation, created_at, updated_at, cancelled_at) VALUES (?, ?, 'earlier-claim', NULL, 0, ?, ?, ?, 'pds1', ?, ?, '{}', '{}', '[]', 1, 1, ?, ?, ?)",
+        "INSERT INTO arrivals (operation_id, did, claim_operation_id, did_root, active, user_id, email, handle, pds_id, pds_revision, endpoint, source_plc_head, source_predecessor, source_facts, approved_rotation_keys, version, generation, created_at, updated_at, cancelled_at) VALUES (?, ?, 'earlier-claim', NULL, 0, ?, ?, ?, 'pds1', ?, ?, ?, '{}', '{}', '[]', 1, 1, ?, ?, ?)",
         [
           operationId,
           did,
           "user-a",
           `${operationId}@example.test`,
           `${operationId}.entryway.test`,
+          registryFixture.revision,
           endpoint,
           head("a"),
           sameMillisecond,

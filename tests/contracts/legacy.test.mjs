@@ -33,7 +33,6 @@ async function fixture(t, { persistent = false } = {}) {
     : ":memory:";
   let db = await openRegistryDatabase(
     await registryDatabaseConfiguration(path),
-    "registry-bootstrap",
   );
   const { privateKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
   const hosts = [
@@ -123,7 +122,6 @@ async function fixture(t, { persistent = false } = {}) {
       await db.close();
       db = await openRegistryDatabase(
         await registryDatabaseConfiguration(path),
-        "registry-bootstrap",
       );
       placement = seeded.placement(db);
       Object.assign(accounts, registryAccountResources(placement));

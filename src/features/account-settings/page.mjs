@@ -214,10 +214,8 @@ export function mountAccountSettingsPage({
           csrf,
           accountContext,
           migrationState,
-          destinations: accounts?.placement
-            ? await accounts.placement.choices()
-            : config.pds,
-          registry: Boolean(accounts?.placement),
+          destinations: await accounts.placement.choices(),
+          registry: true,
           migrationRecovery:
             migrationState && migrationState.phase !== "complete"
               ? await migration.pendingRecovery(a.did)

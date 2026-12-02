@@ -82,7 +82,7 @@ export function createAuthenticatedArrival({
   authorizeDestinationAttempt?: (
     saved: ArrivalRecord,
   ) => Parameters<OperationOwnership["dispatch"]>[0]["authorizeAttempt"];
-  placement?: {
+  placement: {
     reserve(
       owner: OperationClaim,
       purpose: string,
@@ -137,21 +137,6 @@ export function createAuthenticatedArrival({
   ) => Promise<unknown>;
 }) {
   const reserveOffer = async (owner: OperationClaim, saved: ArrivalRecord) => {
-    if (saved.pdsRevision === undefined) {
-      if (placement)
-        throw new DomainError(
-          "OperationRecoveryRequired",
-          409,
-          "The saved destination revision requires reconciliation",
-        );
-      return;
-    }
-    if (!placement)
-      throw new DomainError(
-        "PdsLifecycleIneligible",
-        409,
-        "The saved destination is unavailable",
-      );
     try {
       const reservation = await placement.reserve(
         owner,
@@ -285,15 +270,10 @@ export function createAuthenticatedArrival({
         );
       await checkStagedReadiness(saved);
     }
-    const registryReservation =
-      !saved.staged && saved.pdsRevision !== undefined
-        ? await placement?.read(owner)
-        : undefined;
-    if (
-      !saved.staged &&
-      saved.pdsRevision !== undefined &&
-      !registryReservation
-    )
+    const registryReservation = saved.staged
+      ? undefined
+      : await placement.read(owner);
+    if (!saved.staged && !registryReservation)
       throw new DomainError(
         "OperationRecoveryRequired",
         409,
@@ -312,7 +292,7 @@ export function createAuthenticatedArrival({
         ...(validateDestination
           ? { beforeFirst: () => validateDestination(saved) }
           : {}),
-        ...(placement && registryReservation
+        ...(registryReservation
           ? {
               authorizeFirst: (
                 claim: OperationClaim,

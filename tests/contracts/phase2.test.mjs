@@ -527,44 +527,36 @@ integration(
     assert.equal(typeof status.repoCommit, "string");
     const key = await call("server.reserveSigningKey", { pdsId: "pds2" });
     assert.ok(key.signingKey.startsWith("did:key:"));
-    const registry = process.env.AUTHORITY_MODE === "registry-bootstrap";
     const rejected = await call(
       "server.reserveSigningKey",
       { pdsId: "untrusted" },
       undefined,
-      { status: registry ? 409 : 400 },
+      { status: 409 },
     );
-    assert.equal(
-      rejected.error,
-      registry ? "AccountUnavailable" : "InvalidPds",
-    );
+    assert.equal(rejected.error, "AccountUnavailable");
   },
 );
 integration(
   "admin mail/password/email operations authenticate and respect the selected PDS boundary",
   async () => {
-    const registry = process.env.AUTHORITY_MODE === "registry-bootstrap";
     const deniedPassword = await call(
       "admin.updateAccountPassword",
       { did: adminAccount.did, password },
       admin(config.pds[0]),
-      { status: registry ? 401 : 403 },
+      { status: 401 },
     );
-    assert.equal(deniedPassword.error, registry ? "AuthRequired" : "Forbidden");
-    if (registry) {
-      const deniedForwardedPassword = await call(
-        "admin.updateAccountPassword",
-        { did: adminAccount.did, password: `${password}-admin` },
-        admin(adminAccount.pds),
-        { origin: adminAccount.pds.url, status: 401 },
-      );
-      assert.equal(deniedForwardedPassword.error, "AuthRequired");
-    }
+    assert.equal(deniedPassword.error, "AuthRequired");
+    const deniedForwardedPassword = await call(
+      "admin.updateAccountPassword",
+      { did: adminAccount.did, password: `${password}-admin` },
+      admin(adminAccount.pds),
+      { origin: adminAccount.pds.url, status: 401 },
+    );
+    assert.equal(deniedForwardedPassword.error, "AuthRequired");
     await call(
       "admin.updateAccountPassword",
       { did: adminAccount.did, password: `${password}-admin` },
-      registry ? admin() : admin(adminAccount.pds),
-      registry ? {} : { origin: adminAccount.pds.url },
+      admin(),
     );
     const session = await call("server.createSession", {
       identifier: adminAccount.handle,
@@ -581,9 +573,9 @@ integration(
         content: "A denied local mail delivery test",
       },
       admin(config.pds[0]),
-      { status: registry ? 401 : 403 },
+      { status: 401 },
     );
-    assert.equal(deniedMail.error, registry ? "AuthRequired" : "Forbidden");
+    assert.equal(deniedMail.error, "AuthRequired");
     await assert.rejects(
       waitForMailpitSubject({
         recipient: adminAccount.email,
@@ -612,20 +604,17 @@ integration(
     });
     assert.equal(message.Text.includes("A local mail delivery test"), true);
     const newEmail = `api-${unique}-admin-new@example.com`;
-    if (registry) {
-      const deniedForwardedEmail = await call(
-        "admin.updateAccountEmail",
-        { account: adminAccount.did, email: newEmail },
-        admin(adminAccount.pds),
-        { origin: adminAccount.pds.url, status: 401 },
-      );
-      assert.equal(deniedForwardedEmail.error, "AuthRequired");
-    }
+    const deniedForwardedEmail = await call(
+      "admin.updateAccountEmail",
+      { account: adminAccount.did, email: newEmail },
+      admin(adminAccount.pds),
+      { origin: adminAccount.pds.url, status: 401 },
+    );
+    assert.equal(deniedForwardedEmail.error, "AuthRequired");
     await call(
       "admin.updateAccountEmail",
       { account: adminAccount.did, email: newEmail },
-      registry ? admin() : admin(adminAccount.pds),
-      registry ? {} : { origin: adminAccount.pds.url },
+      admin(),
     );
     const row = JSON.parse(
       db.prepare("SELECT data FROM accounts WHERE did=?").get(adminAccount.did)

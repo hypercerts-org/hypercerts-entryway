@@ -2,7 +2,7 @@ import {
   restoreRegistryWorkerContext,
   placementClaimVerifier,
 } from "./registry-fixture.mjs";
-import { xrpc } from "../../dist/src/pds/client.mjs";
+import { xrpc } from "./plain-xrpc.mjs";
 import { rejectedPlcSubmission } from "../../dist/src/pds/xrpc-response.js";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
 import {
@@ -42,10 +42,7 @@ process.on("message", async ({ id, command, args }) => {
     let result;
     switch (command) {
       case "open":
-        db = await openDatabase(
-          args.configuration,
-          args.registry ? "registry-bootstrap" : "static",
-        );
+        db = await openDatabase(args.configuration);
         ownership = createOperationOwnershipStore(db);
         mail = createMailOutbox(db);
         result = {
@@ -392,7 +389,6 @@ process.on("message", async ({ id, command, args }) => {
         const coordinator = createOperationOwnership({ store: ownership });
         const storage = createAccountStorage(
           db,
-          [],
           placementClaimVerifier(seeded.placement, coordinator),
         );
         accounts = {

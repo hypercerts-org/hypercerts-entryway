@@ -16,11 +16,8 @@ async function fixture(t) {
   const config = await testDatabaseConfiguration(
     join(directory, "authority.sqlite"),
   );
-  const db = await openDatabase(config, "registry-bootstrap");
-  const peer =
-    db.backend === "postgresql"
-      ? await openDatabase(config, "registry-bootstrap")
-      : db;
+  const db = await openDatabase(config);
+  const peer = db.backend === "postgresql" ? await openDatabase(config) : db;
   t.after(async () => {
     if (peer !== db) await peer.close();
     await db.close();

@@ -25,7 +25,7 @@ test(
   { skip: process.env.CONTRACT_DATABASE_BACKEND !== "postgresql" },
   async (t) => {
     const config = await testDatabaseConfiguration(),
-      db = await openDatabase(config, "registry-bootstrap");
+      db = await openDatabase(config);
     t.after(() => db.close());
     const pds = [
       {
@@ -41,7 +41,6 @@ test(
     });
     const storage = createAccountStorage(
       db,
-      [],
       placementClaimVerifier(placement, ownership),
     );
     const registry = registryWorkerContext(seeded);
@@ -54,8 +53,8 @@ test(
       pdsUrl: pds[0].url,
     };
     await insertPlacedAccount({ db, placement, ownership, storage }, account);
-    const first = await ownershipProcess(t, config, { registry: true }),
-      second = await ownershipProcess(t, config, { registry: true });
+    const first = await ownershipProcess(t, config),
+      second = await ownershipProcess(t, config);
     assert.notEqual(first.identity.processId, second.identity.processId);
     assert.notEqual(first.identity.backendId, second.identity.backendId);
     t.diagnostic(

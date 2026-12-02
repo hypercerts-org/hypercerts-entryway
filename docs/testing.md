@@ -30,13 +30,12 @@ then removes its temporary checkout. It does not change host DNS/trust or stop
 other projects. Failed state is retained when explicitly requested, or when scoped cleanup itself
 fails so the remaining project can be inspected.
 
-While static mode is being removed, `ENTRYWAY_SANDBOX_AUTHORITY=registry` runs a
-sandbox on a bootstrapped registry. `./tests/local.sh up` then ends with
-`registry-enroll`: it stages, checks, attests and associates both sandbox PDSs
-through `scripts/pds-registry.mjs`, activates the registry and enables both
-hosts before returning. Start no journey before it. Every live CI job
-(`integration`, `incoming`, `database (<domain>)` and `profiles (<profile>)`)
-sets it; local runs keep the static default until static mode is removed.
+Every sandbox bootstraps and enrolls a registry before any journey.
+`./tests/local.sh up` ends with `registry-enroll`: it stages, checks, attests and
+associates both sandbox PDSs through `scripts/pds-registry.mjs`, activates the
+registry and enables both hosts before returning. Start no journey before it.
+Every live CI job (`integration`, `incoming`, `database (<domain>)` and
+`profiles (<profile>)`) and every local run uses it; there is no selector.
 Harness code that opens the live authority database goes through
 `tests/support/sandbox-registry.mjs`. The
 sandbox stack sets `ENTRYWAY_TEST_CLIENT=1` so the registry-serving Entryway
@@ -571,9 +570,8 @@ The journey command always removes the `pds-moover` container. Group cleanup and
 when any container of that project survives; `down` keeps volumes.
 
 Contributors qualifying the dormant incoming-arrival composition run
-`./tests/local.sh incoming-arrival-live` after `up`. It needs a registry sandbox: on
-the static default the private enrollment fails, so run it after `up` on a sandbox
-started with `ENTRYWAY_SANDBOX_AUTHORITY=registry`. This creates fresh stock
+`./tests/local.sh incoming-arrival-live` after `up`, which has already enrolled the
+sandbox hosts. This creates fresh stock
 source accounts with different source and destination handles, obtains source
 service credentials and Mailpit-confirmed PLC signatures through public APIs,
 and calls the internal preparation/admission/provisioning composition. Destination
@@ -643,8 +641,8 @@ Future onboarding acceptance must reject effective association before the PDS
 applies the supplied configuration and passes live DID, issuer and authenticated
 callback checks. Incorrect or missing settings must leave it unassociated and
 ineligible for placement. Existing-PDS conversion must honor that order while
-preserving the approved account and custody rules. Current static-host harnesses
-do not establish a supported operator onboarding tool or conversion procedure.
+preserving the approved account and custody rules. Current harnesses
+enroll the sandbox hosts through the registry commands but do not establish a supported operator onboarding tool or conversion procedure.
 
 Distinguish loss of one replica from loss of the whole shared authority. Record
 which login, refresh, signup and delegated operations fail, which already-issued

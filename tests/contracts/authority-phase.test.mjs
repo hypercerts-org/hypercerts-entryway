@@ -7,47 +7,35 @@ import { join } from "node:path";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 
-test("fresh authority mode serializes competing startups and refuses mode changes", async (t) => {
-  const directory = mkdtempSync(join(tmpdir(), "entryway-mode-"));
+test("concurrent first startups share one bootstrap phase", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "entryway-phase-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const config = await testDatabaseConfiguration(
     join(directory, "authority.sqlite"),
   );
-  const attempts = await Promise.allSettled([
-    openDatabase(config, "static"),
-    openDatabase(config, "registry-bootstrap"),
+  const [first, second] = await Promise.all([
+    openDatabase(config),
+    openDatabase(config),
   ]);
-  assert.equal(
-    attempts.filter((result) => result.status === "fulfilled").length,
-    1,
+  const rows = await first.read("authority_phase");
+  assert.deepEqual(
+    rows.map(({ id, phase, generation }) => ({ id, phase, generation })),
+    [{ id: 1, phase: "bootstrap", generation: 1 }],
   );
-  const winner = attempts.findIndex((result) => result.status === "fulfilled");
-  const mode = winner === 0 ? "static" : "registry-bootstrap";
-  const other = winner === 0 ? "registry-bootstrap" : "static";
-  const db = attempts[winner].value;
-  const matching = await openDatabase(config, mode);
-  await assert.rejects(openDatabase(config, other), /authority mode/);
-  await matching.close();
-  await db.close();
-  const reopened = await openDatabase(config, mode);
-  await reopened.close();
-  await assert.rejects(openDatabase(config, other), /authority mode/);
+  await first.close();
+  await second.close();
 });
 
-test("an existing authority without its mode marker fails closed", async (t) => {
-  const directory = mkdtempSync(join(tmpdir(), "entryway-mode-missing-"));
+test("an unknown authority phase fails closed", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "entryway-phase-invalid-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const config = await testDatabaseConfiguration(
     join(directory, "authority.sqlite"),
   );
-  const db = await openDatabase(config, "registry-bootstrap");
-  await db.execute(sql`DELETE FROM authority_mode`, "run");
+  const db = await openDatabase(config);
+  await db.execute(sql`UPDATE authority_phase SET phase = 'unknown'`, "run");
   await db.close();
-  await assert.rejects(
-    openDatabase(config, "registry-bootstrap"),
-    /authority mode/,
-  );
-  await assert.rejects(openDatabase(config, "static"), /authority mode/);
+  await assert.rejects(openDatabase(config), /authority phase/);
 });
 
 test("a registry authority without its phase marker fails closed", async (t) => {
@@ -56,13 +44,10 @@ test("a registry authority without its phase marker fails closed", async (t) => 
   const config = await testDatabaseConfiguration(
     join(directory, "authority.sqlite"),
   );
-  const db = await openDatabase(config, "registry-bootstrap");
+  const db = await openDatabase(config);
   await db.execute(sql`DELETE FROM authority_phase`, "run");
   await db.close();
-  await assert.rejects(
-    openDatabase(config, "registry-bootstrap"),
-    /authority phase/,
-  );
+  await assert.rejects(openDatabase(config), /authority phase/);
 });
 
 test("bootstrap probe is bounded, reads through a writer and rejects a stale phase", async (t) => {
@@ -71,8 +56,8 @@ test("bootstrap probe is bounded, reads through a writer and rejects a stale pha
   const config = await testDatabaseConfiguration(
     join(directory, "authority.sqlite"),
   );
-  const db = await openDatabase(config, "registry-bootstrap");
-  const peer = await openDatabase(config, "registry-bootstrap");
+  const db = await openDatabase(config);
+  const peer = await openDatabase(config);
   t.after(async () => {
     await peer.close();
     await db.close();

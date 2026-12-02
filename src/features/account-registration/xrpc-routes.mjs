@@ -46,7 +46,6 @@ async function verifiedRegistrationOwner({
 
 export function mountAccountRegistrationXrpc({
   app,
-  config,
   accounts,
   oauth,
   legacy,
@@ -164,9 +163,7 @@ export function mountAccountRegistrationXrpc({
     const pdsId =
       requestedPdsId ??
       savedRegistration?.pdsId ??
-      (accounts.selectRegistrationPds
-        ? await accounts.selectRegistrationPds()
-        : config.pds[0]?.id);
+      (await accounts.selectRegistrationPds());
     if (!pdsId)
       throw new HttpError(
         409,

@@ -54,10 +54,7 @@ function fixture(t) {
 // Registry setup precedes every product row. Reopened/restored databases keep
 // the existing authority; read-only storage does not need decrypted credentials.
 async function openRegistryDatabase(path) {
-  return openDatabase(
-    await testDatabaseConfiguration(path),
-    "registry-bootstrap",
-  );
+  return openDatabase(await testDatabaseConfiguration(path));
 }
 async function registryStorage(db) {
   const seeded = await seedRegistry(db, pds);
@@ -68,7 +65,6 @@ async function registryStorage(db) {
   });
   const storage = createAccountStorage(
     db,
-    pds,
     placementClaimVerifier(placement, ownership),
   );
   const ports = { db, placement, ownership };
@@ -183,10 +179,28 @@ test("registry account storage rejects absent placement authority and mismatched
   });
   const storage = createAccountStorage(
     db,
-    pds,
     placementClaimVerifier(placement, ownership),
   );
   alice.pdsRevision = (await placement.offer(pds[0].id)).revision;
+  await verifiedUser(db, "owner", alice.email);
+  const now = Date.now();
+  await browserSession(db, "session", "owner", now, now + 600_000);
+  for (const targetPdsRevision of [undefined, 0, alice.pdsRevision + 1]) {
+    await assert.rejects(
+      storage.reserveExternalMigration({
+        workflowId: "unadmitted-target",
+        did: alice.did,
+        handle: alice.handle,
+        userId: "owner",
+        sessionId: "session",
+        targetPdsId: alice.pdsId,
+        targetPdsUrl: alice.pdsUrl,
+        targetPdsRevision,
+      }),
+      { code: "InvalidAccount" },
+    );
+  }
+  assert.deepEqual(await db.read("migration_reservations"), []);
   await assert.rejects(storage.insertAccount(alice), {
     code: "InvalidAccount",
   });
@@ -235,7 +249,7 @@ test("reopening the database preserves account ownership, claims and stored date
   }
   const db = await openRegistryDatabase(path);
   try {
-    const storage = createAccountStorage(db, [], async () => false);
+    const storage = createAccountStorage(db, async () => false);
     assert.deepEqual(await storage.getByDid(alice.did), alice);
     assert.equal(
       (await storage.getVerifiedBinding(alice.did))?.userId,

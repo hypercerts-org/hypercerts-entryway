@@ -18,10 +18,7 @@ import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/m
 import { createProtocolOperations } from "../../dist/src/compose-protocol-operations.mjs";
 
 async function fixture(t, plcMail) {
-  const db = await openRegistryDatabase(
-    await registryDatabaseConfiguration(),
-    "registry-bootstrap",
-  );
+  const db = await openRegistryDatabase(await registryDatabaseConfiguration());
   t.after(async () => await db.close());
   const { privateKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
   const rotation = await Secp256k1Keypair.create({ exportable: true });

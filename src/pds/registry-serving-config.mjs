@@ -10,8 +10,7 @@ export async function validateRegistryServingConfiguration(
   keyring,
   verifier,
 ) {
-  if (!keyring || !verifier || !Array.isArray(config.pds) || config.pds.length)
-    throw new Error("RegistryServingUnavailable");
+  if (!keyring || !verifier) throw new Error("RegistryServingUnavailable");
   try {
     const privateKey = config.jwtJwk;
     if (

@@ -1,11 +1,7 @@
 import { fork } from "node:child_process";
 import { once } from "node:events";
 import assert from "node:assert/strict";
-export async function ownershipProcess(
-  t,
-  configuration,
-  { registry = false } = {},
-) {
+export async function ownershipProcess(t, configuration) {
   const child = fork(new URL("./ownership-worker.mjs", import.meta.url), [], {
     stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
@@ -80,7 +76,7 @@ export async function ownershipProcess(
       "worker must not print database or transport state",
     );
   });
-  const identity = await command("open", { configuration, registry });
+  const identity = await command("open", { configuration });
   return {
     command,
     identity,

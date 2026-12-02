@@ -11,7 +11,7 @@ import {
   registrationInputSchema,
   type RegistrationInput,
 } from "../../accounts/input-schema.js";
-import { xrpc, registryXrpc } from "../../pds/client.mjs";
+import { registryXrpc } from "../../pds/client.mjs";
 import {
   authorizeRegistryAttempt,
   authorizeRegistryTarget,
@@ -62,12 +62,17 @@ function sameIdentity(
 ): boolean {
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 }
+interface PlacedPds {
+  id: string;
+  url: string;
+  internalUrl: string;
+  stagedIncomingMigration?: boolean;
+}
 interface Context {
   db: AuthorityDatabase;
   custody: CustodyInventoryTransactor;
   config: {
     plcRecoveryKeyDid: string;
-    pds: { id: string; url: string; internalUrl: string }[];
   };
   plcSigner: Secp256k1MigrationPlcSigner;
   plcClient: plc.Client;
@@ -85,9 +90,9 @@ interface Context {
     registrationIdentity?: RegistrationIdentity;
   }): Promise<void>;
   ownership: ReturnType<typeof createOperationOwnership>;
-  registryVerifier?: Parameters<typeof registryPdsFetch>[2];
+  registryVerifier: Parameters<typeof registryPdsFetch>[2];
   registryTransport?: typeof registryPdsFetch;
-  placement?: {
+  placement: {
     select(): Promise<string | undefined>;
     resolveAuthenticated(
       hostId: string,
@@ -383,13 +388,12 @@ export function createRegistration({
       inviteCode,
       registrationIdentity,
     }: ProvisionInput,
-    pds: Context["config"]["pds"][number],
+    pds: PlacedPds,
   ): Promise<AccountRow> => {
     let reservation:
-      | Awaited<ReturnType<NonNullable<Context["placement"]>["reserve"]>>
+      | Awaited<ReturnType<Context["placement"]["reserve"]>>
       | undefined;
     const reserve = async () => {
-      if (!placement) return;
       reservation = await placement.reserve(
         ownership.currentClaim!,
         "registration",
@@ -505,66 +509,51 @@ export function createRegistration({
         "RequiredSignerUnavailable",
         "The selected genesis signer is unavailable",
       );
-    if (placement && reservation)
-      await authorizeRegistryTarget(placement, registryVerifier, {
-        ...pds,
-        revision: reservation.revision,
-      });
+    const placed = reservation!;
+    await authorizeRegistryTarget(placement, registryVerifier, {
+      ...pds,
+      revision: placed.revision,
+    });
     const reserved = await ownership.dispatch<unknown>(
       {
         step: "reserve-signing-key",
         target: pds.url,
         method: "com.atproto.server.reserveSigningKey",
         intent: {},
-        ...(placement && reservation
-          ? {
-              authorizeAttempt: authorizeRegistryAttempt(
-                db,
-                placement,
-                registryVerifier,
-                { ...pds, revision: reservation.revision },
-              ),
-            }
-          : {}),
-        ...(placement && reservation
-          ? {
-              authorizeFirst: (
-                claim: OperationClaim,
-                descriptor: ExternalAttemptInput,
-              ) =>
-                db.transact(async () => {
-                  const outcome = await placement.beginFirstDispatch(
-                    claim,
-                    reservation!.id,
-                    descriptor,
-                  );
-                  if (outcome.kind === "dispatched")
-                    await provisionPolicy?.reserve(inviteCode, email);
-                  return outcome;
-                }),
-            }
-          : {}),
+        authorizeAttempt: authorizeRegistryAttempt(
+          db,
+          placement,
+          registryVerifier,
+          { ...pds, revision: placed.revision },
+        ),
+        authorizeFirst: (
+          claim: OperationClaim,
+          descriptor: ExternalAttemptInput,
+        ) =>
+          db.transact(async () => {
+            const outcome = await placement.beginFirstDispatch(
+              claim,
+              placed.id,
+              descriptor,
+            );
+            if (outcome.kind === "dispatched")
+              await provisionPolicy?.reserve(inviteCode, email);
+            return outcome;
+          }),
       },
       {
         send: async () => {
-          if (placement && reservation) {
-            await authorizeRegistryTarget(placement, registryVerifier, {
-              ...pds,
-              revision: reservation.revision,
-            });
-            return registryXrpc(
-              pds.internalUrl,
-              "com.atproto.server.reserveSigningKey",
-              {},
-              undefined,
-              registryVerifier,
-              registryTransport,
-            );
-          }
-          return xrpc(
+          await authorizeRegistryTarget(placement, registryVerifier, {
+            ...pds,
+            revision: placed.revision,
+          });
+          return registryXrpc(
             pds.internalUrl,
             "com.atproto.server.reserveSigningKey",
             {},
+            undefined,
+            registryVerifier,
+            registryTransport,
           );
         },
         ...signingKeyResult,
@@ -578,13 +567,7 @@ export function createRegistration({
       signingKey,
       rotationKeys: savedIntent.rotationKeys,
       handle,
-      pds: placement
-        ? registryPlcEndpoint(
-            pds.url,
-            "stagedIncomingMigration" in pds &&
-              pds.stagedIncomingMigration === true,
-          )
-        : pds.url,
+      pds: registryPlcEndpoint(pds.url, pds.stagedIncomingMigration === true),
     });
     const createdAt = new Date().toISOString();
     const row: AccountRow = {
@@ -593,7 +576,7 @@ export function createRegistration({
       handle,
       pdsId,
       pdsUrl: pds.url,
-      ...(reservation ? { pdsRevision: reservation.revision } : {}),
+      pdsRevision: placed.revision,
       status: "provisioning",
       op,
       createdAt,
@@ -607,21 +590,19 @@ export function createRegistration({
       await db.transact(async () => {
         await storage.insertAccount(row!);
         await ownership.bindResource(row!.did);
-        if (reservation) {
-          // Preserve the original public signed genesis and exact placement for
-          // later host-reference proofs. Never overwrite existing evidence.
-          if (await db.get("registration:host-references", row!.did))
-            throw new Error("RegistrationReferenceConflict");
-          await db.set("registration:host-references", row!.did, {
-            operationId,
-            did: row!.did,
-            hostId: reservation.host_id,
-            revision: reservation.revision,
-            publicTarget: reservation.public_target,
-            internalTarget: reservation.target,
-            signedGenesis: op,
-          });
-        }
+        // Preserve the original public signed genesis and exact placement for
+        // later host-reference proofs. Never overwrite existing evidence.
+        if (await db.get("registration:host-references", row!.did))
+          throw new Error("RegistrationReferenceConflict");
+        await db.set("registration:host-references", row!.did, {
+          operationId,
+          did: row!.did,
+          hostId: placed.host_id,
+          revision: placed.revision,
+          publicTarget: placed.public_target,
+          internalTarget: placed.target,
+          signedGenesis: op,
+        });
         // Persist genesis and its authorization history before dispatch so a
         // retry keeps the same DID and signed operation.
         await custody.recordSigned({
@@ -746,14 +727,10 @@ export function createRegistration({
     if (row && row.status !== "provisioning")
       throw new HttpError(409, "AccountUnavailable", "Account is unavailable");
     await validateHandle(handle, row?.did);
-    let saved = placement
-      ? await placement.read(ownership.currentClaim!)
-      : undefined;
-    const pds = placement
-      ? await placement.resolve(pdsId, saved?.revision)
-      : config.pds.find((p) => p.id === pdsId);
+    let saved = await placement.read(ownership.currentClaim!);
+    const pds = await placement.resolve(pdsId, saved?.revision);
     if (!pds) throw new HttpError(400, "InvalidPds", "Unknown PDS");
-    if (row && placement) {
+    if (row) {
       if (
         !saved ||
         saved.host_id !== pdsId ||
@@ -766,7 +743,6 @@ export function createRegistration({
           "The saved PDS configuration is unavailable",
         );
     }
-    if (!placement) await provisionPolicy?.reserve(inviteCode, email);
     row ??= await allocateIdentity(
       {
         email,
@@ -779,14 +755,14 @@ export function createRegistration({
       },
       pds,
     );
-    if (placement && !saved)
-      saved = await placement.read(ownership.currentClaim!);
-    if (placement && !saved)
+    if (!saved) saved = await placement.read(ownership.currentClaim!);
+    if (!saved)
       throw new HttpError(
         409,
         "OperationRecoveryRequired",
         "The saved data server is unavailable",
       );
+    const savedHost = saved;
     const operation = {
       id: `create:${row.did}`,
       kind: "create",
@@ -802,39 +778,28 @@ export function createRegistration({
         target: pds.url,
         method: "com.atproto.server.createAccount",
         intent: { did: row.did, handle, plcOp: row.op },
-        ...(placement && saved
-          ? {
-              authorizeAttempt: authorizeRegistryAttempt(
-                db,
-                placement,
-                registryVerifier,
-                { ...pds, revision: saved.revision },
-              ),
-            }
-          : {}),
+        authorizeAttempt: authorizeRegistryAttempt(
+          db,
+          placement,
+          registryVerifier,
+          { ...pds, revision: savedHost.revision },
+        ),
       },
       {
         ...noExternalResult,
         send: async () => {
           const body = { did: row.did, handle, plcOp: row.op };
-          if (placement && saved) {
-            await authorizeRegistryTarget(placement, registryVerifier, {
-              ...pds,
-              revision: saved.revision,
-            });
-            return registryXrpc(
-              pds.internalUrl,
-              "com.atproto.server.createAccount",
-              body,
-              undefined,
-              registryVerifier,
-              registryTransport,
-            );
-          }
-          return xrpc(
+          await authorizeRegistryTarget(placement, registryVerifier, {
+            ...pds,
+            revision: savedHost.revision,
+          });
+          return registryXrpc(
             pds.internalUrl,
             "com.atproto.server.createAccount",
             body,
+            undefined,
+            registryVerifier,
+            registryTransport,
           );
         },
         observe: async () => {
@@ -842,19 +807,16 @@ export function createRegistration({
             `/xrpc/com.atproto.repo.describeRepo?repo=${encodeURIComponent(row.did)}`,
             pds.internalUrl,
           );
-          if (placement && saved)
-            await authorizeRegistryTarget(placement, registryVerifier, {
-              ...pds,
-              revision: saved.revision,
-            });
-          const probe = placement
-            ? await (registryTransport ?? registryPdsFetch)(
-                probeUrl,
-                { signal: AbortSignal.timeout(5000) },
-                registryVerifier,
-                1_000_000,
-              )
-            : await fetch(probeUrl, { signal: AbortSignal.timeout(5000) });
+          await authorizeRegistryTarget(placement, registryVerifier, {
+            ...pds,
+            revision: savedHost.revision,
+          });
+          const probe = await (registryTransport ?? registryPdsFetch)(
+            probeUrl,
+            { signal: AbortSignal.timeout(5000) },
+            registryVerifier,
+            1_000_000,
+          );
           const data = await probe.json().catch(() => ({}));
           let head;
           try {

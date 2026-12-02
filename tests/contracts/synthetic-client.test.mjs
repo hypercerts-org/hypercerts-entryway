@@ -38,10 +38,7 @@ async function fixture(t) {
     await db?.close();
   }
   async function open() {
-    db = await openDatabase(
-      await testDatabaseConfiguration(path),
-      "registry-bootstrap",
-    );
+    db = await openDatabase(await testDatabaseConfiguration(path));
     const app = express();
     seeded ??= await seedRegistry(db, [
       {
@@ -324,16 +321,10 @@ test("client routes persist flow, callback, write and logout with controlled pro
 test("simultaneous cold client instances share the committed public signing keys", async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "client-cold-start-"));
   const path = join(directory, "authority.sqlite");
-  const firstDb = await openDatabase(
-    await testDatabaseConfiguration(path),
-    "registry-bootstrap",
-  );
+  const firstDb = await openDatabase(await testDatabaseConfiguration(path));
   const secondDb =
     process.env.CONTRACT_DATABASE_BACKEND === "postgresql"
-      ? await openDatabase(
-          await testDatabaseConfiguration(path),
-          "registry-bootstrap",
-        )
+      ? await openDatabase(await testDatabaseConfiguration(path))
       : firstDb;
   t.after(async () => {
     await firstDb.close();

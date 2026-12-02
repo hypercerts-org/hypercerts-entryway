@@ -36,7 +36,6 @@ services:
       SERVICE_CONFIG_PATH: /config/config.json
       SERVICE_HANDLE_DOMAINS: .entryway.atmosbox.test
       OAUTH_CLIENT_URL: https://client.entryway.example.com
-      ENTRYWAY_SANDBOX_AUTHORITY: ${ENTRYWAY_SANDBOX_AUTHORITY:-static}
       ENTRYWAY_LATE_CUTOVER: ${ENTRYWAY_LATE_CUTOVER:-0}
       SOURCE_FIXTURE_PUBLIC_DIR: /run/fixture-public
       SOURCE_FIXTURE_TOKEN_DIR: /run/secrets
@@ -59,9 +58,6 @@ services:
       - source-fixture-token:/run/secrets:ro
     environment:
       <<: *runtime-env
-      # Transitional: the registry toggle runs the bootstrapped registry
-      # authority; static remains until the registry-only commit.
-      AUTHORITY_MODE: ${ENTRYWAY_SANDBOX_AUTHORITY:+registry-bootstrap}
       MAIL_SMTP_HOST: mail-capture
       MAIL_SMTP_PORT: "2525"
       BROWSER_CLIENT_METADATA_URL: https://browser.atmosbox.internal/oauth-client-metadata.json
@@ -188,9 +184,6 @@ services:
     command: node tests/support/run-contracts.mjs
     environment:
       <<: *runtime-env
-      # Transitional: the mode the sandbox Entryway records, so harness code
-      # opens its authority database the same way (tests/support/sandbox-registry.mjs).
-      AUTHORITY_MODE: ${ENTRYWAY_SANDBOX_AUTHORITY:+registry-bootstrap}
       MAILPIT_URL: https://mailpit.atmosbox.test
     volumes:
       - entryway-config:/config:ro
@@ -215,8 +208,6 @@ services:
     working_dir: /app
     environment:
       <<: *runtime-env
-      # Transitional; see the test service.
-      AUTHORITY_MODE: ${ENTRYWAY_SANDBOX_AUTHORITY:+registry-bootstrap}
       CI: "1"
       MAILPIT_URL: https://mailpit.atmosbox.test
     volumes:

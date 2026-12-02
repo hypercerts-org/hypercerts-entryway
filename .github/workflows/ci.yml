@@ -63,9 +63,6 @@ jobs:
       SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-integration-${{ github.run_id }}-${{ github.run_attempt }}
       ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-integration-${{ github.run_id }}-${{ github.run_attempt }}/reports
       CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-integration-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
-      # Transitional: `up` enrolls and enables both sandbox hosts in a
-      # bootstrapped registry before any journey (removed with static mode).
-      ENTRYWAY_SANDBOX_AUTHORITY: registry
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -204,9 +201,6 @@ jobs:
       SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-incoming-${{ github.run_id }}-${{ github.run_attempt }}
       ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-incoming-${{ github.run_id }}-${{ github.run_attempt }}/reports
       CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-incoming-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
-      # Transitional: `up` enrolls and enables both sandbox hosts in a
-      # bootstrapped registry before any journey (removed with static mode).
-      ENTRYWAY_SANDBOX_AUTHORITY: registry
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -273,9 +267,6 @@ jobs:
       SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-databases-${{ matrix.domain }}-${{ github.run_id }}-${{ github.run_attempt }}
       ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-databases-${{ matrix.domain }}-${{ github.run_id }}-${{ github.run_attempt }}/reports
       CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-databases-${{ matrix.domain }}-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
-      # Transitional: `up` enrolls and enables both sandbox hosts in a
-      # bootstrapped registry before any journey (removed with static mode).
-      ENTRYWAY_SANDBOX_AUTHORITY: registry
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -359,9 +350,6 @@ jobs:
       SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-profile-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
       ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-profile-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}/reports
       CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-profile-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
-      # Transitional: the profile's `up` enrolls and enables both sandbox hosts
-      # in a bootstrapped registry before any journey (removed with static mode).
-      ENTRYWAY_SANDBOX_AUTHORITY: registry
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

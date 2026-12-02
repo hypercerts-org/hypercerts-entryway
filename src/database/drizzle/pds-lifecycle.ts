@@ -29,15 +29,6 @@ export function createPdsLifecycle(
   const hosts = db.tables.pds_hosts,
     policies = db.tables.pds_host_verifier_policies,
     commands = db.tables.pds_host_lifecycle_events;
-  async function requireMode() {
-    const modes = await db.read("authority_mode");
-    if (
-      modes.length !== 1 ||
-      modes[0]?.id !== 1 ||
-      modes[0].mode !== "registry-bootstrap"
-    )
-      throw new Error("PdsLifecycleModeConflict");
-  }
   async function trusted(row: StoredRow<"pds_hosts">): Promise<boolean> {
     if (
       row.association !== "associated" ||
@@ -96,7 +87,6 @@ export function createPdsLifecycle(
   return {
     async hasTrustedAssociation() {
       return db.transact(async () => {
-        await requireMode();
         for (const host of await db.read("pds_hosts")) {
           if (host.lifecycle !== "retired" && (await trusted(host)))
             return true;
@@ -129,7 +119,6 @@ export function createPdsLifecycle(
         expectedLifecycleVersion,
       ]);
       return db.transact(async () => {
-        await requireMode();
         const [prior] = await db.read("pds_host_lifecycle_events", {
           where: and(
             eq(commands.host_id, hostId),
@@ -213,7 +202,6 @@ export function createPdsLifecycle(
       )
         throw new Error("PdsLifecycleIneligible");
       return db.transact(async () => {
-        await requireMode();
         const rows = await db.read("pds_hosts", {
           orderBy: [asc(hosts.configured_order), asc(hosts.id)],
         });

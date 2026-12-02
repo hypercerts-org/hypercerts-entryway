@@ -37,7 +37,6 @@ async function application(t, authorityState) {
   });
   const hosts = [pds("pds1"), pds("pds2")];
   const config = {
-    authorityMode: "registry-bootstrap",
     issuer,
     serviceDid: "did:web:entryway.example.test",
     clientUrl: "https://client.example.test",
@@ -51,14 +50,10 @@ async function application(t, authorityState) {
     dpopSecret: randomBytes(32).toString("hex"),
     betterAuthSecret: randomBytes(32).toString("hex"),
     adminPassword: randomBytes(16).toString("hex"),
-    pds: [],
     mail: { host: "mail.invalid", port: 25 },
     pdsHealth: { intervalMs: 30000, timeoutMs: 3000 },
   };
-  const db = await openDatabase(
-    await testDatabaseConfiguration(),
-    "registry-bootstrap",
-  );
+  const db = await openDatabase(await testDatabaseConfiguration());
   t.after(() => db.close());
   const seeded = await seedRegistry(db, hosts, {
     trust: pdsPublicTrust(config),
@@ -251,7 +246,7 @@ test("through the real application, a genuine but untracked expired or revoked c
 
 test("application liveness survives an authority outage while readiness fails", async (t) => {
   const authorityState = { available: true };
-  const { call, config, db } = await application(t, authorityState);
+  const { call, db } = await application(t, authorityState);
   assert.equal((await call("/_readyz", { method: "GET" })).status, 200);
   authorityState.available = false;
   let reads = 0;
@@ -264,7 +259,6 @@ test("application liveness survives an authority outage while readiness fails", 
   assert.deepEqual(live.body, {
     status: "ok",
     role: "entryway",
-    pds: config.pds.map(({ id, url }) => ({ id, url })),
   });
   assert.equal(reads, 0);
   const ready = await call("/_readyz", { method: "GET" });

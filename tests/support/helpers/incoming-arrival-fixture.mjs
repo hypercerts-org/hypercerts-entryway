@@ -49,8 +49,7 @@ export async function fixture(
   const directory = mkdtempSync(join(tmpdir(), "arrival-preparation-"));
   const path = join(directory, "authority.sqlite");
   const targetEndpoint = options.targetEndpoint ?? endpoint;
-  const open = async () =>
-    openDatabase(await testDatabaseConfiguration(path), "registry-bootstrap");
+  const open = async () => openDatabase(await testDatabaseConfiguration(path));
   let db = await open();
   t.after(async () => {
     await db.close();
@@ -179,14 +178,13 @@ export async function fixture(
       keys: seeded.keyring,
       trust: seeded.trust,
     });
-  const storage = createAccountStorage(db, [], (row, state) =>
+  const storage = createAccountStorage(db, (row, state) =>
     placementClaimVerifier(placement, ownership)(row, state),
   );
   // The application's own arrival persistence, never a fixture copy.
   const arrivalStorage = () =>
     createIncomingArrivalStorage({
       db,
-      config: { pds: [] },
       accounts: { storage, placement },
     });
   const arrivals = arrivalStorage();
@@ -243,6 +241,19 @@ export async function fixture(
   });
   let publicationMode = "normal";
   let directoryFault = "";
+  // A stub placement has no seeded verifier. Composition requires one, so the
+  // stub supplies a verifier that fails loudly if a test reaches host checks.
+  const registryVerifier =
+    options.registryVerifier ??
+    seeded?.verifier ??
+    new Proxy(
+      {},
+      {
+        get: (_target, name) => () => {
+          throw new Error(`Unexpected registry verification: ${String(name)}`);
+        },
+      },
+    );
   let directoryReads = 0;
   let plcReads = 0;
   let credentialsIssued = 0;
@@ -251,7 +262,7 @@ export async function fixture(
     placement,
     resourceFor: (row) => registryAccountResources(placement).resourceFor(row),
     associatedPds: () => placement.associatedResources(),
-    registryVerifier: options.registryVerifier ?? seeded?.verifier,
+    registryVerifier: registryVerifier,
     ownership,
     storage,
     get: (value) => storage.getByDid(value),
@@ -489,7 +500,7 @@ export async function fixture(
     get placement() {
       return placement;
     },
-    registryVerifier: options.registryVerifier ?? seeded?.verifier,
+    registryVerifier: registryVerifier,
     arrivals,
     backendState,
     async reopen() {

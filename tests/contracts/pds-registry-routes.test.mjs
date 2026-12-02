@@ -23,13 +23,6 @@ test("global admin alone can stage and staged credentials grant no normal author
     jwtPublicHex: publicKey.getPublicKey("hex", "compressed"),
     plcRotationKeyDid: plcKey.did(),
     adminPassword: "global-fixture",
-    pds: [
-      {
-        id: "existing",
-        adminPassword: "host-fixture",
-        callbackToken: "static-callback-fixture",
-      },
-    ],
   };
   const keyring = parsePdsRegistryKeyring({
     activeKeyId: "key",
@@ -145,12 +138,7 @@ test("global admin alone can stage and staged credentials grant no normal author
     (await call("/admin/pds-registry/hosts", "host-fixture", request)).status,
     401,
   );
-  for (const password of [
-    "global-fixture",
-    "host-fixture",
-    "static-callback-fixture",
-    token,
-  ]) {
+  for (const password of ["global-fixture", token]) {
     const body = {
       ...request,
       credentials: { ...request.credentials, outboundPassword: password },
@@ -233,50 +221,6 @@ test("global admin alone can stage and staged credentials grant no normal author
     ).status,
     400,
   );
-});
-
-test("static mode without a keyring reports status and refuses staging", async (t) => {
-  const db = await openTestDatabase();
-  t.after(() => db.close());
-  const config = { adminPassword: "global-fixture", pds: [] };
-  const { admin } = await createProtocolRouting({
-    config,
-    db,
-    accounts: { get: async () => null },
-  });
-  const app = express();
-  app.use(express.json());
-  mountPdsRegistryRoutes({
-    app,
-    config,
-    registry: createPdsRegistry(db),
-    keyring: undefined,
-    keyStatus: () => pdsRegistryKeyStatus(db, undefined),
-    admin,
-  });
-  // eslint-disable-next-line no-unused-vars -- Express requires four error-handler arguments.
-  app.use((error, _req, res, _next) =>
-    res.status(error.status ?? 500).json({ error: error.error ?? "Internal" }),
-  );
-  const server = app.listen(0, "127.0.0.1");
-  await new Promise((resolve) => server.once("listening", resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-  const base = `http://127.0.0.1:${server.address().port}`;
-  const authorization = `Basic ${Buffer.from("admin:global-fixture").toString("base64")}`;
-  const status = await fetch(`${base}/admin/pds-registry/status`, {
-    headers: { authorization },
-  });
-  assert.deepEqual(await status.json(), {
-    configured: false,
-    ready: false,
-    missingCount: 0,
-  });
-  const rejected = await fetch(`${base}/admin/pds-registry/hosts`, {
-    method: "POST",
-    headers: { authorization, "content-type": "application/json" },
-    body: "{}",
-  });
-  assert.equal(rejected.status, 503);
 });
 
 test("check response returns the committed attempt despite a later status", async (t) => {

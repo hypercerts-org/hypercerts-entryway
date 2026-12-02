@@ -68,15 +68,11 @@ const preparationAuthority = {
 };
 
 async function fixture() {
-  const db = await openRegistryDatabase(
-    await registryDatabaseConfiguration(),
-    "registry-bootstrap",
-  );
+  const db = await openRegistryDatabase(await registryDatabaseConfiguration());
   const registryFixture = await createArrivalStorageFixture(db, hosts);
   const { accounts, storage } = registryFixture;
   const arrivals = createArrivalStorage(
     db,
-    [],
     {
       readAccount: (value) => accounts.getByDid(value),
       readBinding: (value) => accounts.getVerifiedBinding(value),
@@ -180,6 +176,7 @@ async function admissionFixture(required = true) {
   };
   const accounts = {
     ...registryAccountResources(f.registryFixture.placement),
+    registryVerifier: f.registryFixture.seeded.verifier,
     get: (value) => f.accounts.get(value),
     plcSigner: { publicKey: () => hotKey.did() },
   };

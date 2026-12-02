@@ -3,10 +3,7 @@ import { openDatabase } from "../../../dist/src/database/connection.js";
 import { testDatabaseConfiguration } from "../../../tests/support/database-fixture.mjs";
 
 async function registryFixture(t, id) {
-  const db = await openDatabase(
-    await testDatabaseConfiguration(),
-    "registry-bootstrap",
-  );
+  const db = await openDatabase(await testDatabaseConfiguration());
   t.after(() => db.close());
   const seeded = await seedRegistry(db, [
     { id, did: `did:web:${id}.test`, url: `https://${id}.test/` },
@@ -35,7 +32,7 @@ import { createSignupForm } from "../../../dist/src/features/account-registratio
 
 test("registry forms require an eligible choice and retain saved destination", async (t) => {
   const { db, placement, drain } = await registryFixture(t, "other");
-  const config = { pds: [], handleDomains: ["test"] };
+  const config = { handleDomains: ["test"] };
   const accounts = {
     placement,
     get: async () => null,
@@ -69,7 +66,7 @@ test("a host absent from the registry is refused migration proof", async (t) => 
   const { placement } = await registryFixture(t, "target");
   let issued = 0;
   const proof = createMigrationProof({
-    config: { pds: [] },
+    config: {},
     accounts: { placement },
     proofs: {
       principal: async () => ({ pdsId: "source", email: "x" }),
@@ -94,7 +91,7 @@ test("saved move continues after its target leaves the eligible list", async (t)
   const saved = { targetPdsId: "drained", phase: "pending" };
   let dispatched = 0;
   const actions = createMigrationActions({
-    config: { pds: [] },
+    config: {},
     accounts: { placement },
     console: { needed() {} },
     migration: {
@@ -138,32 +135,12 @@ test("saved move continues after its target leaves the eligible list", async (t)
   assert.match(html, /drained/);
 });
 
-test("static forms retain their default and completed move can be replayed", async () => {
-  const config = {
-    pds: [{ id: "host", url: "https://host.test" }],
-    handleDomains: ["test"],
-  };
-  const form = createSignupForm({
-    db: { list: async () => [] },
-    config,
-    accounts: { get: async () => null },
-  });
-  assert.doesNotMatch(await form({}, {}), /Choose a data server/);
-  const staticPanel = renderMigrationPanel({
-    servers: config.pds,
-    pdsId: "source",
-    csrf: "x",
-    did: "did:plc:test",
-    migrationState: null,
-    recoveryRequired: false,
-  }).body;
-  assert.match(staticPanel, /https:\/\/host.test/);
-  assert.doesNotMatch(staticPanel, /Choose a data server/);
+test("a completed move can be replayed", async () => {
   const { createMigrationActions } =
     await import("../../../dist/src/features/pds-migration/actions.mjs");
   let calls = 0;
   const actions = createMigrationActions({
-    config: { pds: [] },
+    config: {},
     accounts: { placement: { choices: async () => [] } },
     console: { needed() {} },
     migration: {

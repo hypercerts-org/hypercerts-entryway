@@ -58,10 +58,10 @@ export async function qualifyIncomingArrival(t, fault = "normal") {
   const unique = receipt?.unique ?? randomUUID().replaceAll("-", "");
   const state = `/app/artifacts/incoming-live-${unique}`;
   if (!resume) await mkdir(state, { mode: 0o700 });
-  const db = await openDatabase(
-    { backend: "sqlite", path: `${state}/authority.sqlite` },
-    "registry-bootstrap",
-  );
+  const db = await openDatabase({
+    backend: "sqlite",
+    path: `${state}/authority.sqlite`,
+  });
   t.after(() => db.close());
   // A reopened authority keeps its enrollment; the sandbox keyring decrypts it.
   const { placement, registryVerifier } = resume
@@ -79,7 +79,6 @@ export async function qualifyIncomingArrival(t, fault = "normal") {
   t.after(() => {
     globalThis.fetch = originalFetch;
   });
-  const productConfig = { ...config, pds: [] };
   const mail = createMailFeature({
     outbox: createMailOutbox(db),
     transport: createSmtpMailTransport({ host: "mail-capture", port: 2525 }),
@@ -127,7 +126,7 @@ export async function qualifyIncomingArrival(t, fault = "normal") {
   request.body.csrf = (await browserFlow.loadBrowser(request)).csrf;
   const accounts = await createAccounts({
     db,
-    config: productConfig,
+    config,
     placement,
     registryVerifier,
     registryTransport,
@@ -136,15 +135,14 @@ export async function qualifyIncomingArrival(t, fault = "normal") {
   // The application's own arrival persistence over the registry placement.
   const arrivals = createIncomingArrivalStorage({
     db,
-    config: productConfig,
     accounts,
   });
   const composed = await composeIncomingArrival({
     db,
     arrivals,
-    config: productConfig,
+    config,
     accounts,
-    legacy: await createLegacy({ db, config: productConfig, accounts }),
+    legacy: await createLegacy({ db, config, accounts }),
     authentication,
     browserFlow,
     registryTransport,
