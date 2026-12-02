@@ -90,6 +90,7 @@ export interface ExternalMigrationReservation {
   sessionId: string;
   targetPdsId: string;
   targetPdsUrl: string;
+  targetPdsRevision?: number;
 }
 
 export interface FinalizeImportedAccount {
@@ -100,6 +101,7 @@ export interface FinalizeImportedAccount {
   handle: string;
   pdsId: string;
   pdsUrl: string;
+  pdsRevision?: number;
 }
 
 export interface ActivateImportedAccount {

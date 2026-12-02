@@ -687,3 +687,26 @@ export function createPdsPlacement(
     },
   };
 }
+
+/** Account writers must use the exact tuple reserved by their current operation.
+ * Reservation creation may validate before dispatch; account insertion may not. */
+export function placementClaimVerifier(
+  placement: Pick<ReturnType<typeof createPdsPlacement>, "read">,
+  ownership: { readonly currentClaim: OperationClaim | null },
+) {
+  return async (
+    row: { pdsId: string; pdsUrl?: string; pdsRevision?: number },
+    state: "reserved" | "dispatched" = "dispatched",
+  ) => {
+    const claim = ownership.currentClaim;
+    if (!claim) return false;
+    const saved = await placement.read(claim);
+    return Boolean(
+      saved &&
+      saved.state === state &&
+      saved.host_id === row.pdsId &&
+      saved.public_target === row.pdsUrl &&
+      saved.revision === row.pdsRevision,
+    );
+  };
+}

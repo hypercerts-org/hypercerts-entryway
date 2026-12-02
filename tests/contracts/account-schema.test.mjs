@@ -13,7 +13,11 @@ import { join } from "node:path";
 import test from "node:test";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
-import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
+import {
+  createOperationOwnership,
+  requestDigest,
+  signingKeyResult,
+} from "../../dist/src/accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import {
   placementClaimVerifier,
@@ -38,7 +42,6 @@ const alice = {
   handle: "alice.entryway.atmosbox.test",
   pdsId: "pds1",
   pdsUrl: pds[0].url,
-  pdsRevision: 1,
   status: "active",
 };
 
@@ -63,22 +66,79 @@ async function registryStorage(db) {
     store: createOperationOwnershipStore(db),
     workerId: "account-schema-fixture",
   });
-  // Transitional API: reserveExternalMigration still reads this fixture-only
-  // host array. Item 6 replaces that static validation in account-storage.ts.
   const storage = createAccountStorage(
     db,
     pds,
     placementClaimVerifier(placement, ownership),
   );
   const ports = { db, placement, ownership };
+  const offer = await placement.offer(pds[0].id);
+  alice.pdsRevision = offer.revision;
+  const intents = new Map();
+  const intent = (input) =>
+    intents.get(input.did) ?? {
+      kind: "external-migration",
+      request: {
+        workflowId: input.workflowId,
+        targetPdsUrl: input.targetPdsUrl ?? input.pdsUrl,
+      },
+    };
+  // Storage-only import contracts retain the real external operation and tuple.
+  // The target marker below is not evidence of an external-workflow journey.
   return {
     ...storage,
+    raw: storage,
+    ports,
+    seeded,
     insertAccount: (row) =>
-      withPlacedAccountWrite(ports, row, () => storage.insertAccount(row)),
-    finalizeImportedAccount: (input) =>
-      withPlacedAccountWrite(ports, input, () =>
-        storage.finalizeImportedAccount(input),
+      withPlacedAccountWrite(ports, row, (placed) =>
+        storage.insertAccount({ ...row, ...placed }),
       ),
+    reserveExternalMigration: (input) =>
+      ownership.run(input.did, intent(input), () =>
+        db.transact(async () => {
+          const saved = await placement.reserve(
+            ownership.currentClaim,
+            "external-migration",
+            requestDigest(intent(input).request),
+            ["external-target-key"],
+            input.targetPdsId,
+          );
+          await storage.reserveExternalMigration({
+            ...input,
+            targetPdsRevision: saved.revision,
+          });
+          intents.set(input.did, intent(input));
+          await ownership.checkpoint("owner-confirmed", {
+            workflowId: input.workflowId,
+          });
+        }),
+      ),
+    finalizeImportedAccount: (input) =>
+      ownership.run(input.did, intent(input), async () => {
+        const saved = await placement.read(ownership.currentClaim);
+        await ownership.dispatch(
+          {
+            step: "external-target-key",
+            target: saved.public_target,
+            method: "com.atproto.server.reserveSigningKey",
+            intent: { did: input.did },
+            authorizeFirst: (claim, descriptor) =>
+              placement.beginFirstDispatch(claim, saved.id, descriptor),
+          },
+          {
+            ...signingKeyResult,
+            send: async () => ({
+              signingKey: "did:key:zQ3sh" + "c".repeat(44),
+            }),
+            observe: async () => ({ state: "replay-safe" }),
+          },
+        );
+        return storage.finalizeImportedAccount({
+          ...input,
+          pdsRevision: saved.revision,
+        });
+      }),
   };
 }
 
@@ -126,12 +186,18 @@ test("registry account storage rejects absent placement authority and mismatched
     pds,
     placementClaimVerifier(placement, ownership),
   );
+  alice.pdsRevision = (await placement.offer(pds[0].id)).revision;
   await assert.rejects(storage.insertAccount(alice), {
     code: "InvalidAccount",
   });
   for (const changes of [
     { pdsId: "absent-from-registry" },
     { pdsUrl: "https://different.example.test/" },
+    { pdsRevision: undefined },
+    {
+      pdsRevision:
+        (await seeded.registry.readHost(pds[0].id)).activeRevision + 1,
+    },
   ]) {
     await assert.rejects(
       withPlacedAccountWrite({ db, placement, ownership }, alice, () =>
@@ -439,15 +505,13 @@ test("authorized migration can share an email with an unbound DID and roll back 
     await browserSession(db, incoming.sessionId, ownerId, now, now + 600_000);
     const sourcePlcHead = "bafyreih" + "a".repeat(52);
     const migration = new ExternalMigrationService({
-      ownership: {
-        run: async (_did, _intent, operation) => operation(),
-        checkpoint: async () => {},
-      },
+      ownership: storage.ports.ownership,
+      placement: storage.ports.placement,
       transact: (operation) => db.transact(operation),
       workflows: { getByDid: async () => null },
       start: {
         createReservedWorkflow: async ({ reservation }) =>
-          storage.reserveExternalMigration(reservation),
+          storage.raw.reserveExternalMigration(reservation),
       },
       snapshots: {},
       accounts: storage,
@@ -523,6 +587,10 @@ test("authorized migration can share an email with an unbound DID and roll back 
       pdsUrl: incoming.targetPdsUrl,
     });
     assert.equal(imported.status, "provisioning");
+    assert.equal(
+      imported.pdsRevision,
+      (await storage.seeded.registry.readHost(imported.pdsId)).activeRevision,
+    );
     assert.equal(await storage.getVerifiedBinding(alice.did), null);
     assert.equal(
       (await storage.getVerifiedBinding(incoming.did)).userId,

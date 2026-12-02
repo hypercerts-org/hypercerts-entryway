@@ -1,5 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
@@ -23,22 +22,7 @@ export const passingRegistryObservation = {
   reason: "ok",
 };
 
-/** The storage claim verifier the product composition builds: a row is
- * admitted to a placement-guarded account storage only while the current
- * ownership claim is a dispatched placement claim for that row's host. */
-export function placementClaimVerifier(placement, ownership) {
-  return async (row) => {
-    const claim = ownership.currentClaim;
-    if (!claim) return false;
-    const saved = await placement.read(claim);
-    return Boolean(
-      saved &&
-      saved.state === "dispatched" &&
-      saved.host_id === row.pdsId &&
-      saved.public_target === row.pdsUrl,
-    );
-  };
-}
+export { placementClaimVerifier } from "../../dist/src/database/drizzle/pds-placement.js";
 
 /** Insert a synthetic account row through the real placement authority — the
  * claim, reservation and first dispatch that registration itself performs —
@@ -57,6 +41,7 @@ export async function insertPlacedAccount(ports, row) {
  * not a PDS request; the callback receives the reserved host tuple. Call the
  * raw storage instead when testing absent or mismatched placement authority. */
 export async function withPlacedAccountWrite(ports, row, write) {
+  if (!row.pdsId) throw new Error("Fixture account requires a pinned pdsId");
   const { db, placement, ownership } = ports;
   return ownership.run(
     `account:${row.did}`,
@@ -101,7 +86,11 @@ export async function withPlacedAccountWrite(ports, row, write) {
       } catch (error) {
         // Storage owns its rollback. There is no uncertain PDS work to resume;
         // settle this test admission while preserving the original failure.
-        await ownership.checkpoint("complete", null, false);
+        try {
+          await ownership.checkpoint("complete", null, false);
+        } catch {
+          // Preserve the storage error even if the fixture lease was lost.
+        }
         throw error;
       }
     },

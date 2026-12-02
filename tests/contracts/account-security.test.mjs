@@ -9,7 +9,10 @@ import {
   hasFailure,
 } from "../support/database-fixture.mjs";
 import { createSecurityPrimitives } from "../../dist/src/accounts/security-primitives.mjs";
-import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
+import {
+  createOperationOwnership,
+  requestDigest,
+} from "../../dist/src/accounts/operation-ownership.js";
 import { createConnectedAppsActions } from "../../dist/src/features/connected-apps/actions.mjs";
 import { createAccountAccess } from "../../dist/src/accounts/account-access.mjs";
 import { createArrivalStorage } from "../../dist/src/database/drizzle/migration-arrival.js";
@@ -99,6 +102,33 @@ async function fixture(t, { initialLogin = true, independent = false } = {}) {
       return placement;
     },
     associatedPds: () => placement.associatedResources(),
+    async reserveExternalMigration(input) {
+      const request = {
+        workflowId: input.workflowId,
+        targetPdsUrl: input.targetPdsUrl,
+      };
+      return ownership.run(
+        input.did,
+        { kind: "external-migration", request },
+        () =>
+          db.transact(async () => {
+            const saved = await placement.reserve(
+              ownership.currentClaim,
+              "external-migration",
+              requestDigest(request),
+              ["external-target-key"],
+              input.targetPdsId,
+            );
+            await storage.reserveExternalMigration({
+              ...input,
+              targetPdsRevision: saved.revision,
+            });
+            await ownership.checkpoint("owner-confirmed", {
+              workflowId: input.workflowId,
+            });
+          }),
+      );
+    },
     async resourceFor(row) {
       const resource = await placement.resolveLiveAssociated(
         row.pdsId,
@@ -139,8 +169,7 @@ async function fixture(t, { initialLogin = true, independent = false } = {}) {
     status: "active",
     pdsId: "pds1",
     pdsUrl: hosts[0].url,
-    // The seeded host's active revision, which the placed writer stores.
-    pdsRevision: 1,
+    pdsRevision: (await seeded.registry.readHost(hosts[0].id)).activeRevision,
   };
   const bob = {
     ...alice,
@@ -1178,7 +1207,7 @@ test("ordinary email change rejects another DID's primary even when a migration 
     targetPdsId: "pds1",
     targetPdsUrl: f.hosts[0].url,
   };
-  await f.accounts.storage.reserveExternalMigration(reservation);
+  await f.accounts.reserveExternalMigration(reservation);
   const aliceBefore = await f.accounts.get(f.alice.did);
   const bobBefore = await f.accounts.get(f.bob.did);
   const bobBindingBefore = await f.accounts.storage.getVerifiedBinding(
@@ -1247,7 +1276,7 @@ test("verified email change rejects mixed or stale migration reservation owners"
         },
       ];
       for (const reservation of reservations)
-        await f.accounts.storage.reserveExternalMigration({
+        await f.accounts.reserveExternalMigration({
           ...reservation,
           userId: destination.user.id,
           sessionId: destination.actor.sessionId,
@@ -1335,7 +1364,7 @@ test("external reserved owner can renew verified sign-in while another user rema
   const email = "external@example.com";
   const owner = await f.signIn(email);
   const did = "did:plc:cccccccccccccccccccccccc";
-  await f.accounts.storage.reserveExternalMigration({
+  await f.accounts.reserveExternalMigration({
     workflowId: "external-sign-in",
     did,
     handle: "external.entryway.atmosbox.test",
@@ -2202,8 +2231,9 @@ test("claimed arrivals reject email availability, pending, backup and final auth
     handle: "incoming.entryway.atmosbox.test",
     pdsId: "pds1",
     endpoint: f.hosts[0].url,
-    pdsRevision: 1,
-    stagedIncomingMigration: false,
+    pdsRevision: (await f.placement.offer("pds1")).revision,
+    stagedIncomingMigration: (await f.placement.offer("pds1"))
+      .stagedIncomingMigration,
     sourcePlcHead: String(await cidForCbor(sourcePredecessor)),
     sourcePredecessor,
     source: {

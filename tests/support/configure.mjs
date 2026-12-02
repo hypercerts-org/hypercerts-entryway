@@ -156,9 +156,6 @@ if (persisted) {
   await writeFile(configPath, JSON.stringify(config, null, 2) + "\n", {
     mode: 0o600,
   });
-  // Fixture-only host secrets on a volume no product container mounts; still
-  // restrict to the owner like every other credential-bearing file.
-  await writeFile(hostsPath, JSON.stringify(hosts, null, 2), { mode: 0o600 });
   console.log("Generated persisted spike identity and credentials");
 }
 

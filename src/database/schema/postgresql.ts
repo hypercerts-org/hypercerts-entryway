@@ -178,6 +178,7 @@ export const migration_reservations = table(
     session_id: text("session_id").notNull(),
     target_pds_id: text("target_pds_id").notNull(),
     target_pds_url: text("target_pds_url").notNull(),
+    target_pds_revision: integer("target_pds_revision"),
     state: text("state").$type<ExternalEmailReservationState>().notNull(),
     created_at: text("created_at").notNull(),
   },

@@ -70,7 +70,10 @@ export function translateConstraint(
 export function createAccountStorage(
   db: DatabaseExecutor,
   configuredPds: readonly ConfiguredPds[],
-  registryPds?: (row: AccountRow) => Promise<boolean>,
+  registryPds?: (
+    row: AccountRow,
+    state?: "reserved" | "dispatched",
+  ) => Promise<boolean>,
 ): AccountTransactor {
   const t = db.tables;
   const one = async <K extends keyof typeof t>(
@@ -313,6 +316,12 @@ export function createAccountStorage(
     });
   const assertPds = async (row: AccountRow, allowExisting = false) => {
     if (registryPds) {
+      if (!Number.isSafeInteger(row.pdsRevision) || Number(row.pdsRevision) < 1)
+        throw new DomainError(
+          "InvalidAccount",
+          400,
+          "Unknown account data host",
+        );
       if (allowExisting) {
         const previous = await getByDid(row.did);
         if (
@@ -600,10 +609,25 @@ export function createAccountStorage(
           "Handle is already hosted",
         );
       if (
-        !configuredPds.some(
-          (pds) =>
-            pds.id === input.targetPdsId && pds.url === input.targetPdsUrl,
-        )
+        registryPds
+          ? !(await registryPds(
+              {
+                did: input.did,
+                email,
+                handle: input.handle,
+                status: "provisioning",
+                pdsId: input.targetPdsId,
+                pdsUrl: input.targetPdsUrl,
+                ...(input.targetPdsRevision !== undefined
+                  ? { pdsRevision: input.targetPdsRevision }
+                  : {}),
+              },
+              "reserved",
+            ))
+          : !configuredPds.some(
+              (pds) =>
+                pds.id === input.targetPdsId && pds.url === input.targetPdsUrl,
+            )
       )
         throw new DomainError(
           "InvalidAccount",
@@ -623,6 +647,7 @@ export function createAccountStorage(
         session_id: input.sessionId,
         target_pds_id: input.targetPdsId,
         target_pds_url: input.targetPdsUrl,
+        target_pds_revision: input.targetPdsRevision ?? null,
       };
       if (existing) {
         if (
@@ -744,7 +769,8 @@ export function createAccountStorage(
           reservation.email !== normalizeEmail(input.email) ||
           reservation.user_id !== input.userId ||
           reservation.target_pds_id !== input.pdsId ||
-          reservation.target_pds_url !== input.pdsUrl
+          reservation.target_pds_url !== input.pdsUrl ||
+          reservation.target_pds_revision !== (input.pdsRevision ?? null)
         )
           throw new DomainError(
             "IdentityConflict",
@@ -765,6 +791,8 @@ export function createAccountStorage(
             existing?.email === input.email &&
             existing.handle === input.handle &&
             existing.pdsId === input.pdsId &&
+            existing.pdsUrl === input.pdsUrl &&
+            existing.pdsRevision === input.pdsRevision &&
             binding?.userId === input.userId
           )
             return existing;
@@ -791,6 +819,9 @@ export function createAccountStorage(
           handle: input.handle,
           pdsId: input.pdsId,
           pdsUrl: input.pdsUrl,
+          ...(input.pdsRevision !== undefined
+            ? { pdsRevision: input.pdsRevision }
+            : {}),
           status: "provisioning",
           createdAt: new Date().toISOString(),
         };
@@ -861,6 +892,9 @@ export function createAccountStorage(
           binding = await getVerifiedBinding(input.did);
         if (
           !row ||
+          row.pdsId !== reservation.target_pds_id ||
+          row.pdsUrl !== reservation.target_pds_url ||
+          (row.pdsRevision ?? null) !== reservation.target_pds_revision ||
           binding?.userId !== input.userId ||
           (reservation.state === "complete" && row.status !== "active") ||
           (reservation.state === "placed" && row.status !== "provisioning")

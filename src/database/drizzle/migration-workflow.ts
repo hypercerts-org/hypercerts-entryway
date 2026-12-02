@@ -1,3 +1,4 @@
+import { requestDigest } from "../../accounts/operation-ownership.js";
 import { and, eq } from "drizzle-orm";
 import type { DatabaseExecutor } from "../executor.js";
 import type {
@@ -62,6 +63,74 @@ export function createMigrationWorkflowStorage(
       { ignoreConflict: true },
     );
   return {
+    async verifyCompletion(workflow) {
+      return db.transact(async () => {
+        if (workflow.phase !== "complete" || !workflow.authorityOperationId)
+          return false;
+        const [journal] = await db.read("migration_workflow", {
+          where: eq(t.migration_workflow.id, workflow.id),
+        });
+        const [operation] = await db.read("authority_operations", {
+          where: eq(t.authority_operations.id, workflow.authorityOperationId),
+        });
+        const [reservation] = await db.read("migration_reservations", {
+          where: eq(t.migration_reservations.workflow_id, workflow.id),
+        });
+        if (
+          !journal ||
+          journal.value !== JSON.stringify(workflow) ||
+          !operation ||
+          operation.kind !== "external-migration" ||
+          operation.request_digest !==
+            requestDigest({
+              workflowId: workflow.id,
+              targetPdsUrl: workflow.targetPdsUrl,
+            }) ||
+          operation.phase !== "complete" ||
+          operation.pending ||
+          !reservation ||
+          reservation.state !== "complete" ||
+          reservation.did !== workflow.did ||
+          reservation.user_id !== workflow.ownerUserId ||
+          reservation.email !== workflow.ownerEmail ||
+          reservation.handle !== workflow.handle ||
+          reservation.target_pds_id !== workflow.targetPdsId ||
+          reservation.target_pds_url !== workflow.targetPdsUrl ||
+          reservation.target_pds_revision !==
+            (workflow.targetPdsRevision ?? null)
+        )
+          return false;
+        if (workflow.targetPdsRevision === undefined) return true;
+        const [placement] = await db.read("pds_placement_reservations", {
+          where: eq(t.pds_placement_reservations.operation_id, operation.id),
+        });
+        if (
+          !placement ||
+          placement.state !== "dispatched" ||
+          placement.purpose !== "external-migration" ||
+          placement.host_id !== workflow.targetPdsId ||
+          placement.public_target !== workflow.targetPdsUrl ||
+          placement.revision !== workflow.targetPdsRevision ||
+          placement.intent !== operation.request_digest ||
+          !placement.first_attempt_id
+        )
+          return false;
+        const [receipt] = await db.read("external_operation_attempts", {
+          where: eq(
+            t.external_operation_attempts.id,
+            placement.first_attempt_id,
+          ),
+        });
+        return Boolean(
+          receipt &&
+          receipt.operation_id === operation.id &&
+          receipt.state === "acknowledged" &&
+          receipt.step === "external-target-key" &&
+          receipt.target === workflow.targetPdsUrl &&
+          receipt.method === "com.atproto.server.reserveSigningKey",
+        );
+      });
+    },
     async getByDid(did) {
       const row = (
         await db.read("migration_workflow", {

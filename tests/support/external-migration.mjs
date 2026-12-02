@@ -1,3 +1,8 @@
+import { bootstrapPdsRegistryKeyring } from "../../dist/src/database/pds-registry-bootstrap.js";
+import { createPdsPlacement } from "../../dist/src/database/drizzle/pds-placement.js";
+import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
+import { loadPdsRegistryVerifier } from "../../dist/src/pds/registry-targets.mjs";
+import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
 import { query } from "./database-inspection.mjs";
 // Privileged operator experiment for one synthetic source identity.
 import assert from "node:assert/strict";
@@ -36,7 +41,6 @@ if (stopAt && !["authority-handed-off", "repo-imported"].includes(stopAt))
 const config = JSON.parse(
   await readFile(process.env.SERVICE_CONFIG_PATH, "utf8"),
 );
-const target = config.pds[0];
 const fixtureToken = (
   await readFile(
     process.env.SOURCE_FIXTURE_TOKEN_FILE ??
@@ -47,8 +51,43 @@ const fixtureToken = (
 const fixtureUrl =
   process.env.SOURCE_FIXTURE_URL ?? "http://source-fixture:3313";
 const reportPath = "/app/artifacts/external-migration.json";
-const db = await openDatabase(loadDatabaseConfiguration(process.env));
-const accounts = await createAccounts({ db, config });
+const db = await openDatabase(
+  loadDatabaseConfiguration(process.env),
+  config.authorityMode,
+);
+let placement, registryVerifier;
+let target = config.pds?.[0];
+if (config.authorityMode === "registry-bootstrap") {
+  const { keyring } = await bootstrapPdsRegistryKeyring(
+    db,
+    process.env.PDS_REGISTRY_KEYRING_FILE,
+  );
+  registryVerifier = await loadPdsRegistryVerifier(
+    process.env.PDS_REGISTRY_TARGETS_FILE,
+    process.env.PDS_REGISTRY_CA_FILE,
+  );
+  const trust = () => pdsPublicTrust(config);
+  const registry = createPdsRegistry(db, keyring, trust);
+  placement = createPdsPlacement(
+    db,
+    trust,
+    (revision) => registryVerifier?.policyFor(revision),
+    keyring,
+  );
+  const host = (await registry.listHosts()).find(
+    (item) => item.association === "associated" && item.lifecycle === "enabled",
+  );
+  if (!host?.activeRevision)
+    throw new Error("ExternalMigrationTargetUnavailable");
+  target = await placement.resolveMigration(host.hostId, host.activeRevision);
+}
+if (!target) throw new Error("ExternalMigrationTargetUnavailable");
+const accounts = await createAccounts({
+  db,
+  config,
+  placement,
+  registryVerifier,
+});
 const workflows = createMigrationWorkflowStorage(db);
 const start = createMigrationStartTransactor(db, accounts.storage);
 const snapshots = createSnapshotManifestStorage(db);
@@ -78,6 +117,7 @@ const audit = ({ workflowId, event, phase }) =>
   console.log(JSON.stringify({ workflowId, event, phase }));
 const service = new ExternalMigrationService({
   ownership: accounts.ownership,
+  placement,
   transact: (operation) => db.transact(operation),
   workflows,
   start,

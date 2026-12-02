@@ -1,3 +1,4 @@
+import { placementClaimVerifier } from "./database/drizzle/pds-placement.js";
 import { snapshotPdsRegistryVerifier } from "./pds/registry-targets.mjs";
 import { registryPdsFetch } from "./pds/registry-transport.mjs";
 import { createOperationOwnership } from "./accounts/operation-ownership.js";
@@ -51,18 +52,7 @@ export async function createAccounts({
   const storage = createAccountStorage(
     db,
     config.pds,
-    placement &&
-      (async (row) => {
-        const claim = ownership.currentClaim;
-        if (!claim) return false;
-        const saved = await placement.read(claim);
-        return Boolean(
-          saved &&
-          saved.state === "dispatched" &&
-          saved.host_id === row.pdsId &&
-          saved.public_target === row.pdsUrl,
-        );
-      }),
+    placement && placementClaimVerifier(placement, ownership),
   );
   const custody = createCustodyInventoryStorage(db);
   const shared = createAccountPrimitives({

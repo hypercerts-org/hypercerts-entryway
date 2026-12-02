@@ -292,6 +292,7 @@ CREATE TABLE "migration_reservations" (
 	"session_id" text NOT NULL,
 	"target_pds_id" text NOT NULL,
 	"target_pds_url" text NOT NULL,
+	"target_pds_revision" integer,
 	"state" text NOT NULL,
 	"created_at" text NOT NULL,
 	CONSTRAINT "migration_reservation_state" CHECK ("state" IN ('reserved','placed','complete'))

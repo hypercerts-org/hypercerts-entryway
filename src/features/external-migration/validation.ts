@@ -116,6 +116,12 @@ export function validateMigrationWorkflow(value: unknown): MigrationWorkflow {
     !value.targetPdsId ||
     typeof value.targetPdsUrl !== "string" ||
     !value.targetPdsUrl.startsWith("https://") ||
+    (value.authorityOperationId !== undefined &&
+      (typeof value.authorityOperationId !== "string" ||
+        !value.authorityOperationId)) ||
+    (value.targetPdsRevision !== undefined &&
+      (!Number.isSafeInteger(value.targetPdsRevision) ||
+        Number(value.targetPdsRevision) < 1)) ||
     typeof value.handle !== "string" ||
     !/^[a-z0-9.-]{3,253}$/.test(value.handle) ||
     !phases.includes(value.phase as MigrationPhase) ||

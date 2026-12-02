@@ -1,5 +1,6 @@
 import {
   noExternalResult,
+  requestDigest,
   type OperationOwnership,
 } from "../../accounts/operation-ownership.js";
 import * as plc from "@did-plc/lib";
@@ -10,6 +11,7 @@ import { publicKeyAlgorithm } from "../../plc/custody.js";
 import { MigrationError } from "./errors.js";
 import type {
   DestinationPrincipalPort,
+  ExternalMigrationPlacement,
   MigrationWorkflowReader,
   MigrationWorkflowTransactor,
   SnapshotReader,
@@ -62,6 +64,7 @@ export class ExternalMigrationService {
   public constructor(
     private readonly d: {
       readonly ownership: OperationOwnership;
+      readonly placement?: ExternalMigrationPlacement;
       readonly transact: <T>(operation: () => Promise<T>) => Promise<T>;
       readonly workflows: MigrationWorkflowReader & MigrationWorkflowTransactor;
       readonly start: MigrationStartTransactor;
@@ -107,7 +110,7 @@ export class ExternalMigrationService {
         "Source PLC head differs from public evidence",
       );
     const now = new Date().toISOString();
-    const workflow: MigrationWorkflow = {
+    let workflow: MigrationWorkflow = {
       id: input.workflowId,
       did: input.did,
       ownerUserId: owner.userId,
@@ -124,17 +127,40 @@ export class ExternalMigrationService {
       createdAt: now,
       updatedAt: now,
     };
-    const reservation = {
-      workflowId: workflow.id,
-      did: workflow.did,
-      userId: owner.userId,
-      sessionId: input.ownerSessionId,
-      targetPdsId: workflow.targetPdsId,
-      targetPdsUrl: workflow.targetPdsUrl,
-      handle: workflow.handle,
-    };
     await this.d.ownership.run(workflow.did, this.intent(workflow), () =>
       this.d.transact(async () => {
+        workflow = {
+          ...workflow,
+          authorityOperationId: this.d.ownership.currentClaim!.operationId,
+        };
+        if (this.d.placement) {
+          const saved = await this.d.placement.reserve(
+            this.d.ownership.currentClaim!,
+            "external-migration",
+            requestDigest(this.intent(workflow).request),
+            ["external-target-key"],
+            workflow.targetPdsId,
+          );
+          if (saved.public_target !== workflow.targetPdsUrl)
+            throw new DomainError(
+              "InvalidAccount",
+              400,
+              "Migration placement changed",
+            );
+          workflow = { ...workflow, targetPdsRevision: saved.revision };
+        }
+        const reservation = {
+          workflowId: workflow.id,
+          did: workflow.did,
+          userId: owner.userId,
+          sessionId: input.ownerSessionId,
+          targetPdsId: workflow.targetPdsId,
+          targetPdsUrl: workflow.targetPdsUrl,
+          handle: workflow.handle,
+          ...(workflow.targetPdsRevision !== undefined
+            ? { targetPdsRevision: workflow.targetPdsRevision }
+            : {}),
+        };
         await this.d.start.createReservedWorkflow({ reservation, workflow });
         await this.d.ownership.checkpoint(workflow.phase, {
           workflowId: workflow.id,
@@ -165,20 +191,40 @@ export class ExternalMigrationService {
         "OwnerBindingChanged",
         "Recent verified destination ownership changed",
       );
-    return this.d.ownership.run(
-      workflow.did,
-      this.intent(workflow),
-      async () => {
-        const current = await this.d.workflows.getById(workflowId);
-        if (!current)
-          throw new MigrationError(
-            "ManualRecoveryRequired",
-            "Migration workflow is missing",
-          );
-        await this.requireOwner(current, actor.sessionId);
-        return this.execute(current, owner.email, actor.sessionId);
-      },
-    );
+    if (workflow.phase === "complete" && workflow.authorityOperationId) {
+      if (!(await this.d.workflows.verifyCompletion(workflow)))
+        throw new DomainError(
+          "InvalidAccount",
+          400,
+          "Migration completion evidence changed",
+        );
+      return workflow;
+    }
+    const execute = async () => {
+      const current = await this.d.workflows.getById(workflowId);
+      if (!current)
+        throw new MigrationError(
+          "ManualRecoveryRequired",
+          "Migration workflow is missing",
+        );
+      await this.requirePlacement(current);
+      await this.requireOwner(current, actor.sessionId);
+      return this.execute(current, owner.email, actor.sessionId);
+    };
+    if (workflow.authorityOperationId)
+      return this.d.ownership.resumePending(
+        workflow.did,
+        workflow.authorityOperationId,
+        this.intent(workflow),
+        execute,
+      );
+    if (this.d.placement)
+      throw new DomainError(
+        "InvalidAccount",
+        400,
+        "Migration operation is missing",
+      );
+    return this.d.ownership.run(workflow.did, this.intent(workflow), execute);
   }
   private intent(w: MigrationWorkflow) {
     return {
@@ -348,7 +394,19 @@ export class ExternalMigrationService {
           case "sign-entryway-move":
             {
               await this.assertHead(w);
-              const k = await this.d.target.reserveTargetRepositoryKey(w.did);
+              const k = await this.d.target.reserveTargetRepositoryKey(
+                w.did,
+                this.d.placement
+                  ? async (claim, descriptor) => {
+                      const saved = await this.requirePlacement(w);
+                      return this.d.placement!.beginFirstDispatch(
+                        claim,
+                        saved!.id,
+                        descriptor,
+                      );
+                    }
+                  : undefined,
+              );
               const s = await this.d.plcRotationSigner.signMigrationMove(
                 {
                   workflowId: w.id,
@@ -470,6 +528,9 @@ export class ExternalMigrationService {
                   handle: w.handle,
                   pdsId: w.targetPdsId,
                   pdsUrl: w.targetPdsUrl,
+                  ...(w.targetPdsRevision !== undefined
+                    ? { pdsRevision: w.targetPdsRevision }
+                    : {}),
                 });
                 await this.d.workflows.transition(
                   w,
@@ -553,6 +614,43 @@ export class ExternalMigrationService {
       this.audit(blocked, "manual-recovery-required");
       throw error;
     }
+  }
+  private async requirePlacement(w: MigrationWorkflow) {
+    if (
+      w.authorityOperationId !== undefined &&
+      w.authorityOperationId !== this.d.ownership.currentClaim!.operationId
+    )
+      throw new DomainError(
+        "InvalidAccount",
+        400,
+        "Migration operation changed",
+      );
+    if (!this.d.placement) {
+      if (w.targetPdsRevision !== undefined)
+        throw new DomainError(
+          "InvalidAccount",
+          400,
+          "Migration placement unavailable",
+        );
+      return undefined;
+    }
+    const saved = await this.d.placement.read(this.d.ownership.currentClaim!);
+    if (
+      w.authorityOperationId !== this.d.ownership.currentClaim!.operationId ||
+      !saved ||
+      saved.purpose !== "external-migration" ||
+      saved.host_id !== w.targetPdsId ||
+      saved.public_target !== w.targetPdsUrl ||
+      saved.revision !== w.targetPdsRevision ||
+      saved.intent !== requestDigest(this.intent(w).request) ||
+      !["reserved", "dispatched"].includes(saved.state)
+    )
+      throw new DomainError(
+        "InvalidAccount",
+        400,
+        "Migration placement changed",
+      );
+    return saved;
   }
   private async assertHead(w: MigrationWorkflow): Promise<void> {
     const observed = await this.d.source.observePlcHead(w.did);
