@@ -11,7 +11,13 @@ import {
   pdsRegistryKeyStatus,
 } from "../../dist/src/database/pds-registry-bootstrap.js";
 import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
+import { authorizeRegistryTarget } from "../../dist/src/pds/registry-policy.mjs";
+import { unfinishedModeWork } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
+import {
+  passingRegistryObservation,
+  seedRegistry,
+} from "../support/registry-fixture.mjs";
 
 const trust = {
   issuer: "https://entryway.example",
@@ -234,4 +240,230 @@ test("an exact replay of a pre-rotation stage request fails closed", async (t) =
   );
   // The key stays burned: the same request under a new key is not a replay.
   assert.equal((await first.read("pds_host_stage_requests")).length >= 3, true);
+});
+
+const hostUrl = "https://host.example";
+const seededHosts = [
+  {
+    id: "host",
+    did: "did:web:host.example",
+    url: hostUrl,
+    internalUrl: "https://internal.host.example",
+  },
+];
+
+/** A seeded, serving host whose credentials rotate through successors. */
+async function serving(t) {
+  const directory = mkdtempSync(join(tmpdir(), "entryway-credential-"));
+  const db = await openDatabase(
+    await testDatabaseConfiguration(join(directory, "authority.sqlite")),
+  );
+  t.after(async () => {
+    await db.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const seeded = await seedRegistry(db, seededHosts);
+  const rotate = async (credentials, expected = 1, key = "rotate") => {
+    const staged = await seeded.registry.stageHostWithCredentials(
+      {
+        host: {
+          hostId: "host",
+          serviceDid: seededHosts[0].did,
+          publicUrl: seededHosts[0].url,
+          internalUrl: seededHosts[0].internalUrl,
+          order: 0,
+        },
+        credentials,
+      },
+      expected,
+      key,
+    );
+    const { attemptId } = await seeded.checks.begin("host", staged.revision);
+    await seeded.checks.complete(
+      "host",
+      staged.revision,
+      attemptId,
+      passingRegistryObservation,
+    );
+    const promote = () =>
+      seeded.enrollment.promote("host", {
+        revision: staged.revision,
+        receiptId: attemptId,
+        idempotencyKey: `promote-${key}`,
+        configurationApplied: true,
+        restartedBeforeCheck: true,
+      });
+    return { staged, promote };
+  };
+  const sample = async (revision) => {
+    const row = await seeded.registry.readHostRevision("host", revision);
+    for (let pass = 0; pass < 2; pass++)
+      await seeded.health.complete(
+        await seeded.health.claim(
+          "host",
+          revision,
+          30_000,
+          0,
+          seeded.policyFor(row),
+        ),
+        { publicOk: true, internalOk: true },
+      );
+  };
+  return { db, seeded, rotate, sample };
+}
+
+test("outbound rotation keeps the old row and serves the new password after promotion", async (t) => {
+  const { seeded, rotate } = await serving(t);
+  const placement = seeded.placement();
+  const old = seeded.credentials.host.adminPassword;
+  const replacement = token();
+  const { promote } = await rotate({ outboundPassword: replacement });
+  // Before promotion nothing changes for callers.
+  assert.equal(
+    (await placement.resolveMigration("host", 1)).adminPassword,
+    old,
+  );
+  const promoted = await promote();
+  assert.deepEqual(promoted.changes, ["outbound"]);
+  // The superseded row still decrypts for the revision that was saved on it.
+  assert.equal(await seeded.registry.readOutbound("host", 1), old);
+  assert.equal(
+    (await placement.resolveMigration("host", 1)).adminPassword,
+    old,
+  );
+  // An account saved on revision 1 follows the host to revision 2, and an
+  // admin call on that revision uses the new password.
+  const current = await placement.resolveCurrent("host", 1);
+  assert.equal(current.revision, 2);
+  assert.equal(
+    (await placement.resolveMigration("host", current.revision)).adminPassword,
+    replacement,
+  );
+  // The inbound token did not change.
+  assert.equal(
+    await seeded.registry.verifyInbound(
+      "host",
+      2,
+      seeded.credentials.host.inboundToken,
+    ),
+    true,
+  );
+});
+
+test("inbound rotation verifies the old token until promotion and the new one after", async (t) => {
+  const { seeded, rotate } = await serving(t);
+  const placement = seeded.placement();
+  const old = seeded.credentials.host.inboundToken;
+  const replacement = token();
+  const { promote } = await rotate({ inboundToken: replacement });
+  const served = (await seeded.registry.readHostRevision("host", 1)).publicUrl;
+  assert.equal(await placement.verifyCallback("host", 1, served, old), true);
+  assert.equal(
+    await placement.verifyCallback("host", 1, served, replacement),
+    false,
+  );
+  // The candidate does not serve before promotion.
+  assert.equal(
+    await placement.verifyCallback("host", 2, served, replacement),
+    false,
+  );
+  assert.deepEqual((await promote()).changes, ["inbound"]);
+  assert.equal(
+    await placement.verifyCallback("host", 2, served, replacement),
+    true,
+  );
+  assert.equal(await placement.verifyCallback("host", 2, served, old), false);
+  assert.equal(await placement.verifyCallback("host", 1, served, old), false);
+  // Revoking either revision's token revokes only that token.
+  await seeded.registry.revokeInbound("host", 1);
+  assert.equal(
+    await placement.verifyCallback("host", 2, served, replacement),
+    true,
+  );
+  await seeded.registry.revokeInbound("host", 2);
+  assert.equal(
+    await placement.verifyCallback("host", 2, served, replacement),
+    false,
+  );
+  assert.equal(await seeded.registry.verifyInbound("host", 1, old), false);
+});
+
+const claimedArrival = async (db) => {
+  const now = await db.databaseTime();
+  const did = `did:plc:${"a".repeat(24)}`;
+  await db.insert("arrivals", {
+    operation_id: "arrival",
+    did,
+    did_root: did,
+    claim_operation_id: "claim",
+    active: 1,
+    user_id: "user",
+    email: "arrival@example.test",
+    handle: "arrival.example.test",
+    pds_id: "host",
+    pds_revision: 1,
+    staged_incoming_migration: false,
+    endpoint: hostUrl,
+    plc_endpoint: null,
+    source_plc_head: "head",
+    source_endpoint: null,
+    source_predecessor: "{}",
+    source_facts: "{}",
+    approved_rotation_keys: "[]",
+    version: 1,
+    generation: 1,
+    created_at: now,
+    updated_at: now,
+  });
+};
+
+test("the operator view lists pinned work and the pending candidate before promotion", async (t) => {
+  const { db, seeded, rotate } = await serving(t);
+  const idle = await seeded.enrollment.successor("host");
+  assert.equal(idle.candidate, null);
+  assert.equal(idle.unfinished.claimedArrivals, 0);
+  await claimedArrival(db);
+  await rotate({ outboundPassword: token() });
+  const view = await seeded.enrollment.successor("host");
+  assert.deepEqual(view.candidate, { revision: 2, changes: ["outbound"] });
+  assert.equal(view.unfinished.claimedArrivals, 1);
+  assert.deepEqual(view.unfinished, await unfinishedModeWork(db, "host"));
+});
+
+test("C1: a claimed arrival on the old revision stays pending after an outbound rotation and sends nothing", async (t) => {
+  const { db, seeded, rotate, sample } = await serving(t);
+  const requests = [];
+  const { default: https } = await import("node:https");
+  t.mock.method(https, "request", (...args) => {
+    requests.push(String(args[0]));
+    throw new Error("unexpected destination request");
+  });
+  t.mock.method(globalThis, "fetch", async (url) => {
+    requests.push(String(url));
+    throw new Error("unexpected destination request");
+  });
+  await claimedArrival(db);
+  const before = (await db.read("arrivals"))[0];
+  const { promote } = await rotate({ outboundPassword: token() });
+  // A credential-only promotion is not refused by pinned work.
+  assert.deepEqual((await promote()).changes, ["outbound"]);
+  await sample(2);
+  const old = await seeded.registry.readHostRevision("host", 1);
+  await assert.rejects(
+    authorizeRegistryTarget(seeded.placement(), seeded.verifier, {
+      id: "host",
+      revision: 1,
+      url: old.publicUrl,
+      internalUrl: old.internalUrl,
+      did: old.serviceDid,
+    }),
+    { code: "PdsVerifierPolicyConflict" },
+  );
+  // No release path: the arrival is untouched and still counts as unfinished.
+  assert.deepEqual((await db.read("arrivals"))[0], before);
+  assert.equal(
+    (await seeded.enrollment.successor("host")).unfinished.claimedArrivals,
+    1,
+  );
+  assert.deepEqual(requests, []);
 });
