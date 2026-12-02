@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, or } from "drizzle-orm";
 import type { DatabaseExecutor } from "../executor.js";
-import type { PdsCredentialRegistryStore } from "../pds-registry.port.js";
+import type {
+  PdsCredentialRegistryStore,
+  PdsHost,
+  PdsRegistryStore,
+} from "../pds-registry.port.js";
 import type {
   PdsOutboundCheckStore,
   PdsOutboundReceipt,
@@ -125,7 +129,7 @@ type ReauthorizeInput = {
 };
 export function createPdsEnrollment(
   db: DatabaseExecutor,
-  registry: PdsCredentialRegistryStore,
+  registry: PdsCredentialRegistryStore & Pick<PdsRegistryStore, "readHost">,
   checks: PdsOutboundCheckStore,
 ) {
   const hosts = db.tables.pds_hosts,
@@ -462,6 +466,83 @@ export function createPdsEnrollment(
           result: JSON.stringify(result),
         });
         return result;
+      });
+    },
+    /**
+     * Abandons the pending candidate so the host's active revision is the one
+     * enrolled and checked again. The candidate's rows stay; promotion requires
+     * it to be the staged revision, so it can never become active.
+     */
+    async withdraw(
+      hostId: string,
+      input: { revision: number; commandKey: string },
+    ): Promise<PdsHost> {
+      const { revision, commandKey } = input;
+      if (
+        !Number.isSafeInteger(revision) ||
+        revision < 2 ||
+        typeof commandKey !== "string" ||
+        !commandKey ||
+        commandKey.length > 128
+      )
+        throw new Error("InvalidPdsEnrollmentRequest");
+      const request = JSON.stringify(["withdraw", revision]);
+      const journal = db.tables.pds_host_lifecycle_events;
+      return db.transact(async () => {
+        const [prior] = await db.read("pds_host_lifecycle_events", {
+          where: and(
+            eq(journal.host_id, hostId),
+            eq(journal.command_key, commandKey),
+          ),
+        });
+        if (prior) {
+          if (prior.request !== request)
+            throw new Error("PdsLifecycleConflict");
+          return JSON.parse(prior.result) as PdsHost;
+        }
+        const [host] = await db.read("pds_hosts", {
+          where: eq(hosts.id, hostId),
+        });
+        if (
+          !host ||
+          host.association !== "associated" ||
+          host.active_revision === null ||
+          host.staged_revision !== revision ||
+          revision <= host.active_revision
+        )
+          throw new Error("PdsEnrollmentConflict");
+        const changed = await db.update(
+          "pds_hosts",
+          { staged_revision: host.active_revision },
+          and(
+            eq(hosts.id, hostId),
+            eq(hosts.staged_revision, revision),
+            eq(hosts.active_revision, host.active_revision),
+          )!,
+        );
+        if (changed !== 1) throw new Error("PdsEnrollmentConflict");
+        // Receipts and attempts belonged to the candidate.
+        await db.update(
+          "pds_host_checks",
+          {
+            attempt_id: null,
+            attempt_revision: null,
+            expires_at: null,
+            last_revision: null,
+            last_receipt_id: null,
+          },
+          eq(db.tables.pds_host_checks.host_id, hostId),
+        );
+        const result = await registry.readHost(hostId);
+        await db.insert("pds_host_lifecycle_events", {
+          id: randomUUID(),
+          host_id: hostId,
+          command_key: commandKey,
+          request,
+          result: JSON.stringify(result),
+          created_at: await db.databaseTime(),
+        });
+        return result as PdsHost;
       });
     },
   };

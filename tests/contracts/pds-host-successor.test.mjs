@@ -601,3 +601,164 @@ test("concurrent stages from one revision admit exactly one", async (t) => {
   );
   assert.equal((await seeded.registry.readHost("host")).revision, 2);
 });
+
+const withdrawal = (revision, commandKey) => ({ revision, commandKey });
+
+test("withdrawing a candidate restores the active revision as the staged one and is idempotent", async (t) => {
+  const { db, seeded } = await modeFixture(t);
+  const { registry, enrollment, checks } = seeded;
+  await stage(registry, {}, { inboundToken: token() });
+  const { attemptId } = await checks.begin("host", 2);
+  await checks.complete("host", 2, attemptId, passingRegistryObservation);
+  assert.equal((await checks.status("host")).last.receiptId, attemptId);
+  const before = await registry.readHost("host");
+  const result = await enrollment.withdraw("host", withdrawal(2, "withdraw"));
+  assert.deepEqual(result, { ...before, stagedRevision: 1 });
+  assert.equal(result.revision, 2);
+  assert.deepEqual(
+    await enrollment.withdraw("host", withdrawal(2, "withdraw")),
+    result,
+  );
+  assert.deepEqual(await registry.readHost("host"), result);
+  assert.equal((await checks.status("host")).last, null);
+  assert.equal(
+    (await db.read("pds_host_lifecycle_events")).filter(
+      (row) => row.command_key === "withdraw",
+    ).length,
+    1,
+  );
+  // The command key is bound to its request.
+  await assert.rejects(
+    enrollment.withdraw("host", withdrawal(3, "withdraw")),
+    /PdsLifecycleConflict/,
+  );
+  await assert.rejects(
+    seeded.lifecycle.transition(
+      "host",
+      "drain",
+      1,
+      result.lifecycleVersion,
+      "withdraw",
+    ),
+    /PdsLifecycleConflict/,
+  );
+});
+
+test("a withdrawal needs a pending candidate of the named revision", async (t) => {
+  const { seeded } = await modeFixture(t);
+  const { registry, enrollment } = seeded;
+  await assert.rejects(
+    enrollment.withdraw("host", withdrawal(2, "nothing-pending")),
+    /PdsEnrollmentConflict/,
+  );
+  await stage(registry, {}, { inboundToken: token() });
+  await assert.rejects(
+    enrollment.withdraw("host", withdrawal(3, "wrong-revision")),
+    /PdsEnrollmentConflict/,
+  );
+  await assert.rejects(
+    enrollment.withdraw("missing", withdrawal(2, "unknown-host")),
+    /PdsEnrollmentConflict/,
+  );
+  await assert.rejects(
+    enrollment.withdraw("host", withdrawal(1, "active-revision")),
+    /InvalidPdsEnrollmentRequest/,
+  );
+  assert.equal((await registry.readHost("host")).stagedRevision, 2);
+  await enrollment.withdraw("host", withdrawal(2, "withdraw"));
+  await assert.rejects(
+    enrollment.withdraw("host", withdrawal(2, "again")),
+    /PdsEnrollmentConflict/,
+  );
+});
+
+test("a withdrawn candidate can be neither checked nor enrolled", async (t) => {
+  const { seeded } = await modeFixture(t);
+  const { registry, enrollment, checks } = seeded;
+  await stage(registry, {}, { inboundToken: token() });
+  await enrollment.withdraw("host", withdrawal(2, "withdraw"));
+  await assert.rejects(checks.begin("host", 2), /PdsHostRevisionConflict/);
+  await assert.rejects(
+    enrollment.attest("host", {
+      revision: 2,
+      receiptId: "00000000-0000-4000-8000-000000000000",
+      idempotencyKey: "attest-withdrawn",
+      emptyStock: true,
+      manifestApplied: true,
+      callbackCredentialApplied: true,
+      restartedBeforeCheck: true,
+    }),
+    /Pds/,
+  );
+  // Staging again supersedes it with the next revision number.
+  assert.equal(
+    (await stage(registry, {}, { inboundToken: token() }, 2, "again")).revision,
+    3,
+  );
+});
+
+test("after a withdrawal the active revision is checked, reauthorized and managed again", async (t) => {
+  let fingerprint = "policy-1";
+  const { seeded } = await modeFixture(t, {
+    policy: (revision) =>
+      revision.hostId === "host" ? fingerprint : "policy-other",
+  });
+  const { registry, enrollment, checks, lifecycle } = seeded;
+  await stage(registry, {}, { inboundToken: token() });
+  await enrollment.withdraw("host", withdrawal(2, "withdraw"));
+  // revision 2 > staged 1 = active 1.
+  fingerprint = "policy-2";
+  const policy = await checks.transitionPolicy("host", 1, 1, fingerprint);
+  assert.deepEqual(policy, { revision: 1, generation: 2, fingerprint });
+  assert.deepEqual(
+    (await lifecycle.candidates()).map((candidate) => candidate.hostId),
+    ["other"],
+  );
+  const { attemptId } = await checks.begin("host", 1);
+  await checks.complete("host", 1, attemptId, passingRegistryObservation);
+  const status = await checks.status("host");
+  assert.equal(status.last.receiptId, attemptId);
+  await enrollment.reauthorize("host", {
+    revision: 1,
+    policyGeneration: 2,
+    receiptId: attemptId,
+    idempotencyKey: "reauthorize-after-withdraw",
+  });
+  // Health samples are bound to the policy generation: sample again.
+  const revision = await registry.readHostRevision("host", 1);
+  for (let pass = 0; pass < 2; pass++)
+    await seeded.health.complete(
+      await seeded.health.claim(
+        "host",
+        1,
+        30_000,
+        0,
+        seeded.policyFor(revision),
+      ),
+      { publicOk: true, internalOk: true },
+    );
+  assert.deepEqual(
+    (await lifecycle.candidates()).map((candidate) => candidate.hostId),
+    ["host", "other"],
+  );
+  let current = await registry.readHost("host");
+  const drained = await lifecycle.transition(
+    "host",
+    "drain",
+    1,
+    current.lifecycleVersion,
+    "drain",
+  );
+  assert.equal(drained.lifecycle, "draining");
+  const enabled = await lifecycle.transition(
+    "host",
+    "enable",
+    1,
+    drained.lifecycleVersion,
+    "enable",
+  );
+  assert.equal(enabled.lifecycle, "enabled");
+  current = await registry.readHost("host");
+  assert.equal(current.revision, 2);
+  assert.equal(current.stagedRevision, 1);
+});
