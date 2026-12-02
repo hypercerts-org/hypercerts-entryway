@@ -37,8 +37,8 @@ through `scripts/pds-registry.mjs`, activates the registry and enables both
 hosts before returning. Start no journey before it. Every live CI job
 (`integration`, `incoming`, `database (<domain>)` and `profiles (<profile>)`)
 sets it; local runs keep the static default until static mode is removed.
-Harness code that opens the live authority database or
-composes product code goes through `tests/support/sandbox-registry.mjs`. The
+Harness code that opens the live authority database goes through
+`tests/support/sandbox-registry.mjs`. The
 sandbox stack sets `ENTRYWAY_TEST_CLIENT=1` so the registry-serving Entryway
 hosts the synthetic OAuth test client for the associated hosts; it is sandbox
 test machinery, never deployment configuration.
