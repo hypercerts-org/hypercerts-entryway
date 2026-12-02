@@ -3,6 +3,8 @@ import test from "node:test";
 import {
   assertSummary,
   healthReached,
+  inboundExpectation,
+  inboundMismatches,
   lifecycleBody,
   promoteBody,
   successorBody,
@@ -264,4 +266,28 @@ test("a host summary carries the asserted facts and no credential", () => {
     /InvalidExpectation/,
   );
   assert.throws(() => assertSummary(summary, ["nokey"]), /InvalidExpectation/);
+});
+
+test("an inbound rotation's expected verifier answers follow its stages", () => {
+  const staged = inboundExpectation("staged", 2, 3);
+  assert.deepEqual(Object.keys(staged), [
+    "previousRev2",
+    "previousRev3",
+    "currentRev2",
+    "currentRev3",
+  ]);
+  assert.deepEqual(staged.previousRev2, { stored: true, callback: true });
+  assert.deepEqual(staged.currentRev3, { stored: true, callback: false });
+  const promoted = inboundExpectation("promoted", 2, 3);
+  assert.deepEqual(promoted.previousRev2, { stored: true, callback: false });
+  assert.deepEqual(promoted.currentRev3, { stored: true, callback: true });
+  const revoked = inboundExpectation("revoked", 2, 3);
+  assert.deepEqual(revoked.previousRev2, { stored: false, callback: false });
+  assert.deepEqual(revoked.currentRev3, { stored: true, callback: true });
+  assert.deepEqual(inboundMismatches(promoted, promoted), []);
+  assert.deepEqual(inboundMismatches(staged, promoted), [
+    "previousRev2",
+    "currentRev3",
+  ]);
+  assert.throws(() => inboundExpectation("other", 2, 3), /InvalidStage/);
 });

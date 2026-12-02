@@ -26,7 +26,7 @@ export SANDBOX_CHECKOUT="$sandbox"
 mkdir -p "$artifacts"
 # Phase identity comes from the controller, never from a command or request body.
 case "$command" in
-  fresh|fresh-group|prepare|up|registry-enroll|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-stock-check|resilience-profiles|database-profile|browser|incoming-late-cutover|registry-placement|registry-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help) ;;
+  fresh|fresh-group|prepare|up|registry-enroll|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-stock-check|resilience-profiles|database-profile|browser|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help) ;;
   *) echo 'code=UNKNOWN_PHASE'; exit 2 ;;
 esac
 printf 'phase=%s status=started\n' "$command"
@@ -145,7 +145,7 @@ case "$command" in
     start_group incoming incoming-public-journey incoming-public-failures
     start_group journeys browser contracts resilience
     start_group migration migration interop-acceptance
-    start_group registry registry-placement registry-mode-change
+    start_group registry registry-placement registry-mode-change registry-rotation
     start_group faults plc-recovery process-crash managed-recovery authority-drills
     result=0
     for i in "${!pids[@]}"; do
@@ -163,7 +163,7 @@ case "$command" in
     (( $# > 0 )) || { echo 'fresh-group needs at least one step' >&2; exit 2; }
     for step in "$@"; do
       case "$step" in
-        registry-bootstrap|registry-operator|registry-stock-check|registry-enroll|browser|contracts|incoming-late-cutover|registry-placement|registry-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience) ;;
+        registry-bootstrap|registry-operator|registry-stock-check|registry-enroll|browser|contracts|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience) ;;
         *) echo "Unknown fresh-group step: $step" >&2; exit 2 ;;
       esac
     done
@@ -372,6 +372,86 @@ case "$command" in
     change_mode stock
     registry_admin show pds1 activeRevision=3 staged=false lifecycle=enabled candidate=none
     mode_phase after-stock
+    ;;
+  registry-rotation)
+    require_state
+    prepare_incoming_access
+    # Credential rotation of an associated host without re-enrolling it: the
+    # outbound admin password and the inbound callback token of pds2, then the
+    # registry keyring. Every rotation follows the runbook: stage a successor,
+    # apply on the PDS and restart it, check, promote. The previous secrets
+    # copied to /fixture for the probe are deleted by the exit trap, and so is
+    # the private cross-phase state. Rotation rewrites sandbox secrets, so this
+    # runs last in its sandbox.
+    rotation_state=$(mktemp -d "$sandbox/.registry-rotation.XXXXXX")
+    rotation_cleanup() {
+      compose run --rm --no-deps configure node -e 'const fs = require("fs"); for (const name of fs.readdirSync("/fixture")) if (name.startsWith("previous-")) fs.unlinkSync(`/fixture/${name}`)'
+    }
+    trap 'result=$?; rotation_cleanup || (( result )) || result=1; rm -rf -- "$rotation_state" || (( result )) || result=1; printf "phase=%s status=finished exit=%s\n" "$command" "$result"; exit "$result"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    rotation_phase() {
+      printf 'rotation-phase=%s status=started\n' "$1"
+      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$rotation_state:/run/registry-rotation" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_ROTATION=1 -e "REGISTRY_ROTATION_PHASE=$1" -e REGISTRY_ROTATION_STATE=/run/registry-rotation/state.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/registry-rotation-$1.log" | python3 "$root/scripts/ci-summary.py"
+    }
+    rotate_secret() { compose run --rm --no-deps configure node tests/support/rotate-sandbox-secret.mjs "$@"; }
+    credential_probe() { compose run --rm --no-deps test node tests/support/registry-credential-probe.mjs "$@"; }
+    # A promotion that changes exactly the named credential.
+    promote_changing() {
+      local promoted
+      promoted=$(registry_admin promote pds2) || return 1
+      echo "$promoted"
+      [[ "$promoted" == *"\"changes\":[\"$1\"]"* ]] || { echo "code=UNEXPECTED_CHANGES expected=$1" >&2; return 1; }
+    }
+    restart_pds2() {
+      compose restart pds2
+      compose up -d --wait pds2
+    }
+    registry_admin show pds2 activeRevision=1 lifecycle=enabled association=associated candidate=none
+    rotation_phase seed
+    # Outbound password: the PDS operator sets it on the PDS, the registry
+    # stages it, and the account admin call then needs the new revision.
+    rotate_secret outbound pds2
+    registry_admin stage pds2 outbound
+    restart_pds2
+    promote_changing outbound
+    registry_admin show pds2 activeRevision=2 lifecycle=enabled association=associated candidate=none
+    credential_probe outbound pds2
+    rotation_phase after-outbound
+    # Inbound token: Entryway's stored verifier only. The reference PDS never
+    # sends the token, so this does not prove inbound use by the PDS.
+    rotate_secret inbound pds2
+    registry_admin stage pds2 inbound
+    restart_pds2
+    # Let health settle after the restart before the probe.
+    registry_admin wait-healthy pds2
+    credential_probe inbound pds2 2 3 --expect staged
+    promote_changing inbound
+    registry_admin show pds2 activeRevision=3 lifecycle=enabled association=associated candidate=none
+    credential_probe inbound pds2 2 3 --expect promoted
+    registry_admin revoke-callback pds2 2 | grep -q '"revoked":true'
+    credential_probe inbound pds2 2 3 --expect revoked
+    # Keyring: a new active key, Entryway restarted with both keys, every
+    # stored credential rewrapped, then restarted with only the new key.
+    key_id=$(rotate_secret keyring-add | sed -n 's/^keyring active //p' | tr -d '\r')
+    [[ "$key_id" =~ ^sandbox-[0-9]+$ ]] || { echo 'code=NEW_KEY_NOT_REPORTED' >&2; exit 1; }
+    restart_entryway_observed
+    rewrapped=$(registry_admin rewrap "$key_id")
+    echo "$rewrapped"
+    [[ "$rewrapped" == *'"conflicts":0'* ]] || { echo 'code=REWRAP_CONFLICTS' >&2; exit 1; }
+    referenced=
+    for _ in $(seq 1 30); do
+      referenced=$(registry_admin status)
+      [[ "$referenced" == *"\"referencedKeyIds\":[\"$key_id\"]"* ]] && break
+      sleep 1
+    done
+    echo "$referenced"
+    [[ "$referenced" == *"\"referencedKeyIds\":[\"$key_id\"]"* ]] || { echo 'code=OLD_KEY_STILL_REFERENCED' >&2; exit 1; }
+    rotate_secret keyring-retire sandbox
+    restart_entryway_observed
+    credential_probe outbound pds1
+    credential_probe outbound pds2
+    rotation_phase after-keyring
     ;;
   contracts)
     require_state
@@ -628,7 +708,7 @@ JS
     deno task sandbox status
     ;;
   *)
-    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|registry-enroll|browser|incoming-late-cutover|registry-placement|registry-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
+    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|registry-enroll|browser|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
     echo 'all requires a fresh project fixture; down retains state and volumes. No implicit reset.'
     ;;
 esac

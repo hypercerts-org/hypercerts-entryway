@@ -19,6 +19,7 @@
 //   revoke-callback <host> <revision> | rewrap <keyId> | status
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { openRegistryCli, parseFailure } from "./registry-cli.mjs";
@@ -132,6 +133,53 @@ export function assertSummary(summary, expectations) {
     0,
     `Unexpected host state (${failed.join("; ")})`,
   );
+}
+
+/**
+ * What the stored inbound verifier must answer for the previous and the
+ * current callback token on the old and the new revision, by stage of an
+ * inbound rotation of an associated host. `stored` is the revision's own
+ * verifier (revoked tokens fail it); `callback` is the placement check, which
+ * accepts only the active revision. Keys are `<token>Rev<revision>`.
+ */
+export function inboundExpectation(stage, oldRevision, newRevision) {
+  const no = { stored: false, callback: false };
+  const table = {
+    // Staged, not promoted: the old token still serves the active revision;
+    // the new token is stored on the candidate but not yet accepted.
+    staged: {
+      previous: [{ stored: true, callback: true }, no],
+      current: [no, { stored: true, callback: false }],
+    },
+    // Promoted: the new token serves; the old revision no longer verifies a
+    // callback, though its verifier still holds the old token until revoked.
+    promoted: {
+      previous: [{ stored: true, callback: false }, no],
+      current: [no, { stored: true, callback: true }],
+    },
+    // The old revision's token revoked: the old token is valid nowhere.
+    revoked: {
+      previous: [no, no],
+      current: [no, { stored: true, callback: true }],
+    },
+  }[stage];
+  assert.ok(table, "InvalidStage");
+  const revisions = [oldRevision, newRevision];
+  return Object.fromEntries(
+    ["previous", "current"].flatMap((token) =>
+      revisions.map((revision, index) => [
+        `${token}Rev${revision}`,
+        table[token][index],
+      ]),
+    ),
+  );
+}
+
+/** Keys of a probe result that differ from the expectation, by name. */
+export function inboundMismatches(result, expectation) {
+  return Object.entries(expectation)
+    .filter(([key, wanted]) => !isDeepStrictEqual(result[key], wanted))
+    .map(([key]) => key);
 }
 
 /** Whether `show` reports the wanted health for the active revision. */

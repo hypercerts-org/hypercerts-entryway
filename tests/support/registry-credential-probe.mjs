@@ -3,7 +3,7 @@
 // entryway data volume is at /entryway-data; browser specs open the same
 // database the same way). It prints booleans and counts only.
 //
-//   inbound <host> <oldRevision> <newRevision>
+//   inbound <host> <oldRevision> <newRevision> [--expect staged|promoted|revoked]
 //     For each revision and each of the previous and current callback tokens
 //     (/fixture/previous-<host>-inbound and /fixture/hosts.json): whether
 //     registry.verifyInbound accepts it, and whether
@@ -17,10 +17,15 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { loadDatabaseConfiguration } from "../../dist/src/config.mjs";
+import { inboundMismatches, inboundExpectation } from "./registry-admin.mjs";
 import { readSandboxConfig } from "./sandbox-hosts.mjs";
 import { openSandboxDatabase, sandboxRegistry } from "./sandbox-registry.mjs";
 
-const [command, hostId, ...revisions] = process.argv.slice(2);
+const [command, hostId, ...rest] = process.argv.slice(2);
+// `--expect staged|promoted|revoked` asserts the answers of an inbound rotation.
+const flag = rest.indexOf("--expect");
+const expectedStage = flag === -1 ? undefined : rest[flag + 1];
+const revisions = flag === -1 ? rest : rest.slice(0, flag);
 assert.match(hostId ?? "", /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 const config = await readSandboxConfig();
 const fixture = config.pds.find((host) => host.id === hostId);
@@ -47,6 +52,13 @@ try {
       ).trim(),
       current: fixture.callbackToken,
     };
+    // The placement check also compares the caller's public URL with the
+    // revision's stored one; that comparison is not under test, so the stored
+    // URL of the active revision is passed.
+    const { publicUrl } = await registry.readHostRevision(
+      hostId,
+      host.activeRevision,
+    );
     const result = { hostId, activeRevision: host.activeRevision };
     for (const [name, token] of Object.entries(tokens))
       for (const revision of numbers) {
@@ -54,12 +66,22 @@ try {
         const callback = await placement.verifyCallback(
           hostId,
           revision,
-          fixture.url,
+          publicUrl,
           token,
         );
         result[`${name}Rev${revision}`] = { stored, callback };
       }
     console.log(JSON.stringify(result));
+    if (expectedStage !== undefined) {
+      const wrong = inboundMismatches(
+        result,
+        inboundExpectation(expectedStage, numbers[0], numbers[1]),
+      );
+      if (wrong.length > 0) {
+        console.error(`inbound ${expectedStage} mismatch: ${wrong.join(" ")}`);
+        process.exitCode = 1;
+      }
+    }
   } else if (command === "outbound") {
     assert.equal(revisions.length, 0, "InvalidArguments");
     let decrypted = 0;

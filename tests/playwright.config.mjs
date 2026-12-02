@@ -68,6 +68,16 @@ if (
   )
 )
   throw new Error("Unknown registry mode-change phase");
+// The credential-rotation gate is selected only by `./tests/local.sh
+// registry-rotation`, which rotates secrets and restarts services between its
+// phases.
+const rotation = process.env.REGISTRY_ROTATION === "1";
+const rotationPhase = process.env.REGISTRY_ROTATION_PHASE ?? "";
+if (
+  rotation &&
+  !["seed", "after-outbound", "after-keyring"].includes(rotationPhase)
+)
+  throw new Error("Unknown registry rotation phase");
 // Every preparation flow displays the one-time arrival code. Do not copy
 // their DOM into failure reports.
 if (
@@ -82,6 +92,11 @@ if (
 )
   process.env.PLAYWRIGHT_NO_COPY_PROMPT = "1";
 const selected = [
+  [
+    rotation,
+    `registry-rotation-${rotationPhase}`,
+    "registry-rotation.spec.mjs",
+  ],
   [
     modeChange,
     `registry-mode-change-${modeChangePhase}`,

@@ -111,7 +111,7 @@ export async function expectNoRepositoryForHandle(config, handle, hosts) {
   }
 }
 
-/** A session at Entryway with the saved handle and password. */
+/** A session at Entryway with the saved handle and password (a new token each call). */
 export async function createSession(config, { handle, password }) {
   const response = await call(
     config.issuer,
@@ -120,5 +120,10 @@ export async function createSession(config, { handle, password }) {
       body: { identifier: handle, password },
     },
   );
-  return { status: response.status, did: json(response).did };
+  const session = json(response);
+  return {
+    status: response.status,
+    did: session.did,
+    accessJwt: session.accessJwt,
+  };
 }

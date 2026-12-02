@@ -135,7 +135,8 @@ esac
         steps = ["run: *package-network-diagnostics", "ci-ownership.py register",
                  "run: bash tests/local.sh prepare", "run: bash tests/local.sh up",
                  "run: bash tests/local.sh registry-placement",
-                 "run: bash tests/local.sh registry-mode-change", "if: always()",
+                 "run: bash tests/local.sh registry-mode-change",
+                 "run: bash tests/local.sh registry-rotation", "if: always()",
                  "ci-ownership.py cleanup"]
         positions = [registry.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
@@ -200,11 +201,11 @@ esac
     def test_registry_gates_are_selectable_and_grouped(self):
         source = Path(__file__).resolve().parents[2]
         local = (source / "tests/local.sh").read_text()
-        self.assertIn("start_group registry registry-placement registry-mode-change\n", local)
+        self.assertIn("start_group registry registry-placement registry-mode-change registry-rotation\n", local)
         top = block(local, "case \"$command\" in\n  fresh|", "\n")
         group = block(local, "    for step in \"$@\"; do\n      case \"$step\" in\n", "\n")
         usage = block(local, "Usage: ", "\n")
-        for target in ["registry-placement", "registry-mode-change"]:
+        for target in ["registry-placement", "registry-mode-change", "registry-rotation"]:
             for where in [top, group, usage]:
                 self.assertRegex(where, rf"(?<![a-z-]){target}(?![a-z-])")
         phases = block(local, "\n  registry-placement)\n", "\n    ;;\n")
@@ -226,6 +227,20 @@ esac
                  "promote pds1 --mode-declared", "restart_entryway_observed", "wait-healthy pds1"]
         positions = [steps.index(step) for step in order]
         self.assertEqual(positions, sorted(positions))
+        rotation = block(local, "\n  registry-rotation)\n", "\n    ;;\n")
+        order = ["rotation_phase seed", "rotate_secret outbound pds2", "registry_admin stage pds2 outbound",
+                 "restart_pds2\n    promote_changing outbound", "rotation_phase after-outbound",
+                 "rotate_secret inbound pds2", "registry_admin stage pds2 inbound",
+                 "restart_pds2\n    # Let health settle after the restart before the probe.\n    registry_admin wait-healthy pds2\n    credential_probe inbound pds2 2 3 --expect staged",
+                 "promote_changing inbound", "--expect promoted", "revoke-callback pds2 2",
+                 "--expect revoked", "rotate_secret keyring-add", "restart_entryway_observed",
+                 "registry_admin rewrap", "rotate_secret keyring-retire sandbox",
+                 "restart_entryway_observed\n    credential_probe outbound pds1\n    credential_probe outbound pds2",
+                 "rotation_phase after-keyring"]
+        positions = [rotation.index(step) for step in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("previous-", rotation.split("trap '", 1)[0])
+        self.assertIn("rotation_cleanup", rotation.split("trap '", 1)[1].split("' EXIT", 1)[0])
         restart = block(local, "restart_entryway_observed() {\n", "\n}\n")
         self.assertIn("RESTART_NOT_OBSERVED", restart)
 
