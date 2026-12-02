@@ -244,6 +244,36 @@ esac
         restart = block(local, "restart_entryway_observed() {\n", "\n}\n")
         self.assertIn("RESTART_NOT_OBSERVED", restart)
 
+    def test_local_acceptance_targets_are_selectable_and_ordered(self):
+        source = Path(__file__).resolve().parents[2]
+        local = (source / "tests/local.sh").read_text()
+        ci = (source / ".github/workflows/ci.yml").read_text()
+        top = block(local, "case \"$command\" in\n  fresh|", "\n")
+        group = block(local, "    for step in \"$@\"; do\n      case \"$step\" in\n", "\n")
+        usage = block(local, "Usage: ", "\n")
+        for target in ["registry-placement-two-node", "incoming-mode-change"]:
+            for where in [top, group, usage]:
+                self.assertRegex(where, rf"(?<![a-z-]){target}(?![a-z-])")
+            # Local acceptance only: neither is a CI gate or part of `fresh`.
+            self.assertNotIn(target, ci)
+            self.assertNotIn(f"start_group {target}", local)
+        # Each runs alone in its own group, which exports the profile or build.
+        self.assertIn("incoming-mode-change runs in its own fresh group", local)
+        self.assertRegex(local, r"registry-placement-two-node \]\]; then\n\s+\(\( \$# == 1 \)\)")
+        run = block(local, "\n  _incoming-mode-change-run)\n", "\n    ;;\n")
+        order = ["registry_admin show pds1 activeRevision=1 staged=false", "mode_phase unclaimed",
+                 "change_mode staged", "activeRevision=2 staged=true", "mode_phase after-staged",
+                 "mode_phase staged-claim", "stage pds1 mode stock --expect-blocked",
+                 "restart_entryway_observed\n    mode_phase staged-finish", "change_mode stock",
+                 "activeRevision=3 staged=false", "mode_phase after-stock"]
+        positions = [run.rindex(step) for step in order]
+        self.assertEqual(positions, sorted(positions))
+        steps = block(run, "    change_mode() {\n", "    }\n")
+        order = ["stage pds1 mode", "compose restart pds1", "compose up -d --wait pds1",
+                 "promote pds1 --mode-declared", "restart_entryway_observed", "wait-healthy pds1"]
+        positions = [steps.index(step) for step in order]
+        self.assertEqual(positions, sorted(positions))
+
     def test_every_sandbox_enrolls_before_any_step(self):
         source = Path(__file__).resolve().parents[2]
         local = (source / "tests/local.sh").read_text()

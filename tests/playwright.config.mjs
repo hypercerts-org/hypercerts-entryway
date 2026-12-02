@@ -64,11 +64,18 @@ if (
 // mode and restarts services between them.
 const modeChange = process.env.REGISTRY_MODE_CHANGE === "1";
 const modeChangePhase = process.env.REGISTRY_MODE_CHANGE_PHASE ?? "";
+// The staged-claim phases need the pinned capability build and run only from
+// `./tests/local.sh incoming-mode-change` (MODE_CHANGE_LIVE=1).
+const modeChangeLive = process.env.MODE_CHANGE_LIVE === "1";
 if (
   modeChange &&
-  !["prepare", "finish-claimed", "after-staged", "after-stock"].includes(
-    modeChangePhase,
-  )
+  ![
+    "prepare",
+    "finish-claimed",
+    "after-staged",
+    "after-stock",
+    ...(modeChangeLive ? ["unclaimed", "staged-claim", "staged-finish"] : []),
+  ].includes(modeChangePhase)
 )
   throw new Error("Unknown registry mode-change phase");
 // The credential-rotation gate is selected only by `./tests/local.sh

@@ -26,7 +26,7 @@ export SANDBOX_CHECKOUT="$sandbox"
 mkdir -p "$artifacts"
 # Phase identity comes from the controller, never from a command or request body.
 case "$command" in
-  fresh|fresh-group|prepare|up|registry-enroll|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-stock-check|resilience-profiles|database-profile|browser|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help) ;;
+  fresh|fresh-group|prepare|up|registry-enroll|_incoming-late-cutover-run|_incoming-mode-change-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-stock-check|resilience-profiles|database-profile|browser|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help) ;;
   *) echo 'code=UNKNOWN_PHASE'; exit 2 ;;
 esac
 printf 'phase=%s status=started\n' "$command"
@@ -168,7 +168,7 @@ case "$command" in
     (( $# > 0 )) || { echo 'fresh-group needs at least one step' >&2; exit 2; }
     for step in "$@"; do
       case "$step" in
-        registry-bootstrap|registry-operator|registry-stock-check|registry-enroll|browser|contracts|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience) ;;
+        registry-bootstrap|registry-operator|registry-stock-check|registry-enroll|browser|contracts|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience) ;;
         *) echo "Unknown fresh-group step: $step" >&2; exit 2 ;;
       esac
     done
@@ -178,6 +178,10 @@ case "$command" in
     for step in "$@"; do
       if [[ "$step" == incoming-late-cutover ]]; then
         (( $# == 1 )) || { echo 'incoming-late-cutover runs in its own fresh group' >&2; exit 2; }
+        export ENTRYWAY_LATE_CUTOVER=1
+      fi
+      if [[ "$step" == incoming-mode-change ]]; then
+        (( $# == 1 )) || { echo 'incoming-mode-change runs in its own fresh group' >&2; exit 2; }
         export ENTRYWAY_LATE_CUTOVER=1
       fi
       if [[ "$step" == incoming-two-node || "$step" == account-lifecycle-two-node || "$step" == registry-placement-two-node ]]; then
@@ -228,6 +232,8 @@ case "$command" in
       echo "== $step"
       if [[ "$step" == incoming-late-cutover ]]; then
         "$root/tests/local.sh" _incoming-late-cutover-run
+      elif [[ "$step" == incoming-mode-change ]]; then
+        "$root/tests/local.sh" _incoming-mode-change-run
       else
         "$root/tests/local.sh" "$step"
       fi
@@ -374,6 +380,49 @@ case "$command" in
     change_mode staged
     registry_admin show pds1 activeRevision=2 staged=true lifecycle=enabled candidate=none
     mode_phase after-staged
+    change_mode stock
+    registry_admin show pds1 activeRevision=3 staged=false lifecycle=enabled candidate=none
+    mode_phase after-stock
+    ;;
+  incoming-mode-change)
+    exec "$root/tests/local.sh" fresh-group incoming-mode-change
+    ;;
+  _incoming-mode-change-run)
+    require_state
+    prepare_incoming_access
+    # Local acceptance on the pinned capability build (fresh-group exports
+    # ENTRYWAY_LATE_CUTOVER). A real mode change of pds1 in both directions,
+    # each as stage, PDS restart, promote with the operator's declaration and
+    # Entryway restart, with a staged migration claimed under the staged mode,
+    # refused a mode change while unfinished, and completed after a restart.
+    # Cross-phase state is one private file outside the artifact directory.
+    mode_state=$(mktemp -d "$sandbox/.incoming-mode-change.XXXXXX")
+    trap 'result=$?; rm -rf -- "$mode_state" || (( result )) || result=1; printf "phase=%s status=finished exit=%s\n" "$command" "$result"; exit "$result"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    mode_phase() {
+      printf 'mode-change-phase=%s status=started\n' "$1"
+      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$mode_state:/run/registry-mode-change" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_MODE_CHANGE=1 -e MODE_CHANGE_LIVE=1 -e "REGISTRY_MODE_CHANGE_PHASE=$1" -e REGISTRY_MODE_CHANGE_STATE=/run/registry-mode-change/state.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/incoming-mode-change-$1.log" | python3 "$root/scripts/ci-summary.py"
+    }
+    # The sandbox PDS reads no mode flag, so the restart applies no setting;
+    # the declaration is a fixture declaration (see registry-admin.mjs).
+    change_mode() {
+      registry_admin stage pds1 mode "$1"
+      compose restart pds1
+      compose up -d --wait pds1
+      registry_admin promote pds1 --mode-declared
+      restart_entryway_observed
+      registry_admin wait-healthy pds1
+    }
+    registry_admin show pds1 activeRevision=1 staged=false lifecycle=enabled candidate=none
+    mode_phase unclaimed
+    change_mode staged
+    registry_admin show pds1 activeRevision=2 staged=true lifecycle=enabled candidate=none
+    mode_phase after-staged
+    mode_phase staged-claim
+    registry_admin stage pds1 mode stock --expect-blocked
+    restart_entryway_observed
+    mode_phase staged-finish
     change_mode stock
     registry_admin show pds1 activeRevision=3 staged=false lifecycle=enabled candidate=none
     mode_phase after-stock
@@ -727,7 +776,7 @@ JS
     deno task sandbox status
     ;;
   *)
-    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|registry-enroll|browser|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
+    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|registry-enroll|browser|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
     echo 'all requires a fresh project fixture; down retains state and volumes. No implicit reset.'
     ;;
 esac

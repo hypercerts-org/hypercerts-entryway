@@ -7,6 +7,7 @@ import {
   call,
   createSourceAccount,
   expectDestinationServes,
+  json,
   ok,
 } from "../support/helpers/incoming-journey.mjs";
 import {
@@ -15,16 +16,19 @@ import {
   handoffMethod,
   incomingCall,
   inviteFields,
+  plcAudit,
   plcHead,
   prepareIncoming,
   refreshAtEntryway,
   refusal,
   serviceAuth,
+  signAtSource,
   signHandoff,
   transferAndActivate,
 } from "../support/helpers/incoming-failures.mjs";
 import {
   accountLabel,
+  createSession,
   hostsHolding,
   xrpcSignup,
 } from "../support/helpers/registry-gates.mjs";
@@ -37,6 +41,15 @@ import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 // order). Incoming offers go to the first eligible host, which is pds1. A stock
 // build never serves a staged claim, so staged offers are only prepared and
 // refused here; the claim of a staged offer is local acceptance.
+//
+// With MODE_CHANGE_LIVE=1, `./tests/local.sh incoming-mode-change` runs the
+// same mode change on the pinned capability build, where a staged claim is
+// served. Its extra phases are `unclaimed` (an unclaimed stock offer),
+// `staged-claim` (a staged offer claimed by createAccount and its repository
+// imported, stopping before the PLC submission) and `staged-finish` (the saved
+// staged contract resumed after an Entryway restart: signed from the saved
+// PLC head, submitted, activated). The shell proves in between that a mode
+// change is refused while the staged arrival is unfinished.
 //
 // Cross-phase state (source sessions, passwords, arrival codes, one signed
 // handoff) lives in one private file outside the artifact directory, deleted by
@@ -54,7 +67,8 @@ test.beforeAll(async () => {
   assert.equal(access.project, process.env.INCOMING_PROJECT);
   config = await readSandboxConfig();
   assert.ok(statePath?.startsWith("/run/"), "private mode-change state path");
-  if (phase !== "prepare") state = JSON.parse(readFileSync(statePath, "utf8"));
+  if (!["prepare", "unclaimed"].includes(phase))
+    state = JSON.parse(readFileSync(statePath, "utf8"));
 });
 test.afterAll(() => {
   if (phase) writeFileSync(statePath, JSON.stringify(state), { mode: 0o600 });
@@ -171,6 +185,162 @@ async function expectNothingArrived(user, headBefore) {
     await destinationRepoStatus(pds1Url(), user.source.did),
     "no destination repository",
   ).toEqual({ status: 400, error: "RepoNotFound" });
+}
+
+if (phase === "unclaimed") {
+  test("an unclaimed stock offer is prepared on the stock revision", async ({
+    browser,
+  }) => {
+    state.unclaimed = await newUser(browser, "unclaimed");
+    expect(modeOf(state.unclaimed.prepared)).toBe("stock");
+  });
+}
+
+if (phase === "staged-claim") {
+  test("a staged offer is claimed by createAccount and its repository imported, stopping before the PLC submission", async ({
+    browser,
+  }) => {
+    const user = await newUser(browser, "stagedclaim");
+    expect(modeOf(user.prepared)).toBe("staged");
+    expect(user.prepared.handoff).toBeUndefined();
+    user.recoveryKey = (await Secp256k1Keypair.create()).did();
+    const claimed = await incomingCall(config, creationMethod, {
+      jwt: await serviceAuth(access, config, user.source, creationMethod),
+      code: user.prepared.arrivalCode,
+      body: {
+        did: user.source.did,
+        handle: user.destinationHandle,
+        password: user.password,
+        recoveryKey: user.recoveryKey,
+        ...(await inviteFields(config)),
+      },
+    });
+    expect({ status: claimed.status, error: claimed.error }).toEqual({
+      status: 200,
+      error: null,
+    });
+    expect(claimed.body.did).toBe(user.source.did);
+    expect(claimed.body.active).toBe(false);
+    user.refreshJwt = claimed.body.refreshJwt;
+    const endpoint = user.prepared.destinationEndpoint;
+    const exported = await call(access.sourceUrl, "com.atproto.sync.getRepo", {
+      params: { did: user.source.did },
+    });
+    expect(exported.status, "source export status").toBe(200);
+    ok(
+      await call(endpoint, "com.atproto.repo.importRepo", {
+        token: claimed.body.accessJwt,
+        bytes: exported.content,
+        type: "application/vnd.ipld.car",
+      }),
+      "destination import",
+    );
+    const status = json(
+      await call(endpoint, "com.atproto.server.checkAccountStatus", {
+        token: claimed.body.accessJwt,
+      }),
+    );
+    expect(status.activated).toBe(false);
+    // The identity is still the source's: nothing is published yet.
+    expect(await plcHead(access, user.source.did)).toBeTruthy();
+    state.stagedClaimed = user;
+  });
+}
+
+if (phase === "staged-finish") {
+  test("the claimed staged arrival resumes under its saved contract and completes", async () => {
+    const user = state.stagedClaimed;
+    const { source, prepared } = user;
+    const endpoint = prepared.destinationEndpoint;
+    const refreshed = await refreshAtEntryway(config, user.refreshJwt);
+    expect(refreshed.status).toBe(200);
+    const token = refreshed.body.accessJwt;
+    expect(
+      json(
+        await call(endpoint, "com.atproto.server.checkAccountStatus", {
+          token,
+        }),
+      ).activated,
+    ).toBe(false);
+    const history = await plcAudit(access, source.did);
+    // The operation is built on the head saved at preparation, which is still
+    // the source's head: the staged contract was not touched by the restarts.
+    expect(history.at(-1).cid).toBe(prepared.expectedPlcHead);
+    const recommended = json(
+      await call(
+        endpoint,
+        "com.atproto.identity.getRecommendedDidCredentials",
+        {
+          token,
+        },
+      ),
+    );
+    expect(recommended.services.atproto_pds.endpoint).toBe(endpoint);
+    const sourceIdentity = history.at(-1).operation;
+    const primaryHandle = sourceIdentity.alsoKnownAs.findIndex((alias) =>
+      alias.startsWith("at://"),
+    );
+    const rotationKeys = [user.recoveryKey, ...prepared.approvedRotationKeys];
+    const operation = await signAtSource(access, {
+      source,
+      sourceEmail: user.sourceEmail,
+      fields: {
+        ...recommended,
+        alsoKnownAs: [
+          `at://${user.destinationHandle}`,
+          ...sourceIdentity.alsoKnownAs.filter(
+            (_, index) => index !== primaryHandle,
+          ),
+        ],
+        verificationMethods: {
+          ...sourceIdentity.verificationMethods,
+          atproto: recommended.verificationMethods.atproto,
+        },
+        services: { ...sourceIdentity.services, ...recommended.services },
+        rotationKeys,
+      },
+    });
+    expect(operation.prev).toBe(prepared.expectedPlcHead);
+    ok(
+      await call(endpoint, "com.atproto.identity.submitPlcOperation", {
+        token,
+        body: { operation },
+      }),
+      "destination submitPlcOperation",
+    );
+    ok(
+      await call(endpoint, "com.atproto.server.activateAccount", { token }),
+      "destination activateAccount",
+    );
+    expect(
+      json(
+        await call(endpoint, "com.atproto.server.checkAccountStatus", {
+          token,
+        }),
+      ).activated,
+    ).toBe(true);
+    await expectDestinationServes(access, {
+      endpoint,
+      did: source.did,
+      inventory: asInventory(user),
+      handle: user.destinationHandle,
+    });
+    const session = await createSession(config, {
+      handle: user.destinationHandle,
+      password: user.password,
+    });
+    expect({ status: session.status, did: session.did }).toEqual({
+      status: 200,
+      did: source.did,
+    });
+    ok(
+      await call(access.sourceUrl, "com.atproto.server.deactivateAccount", {
+        token: source.accessJwt,
+        body: {},
+      }),
+      "source deactivation",
+    );
+  });
 }
 
 if (phase === "prepare") {
