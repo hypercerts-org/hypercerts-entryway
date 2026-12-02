@@ -203,10 +203,12 @@ async function fixture({ concreteKey = false } = {}) {
       return { operation: signed(heads.initial), cid: heads.handoff };
     },
   };
+  const moveEndpoints = [];
   const signer = {
     keyReference: "test",
-    async signMigrationMove({ handle }, authorize) {
+    async signMigrationMove({ handle, targetPdsUrl }, authorize) {
       assert.equal(handle, "moved.entryway.test");
+      moveEndpoints.push(targetPdsUrl);
       const operation = signed(heads.handoff);
       const { sig: _signature, ...facts } = operation;
       await authorize(operation, facts, heads.moved);
@@ -287,6 +289,7 @@ async function fixture({ concreteKey = false } = {}) {
     composed,
     accounts,
     custodyEvents,
+    moveEndpoints,
     target,
     ownership,
     async recover() {
@@ -612,6 +615,10 @@ test("registry external workflow imports the reserved revision and routes the re
     .activeRevision;
   assert.equal(started.targetPdsRevision, activeRevision);
   assert.equal((await f.make().resume(started.id, f.actor)).phase, "complete");
+  // The stored target keeps the registry's canonical URL; the signed move
+  // publishes the stock PLC endpoint, the bare origin.
+  assert.equal(started.targetPdsUrl, "https://target.test/");
+  assert.deepEqual(f.moveEndpoints, ["https://target.test"]);
   const row = await f.accounts.getByDid(f.input.did);
   assert.equal(row.pdsRevision, activeRevision);
   assert.equal(row.status, "active");

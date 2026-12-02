@@ -8,6 +8,7 @@ import { DomainError } from "../../accounts/errors.js";
 import { advance, commandFor, requireSameOwner } from "./state-machine.js";
 import { createHash } from "node:crypto";
 import { publicKeyAlgorithm } from "../../plc/custody.js";
+import { registryPlcEndpoint } from "../../plc/policy.js";
 import { MigrationError } from "./errors.js";
 import type {
   DestinationPrincipalPort,
@@ -420,12 +421,33 @@ export class ExternalMigrationService {
                     }
                   : undefined,
               );
+              // A registry destination publishes the PLC form of its reserved
+              // revision (the bare origin for a stock host), as registration,
+              // arrivals and managed moves do; the stored URL stays canonical.
+              const reserved = await this.requirePlacement(w);
+              const revision =
+                reserved &&
+                (await this.d.placement!.resolve(
+                  reserved.host_id,
+                  reserved.revision,
+                ));
+              if (reserved && revision?.url !== w.targetPdsUrl)
+                throw new DomainError(
+                  "InvalidAccount",
+                  400,
+                  "Migration placement changed",
+                );
               const s = await this.d.plcRotationSigner.signMigrationMove(
                 {
                   workflowId: w.id,
                   did: w.did,
                   handoffOperation: w.handoffOperation,
-                  targetPdsUrl: w.targetPdsUrl,
+                  targetPdsUrl: revision
+                    ? registryPlcEndpoint(
+                        revision.url,
+                        revision.stagedIncomingMigration,
+                      )
+                    : w.targetPdsUrl,
                   targetRepositoryKey: k,
                   handle: w.handle,
                 },

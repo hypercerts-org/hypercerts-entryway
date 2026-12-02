@@ -40,6 +40,12 @@ export interface ExternalMigrationPlacement {
   read(
     claim: OperationClaim,
   ): Promise<ExternalMigrationPlacementReservation | undefined>;
+  /** The reserved revision's public URL and stage, from which the signed
+   * move derives its PLC endpoint. */
+  resolve(
+    hostId: string,
+    revision: number,
+  ): Promise<{ url: string; stagedIncomingMigration: boolean } | undefined>;
   beginFirstDispatch(
     claim: OperationClaim,
     reservationId: string,
