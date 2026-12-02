@@ -276,3 +276,114 @@ test("check response returns the committed attempt despite a later status", asyn
   assert.equal((await response.json()).outbound.last.revision, 1);
   assert.equal(statusReads, 0);
 });
+
+test("keyring rewrap is admin-only, exact-keyed, refuses a mismatched node and reports counts only", async (t) => {
+  const db = await openTestDatabase();
+  t.after(() => db.close());
+  const publicKey = createECDH("secp256k1");
+  publicKey.generateKeys();
+  const plcKey = await Secp256k1Keypair.create();
+  const config = {
+    issuer: "https://entryway.example",
+    serviceDid: "did:web:entryway.example",
+    jwtPublicHex: publicKey.getPublicKey("hex", "compressed"),
+    plcRotationKeyDid: plcKey.did(),
+    adminPassword: "global-fixture",
+  };
+  const oldKey = randomBytes(32).toString("base64");
+  const newKey = randomBytes(32).toString("base64");
+  const staging = createPdsRegistry(
+    db,
+    parsePdsRegistryKeyring({ activeKeyId: "old", keys: { old: oldKey } }),
+    () => pdsPublicTrust(config),
+  );
+  const outbound = "outbound-rewrap-fixture";
+  await staging.stageHostWithCredentials(
+    {
+      host: {
+        hostId: "candidate",
+        serviceDid: "did:web:candidate.example",
+        publicUrl: "https://candidate.example",
+        internalUrl: "https://candidate.internal",
+        order: 1,
+      },
+      credentials: {
+        outboundPassword: outbound,
+        inboundToken: randomBytes(32).toString("base64url"),
+      },
+    },
+    0,
+    "one",
+  );
+  const keyring = parsePdsRegistryKeyring({
+    activeKeyId: "new",
+    keys: { old: oldKey, new: newKey },
+  });
+  const registry = createPdsRegistry(db, keyring, () => pdsPublicTrust(config));
+  const { admin } = await createProtocolRouting({
+    config,
+    db,
+    accounts: { get: async () => null },
+  });
+  const app = express();
+  app.use(express.json());
+  mountPdsRegistryRoutes({
+    app,
+    config,
+    registry,
+    keyring,
+    keyStatus: () => pdsRegistryKeyStatus(db, keyring),
+    admin,
+  });
+  // eslint-disable-next-line no-unused-vars -- Express requires four error-handler arguments.
+  app.use((error, _req, res, _next) =>
+    res.status(error.status ?? 500).json({ error: error.error ?? "Internal" }),
+  );
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const call = (password, path, body) =>
+    fetch(`http://127.0.0.1:${server.address().port}${path}`, {
+      method: body ? "POST" : "GET",
+      headers: {
+        authorization: `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`,
+        ...(body ? { "content-type": "application/json" } : {}),
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+  const rewrap = (password, body) =>
+    call(password, "/admin/pds-registry/keyring/rewrap", body);
+  assert.equal(
+    (await rewrap("host-fixture", { activeKeyId: "new" })).status,
+    401,
+  );
+  for (const body of [
+    {},
+    { activeKeyId: "" },
+    { activeKeyId: 1 },
+    { activeKeyId: "new", extra: true },
+  ])
+    assert.equal((await rewrap("global-fixture", body)).status, 400);
+  const mismatch = await rewrap("global-fixture", { activeKeyId: "old" });
+  assert.equal(mismatch.status, 409);
+  assert.deepEqual(await mismatch.json(), {
+    error: "PdsRegistryKeyringMismatch",
+  });
+  const before = await call("global-fixture", "/admin/pds-registry/status");
+  assert.deepEqual((await before.json()).referencedKeyIds, ["old"]);
+  const done = await rewrap("global-fixture", { activeKeyId: "new" });
+  assert.equal(done.status, 200);
+  const text = await done.text();
+  assert.deepEqual(JSON.parse(text), {
+    rewrapped: 1,
+    alreadyCurrent: 0,
+    conflicts: 0,
+    retiredReplays: 1,
+  });
+  assert.equal(text.includes(outbound), false);
+  const after = await (
+    await call("global-fixture", "/admin/pds-registry/status")
+  ).json();
+  assert.deepEqual(after.referencedKeyIds, ["new"]);
+  assert.equal(after.activeKeyId, "new");
+});

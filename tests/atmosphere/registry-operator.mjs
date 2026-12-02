@@ -49,11 +49,16 @@ try {
     );
   const status = call("status", authFile);
   assert.equal(status.status, 0);
-  assert.deepEqual(JSON.parse(status.stdout), {
+  const { activeKeyId, referencedKeyIds, ...keyStatus } = JSON.parse(
+    status.stdout,
+  );
+  assert.deepEqual(keyStatus, {
     configured: true,
     ready: true,
     missingCount: 0,
   });
+  assert.equal(typeof activeKeyId, "string");
+  assert.equal(Array.isArray(referencedKeyIds), true);
   const stage = () => call("stage", authFile, ["--request-file", requestFile]);
   const first = stage(),
     retry = stage();

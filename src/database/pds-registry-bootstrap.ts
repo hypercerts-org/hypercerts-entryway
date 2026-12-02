@@ -10,6 +10,10 @@ export interface PdsRegistryKeyStatus {
   configured: boolean;
   ready: boolean;
   missingCount: number;
+  /** Key ids are identifiers, not secrets. */
+  activeKeyId: string | null;
+  /** Sorted ids of every key a stored credential or replay row still needs. */
+  referencedKeyIds: string[];
 }
 
 async function readKeyring(path: string): Promise<PdsRegistryKeyring> {
@@ -41,6 +45,8 @@ export async function pdsRegistryKeyStatus(
     configured: keyring !== undefined,
     ready: keyring !== undefined && missingCount === 0,
     missingCount,
+    activeKeyId: keyring?.activeKeyId ?? null,
+    referencedKeyIds: [...referenced].sort(),
   };
 }
 

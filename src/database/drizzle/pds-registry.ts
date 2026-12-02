@@ -304,6 +304,55 @@ export function createPdsRegistry(
     const rows = await db.read("pds_hosts", { where: eq(hosts.id, hostId) });
     return rows[0] && host(rows[0]);
   }
+  async function rewrapCredential(
+    hostId: string,
+    version: number,
+    expectedKeyId: string,
+  ) {
+    const keys = configuredKeyring();
+    return db.transact(async () => {
+      const row = await credentialRow(hostId, version);
+      if (row.key_id !== expectedKeyId) return "conflict";
+      const plaintext = decryptPdsCredential(
+        keys,
+        hostId,
+        "outbound-admin",
+        version,
+        {
+          keyId: row.key_id,
+          nonce: row.nonce,
+          ciphertext: row.ciphertext,
+          tag: row.tag,
+        },
+      );
+      if (row.key_id === keys.activeKeyId) return "already-current";
+      const next = encryptPdsCredential(
+        keys,
+        hostId,
+        "outbound-admin",
+        version,
+        plaintext,
+      );
+      const changed = await db.update(
+        "pds_host_credentials",
+        {
+          key_id: next.keyId,
+          nonce: next.nonce,
+          ciphertext: next.ciphertext,
+          tag: next.tag,
+        },
+        and(
+          eq(credentials.host_id, hostId),
+          eq(credentials.revision, version),
+          eq(credentials.key_id, row.key_id),
+          eq(credentials.nonce, row.nonce),
+          eq(credentials.ciphertext, row.ciphertext),
+          eq(credentials.tag, row.tag),
+        )!,
+      );
+      return changed ? "rewrapped" : "conflict";
+    });
+  }
   return {
     stageHost,
     readManifest,
@@ -571,50 +620,59 @@ export function createPdsRegistry(
         return { revoked: true };
       });
     },
-    async rewrap(hostId, version, expectedKeyId) {
+    rewrap: rewrapCredential,
+    async rewrapAll(expectedActiveKeyId) {
       const keys = configuredKeyring();
-      return db.transact(async () => {
-        const row = await credentialRow(hostId, version);
-        if (row.key_id !== expectedKeyId) return "conflict";
-        const plaintext = decryptPdsCredential(
-          keys,
-          hostId,
-          "outbound-admin",
-          version,
-          {
-            keyId: row.key_id,
-            nonce: row.nonce,
-            ciphertext: row.ciphertext,
-            tag: row.tag,
-          },
+      if (keys.activeKeyId !== expectedActiveKeyId)
+        throw new Error("PdsRegistryKeyringMismatch");
+      const counts = {
+        rewrapped: 0,
+        alreadyCurrent: 0,
+        conflicts: 0,
+        retiredReplays: 0,
+      };
+      // One transaction per row: a failure part-way leaves every finished row
+      // valid under either key, and a repeat or concurrent run continues.
+      for (const row of await db.read("pds_host_credentials")) {
+        const outcome = await rewrapCredential(
+          row.host_id,
+          row.revision,
+          row.key_id,
         );
-        if (row.key_id === keys.activeKeyId) return "already-current";
-        const next = encryptPdsCredential(
-          keys,
-          hostId,
-          "outbound-admin",
-          version,
-          plaintext,
+        if (outcome === "rewrapped") counts.rewrapped++;
+        else if (outcome === "already-current") counts.alreadyCurrent++;
+        else counts.conflicts++;
+      }
+      for (const row of await db.read("pds_host_credential_requests")) {
+        if (row.key_id === keys.activeKeyId) continue;
+        // The inbound token is not stored, so the original request digest
+        // cannot be recomputed under the new key. The row keeps its idempotency
+        // key burned and an exact replay of the old request fails closed.
+        const changed = await db.transact(() =>
+          db.update(
+            "pds_host_credential_requests",
+            {
+              key_id: keys.activeKeyId,
+              digest: pdsStageDigest(keys, keys.activeKeyId, [
+                "retired-replay",
+                1,
+                row.host_id,
+                row.idempotency_key,
+                row.revision,
+              ]).toString("base64"),
+            },
+            and(
+              eq(credentialRequests.host_id, row.host_id),
+              eq(credentialRequests.idempotency_key, row.idempotency_key),
+              eq(credentialRequests.key_id, row.key_id),
+              eq(credentialRequests.digest, row.digest),
+            )!,
+          ),
         );
-        const changed = await db.update(
-          "pds_host_credentials",
-          {
-            key_id: next.keyId,
-            nonce: next.nonce,
-            ciphertext: next.ciphertext,
-            tag: next.tag,
-          },
-          and(
-            eq(credentials.host_id, hostId),
-            eq(credentials.revision, version),
-            eq(credentials.key_id, row.key_id),
-            eq(credentials.nonce, row.nonce),
-            eq(credentials.ciphertext, row.ciphertext),
-            eq(credentials.tag, row.tag),
-          )!,
-        );
-        return changed ? "rewrapped" : "conflict";
-      });
+        if (changed === 1) counts.retiredReplays++;
+        else counts.conflicts++;
+      }
+      return counts;
     },
     readHost,
     async listHosts() {

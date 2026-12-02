@@ -39,6 +39,14 @@ export function mountPdsRegistryRoutes({
             "Registry checking is not configured",
           ),
         );
+      if (error.message === "PdsRegistryKeyringMismatch")
+        return next(
+          new HttpError(
+            409,
+            "PdsRegistryKeyringMismatch",
+            "This node's active registry key differs from the requested key",
+          ),
+        );
       if (error.message === "PdsAssociatedHostRestageUnsupported")
         return next(
           new HttpError(
@@ -151,6 +159,25 @@ export function mountPdsRegistryRoutes({
     "/admin/pds-registry/status",
     guarded(async (_req, res) => {
       res.json(await keyStatus());
+    }),
+  );
+  app.post(
+    "/admin/pds-registry/keyring/rewrap",
+    guarded(async (req, res) => {
+      if (!keyring)
+        throw new HttpError(
+          503,
+          "InvalidRequest",
+          "Registry keyring is not configured",
+        );
+      if (
+        !record(req.body, ["activeKeyId"]) ||
+        typeof req.body.activeKeyId !== "string" ||
+        !req.body.activeKeyId ||
+        req.body.activeKeyId.length > 256
+      )
+        throw invalid();
+      res.json(await registry.rewrapAll(req.body.activeKeyId));
     }),
   );
   app.get(

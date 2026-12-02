@@ -68,4 +68,13 @@ export interface PdsCredentialRegistryStore {
     credentialVersion: number,
     expectedKeyId: string,
   ): Promise<"rewrapped" | "already-current" | "conflict">;
+  /** Move every credential row, of every revision, under the keyring's active
+   * key. Refuses with PdsRegistryKeyringMismatch when this node's active key is
+   * not `expectedActiveKeyId`. Counts only; no secret leaves the store. */
+  rewrapAll(expectedActiveKeyId: string): Promise<{
+    rewrapped: number;
+    alreadyCurrent: number;
+    conflicts: number;
+    retiredReplays: number;
+  }>;
 }

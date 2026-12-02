@@ -45,6 +45,7 @@ function argumentsFor(argv) {
       "associate",
       "reauthorize",
       "revoke-callback",
+      "rewrap",
     ].includes(command) ||
     rest.length % 2
   )
@@ -61,6 +62,7 @@ function argumentsFor(argv) {
         "--revision",
         "--expected-generation",
         "--fingerprint",
+        "--active-key-id",
       ].includes(name) ||
       Object.hasOwn(options, name) ||
       !rest[i + 1]
@@ -95,6 +97,8 @@ function argumentsFor(argv) {
       Boolean(options["--revision"]) ||
     (command === "policy") !==
       Boolean(options["--expected-generation"] && options["--fingerprint"]) ||
+    (command === "rewrap") !== Boolean(options["--active-key-id"]) ||
+    (options["--active-key-id"] && options["--active-key-id"].length > 256) ||
     (command !== "policy" &&
       (options["--expected-generation"] || options["--fingerprint"])) ||
     (hostCommand &&
@@ -140,13 +144,15 @@ try {
       ? { expectedRevision: Number(options["--revision"]) }
       : command === "revoke-callback"
         ? { revision: Number(options["--revision"]) }
-        : command === "policy"
-          ? {
-              revision: Number(options["--revision"]),
-              expectedGeneration: Number(options["--expected-generation"]),
-              fingerprint: options["--fingerprint"],
-            }
-          : undefined;
+        : command === "rewrap"
+          ? { activeKeyId: options["--active-key-id"] }
+          : command === "policy"
+            ? {
+                revision: Number(options["--revision"]),
+                expectedGeneration: Number(options["--expected-generation"]),
+                fingerprint: options["--fingerprint"],
+              }
+            : undefined;
   const path =
     command === "phase"
       ? "/admin/pds-registry/phase"
@@ -154,21 +160,23 @@ try {
         ? "/admin/pds-registry/activate"
         : command === "lifecycle"
           ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/lifecycle`
-          : command === "status"
-            ? "/admin/pds-registry/status"
-            : command === "trust"
-              ? "/admin/pds-registry/trust"
-              : command === "revoke-callback"
-                ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/callback/revoke`
-                : ["show", "attest", "associate", "reauthorize"].includes(
-                      command,
-                    )
-                  ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}${command === "show" ? "" : `/${command}`}`
-                  : command === "check"
-                    ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/check`
-                    : command === "policy" || command === "policy-status"
-                      ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/policy`
-                      : "/admin/pds-registry/hosts";
+          : command === "rewrap"
+            ? "/admin/pds-registry/keyring/rewrap"
+            : command === "status"
+              ? "/admin/pds-registry/status"
+              : command === "trust"
+                ? "/admin/pds-registry/trust"
+                : command === "revoke-callback"
+                  ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/callback/revoke`
+                  : ["show", "attest", "associate", "reauthorize"].includes(
+                        command,
+                      )
+                    ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}${command === "show" ? "" : `/${command}`}`
+                    : command === "check"
+                      ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/check`
+                      : command === "policy" || command === "policy-status"
+                        ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/policy`
+                        : "/admin/pds-registry/hosts";
   const response = await fetch(new URL(path, base), {
     method: [
       "stage",
@@ -180,6 +188,7 @@ try {
       "associate",
       "reauthorize",
       "revoke-callback",
+      "rewrap",
     ].includes(command)
       ? "POST"
       : "GET",
@@ -234,9 +243,28 @@ try {
           missingCount: Number.isSafeInteger(result.missingCount)
             ? result.missingCount
             : null,
+          activeKeyId:
+            typeof result.activeKeyId === "string" ? result.activeKeyId : null,
+          referencedKeyIds: Array.isArray(result.referencedKeyIds)
+            ? result.referencedKeyIds.filter((id) => typeof id === "string")
+            : [],
         }),
       );
-    else if (command === "trust") {
+    else if (command === "rewrap") {
+      const counts = [
+        "rewrapped",
+        "alreadyCurrent",
+        "conflicts",
+        "retiredReplays",
+      ];
+      if (!counts.every((name) => Number.isSafeInteger(result[name])))
+        throw new Error("UnexpectedRewrapResult");
+      console.log(
+        JSON.stringify(
+          Object.fromEntries(counts.map((name) => [name, result[name]])),
+        ),
+      );
+    } else if (command === "trust") {
       const { issuer, serviceDid, jwtPublicKeyHex, plcRotationKeyDid } = result;
       console.log(
         JSON.stringify({
