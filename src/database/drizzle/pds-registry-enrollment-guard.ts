@@ -393,19 +393,32 @@ export async function unfinishedModeWork(
   const counts = Object.fromEntries(
     modeWorkPurposes.map((purpose) => [purpose, 0]),
   ) as Record<PdsModeWorkPurpose, number>;
-  for (const reservation of await db.read("pds_placement_reservations", {
+  const held = await db.read("pds_placement_reservations", {
     where: and(
       eq(reservations.host_id, hostId),
       inArray(reservations.state, ["reserved", "dispatched"]),
       inArray(reservations.purpose, [...modeWorkPurposes]),
     )!,
-  })) {
-    const [operation] = await db.read("authority_operations", {
-      where: eq(operations.id, reservation.operation_id),
-    });
-    if (!operation || operation.pending || operation.state !== "complete")
+  });
+  const finished = new Set(
+    held.length
+      ? (
+          await db.read("authority_operations", {
+            where: inArray(
+              operations.id,
+              held.map((reservation) => reservation.operation_id),
+            ),
+          })
+        )
+          .filter(
+            (operation) => !operation.pending && operation.state === "complete",
+          )
+          .map((operation) => operation.id)
+      : [],
+  );
+  for (const reservation of held)
+    if (!finished.has(reservation.operation_id))
       counts[reservation.purpose as PdsModeWorkPurpose] += 1;
-  }
   return { claimedArrivals, reservations: counts };
 }
 

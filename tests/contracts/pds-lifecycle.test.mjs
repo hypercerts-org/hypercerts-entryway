@@ -286,7 +286,7 @@ const okObservation = {
   adminOk: true,
   reason: "ok",
 };
-test("a host whose revision counter exceeds the staged and active revisions keeps serving", async (t) => {
+test("a host with a pending candidate keeps serving its active revision", async (t) => {
   const { db, first } = await fixture(t);
   await onboard(first, "host");
   await sample(first, "host", true);
