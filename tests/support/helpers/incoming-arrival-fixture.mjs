@@ -27,7 +27,7 @@ import { createOperationOwnership } from "../../../dist/src/accounts/operation-o
 import { createOperationOwnershipStore } from "../../../dist/src/database/drizzle/operation-ownership.js";
 import { createAccountStorage } from "../../../dist/src/database/drizzle/account-storage.js";
 import { openDatabase } from "../../../dist/src/database/connection.js";
-import { seedRegistry } from "../registry-fixture.mjs";
+import { seedRegistry, placementClaimVerifier } from "../registry-fixture.mjs";
 
 export const endpoint = "https://destination.example.test";
 export const sourceEndpoint = "https://source.example.test";
@@ -174,7 +174,9 @@ export async function fixture(
       keys: seeded.keyring,
       trust: seeded.trust,
     });
-  const storage = createAccountStorage(db, hosts);
+  const storage = createAccountStorage(db, [], (row, state) =>
+    placementClaimVerifier(placement, ownership)(row, state),
+  );
   // The application's own arrival persistence, never a fixture copy.
   const arrivalStorage = () =>
     createIncomingArrivalStorage({

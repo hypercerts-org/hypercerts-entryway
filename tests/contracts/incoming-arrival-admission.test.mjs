@@ -1,13 +1,12 @@
+import { createArrivalStorageFixture } from "../support/arrival-storage-fixture.mjs";
+import { openDatabase as openRegistryDatabase } from "../../dist/src/database/connection.js";
+import { testDatabaseConfiguration as registryDatabaseConfiguration } from "../support/database-fixture.mjs";
+import { registryAccountResources } from "../support/registry-fixture.mjs";
 import { createLegacy } from "../../dist/src/oauth/legacy-credentials.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { generateKeyPairSync } from "node:crypto";
-import {
-  openTestDatabase,
-  query,
-  verifiedUser,
-} from "../support/database-fixture.mjs";
-import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
+import { query, verifiedUser } from "../support/database-fixture.mjs";
 import { createArrivalStorage } from "../../dist/src/database/drizzle/migration-arrival.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { Secp256k1Keypair } from "@atproto/crypto";
@@ -18,8 +17,16 @@ import { createArrivalAdmission } from "../../dist/src/database/arrival-admissio
 import { composeIncomingArrival } from "../../dist/src/compose-incoming-arrival.mjs";
 import { createInvites } from "../../dist/src/features/account-registration/invites.mjs";
 const hosts = [
-  { id: "pds1", url: "https://pds1.example.test" },
-  { id: "pds2", url: "https://pds2.example.test" },
+  {
+    id: "pds1",
+    url: "https://pds1.example.test/",
+    did: "did:web:pds1.example.test",
+  },
+  {
+    id: "pds2",
+    url: "https://pds2.example.test/",
+    did: "did:web:pds2.example.test",
+  },
 ];
 const endpoint = hosts[0].url;
 const did = "did:plc:arrivalstorage00000000000";
@@ -61,37 +68,48 @@ const preparationAuthority = {
 };
 
 async function fixture() {
-  const db = await openTestDatabase(":memory:");
-  const accounts = createAccountStorage(db, hosts);
-  const arrivals = createArrivalStorage(db, hosts, {
-    readAccount: (value) => accounts.getByDid(value),
-    readBinding: (value) => accounts.getVerifiedBinding(value),
-    reserveEmailClaim: (email, value, purpose, userId) =>
-      accounts.reserveEmail(email, value, purpose, userId),
-    reserveHandleClaim: (handle, value) =>
-      accounts.reserveHandle(handle, value),
-    recordSavedUserBinding: (value, userId) =>
-      db.insert(
-        "account_bindings",
-        { did: value, user_id: userId },
-        { ignoreConflict: true },
-      ),
-    activatePlacedAccount: (subject) => accounts.activatePlacedAccount(subject),
-    insertPlacedAccount: (input) =>
-      accounts.insertAccount(
-        {
-          did: input.did,
-          email: input.email,
-          emailVerified: true,
-          handle: input.handle,
-          pdsId: input.pdsId,
-          pdsUrl: input.pdsUrl,
-          status: "provisioning",
-          createdAt: new Date().toISOString(),
-        },
-        input.userId,
-      ),
-  });
+  const db = await openRegistryDatabase(
+    await registryDatabaseConfiguration(),
+    "registry-bootstrap",
+  );
+  const registryFixture = await createArrivalStorageFixture(db, hosts);
+  const { accounts, storage } = registryFixture;
+  const arrivals = createArrivalStorage(
+    db,
+    [],
+    {
+      readAccount: (value) => accounts.getByDid(value),
+      readBinding: (value) => accounts.getVerifiedBinding(value),
+      reserveEmailClaim: (email, value, purpose, userId) =>
+        accounts.reserveEmail(email, value, purpose, userId),
+      reserveHandleClaim: (handle, value) =>
+        accounts.reserveHandle(handle, value),
+      recordSavedUserBinding: (value, userId) =>
+        db.insert(
+          "account_bindings",
+          { did: value, user_id: userId },
+          { ignoreConflict: true },
+        ),
+      activatePlacedAccount: (subject) =>
+        accounts.activatePlacedAccount(subject),
+      insertPlacedAccount: (input) =>
+        storage.insertAccount(
+          {
+            did: input.did,
+            email: input.email,
+            emailVerified: true,
+            handle: input.handle,
+            pdsId: input.pdsId,
+            pdsUrl: input.pdsUrl,
+            pdsRevision: input.pdsRevision,
+            status: "provisioning",
+            createdAt: new Date().toISOString(),
+          },
+          input.userId,
+        ),
+    },
+    registryFixture.offer,
+  );
   const ownership = createOperationOwnershipStore(db);
   const claim = await ownership.acquire({
     resource: `arrival:${did}`,
@@ -109,6 +127,8 @@ async function fixture() {
       handle: "dest.entryway.test",
       pdsId: "pds1",
       endpoint,
+      pdsRevision: registryFixture.revision,
+      stagedIncomingMigration: false,
       ...preparationAuthority,
       codeHash: hash("a"),
       codeLifetimeMs: day,
@@ -120,6 +140,7 @@ async function fixture() {
     operationDid = did,
     key = reservedKey.did(),
   ) => {
+    await registryFixture.authorizeArrival(claim);
     const intent = await arrivals.recordAllocationIntent(claim, version, {
       operationId,
       did: operationDid,
@@ -142,14 +163,14 @@ async function fixture() {
     return result.version;
   };
   await verifiedUser(db, "user-a", "dest@example.test");
-  return { db, accounts, arrivals, claim, prepare, allocate };
+  return { db, accounts, registryFixture, arrivals, claim, prepare, allocate };
 }
 
 async function admissionFixture(required = true) {
   const f = await fixture();
   const config = {
     inviteCodeRequired: required,
-    pds: hosts,
+    pds: [],
     jwtJwk: {
       ...generateKeyPairSync("ec", {
         namedCurve: "secp256k1",
@@ -158,6 +179,7 @@ async function admissionFixture(required = true) {
     },
   };
   const accounts = {
+    ...registryAccountResources(f.registryFixture.placement),
     get: (value) => f.accounts.get(value),
     plcSigner: { publicKey: () => hotKey.did() },
   };
