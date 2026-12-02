@@ -960,6 +960,12 @@ test("managed migration retains its journal and sends no target request when adm
     { error: "PdsLifecycleIneligible" },
   );
   assert.ok(await f.db.get("migration:operations", `migrate:${f.row.did}`));
+  const [reservation] = await f.db.read("pds_placement_reservations");
+  assert.equal(reservation.purpose, "managed-migration");
+  assert.deepEqual(JSON.parse(reservation.target_steps), [
+    "managed-migration:v1",
+  ]);
+  assert.equal(reservation.host_id, "pds2");
   assert.equal(f.getProofUsed(), true);
   assert.deepEqual(
     f.state.calls.filter((call) => call.startsWith("pds2/")),
