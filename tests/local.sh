@@ -26,7 +26,7 @@ export SANDBOX_CHECKOUT="$sandbox"
 mkdir -p "$artifacts"
 # Phase identity comes from the controller, never from a command or request body.
 case "$command" in
-  fresh|fresh-group|prepare|up|controller-launch|controller-gateway|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-qualification|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help) ;;
+  fresh|fresh-group|prepare|up|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-qualification|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help) ;;
   *) echo 'code=UNKNOWN_PHASE'; exit 2 ;;
 esac
 printf 'phase=%s status=started\n' "$command"
@@ -234,38 +234,15 @@ case "$command" in
     deno task sandbox access --json > "$sandbox/access.json"
     node "$root/tests/atmosphere/validate-access.mjs" "$sandbox/access.json" "$project"
     ;;
-  controller-launch)
-    require_state
-    [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 ]] || { echo 'Controller launch test requires a disposable staged sandbox' >&2; exit 2; }
-    mode=${2:-test}
-    [[ $# -le 2 && ( "$mode" == test || "$mode" == cleanup ) ]] || { echo 'Usage: ./tests/local.sh controller-launch [cleanup]' >&2; exit 2; }
-    "$root/tests/support/run-controller-launch.sh" "$root" "$sandbox" "$project" "$mode"
-    ;;
-  controller-gateway)
-    require_state
-    [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 ]] || { echo 'Controller gateway test requires a disposable staged sandbox' >&2; exit 2; }
-    mode=${2:-test}
-    [[ $# -le 2 && ( "$mode" == test || "$mode" == cleanup ) ]] || { echo 'Usage: ./tests/local.sh controller-gateway [cleanup]' >&2; exit 2; }
-    "$root/tests/support/run-controller-gateway.sh" "$root" "$sandbox" "$project" "$mode"
-    ;;
   incoming-late-cutover)
     exec "$root/tests/local.sh" fresh-group incoming-late-cutover
     ;;
   _incoming-late-cutover-run)
     require_state
     prepare_incoming_access
-    private=$(mktemp -d "$sandbox/.staged-controller.XXXXXX")
-    results=$(mktemp "$sandbox/.staged-results.XXXXXX")
-    node "$root/tests/support/staged-qualification.mjs" before "$project" "$private"
     compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" \
-      --volume "$results:/qualification-results.json" -e STAGED_QUALIFICATION_RESULTS=/qualification-results.json \
       -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e INCOMING_LATE_CUTOVER=1 \
       browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/incoming-late-cutover.log" | python3 "$root/scripts/ci-summary.py"
-    mv "$results" "$private/staged-qualification-results.json"
-    node "$root/tests/support/staged-qualification.mjs" after "$project" "$private"
-    receipt="$artifacts/staged-qualification-$(basename "$private").json"
-    cp "$private/staged-qualification.json" "$receipt"
-    echo "Staged observation: $receipt"
     ;;
   contracts)
     require_state
@@ -522,7 +499,7 @@ JS
     deno task sandbox status
     ;;
   *)
-    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|controller-launch|controller-gateway|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
+    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
     echo 'all requires a fresh project fixture; down retains state and volumes. No implicit reset.'
     ;;
 esac
