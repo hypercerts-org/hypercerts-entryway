@@ -571,7 +571,9 @@ The journey command always removes the `pds-moover` container. Group cleanup and
 when any container of that project survives; `down` keeps volumes.
 
 Contributors qualifying the dormant incoming-arrival composition run
-`./tests/local.sh incoming-arrival-live` after `up`. This creates fresh stock
+`./tests/local.sh incoming-arrival-live` after `up`. It needs a registry sandbox: on
+the static default the private enrollment fails, so run it after `up` on a sandbox
+started with `ENTRYWAY_SANDBOX_AUTHORITY=registry`. This creates fresh stock
 source accounts with different source and destination handles, obtains source
 service credentials and Mailpit-confirmed PLC signatures through public APIs,
 and calls the internal preparation/admission/provisioning composition. Destination
