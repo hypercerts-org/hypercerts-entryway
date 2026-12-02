@@ -179,13 +179,6 @@ CREATE TABLE "backup_emails" (
 	"created_at" text NOT NULL
 );
 --> statement-breakpoint
-CREATE TABLE "controller_challenges" (
-	"nonce" text PRIMARY KEY,
-	"context" text NOT NULL,
-	"expires_at" bigint NOT NULL,
-	"consumed_at" bigint
-);
---> statement-breakpoint
 CREATE TABLE "custody_history" (
 	"id" text PRIMARY KEY,
 	"did" text NOT NULL,
@@ -507,25 +500,6 @@ CREATE TABLE "pds_placement_reservations" (
 	"created_at" bigint NOT NULL
 );
 --> statement-breakpoint
-CREATE TABLE "pds_qualification_attempts" (
-	"id" text PRIMARY KEY,
-	"host_id" text NOT NULL,
-	"request_key" text NOT NULL,
-	"method" text NOT NULL,
-	"intent_digest" text NOT NULL,
-	"scope" text NOT NULL,
-	"grant_digest" text NOT NULL,
-	"issued_at" bigint NOT NULL,
-	"expires_at" bigint NOT NULL,
-	"consumed_at" bigint
-);
---> statement-breakpoint
-CREATE TABLE "request_limits" (
-	"key" text PRIMARY KEY,
-	"count" bigint NOT NULL,
-	"window_ends_at" bigint NOT NULL
-);
---> statement-breakpoint
 CREATE TABLE "session" (
 	"id" text PRIMARY KEY,
 	"expiresAt" bigint NOT NULL,
@@ -574,7 +548,6 @@ CREATE UNIQUE INDEX "arrivals_handle_active" ON "arrivals" (lower("handle")) WHE
 CREATE INDEX "arrivals_handle" ON "arrivals" (lower("handle"),"created_at");--> statement-breakpoint
 CREATE INDEX "authority_operation_lease" ON "authority_operations" ("state","lease_expires_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "backup_emails_ci" ON "backup_emails" (lower("email"));--> statement-breakpoint
-CREATE INDEX "controller_challenge_expiry" ON "controller_challenges" ("expires_at");--> statement-breakpoint
 CREATE INDEX "custody_history_did" ON "custody_history" ("did");--> statement-breakpoint
 CREATE UNIQUE INDEX "email_claims_exclusive_ci" ON "email_claims" (lower("email")) WHERE "purpose" IN ('backup','pending');--> statement-breakpoint
 CREATE INDEX "external_operation_step" ON "external_operation_attempts" ("operation_id","step","created_at");--> statement-breakpoint
@@ -595,9 +568,6 @@ CREATE UNIQUE INDEX "pds_health_notice_role" ON "pds_health_notices" ("incident_
 CREATE UNIQUE INDEX "pds_host_enrollment_idempotency" ON "pds_host_enrollment_events" ("host_id","kind","idempotency_key");--> statement-breakpoint
 CREATE UNIQUE INDEX "pds_host_lifecycle_command" ON "pds_host_lifecycle_events" ("host_id","command_key");--> statement-breakpoint
 CREATE UNIQUE INDEX "pds_placement_operation" ON "pds_placement_reservations" ("operation_id");--> statement-breakpoint
-CREATE UNIQUE INDEX "pds_qualification_request" ON "pds_qualification_attempts" ("host_id","request_key");--> statement-breakpoint
-CREATE INDEX "pds_qualification_intent" ON "pds_qualification_attempts" ("host_id","method","intent_digest");--> statement-breakpoint
-CREATE INDEX "request_limit_window" ON "request_limits" ("window_ends_at");--> statement-breakpoint
 CREATE INDEX "session_user_id" ON "session" ("userId");--> statement-breakpoint
 CREATE UNIQUE INDEX "user_email_ci" ON "user" (lower("email"));--> statement-breakpoint
 CREATE INDEX "verification_identifier" ON "verification" ("identifier");--> statement-breakpoint
@@ -630,5 +600,4 @@ ALTER TABLE "pds_host_revisions" ADD CONSTRAINT "pds_host_revisions_host_id_pds_
 ALTER TABLE "pds_host_stage_requests" ADD CONSTRAINT "pds_host_stage_requests_host_id_pds_hosts_id_fkey" FOREIGN KEY ("host_id") REFERENCES "pds_hosts"("id");--> statement-breakpoint
 ALTER TABLE "pds_host_verifier_policies" ADD CONSTRAINT "pds_host_verifier_policies_host_id_pds_hosts_id_fkey" FOREIGN KEY ("host_id") REFERENCES "pds_hosts"("id");--> statement-breakpoint
 ALTER TABLE "pds_placement_reservations" ADD CONSTRAINT "pds_placement_reservations_host_id_pds_hosts_id_fkey" FOREIGN KEY ("host_id") REFERENCES "pds_hosts"("id");--> statement-breakpoint
-ALTER TABLE "pds_qualification_attempts" ADD CONSTRAINT "pds_qualification_attempts_host_id_pds_hosts_id_fkey" FOREIGN KEY ("host_id") REFERENCES "pds_hosts"("id");--> statement-breakpoint
 ALTER TABLE "session" ADD CONSTRAINT "session_userId_user_id_fkey" FOREIGN KEY ("userId") REFERENCES "user"("id") ON DELETE CASCADE;
