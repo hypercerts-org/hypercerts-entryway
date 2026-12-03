@@ -43,6 +43,21 @@ async function fixture(t) {
   });
   return { first, second, configuration };
 }
+test("staging refuses an expected revision or key that cannot identify a request", async (t) => {
+  const { first } = await fixture(t);
+  const registry = registryWithTrust(first);
+  for (const [expected, key] of [
+    [-1, "key"],
+    [1.5, "key"],
+    [Number.MAX_SAFE_INTEGER, "key"],
+    [0, ""],
+  ])
+    await assert.rejects(
+      registry.stageHost(input("alpha", 2), expected, key),
+      /InvalidPdsHostRequest/,
+    );
+  assert.deepEqual(await first.read("pds_hosts"), []);
+});
 test("staged revisions are immutable, ordered, and idempotent across restart", async (t) => {
   const { first, configuration } = await fixture(t);
   const registry = registryWithTrust(first),

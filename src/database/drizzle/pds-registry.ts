@@ -98,6 +98,17 @@ function normalize(
 type StageSuccessor = (
   active: PdsHostRevision,
 ) => Promise<(created: PdsHostRevision) => Promise<void>>;
+function validStageRequest(
+  expectedRevision: number,
+  idempotencyKey: string,
+): boolean {
+  return (
+    Number.isSafeInteger(expectedRevision) &&
+    expectedRevision >= 0 &&
+    expectedRevision !== Number.MAX_SAFE_INTEGER &&
+    Boolean(idempotencyKey)
+  );
+}
 export function createPdsRegistry(
   db: DatabaseExecutor,
   keyring?: PdsRegistryKeyring,
@@ -115,6 +126,52 @@ export function createPdsRegistry(
     });
     return rows[0] && revision(rows[0]);
   }
+  async function replayedStage(
+    hostId: string,
+    idempotencyKey: string,
+    request: string,
+  ) {
+    const rows = await db.read("pds_host_stage_requests", {
+      where: and(
+        eq(requests.host_id, hostId),
+        eq(requests.idempotency_key, idempotencyKey),
+      ),
+    });
+    if (!rows[0]) return undefined;
+    if (rows[0].request !== request)
+      throw new Error("PdsHostIdempotencyConflict");
+    const prior = await readHostRevision(hostId, rows[0].revision);
+    if (!prior) throw new Error("InvalidPdsHostRequestState");
+    return prior;
+  }
+  /** Restage of an associated host: the successor callback runs in the stage transaction. */
+  async function stageSuccessor(
+    existingHost: StoredRow<"pds_hosts">,
+    value: PdsHostConfiguration,
+    expectedRevision: number,
+    successor: StageSuccessor | undefined,
+  ) {
+    if (!successor) throw new Error("PdsAssociatedHostRestageUnsupported");
+    if (existingHost.lifecycle === "retired")
+      throw new Error("PdsLifecycleConflict");
+    if (existingHost.revision !== expectedRevision)
+      throw new Error("PdsHostRevisionConflict");
+    const active =
+      existingHost.active_revision === null
+        ? undefined
+        : await readHostRevision(value.hostId, existingHost.active_revision);
+    if (!active) throw new Error("InvalidPdsHostState");
+    // Endpoint, service identity and order identify the host; changing
+    // them is a different host, not a successor.
+    if (
+      value.serviceDid !== active.serviceDid ||
+      value.publicUrl !== active.publicUrl ||
+      value.internalUrl !== active.internalUrl ||
+      value.order !== active.order
+    )
+      throw new Error("PdsSuccessorIdentityChanged");
+    return successor(active);
+  }
   async function stageHost(
     input: PdsHostConfiguration,
     expectedRevision: number,
@@ -124,29 +181,11 @@ export function createPdsRegistry(
     successor?: StageSuccessor,
   ): Promise<PdsHostRevision> {
     const value = normalize(input);
-    if (
-      !Number.isSafeInteger(expectedRevision) ||
-      expectedRevision < 0 ||
-      expectedRevision === Number.MAX_SAFE_INTEGER ||
-      !idempotencyKey
-    )
+    if (!validStageRequest(expectedRevision, idempotencyKey))
       throw new Error("InvalidPdsHostRequest");
     const request = JSON.stringify({ ...value, expectedRevision });
+    const replay = () => replayedStage(value.hostId, idempotencyKey, request);
     return db.transact(async () => {
-      const replay = async () => {
-        const rows = await db.read("pds_host_stage_requests", {
-          where: and(
-            eq(requests.host_id, value.hostId),
-            eq(requests.idempotency_key, idempotencyKey),
-          ),
-        });
-        if (!rows[0]) return undefined;
-        if (rows[0].request !== request)
-          throw new Error("PdsHostIdempotencyConflict");
-        const prior = await readHostRevision(value.hostId, rows[0].revision);
-        if (!prior) throw new Error("InvalidPdsHostRequestState");
-        return prior;
-      };
       const prior = await replay();
       if (prior) {
         await onReplay?.(prior);
@@ -156,31 +195,13 @@ export function createPdsRegistry(
         await db.read("pds_hosts", { where: eq(hosts.id, value.hostId) })
       )[0];
       let finish = onCreated;
-      if (existingHost?.association === "associated") {
-        if (!successor) throw new Error("PdsAssociatedHostRestageUnsupported");
-        if (existingHost.lifecycle === "retired")
-          throw new Error("PdsLifecycleConflict");
-        if (existingHost.revision !== expectedRevision)
-          throw new Error("PdsHostRevisionConflict");
-        const active =
-          existingHost.active_revision === null
-            ? undefined
-            : await readHostRevision(
-                value.hostId,
-                existingHost.active_revision,
-              );
-        if (!active) throw new Error("InvalidPdsHostState");
-        // Endpoint, service identity and order identify the host; changing
-        // them is a different host, not a successor.
-        if (
-          value.serviceDid !== active.serviceDid ||
-          value.publicUrl !== active.publicUrl ||
-          value.internalUrl !== active.internalUrl ||
-          value.order !== active.order
-        )
-          throw new Error("PdsSuccessorIdentityChanged");
-        finish = await successor(active);
-      }
+      if (existingHost?.association === "associated")
+        finish = await stageSuccessor(
+          existingHost,
+          value,
+          expectedRevision,
+          successor,
+        );
       await assertNoAssociatedPdsAlias(db, value);
       if (expectedRevision === 0)
         await db.insert(
@@ -275,7 +296,7 @@ export function createPdsRegistry(
         typeof saved.trust !== "object" ||
         Array.isArray(saved.trust)
       )
-        throw new Error();
+        throw new Error("InvalidPdsRegistryManifest");
       const trustRecord = saved.trust as Record<string, unknown>;
       if (
         Object.keys(trustRecord).length !== 4 ||
@@ -283,7 +304,7 @@ export function createPdsRegistry(
           (key) => typeof trustRecord[key] === "string",
         )
       )
-        throw new Error();
+        throw new Error("InvalidPdsRegistryManifest");
       const trust = {
         issuer: trustRecord.issuer as string,
         serviceDid: trustRecord.serviceDid as string,
@@ -295,7 +316,7 @@ export function createPdsRegistry(
         rows[0].fingerprint !== result.fingerprint ||
         rows[0].manifest !== JSON.stringify(result.manifest)
       )
-        throw new Error();
+        throw new Error("InvalidPdsRegistryManifest");
       return result;
     } catch {
       throw new Error("InvalidPdsRegistryManifest");
