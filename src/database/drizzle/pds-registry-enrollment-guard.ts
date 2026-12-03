@@ -38,6 +38,7 @@ const productTables: TableName[] = [
   "account",
   "verification",
   "accounts",
+  "account_departures",
   "handle_claims",
   "email_claims",
   "account_bindings",
@@ -346,15 +347,15 @@ async function assertAccountHostReference(
     throw new Error("PdsEnrollmentReferencesExist");
 }
 
-// These tables contain identity and authentication state only; the account
-// rows own their DID-to-host mapping. Every other product table remains
-// fail-closed until its retained host references have an explicit decoder.
-const accountOnlyTables = new Set<TableName>([
+// These tables either have no independent host mapping or are checked by
+// assertNoPdsHostReferences. All other product tables remain fail-closed.
+const decodedProductTables = new Set<TableName>([
   "user",
   "session",
   "account",
   "verification",
   "accounts",
+  "account_departures",
   "handle_claims",
   "email_claims",
   "account_bindings",
@@ -373,7 +374,7 @@ const accountOnlyTables = new Set<TableName>([
 async function assertNoUndecodedProductRows(db: DatabaseExecutor) {
   for (const table of productTables) {
     if (
-      !accountOnlyTables.has(table) &&
+      !decodedProductTables.has(table) &&
       (await db.read(table, { limit: 1 })).length
     )
       throw new Error("PdsEnrollmentReferencesUnmapped");
@@ -413,6 +414,15 @@ export async function assertNoPdsHostReferences(
       endpoints,
       refusing,
     );
+  if (
+    (
+      await db.read("account_departures", {
+        where: eq(db.tables.account_departures.source_host_id, hostId),
+        limit: 1,
+      })
+    ).length
+  )
+    throw new Error("PdsEnrollmentReferencesExist");
   await assertCompletedSignupReferences(
     db,
     hostId,

@@ -2,6 +2,7 @@ export type AccountStatus =
   | "provisioning"
   | "active"
   | "deactivated"
+  | "departed"
   | "deleted";
 
 // Legacy fields remain in the JSON payload during the compatibility phase.

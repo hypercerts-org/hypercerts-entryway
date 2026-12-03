@@ -18,6 +18,14 @@ import type {
 } from "../../accounts/types.js";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 
+// Hosting generation belongs to the indexed row, never the account payload.
+function withoutHostingGeneration(account: object) {
+  const payload = { ...account } as Record<string, unknown>;
+  delete payload.hostingGeneration;
+  delete payload.hosting_generation;
+  return payload;
+}
+
 function parseAccount(
   row: StoredRow<"accounts"> | undefined,
 ): AccountRow | null {
@@ -31,7 +39,7 @@ function parseAccount(
   if (!data || typeof data !== "object" || Array.isArray(data))
     throw new DomainError("SchemaConflict", 500, "Account payload is invalid");
   const result = {
-    ...data,
+    ...withoutHostingGeneration(data),
     did: row.did,
     email: row.email,
     handle: row.handle,
@@ -75,8 +83,9 @@ export function createAccountStorage(
     name: K,
     where: Parameters<DatabaseExecutor["update"]>[2],
   ) => (await db.read(name, { where, limit: 1 }))[0];
-  const getByDid = async (did: string) =>
-    parseAccount(await one("accounts", eq(t.accounts.did, did)));
+  const accountByDid = (did: string) =>
+    one("accounts", eq(t.accounts.did, did));
+  const getByDid = async (did: string) => parseAccount(await accountByDid(did));
   const listBoundAccounts = async (userId: string) =>
     db.transact(async () => {
       const bindings = await db.read("account_bindings", {
@@ -312,18 +321,15 @@ export function createAccountStorage(
         }
       }
     });
-  const assertPds = async (row: AccountRow, allowExisting = false) => {
+  const assertPds = async (row: AccountRow, previous?: AccountRow | null) => {
     if (!Number.isSafeInteger(row.pdsRevision) || Number(row.pdsRevision) < 1)
       throw new DomainError("InvalidAccount", 400, "Unknown account data host");
-    if (allowExisting) {
-      const previous = await getByDid(row.did);
-      if (
-        previous?.pdsId === row.pdsId &&
-        previous.pdsUrl === row.pdsUrl &&
-        previous.pdsRevision === row.pdsRevision
-      )
-        return;
-    }
+    if (
+      previous?.pdsId === row.pdsId &&
+      previous.pdsUrl === row.pdsUrl &&
+      previous.pdsRevision === row.pdsRevision
+    )
+      return;
     if (await registryPds(row)) return;
     throw new DomainError("InvalidAccount", 400, "Unknown account data host");
   };
@@ -333,10 +339,19 @@ export function createAccountStorage(
     handle: row.handle,
     pds_id: row.pdsId,
     status: row.status,
-    data: JSON.stringify(row),
+    data: JSON.stringify(withoutHostingGeneration(row)),
   });
+  const assertNotDeparted = (status: AccountRow["status"]) => {
+    if (status === "departed")
+      throw new DomainError(
+        "IdentityConflict",
+        409,
+        "Generic account writes cannot change departed authority",
+      );
+  };
   const insertAccount = async (row: AccountRow, ownerUserId?: string) => {
     assertAccountShape(row);
+    assertNotDeparted(row.status);
     try {
       await db.transact(async () => {
         await assertPds(row);
@@ -366,13 +381,16 @@ export function createAccountStorage(
     }: { allowSameOwnerActiveMigrationReservation?: boolean } = {},
   ) => {
     assertAccountShape(row);
+    assertNotDeparted(row.status);
     try {
       await db.transact(async () => {
-        await assertPds(row, true);
+        const stored = await accountByDid(row.did);
+        const previous = parseAccount(stored);
+        await assertPds(row, previous);
         await assertNoActiveArrival(row.email, row.did, row.handle);
-        const previous = await getByDid(row.did);
-        if (!previous)
+        if (!stored || !previous)
           throw new DomainError("AccountNotFound", 404, "Account not found");
+        assertNotDeparted(previous.status);
         if (previous.email !== row.email) {
           const claims = await listEmailClaims(row.email);
           const activeReservations = (
@@ -430,7 +448,16 @@ export function createAccountStorage(
             409,
             "Handle is reserved",
           );
-        await db.update("accounts", indexed(row), eq(t.accounts.did, row.did));
+        await db.update(
+          "accounts",
+          {
+            ...indexed(row),
+            ...(stored.pds_id !== row.pdsId
+              ? { hosting_generation: stored.hosting_generation + 1 }
+              : {}),
+          },
+          eq(t.accounts.did, row.did),
+        );
       });
     } catch (error) {
       translateConstraint(error, "IdentityConflict");

@@ -21,7 +21,9 @@ export function assertAccountShape(row: AccountRow): void {
     !row.did.startsWith("did:") ||
     !row.handle ||
     !row.pdsId ||
-    !["provisioning", "active", "deactivated", "deleted"].includes(row.status)
+    !["provisioning", "active", "deactivated", "departed", "deleted"].includes(
+      row.status,
+    )
   ) {
     throw new DomainError(
       "InvalidAccount",
