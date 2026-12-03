@@ -196,6 +196,23 @@ test(
 );
 
 test(
+  "list reads the host collection route without a host",
+  { skip: skipWithoutOpenssl },
+  async (t) => {
+    const cli = await cliFixture(t);
+    cli.respond(200, { hosts: [] });
+    const listed = await cli.run(["list"]);
+    assert.equal(listed.code, 0);
+    assert.deepEqual(JSON.parse(listed.stdout), { hosts: [] });
+    assert.deepEqual(cli.requests.at(-1), {
+      method: "GET",
+      path: "/admin/pds-registry/hosts",
+      body: undefined,
+    });
+  },
+);
+
+test(
   "control characters in a response cannot forge an extra log line",
   { skip: skipWithoutOpenssl },
   async (t) => {

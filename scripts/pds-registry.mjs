@@ -113,7 +113,7 @@ const hostSuffixes = {
 };
 function requestPath(command, host) {
   if (Object.hasOwn(fixedPaths, command)) return fixedPaths[command];
-  if (command === "stage" || command === "stage-successor")
+  if (["list", "stage", "stage-successor"].includes(command))
     return "/admin/pds-registry/hosts";
   const hostPath = `/admin/pds-registry/hosts/${encodeURIComponent(host)}`;
   if (hostActionCommands.has(command)) return `${hostPath}/${command}`;
