@@ -795,6 +795,31 @@ test("provisioning retries reuse the persisted DID and signed operation after a 
     "complete",
   );
 });
+test("a resumed registration refuses a saved reservation that no longer matches the host", async (t) => {
+  let failed = false;
+  const { db, accounts, calls } = await fixture(t, ({ method }) => {
+    if (method === "com.atproto.server.createAccount" && !failed) {
+      failed = true;
+      return {
+        status: 503,
+        body: { error: "Unavailable", message: "Injected PDS failure" },
+      };
+    }
+  });
+  await assert.rejects(accounts.create(alice), { error: "Unavailable" });
+  const before = createAccountCalls(calls).length;
+  await query(
+    db,
+    "UPDATE pds_placement_reservations SET public_target = ?",
+    ["https://other.example.test"],
+    "run",
+  );
+  await assert.rejects(accounts.create(alice), {
+    error: "PdsLifecycleIneligible",
+    message: "The saved PDS configuration is unavailable",
+  });
+  assert.equal(createAccountCalls(calls).length, before);
+});
 test("concurrent provisioning coalesces matching requests and rejects conflicting email ownership", async (t) => {
   const { accounts, calls } = await fixture(t);
   const first = accounts.create(alice);

@@ -148,6 +148,25 @@ interface Context {
     >;
   };
 }
+/** A resumed registration only continues on the host reserved for it. */
+function assertSavedPlacement(
+  saved: { host_id: string; public_target: string; target: string } | undefined,
+  pdsId: string,
+  pds: { url: string; internalUrl: string },
+): void {
+  if (
+    !saved ||
+    saved.host_id !== pdsId ||
+    saved.public_target !== pds.url ||
+    saved.target !== pds.internalUrl
+  )
+    throw new HttpError(
+      409,
+      "PdsLifecycleIneligible",
+      "The saved PDS configuration is unavailable",
+    );
+}
+
 function safeCode(error: unknown): string {
   if (typeof error === "object" && error !== null) {
     for (const key of ["code", "error", "name"]) {
@@ -730,19 +749,7 @@ export function createRegistration({
     let saved = await placement.read(ownership.currentClaim!);
     const pds = await placement.resolve(pdsId, saved?.revision);
     if (!pds) throw new HttpError(400, "InvalidPds", "Unknown PDS");
-    if (row) {
-      if (
-        !saved ||
-        saved.host_id !== pdsId ||
-        saved.public_target !== pds.url ||
-        saved.target !== pds.internalUrl
-      )
-        throw new HttpError(
-          409,
-          "PdsLifecycleIneligible",
-          "The saved PDS configuration is unavailable",
-        );
-    }
+    if (row) assertSavedPlacement(saved, pdsId, pds);
     row ??= await allocateIdentity(
       {
         email,
@@ -755,7 +762,7 @@ export function createRegistration({
       },
       pds,
     );
-    if (!saved) saved = await placement.read(ownership.currentClaim!);
+    saved ??= await placement.read(ownership.currentClaim!);
     if (!saved)
       throw new HttpError(
         409,
