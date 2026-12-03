@@ -120,6 +120,207 @@ function inputRecord(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+type Accounts = Context["accounts"];
+type Reservation = Awaited<ReturnType<Accounts["placement"]["reserve"]>>;
+type BoundTarget = {
+  id: string;
+  revision: number;
+  url: string;
+  internalUrl: string;
+};
+const reserveSigningKeyMethod = "com.atproto.server.reserveSigningKey";
+
+function dataServerUnavailable(): DomainError {
+  return new DomainError(
+    "AccountUnavailable",
+    409,
+    "The selected data server is unavailable",
+  );
+}
+
+/** A key reserved for no account is finished when the request is refused. */
+async function finishUnboundKey(
+  accounts: Accounts,
+  claim: OperationClaim,
+  did: string | undefined,
+): Promise<void> {
+  if (!did) await accounts.placement.finishUnusedUnboundKey(claim);
+}
+
+async function reserveUnboundPlacement(
+  accounts: Accounts,
+  claim: OperationClaim,
+  did: string | undefined,
+  pdsId: string | undefined,
+): Promise<Reservation> {
+  try {
+    return await accounts.placement.reserve(
+      claim,
+      "unbound-key",
+      claim.requestDigest,
+      ["reserve-signing-key"],
+      pdsId,
+    );
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "PdsLifecycleIneligible")
+      throw error;
+    await finishUnboundKey(accounts, claim, did);
+    throw new DomainError(
+      "AccountUnavailable",
+      409,
+      "No eligible data server is available",
+    );
+  }
+}
+
+/** Resolve and authorize the reserved host, then fix the request URL. */
+async function prepareReservedTarget(
+  accounts: Accounts,
+  claim: OperationClaim,
+  did: string | undefined,
+  reservation: Reservation,
+): Promise<{ boundTarget: BoundTarget; targetUrl: URL }> {
+  const target = await accounts.placement.resolve(
+    reservation.host_id,
+    reservation.revision,
+  );
+  if (
+    target?.url !== reservation.public_target ||
+    target.internalUrl !== reservation.target
+  ) {
+    await finishUnboundKey(accounts, claim, did);
+    throw new DomainError(
+      "OperationRecoveryRequired",
+      409,
+      "The reserved data server configuration is unavailable",
+    );
+  }
+  const boundTarget = {
+    id: reservation.host_id,
+    revision: reservation.revision,
+    ...target,
+  };
+  try {
+    await authorizeRegistryTarget(
+      accounts.placement,
+      accounts.registryVerifier,
+      boundTarget,
+    );
+  } catch {
+    await finishUnboundKey(accounts, claim, did);
+    throw dataServerUnavailable();
+  }
+  const targetUrl = new URL(
+    `/xrpc/${reserveSigningKeyMethod}`,
+    target.internalUrl,
+  );
+  try {
+    registryPdsTarget(targetUrl, accounts.registryVerifier, 65536);
+  } catch {
+    if (did) await accounts.placement.releaseUnused(claim, reservation.id);
+    else await accounts.placement.finishUnusedUnboundKey(claim);
+    throw dataServerUnavailable();
+  }
+  return { boundTarget, targetUrl };
+}
+
+function dispatchReservedSigningKey(
+  {
+    db,
+    accounts,
+    did,
+  }: {
+    db: AuthorityDatabase;
+    accounts: Accounts;
+    did: string | undefined;
+  },
+  reservation: Reservation,
+  boundTarget: BoundTarget,
+  targetUrl: URL,
+) {
+  return accounts.ownership.dispatch(
+    {
+      step: "reserve-signing-key",
+      target: boundTarget.url,
+      method: reserveSigningKeyMethod,
+      intent: did ? { did } : {},
+      authorizeAttempt: authorizeRegistryAttempt(
+        db,
+        accounts.placement,
+        accounts.registryVerifier,
+        boundTarget,
+      ),
+      authorizeFirst: (owner, descriptor) =>
+        accounts.placement.beginFirstDispatch(
+          owner,
+          reservation.id,
+          descriptor,
+        ),
+    },
+    {
+      ...signingKeyResult,
+      send: async () => {
+        await authorizeRegistryTarget(
+          accounts.placement,
+          accounts.registryVerifier,
+          boundTarget,
+        );
+        const response = await registryPdsFetch(
+          targetUrl,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(did ? { did } : {}),
+            signal: AbortSignal.timeout(15000),
+          },
+          accounts.registryVerifier,
+          65536,
+        );
+        return readXrpcResponse(
+          response,
+          boundTarget.internalUrl,
+          reserveSigningKeyMethod,
+        );
+      },
+      observe: () =>
+        Promise.resolve({
+          state: did ? ("replay-safe" as const) : ("diverged" as const),
+        }),
+    },
+  );
+}
+
+/** Translate a failed dispatch; every path throws. */
+async function refuseSigningKeyDispatch(
+  accounts: Accounts,
+  claim: OperationClaim,
+  did: string | undefined,
+  error: unknown,
+): Promise<never> {
+  if (
+    !did &&
+    error instanceof Error &&
+    "code" in error &&
+    error.code === "PdsVerifierPolicyConflict"
+  ) {
+    try {
+      await accounts.placement.finishUnusedUnboundKey(claim);
+    } catch (finalizationError) {
+      if (
+        !(finalizationError instanceof Error) ||
+        finalizationError.message !== "PdsPlacementConflict"
+      )
+        throw finalizationError;
+    }
+    throw dataServerUnavailable();
+  }
+  if (error instanceof DomainError && error.code === "PdsLifecycleIneligible") {
+    await finishUnboundKey(accounts, claim, did);
+    throw dataServerUnavailable();
+  }
+  throw error;
+}
+
 /** Assemble account-authorized PLC confirmation, signing and submission.
  * Inject custody on db so confirmation consumption and release authorization
  * share one fenced transaction. Invalid proofs/candidates reject without release;
@@ -153,164 +354,27 @@ export function createPlcOperations({
             409,
             "Operation owner unavailable",
           );
-        let reservation;
-        try {
-          reservation = await accounts.placement.reserve(
-            claim,
-            "unbound-key",
-            claim.requestDigest,
-            ["reserve-signing-key"],
-            pdsId,
-          );
-        } catch (error) {
-          if (
-            !(error instanceof Error) ||
-            error.message !== "PdsLifecycleIneligible"
-          )
-            throw error;
-          if (!did) await accounts.placement.finishUnusedUnboundKey(claim);
-          throw new DomainError(
-            "AccountUnavailable",
-            409,
-            "No eligible data server is available",
-          );
-        }
-        const target = await accounts.placement.resolve(
-          reservation.host_id,
-          reservation.revision,
+        const reservation = await reserveUnboundPlacement(
+          accounts,
+          claim,
+          did,
+          pdsId,
         );
-        if (
-          !target ||
-          target.url !== reservation.public_target ||
-          target.internalUrl !== reservation.target
-        ) {
-          if (!did) await accounts.placement.finishUnusedUnboundKey(claim);
-          throw new DomainError(
-            "OperationRecoveryRequired",
-            409,
-            "The reserved data server configuration is unavailable",
-          );
-        }
-        const boundTarget = {
-          id: reservation.host_id,
-          revision: reservation.revision,
-          ...target,
-        };
+        const { boundTarget, targetUrl } = await prepareReservedTarget(
+          accounts,
+          claim,
+          did,
+          reservation,
+        );
         try {
-          await authorizeRegistryTarget(
-            accounts.placement,
-            accounts.registryVerifier,
+          return await dispatchReservedSigningKey(
+            { db, accounts, did },
+            reservation,
             boundTarget,
-          );
-        } catch {
-          if (!did) await accounts.placement.finishUnusedUnboundKey(claim);
-          throw new DomainError(
-            "AccountUnavailable",
-            409,
-            "The selected data server is unavailable",
-          );
-        }
-        const targetUrl = new URL(
-          "/xrpc/com.atproto.server.reserveSigningKey",
-          target.internalUrl,
-        );
-        try {
-          registryPdsTarget(targetUrl, accounts.registryVerifier, 65536);
-        } catch {
-          if (did)
-            await accounts.placement.releaseUnused(claim, reservation.id);
-          else await accounts.placement.finishUnusedUnboundKey(claim);
-          throw new DomainError(
-            "AccountUnavailable",
-            409,
-            "The selected data server is unavailable",
-          );
-        }
-        try {
-          return await accounts.ownership.dispatch(
-            {
-              step: "reserve-signing-key",
-              target: target.url,
-              method: "com.atproto.server.reserveSigningKey",
-              intent: did ? { did } : {},
-              authorizeAttempt: authorizeRegistryAttempt(
-                db,
-                accounts.placement,
-                accounts.registryVerifier,
-                boundTarget,
-              ),
-              authorizeFirst: (owner, descriptor) =>
-                accounts.placement.beginFirstDispatch(
-                  owner,
-                  reservation.id,
-                  descriptor,
-                ),
-            },
-            {
-              ...signingKeyResult,
-              send: async () => {
-                await authorizeRegistryTarget(
-                  accounts.placement,
-                  accounts.registryVerifier,
-                  boundTarget,
-                );
-                const response = await registryPdsFetch(
-                  targetUrl,
-                  {
-                    method: "POST",
-                    headers: { "content-type": "application/json" },
-                    body: JSON.stringify(did ? { did } : {}),
-                    signal: AbortSignal.timeout(15000),
-                  },
-                  accounts.registryVerifier,
-                  65536,
-                );
-                return readXrpcResponse(
-                  response,
-                  target.internalUrl,
-                  "com.atproto.server.reserveSigningKey",
-                );
-              },
-              observe: () =>
-                Promise.resolve({
-                  state: did ? ("replay-safe" as const) : ("diverged" as const),
-                }),
-            },
+            targetUrl,
           );
         } catch (error) {
-          if (
-            !did &&
-            error instanceof Error &&
-            "code" in error &&
-            error.code === "PdsVerifierPolicyConflict"
-          ) {
-            try {
-              await accounts.placement.finishUnusedUnboundKey(claim);
-            } catch (finalizationError) {
-              if (
-                !(finalizationError instanceof Error) ||
-                finalizationError.message !== "PdsPlacementConflict"
-              )
-                throw finalizationError;
-            }
-            throw new DomainError(
-              "AccountUnavailable",
-              409,
-              "The selected data server is unavailable",
-            );
-          }
-          if (
-            error instanceof DomainError &&
-            error.code === "PdsLifecycleIneligible"
-          ) {
-            if (!did) await accounts.placement.finishUnusedUnboundKey(claim);
-            throw new DomainError(
-              "AccountUnavailable",
-              409,
-              "The selected data server is unavailable",
-            );
-          }
-          throw error;
+          return await refuseSigningKeyDispatch(accounts, claim, did, error);
         }
       };
       return did
