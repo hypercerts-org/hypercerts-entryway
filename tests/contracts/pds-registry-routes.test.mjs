@@ -768,6 +768,7 @@ test("store failures without a route of their own map through the shared table",
     PdsEnrollmentConflict: [409, "OperationConflict"],
     PdsLifecycleConflict: [409, "OperationConflict"],
     PdsHostIdempotencyConflict: [409, "OperationConflict"],
+    PdsAssociatedHostRestageUnsupported: [409, "OperationConflict"],
   };
   for (const [code, [status, error]] of Object.entries(expected)) {
     const { call, promotion } = await successorRoutes(t, {

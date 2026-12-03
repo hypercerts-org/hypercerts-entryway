@@ -63,14 +63,6 @@ export function mountPdsRegistryRoutes({
             "Unfinished work on this host blocks a mode change",
           ),
         );
-      if (error.message === "PdsAssociatedHostRestageUnsupported")
-        return next(
-          new HttpError(
-            409,
-            "OperationConflict",
-            "Associated PDS hosts cannot be restaged",
-          ),
-        );
       if (error.message === "PdsEnrollmentReferencesUnmapped")
         return next(
           new HttpError(
@@ -97,6 +89,7 @@ export function mountPdsRegistryRoutes({
           "PdsEnrollmentAliasConflict",
           "PdsEnrollmentModeConflict",
           "PdsEnrollmentReferencesExist",
+          "PdsAssociatedHostRestageUnsupported",
         ].includes(error.message)
       )
         return next(
