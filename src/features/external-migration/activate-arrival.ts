@@ -57,6 +57,31 @@ type Intent =
       readonly expectedVersion: number | undefined;
     };
 
+/** Only this operation's own journaled activation may remain unresolved. */
+function hasUnresolvedForeignAttempt(aggregate: ArrivalAggregate): boolean {
+  return Boolean(
+    aggregate.reservation?.uncertainReason ||
+    aggregate.attempts.some(
+      (attempt) =>
+        attempt.reason.startsWith("external:") &&
+        attempt.reason !== `external:${activationStep}`,
+    ),
+  );
+}
+
+/** Observation failures are stable refusals, never raw transport errors. */
+async function observeBackend<T>(
+  read: () => Promise<T>,
+  failure: () => DomainError,
+): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    throw failure();
+  }
+}
+
 /** The one guarded activation for every pending-arrival consumer. */
 export function createArrivalActivation({
   arrivals,
@@ -174,6 +199,52 @@ export function createArrivalActivation({
     await assertCredentialLive(intent.access.familyId);
   };
 
+  const readCanonicalIdentity = async (did: string) => {
+    try {
+      return await readIncomingObservation(plcClient, did);
+    } catch (error) {
+      if (error instanceof PlcError)
+        throw new DomainError(
+          "IdentityConflict",
+          409,
+          "The canonical identity history is not valid",
+        );
+      throw new DomainError(
+        "AccountUnavailable",
+        502,
+        "The canonical identity cannot be observed",
+      );
+    }
+  };
+
+  const recordPublishedMove = async (
+    claim: OperationClaim,
+    saved: ArrivalAggregate["arrival"],
+    signingKey: string,
+  ) => {
+    // Standard clients may publish through the PDS. Record only a canonical
+    // source-signed operation extending the exact prepared predecessor. Storage
+    // verifies the signature, full ordered custody and all replacement facts.
+    const current = await readCanonicalIdentity(saved.did);
+    if (current.sourcePlcHead === saved.sourcePlcHead)
+      throw new DomainError(
+        "IdentityConflict",
+        409,
+        "The source still hosts this DID",
+      );
+    await arrivals.recordSignedOperation(claim, saved.version, {
+      kind: "destination-move",
+      operationId: saved.operationId,
+      did: saved.did,
+      repositoryKey: signingKey,
+      operation: { ...current.sourcePredecessor },
+      cid: current.sourcePlcHead,
+    });
+    return (
+      await owner.read(saved.operationId, saved.userId)
+    ).signedOperations.find((item) => item.kind === "destination-move");
+  };
+
   const run = async (
     claim: OperationClaim,
     initial: ArrivalAggregate,
@@ -194,35 +265,11 @@ export function createArrivalActivation({
     )
       throw versionConflict();
     await assertFencedCredential(intent, saved.operationId);
-    // Only this operation's own journaled activation may remain unresolved.
-    if (
-      initial.reservation?.uncertainReason ||
-      initial.attempts.some(
-        (attempt) =>
-          attempt.reason.startsWith("external:") &&
-          attempt.reason !== `external:${activationStep}`,
-      )
-    )
+    if (hasUnresolvedForeignAttempt(initial))
       throw recoveryRequired(
         "An unresolved external attempt must be recovered before activation",
       );
-    const readDirectory = async () => {
-      try {
-        return await readIncomingObservation(plcClient, saved.did);
-      } catch (error) {
-        if (error instanceof PlcError)
-          throw new DomainError(
-            "IdentityConflict",
-            409,
-            "The canonical identity history is not valid",
-          );
-        throw new DomainError(
-          "AccountUnavailable",
-          502,
-          "The canonical identity cannot be observed",
-        );
-      }
-    };
+    const readDirectory = () => readCanonicalIdentity(saved.did);
     let move = initial.signedOperations.find(
       (item) => item.kind === "destination-move",
     );
@@ -237,29 +284,8 @@ export function createArrivalActivation({
         "Arrival placement changed",
       );
     const target = backend(saved);
-    if (saved.staged && !move && saved.signingKey) {
-      // Standard clients may publish through the PDS. Record only a canonical
-      // source-signed operation extending the exact prepared predecessor. Storage
-      // verifies the signature, full ordered custody and all replacement facts.
-      const current = await readDirectory();
-      if (current.sourcePlcHead === saved.sourcePlcHead)
-        throw new DomainError(
-          "IdentityConflict",
-          409,
-          "The source still hosts this DID",
-        );
-      await arrivals.recordSignedOperation(claim, saved.version, {
-        kind: "destination-move",
-        operationId: saved.operationId,
-        did: saved.did,
-        repositoryKey: saved.signingKey,
-        operation: { ...current.sourcePredecessor },
-        cid: current.sourcePlcHead,
-      });
-      move = (await read()).signedOperations.find(
-        (item) => item.kind === "destination-move",
-      );
-    }
+    if (saved.staged && !move && saved.signingKey)
+      move = await recordPublishedMove(claim, saved, saved.signingKey);
     if (!move)
       throw recoveryRequired("The saved destination move is not durable");
     if (
@@ -286,25 +312,13 @@ export function createArrivalActivation({
       method: activationMethod,
       intentDigest: requestDigest(intentFacts),
     };
-    // Observation failures are stable refusals, never raw transport errors.
-    const observe = async <T>(
-      read: () => Promise<T>,
-      failure: () => DomainError,
-    ): Promise<T> => {
-      try {
-        return await read();
-      } catch (error) {
-        if (error instanceof DomainError) throw error;
-        throw failure();
-      }
-    };
     const unobserved = () =>
       new DomainError(
         "AccountUnavailable",
         502,
         "The destination account cannot be observed",
       );
-    const inspect = () => observe(() => target.inspect(), unobserved);
+    const inspect = () => observeBackend(() => target.inspect(), unobserved);
     const check = async () => {
       const [directory, account, binding, observed, journaled] =
         await Promise.all([
@@ -326,7 +340,10 @@ export function createArrivalActivation({
         activationJournaled: journaled !== null,
       });
       if (saved.staged)
-        await observe(() => target.checkStagedReadiness(true), unobserved);
+        await observeBackend(
+          () => target.checkStagedReadiness(true),
+          unobserved,
+        );
       return observed;
     };
     // Every precondition is checked before the activation attempt is journaled,
@@ -377,7 +394,7 @@ export function createArrivalActivation({
             throw recoveryRequired(
               "The destination changed state before activation was sent",
             );
-          await observe(() => target.activate(), unobserved);
+          await observeBackend(() => target.activate(), unobserved);
           if (!(await observedActive()))
             throw recoveryRequired(
               "The destination activation is not observed",
