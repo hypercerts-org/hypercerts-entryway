@@ -543,7 +543,8 @@ esac
                          ["node", "--test", *helpers])
         workflow = (source / ".github/workflows/ci.yml").read_text()
         checks = workflow.split("  integration:", 1)[0]
-        for script in ["test:unit", "test:incoming-helpers", "test:incoming-reconciliation",
+        for script in ["test:unit", "test:incoming-helpers", "test:transfer-helpers",
+                       "test:incoming-reconciliation",
                        "test:registry-transport"]:
             self.assertEqual(checks.count(f"run: npm run {script}\n"), 1)
         transport = ["tests/atmosphere/existing-registry-routing.test.mjs",

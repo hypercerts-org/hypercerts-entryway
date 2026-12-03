@@ -10,6 +10,10 @@ const playwright = new URL(
   "../../node_modules/@playwright/test/cli.js",
   import.meta.url,
 );
+const playwrightTest = new URL(
+  "../../node_modules/@playwright/test/index.mjs",
+  import.meta.url,
+);
 const helper = new URL("./managed-return-secret-input.mjs", import.meta.url);
 test("intentional reporter failure does not expose a synthetic secret argument", (t) => {
   const directory = mkdtempSync(join(tmpdir(), "return-reporter-"));
@@ -21,7 +25,7 @@ test("intentional reporter failure does not expose a synthetic secret argument",
   );
   writeFileSync(
     join(directory, "reporter.spec.mjs"),
-    `import { test } from '@playwright/test';\nimport { fillManagedReturnSecret } from ${JSON.stringify(helper.href)};\ntest('synthetic evaluate failure', async () => { const locator = { evaluate: async () => test.step('locator.evaluate', () => { throw new Error('injected fixture failure'); }) }; await fillManagedReturnSecret(locator, process.env.SYNTHETIC_OTP); });\n`,
+    `import { test } from ${JSON.stringify(playwrightTest.href)};\nimport { fillManagedReturnSecret } from ${JSON.stringify(helper.href)};\ntest('synthetic evaluate failure', async () => { const locator = { evaluate: async () => test.step('locator.evaluate', () => { throw new Error('injected fixture failure'); }) }; await fillManagedReturnSecret(locator, process.env.SYNTHETIC_OTP); });\n`,
   );
   const sentinel = "synthetic-secret-94728631";
   const result = spawnSync(

@@ -943,11 +943,16 @@ used by the live phase, its managed I/O helper and the access-projection tests:
 
 ```sh
 npm run test:incoming-helpers
+npm run test:transfer-helpers
 npm run build
 npm run test:unit
 npm run test:incoming-reconciliation
 npm run test:ci-lifecycle
 ```
+
+`test:transfer-helpers` runs the offline managed-return and incoming guard,
+isolation, projection, controller, fault and secret-input tests under
+`tests/support`.
 
 The explicit helper script covers `mailpit.test.mjs`, `stock-plc-mailpit.test.mjs`,
 `incoming-public-io.test.mjs`, `incoming-journey.test.mjs` and
