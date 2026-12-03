@@ -1,7 +1,7 @@
 import {
   verifyFrozenRepositoryRoot,
   verifyRepositorySnapshot,
-  verifyRetainedAdditive,
+  verifyRetainedRepositories,
 } from "../../pds/repository-verification.js";
 import {
   noExternalResult,
@@ -85,6 +85,32 @@ export async function createAccountMigration({
     (await db.list("migration:history"))
       .map(({ value }) => value)
       .filter((value) => value.did === did);
+  const latestDeparture = async (operation, target) => {
+    const departures = (await history(operation.did)).filter(
+      (item) =>
+        item.id !== operation.id &&
+        item.sourcePdsId === target.id &&
+        !(item.phase === "refused" && item.placementRefused === true),
+    );
+    if (
+      departures.some(
+        (item) =>
+          item.phase !== "complete" ||
+          !Number.isFinite(Date.parse(item.completedAt)),
+      )
+    )
+      return null;
+    departures.sort(
+      (a, b) => Date.parse(b.completedAt) - Date.parse(a.completedAt),
+    );
+    if (
+      departures.length > 1 &&
+      Date.parse(departures[0].completedAt) ===
+        Date.parse(departures[1].completedAt)
+    )
+      return null;
+    return departures[0] ?? null;
+  };
   const read = async (did) =>
     await db.get("migration:operations", operationKey(did));
   const selectorMatches = async (token, operation) => {
@@ -639,13 +665,19 @@ export async function createAccountMigration({
   // former-host baseline before any source or PLC mutation, and recheck it on
   // every retry. Older journals without a saved host identity cannot qualify.
   const retainReturnIntent = async (operation, target) => {
-    const prior = (await history(operation.did))
-      .filter((item) => item.id !== operation.id && item.phase === "complete")
-      .sort((a, b) => new Date(b.completedAt) - new Date(a.completedAt))[0];
+    const latest = await latestDeparture(operation, target);
+    const prior = operation.returnIntent
+      ? await db.get(
+          "migration:history",
+          operation.returnIntent.priorOperationId,
+        )
+      : latest;
     if (
       !prior ||
+      prior.did !== operation.did ||
+      prior.phase !== "complete" ||
       prior.sourcePdsId !== target.id ||
-      prior.targetPdsId !== operation.sourcePdsId ||
+      latest?.id !== prior.id ||
       prior.sourcePdsUrl !== target.url ||
       prior.sourcePdsDid !== target.did ||
       (placement && prior.sourcePdsRevision !== target.revision) ||
@@ -838,7 +870,7 @@ export async function createAccountMigration({
           }),
           { headers: { authorization: basic(target) } },
         );
-        await verifyRetainedAdditive({
+        await verifyRetainedRepositories({
           sourceCar: Buffer.from(repo.base64, "base64"),
           targetCar: retained.bytes,
           did: operation.did,
@@ -1463,6 +1495,7 @@ export async function createAccountMigration({
           operation.returnIntent.priorOperationId,
         );
         const intent = operation.returnIntent;
+        const latest = await latestDeparture(operation, target);
         const actor = await probeTarget(operation, target);
         const sourceStatus = await userCall(
           operation.did,
@@ -1478,7 +1511,7 @@ export async function createAccountMigration({
           prior?.phase !== "complete" ||
           prior.did !== operation.did ||
           prior.sourcePdsId !== target.id ||
-          prior.targetPdsId !== operation.sourcePdsId ||
+          latest?.id !== prior.id ||
           prior.sourcePdsUrl !== target.url ||
           prior.sourcePdsDid !== target.did ||
           (placement && prior.sourcePdsRevision !== target.revision) ||

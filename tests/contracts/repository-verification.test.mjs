@@ -123,3 +123,71 @@ test("empty signed repositories still require valid identity, commit and source 
     });
   }
 });
+
+test("retained and source snapshots are independently signed and rooted, not additive", async () => {
+  const { verifyRetainedRepositories } =
+    await import("../../dist/src/pds/repository-verification.js");
+  const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+  const sourceKey = await Secp256k1Keypair.create();
+  const targetKey = await Secp256k1Keypair.create();
+  const storage = new MemoryBlockstore();
+  const record = {
+    $type: "app.bsky.feed.post",
+    text: "old",
+    createdAt: "2026-10-06T00:00:00Z",
+  };
+  const retained = await Repo.create(storage, did, targetKey, [
+    {
+      action: "create",
+      collection: "app.bsky.feed.post",
+      rkey: "changed",
+      record,
+    },
+    {
+      action: "create",
+      collection: "app.bsky.feed.post",
+      rkey: "deleted",
+      record,
+    },
+  ]);
+  const targetCar = await blocksToCarFile(retained.cid, storage.blocks);
+  const source = await retained.applyWrites(
+    [
+      {
+        action: "update",
+        collection: "app.bsky.feed.post",
+        rkey: "changed",
+        record: { ...record, text: "new" },
+      },
+      { action: "delete", collection: "app.bsky.feed.post", rkey: "deleted" },
+      {
+        action: "create",
+        collection: "app.bsky.feed.post",
+        rkey: "added",
+        record,
+      },
+    ],
+    sourceKey,
+  );
+  const sourceCar = await blocksToCarFile(source.cid, storage.blocks);
+  const input = {
+    did,
+    sourceCar,
+    targetCar,
+    sourceSigningKey: sourceKey.did(),
+    sourceRoot: String(source.cid),
+    targetSigningKey: targetKey.did(),
+    targetRoot: String(retained.cid),
+  };
+  await verifyRetainedRepositories(input);
+  for (const change of [
+    { sourceSigningKey: targetKey.did() },
+    { targetSigningKey: sourceKey.did() },
+    { sourceRoot: String(retained.cid) },
+    { targetRoot: String(source.cid) },
+    { did: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb" },
+  ])
+    await assert.rejects(verifyRetainedRepositories({ ...input, ...change }), {
+      code: "OperationRecoveryRequired",
+    });
+});

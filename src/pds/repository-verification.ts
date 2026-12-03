@@ -30,8 +30,8 @@ export async function verifyFrozenRepositoryRoot(
   }
 }
 
-/** The retained repository must be a signed, unchanged subset of the snapshot. */
-export async function verifyRetainedAdditive(input: {
+/** Verify both independent frozen repositories before replacing the retained inventory. */
+export async function verifyRetainedRepositories(input: {
   sourceCar: Uint8Array;
   targetCar: Uint8Array;
   did: string;
@@ -56,20 +56,11 @@ export async function verifyRetainedAdditive(input: {
       String(target.commit.cid) !== input.targetRoot
     )
       throw Error("HeadMismatch");
-    const records = new Map(
-      source.creates.map((r) => [`${r.collection}/${r.rkey}`, String(r.cid)]),
-    );
-    if (
-      target.creates.some(
-        (r) => records.get(`${r.collection}/${r.rkey}`) !== String(r.cid),
-      )
-    )
-      throw Error("NotAdditive");
   } catch {
     throw new DomainError(
       "OperationRecoveryRequired",
       409,
-      "The retained repository is not a verified additive baseline",
+      "The source or retained repository does not match its verified frozen baseline",
     );
   }
 }

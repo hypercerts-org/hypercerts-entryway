@@ -399,8 +399,9 @@ After restarting the same Entryway container, the browser rechecks placement,
 repository state and audit. Read-only checks correlate the two persisted journals
 with the verified prior and retained source commits, canonical PLC operation,
 active account placement, released transfer claim and observed custody event.
-This is a return to the immediately preceding source, not a return to an arbitrary
-historical PDS, and is not a concurrent-admission or recovery test.
+This live control returns to the immediately preceding source; it does not exercise a
+return from a later host or concurrent admission. Offline contracts also cover saved
+retained-host history and independently verified source and retained repository roots.
 
 ### Public incoming journey on two nodes
 

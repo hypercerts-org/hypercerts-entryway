@@ -4,6 +4,7 @@ import {
   blocksToCarFile,
   readCarWithRoot,
   verifyCommitSig,
+  verifyRepoCar,
 } from "@atproto/repo";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
@@ -37,6 +38,8 @@ async function fixture(
     drainAfterReserve = false,
     drainAfterProbe = false,
     drainAfterHint = false,
+    initialExtraRecord = false,
+    thirdHost = false,
   } = {},
 ) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-migration-"));
@@ -65,6 +68,15 @@ async function fixture(
       adminPassword: randomBytes(16).toString("hex"),
     },
   ];
+  const thirdKey = await Secp256k1Keypair.create({ exportable: true });
+  if (thirdHost)
+    hosts.push({
+      id: "pds3",
+      did: "did:web:pds3.example",
+      url: "https://pds3.example/",
+      internalUrl: "https://pds3.example/",
+      adminPassword: randomBytes(16).toString("hex"),
+    });
   const config = {
     issuer: "https://entryway.atmosbox.test",
     plcUrl: "https://plc.example",
@@ -74,6 +86,7 @@ async function fixture(
     targets: new Map([
       ["https://pds1.example", ["127.0.0.1"]],
       ["https://pds2.example", ["127.0.0.1"]],
+      ...(thirdHost ? [["https://pds3.example", ["127.0.0.1"]]] : []),
     ]),
     ca: Buffer.from("fixture"),
   };
@@ -235,12 +248,28 @@ async function fixture(
         createdAt: "2026-10-06T00:00:00Z",
       },
     },
+    ...(initialExtraRecord
+      ? [
+          {
+            action: "create",
+            collection: "app.bsky.feed.post",
+            rkey: "deleted-away",
+            record: {
+              $type: "app.bsky.feed.post",
+              text: "deleted after departure",
+              createdAt: "2026-10-06T00:00:00Z",
+            },
+          },
+        ]
+      : []),
   ]);
   let car = Buffer.from(
     await blocksToCarFile(sourceRepo.cid, sourceStorage.blocks),
   );
   let targetStorage = new MemoryBlockstore();
   let targetRepo = await Repo.create(targetStorage, row.did, targetKey);
+  let thirdStorage = new MemoryBlockstore();
+  let thirdRepo = await Repo.create(thirdStorage, row.did, thirdKey);
   const state = {
     source: {
       exists: true,
@@ -260,6 +289,15 @@ async function fixture(
       references: new Set(),
       commit: targetRepo.cid.toString(),
     },
+    third: {
+      exists: false,
+      active: false,
+      imported: false,
+      blob: false,
+      blobs: new Map(),
+      references: new Set(),
+      commit: thirdRepo.cid.toString(),
+    },
     failures: new Map(),
     calls: [],
   };
@@ -268,7 +306,12 @@ async function fixture(
     const url = new URL(input);
     const pds = hosts.find((p) => new URL(p.internalUrl).host === url.host);
     assert.ok(pds, "No request may leave the configured PDS allowlist");
-    const node = pds.id === "pds1" ? state.source : state.target;
+    const node =
+      pds.id === "pds1"
+        ? state.source
+        : pds.id === "pds2"
+          ? state.target
+          : state.third;
     const method = url.pathname.split("/").at(-1);
     state.calls.push(`${pds.id}/${method}`);
     const authorization = init.headers?.authorization;
@@ -289,7 +332,9 @@ async function fixture(
     const body = typeof init.body === "string" ? JSON.parse(init.body) : null;
     let result = {};
     if (method === "com.atproto.server.reserveSigningKey")
-      result = { signingKey: targetKey.did() };
+      result = {
+        signingKey: pds.id === "pds3" ? thirdKey.did() : targetKey.did(),
+      };
     else if (method === "com.atproto.admin.updateSubjectStatus") {
       assert.equal(
         authorization,
@@ -424,14 +469,21 @@ async function fixture(
     } else if (method === "com.atproto.identity.getRecommendedDidCredentials") {
       result = {
         verificationMethods: {
-          atproto: pds.id === "pds1" ? sourceKey.did() : targetKey.did(),
+          atproto:
+            pds.id === "pds1"
+              ? sourceKey.did()
+              : pds.id === "pds2"
+                ? targetKey.did()
+                : thirdKey.did(),
         },
       };
     } else if (method === "com.atproto.sync.getRepo") {
       return new Response(
         pds.id === "pds1"
           ? car
-          : await blocksToCarFile(targetRepo.cid, targetStorage.blocks),
+          : pds.id === "pds2"
+            ? await blocksToCarFile(targetRepo.cid, targetStorage.blocks)
+            : await blocksToCarFile(thirdRepo.cid, thirdStorage.blocks),
         {
           headers: { "content-type": "application/vnd.ipld.car" },
         },
@@ -493,15 +545,44 @@ async function fixture(
       const parsed = await readCarWithRoot(imported);
       if (pds.id === "pds1") {
         car = imported;
-      } else {
+      } else if (pds.id === "pds2") {
         assert.deepEqual(imported, car);
         targetStorage = new MemoryBlockstore(parsed.blocks);
         targetRepo = await Repo.load(targetStorage, parsed.root);
+      } else {
+        thirdStorage = new MemoryBlockstore(parsed.blocks);
+        thirdRepo = await Repo.load(thirdStorage, parsed.root);
       }
-      node.references = new Set(
-        pds.id === "pds1" ? state.target.references : state.source.references,
-      );
+      const currentSource =
+        pds.id === "pds3"
+          ? state.target
+          : pds.id === "pds2"
+            ? state.source
+            : currentOp.services.atproto_pds.endpoint ===
+                  new URL(hosts[2]?.url ?? hosts[1].url).origin && thirdHost
+              ? state.third
+              : state.target;
+      node.references = new Set(currentSource.references);
       node.commit = String(parsed.root);
+      if (pds.id === "pds1" && state.failures.get("change-return-history")) {
+        state.failures.delete("change-return-history");
+        const saved = await db.get(
+          "migration:operations",
+          `migrate:${row.did}`,
+        );
+        const prior = await db.get(
+          "migration:history",
+          saved.returnIntent.priorOperationId,
+        );
+        const successor = {
+          ...prior,
+          id: crypto.randomUUID(),
+          completedAt: new Date(
+            Date.parse(prior.completedAt) + 1000,
+          ).toISOString(),
+        };
+        await db.set("migration:history", successor.id, successor);
+      }
       if (pds.id === "pds1" && state.failures.get("watch-qualification"))
         state.failures.set("qualification-status-count", 0);
     } else if (method === "com.atproto.repo.uploadBlob") {
@@ -553,6 +634,11 @@ async function fixture(
         repo = await repo.applyWrites([], sourceKey);
         car = Buffer.from(await blocksToCarFile(repo.cid, storage.blocks));
         node.commit = String(repo.cid);
+      } else if (pds.id === "pds3") {
+        if (body.swapCommit !== thirdRepo.cid.toString())
+          return Response.json({ error: "InvalidSwap" }, { status: 400 });
+        thirdRepo = await thirdRepo.applyWrites([], thirdKey);
+        node.commit = thirdRepo.cid.toString();
       } else {
         if (body.swapCommit !== targetRepo.cid.toString())
           return Response.json({ error: "InvalidSwap" }, { status: 400 });
@@ -580,6 +666,7 @@ async function fixture(
     rotation,
     sourceKey,
     targetKey,
+    thirdKey,
     registryLifecycle,
     registryClient,
     async supersedePolicy(hostId) {
@@ -601,6 +688,54 @@ async function fixture(
     newProof: (pdsId) => {
       proofUsed = false;
       proofTarget = pdsId;
+    },
+    async editThirdRepository() {
+      const bytes = Buffer.from("blob added only on C");
+      const cid = CID.createV1(0x55, await sha256.digest(bytes)).toString();
+      state.third.blobs.set(cid, bytes);
+      state.third.references = new Set([cid]);
+      thirdRepo = await thirdRepo.applyWrites(
+        [
+          {
+            action: "update",
+            collection: "app.bsky.feed.post",
+            rkey: "snapshot-record",
+            record: {
+              $type: "app.bsky.feed.post",
+              text: "edited on C",
+              createdAt: "2026-10-06T00:00:00Z",
+            },
+          },
+          {
+            action: "delete",
+            collection: "app.bsky.feed.post",
+            rkey: "deleted-away",
+          },
+          {
+            action: "create",
+            collection: "app.bsky.feed.post",
+            rkey: "blob-on-c",
+            record: {
+              $type: "app.bsky.feed.post",
+              text: "added on C",
+              createdAt: "2026-10-06T00:00:00Z",
+              attachment: {
+                $type: "blob",
+                ref: CID.parse(cid),
+                mimeType: "text/plain",
+                size: bytes.length,
+              },
+            },
+          },
+        ],
+        thirdKey,
+      );
+      state.third.commit = String(thirdRepo.cid);
+      return {
+        cid,
+        bytes,
+        car: await blocksToCarFile(thirdRepo.cid, thirdStorage.blocks),
+      };
     },
     async addTargetBlob() {
       const bytes = Buffer.from("blob added only on B");
@@ -666,6 +801,19 @@ async function fixture(
         targetKey,
       );
       state.target.commit = targetRepo.cid.toString();
+    },
+    async deleteTargetRecord() {
+      targetRepo = await targetRepo.applyWrites(
+        [
+          {
+            action: "delete",
+            collection: "app.bsky.feed.post",
+            rkey: "deleted-away",
+          },
+        ],
+        targetKey,
+      );
+      state.target.commit = String(targetRepo.cid);
     },
     targetSignatureValid: () =>
       verifyCommitSig(targetRepo.commit, targetKey.did()),
@@ -1295,7 +1443,7 @@ test("same-entryway migration preserves DID, snapshots before cutover, imports d
 
 for (const registryMode of [true])
   test(`managed retained return publishes and completes with both histories (registry=${registryMode})`, async (t) => {
-    const f = await fixture(t, { registryMode });
+    const f = await fixture(t, { registryMode, initialExtraRecord: true });
     await f.migration.importAccount(f.actor, {
       did: f.row.did,
       pdsId: "pds2",
@@ -1314,6 +1462,8 @@ for (const registryMode of [true])
     const formerHead = f.state.source.commit;
     const { cid, bytes } = await f.addTargetBlob();
     await f.addTargetRecord();
+    await f.deleteTargetRecord();
+    await f.changeTargetRecord();
     const bHead = f.state.target.commit;
     const returnStart = f.state.calls.length;
     f.newProof("pds1");
@@ -1381,11 +1531,15 @@ for (const registryMode of [true])
     assert.equal(await verifyCommitSig(repo.commit, f.sourceKey.did()), true);
     assert.equal(
       (await repo.getRecord("app.bsky.feed.post", "snapshot-record")).text,
-      "saved migration content",
+      "modified",
     );
     assert.equal(
       (await repo.getRecord("app.bsky.feed.post", "added-on-b")).text,
       "added on B",
+    );
+    assert.equal(
+      await repo.getRecord("app.bsky.feed.post", "deleted-away"),
+      null,
     );
     assert.deepEqual(await f.db.read("active_did_transfers"), []);
   });
@@ -1759,14 +1913,14 @@ test("retained import response loss observes the verified root before publicatio
   );
 });
 
-test("retained return rejects changed baseline records before import", async (t) => {
+test("retained return rejects a changed retained head before import", async (t) => {
   const f = await fixture(t);
   await f.migration.importAccount(f.actor, {
     did: f.row.did,
     pdsId: "pds2",
     token: "migration-proof",
   });
-  await f.changeTargetRecord();
+  await f.replaceRetainedRecord();
   f.newProof("pds1");
   const before = f.state.calls.length;
   await assert.rejects(
@@ -1775,12 +1929,12 @@ test("retained return rejects changed baseline records before import", async (t)
       pdsId: "pds1",
       token: "migration-proof",
     }),
-    { code: "OperationRecoveryRequired" },
+    { error: "TargetAccountExists" },
   );
   assert.ok(
     !f.state.calls.slice(before).includes("pds1/com.atproto.repo.importRepo"),
   );
-  assert.ok(!f.state.source.active && !f.state.target.active);
+  assert.ok(!f.state.source.active && f.state.target.active);
   const operation = await f.db.get(
     "migration:operations",
     `migrate:${f.row.did}`,
@@ -2904,4 +3058,192 @@ test("browser panel resumes the exact interrupted second move and rejects stale 
   );
   assert.deepEqual(await f.db.read("authority_operations"), successorAuthority);
   assert.deepEqual(f.state.calls, successorCalls);
+});
+
+test("return selects latest departure from the retained host, not the latest overall move", async (t) => {
+  const f = await fixture(t);
+  await f.migration.importAccount(f.actor, {
+    did: f.row.did,
+    pdsId: "pds2",
+    token: "migration-proof",
+  });
+  const original = (await f.db.list("migration:history"))[0].value;
+  const older = {
+    ...original,
+    id: crypto.randomUUID(),
+    completedAt: new Date(
+      Date.parse(original.completedAt) - 2000,
+    ).toISOString(),
+    retainedSource: { ...original.retainedSource, repoCommit: "stale-head" },
+  };
+  const other = {
+    ...original,
+    id: crypto.randomUUID(),
+    sourcePdsId: "pds2",
+    targetPdsId: "pds3",
+    completedAt: new Date(
+      Date.parse(original.completedAt) + 2000,
+    ).toISOString(),
+  };
+  const refused = {
+    id: crypto.randomUUID(),
+    did: f.row.did,
+    sourcePdsId: "pds1",
+    targetPdsId: "pds3",
+    phase: "refused",
+    placementRefused: true,
+  };
+  await f.db.set("migration:history", older.id, older);
+  await f.db.set("migration:history", other.id, other);
+  await f.db.set("migration:history", refused.id, refused);
+  f.newProof("pds1");
+  assert.equal(
+    (
+      await f.migration.importAccount(f.actor, {
+        did: f.row.did,
+        pdsId: "pds1",
+        token: "migration-proof",
+      })
+    ).status,
+    "complete",
+  );
+  const saved = await f.db.get("migration:operations", `migrate:${f.row.did}`);
+  assert.equal(saved.returnIntent.priorOperationId, original.id);
+});
+
+test("return refuses publication if retained-host history changes after import", async (t) => {
+  const f = await fixture(t);
+  await f.migration.importAccount(f.actor, {
+    did: f.row.did,
+    pdsId: "pds2",
+    token: "migration-proof",
+  });
+  const predecessor = String(await cidForCbor(f.getCurrent()));
+  f.state.failures.set("change-return-history", true);
+  f.newProof("pds1");
+  await assert.rejects(
+    f.migration.importAccount(f.actor, {
+      did: f.row.did,
+      pdsId: "pds1",
+      token: "migration-proof",
+    }),
+    { error: "OperationRecoveryRequired" },
+  );
+  assert.equal(String(await cidForCbor(f.getCurrent())), predecessor);
+});
+
+for (const fault of ["missing", "ambiguous", "newer-invalid", "incomplete"]) {
+  test(`return fails closed for ${fault} retained-host history`, async (t) => {
+    const f = await fixture(t);
+    await f.migration.importAccount(f.actor, {
+      did: f.row.did,
+      pdsId: "pds2",
+      token: "migration-proof",
+    });
+    const original = (await f.db.list("migration:history"))[0].value;
+    if (fault === "missing") {
+      await f.db.set("migration:history", original.id, {
+        ...original,
+        sourcePdsId: "pds2",
+      });
+    } else {
+      const newer = {
+        ...original,
+        id: crypto.randomUUID(),
+        completedAt:
+          fault === "ambiguous"
+            ? original.completedAt
+            : new Date(Date.parse(original.completedAt) + 1000).toISOString(),
+        ...(fault === "incomplete" ? { phase: "authorized" } : {}),
+        ...(fault === "newer-invalid"
+          ? { sourcePdsUrl: "https://invalid.example/" }
+          : {}),
+      };
+      await f.db.set("migration:history", newer.id, newer);
+    }
+    f.newProof("pds1");
+    await assert.rejects(
+      f.migration.importAccount(f.actor, {
+        did: f.row.did,
+        pdsId: "pds1",
+        token: "migration-proof",
+      }),
+      { error: "TargetAccountExists" },
+    );
+    assert.ok(!f.state.calls.includes("pds1/com.atproto.repo.importRepo"));
+  });
+}
+
+test("three registered fake hosts return C inventory to retained A", async (t) => {
+  const f = await fixture(t, { thirdHost: true, initialExtraRecord: true });
+  const move = async (pdsId) => {
+    f.newProof(pdsId);
+    assert.equal(
+      (
+        await f.migration.importAccount(f.actor, {
+          did: f.row.did,
+          pdsId,
+          token: "migration-proof",
+        })
+      ).status,
+      "complete",
+    );
+    return await f.db.get("migration:operations", `migrate:${f.row.did}`);
+  };
+  const first = await move("pds2");
+  const retainedHead = f.state.source.commit;
+  const second = await move("pds3");
+  assert.notEqual(first.id, second.id);
+  assert.equal(first.sourcePdsId, "pds1");
+  assert.equal(second.sourcePdsId, "pds2");
+  assert.equal(second.targetPdsId, "pds3");
+  assert.equal(f.state.source.commit, retainedHead);
+  const retainedBefore = await f.retainedRepo();
+  assert.equal(String(retainedBefore.cid), retainedHead);
+  assert.equal(
+    await verifyCommitSig(retainedBefore.commit, f.sourceKey.did()),
+    true,
+  );
+  const expected = await f.editThirdRepository();
+  const auditBefore = await f.accounts.plcClient.getAuditableLog(f.row.did);
+  const currentHead = String(await cidForCbor(f.getCurrent()));
+  const returned = await move("pds1");
+  assert.notEqual(returned.id, first.id);
+  assert.notEqual(returned.id, second.id);
+  assert.equal(returned.returnIntent.priorOperationId, first.id);
+  assert.equal(returned.returnIntent.repoCommit, retainedHead);
+  assert.equal(returned.returnIntent.signingKey, f.sourceKey.did());
+  assert.equal(returned.plcOp.prev, currentHead);
+  const auditAfter = await f.accounts.plcClient.getAuditableLog(f.row.did);
+  assert.deepEqual(
+    auditAfter.slice(0, -1).map((entry) => entry.cid),
+    auditBefore.map((entry) => entry.cid),
+  );
+  assert.equal(auditAfter.length, auditBefore.length + 1);
+  assert.equal(auditAfter.at(-1).cid, returned.plcOpCid);
+  const repo = await f.retainedRepo();
+  const actualCar = await blocksToCarFile(repo.cid, repo.storage.blocks);
+  const inventory = (verified) =>
+    verified.creates
+      .map((item) => `${item.collection}/${item.rkey}/${item.cid}`)
+      .sort();
+  assert.deepEqual(
+    inventory(await verifyRepoCar(actualCar, f.row.did, f.sourceKey.did())),
+    inventory(await verifyRepoCar(expected.car, f.row.did, f.thirdKey.did())),
+  );
+  assert.equal(
+    await repo.getRecord("app.bsky.feed.post", "deleted-away"),
+    null,
+  );
+  assert.deepEqual([...f.state.source.references], [expected.cid]);
+  assert.deepEqual(f.state.source.blobs.get(expected.cid), expected.bytes);
+  assert.equal(f.state.source.active, true);
+  assert.equal(f.state.third.active, false);
+  assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds1");
+  assert.equal(
+    (await createCustodyInventoryStorage(f.db).getByDid(f.row.did)).observation
+      .headCid,
+    returned.plcOpCid,
+  );
+  assert.deepEqual(await f.db.read("active_did_transfers"), []);
 });

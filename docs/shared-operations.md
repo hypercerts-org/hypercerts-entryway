@@ -340,12 +340,13 @@ The challenge binds a distinct server-side move ID; snapshots and retained move
 journals use that ID. A pending move retains the claim and terminal placement
 refusal or verified local cutover releases only its matching owner. Authenticated
 retries may select the saved challenge; an ambiguous tokenless retry is refused.
-A managed return to an existing account requires the latest completed move's saved
-former-host identity, inactive repository head and signing key to match the live
-host. Older journals without host identity cannot qualify. A qualifying return freezes
-the current source and stages its verified snapshot on the inactive retained host only
-when the retained signed record inventory is an unchanged subset. The exact import is
-owned and recoverable. After verifying the staged root, retained key,
+For operators, a managed return to an existing account requires the latest completed
+departure from that host to have a saved identity, inactive repository head and signing
+key matching the live host. Ambiguous or incomplete departure history and older journals
+without host identity cannot qualify. A qualifying return freezes the current source,
+independently verifies its signed snapshot and the retained signed baseline, then imports
+the complete source inventory onto the inactive host, including edits and deletions. The
+exact import is owned and recoverable. After verifying the staged root, retained key,
 inactive source and saved intent, it publishes the exact signed PLC operation and
 checkpoints its canonical CID before activation and guarded re-signing. A lost PLC
 response requires uncertain-write recovery and observation of the exact canonical
