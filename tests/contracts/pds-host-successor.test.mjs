@@ -2458,4 +2458,199 @@ test("the signup reference proof maps a registration on a promoted revision and 
     }),
     /rollback-proof-only/,
   );
+  // A candidate that shares the reserved host is refused as referenced.
+  await assert.rejects(
+    db.transact(() => proof("host")),
+    { message: "PdsEnrollmentReferencesExist" },
+  );
+  // Each departure from the completed registration shape stays unmapped.
+  const state = (namespace, key, value) =>
+    db.insert("key_value_state", {
+      namespace,
+      key,
+      value: JSON.stringify(value),
+    });
+  const journal = async () => {
+    const [row] = await db.read("key_value_state", {
+      where: eq(db.tables.key_value_state.namespace, "operations"),
+    });
+    return row;
+  };
+  const touch =
+    (table, value, column = "operation_id") =>
+    () =>
+      db.update(
+        table,
+        value,
+        eq(db.tables[table][column], reservation.operation_id),
+      );
+  const date = { $date: "2025-01-01T00:00:00.000Z" };
+  const mutations = {
+    "the reservation purpose": touch(
+      "pds_placement_reservations",
+      {
+        purpose: "migration",
+      },
+      "operation_id",
+    ),
+    "unparsable target steps": touch("pds_placement_reservations", {
+      target_steps: "{",
+    }),
+    "missing target steps": touch("pds_placement_reservations", {
+      target_steps: JSON.stringify(["create-account"]),
+    }),
+    "an unfinished operation": () =>
+      db.update(
+        "authority_operations",
+        { state: "running" },
+        eq(db.tables.authority_operations.id, reservation.operation_id),
+      ),
+    "an unexpected attempt method": touch("external_operation_attempts", {
+      method: "com.atproto.server.deleteAccount",
+    }),
+    "an unacknowledged attempt": touch("external_operation_attempts", {
+      state: "dispatched",
+    }),
+    "an attempt for another target": touch("external_operation_attempts", {
+      target: "https://elsewhere.example",
+    }),
+    "an attempt with an unknown step": async () => {
+      await db.update(
+        "external_operation_attempts",
+        { step: "constructor" },
+        eq(
+          db.tables.external_operation_attempts.operation_id,
+          reservation.operation_id,
+        ),
+      );
+    },
+    "a signed event without Entryway provenance": () =>
+      db.update(
+        "custody_history",
+        { provenance: "directory-observed-publication" },
+        eq(db.tables.custody_history.kind, "signed"),
+      ),
+    "a signed event for another operation": () =>
+      db.update(
+        "custody_history",
+        { operation_id: "other-operation" },
+        eq(db.tables.custody_history.kind, "signed"),
+      ),
+    "a journal with an extra key": async () => {
+      const row = await journal();
+      await db.update(
+        "key_value_state",
+        { value: JSON.stringify({ ...JSON.parse(row.value), extra: 1 }) },
+        eq(db.tables.key_value_state.key, row.key),
+      );
+    },
+    "a journal that is not complete": async () => {
+      const row = await journal();
+      await db.update(
+        "key_value_state",
+        { value: JSON.stringify({ ...JSON.parse(row.value), phase: "x" }) },
+        eq(db.tables.key_value_state.key, row.key),
+      );
+    },
+    "a registration identity of another kind": async () => {
+      const row = await journal();
+      await db.update(
+        "key_value_state",
+        {
+          value: JSON.stringify({
+            ...JSON.parse(row.value),
+            registrationIdentity: { kind: "other" },
+          }),
+        },
+        eq(db.tables.key_value_state.key, row.key),
+      );
+    },
+    "a registration identity that is not an object": async () => {
+      const row = await journal();
+      await db.update(
+        "key_value_state",
+        {
+          value: JSON.stringify({
+            ...JSON.parse(row.value),
+            registrationIdentity: [],
+          }),
+        },
+        eq(db.tables.key_value_state.key, row.key),
+      );
+    },
+    "a host reference with another genesis": async () => {
+      await db.update(
+        "key_value_state",
+        {
+          value: JSON.stringify({
+            ...JSON.parse(saved.value),
+            signedGenesis: { type: "plc_operation" },
+          }),
+        },
+        eq(db.tables.key_value_state.key, saved.key),
+      );
+    },
+    "an unknown state namespace": () =>
+      state("inherited", "constructor", { a: 1 }),
+    "an inherited state namespace": () => state("constructor", "k", {}),
+    "an invalid one-time-code counter": () => state("otp-limits", "k", -1),
+    "an unparsable one-time-code counter": () =>
+      db.insert("key_value_state", {
+        namespace: "otp-limits",
+        key: "k",
+        value: "{",
+      }),
+    "a browser record with another shape": () =>
+      state("browser", "k", { csrf: 1, createdAt: date }),
+    "an auth flow for another key": () =>
+      state("auth-flows", "k", { id: "j", deviceId: "d", createdAt: date }),
+    "a device with a bad date": () =>
+      state("oauth:devices", "k", {
+        ipAddress: "a",
+        lastSeenAt: { $date: "never" },
+        sessionId: "s",
+        userAgent: "u",
+      }),
+    "a device account for an unknown account": () =>
+      state("oauth:device-accounts", "d/did:plc:none", {
+        createdAt: date,
+        updatedAt: date,
+        deviceId: "d",
+        did: "did:plc:none",
+        membershipId: "m",
+      }),
+    "a pending refresh for no journal": () =>
+      state("custody:refresh-pending", "did:plc:none", {
+        error: "CustodyEvidenceUnavailable",
+        operationId: "none",
+      }),
+  };
+  for (const [name, mutate] of Object.entries(mutations)) {
+    await assert.rejects(
+      db.transact(async () => {
+        await mutate();
+        await assert.rejects(
+          proof("other"),
+          { message: "PdsEnrollmentReferencesUnmapped" },
+          name,
+        );
+        throw new Error("rollback-mutation");
+      }),
+      /rollback-mutation/,
+      name,
+    );
+  }
+  // Accepted structures of every unrelated namespace stay mapped.
+  await db.transact(async () => {
+    await state("browser", "k", { csrf: "c", createdAt: date });
+    await state("auth-flows", "k", { id: "k", deviceId: "d", createdAt: date });
+    await state("oauth:devices", "k", {
+      ipAddress: "a",
+      lastSeenAt: date,
+      sessionId: "s",
+      userAgent: "u",
+    });
+    await state("otp-limits", "k", 3);
+    await proof("other");
+  });
 });
