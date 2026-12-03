@@ -27,6 +27,42 @@ export class MailDeliveryError extends Error {
   }
 }
 
+function isHealthNotice(entry: MailOutboxEntry): boolean {
+  return entry.purpose === "pds-health" && entry.payload.kind === "admin";
+}
+
+function messageFor(
+  entry: MailOutboxEntry,
+): Parameters<MailTransport["deliver"]>[0] {
+  const { payload } = entry;
+  if (payload.kind === "admin")
+    return {
+      recipient: entry.recipient,
+      purpose: entry.purpose,
+      subject: payload.subject,
+      text: payload.text,
+      html: "",
+    };
+  if (payload.kind === "proof")
+    return createOtpMessage(
+      entry.recipient,
+      proofCode(payload.token),
+      entry.purpose,
+      payload.token,
+    );
+  return createOtpMessage(
+    entry.recipient,
+    payload.code,
+    entry.purpose,
+    undefined,
+  );
+}
+
+function retryDelayFor(entry: MailOutboxEntry): number | undefined {
+  if (!isHealthNotice(entry)) return RETRY_DELAYS_MS[entry.attemptCount];
+  return Math.min(300_000, 1_000 * 2 ** Math.min(entry.attemptCount - 1, 9));
+}
+
 function createEntry(
   recipientValue: string,
   code: string,
@@ -77,40 +113,12 @@ export function createMailFeature({
     // Only the claimed row supplies transport data. No SQL transaction spans
     // SMTP, and the claim's version protects completion after supersession.
     try {
-      await transport.deliver(
-        claim.entry.payload.kind === "admin"
-          ? {
-              recipient: claim.entry.recipient,
-              purpose: claim.entry.purpose,
-              subject: claim.entry.payload.subject,
-              text: claim.entry.payload.text,
-              html: "",
-            }
-          : createOtpMessage(
-              claim.entry.recipient,
-              claim.entry.payload.kind === "proof"
-                ? proofCode(claim.entry.payload.token)
-                : claim.entry.payload.code,
-              claim.entry.purpose,
-              claim.entry.payload.kind === "proof"
-                ? claim.entry.payload.token
-                : undefined,
-            ),
-      );
+      await transport.deliver(messageFor(claim.entry));
     } catch (error) {
-      const failedAt =
-        claim.entry.purpose === "pds-health" &&
-        claim.entry.payload.kind === "admin"
-          ? await outbox.databaseTime()
-          : currentTime();
-      const retryDelay =
-        claim.entry.purpose === "pds-health" &&
-        claim.entry.payload.kind === "admin"
-          ? Math.min(
-              300_000,
-              1_000 * 2 ** Math.min(claim.entry.attemptCount - 1, 9),
-            )
-          : RETRY_DELAYS_MS[claim.entry.attemptCount];
+      const failedAt = isHealthNotice(claim.entry)
+        ? await outbox.databaseTime()
+        : currentTime();
+      const retryDelay = retryDelayFor(claim.entry);
       const outcome =
         error instanceof MailTransportError ? error.outcome : "unknown";
       const retryAt =
@@ -126,38 +134,37 @@ export function createMailFeature({
       if (!changed || retryAt === null || retryAt >= expiresAt) return "failed";
       return "retry";
     }
-    const deliveredAt =
-      claim.entry.purpose === "pds-health" &&
-      claim.entry.payload.kind === "admin"
-        ? await outbox.databaseTime()
-        : currentTime();
+    const deliveredAt = isHealthNotice(claim.entry)
+      ? await outbox.databaseTime()
+      : currentTime();
     if (!(await outbox.markDelivered(claim, deliveredAt))) {
       await outbox.expire(deliveredAt);
       return "failed";
     }
     return "delivered";
   }
+  async function expireIfDue(
+    entry: MailOutboxEntry,
+    now: number,
+  ): Promise<boolean> {
+    if (now < entry.expiresAt) return false;
+    await outbox.expire(now);
+    return true;
+  }
   async function deliverEntry(entry: MailOutboxEntry): Promise<boolean | null> {
-    if (entry.purpose === "pds-health" && entry.payload.kind === "admin") {
+    if (isHealthNotice(entry)) {
       const now = await outbox.databaseTime();
       const claim = await outbox.claimAttempt(entry.id, workerId, leaseMs, now);
       if (!claim) return null;
       return (await sendClaim(claim, entry.expiresAt)) === "delivered";
     }
     for (let attempt = entry.attemptCount; attempt < MAX_ATTEMPTS; attempt++) {
-      const now = currentTime();
-      if (now >= entry.expiresAt) {
-        await outbox.expire(now);
-        return false;
-      }
+      if (await expireIfDue(entry, currentTime())) return false;
       const delay =
         attempt === entry.attemptCount ? 0 : (RETRY_DELAYS_MS[attempt] ?? 0);
       if (delay) await wait(delay);
       const attemptedAt = currentTime();
-      if (attemptedAt >= entry.expiresAt) {
-        await outbox.expire(attemptedAt);
-        return false;
-      }
+      if (await expireIfDue(entry, attemptedAt)) return false;
       const claim = await outbox.claimAttempt(
         entry.id,
         workerId,
