@@ -2,9 +2,9 @@ import { expect } from "@playwright/test";
 import { readCarWithRoot } from "@atproto/repo";
 import { waitForMailpitCode } from "./mailpit.mjs";
 
-// Shared by the public and goat incoming journeys, which differ only in the
-// migration client. The browser step and the XRPC call helper live here so the
-// two journeys cannot drift apart.
+// Shared by the public, goat and MOOver incoming journeys and the outward
+// goat journey. The browser arrival step, the XRPC call helper and the public
+// repo snapshot live here so protocol handling cannot drift apart.
 
 // `headers` adds request headers, such as the two-node profile's
 // `x-profile-node` pin; the credential and content type are never overridden.

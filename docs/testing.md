@@ -507,7 +507,11 @@ the destination must be active and serve all seeded record URIs, CIDs, values
 and blob bytes. The new account password must enable an authenticated write
 there while the old password is refused. The harness checks source deactivation
 separately and observes old-source login, refresh, access, write and signing
-behaviour without assuming immediate revocation of every credential.
+behaviour without assuming immediate revocation of every credential. The
+success path also assumes the sandbox PLC serves `/log/last` in the expected
+operation shape — signature present and CID equal to `cidForCbor(operation)` —
+an assumption that was never reached live and must be confirmed on the first
+passing run.
 
 **Known source-level blocker in the default profile:** stock goat reads
 `app.bsky.actor.getPreferences` after destination creation and repo import, and
@@ -528,6 +532,9 @@ Native-only checks for the harness (no sandbox or browser is launched):
 node --test tests/support/helpers/outgoing-goat.test.mjs
 OUTGOING_GOAT_JOURNEY=1 npx --no-install playwright test --config tests/playwright.config.mjs --list
 ```
+
+CI also runs the helper unit test through `npm run test:incoming-helpers`;
+the discovery command above remains a local check.
 
 ### Public incoming journey with the PDS MOOver web UI
 
@@ -811,8 +818,8 @@ npm run test:ci-lifecycle
 ```
 
 The explicit helper script covers `mailpit.test.mjs`, `stock-plc-mailpit.test.mjs`,
-`incoming-public-io.test.mjs`, `incoming-journey.test.mjs` and
-`tests/atmosphere/project-incoming-access.test.mjs`.
+`incoming-public-io.test.mjs`, `incoming-journey.test.mjs`,
+`outgoing-goat.test.mjs` and `tests/atmosphere/project-incoming-access.test.mjs`.
 The native CI checks job runs it separately: helper files are not contract-discovered.
 The unit allowlist includes incoming storage, admission, handoff and composition.
 The separate native CI script `test:incoming-reconciliation` runs fresh-process

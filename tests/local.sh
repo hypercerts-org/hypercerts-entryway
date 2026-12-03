@@ -372,8 +372,12 @@ case "$command" in
     trap 'exit 143' TERM
     docker --context "$DOCKER_CONTEXT" build --quiet --target stock --output "type=local,dest=$goat_dir" "$root/tests/support/goat"
     goat_hash=$(sha256sum < "$goat_dir/goat-stock")
-    printf 'aiab-revision=%s goat-target=stock goat-sha256=%s\n' "$aiab_pin" "${goat_hash%% *}"
-    compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/outgoing-goat-access.json:ro" --volume "$goat_dir/goat-stock:/usr/local/bin/goat-stock:ro" -e OUTGOING_GOAT_ACCESS_PATH=/run/outgoing-goat-access.json -e "OUTGOING_GOAT_PROJECT=$project" -e OUTGOING_GOAT_JOURNEY=1 browser npx --no-install playwright test --config tests/playwright.config.mjs --forbid-only --retries=0 outgoing-goat-journey.spec.mjs 2>&1 | tee "$artifacts/outgoing-goat-journey.log" | python3 "$root/scripts/ci-summary.py"
+    goat_receipt=$(printf 'aiab-revision=%s goat-target=stock goat-sha256=%s' "$aiab_pin" "${goat_hash%% *}")
+    # The summary filter drops arbitrary lines from the piped stream, so the
+    # receipt is repeated there to stay in the retained journey log; the
+    # direct print keeps it on the operator console.
+    printf '%s\n' "$goat_receipt"
+    { printf '%s\n' "$goat_receipt"; compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/outgoing-goat-access.json:ro" --volume "$goat_dir/goat-stock:/usr/local/bin/goat-stock:ro" -e OUTGOING_GOAT_ACCESS_PATH=/run/outgoing-goat-access.json -e "OUTGOING_GOAT_PROJECT=$project" -e OUTGOING_GOAT_JOURNEY=1 browser npx --no-install playwright test --config tests/playwright.config.mjs --forbid-only --retries=0 outgoing-goat-journey.spec.mjs; } 2>&1 | tee "$artifacts/outgoing-goat-journey.log" | python3 "$root/scripts/ci-summary.py"
     ;;
   incoming-moover-journey)
     require_state

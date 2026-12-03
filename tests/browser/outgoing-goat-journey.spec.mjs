@@ -286,6 +286,15 @@ test("stock goat moves a populated managed account to the independent PDS", asyn
           value === `.${new URL(independentDestination.origin).hostname}`,
       );
       assert.ok(domain);
+      // The 18-character bound is the destination PDS's own rule, not the
+      // atproto limit: ensureHandleServiceConstraints refuses a leading label
+      // over 18 characters as InvalidHandle ("Handle too long"), and the first
+      // recorded stock run failed destination-create on a 24-character
+      // `outward-` label for exactly that reason. With the 19-character
+      // `.pds3.atmosbox.test` suffix the full handle stays far below the
+      // 253-character atproto limit, so this service cap is what binds; the
+      // asserts pin the `out-` + 14-hex construction (always exactly 18) so a
+      // longer or malformed label fails here, not at the live stage.
       const destinationLabel = `out-${randomUUID().replaceAll("-", "").slice(0, 14)}`;
       assert.ok(destinationLabel.length <= 18);
       assert.match(destinationLabel, /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/);
@@ -378,7 +387,10 @@ test("stock goat moves a populated managed account to the independent PDS", asyn
         ...env,
       },
       timeout: 240_000,
-      maxBuffer: 1024 * 1024,
+      // Room for a verbose run: a buffer overrun would instead surface as a
+      // spawn error classified exit=unavailable stage=unclassified, masking
+      // the real stage below.
+      maxBuffer: 16 * 1024 * 1024,
     });
   let failure;
   try {
@@ -537,7 +549,7 @@ test("stock goat moves a populated managed account to the independent PDS", asyn
     });
   });
   await checked("old-source-credentials-and-signing-refusal", async () => {
-    const old = observeOldSession(
+    observeOldSession(
       "existing-access",
       await call(source, "com.atproto.server.getSession", {
         token: sourceSession.accessJwt,
@@ -591,9 +603,9 @@ test("stock goat moves a populated managed account to the independent PDS", asyn
     console.log(
       `outgoing-goat observation=old-source-sign http=${refused.status} boundary=${authorityRefusal ? "authority" : "authentication"}`,
     );
-    assert.ok(
-      authorityRefusal ||
-        (!fresh && !refreshed && !old && isAuthRefusal(refused)),
-    );
+    // Refusal at either boundary passes: an authority refusal from any
+    // retained credential, or an authentication/deactivation refusal even
+    // when a session still answers 200 with active:false.
+    assert.ok(authorityRefusal || isAuthRefusal(refused));
   });
 });
