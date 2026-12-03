@@ -355,6 +355,50 @@ test("a withdrawn candidate leaves the host enrollable and serving", async (t) =
   );
   assert.equal(drained.lifecycle, "draining");
 });
+test("lifecycle commands refuse malformed requests and commands the state does not allow", async (t) => {
+  const { first } = await fixture(t);
+  await onboard(first, "host");
+  const transition = (...args) => first.lifecycle.transition(...args);
+  const key = "k".repeat(129);
+  for (const args of [
+    ["host", "restart", 1, 0, "bad-command"],
+    ["", "enable", 1, 0, "no-host"],
+    ["host", "enable", 1, 0, ""],
+    ["host", "enable", 1, 0, key],
+    ["host", "enable", 0, 0, "bad-revision"],
+    ["host", "enable", 1.5, 0, "bad-revision"],
+    ["host", "enable", 1, -1, "bad-version"],
+    ["host", "enable", 1, Number.MAX_SAFE_INTEGER, "bad-version"],
+  ])
+    await assert.rejects(transition(...args), /InvalidPdsLifecycleRequest/);
+  await assert.rejects(transition("host", "drain", 1, 0, "early-drain"), {
+    message: "PdsLifecycleConflict",
+  });
+  await assert.rejects(transition("host", "enable", 2, 0, "stale"), {
+    message: "PdsLifecycleConflict",
+  });
+  await assert.rejects(transition("missing", "enable", 1, 0, "unknown"), {
+    message: "PdsLifecycleConflict",
+  });
+  await sample(first, "host", true);
+  await sample(first, "host", true);
+  await transition("host", "enable", 1, 0, "enable");
+  await assert.rejects(transition("host", "enable", 1, 1, "again"), {
+    message: "PdsLifecycleIneligible",
+  });
+  await assert.rejects(transition("host", "retire", 1, 1, "early-retire"), {
+    message: "PdsLifecycleConflict",
+  });
+  await transition("host", "drain", 1, 1, "drain");
+  // A replayed command key returns the saved result; another request conflicts.
+  assert.equal(
+    (await transition("host", "drain", 1, 1, "drain")).lifecycle,
+    "draining",
+  );
+  await assert.rejects(transition("host", "retire", 1, 1, "drain"), {
+    message: "PdsLifecycleConflict",
+  });
+});
 test("enable, grace, drain and guarded retirement retain audited CAS semantics", async (t) => {
   const { db, first } = await fixture(t);
   await onboard(first, "host");

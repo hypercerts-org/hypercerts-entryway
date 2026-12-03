@@ -19,6 +19,26 @@ import {
   assertNoPdsHostReferences,
 } from "./pds-registry-enrollment-guard.js";
 
+function validTransition(
+  hostId: string,
+  command: string,
+  expectedRevision: number,
+  expectedLifecycleVersion: number,
+  commandKey: string,
+): boolean {
+  return (
+    ["enable", "drain", "retire"].includes(command) &&
+    Boolean(hostId) &&
+    Boolean(commandKey) &&
+    commandKey.length <= 128 &&
+    Number.isSafeInteger(expectedRevision) &&
+    expectedRevision >= 1 &&
+    Number.isSafeInteger(expectedLifecycleVersion) &&
+    expectedLifecycleVersion >= 0 &&
+    expectedLifecycleVersion < Number.MAX_SAFE_INTEGER
+  );
+}
+
 export function createPdsLifecycle(
   db: DatabaseExecutor,
   registry: PdsRegistryStore & PdsCredentialRegistryStore,
@@ -80,6 +100,44 @@ export function createPdsLifecycle(
     if (!result) throw new Error("PdsLifecycleConflict");
     return result;
   }
+  /** The lifecycle a command moves an associated host to, or the refusal. */
+  async function nextLifecycle(
+    host: StoredRow<"pds_hosts">,
+    command: string,
+  ): Promise<PdsHost["lifecycle"]> {
+    const idle = ["disabled", "draining"].includes(host.lifecycle);
+    if (command === "enable") {
+      if (!idle || !(await eligible(host, true)))
+        throw new Error("PdsLifecycleIneligible");
+      return "enabled";
+    }
+    if (command === "drain") {
+      if (host.lifecycle !== "enabled") throw new Error("PdsLifecycleConflict");
+      return "draining";
+    }
+    if (!idle) throw new Error("PdsLifecycleConflict");
+    await assertNoReferencesForRetirement(host.id);
+    return "retired";
+  }
+  async function assertNoReferencesForRetirement(
+    hostId: string,
+  ): Promise<void> {
+    const phases = await db.read("authority_phase");
+    const phase = phases.length === 1 ? phases[0] : undefined;
+    if (
+      phase?.id === 1 &&
+      phase.phase === "bootstrap" &&
+      phase.generation === 1
+    )
+      await assertNoPdsAuthorityReferences(db, true);
+    else if (
+      phase?.id === 1 &&
+      phase.phase === "registry-serving" &&
+      phase.generation === 2
+    )
+      await assertNoPdsHostReferences(db, hostId);
+    else throw new Error("PdsLifecycleModeConflict");
+  }
   return {
     async hasTrustedAssociation() {
       return db.transact(async () => {
@@ -98,15 +156,13 @@ export function createPdsLifecycle(
       commandKey,
     ) {
       if (
-        !["enable", "drain", "retire"].includes(command) ||
-        !hostId ||
-        !commandKey ||
-        commandKey.length > 128 ||
-        !Number.isSafeInteger(expectedRevision) ||
-        expectedRevision < 1 ||
-        !Number.isSafeInteger(expectedLifecycleVersion) ||
-        expectedLifecycleVersion < 0 ||
-        expectedLifecycleVersion >= Number.MAX_SAFE_INTEGER
+        !validTransition(
+          hostId,
+          command,
+          expectedRevision,
+          expectedLifecycleVersion,
+          commandKey,
+        )
       )
         throw new Error("InvalidPdsLifecycleRequest");
       const request = JSON.stringify([
@@ -130,44 +186,12 @@ export function createPdsLifecycle(
           where: eq(hosts.id, hostId),
         });
         if (
-          !host ||
-          host.association !== "associated" ||
+          host?.association !== "associated" ||
           host.active_revision !== expectedRevision ||
           host.lifecycle_version !== expectedLifecycleVersion
         )
           throw new Error("PdsLifecycleConflict");
-        let next: PdsHost["lifecycle"];
-        if (command === "enable") {
-          if (
-            !["disabled", "draining"].includes(host.lifecycle) ||
-            !(await eligible(host, true))
-          )
-            throw new Error("PdsLifecycleIneligible");
-          next = "enabled";
-        } else if (command === "drain") {
-          if (host.lifecycle !== "enabled")
-            throw new Error("PdsLifecycleConflict");
-          next = "draining";
-        } else {
-          if (!["disabled", "draining"].includes(host.lifecycle))
-            throw new Error("PdsLifecycleConflict");
-          const phases = await db.read("authority_phase");
-          const phase = phases.length === 1 ? phases[0] : undefined;
-          if (
-            phase?.id === 1 &&
-            phase.phase === "bootstrap" &&
-            phase.generation === 1
-          )
-            await assertNoPdsAuthorityReferences(db, true);
-          else if (
-            phase?.id === 1 &&
-            phase.phase === "registry-serving" &&
-            phase.generation === 2
-          )
-            await assertNoPdsHostReferences(db, hostId);
-          else throw new Error("PdsLifecycleModeConflict");
-          next = "retired";
-        }
+        const next = await nextLifecycle(host, command);
         const changed = await db.update(
           "pds_hosts",
           { lifecycle: next, lifecycle_version: expectedLifecycleVersion + 1 },
