@@ -26,8 +26,7 @@ export function readStagedArrivalProjection(db, operationId, did) {
     )
     .get(operationId, did);
   assert.ok(
-    arrival &&
-      arrival.claim_operation_id &&
+    arrival?.claim_operation_id &&
       arrival.pds_revision !== null &&
       arrival.staged_incoming_migration === 1,
     "StagedArrivalOwnerMissing",

@@ -149,13 +149,11 @@ export async function publishRetainedReturn({
       observe: async () => {
         const current = await head();
         await requireOwnership();
+        let state = "diverged";
+        if (current === saved.plcOpCid) state = "applied";
+        else if (current === signed.prev) state = "unapplied";
         return {
-          state:
-            current === saved.plcOpCid
-              ? "applied"
-              : current === signed.prev
-                ? "unapplied"
-                : "diverged",
+          state,
           result: undefined,
         };
       },

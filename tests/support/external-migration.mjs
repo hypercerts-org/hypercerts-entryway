@@ -543,6 +543,13 @@ try {
       );
       assert.equal(oldCredentials.oldSourceWriteDenied, true);
       assert.equal(oldCredentials.oldTargetWriteDenied, true);
+      let checkName =
+        "Same DID, record CID and blob digest on active target; source retained frozen";
+      if (status.empty)
+        checkName =
+          mode === "verify"
+            ? "Empty signed repository and blob inventory observed on active target; source retained frozen"
+            : "Saved empty cutover and current authorized record verified; source retained frozen";
       await report({
         status: "passed",
         identity,
@@ -565,11 +572,7 @@ try {
           : {}),
         checks: [
           {
-            name: status.empty
-              ? mode === "verify"
-                ? "Empty signed repository and blob inventory observed on active target; source retained frozen"
-                : "Saved empty cutover and current authorized record verified; source retained frozen"
-              : "Same DID, record CID and blob digest on active target; source retained frozen",
+            name: checkName,
             status: "passed",
           },
           {

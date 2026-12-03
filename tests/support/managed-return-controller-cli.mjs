@@ -41,12 +41,12 @@ const write = (name, value) => {
   }
 };
 const ready = read("ready");
-assert.deepEqual(Object.keys(ready).sort(), [
-  "did",
-  "endpoint",
-  "predecessor",
-  "signingKey",
-]);
+assert.deepEqual(
+  Object.keys(ready).sort(
+    (left, right) => Number(left > right) - Number(left < right),
+  ),
+  ["did", "endpoint", "predecessor", "signingKey"],
+);
 assert.match(ready.did, /^did:plc:[a-z2-7]{24}$/);
 const config = JSON.parse(
   readFileSync(

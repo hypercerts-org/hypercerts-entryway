@@ -85,7 +85,11 @@ export async function retainedReturnFixture() {
         headers: { "content-type": "application/vnd.ipld.car" },
       });
     if (method === "com.atproto.sync.listBlobs")
-      return Response.json({ cids: [...host.blobs.keys()].sort() });
+      return Response.json({
+        cids: [...host.blobs.keys()].sort(
+          (left, right) => Number(left > right) - Number(left < right),
+        ),
+      });
     if (method === "com.atproto.sync.getBlob") {
       const value = host.blobs.get(url.searchParams.get("cid"));
       return value

@@ -64,6 +64,7 @@ if (args.includes('config')) {
           env: {
             ...process.env,
             PATH: `${bin}:${process.env.PATH}`,
+            ENTRYWAY_DOCKER_BIN: join(bin, "docker"),
             LOG: log,
             MODE: mode,
           },

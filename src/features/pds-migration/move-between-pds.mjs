@@ -978,19 +978,18 @@ export async function createAccountMigration({
             )
               return { state: "diverged" };
           }
+          const appliedCommit = operation.returnIntent
+            ? operation.snapshot.importRoot
+            : operation.snapshot.status.repoCommit;
+          const unappliedCommit = operation.returnIntent
+            ? operation.returnIntent.repoCommit
+            : operation.targetBeforeImport.repoCommit;
+          let importState = "diverged";
+          if (status.repoCommit === appliedCommit) importState = "applied";
+          else if (status.repoCommit === unappliedCommit)
+            importState = "unapplied";
           return {
-            state:
-              status.repoCommit ===
-              (operation.returnIntent
-                ? operation.snapshot.importRoot
-                : operation.snapshot.status.repoCommit)
-                ? "applied"
-                : status.repoCommit ===
-                    (operation.returnIntent
-                      ? operation.returnIntent.repoCommit
-                      : operation.targetBeforeImport.repoCommit)
-                  ? "unapplied"
-                  : "diverged",
+            state: importState,
             result: {},
           };
         },
@@ -1249,15 +1248,17 @@ export async function createAccountMigration({
         const head = (
           await cidForCbor(await accounts.plcClient.getLastOp(operation.did))
         ).toString();
-        const permitted = operation.returnIntent
-          ? operation.retainedPublicationCid
-            ? [operation.plcOpCid]
-            : before("blobs-imported")
-              ? [operation.plcOp.prev]
-              : [operation.plcOp.prev, operation.plcOpCid]
-          : before("target-created")
+        let permitted;
+        if (!operation.returnIntent)
+          permitted = before("target-created")
             ? [operation.plcOp.prev, operation.plcOpCid]
             : [operation.plcOpCid];
+        else if (operation.retainedPublicationCid)
+          permitted = [operation.plcOpCid];
+        else
+          permitted = before("blobs-imported")
+            ? [operation.plcOp.prev]
+            : [operation.plcOp.prev, operation.plcOpCid];
         if (!permitted.includes(head))
           throw error(
             "IdentityChanged",
@@ -2023,14 +2024,14 @@ export async function createAccountMigration({
                 pdsId: target.id,
                 token: input.token,
               });
-            } catch (failure) {
+            } catch (error_) {
               if (
                 ["InvalidToken", "ExpiredToken", "RateLimitExceeded"].includes(
-                  failure.error ?? failure.code ?? failure.message,
+                  error_.error ?? error_.code ?? error_.message,
                 )
               )
-                return { failure };
-              throw failure;
+                return { failure: error_ };
+              throw error_;
             }
             if (typeof proof?.operationId !== "string" || !proof.operationId)
               throw error(
@@ -2075,8 +2076,8 @@ export async function createAccountMigration({
                   ["managed-migration:v1"],
                   target.id,
                 );
-              } catch (failure) {
-                if (failure.message !== "PdsLifecycleIneligible") throw failure;
+              } catch (error_) {
+                if (error_.message !== "PdsLifecycleIneligible") throw error_;
                 refused = true;
               }
             }

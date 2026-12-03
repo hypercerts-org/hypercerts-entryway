@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$1 sandbox=$2 project=$3 context=$4 cutpoint=$5
+# Resolve once; the guards execute these absolute paths and never search PATH.
+ENTRYWAY_DOCKER_BIN=$(command -v docker || true)
+ENTRYWAY_GIT_BIN=$(command -v git || true)
+export ENTRYWAY_DOCKER_BIN ENTRYWAY_GIT_BIN
 node "$root/tests/support/incoming-owner-guard.mjs" "$root" "${INCOMING_OWNER_MANIFEST:-}" "$project" "$sandbox" "$context" state || exit 75
 node "$root/tests/support/incoming-compose-guard.mjs" "$context" "$project" "$sandbox" "$root" || exit 75
 case "$cutpoint" in

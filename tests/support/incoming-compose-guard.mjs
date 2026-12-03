@@ -1,15 +1,19 @@
 import { spawnSync } from "node:child_process";
+import { requireExecutable } from "./executable-path.mjs";
 
 const [context, project, checkout, root] = process.argv.slice(2);
+const dockerBinary = process.env.ENTRYWAY_DOCKER_BIN;
 function docker(...args) {
-  const result = spawnSync("docker", ["--context", context, ...args], {
+  const result = spawnSync(dockerBinary, ["--context", context, ...args], {
     encoding: "utf8",
     maxBuffer: 20 * 1024 * 1024,
   });
-  if (result.status !== 0 || result.error) throw Error();
+  if (result.status !== 0 || result.error)
+    throw new Error("Guard check failed");
   return result.stdout;
 }
 try {
+  requireExecutable(dockerBinary);
   const model = JSON.parse(
     docker(
       "compose",
@@ -26,7 +30,7 @@ try {
       "json",
     ),
   );
-  if (model.name !== project) throw Error();
+  if (model.name !== project) throw new Error("Guard check failed");
   const planned = { volume: new Map(), network: new Map() };
   for (const [kind, section] of [
     ["volume", "volumes"],
@@ -40,7 +44,7 @@ try {
         !value.name.startsWith(`${project}_`) ||
         planned[kind].has(value.name)
       )
-        throw Error();
+        throw new Error("Guard check failed");
       planned[kind].set(value.name, key);
     }
   }
@@ -50,7 +54,7 @@ try {
       !service.container_name.startsWith(`${project}-`) &&
       !service.container_name.startsWith(`${project}_`)
     )
-      throw Error();
+      throw new Error("Guard check failed");
   }
   const projectContainers = docker(
     "container",
@@ -70,7 +74,7 @@ try {
         !name.startsWith(`${project}-`) && !name.startsWith(`${project}_`),
     )
   )
-    throw Error();
+    throw new Error("Guard check failed");
   for (const kind of ["volume", "network", "container"]) {
     const args = [
       kind,
@@ -90,7 +94,8 @@ try {
           : planned[kind].has(name);
       if (!relevant) continue;
       const inspected = JSON.parse(docker(kind, "inspect", name));
-      if (!Array.isArray(inspected) || inspected.length !== 1) throw Error();
+      if (!Array.isArray(inspected) || inspected.length !== 1)
+        throw new Error("Guard check failed");
       const labels =
         kind === "container"
           ? inspected[0].Config?.Labels
@@ -100,7 +105,7 @@ try {
         (kind !== "container" &&
           labels?.[`com.docker.compose.${kind}`] !== planned[kind].get(name))
       )
-        throw Error();
+        throw new Error("Guard check failed");
     }
   }
 } catch {

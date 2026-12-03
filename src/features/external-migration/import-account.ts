@@ -572,8 +572,7 @@ export class ExternalMigrationService {
     );
     const n = await this.d.workflows.getById(w.id);
     if (
-      !n ||
-      n.phase !== "move-journaled" ||
+      n?.phase !== "move-journaled" ||
       n.moveOperationCid !== s.cid ||
       n.targetRepositoryKey !== k ||
       !isDeepStrictEqual(n.moveOperation, s.operation)

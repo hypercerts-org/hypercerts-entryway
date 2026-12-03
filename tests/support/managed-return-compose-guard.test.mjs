@@ -72,6 +72,7 @@ function allocation(t) {
   for (const file of [
     "managed-return-owner-guard.mjs",
     "managed-return-compose-guard.mjs",
+    "executable-path.mjs",
     "run-managed-return-restart.sh",
     "operational-common.sh",
     "rootless-docker.sh",
@@ -106,6 +107,7 @@ function environment(
   return {
     ...process.env,
     PATH: `${join(root, "bin")}:${process.env.PATH}`,
+    ENTRYWAY_DOCKER_BIN: join(root, "bin/docker"),
     LOG: log,
     MODE: mode,
     PROJECT: project,
@@ -167,6 +169,40 @@ test("guard rejects the wrong Docker context before any Docker command", (t) => 
   );
   assert.notEqual(result.status, 0);
   assert.equal(existsSync(log), false);
+});
+
+test("guard rejects a missing, relative or non-executable Docker path before any spawn", (t) => {
+  const owned = allocation(t);
+  const plain = join(owned.root, "not-executable");
+  writeFileSync(plain, "#!/bin/sh\n", { mode: 0o644 });
+  for (const binary of [
+    undefined,
+    "",
+    "docker",
+    "bin/docker",
+    join(owned.root, "absent"),
+    plain,
+    owned.root,
+  ]) {
+    const log = join(owned.root, "path.log");
+    const env = environment(owned, "owned", log);
+    if (binary === undefined) delete env.ENTRYWAY_DOCKER_BIN;
+    else env.ENTRYWAY_DOCKER_BIN = binary;
+    const result = spawnSync(
+      process.execPath,
+      [
+        join(owned.root, "tests/support/managed-return-compose-guard.mjs"),
+        "rootless",
+        owned.project,
+        owned.sandbox,
+        owned.root,
+        "base",
+      ],
+      { encoding: "utf8", env },
+    );
+    assert.notEqual(result.status, 0, String(binary));
+    assert.equal(existsSync(log), false, String(binary));
+  }
 });
 
 test("real restart entry point issues no mutation for foreign or occupied models, or without the token", (t) => {

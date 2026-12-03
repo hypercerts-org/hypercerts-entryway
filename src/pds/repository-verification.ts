@@ -16,10 +16,10 @@ export async function verifyFrozenRepositoryRoot(
   observedHead: string,
 ): Promise<string> {
   try {
-    if (!signingKey || !observedHead) throw Error("MissingSourceIdentity");
+    if (!signingKey || !observedHead) throw new Error("MissingSourceIdentity");
     const repo = await verifyRepoCar(car, did, signingKey);
     const root = repo.commit.cid.toString();
-    if (root !== observedHead) throw Error("SourceHeadMismatch");
+    if (root !== observedHead) throw new Error("SourceHeadMismatch");
     return root;
   } catch {
     throw new DomainError(
@@ -55,7 +55,7 @@ export async function verifyRetainedRepositories(input: {
       String(source.commit.cid) !== input.sourceRoot ||
       String(target.commit.cid) !== input.targetRoot
     )
-      throw Error("HeadMismatch");
+      throw new Error("HeadMismatch");
   } catch {
     throw new DomainError(
       "OperationRecoveryRequired",
@@ -94,7 +94,7 @@ export async function verifyRepositorySnapshot(input: {
       JSON.stringify(inventory(source.creates)) !==
         JSON.stringify(inventory(target.creates))
     )
-      throw Error("SnapshotDiverged");
+      throw new Error("SnapshotDiverged");
     if (input.sourceSigningKey !== undefined) {
       const sourceCar = await readCarWithRoot(input.sourceCar);
       const sourceCommit = ensureV3Commit(
@@ -104,7 +104,7 @@ export async function verifyRepositorySnapshot(input: {
         ),
       );
       if (!(await verifyCommitSig(sourceCommit, input.sourceSigningKey)))
-        throw Error("InvalidSourceSignature");
+        throw new Error("InvalidSourceSignature");
     }
     const car = await readCarWithRoot(input.targetCar);
     const commit = ensureV3Commit(

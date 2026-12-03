@@ -30,6 +30,9 @@ artifacts=${ACCEPTANCE_REPORT_DIR:-"$root/tests/artifacts"}
 export SANDBOX_CHECKOUT="$sandbox" SANDBOX_PROJECT="$project" ACCEPTANCE_REPORT_DIR="$artifacts"
 [[ "$project" =~ ^hypercerts-entryway(-[a-z0-9_-]+)?$ ]] || { echo "Invalid Entryway project name" >&2; exit 2; }
 command=${1:-help}
+# Resolve once; the incoming owner guard executes this absolute path and never searches PATH.
+ENTRYWAY_GIT_BIN=$(command -v git || true)
+export ENTRYWAY_GIT_BIN
 # Exit with the conventional status of the signal; the EXIT trap does the cleanup.
 exit_on_signals() {
   trap 'exit 130' INT

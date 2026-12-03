@@ -1,21 +1,25 @@
 // Test-only, fail-closed inspection of an owned managed-return Compose model.
 import { spawnSync } from "node:child_process";
+import { requireExecutable } from "./executable-path.mjs";
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 
 const [context, project, sandbox, root, variant] = process.argv.slice(2);
+const dockerBinary = process.env.ENTRYWAY_DOCKER_BIN;
 function docker(...args) {
-  const result = spawnSync("docker", ["--context", context, ...args], {
+  const result = spawnSync(dockerBinary, ["--context", context, ...args], {
     encoding: "utf8",
     timeout: 30000,
     maxBuffer: 20 * 1024 * 1024,
   });
-  if (result.status !== 0 || result.error) throw Error();
+  if (result.status !== 0 || result.error)
+    throw new Error("Guard check failed");
   return result.stdout;
 }
 try {
+  requireExecutable(dockerBinary);
   if (context !== "rootless" || !["base", "overlay"].includes(variant))
-    throw Error();
+    throw new Error("Guard check failed");
   const files = [
     "-f",
     `${sandbox}/compose.yaml`,
@@ -35,7 +39,7 @@ try {
       "json",
     ),
   );
-  if (model.name !== project) throw Error();
+  if (model.name !== project) throw new Error("Guard check failed");
   const planned = { volume: new Map(), network: new Map() };
   for (const [kind, section] of [
     ["volume", "volumes"],
@@ -49,7 +53,7 @@ try {
         !value.name.startsWith(`${project}_`) ||
         planned[kind].has(value.name)
       )
-        throw Error();
+        throw new Error("Guard check failed");
       planned[kind].set(value.name, key);
     }
   }
@@ -69,8 +73,8 @@ try {
       !service.container_name.startsWith(`${project}-`) &&
       !service.container_name.startsWith(`${project}_`)
     )
-      throw Error();
-    if (!serviceName || !service) throw Error();
+      throw new Error("Guard check failed");
+    if (!serviceName || !service) throw new Error("Guard check failed");
     for (const mount of service.volumes ?? []) {
       if (mount.type === "volume") {
         if (
@@ -78,17 +82,17 @@ try {
             mount.source,
           )
         )
-          throw Error();
+          throw new Error("Guard check failed");
       } else if (mount.type === "bind") {
         const source = resolve(mount.source);
         if (
           !isAbsolute(mount.source) ||
           !roots.some((base) => beneath(source, base))
         )
-          throw Error();
+          throw new Error("Guard check failed");
         if (existsSync(source) && realpathSync(source) !== source)
-          throw Error();
-      } else if (mount.type !== "tmpfs") throw Error();
+          throw new Error("Guard check failed");
+      } else if (mount.type !== "tmpfs") throw new Error("Guard check failed");
     }
   }
   for (const kind of ["volume", "network", "container"]) {
@@ -109,12 +113,14 @@ try {
           : planned[kind].has(name);
       if (!relevant) continue;
       const inspected = JSON.parse(docker(kind, "inspect", name));
-      if (!Array.isArray(inspected) || inspected.length !== 1) throw Error();
+      if (!Array.isArray(inspected) || inspected.length !== 1)
+        throw new Error("Guard check failed");
       const labels =
         kind === "container"
           ? inspected[0].Config?.Labels
           : inspected[0].Labels;
-      if (labels?.["com.docker.compose.project"] !== project) throw Error();
+      if (labels?.["com.docker.compose.project"] !== project)
+        throw new Error("Guard check failed");
       if (kind === "container") {
         if (
           !Object.hasOwn(
@@ -122,11 +128,11 @@ try {
             labels?.["com.docker.compose.service"],
           )
         )
-          throw Error();
+          throw new Error("Guard check failed");
       } else if (
         labels?.[`com.docker.compose.${kind}`] !== planned[kind].get(name)
       )
-        throw Error();
+        throw new Error("Guard check failed");
     }
   }
   for (const kind of ["container", "volume", "network"]) {
@@ -148,7 +154,7 @@ try {
           ? !(name.startsWith(`${project}-`) || name.startsWith(`${project}_`))
           : !planned[kind].has(name)
       )
-        throw Error();
+        throw new Error("Guard check failed");
   }
 } catch {
   console.error("Managed return Compose ownership validation failed");

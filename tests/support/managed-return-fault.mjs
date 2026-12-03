@@ -102,17 +102,17 @@ export function createManagedReturnFault({
         flag: "wx",
       });
       renameSync(temporary, destination);
-    } catch (failure) {
+    } catch (error_) {
       try {
         unlinkSync(temporary);
       } catch (cleanupError) {
         if (cleanupError.code !== "ENOENT")
           throw new AggregateError(
-            [failure, cleanupError],
+            [error_, cleanupError],
             "FaultMarkerCleanupFailed",
           );
       }
-      throw failure;
+      throw error_;
     }
   };
   const saved = readMarker();

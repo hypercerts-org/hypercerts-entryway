@@ -86,10 +86,64 @@ export function createMigrationStartTransactor(
     },
   };
 }
+function assertImmutableKeysUnchanged(
+  saved: MigrationWorkflow,
+  after: MigrationWorkflow,
+) {
+  for (const key of [
+    "id",
+    "did",
+    "ownerUserId",
+    "ownerEmail",
+    "ownerSessionReference",
+    "sourcePdsUrl",
+    "targetPdsId",
+    "targetPdsUrl",
+    "targetPdsRevision",
+    "handle",
+    "authority",
+    "createdAt",
+  ] as const)
+    if (!isDeepStrictEqual(saved[key], after[key]))
+      throw new Error("MigrationIntentMismatch");
+  for (const key of [
+    "handoffOperation",
+    "handoffOperationCid",
+    "moveOperation",
+    "moveOperationCid",
+    "targetRepositoryKey",
+    "snapshotDigest",
+  ] as const)
+    if (saved[key] !== undefined && !isDeepStrictEqual(saved[key], after[key]))
+      throw new Error("MigrationIntentMismatch");
+}
 export function createMigrationWorkflowStorage(
   db: DatabaseExecutor,
 ): MigrationWorkflowReader & MigrationWorkflowTransactor {
   const t = db.tables;
+  const assertCompletionVerified = async (
+    owner: OperationClaim,
+    before: MigrationWorkflow,
+  ) => {
+    const unresolved = await db.read("external_operation_attempts", {
+      where: and(
+        eq(t.external_operation_attempts.operation_id, owner.operationId),
+        ne(t.external_operation_attempts.state, "acknowledged"),
+        ne(t.external_operation_attempts.state, "rejected"),
+      ),
+      limit: 1,
+    });
+    const reservation = await db.read("migration_reservations", {
+      where: and(
+        eq(t.migration_reservations.workflow_id, before.id),
+        eq(t.migration_reservations.did, before.did),
+        eq(t.migration_reservations.state, "complete"),
+      ),
+      limit: 1,
+    });
+    if (unresolved.length || !reservation.length)
+      throw new Error("MigrationCompletionUnverified");
+  };
   const update = async (
     owner: OperationClaim,
     before: MigrationWorkflow,
@@ -110,60 +164,14 @@ export function createMigrationWorkflowStorage(
         limit: 1,
       })
     )[0];
-    if (!row || row.version !== expectedVersion)
+    if (row?.version !== expectedVersion)
       throw new Error("StaleMigrationWorkflow");
     const saved = parseRow(row);
     if (beforeMustMatch && !isDeepStrictEqual(saved, before))
       throw new Error("StaleMigrationWorkflow");
-    for (const key of [
-      "id",
-      "did",
-      "ownerUserId",
-      "ownerEmail",
-      "ownerSessionReference",
-      "sourcePdsUrl",
-      "targetPdsId",
-      "targetPdsUrl",
-      "targetPdsRevision",
-      "handle",
-      "authority",
-      "createdAt",
-    ] as const)
-      if (!isDeepStrictEqual(saved[key], after[key]))
-        throw new Error("MigrationIntentMismatch");
-    for (const key of [
-      "handoffOperation",
-      "handoffOperationCid",
-      "moveOperation",
-      "moveOperationCid",
-      "targetRepositoryKey",
-      "snapshotDigest",
-    ] as const)
-      if (
-        saved[key] !== undefined &&
-        !isDeepStrictEqual(saved[key], after[key])
-      )
-        throw new Error("MigrationIntentMismatch");
-    if (after.phase === "complete") {
-      const unresolved = await db.read("external_operation_attempts", {
-        where: and(
-          eq(t.external_operation_attempts.operation_id, owner.operationId),
-          ne(t.external_operation_attempts.state, "acknowledged"),
-          ne(t.external_operation_attempts.state, "rejected"),
-        ),
-        limit: 1,
-      });
-      const reservation = await db.read("migration_reservations", {
-        where: and(
-          eq(t.migration_reservations.workflow_id, before.id),
-          eq(t.migration_reservations.did, before.did),
-          eq(t.migration_reservations.state, "complete"),
-        ),
-        limit: 1,
-      });
-      if (unresolved.length || !reservation.length)
-        throw new Error("MigrationCompletionUnverified");
-    }
+    assertImmutableKeysUnchanged(saved, after);
+    if (after.phase === "complete")
+      await assertCompletionVerified(owner, before);
     const validated = validateMigrationWorkflow(after);
     if (
       (await db.update(

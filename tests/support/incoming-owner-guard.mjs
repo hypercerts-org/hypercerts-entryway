@@ -2,10 +2,12 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { requireExecutable } from "./executable-path.mjs";
 
 try {
   const [root, marker, project, checkout, context, state = ""] =
     process.argv.slice(2);
+  const gitBinary = requireExecutable(process.env.ENTRYWAY_GIT_BIN);
   const owner = dirname(marker);
   const runtime = dirname(owner);
   const controllerRoot = dirname(dirname(runtime));
@@ -21,12 +23,12 @@ try {
       realpathSync(path) !== path ||
       lstatSync(path).isSymbolicLink()
     )
-      throw Error();
+      throw new Error("Guard check failed");
   }
   for (const path of [runtime, owner, marker, checkout]) plain(path);
   if (
     execFileSync(
-      "git",
+      gitBinary,
       ["-C", controllerRoot, "rev-parse", "--show-toplevel"],
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
     ).trim() !== controllerRoot ||
@@ -39,14 +41,14 @@ try {
     (lstatSync(owner).mode & 0o777) !== 0o700 ||
     (lstatSync(marker).mode & 0o777) !== 0o600
   )
-    throw Error();
+    throw new Error("Guard check failed");
   const data = JSON.parse(readFileSync(marker, "utf8"));
   if (
     data.project !== project ||
     data.checkout !== checkout ||
     data.context !== context
   )
-    throw Error();
+    throw new Error("Guard check failed");
   if (state) {
     for (const path of [
       join(checkout, "state"),
@@ -59,7 +61,7 @@ try {
       JSON.parse(readFileSync(join(checkout, "state/manifest.json"), "utf8"))
         .project !== project
     )
-      throw Error();
+      throw new Error("Guard check failed");
   }
 } catch {
   console.error("Invalid incoming controller ownership");
