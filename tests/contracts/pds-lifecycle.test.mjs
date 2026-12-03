@@ -2389,6 +2389,92 @@ test("unconnected host proof distinguishes a mapped other account and fails clos
   );
 });
 
+test("unconnected host proof refuses an account whose host mapping is not decoded", async (t) => {
+  const { assertNoPdsHostReferences } =
+    await import("../../dist/src/database/drizzle/pds-registry-enrollment-guard.js");
+  const { createAccountStorage } =
+    await import("../../dist/src/database/drizzle/account-storage.js");
+  const { db, first } = await fixture(t);
+  await onboard(first, "other");
+  await onboard(first, "candidate");
+  const storage = createAccountStorage(db, registryHostAdmission(first));
+  const row = {
+    did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+    email: "other@example.test",
+    handle: "other.example",
+    pdsId: "other",
+    pdsUrl: "https://other.example/",
+    pdsRevision: 1,
+    status: "active",
+  };
+  await storage.insertAccount(row);
+  const [stored] = await db.read("accounts");
+  const data = JSON.parse(stored.data);
+  const refuses = async (change, pattern) =>
+    assert.rejects(
+      db.transact(async () => {
+        await change();
+        await assert.rejects(
+          assertNoPdsHostReferences(db, "candidate"),
+          pattern,
+        );
+        throw new Error("rollback-decoding");
+      }),
+      /rollback-decoding/,
+    );
+  const unmapped = /PdsEnrollmentReferencesUnmapped/;
+  const setData = (value) => () =>
+    db.update(
+      "accounts",
+      { data: typeof value === "string" ? value : JSON.stringify(value) },
+      eq(db.tables.accounts.did, row.did),
+    );
+  for (const value of [
+    "{",
+    "null",
+    "[]",
+    "7",
+    { ...data, pdsId: "candidate" },
+    { ...data, pdsUrl: 7 },
+    { ...data, pdsRevision: "1" },
+    { ...data, pdsRevision: 0 },
+    { ...data, pdsRevision: 1.5 },
+    { ...data, pdsRevision: 9 },
+  ])
+    await refuses(setData(value), unmapped);
+  // The mapped account stays acceptable once the host is only unassociated.
+  await refuses(
+    () =>
+      db.update(
+        "pds_hosts",
+        { association: "unassociated" },
+        eq(db.tables.pds_hosts.id, "other"),
+      ),
+    unmapped,
+  );
+  // Only the host's own administrative and sign-in codes are decoded mail.
+  const mail = (purpose, kind) => () =>
+    db.insert("mail_outbox", {
+      id: `mail-${purpose}-${kind}`,
+      recipient: "someone@example.test",
+      purpose,
+      message_kind: kind,
+      state: "queued",
+      created_at: 1,
+      expires_at: 2,
+      attempt_count: 0,
+      next_attempt_at: 1,
+    });
+  await refuses(mail("sign-in", "admin"), unmapped);
+  await refuses(mail("pds-health", "otp"), unmapped);
+  await refuses(mail("recovery", "otp"), unmapped);
+  await db.transact(async () => {
+    await mail("sign-in", "otp")();
+    await mail("pds-health", "admin")();
+    await assertNoPdsHostReferences(db, "candidate");
+  });
+});
+
 test("serving authority permits an unrelated mapped account and refuses its host", async (t) => {
   const { createAuthorityPhase } =
     await import("../../dist/src/database/drizzle/authority-phase.js");
