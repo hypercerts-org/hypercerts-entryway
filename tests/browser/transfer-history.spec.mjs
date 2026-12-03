@@ -1,6 +1,11 @@
 import { test, expect } from "@playwright/test";
 import { readFileSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { link, readFile, unlink, writeFile } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { DatabaseSync } from "node:sqlite";
+import { readManagedReturnProjection } from "../support/managed-return-projection.mjs";
+import { createHash, randomUUID } from "node:crypto";
 import { verifyRepoCar } from "@atproto/repo";
 import {
   formatDidKey,
@@ -26,7 +31,7 @@ const form = (page, action) =>
 const receipt = (shape) =>
   `/app/artifacts/transfer-history-${run}-${shape}.json`;
 
-async function signIn(page, email, create, handle) {
+async function signIn(page, email, create, handle, pending = false) {
   await page.goto(`${config.issuer}/login`);
   await page.getByLabel("Email address", { exact: true }).fill(email);
   const since = Date.now();
@@ -54,6 +59,12 @@ async function signIn(page, email, create, handle) {
       console.log(
         `transfer-history signup-alert=${(await alert.first().textContent()).replaceAll(email, "[email]").replaceAll(handle, "[handle]")}`,
       );
+  }
+  if (pending) {
+    await expect(
+      page.getByRole("heading", { name: "Account unavailable", exact: true }),
+    ).toBeVisible();
+    await page.getByRole("link", { name: "Open account settings" }).click();
   }
   await expect(
     page.getByRole("heading", { name: "Home", exact: true }),
@@ -379,3 +390,334 @@ for (const shape of ["empty", "populated", "retained-host-return"]) {
     );
   });
 }
+
+// A controller owns the private directory and supplies the armed/restarted/final
+// evidence; this test never manufactures recovery isolation or drain claims.
+if (process.env.MANAGED_RETURN_RESTART === "1")
+  test("managed return interrupted after PLC apply", async ({ page }) => {
+    test.setTimeout(600000);
+    const directory = process.env.MANAGED_RETURN_HANDOFF;
+    expect(directory && isAbsolute(directory)).toBeTruthy();
+    expect(run).toMatch(/^[a-z0-9-]+$/);
+    expect(hosts.every(Boolean)).toBeTruthy();
+    const [a, b, c] = hosts;
+    const marker = (name) => join(directory, `${name}.json`);
+    const publish = async (name, value) => {
+      const temporary = join(directory, `.browser-${randomUUID()}`);
+      await writeFile(temporary, JSON.stringify(value), {
+        mode: 0o600,
+        flag: "wx",
+      });
+      try {
+        await link(temporary, marker(name));
+      } finally {
+        await unlink(temporary);
+      }
+    };
+    const wait = async (name) => {
+      const deadline = Date.now() + 180000;
+      while (Date.now() < deadline) {
+        try {
+          return JSON.parse(await readFile(marker(name), "utf8"));
+        } catch (error) {
+          if (error.code !== "ENOENT") throw error;
+        }
+        await delay(250);
+      }
+      throw new Error(`ManagedReturnMarkerTimeout:${name}`);
+    };
+    const email = `return-${run}@example.com`;
+    const label = createHash("sha256")
+      .update(`return-${run}`)
+      .digest("hex")
+      .slice(0, 10);
+    const handle = `move-${label}.entryway.atmosbox.test`;
+    await signIn(page, email, true, handle);
+    const did = await page.getByTestId("account-did").textContent();
+    const kept = await addBlobRecord(
+      page,
+      a,
+      did,
+      handle,
+      `retained original ${run}`,
+    );
+    const deleted = await addBlobRecord(
+      page,
+      a,
+      did,
+      handle,
+      `delete away ${run}`,
+    );
+    const original = await verifyInventory(page, did, a, [kept, deleted]);
+    const first = await move(page, email, did, b);
+    const second = await move(page, email, did, c);
+    expect(first.id).not.toBe(second.id);
+    await openAccountView(page, "Apps");
+    await page.getByRole("link", { name: "Create app password" }).click();
+    await form(page, "app-password-create")
+      .getByLabel("App password name")
+      .fill(`return edits ${run}`);
+    await form(page, "app-password-create").getByRole("button").click();
+    const password = await page.getByTestId("app-password").textContent();
+    const session = await page.request.post(
+      `${c.url}/xrpc/com.atproto.server.createSession`,
+      { data: { identifier: handle, password } },
+    );
+    expect(session.ok()).toBeTruthy();
+    const auth = {
+      authorization: `Bearer ${(await session.json()).accessJwt}`,
+    };
+    const keyOf = (uri) => uri.split("/").at(-1);
+    const get = await page.request.get(
+      `${c.url}/xrpc/com.atproto.repo.getRecord`,
+      {
+        params: {
+          repo: did,
+          collection: "org.hypercerts.spike.note",
+          rkey: keyOf(kept.uri),
+        },
+      },
+    );
+    expect(get.ok()).toBeTruthy();
+    const existing = await get.json();
+    const updated = await page.request.post(
+      `${c.url}/xrpc/com.atproto.repo.putRecord`,
+      {
+        headers: auth,
+        data: {
+          repo: did,
+          collection: "org.hypercerts.spike.note",
+          rkey: keyOf(kept.uri),
+          validate: false,
+          record: { ...existing.value, text: `edited on C ${run}` },
+        },
+      },
+    );
+    expect(updated.ok()).toBeTruthy();
+    kept.cid = (await updated.json()).cid;
+    const removal = await page.request.post(
+      `${c.url}/xrpc/com.atproto.repo.deleteRecord`,
+      {
+        headers: auth,
+        data: {
+          repo: did,
+          collection: "org.hypercerts.spike.note",
+          rkey: keyOf(deleted.uri),
+        },
+      },
+    );
+    expect(removal.ok()).toBeTruthy();
+    const added = await addBlobRecord(
+      page,
+      c,
+      did,
+      handle,
+      `added on C ${run}`,
+    );
+    const fixtures = [kept, added];
+    const source = await verifyInventory(page, did, c, fixtures);
+    const beforeAudit = await plcAudit(page, did);
+    const previous = beforeAudit.at(-1);
+    expect(previous.operation.verificationMethods.atproto).toBe(
+      source.signingKey,
+    );
+    await expectRepoActive(page, did, a, false);
+    await publish("ready", {
+      did,
+      predecessor: previous.cid,
+      signingKey: original.signingKey,
+      endpoint: new URL(a.url).origin,
+    });
+    const armed = await wait("armed");
+    expect(armed).toMatchObject({
+      did,
+      predecessor: previous.cid,
+      armed: true,
+    });
+    await openAccountView(page, "Account");
+    await openAccountSection(page, "Data server");
+    await form(page, "migration-request")
+      .getByLabel("Destination data server")
+      .selectOption(a.id);
+    const since = Date.now();
+    await form(page, "migration-request").getByRole("button").click();
+    const { code } = await waitForMailpitCode({ recipient: email, since });
+    await page.getByLabel("Migration code").fill(code);
+    const disconnected = page.waitForEvent("requestfailed", {
+      predicate: (request) =>
+        new URL(request.url()).pathname === "/account/migration-confirm" &&
+        request.method() === "POST",
+      timeout: 180000,
+    });
+    await form(page, "migration-confirm").evaluate((element) =>
+      element.requestSubmit(),
+    );
+    await disconnected;
+    const restarted = await wait("restarted");
+    expect(restarted).toMatchObject({
+      did,
+      predecessor: previous.cid,
+      responseDrained: true,
+      dispatcherStopped: true,
+      sameNode: true,
+      sendCount: 1,
+    });
+    expect(restarted.canonicalCid).toBe(restarted.operationCid);
+    expect(restarted.before.operation).toMatchObject({
+      did,
+      sourcePdsId: c.id,
+      targetPdsId: a.id,
+      predecessor: previous.cid,
+      plcOpCid: restarted.operationCid,
+    });
+    expect(restarted.before.authority.id).toBe(
+      restarted.before.operation.authorityOperationId,
+    );
+    expect(restarted.before.transfer).toMatchObject({
+      did,
+      operation_id: restarted.before.operation.id,
+      transfer_kind: "managed",
+    });
+    expect(restarted.before.placement).toMatchObject({
+      operation_id: restarted.before.operation.authorityOperationId,
+      host_id: a.id,
+    });
+    expect(restarted.after.authority.id).toBe(restarted.before.authority.id);
+    expect(restarted.after.operation).toEqual(restarted.before.operation);
+    expect(restarted.after.placement).toEqual(restarted.before.placement);
+    expect(restarted.after.transfer).toEqual(restarted.before.transfer);
+    expect(restarted.before.attemptCount).toBe(1);
+    expect(restarted.after.attemptCount).toBe(1);
+    expect(restarted.after.attempts[0]).toEqual(restarted.before.attempts[0]);
+    const appliedAudit = await plcAudit(page, did);
+    expect(appliedAudit.slice(0, -1)).toEqual(beforeAudit);
+    expect(appliedAudit.at(-1).cid).toBe(restarted.operationCid);
+    await signIn(page, email, false, undefined, true);
+    await openAccountView(page, "Account");
+    await openAccountSection(page, "Data server");
+    await expect(
+      page.getByRole("button", { name: "Waiting for operator recovery" }),
+    ).toBeDisabled();
+    const retryResponse = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === "/account/migration-confirm" &&
+        response.request().method() === "POST",
+    );
+    await form(page, "migration-confirm").evaluate((element) =>
+      element.requestSubmit(),
+    );
+    expect((await retryResponse).status()).toBe(409);
+    const headers = {
+      authorization: `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`,
+    };
+    const status = await page.request.post(
+      `${config.issuer}/_operations/status`,
+      { headers, data: { resource: did } },
+    );
+    expect(status.status()).toBe(200);
+    const pending = await status.json();
+    expect(pending.status).toBe("recovery-required");
+    const attempt = pending.attempt;
+    expect(attempt.externalAttemptId).toBe(restarted.before.attempts[0].id);
+    expect(attempt.operationId).toBe(
+      restarted.before.operation.authorityOperationId,
+    );
+    expect(attempt.executionAttemptId).toBe(
+      restarted.before.attempts[0].execution_attempt_id,
+    );
+    expect(attempt.method).toBe("plc.sendOperation");
+    expect(attempt.target).toBe(restarted.before.attempts[0].target);
+    expect(restarted.dispatcherIsolationReference).toBe(
+      `managed-return:${run}:worker-stopped`,
+    );
+    expect(restarted.upstreamDrainReference).toBe(
+      `managed-return:${run}:upstream-drained`,
+    );
+    const approved = await page.request.post(
+      `${config.issuer}/_operations/recovery`,
+      {
+        headers,
+        data: {
+          operationId: attempt.operationId,
+          externalAttemptId: attempt.externalAttemptId,
+          executionAttemptId: attempt.executionAttemptId,
+          target: attempt.target,
+          action: "observe",
+          dispatcherIsolationReference: restarted.dispatcherIsolationReference,
+          upstreamDrainReference: restarted.upstreamDrainReference,
+        },
+      },
+    );
+    expect(approved.status()).toBe(200);
+    expect((await approved.json()).pending).toBe(true);
+    await page.goto(`${config.issuer}/account`);
+    await openAccountView(page, "Account");
+    await openAccountSection(page, "Data server");
+    const resume = page.getByRole("button", {
+      name: "Resume data server migration",
+    });
+    if (await resume.count()) await resume.click();
+    const projection = () => {
+      const db = new DatabaseSync(
+        process.env.TEST_ACCOUNT_DATABASE_PATH ??
+          "/entryway-data/account-authority.sqlite",
+        { readOnly: true },
+      );
+      try {
+        return readManagedReturnProjection(db, did);
+      } finally {
+        db.close();
+      }
+    };
+    await expect
+      .poll(() => projection().operation.phase, { timeout: 120000 })
+      .toBe("complete");
+    await signIn(page, email, false);
+    const returned = await verifyInventory(page, did, a, fixtures);
+    expect(returned.signingKey).toBe(original.signingKey);
+    expect(fixtures.some((fixture) => fixture.uri === deleted.uri)).toBe(false);
+    await expectRepoActive(page, did, a, true);
+    await expectRepoActive(page, did, c, false);
+    const audit = await plcAudit(page, did);
+    expect(audit.slice(0, -1)).toEqual(beforeAudit);
+    expect(audit.at(-1)).toMatchObject({
+      cid: restarted.operationCid,
+      operation: {
+        prev: previous.cid,
+        verificationMethods: { atproto: original.signingKey },
+        services: { atproto_pds: { endpoint: new URL(a.url).origin } },
+      },
+    });
+    expect(audit.at(-1).operation.rotationKeys).toEqual(
+      previous.operation.rotationKeys,
+    );
+    await publish("completed", {
+      did,
+      operationCid: restarted.operationCid,
+      operationId: restarted.before.operation.id,
+    });
+    const final = await wait("final");
+    expect(final).toMatchObject({
+      did,
+      sendCount: 1,
+      canonicalCid: restarted.operationCid,
+      custodyCid: restarted.operationCid,
+    });
+    expect(final.projection).toEqual(projection());
+    expect(final.projection.operation.id).toBe(restarted.before.operation.id);
+    expect(final.projection.operation.phase).toBe("complete");
+    expect(final.projection.attemptCount).toBe(1);
+    expect(final.projection.attempts[0].id).toBe(
+      restarted.before.attempts[0].id,
+    );
+    expect(final.projection.transfer).toBeNull();
+    expect(final.projection.account).toMatchObject({
+      pds_id: a.id,
+      status: "active",
+    });
+    expect(final.historyIds).toEqual([
+      first.id,
+      second.id,
+      restarted.before.operation.id,
+    ]);
+  });
