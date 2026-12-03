@@ -196,6 +196,31 @@ test(
 );
 
 test(
+  "control characters in a response cannot forge an extra log line",
+  { skip: skipWithoutOpenssl },
+  async (t) => {
+    const cli = await cliFixture(t);
+    const forged = "ok\r\nForged: line\u0085next\u2028last\u0007bell";
+    cli.respond(200, { hostId: "host", note: forged });
+    const shown = await cli.run(["show", "--host", "host"]);
+    assert.equal(shown.code, 0);
+    assert.equal(shown.stdout.split("\n").length, 2);
+    assert.doesNotMatch(shown.stdout.slice(0, -1), /[\p{Cc}\p{Zl}\p{Zp}]/u);
+    assert.equal(JSON.parse(shown.stdout).note, forged);
+    for (const error of [
+      "Code\nForged: line",
+      "Code\u0085Forged",
+      "Code\u2028",
+    ]) {
+      cli.respond(400, { error, message: "Forged: line" });
+      const failed = await cli.run(["show", "--host", "host"]);
+      assert.equal(failed.stderr, "Registry request failed (400)\n");
+      assert.equal(failed.stdout, "");
+    }
+  },
+);
+
+test(
   "argument rules for the successor commands",
   { skip: skipWithoutOpenssl },
   async (t) => {
