@@ -1238,14 +1238,14 @@ export async function createAccountMigration({
                 pdsId: target.id,
                 token: input.token,
               });
-            } catch (failure) {
+            } catch (error_) {
               if (
                 ["InvalidToken", "ExpiredToken", "RateLimitExceeded"].includes(
-                  failure.error ?? failure.code ?? failure.message,
+                  error_.error ?? error_.code ?? error_.message,
                 )
               )
-                return { failure };
-              throw failure;
+                return { failure: error_ };
+              throw error_;
             }
             let refused = false;
             try {
@@ -1256,8 +1256,8 @@ export async function createAccountMigration({
                 ["managed-migration:v1"],
                 target.id,
               );
-            } catch (failure) {
-              if (failure.message !== "PdsLifecycleIneligible") throw failure;
+            } catch (error_) {
+              if (error_.message !== "PdsLifecycleIneligible") throw error_;
               refused = true;
             }
             const saved = await journal({
