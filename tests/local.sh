@@ -2,6 +2,10 @@
 # Only this project's sandbox is controlled; application execution stays in containers.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# The managed restart profile owns a fresh project and report directory.
+if [[ ${1:-} == managed-return-restart ]]; then
+  unset SANDBOX_CHECKOUT SANDBOX_PROJECT ACCEPTANCE_REPORT_DIR KEEP_FAILED_SANDBOX MANAGED_RETURN_OWNER_MANIFEST DATABASE_URL ENTRYWAY_PROFILE_NODE_COUNT ENTRYWAY_LATE_CUTOVER ENTRYWAY_INCOMING_RESTART NODE_OPTIONS
+fi
 # This dedicated destructive scenario must not even create an inherited checkout
 # or write to an inherited report directory before allocating its own group.
 if [[ ${1:-} == incoming-before-signed-submit || ${1:-} == incoming-after-signed-publication || ${1:-} == incoming-stock || ( ${1:-} == fresh-group && ( ${2:-} == _incoming-before-signed-submit-run || ${2:-} == _incoming-after-signed-publication-run || ${2:-} == _incoming-stock-run ) ) ]]; then
@@ -43,7 +47,7 @@ export SANDBOX_CHECKOUT="$sandbox"
 mkdir -p "$artifacts"
 # Phase identity comes from the controller, never from a command or request body.
 case "$command" in
-  fresh|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|fresh-group|prepare|up|managed-create-barrier|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change) ;;
+  fresh|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|managed-create-barrier|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change) ;;
   *) echo 'code=UNKNOWN_PHASE'; exit 2 ;;
 esac
 printf 'phase=%s status=started\n' "$command"
@@ -174,6 +178,16 @@ case "$command" in
   transfer-history)
     export ENTRYWAY_TRANSFER_HISTORY=1
     exec "$root/tests/local.sh" fresh-group _transfer-history-run
+    ;;
+  managed-return-restart)
+    export ENTRYWAY_TRANSFER_HISTORY=1 DATABASE_BACKEND=sqlite DEPLOYMENT_MODE=single-node
+    exec "$root/tests/local.sh" fresh-group _managed-return-restart-run
+    ;;
+  _managed-return-restart-run)
+    require_state
+    [[ -n "${MANAGED_RETURN_OWNER_MANIFEST:-}" ]] || { echo 'Missing managed-return project ownership' >&2; exit 2; }
+    node "$root/tests/support/managed-return-owner-guard.mjs" "$MANAGED_RETURN_OWNER_MANIFEST" "$project" "$sandbox"
+    bash "$root/tests/support/run-managed-return-restart.sh"
     ;;
   _transfer-history-run)
     require_state
@@ -313,10 +327,16 @@ JS
     (( $# > 0 )) || { echo 'fresh-group needs at least one step' >&2; exit 2; }
     for step in "$@"; do
       case "$step" in
-        _incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|registry-bootstrap|registry-operator|browser|contracts|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|registry-stock-check|registry-enroll|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change) ;;
+        _incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|_managed-return-restart-run|registry-bootstrap|registry-operator|browser|contracts|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|registry-stock-check|registry-enroll|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change) ;;
         *) echo "Unknown fresh-group step: $step" >&2; exit 2 ;;
       esac
     done
+    if [[ "$*" == _managed-return-restart-run ]]; then
+      export ENTRYWAY_TRANSFER_HISTORY=1 DATABASE_BACKEND=sqlite DEPLOYMENT_MODE=single-node
+      unset DATABASE_URL ENTRYWAY_PROFILE_NODE_COUNT
+    elif [[ " $* " == *" _managed-return-restart-run "* ]]; then
+      echo 'managed-return-restart runs alone in its own fresh group' >&2; exit 2
+    fi
     # The two-node profile is chosen at install time and start-up, so its
     # settings are exported here, before prepare and up, for every child step.
     # It runs alone: the other steps assume one Entryway container.
@@ -363,6 +383,14 @@ JS
       temp=$(mktemp -d "$root/tests/.runtime/hypercerts-entryway-e2e.XXXXXX")
     fi
     export SANDBOX_CHECKOUT="$temp/atmosphereinabox"
+    if [[ "$*" == _managed-return-restart-run ]]; then
+      export MANAGED_RETURN_OWNER_MANIFEST="$temp/managed-return-owner.json"
+      node --input-type=module - "$MANAGED_RETURN_OWNER_MANIFEST" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" <<'JS'
+import {writeFileSync} from 'node:fs'
+const [path,project,sandbox]=process.argv.slice(2)
+writeFileSync(path,JSON.stringify({project,sandbox}),{mode:0o600,flag:'wx'})
+JS
+    fi
     if [[ "$*" == _incoming-before-signed-submit-run || "$*" == _incoming-after-signed-publication-run || "$*" == _incoming-stock-run ]]; then
       # Derive all destructive targets from an exclusively-created directory,
       # not from inherited selectors. Refuse even an improbable Docker collision.

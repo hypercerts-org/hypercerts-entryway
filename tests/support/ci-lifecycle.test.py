@@ -291,6 +291,20 @@ esac
         transfer = block(local, "  transfer-history)\n", "\n    ;;\n")
         self.assertIn("export ENTRYWAY_TRANSFER_HISTORY=1", transfer)
 
+    def test_managed_return_profile_is_owned_and_restart_is_ordered(self):
+        source = Path(__file__).resolve().parents[2]
+        local = (source / "tests/local.sh").read_text()
+        run = (source / "tests/support/run-managed-return-restart.sh").read_text()
+        public = block(local, "  managed-return-restart)\n", "\n    ;;\n")
+        self.assertIn("ENTRYWAY_TRANSFER_HISTORY=1 DATABASE_BACKEND=sqlite DEPLOYMENT_MODE=single-node", public)
+        self.assertIn("fresh-group _managed-return-restart-run", public)
+        internal = block(local, "  _managed-return-restart-run)\n", "\n    ;;\n")
+        increasing(internal, ["require_state", "managed-return-owner-guard.mjs", "run-managed-return-restart.sh"])
+        increasing(run, ["managed-return-owner-guard.mjs", "compose up -d --no-deps --force-recreate entryway", "wait_file \"$directory/ready.json\"", "managed-return-controller-cli.mjs arm", "wait_file \"$directory/plc-return-fault.json\"", "managed-return-controller-cli.mjs cut", "kill --signal KILL", "start \"$primary\"", "managed-return-controller-cli.mjs restart", "wait_file \"$directory/completed.json\"", "managed-return-controller-cli.mjs final"])
+        self.assertIn('== "$volume"', run)
+        self.assertIn('== "$primary"', run)
+        self.assertIn('false 137', run)
+
     def test_both_owned_cutpoints_promote_staged_revision_before_browser(self):
         source = Path(__file__).resolve().parents[2]
         local = (source / "tests/local.sh").read_text()

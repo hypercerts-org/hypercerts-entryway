@@ -385,6 +385,13 @@ admission transactions.
 
 ### Managed transfer history and retained-host return
 
+For operators qualifying managed return recovery, run
+`./tests/local.sh managed-return-restart` in a disposable rootless sandbox. This profile
+exercises A→B→C→A and a held successful PLC response, then restarts the same
+SQLite container and uses exact-attempt observe-only recovery. It is not a
+PostgreSQL takeover test. The controller retains sanitized run evidence in the
+project's private artifacts directory; a failed run is not proof of recovery.
+
 Run `./tests/local.sh transfer-history` in a disposable AiaB project. The managed
 PDSes must run the same unchanged image. The existing empty and populated A→B→C
 journeys verify distinct completed operations. A separate account exercises A→B→A:

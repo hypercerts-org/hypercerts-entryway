@@ -14,6 +14,33 @@ import {
 import { isAbsolute, join } from "node:path";
 import { cidForCbor } from "@atproto/common";
 
+export function createLazyManagedReturnFault({ delegate, configPath }) {
+  assert.equal(typeof delegate, "function");
+  assert.ok(isAbsolute(configPath));
+  let fault;
+  let closed = false;
+  return {
+    async wrapper(...args) {
+      if (closed) return delegate.apply(this, args);
+      if (!fault) {
+        let text;
+        try {
+          text = readFileSync(configPath, "utf8");
+        } catch (error) {
+          if (error.code === "ENOENT") return delegate.apply(this, args);
+          throw error;
+        }
+        fault = createManagedReturnFault({ ...JSON.parse(text), delegate });
+      }
+      return fault.wrapper.apply(this, args);
+    },
+    close() {
+      closed = true;
+      fault?.close();
+    },
+  };
+}
+
 export function createManagedReturnFault({
   delegate,
   directory,

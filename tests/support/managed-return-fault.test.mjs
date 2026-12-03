@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { cidForCbor } from "@atproto/common";
-import { createManagedReturnFault } from "./managed-return-fault.mjs";
+import {
+  createLazyManagedReturnFault,
+  createManagedReturnFault,
+} from "./managed-return-fault.mjs";
 
 const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 const origin = "https://plc.example";
@@ -161,4 +170,53 @@ test("hold has a bounded timeout and cleanup prevents later holds", async (t) =>
     "sent",
   );
   assert.equal(marker().sendCount, 1);
+});
+
+test("lazy arm passes through only absent configuration and then holds exact success", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "managed-return-lazy-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const configPath = join(directory, "config.json");
+  let calls = 0;
+  const fault = createLazyManagedReturnFault({
+    configPath,
+    delegate: async () => {
+      calls += 1;
+      return "sent";
+    },
+  });
+  t.after(() => fault.close());
+  assert.equal(
+    await fault.wrapper.call({ url: origin }, did, operation),
+    "sent",
+  );
+  writeFileSync(configPath, "not-json");
+  await assert.rejects(
+    fault.wrapper.call({ url: origin }, did, operation),
+    SyntaxError,
+  );
+  assert.equal(calls, 1);
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      directory,
+      origin,
+      did,
+      predecessor: operation.prev,
+      signingKey,
+      endpoint,
+      holdMs: 1000,
+    }),
+  );
+  const pending = fault.wrapper
+    .call({ url: origin }, did, operation)
+    .catch((error) => error);
+  await tick();
+  const marker = JSON.parse(
+    readFileSync(join(directory, "plc-return-fault.json"), "utf8"),
+  );
+  assert.equal(marker.sendCount, 1);
+  assert.equal(marker.responseDrained, true);
+  fault.close();
+  assert.match((await pending).message, /ManagedReturnFaultCancelled/);
+  assert.equal(calls, 2);
 });
