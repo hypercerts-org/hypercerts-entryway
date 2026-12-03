@@ -8,7 +8,7 @@ name=${project}-restored
 restored=false
 rotated=false
 record_candidate authority-drills
-configcmd() { compose run --rm --no-deps configure node tests/support/operational-state-probe.mjs "$1" "$run" "${2:-}"; }
+configcmd() { local phase=$1 value=${2:-}; compose run --rm --no-deps configure node tests/support/operational-state-probe.mjs "$phase" "$run" "$value"; }
 finish() {
   local code=$?
   trap - EXIT INT TERM

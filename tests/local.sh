@@ -334,7 +334,7 @@ case "$command" in
     placement() {
       local phase=$1
       printf 'placement-phase=%s status=started\n' "$phase"
-      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$placement_state:/run/registry-placement" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_PLACEMENT=1 -e "REGISTRY_PLACEMENT_PHASE=$phase" -e REGISTRY_PLACEMENT_STATE=/run/registry-placement/state.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/registry-placement-$1.log" | python3 "$root/scripts/ci-summary.py"
+      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$placement_state:/run/registry-placement" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_PLACEMENT=1 -e "REGISTRY_PLACEMENT_PHASE=$phase" -e REGISTRY_PLACEMENT_STATE=/run/registry-placement/state.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/registry-placement-$phase.log" | python3 "$root/scripts/ci-summary.py"
     }
     registry_admin show pds1 lifecycle=enabled health=healthy
     registry_admin show pds2 lifecycle=enabled health=healthy
@@ -365,7 +365,7 @@ case "$command" in
     mode_phase() {
       local phase=$1
       printf 'mode-change-phase=%s status=started\n' "$phase"
-      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$mode_state:/run/registry-mode-change" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_MODE_CHANGE=1 -e "REGISTRY_MODE_CHANGE_PHASE=$phase" -e REGISTRY_MODE_CHANGE_STATE=/run/registry-mode-change/state.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/registry-mode-change-$1.log" | python3 "$root/scripts/ci-summary.py"
+      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$mode_state:/run/registry-mode-change" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_MODE_CHANGE=1 -e "REGISTRY_MODE_CHANGE_PHASE=$phase" -e REGISTRY_MODE_CHANGE_STATE=/run/registry-mode-change/state.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/registry-mode-change-$phase.log" | python3 "$root/scripts/ci-summary.py"
     }
     # The sandbox PDS reads no mode flag, so the restart applies no setting;
     # the declaration is a fixture declaration (see registry-admin.mjs).
@@ -407,7 +407,7 @@ case "$command" in
     mode_phase() {
       local phase=$1
       printf 'mode-change-phase=%s status=started\n' "$phase"
-      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$mode_state:/run/registry-mode-change" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_MODE_CHANGE=1 -e MODE_CHANGE_LIVE=1 -e "REGISTRY_MODE_CHANGE_PHASE=$phase" -e REGISTRY_MODE_CHANGE_STATE=/run/registry-mode-change/state.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/incoming-mode-change-$1.log" | python3 "$root/scripts/ci-summary.py"
+      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$mode_state:/run/registry-mode-change" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_MODE_CHANGE=1 -e MODE_CHANGE_LIVE=1 -e "REGISTRY_MODE_CHANGE_PHASE=$phase" -e REGISTRY_MODE_CHANGE_STATE=/run/registry-mode-change/state.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/incoming-mode-change-$phase.log" | python3 "$root/scripts/ci-summary.py"
     }
     # The sandbox PDS reads no mode flag, so the restart applies no setting;
     # the declaration is a fixture declaration (see registry-admin.mjs).
@@ -452,7 +452,7 @@ case "$command" in
     rotation_phase() {
       local phase=$1
       printf 'rotation-phase=%s status=started\n' "$phase"
-      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$rotation_state:/run/registry-rotation" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_ROTATION=1 -e "REGISTRY_ROTATION_PHASE=$phase" -e REGISTRY_ROTATION_STATE=/run/registry-rotation/state.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/registry-rotation-$1.log" | python3 "$root/scripts/ci-summary.py"
+      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$rotation_state:/run/registry-rotation" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_ROTATION=1 -e "REGISTRY_ROTATION_PHASE=$phase" -e REGISTRY_ROTATION_STATE=/run/registry-rotation/state.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/registry-rotation-$phase.log" | python3 "$root/scripts/ci-summary.py"
     }
     rotate_secret() { compose run --rm --no-deps configure node tests/support/rotate-sandbox-secret.mjs "$@"; }
     credential_probe() { compose run --rm --no-deps test node tests/support/registry-credential-probe.mjs "$@"; }
@@ -646,7 +646,7 @@ case "$command" in
     failures() {
       local phase=$1
       printf 'failure-phase=%s status=started\n' "$phase"
-      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$failure_state:/run/incoming-failures" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e INCOMING_PUBLIC_FAILURES=1 -e "INCOMING_FAILURES_PHASE=$phase" -e INCOMING_FAILURES_STATE=/run/incoming-failures/restart.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/incoming-public-failures-$1.log" | python3 "$root/scripts/ci-summary.py"
+      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$failure_state:/run/incoming-failures" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e INCOMING_PUBLIC_FAILURES=1 -e "INCOMING_FAILURES_PHASE=$phase" -e INCOMING_FAILURES_STATE=/run/incoming-failures/restart.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/incoming-public-failures-$phase.log" | python3 "$root/scripts/ci-summary.py"
     }
     # The one Entryway container's start time, to prove the restart happened.
     entryway_started() {
