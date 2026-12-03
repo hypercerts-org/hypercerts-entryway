@@ -1,15 +1,15 @@
+import {
+  openAccountSection,
+  openAccountView,
+} from "./support/account-navigation.mjs";
 import { test, expect } from "@playwright/test";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
-import { readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
 
-const config = JSON.parse(
-  readFileSync(
-    process.env.SERVICE_CONFIG_PATH ?? "./.runtime/config.json",
-    "utf8",
-  ),
-);
+const config = await readSandboxConfig();
 const mailbox = new DatabaseSync(
   process.env.TEST_ACCOUNT_DATABASE_PATH ??
     "/entryway-data/account-authority.sqlite",
@@ -26,6 +26,10 @@ const identity = {
 };
 const source = config.pds.find((p) => p.id === "pds1");
 const target = config.pds.find((p) => p.id === "pds2");
+// The registry names a saved destination by its host ID and records its
+// canonical URL (trailing slash) as the dispatch target.
+const targetLabel = target.id;
+const dispatchTarget = new URL(target.url).href;
 
 async function signIn(page, create = false, pendingMigration = false) {
   await page.goto(`${config.issuer}/login`);
@@ -52,10 +56,11 @@ async function signIn(page, create = false, pendingMigration = false) {
     await page.getByRole("link", { name: "Open account settings" }).click();
   }
   await expect(
-    page.getByRole("heading", { name: "Account settings", exact: true }),
+    page.getByRole("heading", { name: "Home", exact: true }),
   ).toBeVisible();
 }
 async function appSession(page, pds, name) {
+  await openAccountView(page, "Apps");
   await page.getByRole("link", { name: "Create app password" }).click();
   await accountForm(page, "app-password-create")
     .getByLabel("App password name")
@@ -114,6 +119,8 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
   const record = await created.json();
 
   await page.goto(`${config.issuer}/account`);
+  await openAccountView(page, "Account");
+  await openAccountSection(page, "Data server");
   const csrf = await page.locator('input[name="csrf"]').first().inputValue();
   // Account actions name their DID; send it so these negative controls reach
   // the migration guards instead of failing account selection.
@@ -207,7 +214,9 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
     await signIn(page, false, true);
     await page.reload();
     await expect(page.getByTestId("account-did")).toHaveText(did);
-    await expect(page.locator("#migration")).toContainText(target.url);
+    await openAccountView(page, "Account");
+    await openAccountSection(page, "Data server");
+    await expect(page.locator("#migration")).toContainText(targetLabel);
     await expect(page.locator("#migration")).toContainText(
       "Contact the service operator",
     );
@@ -227,7 +236,7 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
       page.getByRole("heading", { name: "Data server migration is pending" }),
     ).toBeVisible();
     await expect(page.locator("main")).toContainText(did);
-    await expect(page.locator("main")).toContainText(target.url);
+    await expect(page.locator("main")).toContainText(targetLabel);
     await expect(page.getByRole("alert")).toContainText(
       "retrying alone cannot resolve",
     );
@@ -268,7 +277,7 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
     expect(status.status()).toBe(200);
     const pending = await status.json();
     expect(pending.status).toBe("recovery-required");
-    expect(pending.attempt.target).toBe(target.url);
+    expect(pending.attempt.target).toBe(dispatchTarget);
     expect(pending.attempt.method).toBe(proof.method);
     const { operationId, externalAttemptId, executionAttemptId } =
       pending.attempt;
@@ -276,7 +285,7 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
       operationId,
       externalAttemptId,
       executionAttemptId,
-      target: target.url,
+      target: dispatchTarget,
       action: "observe",
       dispatcherIsolationReference: `managed-recovery:${recoveryRun}:original-http-request-returned`,
       upstreamDrainReference: `managed-recovery:${recoveryRun}:original-response-consumed`,
@@ -288,6 +297,8 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
     expect(approved.status()).toBe(200);
     expect((await approved.json()).pending).toBe(true);
     await page.goto(`${config.issuer}/account`);
+    await openAccountView(page, "Account");
+    await openAccountSection(page, "Data server");
     const resume = page.getByRole("button", {
       name: "Resume data server migration",
     });
@@ -298,7 +309,7 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
         page.getByRole("heading", { name: "Data server migration is pending" }),
       ).toBeVisible();
       await expect(page.locator("main")).toContainText(did);
-      await expect(page.locator("main")).toContainText(target.url);
+      await expect(page.locator("main")).toContainText(targetLabel);
       const inspected = await (
         await page.request.post(`${config.issuer}/_operations/status`, {
           headers,
@@ -333,6 +344,8 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
         ).status(),
       ).toBe(409);
       await page.goto(`${config.issuer}/account`);
+      await openAccountView(page, "Account");
+      await openAccountSection(page, "Data server");
       const retry = page.getByRole("button", {
         name: "Resume data server migration",
       });
@@ -374,7 +387,7 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
       `${prefix}-recovery.json`,
       JSON.stringify({
         did,
-        target: target.url,
+        target: dispatchTarget,
         operationId,
         externalAttemptId,
         originalHttpReturned: true,
@@ -400,6 +413,8 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
 
   await signIn(page);
   await expect(page.getByTestId("account-did")).toHaveText(did);
+  await openAccountView(page, "Account");
+  await openAccountSection(page, "Email and identity");
   await expect(page.locator("#identity")).toContainText(target.url);
   const rkey = record.uri.split("/").at(-1);
   const copiedRecord = await page.request.get(

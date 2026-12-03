@@ -1,4 +1,8 @@
-import { registryRequest, validateRegistryOrigin } from "./registry-http.mjs";
+import {
+  adminAuthorization,
+  registryRequest,
+  validateRegistryOrigin,
+} from "./registry-http.mjs";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -36,7 +40,7 @@ try {
   await page.getByLabel("Personal data server").selectOption("pds-serving");
   await page.getByRole("button", { name: "Create account" }).click();
   await page
-    .getByRole("heading", { name: "Account settings" })
+    .getByRole("heading", { name: "Home", exact: true })
     .waitFor({ timeout: 30000 });
   const did = await page.getByTestId("account-did").textContent();
   assert.match(did, /^did:plc:/);
@@ -46,7 +50,7 @@ try {
   );
   const second = configured.pds.find((item) => item.id === "pds2");
   assert.ok(second);
-  const authorization = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+  const authorization = adminAuthorization(config.adminPassword);
   const admin = async (path, body) => {
     const response = await registryRequest(config.issuer, path, {
       method: "POST",
@@ -165,7 +169,7 @@ try {
   assert.equal(JSON.parse(drained.stdout).lifecycle, "draining");
   await context.setExtraHTTPHeaders({ "x-bootstrap-node": "bootstrap-b" });
   await page.reload();
-  await page.getByRole("heading", { name: "Account settings" }).waitFor();
+  await page.getByRole("heading", { name: "Home", exact: true }).waitFor();
   assert.equal(await page.getByTestId("account-did").textContent(), did);
   // The node-selection header is an ingress test control, not an OAuth client header.
   await context.setExtraHTTPHeaders({});

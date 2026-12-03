@@ -1,4 +1,8 @@
-import { registryRequest, validateRegistryOrigin } from "./registry-http.mjs";
+import {
+  adminAuthorization,
+  registryRequest,
+  validateRegistryOrigin,
+} from "./registry-http.mjs";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -49,11 +53,16 @@ try {
     );
   const status = call("status", authFile);
   assert.equal(status.status, 0);
-  assert.deepEqual(JSON.parse(status.stdout), {
+  const { activeKeyId, referencedKeyIds, ...keyStatus } = JSON.parse(
+    status.stdout,
+  );
+  assert.deepEqual(keyStatus, {
     configured: true,
     ready: true,
     missingCount: 0,
   });
+  assert.equal(typeof activeKeyId, "string");
+  assert.equal(Array.isArray(referencedKeyIds), true);
   const stage = () => call("stage", authFile, ["--request-file", requestFile]);
   const first = stage(),
     retry = stage();
@@ -74,8 +83,8 @@ try {
     true,
   );
   assert.notEqual(call("status", wrongFile).status, 0);
-  const global = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
-  const staged = `Basic ${Buffer.from(`admin:${inbound}`).toString("base64")}`;
+  const global = adminAuthorization(config.adminPassword);
+  const staged = adminAuthorization(inbound);
   for (const path of [
     "/admin/pds-registry/hosts",
     "/ADMIN/PDS-REGISTRY/HOSTS",

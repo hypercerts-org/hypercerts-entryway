@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { openDatabase } from "../../dist/src/database/connection.js";
+import { openSandboxDatabase } from "./sandbox-registry.mjs";
 import { loadDatabaseConfiguration } from "../../dist/src/config.mjs";
 import { query } from "./database-inspection.mjs";
 const run = process.argv[2];
@@ -42,7 +42,7 @@ const status = await post("/_operations/status", { resource: did });
 assert.equal(status.status, 200);
 const pending = await status.json();
 assert.equal(pending.status, "recovery-required");
-const db = await openDatabase(loadDatabaseConfiguration(process.env));
+const db = await openSandboxDatabase(loadDatabaseConfiguration(process.env));
 const started = Date.now();
 let lastLease;
 try {

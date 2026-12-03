@@ -24,6 +24,25 @@ function revisionFrom(row: StoredRow<"pds_host_revisions">) {
     stagedIncomingMigration: row.staged_incoming_migration,
   };
 }
+/**
+ * The verifier policy row is the host's single serving policy. A pending
+ * candidate is checked under the active revision's row; its fingerprint is
+ * compared by the caller because the policy hashes only trust inputs.
+ */
+function policyCoversRevision(
+  host: StoredRow<"pds_hosts">,
+  policy: StoredRow<"pds_host_verifier_policies">,
+  version: number,
+): boolean {
+  if (policy.revision === version) return true;
+  return (
+    host.association === "associated" &&
+    host.active_revision !== null &&
+    host.staged_revision === version &&
+    version > host.active_revision &&
+    policy.revision === host.active_revision
+  );
+}
 export function createPdsOutboundCheckStore(
   db: DatabaseExecutor,
   publicTrust: () => PdsRegistryPublicTrust,
@@ -98,9 +117,9 @@ export function createPdsOutboundCheckStore(
           where: eq(hosts.id, hostId),
         });
         if (
-          !host ||
-          host.revision !== version ||
-          host.staged_revision !== version
+          host?.staged_revision !== version ||
+          (host.association === "associated" &&
+            host.staged_revision !== host.active_revision)
         )
           throw new Error("PdsHostRevisionConflict");
         const { revision } = await currentManifest(hostId, version);
@@ -113,11 +132,7 @@ export function createPdsOutboundCheckStore(
         });
         if ((policy?.generation ?? 0) !== expectedGeneration)
           throw new Error("PdsVerifierPolicyConflict");
-        if (
-          policy &&
-          policy.revision === version &&
-          policy.fingerprint === fingerprint
-        )
+        if (policy?.revision === version && policy.fingerprint === fingerprint)
           return {
             revision: version,
             generation: policy.generation,
@@ -158,11 +173,7 @@ export function createPdsOutboundCheckStore(
         const [host] = await db.read("pds_hosts", {
           where: eq(hosts.id, hostId),
         });
-        if (
-          !host ||
-          host.revision !== expectedRevision ||
-          host.staged_revision !== expectedRevision
-        )
+        if (host?.staged_revision !== expectedRevision)
           throw new Error("PdsHostRevisionConflict");
         const { revision, fingerprint } = await currentManifest(
           hostId,
@@ -186,7 +197,7 @@ export function createPdsOutboundCheckStore(
         }
         if (
           !policy ||
-          policy.revision !== expectedRevision ||
+          !policyCoversRevision(host, policy, expectedRevision) ||
           policy.fingerprint !== policyFingerprint
         )
           throw new Error("PdsVerifierPolicyConflict");
@@ -241,11 +252,8 @@ export function createPdsOutboundCheckStore(
         });
         const now = await db.databaseTime();
         if (
-          !host ||
-          host.revision !== revision ||
-          host.staged_revision !== revision ||
-          !state ||
-          state.attempt_id !== attemptId ||
+          host?.staged_revision !== revision ||
+          state?.attempt_id !== attemptId ||
           state.attempt_revision !== revision ||
           state.expires_at === null ||
           state.started_at === null ||
@@ -260,7 +268,7 @@ export function createPdsOutboundCheckStore(
         });
         if (
           !policy ||
-          policy.revision !== revision ||
+          !policyCoversRevision(host, policy, revision) ||
           policy.generation !== state.verifier_policy_generation ||
           policy.fingerprint !== state.verifier_policy_fingerprint
         )
@@ -330,7 +338,7 @@ export function createPdsOutboundCheckStore(
           !state ||
           !host ||
           state.last_revision === null ||
-          state.last_revision !== host.revision ||
+          state.last_revision !== host.staged_revision ||
           !state.last_receipt_id ||
           !state.manifest_fingerprint ||
           state.verifier_version !== 1 ||
@@ -353,7 +361,7 @@ export function createPdsOutboundCheckStore(
         });
         if (
           !policy ||
-          policy.revision !== state.last_revision ||
+          !policyCoversRevision(host, policy, state.last_revision) ||
           policy.generation !== state.verifier_policy_generation ||
           policy.fingerprint !== state.verifier_policy_fingerprint
         )

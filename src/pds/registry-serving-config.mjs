@@ -10,8 +10,7 @@ export async function validateRegistryServingConfiguration(
   keyring,
   verifier,
 ) {
-  if (!keyring || !verifier || !Array.isArray(config.pds) || config.pds.length)
-    throw new Error("RegistryServingUnavailable");
+  if (!keyring || !verifier) throw new Error("RegistryServingUnavailable");
   try {
     const privateKey = config.jwtJwk;
     if (
@@ -21,12 +20,12 @@ export async function validateRegistryServingConfiguration(
       typeof privateKey.x !== "string" ||
       typeof privateKey.y !== "string"
     )
-      throw new Error();
+      throw new Error("RegistrySigningKeyConflict");
     const coordinates = [privateKey.d, privateKey.x, privateKey.y].map(
       (value) => {
         const bytes = Buffer.from(value, "base64url");
         if (bytes.length !== 32 || bytes.toString("base64url") !== value)
-          throw new Error();
+          throw new Error("RegistrySigningKeyConflict");
         return bytes;
       },
     );
@@ -53,7 +52,7 @@ export async function validateRegistryServingConfiguration(
       !timingSafeEqual(actual, advertised) ||
       !timingSafeEqual(actual, declared)
     )
-      throw new Error();
+      throw new Error("RegistrySigningKeyConflict");
     await JoseKey.fromJWK(privateKey);
   } catch {
     throw new Error("RegistrySigningKeyConflict");
@@ -68,7 +67,7 @@ export async function validateRegistryServingConfiguration(
       typeof config.betterAuthSecret !== "string" ||
       !config.betterAuthSecret
     )
-      throw new Error();
+      throw new Error("RegistryServingUnavailable");
     const signer = await Secp256k1MigrationPlcSigner.fromHex(
       config.plcRotationKeyHex,
     );
@@ -76,7 +75,8 @@ export async function validateRegistryServingConfiguration(
       offline: config.plcRecoveryKeyDid,
       hot: signer.publicKey(),
     });
-    if (config.plcRotationKeyDid !== signer.publicKey()) throw new Error();
+    if (config.plcRotationKeyDid !== signer.publicKey())
+      throw new Error("RegistryServingUnavailable");
   } catch {
     throw new Error("RegistryServingUnavailable");
   }

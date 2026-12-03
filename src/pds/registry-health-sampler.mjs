@@ -44,6 +44,44 @@ export function createPdsHealthSampler({
       onError({ code: "HealthSampleFailed" });
     }
   };
+  const reportSampleFailure = async (host, error) => {
+    if (error?.message === "PdsHealthPolicyConflict")
+      reportConflict(host, "PdsHealthPolicyConflict");
+    else if (error?.message === "PdsHealthRevisionConflict")
+      await reportRevisionConflict(host);
+    else if (!expected.has(error?.message))
+      onError({ code: "HealthSampleFailed" });
+  };
+  const sampleHost = async (host) => {
+    try {
+      const revision = await registry.readHostRevision(
+        host.hostId,
+        host.activeRevision,
+      );
+      if (stopping) return;
+      if (!revision) {
+        await reportRevisionConflict(host);
+        return;
+      }
+      const fingerprint = verifier.policyFor(revision);
+      if (!fingerprint) {
+        reportConflict(host, "PdsHealthPolicyConflict");
+        return;
+      }
+      const claim = await health.claim(
+        host.hostId,
+        revision.revision,
+        timeoutMs + 5_000,
+        intervalMs,
+        fingerprint,
+      );
+      reported.delete(host.hostId);
+      const observation = await probe(revision, verifier, timeoutMs);
+      await health.complete(claim, observation);
+    } catch (error) {
+      await reportSampleFailure(host, error);
+    }
+  };
   const sample = async () => {
     if (!verifier || stopping) return;
     const hosts = (await registry.listHosts()).filter(monitored);
@@ -57,41 +95,9 @@ export function createPdsHealthSampler({
     const ordered = [...hosts.slice(start), ...hosts.slice(0, start)];
     let next = 0;
     const worker = async () => {
-      while (!stopping && next < ordered.length) {
-        const host = ordered[next++];
-        try {
-          const revision = await registry.readHostRevision(
-            host.hostId,
-            host.activeRevision,
-          );
-          if (stopping) continue;
-          if (!revision) {
-            await reportRevisionConflict(host);
-            continue;
-          }
-          const fingerprint = verifier.policyFor(revision);
-          if (!fingerprint) {
-            reportConflict(host, "PdsHealthPolicyConflict");
-            continue;
-          }
-          const claim = await health.claim(
-            host.hostId,
-            revision.revision,
-            timeoutMs + 5_000,
-            intervalMs,
-            fingerprint,
-          );
-          reported.delete(host.hostId);
-          const observation = await probe(revision, verifier, timeoutMs);
-          await health.complete(claim, observation);
-        } catch (error) {
-          if (error?.message === "PdsHealthPolicyConflict")
-            reportConflict(host, "PdsHealthPolicyConflict");
-          else if (error?.message === "PdsHealthRevisionConflict")
-            await reportRevisionConflict(host);
-          else if (!expected.has(error?.message))
-            onError({ code: "HealthSampleFailed" });
-        }
+      for (let index = 0; index < ordered.length; index++) {
+        if (stopping || next >= ordered.length) return;
+        await sampleHost(ordered[next++]);
       }
     };
     await Promise.all(

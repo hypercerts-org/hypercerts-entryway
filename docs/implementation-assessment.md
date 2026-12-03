@@ -24,9 +24,14 @@ delivery priorities and approvals belong in the
 
 - **Operator onboarding:** the approved order is operator-supplied PDS
   configuration, PDS apply/restart, live identity/issuer/callback verification,
-  then effective association. Static host configuration is implemented; the
-  onboarding CLI/registry workflow is not. Existing-PDS conversion qualification
-  and operator runbooks remain later work. Separate organizations may operate
+  then effective association. The registry is the only host source; the
+  onboarding CLI/registry workflow covers staging, checks, attestation, association,
+  lifecycle, successor revisions and credential rotation, with runbooks in the
+  [database guide](database.md). Existing-PDS conversion qualification remains later
+  work. Limits: reference reconciliation is deferred to TECH-689; Entryway cannot
+  detect a different backend placed behind the same URLs with the same DID and
+  admin password; `pdsId` on signup is a user-supplied field accepted for any
+  eligible host; inbound callback use is not observed (`inbound: "unproven"`). Separate organizations may operate
   isolated Entryways; inter-Entryway federation and an email-discovery router are
   not requirements. Public protocol and migration compatibility remain required.
 - **Shared-authority outages:** replicas retain one issuer. A full Entryway or
@@ -74,9 +79,8 @@ delivery priorities and approvals belong in the
   [custody and migration](data-custody.md#4-custody-boundaries). Fresh schema
   initialization provides no old-state upgrade path and does not replace these
   product journeys.
-- **Product coverage:** complete ePDS consent/freshness parity, XRPC integration,
-  production email coverage and fleet eligibility/placement/drain/retirement remain
-  separate work. Preserved MJS is outside strict TypeScript coverage.
+- **Product coverage:** complete ePDS consent/freshness parity, XRPC integration
+  and production email coverage remain separate work. Preserved MJS is outside strict TypeScript coverage.
 - **Production operations:** managed local checks do not establish full disaster
   recovery, throughput, zero-downtime key overlap, every deployment's restore/key
   qualification or exhaustive fault/abuse behavior. Operator recovery attestations

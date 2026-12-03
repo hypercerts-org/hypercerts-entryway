@@ -77,11 +77,6 @@
     "current": [
       "src/compose-account-ui.mjs",
       "src/http/account-console.mjs",
-      "src/ui/account-forms.mjs",
-      "src/features/pds-migration/page.mjs",
-      "src/features/handle-change/page.mjs",
-      "src/features/connected-apps/page.mjs",
-      "src/features/account-deletion/page.mjs",
       "src/features/account-recovery/page.mjs",
       "src/features/account-settings/page.mjs",
       "src/features/pds-migration/actions.mjs",

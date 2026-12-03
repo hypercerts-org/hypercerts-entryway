@@ -140,10 +140,10 @@ export function createArrivalCredentials({
   } | null>;
   readBinding: (did: string) => Promise<{ userId: string } | null>;
   readDocument: (did: string) => Promise<unknown>;
-  /** Configured host for a placement, or undefined when it is not configured. */
+  /** Registry host for a pinned placement revision, or undefined when it is unavailable. */
   placement: (
     pdsId: string,
-    revision?: number,
+    revision: number,
   ) =>
     | { url: string; did: string }
     | undefined
@@ -189,7 +189,7 @@ export function createArrivalCredentials({
       throw new DomainError(
         "OperationConflict",
         409,
-        "The saved arrival placement is not the configured host",
+        "The saved arrival placement is not the registry host",
       );
     const [account, binding] = await Promise.all([
       readAccount(arrival.did),
@@ -201,8 +201,7 @@ export function createArrivalCredentials({
       account.email !== arrival.email ||
       account.handle !== arrival.handle ||
       account.pdsId !== arrival.pdsId ||
-      (arrival.pdsRevision !== undefined &&
-        account.pdsRevision !== arrival.pdsRevision)
+      account.pdsRevision !== arrival.pdsRevision
     )
       throw new DomainError(
         "OperationConflict",

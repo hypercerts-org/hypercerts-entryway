@@ -21,8 +21,12 @@ Unit and contract cases remain in `../contracts/` and beside feature operations;
 real browser interactions remain in `../browser/`. Their existence is not evidence
 of passing runs; report actual commands, results and source revision in the PR
 or final handoff, with raw artifacts kept under ignored `tests/artifacts/`.
-Independent existing-tool migration, fleet drain/retire, and production custody
-operations are not established by these imported scenarios.
+Independent existing-tool migration and production custody operations are not
+established by these imported scenarios. Placement order, drain and unhealthy
+exclusion, a real mode change and credential rotation of registry hosts are
+established by the [registry gates](../../docs/testing.md#registry-gates); the
+transfer of accounts between hosts and conversion of an existing deployment are
+not.
 
 The incoming migration targets (`incoming-public-journey`, `incoming-public-shapes`,
 `incoming-public-failures` and `incoming-two-node`) use the repository's own

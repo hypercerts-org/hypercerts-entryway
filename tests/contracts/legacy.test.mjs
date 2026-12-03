@@ -1,3 +1,9 @@
+import {
+  seedRegistry,
+  registryAccountResources,
+} from "../support/registry-fixture.mjs";
+import { openDatabase as openRegistryDatabase } from "../../dist/src/database/connection.js";
+import { testDatabaseConfiguration as registryDatabaseConfiguration } from "../support/database-fixture.mjs";
 import { query } from "../support/database-fixture.mjs";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
@@ -16,7 +22,6 @@ import {
   createLegacy,
   LEGACY_SCOPES,
 } from "../../dist/src/oauth/legacy-credentials.mjs";
-import { openTestDatabase } from "../support/database-fixture.mjs";
 
 const PASSWORD = "safely-test-the-password";
 async function fixture(t, { persistent = false } = {}) {
@@ -26,30 +31,36 @@ async function fixture(t, { persistent = false } = {}) {
   const path = directory
     ? join(directory, "account-authority.sqlite")
     : ":memory:";
-  let db = await openTestDatabase(path);
+  let db = await openRegistryDatabase(
+    await registryDatabaseConfiguration(path),
+  );
   const { privateKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
+  const hosts = [
+    {
+      id: "pds1",
+      did: "did:web:pds1.entryway.atmosbox.test",
+      url: "https://pds1.entryway.atmosbox.test",
+    },
+    {
+      id: "pds2",
+      did: "did:web:pds2.entryway.atmosbox.test",
+      url: "https://pds2.entryway.atmosbox.test",
+    },
+  ];
+  const seeded = await seedRegistry(db, hosts);
+  let placement = seeded.placement(db);
   const config = {
     issuer: "https://entryway.atmosbox.test",
     serviceDid: "did:web:entryway.atmosbox.test",
     jwtJwk: { ...privateKey.export({ format: "jwk" }), alg: "ES256K" },
-    pds: [
-      {
-        id: "pds1",
-        did: "did:web:pds1.entryway.atmosbox.test",
-        url: "https://pds1.entryway.atmosbox.test",
-      },
-      {
-        id: "pds2",
-        did: "did:web:pds2.entryway.atmosbox.test",
-        url: "https://pds2.entryway.atmosbox.test",
-      },
-    ],
   };
   const alice = {
     did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
     email: "alice@example.com",
     handle: "alice.entryway.atmosbox.test",
     pdsId: "pds1",
+    pdsUrl: new URL(hosts[0].url).toString(),
+    pdsRevision: (await seeded.registry.readHost("pds1")).activeRevision,
     status: "active",
   };
   const bob = {
@@ -57,10 +68,14 @@ async function fixture(t, { persistent = false } = {}) {
     email: "bob@example.com",
     handle: "bob.entryway.atmosbox.test",
     pdsId: "pds2",
+    pdsUrl: new URL(hosts[1].url).toString(),
+    pdsRevision: (await seeded.registry.readHost("pds2")).activeRevision,
     status: "active",
   };
   const rows = [alice, bob];
   const accounts = {
+    ...registryAccountResources(placement),
+    registryVerifier: seeded.verifier,
     get(id) {
       return rows.find((row) => [row.did, row.handle].includes(id)) ?? null;
     },
@@ -93,6 +108,8 @@ async function fixture(t, { persistent = false } = {}) {
     bob,
     accounts,
     config,
+    hosts,
+    seeded,
     resign,
     get db() {
       return db;
@@ -102,7 +119,11 @@ async function fixture(t, { persistent = false } = {}) {
     },
     async reopen() {
       await db.close();
-      db = await openTestDatabase(path);
+      db = await openRegistryDatabase(
+        await registryDatabaseConfiguration(path),
+      );
+      placement = seeded.placement(db);
+      Object.assign(accounts, registryAccountResources(placement));
       legacy = await createLegacy({ db, config, accounts });
     },
   };
@@ -139,7 +160,7 @@ test("legacy passwords use durable hashes and main-password verification exclude
 });
 
 test("legacy login emits stock-compatible access and refresh audiences, headers, status and DID document", async (t) => {
-  const { legacy, config, alice, bob } = await fixture(t);
+  const { legacy, config, hosts, alice, bob } = await fixture(t);
   await legacy.setPassword(alice.did, PASSWORD);
   await legacy.setPassword(bob.did, PASSWORD);
   const session = await legacy.createSession({
@@ -148,7 +169,7 @@ test("legacy login emits stock-compatible access and refresh audiences, headers,
   });
   const access = decodeJwt(session.accessJwt);
   const refresh = decodeJwt(session.refreshJwt);
-  assert.equal(access.aud, config.pds[0].did);
+  assert.equal(access.aud, hosts[0].did);
   assert.equal(refresh.aud, config.serviceDid);
   assert.equal(access.scope, LEGACY_SCOPES.access);
   assert.equal(refresh.scope, LEGACY_SCOPES.refresh);
@@ -178,7 +199,7 @@ test("legacy login emits stock-compatible access and refresh audiences, headers,
   await jwtVerify(session.accessJwt, key, {
     algorithms: ["ES256K"],
     typ: "at+jwt",
-    audience: config.pds[0].did,
+    audience: hosts[0].did,
   });
   await jwtVerify(session.refreshJwt, key, {
     algorithms: ["ES256K"],
@@ -186,13 +207,13 @@ test("legacy login emits stock-compatible access and refresh audiences, headers,
     audience: config.serviceDid,
   });
   await assert.rejects(
-    jwtVerify(session.accessJwt, key, { audience: config.pds[1].did }),
+    jwtVerify(session.accessJwt, key, { audience: hosts[1].did }),
   );
   const other = await legacy.createSession({
     identifier: bob.did,
     password: PASSWORD,
   });
-  assert.equal(decodeJwt(other.accessJwt).aud, config.pds[1].did);
+  assert.equal(decodeJwt(other.accessJwt).aud, hosts[1].did);
 });
 
 test("app passwords preserve standard/privileged scopes across refresh and cannot become full sessions", async (t) => {
@@ -355,10 +376,10 @@ test("revoking an app password invalidates its families and recreating its name 
 });
 
 test("strict token parsing rejects wrong audience, subject, family, typ, proof binding and expiry", async (t) => {
-  const { legacy, alice, bob, config, resign } = await fixture(t);
+  const { legacy, alice, bob, hosts, resign } = await fixture(t);
   const session = await legacy.createAccountSession(alice.did);
   for (const [changes, header] of [
-    [{ aud: config.pds[1].did }, {}],
+    [{ aud: hosts[1].did }, {}],
     [{ sub: bob.did }, {}],
     [{ sid: "z".repeat(43) }, {}],
     [{ scope: LEGACY_SCOPES.refresh }, {}],
@@ -379,7 +400,7 @@ test("strict token parsing rejects wrong audience, subject, family, typ, proof b
   });
   await assert.rejects(
     legacy.refreshSession(
-      await resign(session.refreshJwt, { aud: config.pds[0].did }),
+      await resign(session.refreshJwt, { aud: hosts[0].did }),
     ),
     { error: "InvalidToken" },
   );
@@ -597,27 +618,22 @@ test("synchronous verified-access recheck still enforces expiry after an awaited
 
 test("registry legacy sessions use only the account's associated PDS and recheck it", async (t) => {
   const f = await fixture(t);
-  const associated = new Map([
-    ["pds1", f.config.pds[0]],
-    ["pds2", f.config.pds[1]],
-  ]);
-  f.accounts.associatedPds = async () => [...associated.values()];
-  f.accounts.resourceFor = async (account) => associated.get(account.pdsId);
   await f.legacy.setPassword(f.alice.did, PASSWORD);
   const session = await f.legacy.createSession({
     identifier: f.alice.handle,
     password: PASSWORD,
   });
-  assert.equal(decodeJwt(session.accessJwt).aud, f.config.pds[0].did);
+  assert.equal(decodeJwt(session.accessJwt).aud, f.hosts[0].did);
   const mismatched = await f.resign(session.accessJwt, {
-    aud: f.config.pds[1].did,
+    aud: f.hosts[1].did,
   });
   await assert.rejects(f.legacy.verifyAccess(mismatched));
   await assert.rejects(
     f.legacy.arrivalSessions.prepare({ did: f.alice.did, pdsId: "pds2" }),
     { error: "AccountUnavailable" },
   );
-  associated.delete("pds1");
+  // Missing saved revision is not a routable associated account.
+  f.alice.pdsRevision += 1;
   await assert.rejects(f.legacy.verifyAccess(session.accessJwt));
   await assert.rejects(
     f.legacy.createSession({ identifier: f.alice.handle, password: PASSWORD }),

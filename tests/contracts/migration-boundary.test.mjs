@@ -70,6 +70,40 @@ test("stored workflow rejects malformed phase, CID, version and checkpoint witho
   assert.equal(validateMigrationWorkflow(workflow).id, workflow.id);
 });
 
+test("stored workflow rejects each malformed owner, placement and progress field", () => {
+  const malformedFields = {
+    id: ["", "has space", 7],
+    did: ["did:web:example.test", 7],
+    ownerUserId: ["", 7],
+    ownerEmail: ["no-at-sign", 7],
+    ownerSessionReference: ["", 7],
+    sourcePdsUrl: ["http://source.test", 7],
+    targetPdsId: ["", 7],
+    targetPdsUrl: ["http://target.test", 7],
+    authorityOperationId: ["", 7],
+    targetPdsRevision: [0, 1.5, "1"],
+    handle: ["UPPER.test", "ab", 7],
+    version: [-1, 1.5, "1"],
+    createdAt: ["not-a-date", 7],
+    updatedAt: ["not-a-date", 7],
+  };
+  for (const [field, values] of Object.entries(malformedFields))
+    for (const malformed of values)
+      assert.throws(
+        () => validateMigrationWorkflow({ ...workflow, [field]: malformed }),
+        { code: "ManualRecoveryRequired" },
+        `${field}=${String(malformed)}`,
+      );
+  assert.equal(
+    validateMigrationWorkflow({
+      ...workflow,
+      authorityOperationId: "operation-1",
+      targetPdsRevision: 1,
+    }).targetPdsRevision,
+    1,
+  );
+});
+
 test("snapshot manifest rejects malformed digests, booleans, counts and blob CIDs", () => {
   for (const malformed of [
     null,

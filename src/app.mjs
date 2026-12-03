@@ -9,6 +9,7 @@ import { createOAuth } from "./features/oauth-authorization/provider.mjs";
 import { mountXrpc } from "./compose-protocol.mjs";
 import { mountAccountUi } from "./compose-account-ui.mjs";
 import { page } from "./ui/html.mjs";
+import { renderNotice } from "#entryway-ssr/ui";
 import { createLegacy } from "./oauth/legacy-credentials.mjs";
 import { createAccountSecurity } from "./compose-account-security.mjs";
 import { createProtocolOperations } from "./compose-protocol-operations.mjs";
@@ -16,11 +17,8 @@ import { createAccountMigration } from "./features/pds-migration/move-between-pd
 import { requestFailureEvent } from "./logging/request-event.js";
 import { canonicalBasic } from "./http/authorization-scheme.js";
 import { createIncomingArrival } from "./compose-incoming-arrival.mjs";
-import { createPdsOutboundCheckStore } from "./database/drizzle/pds-registry-checks.js";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
-import { createPdsRegistry } from "./database/drizzle/pds-registry.js";
 import { pdsRegistryKeyStatus } from "./database/pds-registry-bootstrap.js";
-import { pdsPublicTrust } from "./features/pds-registry/trust.mjs";
 import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
 import { mountIncomingRoutes } from "./features/external-migration/routes.js";
 import { validateRegistryServingConfiguration } from "./pds/registry-serving-config.mjs";
@@ -35,33 +33,27 @@ export async function createApp({
   registryRuntime,
   testClient,
 }) {
-  if (registryRuntime && config.authorityMode !== "registry-bootstrap")
+  if (
+    !registryRuntime ||
+    registryRuntime.db !== db ||
+    registryRuntime.config !== config ||
+    registryRuntime.registryKeyring !== registryKeyring ||
+    !registryKeyring ||
+    !registryRuntime.registryTargets ||
+    (await registryRuntime.phase.read()).phase !== "registry-serving"
+  )
     throw new Error("RegistryServingUnavailable");
-  if (config.authorityMode === "registry-bootstrap") {
-    if (
-      !registryRuntime ||
-      registryRuntime.db !== db ||
-      registryRuntime.config !== config ||
-      registryRuntime.registryKeyring !== registryKeyring ||
-      !registryKeyring ||
-      !registryRuntime.registryTargets ||
-      !Array.isArray(config.pds) ||
-      config.pds.length ||
-      (await registryRuntime.phase.read()).phase !== "registry-serving"
-    )
-      throw new Error("RegistryServingUnavailable");
-    await validateRegistryServingConfiguration(
-      config,
-      registryKeyring,
-      registryRuntime.registryTargets,
-    );
-    registryTargets = registryRuntime.registryTargets;
-  }
+  await validateRegistryServingConfiguration(
+    config,
+    registryKeyring,
+    registryRuntime.registryTargets,
+  );
+  registryTargets = registryRuntime.registryTargets;
   const accounts = await createAccounts({
     db,
     config,
     workerId: lifecycle?.instanceId,
-    placement: registryRuntime?.placement,
+    placement: registryRuntime.placement,
     registryVerifier: registryTargets,
   });
   const accountAccess = createAccountAccess(accounts.storage);
@@ -77,7 +69,6 @@ export async function createApp({
     res.json({
       status: "ok",
       role: "entryway",
-      pds: config.pds.map(({ id, url }) => ({ id, url })),
     }),
   );
   if (lifecycle) {
@@ -110,10 +101,10 @@ export async function createApp({
   // Client origin is a separate application, hosted here only for the spike.
   // It must never expose entryway auth/account routes under its hostname.
   const clientRouter = express.Router();
-  if (config.authorityMode !== "registry-bootstrap" || testClient) {
+  if (testClient) {
     const { mountClient } =
       await import("../tests/fixtures/synthetic-client.mjs");
-    await mountClient({ app: clientRouter, db, config, ...(testClient ?? {}) });
+    await mountClient({ app: clientRouter, db, config, ...testClient });
   }
   app.use((req, res, next) => {
     if (req.hostname === new URL(config.clientUrl).hostname)
@@ -257,22 +248,13 @@ export async function createApp({
     config,
     admin,
     keyring: registryKeyring,
-    registry:
-      registryRuntime?.registry ??
-      createPdsRegistry(db, registryKeyring, () => pdsPublicTrust(config)),
-    enrollment: registryRuntime?.enrollment,
-    health: registryRuntime?.health,
-    incidents: registryRuntime?.incidents,
-    phase: registryRuntime?.phase,
-    lifecycleControl: registryRuntime?.lifecycleControl,
+    registry: registryRuntime.registry,
+    enrollment: registryRuntime.enrollment,
+    health: registryRuntime.health,
+    incidents: registryRuntime.incidents,
+    phase: registryRuntime.phase,
     keyStatus: () => pdsRegistryKeyStatus(db, registryKeyring),
-    checks:
-      registryRuntime?.checks ??
-      createPdsOutboundCheckStore(
-        db,
-        () => pdsPublicTrust(config),
-        (revision) => registryTargets?.policyFor(revision),
-      ),
+    checks: registryRuntime.checks,
     outboundCheck: (revision, password) =>
       checkPdsOutbound(revision, config.issuer, password, registryTargets),
   });
@@ -280,9 +262,13 @@ export async function createApp({
     page(
       res,
       "Your identity, your data",
-      config.authorityMode === "registry-bootstrap"
-        ? `<p>Sign in or create an account with this Entryway.</p><p><a href="/login">Sign in</a></p><p><a href="/account">Account settings</a></p>`
-        : `<p>This entryway handles email sign-in and OAuth authorization for two stock personal data servers.</p><p><a href="/login">Sign in or create a test account</a></p><p><a href="${config.clientUrl}/client">Open the test application</a></p><p><a href="/account">Account settings</a></p><small>Focused local spike. Email codes are delivered to the private test mailbox.</small>`,
+      renderNotice({
+        details: ["Sign in or create an account with this Entryway."],
+        action: { href: "/login", label: "Sign in" },
+        links: [{ href: "/account", label: "Account settings" }],
+      }).body,
+      200,
+      { layout: "standalone" },
     ),
   );
   app.use((_req, res) =>

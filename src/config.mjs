@@ -9,29 +9,22 @@ export async function loadConfig() {
       "utf8",
     ),
   );
-  config.authorityMode = process.env.AUTHORITY_MODE ?? "static";
+  if (Object.hasOwn(config, "pds")) {
+    const error = new Error("StaticPdsConfigurationUnsupported");
+    error.code = "StaticPdsConfigurationUnsupported";
+    throw error;
+  }
   if (
-    !["static", "registry-bootstrap"].includes(config.authorityMode) ||
-    (config.authorityMode === "registry-bootstrap" &&
-      (!Array.isArray(config.pds) ||
-        config.pds.length !== 0 ||
-        typeof config.adminPassword !== "string" ||
-        !config.adminPassword.trim() ||
-        !config.adminPassword.isWellFormed()))
+    typeof config.adminPassword !== "string" ||
+    !config.adminPassword.trim() ||
+    !config.adminPassword.isWellFormed()
   ) {
-    const error = new Error("Invalid authority mode configuration");
-    error.code = "InvalidAuthorityModeConfiguration";
+    const error = new Error("Invalid administrator password configuration");
+    error.code = "InvalidAdministratorConfiguration";
     throw error;
   }
   if (process.env.BROWSER_CLIENT_METADATA_URL) {
     config.browserClientMetadataUrl = process.env.BROWSER_CLIENT_METADATA_URL;
-  }
-  for (const pds of config.pds ?? []) {
-    if (
-      pds.stagedIncomingMigration !== undefined &&
-      typeof pds.stagedIncomingMigration !== "boolean"
-    )
-      throw new Error("stagedIncomingMigration must be a boolean");
   }
   // Only a public reference enters runtime configuration. This says nothing
   // about independent private custody, backup or operational recoverability.

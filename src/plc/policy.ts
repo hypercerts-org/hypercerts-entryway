@@ -2,6 +2,7 @@ import { cidForCbor } from "@atproto/common";
 import { parseDidKey } from "@atproto/crypto";
 import { ensureValidHandle } from "@atproto/syntax";
 import * as plc from "@did-plc/lib";
+import { nominatedHostIdentifier } from "../pds/registry-resource.js";
 import { PlcError } from "./errors.js";
 
 const invalid = (): never => {
@@ -24,12 +25,13 @@ export function publicRotationKey(value: unknown): string {
 }
 
 /** Stock reference PDS publishes its origin as the exact DID service endpoint.
- * Staged profiles retain their explicitly nominated value until separately qualified. */
+ * A staged host nominated by its origin publishes the same form; one nominated
+ * with a path keeps that exact URL until separately qualified. */
 export function registryPlcEndpoint(
   publicUrl: string,
   staged: boolean,
 ): string {
-  if (staged) return publicUrl;
+  if (staged) return nominatedHostIdentifier(publicUrl);
   try {
     const url = new URL(publicUrl);
     if (
@@ -40,7 +42,7 @@ export function registryPlcEndpoint(
       url.search ||
       url.hash
     )
-      throw new Error();
+      throw new Error("InvalidPlcOperation");
     return url.origin;
   } catch {
     throw new PlcError(

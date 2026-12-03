@@ -1,15 +1,16 @@
+import { createArrivalStorageFixture } from "../support/arrival-storage-fixture.mjs";
+import { openDatabase as openRegistryDatabase } from "../../dist/src/database/connection.js";
+import { testDatabaseConfiguration as registryDatabaseConfiguration } from "../support/database-fixture.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
   failureTrigger,
   hasFailure,
-  openTestDatabase,
   query,
   removeFailureTrigger,
   verifiedUser,
   browserSession,
 } from "../support/database-fixture.mjs";
-import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { createArrivalStorage } from "../../dist/src/database/drizzle/migration-arrival.js";
 import { createActiveDidTransferStore } from "../../dist/src/database/drizzle/active-did-transfer.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
@@ -18,8 +19,16 @@ import * as plc from "@did-plc/lib";
 import { cidForCbor } from "@atproto/common";
 
 const hosts = [
-  { id: "pds1", url: "https://pds1.example.test" },
-  { id: "pds2", url: "https://pds2.example.test" },
+  {
+    id: "pds1",
+    url: "https://pds1.example.test/",
+    did: "did:web:pds1.example.test",
+  },
+  {
+    id: "pds2",
+    url: "https://pds2.example.test/",
+    did: "did:web:pds2.example.test",
+  },
 ];
 const endpoint = hosts[0].url;
 const did = "did:plc:arrivalstorage00000000000";
@@ -75,6 +84,13 @@ const signed = async (tag = "a", overrides = {}) => {
             ...handoffUnsigned,
             prev: String(await cidForCbor(handoff)),
             verificationMethods: { atproto: reservedKey.did() },
+            services: {
+              ...handoffUnsigned.services,
+              atproto_pds: {
+                type: "AtprotoPersonalDataServer",
+                endpoint: new URL(endpoint).origin,
+              },
+            },
             ...overrides,
           },
           hotKey,
@@ -88,8 +104,14 @@ const signed = async (tag = "a", overrides = {}) => {
 };
 
 async function fixture({ stagedHost = false } = {}) {
-  const db = await openTestDatabase(":memory:");
-  const accounts = createAccountStorage(db, hosts);
+  const db = await openRegistryDatabase(await registryDatabaseConfiguration());
+  const registryFixture = await createArrivalStorageFixture(
+    db,
+    stagedHost
+      ? hosts.map((host) => ({ ...host, stagedIncomingMigration: true }))
+      : hosts,
+  );
+  const { accounts, storage } = registryFixture;
   const authority = {
     readAccount: (value) => accounts.getByDid(value),
     readBinding: (value) => accounts.getVerifiedBinding(value),
@@ -105,7 +127,7 @@ async function fixture({ stagedHost = false } = {}) {
       ),
     activatePlacedAccount: (subject) => accounts.activatePlacedAccount(subject),
     insertPlacedAccount: (input) =>
-      accounts.insertAccount(
+      storage.insertAccount(
         {
           did: input.did,
           email: input.email,
@@ -113,19 +135,14 @@ async function fixture({ stagedHost = false } = {}) {
           handle: input.handle,
           pdsId: input.pdsId,
           pdsUrl: input.pdsUrl,
+          pdsRevision: input.pdsRevision,
           status: "provisioning",
           createdAt: new Date().toISOString(),
         },
         input.userId,
       ),
   };
-  const arrivals = createArrivalStorage(
-    db,
-    stagedHost
-      ? hosts.map((host) => ({ ...host, stagedIncomingMigration: true }))
-      : hosts,
-    authority,
-  );
+  const arrivals = createArrivalStorage(db, authority, registryFixture.offer);
   const ownership = createOperationOwnershipStore(db);
   const claim = await ownership.acquire({
     resource: `arrival:${did}`,
@@ -143,6 +160,8 @@ async function fixture({ stagedHost = false } = {}) {
       handle: "dest.entryway.test",
       pdsId: "pds1",
       endpoint,
+      pdsRevision: registryFixture.revision,
+      stagedIncomingMigration: stagedHost,
       ...preparationAuthority,
       codeHash: hash("a"),
       codeLifetimeMs: day,
@@ -176,6 +195,7 @@ async function fixture({ stagedHost = false } = {}) {
     operationDid = did,
     key = reservedKey.did(),
   ) => {
+    await registryFixture.authorizeArrival(claim);
     const intent = await arrivals.recordAllocationIntent(claim, version, {
       operationId,
       did: operationDid,
@@ -214,6 +234,7 @@ async function fixture({ stagedHost = false } = {}) {
   return {
     db,
     accounts,
+    registryFixture,
     arrivals,
     authority,
     claim,
@@ -416,12 +437,17 @@ const blindArrivalReads = (db) =>
   });
 
 test("an incoming transfer claim blocks a competing arrival before its DID index", async () => {
-  const { db, authority, claim, prepare, prepareUnclaimed } = await fixture();
+  const { db, authority, claim, prepare, prepareUnclaimed, registryFixture } =
+    await fixture();
   try {
     await verifiedUser(db, "user-b", "second@example.test");
     const competing = await prepareUnclaimed(secondUser);
     await prepare();
-    const blind = createArrivalStorage(blindArrivalReads(db), hosts, authority);
+    const blind = createArrivalStorage(
+      blindArrivalReads(db),
+      authority,
+      registryFixture.offer,
+    );
     const before = await claimSnapshot(db);
     await assert.rejects(
       blind.claimArrival(claim, competing.version, {
@@ -441,8 +467,15 @@ for (const [index, code] of [
   ["handle", "HandleNotAvailable"],
 ])
   test(`a ${index} unique violation at claim maps to ${code}`, async () => {
-    const { db, authority, claim, ownership, prepare, prepareUnclaimed } =
-      await fixture();
+    const {
+      db,
+      authority,
+      claim,
+      ownership,
+      prepare,
+      prepareUnclaimed,
+      registryFixture,
+    } = await fixture();
     try {
       await verifiedUser(db, "user-b", "second@example.test");
       const racing =
@@ -475,8 +508,8 @@ for (const [index, code] of [
             });
       const blind = createArrivalStorage(
         blindArrivalReads(db),
-        hosts,
         authority,
+        registryFixture.offer,
       );
       const before = await claimSnapshot(db);
       await assert.rejects(
@@ -836,10 +869,10 @@ test("arrival preparation requires the saved verified user, a configured host an
     ])
       await assert.rejects(prepare(unverified), { code: "AccountMismatch" });
     await assert.rejects(prepare({ pdsId: "pds2" }), {
-      code: "InvalidAccount",
+      code: "OperationConflict",
     });
     await assert.rejects(prepare({ endpoint: hosts[1].url }), {
-      code: "InvalidAccount",
+      code: "OperationConflict",
     });
     for (const codeLifetimeMs of [day + 1, 8 * day, 0, -day, 1.5])
       await assert.rejects(prepare({ codeLifetimeMs }), {
@@ -1144,6 +1177,7 @@ test("allocation intent is durable before dispatch and the tuple is immutable", 
       did,
       userId: "user-a",
       pdsId: "pds1",
+      pdsRevision: prepared.pdsRevision,
       provisioned: false,
       deactivationObserved: false,
       bound: false,
@@ -2291,7 +2325,8 @@ test(
     const second = await openDatabase(configuration);
     try {
       assert.notEqual(first, second);
-      const accounts = createAccountStorage(first, hosts);
+      const registryFixture = await createArrivalStorageFixture(first, hosts);
+      const { accounts, storage } = registryFixture;
       const authority = {
         readAccount: (value) => accounts.getByDid(value),
         readBinding: (value) => accounts.getVerifiedBinding(value),
@@ -2308,7 +2343,7 @@ test(
         activatePlacedAccount: (subject) =>
           accounts.activatePlacedAccount(subject),
         insertPlacedAccount: (input) =>
-          accounts.insertAccount(
+          storage.insertAccount(
             {
               did: input.did,
               email: input.email,
@@ -2316,14 +2351,24 @@ test(
               handle: input.handle,
               pdsId: input.pdsId,
               pdsUrl: input.pdsUrl,
+              pdsRevision: input.pdsRevision,
               status: "provisioning",
               createdAt: new Date().toISOString(),
             },
             input.userId,
           ),
       };
-      const initial = createArrivalStorage(first, hosts, authority);
-      const contender = createArrivalStorage(second, hosts, authority);
+      const initial = createArrivalStorage(
+        first,
+        authority,
+        registryFixture.offer,
+      );
+      const contender = createArrivalStorage(
+        second,
+        authority,
+        (hostId, revision) =>
+          registryFixture.seeded.placement(second).offer(hostId, revision),
+      );
       await verifiedUser(first, "user-a", "dest@example.test");
       const prepared = await initial.createArrival({
         operationId: "op-1",
@@ -2333,6 +2378,8 @@ test(
         handle: "dest.entryway.test",
         pdsId: "pds1",
         endpoint,
+        pdsRevision: registryFixture.revision,
+        stagedIncomingMigration: false,
         ...preparationAuthority,
         codeHash: hash("a"),
         codeLifetimeMs: day,
@@ -2419,7 +2466,11 @@ test(
     const gate = { open: false, resume: () => {} };
     try {
       assert.notEqual(dispatcher, canceler);
-      const accounts = createAccountStorage(dispatcher, hosts);
+      const registryFixture = await createArrivalStorageFixture(
+        dispatcher,
+        hosts,
+      );
+      const { accounts, storage } = registryFixture;
       const authority = {
         readAccount: (value) => accounts.getByDid(value),
         readBinding: (value) => accounts.getVerifiedBinding(value),
@@ -2436,7 +2487,7 @@ test(
         activatePlacedAccount: (subject) =>
           accounts.activatePlacedAccount(subject),
         insertPlacedAccount: (input) =>
-          accounts.insertAccount(
+          storage.insertAccount(
             {
               did: input.did,
               email: input.email,
@@ -2444,14 +2495,24 @@ test(
               handle: input.handle,
               pdsId: input.pdsId,
               pdsUrl: input.pdsUrl,
+              pdsRevision: input.pdsRevision,
               status: "provisioning",
               createdAt: new Date().toISOString(),
             },
             input.userId,
           ),
       };
-      const dispatching = createArrivalStorage(dispatcher, hosts, authority);
-      const canceling = createArrivalStorage(canceler, hosts, authority);
+      const dispatching = createArrivalStorage(
+        dispatcher,
+        authority,
+        registryFixture.offer,
+      );
+      const canceling = createArrivalStorage(
+        canceler,
+        authority,
+        (hostId, revision) =>
+          registryFixture.seeded.placement(canceler).offer(hostId, revision),
+      );
       await verifiedUser(dispatcher, "user-a", "dest@example.test");
       const prepared = await dispatching.createArrival({
         operationId: "op-1",
@@ -2461,6 +2522,8 @@ test(
         handle: "dest.entryway.test",
         pdsId: "pds1",
         endpoint,
+        pdsRevision: registryFixture.revision,
+        stagedIncomingMigration: false,
         ...preparationAuthority,
         codeHash: hash("a"),
         codeLifetimeMs: day,
@@ -2547,7 +2610,8 @@ test(
 );
 
 test("access projection prefers the active arrival and breaks identical milliseconds by operation id", async () => {
-  const { db, arrivals, claim, prepare, allocate, bind } = await fixture();
+  const { db, registryFixture, arrivals, claim, prepare, allocate, bind } =
+    await fixture();
   try {
     const prepared = await prepare();
     const version = await allocate(prepared.version);
@@ -2574,13 +2638,14 @@ test("access projection prefers the active arrival and breaks identical millisec
     for (const operationId of ["op-0", "op-2"]) {
       await query(
         db,
-        "INSERT INTO arrivals (operation_id, did, claim_operation_id, did_root, active, user_id, email, handle, pds_id, endpoint, source_plc_head, source_predecessor, source_facts, approved_rotation_keys, version, generation, created_at, updated_at, cancelled_at) VALUES (?, ?, 'earlier-claim', NULL, 0, ?, ?, ?, 'pds1', ?, ?, '{}', '{}', '[]', 1, 1, ?, ?, ?)",
+        "INSERT INTO arrivals (operation_id, did, claim_operation_id, did_root, active, user_id, email, handle, pds_id, pds_revision, endpoint, source_plc_head, source_predecessor, source_facts, approved_rotation_keys, version, generation, created_at, updated_at, cancelled_at) VALUES (?, ?, 'earlier-claim', NULL, 0, ?, ?, ?, 'pds1', ?, ?, ?, '{}', '{}', '[]', 1, 1, ?, ?, ?)",
         [
           operationId,
           did,
           "user-a",
           `${operationId}@example.test`,
           `${operationId}.entryway.test`,
+          registryFixture.revision,
           endpoint,
           head("a"),
           sameMillisecond,
@@ -3931,8 +3996,16 @@ for (const action of [
             ownershipState,
           )
         ) {
-          if (ownershipState === "additional-binding")
+          if (ownershipState === "additional-binding") {
+            // Deliberately end the original coordinator before testing an
+            // unrelated operation's alias. The fixture key marker is acknowledged.
+            await ownership.checkpoint(claim, {
+              phase: "fixture-ended",
+              expected: null,
+              pending: false,
+            });
             await ownership.release(claim);
+          }
           owner = await ownership.acquire({
             resource: `arrival:${otherDid}`,
             kind: "public-arrival",
@@ -4210,5 +4283,25 @@ test("completed generic receipt association never clears allocation uncertainty"
     });
   } finally {
     await f.db.close();
+  }
+});
+
+test("arrival storage fixture ordinary writes require admitted registry placement", async () => {
+  const { db, accounts, registryFixture } = await fixture();
+  try {
+    await assert.rejects(
+      registryFixture.storage.insertAccount({
+        ...ordinaryAccount,
+        pdsRevision: registryFixture.revision,
+      }),
+      { code: "InvalidAccount" },
+    );
+    assert.equal(await accounts.getByDid(ordinaryAccount.did), null);
+    await accounts.insertAccount(ordinaryAccount);
+    const saved = await accounts.getByDid(ordinaryAccount.did);
+    assert.equal(saved.pdsRevision, registryFixture.revision);
+    assert.equal(saved.pdsUrl, hosts[0].url);
+  } finally {
+    await db.close();
   }
 });

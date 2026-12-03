@@ -4,14 +4,28 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 : "${SANDBOX_CHECKOUT:?}" "${SANDBOX_PROJECT:?}"
 source "$root/tests/support/rootless-docker.sh"
 mode=${1:-bootstrap}
-[[ "$mode" == bootstrap || "$mode" == qualification || "$mode" == operator ]] || exit 2
+[[ "$mode" == bootstrap || "$mode" == stock-check || "$mode" == operator ]] || exit 2
 export REGISTRY_BOOTSTRAP_DATABASE="registry_bootstrap_$(date +%s)_$$"
 base=(-f "$SANDBOX_CHECKOUT/compose.yaml" -f "$root/tests/atmosphere/stacks/incoming-source-mail.yaml")
 registry=(-f "$root/tests/atmosphere/stacks/registry-bootstrap.yaml")
 compose() { docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" "${base[@]}" "${registry[@]}" "$@"; }
 stale_compose() { docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" "${base[@]}" "${registry[@]}" -f "$root/tests/atmosphere/stacks/registry-stale.yaml" "$@"; }
+main_keyring_digest=
+# SHA-256 of the main authority's keyring, computed in the configure container
+# and never printed; the bootstrap fixture must not replace that file.
+main_keyring_hash() {
+  compose run --rm --no-deps --entrypoint sha256sum configure /config/registry-keyring.json | cut -d' ' -f1
+}
 restore() {
   result=$?
+  if [[ -n "$main_keyring_digest" ]]; then
+    if [[ "$(main_keyring_hash)" == "$main_keyring_digest" ]]; then
+      echo 'main-keyring=unchanged'
+    else
+      echo 'main-keyring=changed'
+      result=1
+    fi
+  fi
   compose stop bootstrap-a bootstrap-b bootstrap-router || result=1
   docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" "${base[@]}" up -d --no-deps --wait entryway-ingress pds1 || result=1
   exit "$result"
@@ -24,12 +38,13 @@ gateway=$(node --input-type=module -e 'import {readFileSync} from "node:fs"; con
 compose up -d --wait entryway-postgres
 compose build test
 # Verify the fixture boundary and callers inside the candidate image before use.
-fixture_files=(tests/atmosphere/registry-http.mjs tests/atmosphere/registry-bootstrap.mjs tests/atmosphere/registry-operator.mjs tests/atmosphere/registry-qualification.mjs tests/atmosphere/registry-serving.mjs tests/atmosphere/registry-serving-browser.mjs tests/atmosphere/registry-stale.mjs)
+fixture_files=(tests/atmosphere/registry-http.mjs tests/atmosphere/registry-bootstrap.mjs tests/atmosphere/registry-operator.mjs tests/atmosphere/registry-stock-check.mjs tests/atmosphere/registry-serving.mjs tests/atmosphere/registry-serving-browser.mjs tests/atmosphere/registry-stale.mjs)
 expected=$(cd "$root" && sha256sum "${fixture_files[@]}")
 actual=$(docker --context "$DOCKER_CONTEXT" run --rm --entrypoint sha256sum "$SANDBOX_PROJECT:local" "${fixture_files[@]}")
 [[ "$actual" == "$expected" ]] || { echo 'Candidate fixture image mismatch' >&2; exit 1; }
 echo 'candidate-fixture-image=verified'
 compose run --rm --no-deps configure
+main_keyring_digest=$(main_keyring_hash)
 compose exec -T entryway-postgres createdb -U authority_owner "$REGISTRY_BOOTSTRAP_DATABASE"
 compose run --rm --no-deps --entrypoint node -e "REGISTRY_TEST_GATEWAY_IP=$gateway" configure tests/support/prepare-registry-bootstrap.mjs
 compose up -d --no-deps --wait bootstrap-a bootstrap-b pds1 pds2
@@ -37,9 +52,8 @@ compose exec -T pds1 node tests/support/check-pds-config.mjs
 compose up -d --no-deps bootstrap-router
 compose up -d --no-deps --wait entryway-ingress
 compose run --rm --no-deps test node tests/atmosphere/pds-health-network.mjs
-compose run --rm --no-deps test node tests/atmosphere/controller-mtls.mjs
-if [[ "$mode" == qualification ]]; then
-  compose run --rm --no-deps -e SERVICE_CONFIG_PATH=/config/bootstrap.json -e "REGISTRY_TEST_ENTRYWAY_ORIGIN=$registry_origin" test node tests/atmosphere/registry-qualification.mjs
+if [[ "$mode" == stock-check ]]; then
+  compose run --rm --no-deps -e SERVICE_CONFIG_PATH=/config/bootstrap.json -e "REGISTRY_TEST_ENTRYWAY_ORIGIN=$registry_origin" test node tests/atmosphere/registry-stock-check.mjs
   exit 0
 fi
 compose run --rm --no-deps test node tests/atmosphere/registry-bootstrap-startup.mjs

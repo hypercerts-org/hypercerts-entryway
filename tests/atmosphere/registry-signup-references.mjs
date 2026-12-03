@@ -7,8 +7,8 @@ const configuration = {
   backend: "postgresql",
   url: process.env.REGISTRY_TEST_DATABASE_URL,
 };
-const first = await openDatabase(configuration, "registry-bootstrap");
-const second = await openDatabase(configuration, "registry-bootstrap");
+const first = await openDatabase(configuration);
+const second = await openDatabase(configuration);
 const candidate = "pds-second";
 try {
   await first.transact(() => assertNoPdsHostReferences(first, candidate));
@@ -24,7 +24,7 @@ try {
           assertNoPdsHostReferences(first, candidate),
           /PdsEnrollmentReferencesUnmapped|PdsEnrollmentReferencesExist/,
         );
-        throw Error("rollback-test");
+        throw new Error("rollback-test");
       }),
       /rollback-test/,
     );

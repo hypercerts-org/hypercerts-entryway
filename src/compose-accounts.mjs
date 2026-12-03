@@ -1,4 +1,6 @@
+import { placementClaimVerifier } from "./database/drizzle/pds-placement.js";
 import { snapshotPdsRegistryVerifier } from "./pds/registry-targets.mjs";
+import { registryPdsFetch } from "./pds/registry-transport.mjs";
 import { createOperationOwnership } from "./accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "./database/drizzle/operation-ownership.js";
 import { genesisRotationKeys } from "./plc/policy.js";
@@ -23,6 +25,7 @@ export async function createAccounts({
   workerId,
   placement,
   registryVerifier,
+  registryTransport = registryPdsFetch,
   ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),
     workerId,
@@ -48,19 +51,7 @@ export async function createAccounts({
   const plcClient = new CustodyPlcClient(config.plcUrl);
   const storage = createAccountStorage(
     db,
-    config.pds,
-    placement &&
-      (async (row) => {
-        const claim = ownership.currentClaim;
-        if (!claim) return false;
-        const saved = await placement.read(claim);
-        return Boolean(
-          saved &&
-          saved.state === "dispatched" &&
-          saved.host_id === row.pdsId &&
-          saved.public_target === row.pdsUrl,
-        );
-      }),
+    placementClaimVerifier(placement, ownership),
   );
   const custody = createCustodyInventoryStorage(db);
   const shared = createAccountPrimitives({
@@ -70,6 +61,7 @@ export async function createAccounts({
     ownership,
     placement,
     registryVerifier,
+    registryTransport,
   });
   const observeCustody = async (did) => {
     const observation = await readCustodyObservation(
@@ -92,6 +84,7 @@ export async function createAccounts({
     custody,
     placement,
     registryVerifier,
+    registryTransport,
     ...shared,
   };
   const registration = createRegistration(context);
@@ -111,20 +104,18 @@ export async function createAccounts({
     ...operations,
     placement,
     registryVerifier,
-    associatedPds: () =>
-      placement ? placement.associatedResources() : Promise.resolve(config.pds),
+    associatedPds: () => placement.associatedResources(),
     resourceFor: async (row) => {
-      if (!placement) return config.pds.find((pds) => pds.id === row.pdsId);
       if (!Number.isSafeInteger(row.pdsRevision) || row.pdsRevision < 1)
         return undefined;
-      const resource = await placement.resolveLiveAssociated(
+      // A settled account follows its host's active revision.
+      const resource = await placement.resolveCurrent(
         row.pdsId,
         row.pdsRevision,
       );
       return resource && resource.url === row.pdsUrl ? resource : undefined;
     },
-    selectRegistrationPds: () =>
-      placement ? placement.select() : Promise.resolve(config.pds[0]?.id),
+    selectRegistrationPds: () => placement.select(),
     plcSigner,
     plcClient,
     observeCustody,

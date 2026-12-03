@@ -73,12 +73,9 @@ const isFatalPostgresError = (error: unknown): boolean => {
   }
   return false;
 };
-export async function openDatabase(
-  configuration: DatabaseConfiguration,
-  mode: "static" | "registry-bootstrap" = "static",
-) {
+export async function openDatabase(configuration: DatabaseConfiguration) {
   if (configuration.backend !== "sqlite" || configuration.path === ":memory:")
-    return connectDatabase(configuration, mode);
+    return connectDatabase(configuration);
   const key = resolve(configuration.path),
     previous = sqliteStartup.get(key) ?? Promise.resolve();
   let release!: () => void;
@@ -88,16 +85,13 @@ export async function openDatabase(
   sqliteStartup.set(key, current);
   await previous;
   try {
-    return await connectDatabase(configuration, mode);
+    return await connectDatabase(configuration);
   } finally {
     release();
     if (sqliteStartup.get(key) === current) sqliteStartup.delete(key);
   }
 }
-async function connectDatabase(
-  configuration: DatabaseConfiguration,
-  mode: "static" | "registry-bootstrap",
-) {
+async function connectDatabase(configuration: DatabaseConfiguration) {
   const backend = configuration.backend;
   const context = new AsyncLocalStorage<Context>();
   const operationFence = new AsyncLocalStorage<OperationClaim>();
@@ -110,7 +104,7 @@ async function connectDatabase(
   let bootstrapProbeFlight: Promise<boolean> | undefined;
   const probeSql = (bootstrap: boolean) =>
     bootstrap
-      ? "SELECT version,identity FROM schema_identity WHERE (SELECT count(*) FROM authority_mode) = 1 AND EXISTS (SELECT 1 FROM authority_mode WHERE id = 1 AND mode = 'registry-bootstrap') AND (SELECT count(*) FROM authority_phase) = 1 AND EXISTS (SELECT 1 FROM authority_phase WHERE id = 1 AND phase = 'bootstrap' AND generation = 1)"
+      ? "SELECT version,identity FROM schema_identity WHERE (SELECT count(*) FROM authority_phase) = 1 AND EXISTS (SELECT 1 FROM authority_phase WHERE id = 1 AND phase = 'bootstrap' AND generation = 1)"
       : "SELECT version,identity FROM schema_identity";
   let runConnection: <T>(
     operation: (current: Context) => Promise<T>,
@@ -333,7 +327,12 @@ async function connectDatabase(
     connected(async (current) => {
       const nested = current.transaction;
       const savepoint = `authority_${++current.savepoint}`;
-      let begin = backend === "sqlite" ? "BEGIN IMMEDIATE" : "BEGIN";
+      // The advisory-lock waiter must see the preceding commit even when the
+      // connection's configured default isolation is REPEATABLE READ.
+      let begin =
+        backend === "sqlite"
+          ? "BEGIN IMMEDIATE"
+          : "BEGIN ISOLATION LEVEL READ COMMITTED";
       if (nested) begin = `SAVEPOINT ${savepoint}`;
       await current.execute(sql.raw(begin), "run");
       current.transaction = true;
@@ -551,37 +550,21 @@ async function connectDatabase(
             500,
             "Database schema does not match this application",
           );
-        const modes = (
-          await executor.execute(sql`SELECT id,mode FROM authority_mode`)
-        ).rows as { id: number; mode: string }[];
-        if (modes.length !== 1 || modes[0]?.id !== 1 || modes[0].mode !== mode)
-          throw new DomainError(
-            "SchemaConflict",
-            500,
-            "Database authority mode does not match this application",
-          );
         const phases = (
           await executor.execute(
             sql`SELECT id,phase,generation FROM authority_phase`,
           )
         ).rows as { id: number; phase: string; generation: number }[];
         if (
-          mode === "registry-bootstrap" &&
-          (phases.length !== 1 ||
-            phases[0]?.id !== 1 ||
-            !(
-              (phases[0].phase === "bootstrap" &&
-                Number(phases[0].generation) === 1) ||
-              (phases[0].phase === "registry-serving" &&
-                Number(phases[0].generation) === 2)
-            ))
+          phases.length !== 1 ||
+          phases[0]?.id !== 1 ||
+          !(
+            (phases[0].phase === "bootstrap" &&
+              Number(phases[0].generation) === 1) ||
+            (phases[0].phase === "registry-serving" &&
+              Number(phases[0].generation) === 2)
+          )
         )
-          throw new DomainError(
-            "SchemaConflict",
-            500,
-            "Database authority phase is invalid",
-          );
-        if (mode === "static" && phases.length !== 0)
           throw new DomainError(
             "SchemaConflict",
             500,
@@ -595,14 +578,9 @@ async function connectDatabase(
         .filter(Boolean))
         await connected((current) => current.execute(sql.raw(command), "run"));
       await executor.execute(
-        sql`INSERT INTO authority_mode(id,mode) VALUES (1,${mode})`,
+        sql`INSERT INTO authority_phase(id,phase,generation) VALUES (1,'bootstrap',1)`,
         "run",
       );
-      if (mode === "registry-bootstrap")
-        await executor.execute(
-          sql`INSERT INTO authority_phase(id,phase,generation) VALUES (1,'bootstrap',1)`,
-          "run",
-        );
       await connected((current) =>
         current.execute(
           sql`INSERT INTO schema_identity(version,identity) VALUES (1,${identity})`,

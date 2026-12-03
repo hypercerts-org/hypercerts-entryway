@@ -1,4 +1,8 @@
-import { registryRequest, validateRegistryOrigin } from "./registry-http.mjs";
+import {
+  adminAuthorization,
+  registryRequest,
+  validateRegistryOrigin,
+} from "./registry-http.mjs";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -11,7 +15,7 @@ const config = JSON.parse(await readFile("/config/bootstrap.json", "utf8"));
 validateRegistryOrigin(config.issuer);
 const source = JSON.parse(await readFile("/config/outbound-pds1.json", "utf8"));
 const host = source.pds.find((item) => item.id === "pds1");
-const auth = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+const auth = adminAuthorization(config.adminPassword);
 const hostId = "pds-serving";
 const hostPath = `/admin/pds-registry/hosts/${hostId}`;
 const request = async (node, path, body, authorization = auth) => {
@@ -126,7 +130,7 @@ try {
           "bootstrap-a",
           "/admin/pds-registry/activate",
           input,
-          `Basic ${Buffer.from(`admin:${inbound}`).toString("base64")}`,
+          adminAuthorization(inbound),
         )
       ).status,
       401,

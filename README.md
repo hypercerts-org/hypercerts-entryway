@@ -18,8 +18,8 @@ coordinates account/PDS orchestration, verified recovery, mail and authenticatio
 [Deployment lifecycle](docs/deployment-profiles.md) supplies bounded readiness and
 draining, with repeatable single-node and replica checks.
 
-Standard-tool migration, moderation coordination, fleet management and complete
-production qualification remain open; see [implementation limits](docs/implementation-assessment.md).
+Standard-tool migration, moderation coordination, reference reconciliation
+(TECH-689) and complete production qualification remain open; see [implementation limits](docs/implementation-assessment.md).
 Google/GitHub OIDC is roadmap work excluded from initial delivery.
 
 ## Start the sandbox

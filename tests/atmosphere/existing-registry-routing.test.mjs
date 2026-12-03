@@ -12,6 +12,7 @@ import { createPdsPlacement } from "../../dist/src/database/drizzle/pds-placemen
 import { createPlcOperations } from "../../dist/src/plc/operations.js";
 import { createPdsOutboundCheckStore } from "../../dist/src/database/drizzle/pds-registry-checks.js";
 import { pdsVerifierPolicy } from "../../dist/src/pds/registry-targets.mjs";
+import { registryPdsFetch } from "../../dist/src/pds/registry-transport.mjs";
 import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
 
 test("saved account routes to its historical registry revision after drain and restart", async (t) => {
@@ -70,11 +71,11 @@ test("saved account routes to its historical registry revision after drain and r
     ca: readFileSync(cert),
   };
   let registry;
-  const f = await fixture(t, "modern", "", "", undefined, {
-    registry: true,
+  const f = await fixture(t, "modern", "", "", {
     targetEndpoint: `${origin}/`,
     registryVerifier: verifier,
     registryPolicy: (revision) => pdsVerifierPolicy(revision, verifier),
+    registryTransport: registryPdsFetch,
     onRegistry(value) {
       registry = value;
     },
@@ -103,7 +104,7 @@ test("saved account routes to its historical registry revision after drain and r
   };
   const shared = createAccountPrimitives({
     db: f.db,
-    config: { ...f.config, pds: [] },
+    config: f.config,
     storage: { getByDid: async () => row },
     ownership,
     placement,
@@ -121,7 +122,7 @@ test("saved account routes to its historical registry revision after drain and r
   };
   const protocol = await createPdsAccountClient({ config: f.config, accounts });
   assert.equal((await shared.pdsFor(row)).revision, 1);
-  const oauth = createOAuthStores(f.db, accounts, { ...f.config, pds: [] });
+  const oauth = createOAuthStores(f.db, accounts, f.config);
   assert.equal(
     (await oauth.getAccount(row.did)).account.pds,
     "did:web:destination.example.test",
@@ -133,9 +134,6 @@ test("saved account routes to its historical registry revision after drain and r
   const plc = createPlcOperations({
     db: f.db,
     accounts,
-    choosePds: () => {
-      throw new Error("Unexpected placement selection");
-    },
   });
   assert.deepEqual(await plc.reserveSigningKey({ did: row.did }), {
     signingKey: "did:key:z123456789",
@@ -166,7 +164,7 @@ test("saved account routes to its historical registry revision after drain and r
   );
   const nodeB = createAccountPrimitives({
     db: f.db,
-    config: { ...f.config, pds: [] },
+    config: f.config,
     storage: { getByDid: async () => row },
     ownership,
     placement: nodeBPlacement,

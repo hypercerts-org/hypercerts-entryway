@@ -22,20 +22,13 @@ import {
   removeFailureTrigger,
   hasFailure,
 } from "../support/database-fixture.mjs";
-async function fixture(
-  t,
-  mode = "registry-bootstrap",
-  policyFor = () => "policy",
-) {
+async function fixture(t, policyFor = () => "policy") {
   const directory = mkdtempSync(join(tmpdir(), "entryway-lifecycle-"));
   const configuration = await testDatabaseConfiguration(
     join(directory, "authority.sqlite"),
   );
-  const db = await openDatabase(configuration, mode),
-    peer =
-      db.backend === "postgresql"
-        ? await openDatabase(configuration, mode)
-        : db;
+  const db = await openDatabase(configuration),
+    peer = db.backend === "postgresql" ? await openDatabase(configuration) : db;
   t.after(async () => {
     if (peer !== db) await peer.close();
     await db.close();
@@ -83,6 +76,11 @@ async function fixture(
     second: node(peer),
   };
 }
+/** Account writers here are not under test: admit a row only for a host the
+ * registry actually holds, as the placement claim verifier would for an
+ * operation that reserved it. */
+const registryHostAdmission = (node) => async (row) =>
+  Boolean(await node.registry.readHost(row.pdsId));
 async function onboard(
   node,
   id,
@@ -151,11 +149,7 @@ test("reauthorization restores the pinned revision only for the current verified
     await import("../../dist/src/database/drizzle/pds-placement.js");
   let fingerprint = "original-policy";
   const policyFor = () => fingerprint;
-  const { db, first, second, trust } = await fixture(
-    t,
-    "registry-bootstrap",
-    policyFor,
-  );
+  const { db, first, second, trust } = await fixture(t, policyFor);
   await onboard(first, "host");
   await sample(first, "host", true);
   await sample(first, "host", true);
@@ -283,6 +277,128 @@ test("reauthorization restores the pinned revision only for the current verified
   );
 });
 
+const okObservation = {
+  publicDidOk: true,
+  internalDidOk: true,
+  publicMetadataOk: true,
+  internalMetadataOk: true,
+  adminAttempted: true,
+  adminOk: true,
+  reason: "ok",
+};
+test("a host with a pending candidate keeps serving its active revision", async (t) => {
+  const { db, first } = await fixture(t);
+  await onboard(first, "host");
+  await sample(first, "host", true);
+  await sample(first, "host", true);
+  await first.lifecycle.transition("host", "enable", 1, 0, "enable");
+  const row = eq(db.tables.pds_hosts.id, "host");
+  await db.update("pds_hosts", { revision: 2, staged_revision: 2 }, row);
+  // Candidate pending: revision 2, staged 2, active 1.
+  assert.equal((await first.lifecycle.candidates("host"))[0].hostId, "host");
+  await sample(first, "host", true);
+  assert.equal((await first.registry.readHost("host")).revision, 2);
+  const drained = await first.lifecycle.transition(
+    "host",
+    "drain",
+    1,
+    1,
+    "candidate-drain",
+  );
+  assert.equal(drained.lifecycle, "draining");
+  const enabled = await first.lifecycle.transition(
+    "host",
+    "enable",
+    1,
+    2,
+    "candidate-enable",
+  );
+  assert.equal(enabled.lifecycle, "enabled");
+  assert.equal(enabled.lifecycleVersion, 3);
+  for (const version of [1, 2])
+    await assert.rejects(
+      first.checks.transitionPolicy("host", version, 1, "policy"),
+      /PdsHostRevisionConflict/,
+    );
+});
+test("a withdrawn candidate leaves the host enrollable and serving", async (t) => {
+  let fingerprint = "policy";
+  const { db, first } = await fixture(t, () => fingerprint);
+  await onboard(first, "host");
+  await sample(first, "host", true);
+  await sample(first, "host", true);
+  await first.lifecycle.transition("host", "enable", 1, 0, "enable");
+  // Withdrawn shape: revision 2, staged 1, active 1.
+  await db.update(
+    "pds_hosts",
+    { revision: 2 },
+    eq(db.tables.pds_hosts.id, "host"),
+  );
+  const { attemptId } = await first.checks.begin("host", 1);
+  const receipt = await first.checks.complete(
+    "host",
+    1,
+    attemptId,
+    okObservation,
+  );
+  assert.equal((await first.checks.status("host")).last.receiptId, attemptId);
+  assert.equal(receipt.revision, 1);
+  fingerprint = "replacement-policy";
+  const policy = await first.checks.transitionPolicy("host", 1, 1, fingerprint);
+  assert.deepEqual(policy, { revision: 1, generation: 2, fingerprint });
+  const drained = await first.lifecycle.transition(
+    "host",
+    "drain",
+    1,
+    1,
+    "withdrawn-drain",
+  );
+  assert.equal(drained.lifecycle, "draining");
+});
+test("lifecycle commands refuse malformed requests and commands the state does not allow", async (t) => {
+  const { first } = await fixture(t);
+  await onboard(first, "host");
+  const transition = (...args) => first.lifecycle.transition(...args);
+  const key = "k".repeat(129);
+  for (const args of [
+    ["host", "restart", 1, 0, "bad-command"],
+    ["", "enable", 1, 0, "no-host"],
+    ["host", "enable", 1, 0, ""],
+    ["host", "enable", 1, 0, key],
+    ["host", "enable", 0, 0, "bad-revision"],
+    ["host", "enable", 1.5, 0, "bad-revision"],
+    ["host", "enable", 1, -1, "bad-version"],
+    ["host", "enable", 1, Number.MAX_SAFE_INTEGER, "bad-version"],
+  ])
+    await assert.rejects(transition(...args), /InvalidPdsLifecycleRequest/);
+  await assert.rejects(transition("host", "drain", 1, 0, "early-drain"), {
+    message: "PdsLifecycleConflict",
+  });
+  await assert.rejects(transition("host", "enable", 2, 0, "stale"), {
+    message: "PdsLifecycleConflict",
+  });
+  await assert.rejects(transition("missing", "enable", 1, 0, "unknown"), {
+    message: "PdsLifecycleConflict",
+  });
+  await sample(first, "host", true);
+  await sample(first, "host", true);
+  await transition("host", "enable", 1, 0, "enable");
+  await assert.rejects(transition("host", "enable", 1, 1, "again"), {
+    message: "PdsLifecycleIneligible",
+  });
+  await assert.rejects(transition("host", "retire", 1, 1, "early-retire"), {
+    message: "PdsLifecycleConflict",
+  });
+  await transition("host", "drain", 1, 1, "drain");
+  // A replayed command key returns the saved result; another request conflicts.
+  assert.equal(
+    (await transition("host", "drain", 1, 1, "drain")).lifecycle,
+    "draining",
+  );
+  await assert.rejects(transition("host", "retire", 1, 1, "drain"), {
+    message: "PdsLifecycleConflict",
+  });
+});
 test("enable, grace, drain and guarded retirement retain audited CAS semantics", async (t) => {
   const { db, first } = await fixture(t);
   await onboard(first, "host");
@@ -424,7 +540,7 @@ test("deterministic selection respects target, trust and independent lifecycle C
   );
   assert.equal(drained.lifecycle, "draining");
 });
-test("audit insertion failure rolls back transition and static mode refuses commands", async (t) => {
+test("audit insertion failure rolls back transition", async (t) => {
   const { db, first } = await fixture(t);
   await onboard(first, "host");
   await sample(first, "host", true);
@@ -449,15 +565,6 @@ test("audit insertion failure rolls back transition and static mode refuses comm
     (await first.lifecycle.transition("host", "enable", 1, 0, "enable"))
       .lifecycle,
     "enabled",
-  );
-  const staticFixture = await fixture(t, "static");
-  await assert.rejects(
-    staticFixture.first.lifecycle.candidates(),
-    /PdsLifecycleModeConflict/,
-  );
-  await assert.rejects(
-    staticFixture.first.lifecycle.transition("host", "enable", 1, 0, "key"),
-    /PdsLifecycleModeConflict/,
   );
 });
 
@@ -575,6 +682,88 @@ test("placement reserves once and commits refusal before dispatch when host drai
   assert.equal(
     (await db.read("authority_operations"))[0].phase,
     "placement-refused",
+  );
+});
+
+test("every node refuses a host whose health row is stale", async (t) => {
+  const { createPdsPlacement } =
+    await import("../../dist/src/database/drizzle/pds-placement.js");
+  const { createOperationOwnershipStore } =
+    await import("../../dist/src/database/drizzle/operation-ownership.js");
+  const { db, peer, trust, first } = await fixture(t);
+  for (const [order, id] of [
+    [1, "alpha"],
+    [2, "beta"],
+  ]) {
+    await onboard(first, id, order);
+    await sample(first, id, true);
+    await sample(first, id, true);
+    await first.lifecycle.transition(id, "enable", 1, 0, `enable-${id}`);
+  }
+  const nodes = [db, peer].map((connection) =>
+    createPdsPlacement(
+      connection,
+      () => trust,
+      () => "policy",
+    ),
+  );
+  const [placement, otherPlacement] = nodes;
+  const ownership = createOperationOwnershipStore(db);
+  const claim = await ownership.acquire({
+    resource: "stale-health",
+    kind: "registration",
+    requestDigest: "a".repeat(64),
+    workerId: "worker",
+    leaseMs: 60000,
+  });
+  const fresh = await ownership.acquire({
+    resource: "stale-health-fresh",
+    kind: "registration",
+    requestDigest: "a".repeat(64),
+    workerId: "worker",
+    leaseMs: 60000,
+  });
+  const reservation = await placement.reserve(
+    claim,
+    "registration",
+    "d".repeat(64),
+    ["reserve-key"],
+    "alpha",
+  );
+  assert.equal(reservation.host_id, "alpha");
+  assert.equal(await placement.select(), "alpha");
+  await db.update(
+    "pds_host_health",
+    { observed_at: (await db.databaseTime()) - 45_000 },
+    eq(db.tables.pds_host_health.host_id, "alpha"),
+  );
+  for (const node of nodes) {
+    assert.equal(await node.select(), "beta");
+    assert.deepEqual(
+      (await node.choices()).map((choice) => choice.id),
+      ["beta"],
+    );
+    await assert.rejects(
+      node.reserve(
+        fresh,
+        "registration",
+        "e".repeat(64),
+        ["other-key"],
+        "alpha",
+      ),
+      /PdsLifecycleIneligible/,
+    );
+    await assert.rejects(node.offer("alpha"), /PdsLifecycleIneligible/);
+    assert.equal((await node.offer("beta")).id, "beta");
+  }
+  assert.deepEqual(
+    await otherPlacement.beginFirstDispatch(claim, reservation.id, {
+      step: "reserve-key",
+      target: reservation.target,
+      method: "reserve",
+      intentDigest: "b".repeat(64),
+    }),
+    { kind: "refused" },
   );
 });
 
@@ -797,11 +986,7 @@ test("registration uses the real placement transaction before any target request
     ca: Buffer.from("fixture"),
   };
   const policyFor = (revision) => pdsVerifierPolicy(revision, verifier);
-  const { db, first, trust } = await fixture(
-    t,
-    "registry-bootstrap",
-    policyFor,
-  );
+  const { db, first, trust } = await fixture(t, policyFor);
   await onboard(first, "host");
   await sample(first, "host", true);
   await sample(first, "host", true);
@@ -898,11 +1083,7 @@ test("registration uses real registry reservation and pinned host for both targe
     ca: Buffer.from("fixture"),
   };
   const policyFor = (revision) => pdsVerifierPolicy(revision, verifier);
-  const { db, first, second, trust } = await fixture(
-    t,
-    "registry-bootstrap",
-    policyFor,
-  );
+  const { db, first, second, trust } = await fixture(t, policyFor);
   await onboard(first, "host");
   await sample(first, "host", true);
   await sample(first, "host", true);
@@ -915,7 +1096,6 @@ test("registration uses real registry reservation and pinned host for both targe
     plcRotationKeyHex: Buffer.from(await signer.export()).toString("hex"),
     plcUrl: "https://plc.example",
     handleDomains: [".example"],
-    pds: [],
   };
   const placement = createPdsPlacement(db, () => trust, policyFor);
   const calls = [];
@@ -1002,7 +1182,7 @@ test("registration uses real registry reservation and pinned host for both targe
           assertNoPdsHostReferences(db, "second"),
           /PdsEnrollmentReferencesUnmapped/,
         );
-        throw Error("rollback-account-corruption");
+        throw new Error("rollback-account-corruption");
       }),
       /rollback-account-corruption/,
     );
@@ -1014,7 +1194,7 @@ test("registration uses real registry reservation and pinned host for both targe
         assertNoPdsHostReferences(db, "second"),
         /PdsEnrollmentReferencesUnmapped/,
       );
-      throw Error("rollback-missing-reference");
+      throw new Error("rollback-missing-reference");
     }),
     /rollback-missing-reference/,
   );
@@ -1029,7 +1209,7 @@ test("registration uses real registry reservation and pinned host for both targe
         assertNoPdsHostReferences(db, "second"),
         /PdsEnrollmentReferencesUnmapped/,
       );
-      throw Error("rollback-unknown");
+      throw new Error("rollback-unknown");
     }),
     /rollback-unknown/,
   );
@@ -1043,7 +1223,7 @@ test("registration uses real registry reservation and pinned host for both targe
         assertNoPdsHostReferences(db, "second"),
         /PdsEnrollmentReferencesUnmapped/,
       );
-      throw Error("rollback-corruption");
+      throw new Error("rollback-corruption");
     }),
     /rollback-corruption/,
   );
@@ -1136,7 +1316,6 @@ test("incoming offer pins revision and capability and refuses stale replacement 
   );
   const arrivals = createArrivalStorage(
     db,
-    [],
     { readAccount: async () => null, readBinding: async () => null },
     (host, revision) => placement.offer(host, revision),
   );
@@ -1447,11 +1626,7 @@ test("standalone signing key refuses a drained registry target before dispatch",
     ca: Buffer.from("fixture"),
   };
   const policyFor = (revision) => pdsVerifierPolicy(revision, verifier);
-  const { db, first, trust } = await fixture(
-    t,
-    "registry-bootstrap",
-    policyFor,
-  );
+  const { db, first, trust } = await fixture(t, policyFor);
   await onboard(first, "host");
   await sample(first, "host", true);
   await sample(first, "host", true);
@@ -1463,7 +1638,6 @@ test("standalone signing key refuses a drained registry target before dispatch",
     plcRotationKeyHex: Buffer.from(await signer.export()).toString("hex"),
     plcUrl: "https://plc.example",
     handleDomains: [".example"],
-    pds: [],
   };
   const placement = createPdsPlacement(db, () => trust, policyFor);
   const accounts = await createAccounts({
@@ -1488,9 +1662,6 @@ test("standalone signing key refuses a drained registry target before dispatch",
     db,
     accounts,
     custody: accounts.custody,
-    choosePds: () => {
-      throw new Error("Unexpected static selection");
-    },
   });
   let handler;
   mountPlcXrpc({
@@ -1547,11 +1718,7 @@ test("registration blocks a superseded verifier before the first target request"
     ca: Buffer.from("first CA"),
   };
   const policyFor = (revision) => pdsVerifierPolicy(revision, verifier);
-  const { db, first, trust } = await fixture(
-    t,
-    "registry-bootstrap",
-    policyFor,
-  );
+  const { db, first, trust } = await fixture(t, policyFor);
   await onboard(first, "host");
   await sample(first, "host", true);
   await sample(first, "host", true);
@@ -1563,7 +1730,6 @@ test("registration blocks a superseded verifier before the first target request"
     plcRotationKeyHex: Buffer.from(await signer.export()).toString("hex"),
     plcUrl: "https://plc.example",
     handleDomains: [".example"],
-    pds: [],
   };
   const placement = createPdsPlacement(db, () => trust, policyFor);
   const accounts = await createAccounts({
@@ -1609,11 +1775,7 @@ test("registration retains its allocated key without a creation marker when veri
     ca: Buffer.from("first CA"),
   };
   const policyFor = (revision) => pdsVerifierPolicy(revision, verifier);
-  const { db, first, trust } = await fixture(
-    t,
-    "registry-bootstrap",
-    policyFor,
-  );
+  const { db, first, trust } = await fixture(t, policyFor);
   await onboard(first, "host");
   await sample(first, "host", true);
   await sample(first, "host", true);
@@ -1626,7 +1788,6 @@ test("registration retains its allocated key without a creation marker when veri
     plcRotationKeyHex: Buffer.from(await signer.export()).toString("hex"),
     plcUrl: "https://plc.example",
     handleDomains: [".example"],
-    pds: [],
   };
   const placement = createPdsPlacement(db, () => trust, policyFor);
   const accounts = await createAccounts({
@@ -1689,11 +1850,7 @@ async function standalonePolicyFixture(t) {
     ca: Buffer.from("first CA"),
   };
   const policyFor = (revision) => pdsVerifierPolicy(revision, verifier);
-  const { db, first, trust } = await fixture(
-    t,
-    "registry-bootstrap",
-    policyFor,
-  );
+  const { db, first, trust } = await fixture(t, policyFor);
   await onboard(first, "host");
   await sample(first, "host", true);
   await sample(first, "host", true);
@@ -1705,7 +1862,6 @@ async function standalonePolicyFixture(t) {
     plcRotationKeyHex: Buffer.from(await signer.export()).toString("hex"),
     plcUrl: "https://plc.example",
     handleDomains: [".example"],
-    pds: [],
   };
   const placement = createPdsPlacement(db, () => trust, policyFor);
   const accounts = await createAccounts({
@@ -1718,9 +1874,6 @@ async function standalonePolicyFixture(t) {
     db,
     accounts,
     custody: accounts.custody,
-    choosePds: () => {
-      throw Error("unexpected static host");
-    },
   });
   const transition = async () => {
     verifier.ca = Buffer.from("next CA");
@@ -1741,7 +1894,7 @@ test("unbound key policy refusal at the marker releases unused authority for ret
   let calls = 0;
   t.mock.method(https, "request", () => {
     calls++;
-    throw Error("unexpected network");
+    throw new Error("unexpected network");
   });
   await assert.rejects(operations.reserveSigningKey({}), {
     code: "AccountUnavailable",
@@ -1779,7 +1932,7 @@ test("unbound key policy refusal after marker retains uncertainty and blocks ret
   let calls = 0;
   t.mock.method(https, "request", () => {
     calls++;
-    throw Error("unexpected network");
+    throw new Error("unexpected network");
   });
   await assert.rejects(operations.reserveSigningKey({}), {
     code: "AccountUnavailable",
@@ -1927,7 +2080,6 @@ test("associated resource readers exclude staged hosts and preserve drained hist
       plcRotationKeyHex: Buffer.from(await signer.export()).toString("hex"),
       plcUrl: "https://plc.example",
       handleDomains: [".example"],
-      pds: [],
     },
   });
   const purportedAccount = {
@@ -2096,11 +2248,36 @@ test("fresh serving phase requires intact association and records a single repla
   });
 });
 
-test("serving phase refuses superseded association policy and static authority", async (t) => {
+test("authority phase admits lifecycle transitions only while serving", async (t) => {
+  const { createAuthorityPhase } =
+    await import("../../dist/src/database/drizzle/authority-phase.js");
+  const { db, peer, first, second } = await fixture(t);
+  const phase = createAuthorityPhase(db, first.lifecycle, async () => {});
+  const other = createAuthorityPhase(peer, second.lifecycle, async () => {});
+  await onboard(first, "host");
+  await sample(first, "host", true);
+  await sample(first, "host", true);
+  const command = ["host", "enable", 1, 0, "enable"];
+
+  await assert.rejects(
+    other.transitionPdsLifecycle(...command),
+    /PdsLifecycleModeConflict/,
+  );
+  assert.equal((await first.registry.readHost("host")).lifecycle, "disabled");
+  assert.equal((await db.read("pds_host_lifecycle_events")).length, 0);
+
+  await phase.activate(1, "activate");
+  const enabled = await other.transitionPdsLifecycle(...command);
+  assert.equal(enabled.lifecycle, "enabled");
+  assert.deepEqual(await phase.transitionPdsLifecycle(...command), enabled);
+  assert.equal((await db.read("pds_host_lifecycle_events")).length, 1);
+});
+
+test("serving phase refuses superseded association policy", async (t) => {
   const { createAuthorityPhase } =
     await import("../../dist/src/database/drizzle/authority-phase.js");
   let policy = "policy";
-  const { first, db } = await fixture(t, "registry-bootstrap", () => policy);
+  const { first, db } = await fixture(t, () => policy);
   await onboard(first, "host");
   policy = "other";
   await assert.rejects(
@@ -2111,15 +2288,6 @@ test("serving phase refuses superseded association policy and static authority",
     /AuthorityPhaseEnrollmentRequired/,
   );
   assert.equal((await db.read("authority_phase_events")).length, 0);
-  const staticFixture = await fixture(t, "static");
-  await assert.rejects(
-    createAuthorityPhase(
-      staticFixture.db,
-      staticFixture.first.lifecycle,
-      async () => {},
-    ).activate(1, "static"),
-    /AuthorityPhaseConflict/,
-  );
 });
 
 test("phase audit failure rolls back the serving transition", async (t) => {
@@ -2187,9 +2355,9 @@ test("completed phase and command replay survive a connection restart", async (t
     1,
     "restart",
   );
-  const before = await openDatabase(configuration, "registry-bootstrap");
+  const before = await openDatabase(configuration);
   await before.close();
-  const reopened = await openDatabase(configuration, "registry-bootstrap");
+  const reopened = await openDatabase(configuration);
   try {
     const phase = createAuthorityPhase(
       reopened,
@@ -2242,9 +2410,7 @@ test("unconnected host proof distinguishes a mapped other account and fails clos
   const { db, first } = await fixture(t);
   await onboard(first, "other");
   await onboard(first, "candidate");
-  const storage = createAccountStorage(db, [
-    { id: "other", url: "https://other.example/" },
-  ]);
+  const storage = createAccountStorage(db, registryHostAdmission(first));
   const row = {
     did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
     email: "other@example.test",
@@ -2267,6 +2433,92 @@ test("unconnected host proof distinguishes a mapped other account and fails clos
   );
 });
 
+test("unconnected host proof refuses an account whose host mapping is not decoded", async (t) => {
+  const { assertNoPdsHostReferences } =
+    await import("../../dist/src/database/drizzle/pds-registry-enrollment-guard.js");
+  const { createAccountStorage } =
+    await import("../../dist/src/database/drizzle/account-storage.js");
+  const { db, first } = await fixture(t);
+  await onboard(first, "other");
+  await onboard(first, "candidate");
+  const storage = createAccountStorage(db, registryHostAdmission(first));
+  const row = {
+    did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+    email: "other@example.test",
+    handle: "other.example",
+    pdsId: "other",
+    pdsUrl: "https://other.example/",
+    pdsRevision: 1,
+    status: "active",
+  };
+  await storage.insertAccount(row);
+  const [stored] = await db.read("accounts");
+  const data = JSON.parse(stored.data);
+  const refuses = async (change, pattern) =>
+    assert.rejects(
+      db.transact(async () => {
+        await change();
+        await assert.rejects(
+          assertNoPdsHostReferences(db, "candidate"),
+          pattern,
+        );
+        throw new Error("rollback-decoding");
+      }),
+      /rollback-decoding/,
+    );
+  const unmapped = /PdsEnrollmentReferencesUnmapped/;
+  const setData = (value) => () =>
+    db.update(
+      "accounts",
+      { data: typeof value === "string" ? value : JSON.stringify(value) },
+      eq(db.tables.accounts.did, row.did),
+    );
+  for (const value of [
+    "{",
+    "null",
+    "[]",
+    "7",
+    { ...data, pdsId: "candidate" },
+    { ...data, pdsUrl: 7 },
+    { ...data, pdsRevision: "1" },
+    { ...data, pdsRevision: 0 },
+    { ...data, pdsRevision: 1.5 },
+    { ...data, pdsRevision: 9 },
+  ])
+    await refuses(setData(value), unmapped);
+  // The mapped account stays acceptable once the host is only unassociated.
+  await refuses(
+    () =>
+      db.update(
+        "pds_hosts",
+        { association: "unassociated" },
+        eq(db.tables.pds_hosts.id, "other"),
+      ),
+    unmapped,
+  );
+  // Only the host's own administrative and sign-in codes are decoded mail.
+  const mail = (purpose, kind) => () =>
+    db.insert("mail_outbox", {
+      id: `mail-${purpose}-${kind}`,
+      recipient: "someone@example.test",
+      purpose,
+      message_kind: kind,
+      state: "queued",
+      created_at: 1,
+      expires_at: 2,
+      attempt_count: 0,
+      next_attempt_at: 1,
+    });
+  await refuses(mail("sign-in", "admin"), unmapped);
+  await refuses(mail("pds-health", "otp"), unmapped);
+  await refuses(mail("recovery", "otp"), unmapped);
+  await db.transact(async () => {
+    await mail("sign-in", "otp")();
+    await mail("pds-health", "admin")();
+    await assertNoPdsHostReferences(db, "candidate");
+  });
+});
+
 test("serving authority permits an unrelated mapped account and refuses its host", async (t) => {
   const { createAuthorityPhase } =
     await import("../../dist/src/database/drizzle/authority-phase.js");
@@ -2278,9 +2530,7 @@ test("serving authority permits an unrelated mapped account and refuses its host
     1,
     "activate",
   );
-  const storage = createAccountStorage(db, [
-    { id: "other", url: "https://other.example/" },
-  ]);
+  const storage = createAccountStorage(db, registryHostAdmission(first));
   await storage.insertAccount({
     did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
     email: "other@example.test",
@@ -2316,9 +2566,7 @@ test("retirement observes a concurrently committed account writer under the auth
     1,
     "activate",
   );
-  const storage = createAccountStorage(db, [
-    { id: "host", url: "https://host.example/" },
-  ]);
+  const storage = createAccountStorage(db, registryHostAdmission(first));
   let release, entered;
   const waiting = new Promise((resolve) => {
     release = resolve;
@@ -2372,9 +2620,7 @@ test("host proof refuses staged account revision and a historical internal endpo
     0,
     "stage-only",
   );
-  const storage = createAccountStorage(db, [
-    { id: "staged", url: revision.publicUrl },
-  ]);
+  const storage = createAccountStorage(db, registryHostAdmission(first));
   await storage.insertAccount({
     did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
     email: "other@example.test",

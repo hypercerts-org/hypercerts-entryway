@@ -3,11 +3,11 @@ const sandboxOrigin = "https://entryway.atmosbox.test";
 const routes = [
   [
     "GET",
-    /^\/(?:_health|_readyz|admin\/pds-registry\/(?:status|phase)|admin\/pds-registry\/hosts\/(?:pds-monitor(?:\/policy)?|pds-serving|qualified-[a-f0-9]{16}))$/,
+    /^\/(?:_health|_readyz|admin\/pds-registry\/(?:status|phase)|admin\/pds-registry\/hosts\/(?:pds-monitor(?:\/policy)?|pds-serving|checked-[a-f0-9]{16}))$/,
   ],
   [
     "GET",
-    /^\/(?:|login|xrpc\/com\.atproto\.server\.createAccount|\.well-known\/(?:did\.json|oauth-authorization-server))$/,
+    /^\/(?:login|xrpc\/com\.atproto\.server\.createAccount|\.well-known\/(?:did\.json|oauth-authorization-server))?$/,
   ],
   [
     "POST",
@@ -15,9 +15,15 @@ const routes = [
   ],
   [
     "POST",
-    /^\/admin\/pds-registry\/hosts\/(?:pds-monitor\/(?:check|policy|attest|associate|callback\/revoke)|pds-second\/(?:check|attest|associate|lifecycle)|pds-serving\/(?:check|attest|associate|lifecycle)|qualified-[a-f0-9]{16}\/callback\/revoke)$/,
+    /^\/admin\/pds-registry\/hosts\/(?:pds-monitor\/(?:check|policy|attest|associate|callback\/revoke)|pds-second\/(?:check|attest|associate|lifecycle)|pds-serving\/(?:check|attest|associate|lifecycle)|checked-[a-f0-9]{16}\/callback\/revoke)$/,
   ],
 ];
+
+/** Basic authorization header value for the global administrator. */
+export function adminAuthorization(password) {
+  const credentials = Buffer.from(`admin:${password}`).toString("base64");
+  return `Basic ${credentials}`;
+}
 
 export function validateRegistryOrigin(
   configuredIssuer,

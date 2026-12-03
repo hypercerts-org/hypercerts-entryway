@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   call,
   createSourceAccount,
@@ -63,7 +64,7 @@ test.beforeAll(async ({ browser }) => {
   sdk = await import("../support/helpers/browser-oauth.mjs");
   access = JSON.parse(readFileSync(process.env.INCOMING_ACCESS_PATH, "utf8"));
   assert.equal(access.project, process.env.INCOMING_PROJECT);
-  config = JSON.parse(readFileSync(process.env.SERVICE_CONFIG_PATH, "utf8"));
+  config = await readSandboxConfig();
   // The destination owner's own browser, kept for the whole migration so its
   // verified session can read status, ask for codes and recover credentials.
   owner = await (await browser.newContext()).newPage();
@@ -225,7 +226,7 @@ test("the pending account's console shows only the pending page and refuses its 
   await expect(owner.locator("h1")).toHaveText("Migration in progress");
   await expect(owner.getByText(pendingText)).toBeVisible();
   await expect(
-    owner.getByRole("heading", { name: "Account settings" }),
+    owner.getByRole("heading", { name: "Home", exact: true }),
   ).toHaveCount(0);
   for (const [action, fields] of [
     ["status", { status: "deactivated" }],
@@ -278,9 +279,8 @@ test("observed today: email-code sign-in of a pending account answers 404 Unable
   const shown = await signInByEmail(page, config, destinationEmail);
   expect(shown.status).toBe(404);
   await expect(shown.heading).toHaveText("Unable to continue");
-  await expect(
-    page.getByText("Account not found", { exact: true }),
-  ).toBeVisible();
+  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveText("Error: Account not found");
   await expect(page.getByText(pendingText)).toHaveCount(0);
   expect(await sessionProbe(page, config)).toEqual(noSession);
 });
@@ -290,9 +290,10 @@ test("email-code sign-in of a pending account succeeds and shows the pending not
 }) => {
   const shown = await signInByEmail(page, config, destinationEmail);
   if (shown.status === 404) {
-    await expect(
-      page.getByText("Account not found", { exact: true }),
-    ).toBeVisible();
+    await expect(page.getByRole("alert")).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveText(
+      "Error: Account not found",
+    );
     expect(await sessionProbe(page, config)).toEqual(noSession);
   } else {
     expect(shown.status).toBe(200);
@@ -377,9 +378,10 @@ test("observed today: OAuth authorization of the pending account cannot start by
     // reached: sign-in fails first.
     expect(await authorizeByDid(client)).toBe(404);
     await expect(client.locator("h1")).toHaveText("Unable to continue");
-    await expect(
-      client.getByText("Account not found", { exact: true }),
-    ).toBeVisible();
+    await expect(client.getByRole("alert")).toBeVisible();
+    await expect(client.getByRole("alert")).toHaveText(
+      "Error: Account not found",
+    );
     await noConsent(client);
     expect(await sessionProbe(client, config)).toEqual(noSession);
   });
@@ -392,9 +394,10 @@ test("OAuth sign-in of the pending account succeeds and is refused consent with 
   // guard's page (409). Today this first assertion fails, with 404.
   const status = await authorizeByDid(client);
   if (status === 404) {
-    await expect(
-      client.getByText("Account not found", { exact: true }),
-    ).toBeVisible();
+    await expect(client.getByRole("alert")).toBeVisible();
+    await expect(client.getByRole("alert")).toHaveText(
+      "Error: Account not found",
+    );
     await noConsent(client);
     expect(await sessionProbe(client, config)).toEqual(noSession);
   } else {

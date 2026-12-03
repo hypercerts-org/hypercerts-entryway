@@ -12,7 +12,7 @@ export function pdsPublicTrust(config) {
         config.plcRotationKeyDid,
       ].every((value) => typeof value === "string" && value.length > 0)
     )
-      throw new Error();
+      throw new Error("PdsTrustConfigurationUnavailable");
     const issuer = new URL(config.issuer);
     if (
       issuer.protocol !== "https:" ||
@@ -22,12 +22,12 @@ export function pdsPublicTrust(config) {
       issuer.hash ||
       !isValidDid(config.serviceDid)
     )
-      throw new Error();
+      throw new Error("PdsTrustConfigurationUnavailable");
     publicRotationKey(config.plcRotationKeyDid);
     if (
       !/^(?:(?:02|03)[0-9a-f]{64}|04[0-9a-f]{128})$/i.test(config.jwtPublicHex)
     )
-      throw new Error();
+      throw new Error("PdsTrustConfigurationUnavailable");
     ECDH.convertKey(
       config.jwtPublicHex,
       "secp256k1",

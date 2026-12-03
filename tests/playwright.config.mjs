@@ -15,6 +15,9 @@ const crossEntryManagedFirst = process.env.CROSS_ENTRY_MANAGED_FIRST === "1";
 const crossEntryIncomingFirst = process.env.CROSS_ENTRY_INCOMING_FIRST === "1";
 const twoNode = process.env.INCOMING_TWO_NODE === "1";
 const lifecycleTwoNode = process.env.ACCOUNT_LIFECYCLE_TWO_NODE === "1";
+// Concurrent placement on the two-node PostgreSQL profile is selected only by
+// `./tests/local.sh registry-placement-two-node`. Local acceptance, not a CI gate.
+const placementTwoNode = process.env.REGISTRY_PLACEMENT_TWO_NODE === "1";
 // The goat journey is selected only by `./tests/local.sh incoming-goat-journey`.
 const goatJourney = process.env.INCOMING_GOAT_JOURNEY === "1";
 const defaultMatch = [
@@ -27,6 +30,7 @@ const defaultMatch = [
   "browser-oauth.spec.mjs",
   "oauth-lifecycle.spec.mjs",
   "account-chooser.spec.mjs",
+  "account-chooser-layout.spec.mjs",
   "oauth-remembered-device.spec.mjs",
   "oauth-signup-consent-skip.spec.mjs",
   "oauth-sign-in-hints.spec.mjs",
@@ -48,6 +52,44 @@ if (
   !["cases", "before-restart", "after-restart"].includes(failurePhase)
 )
   throw new Error("Unknown incoming failure phase");
+// Node placement is selected only by `./tests/local.sh registry-placement`,
+// which runs each phase separately and changes the hosts between them.
+const placement = process.env.REGISTRY_PLACEMENT === "1";
+const placementPhase = process.env.REGISTRY_PLACEMENT_PHASE ?? "";
+if (
+  placement &&
+  !["accounts", "drained", "unhealthy", "recovered"].includes(placementPhase)
+)
+  throw new Error("Unknown registry placement phase");
+// The mode-change gate is selected only by `./tests/local.sh
+// registry-mode-change`, which runs each phase separately and changes pds1's
+// mode and restarts services between them.
+const modeChange = process.env.REGISTRY_MODE_CHANGE === "1";
+const modeChangePhase = process.env.REGISTRY_MODE_CHANGE_PHASE ?? "";
+// The staged-claim phases need the pinned capability build and run only from
+// `./tests/local.sh incoming-mode-change` (MODE_CHANGE_LIVE=1).
+const modeChangeLive = process.env.MODE_CHANGE_LIVE === "1";
+if (
+  modeChange &&
+  ![
+    "prepare",
+    "finish-claimed",
+    "after-staged",
+    "after-stock",
+    ...(modeChangeLive ? ["unclaimed", "staged-claim", "staged-finish"] : []),
+  ].includes(modeChangePhase)
+)
+  throw new Error("Unknown registry mode-change phase");
+// The credential-rotation gate is selected only by `./tests/local.sh
+// registry-rotation`, which rotates secrets and restarts services between its
+// phases.
+const rotation = process.env.REGISTRY_ROTATION === "1";
+const rotationPhase = process.env.REGISTRY_ROTATION_PHASE ?? "";
+if (
+  rotation &&
+  !["seed", "after-outbound", "after-keyring"].includes(rotationPhase)
+)
+  throw new Error("Unknown registry rotation phase");
 // Every preparation flow displays the one-time arrival code. Do not copy
 // their DOM into failure reports.
 if (
@@ -58,7 +100,9 @@ if (
   twoNode ||
   goatJourney ||
   mooverJourney ||
-  failures
+  failures ||
+  placement ||
+  modeChange
 )
   process.env.PLAYWRIGHT_NO_COPY_PROMPT = "1";
 const selected = [
@@ -66,6 +110,21 @@ const selected = [
     process.env.TRANSFER_HISTORY === "1",
     "transfer-history",
     "transfer-history.spec.mjs",
+  ],
+  [
+    rotation,
+    `registry-rotation-${rotationPhase}`,
+    "registry-rotation.spec.mjs",
+  ],
+  [
+    modeChange,
+    `registry-mode-change-${modeChangePhase}`,
+    "registry-mode-change.spec.mjs",
+  ],
+  [
+    placement,
+    `registry-placement-${placementPhase}`,
+    "registry-placement.spec.mjs",
   ],
   [lateCutover, "incoming-late-cutover", "incoming-late-cutover.spec.mjs"],
   [
@@ -86,6 +145,11 @@ const selected = [
     "incoming-moover-journey.spec.mjs",
   ],
   [goatJourney, "incoming-goat-journey", "incoming-goat-journey.spec.mjs"],
+  [
+    placementTwoNode,
+    "registry-placement-two-node",
+    "registry-placement-two-node.spec.mjs",
+  ],
   [
     lifecycleTwoNode,
     "account-lifecycle-two-node",
@@ -159,9 +223,6 @@ export default defineConfig({
       : 90_000,
   expect: { timeout: 20_000 },
   reporter: [
-    ...(process.env.STAGED_QUALIFICATION_RESULTS
-      ? [["./support/staged-qualification-reporter.mjs"]]
-      : []),
     ["list"],
     ["json", { outputFile: `${artifactDir}/${reportPrefix}-results.json` }],
     [

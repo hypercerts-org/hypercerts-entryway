@@ -24,6 +24,21 @@ import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
 import { validateRegistryServingConfiguration } from "./pds/registry-serving-config.mjs";
 
+/** Sandbox test machinery, never deployment configuration: only when
+ * ENTRYWAY_TEST_CLIENT is exactly "1" does the serving app also host the
+ * synthetic OAuth test client on the client origin, limited to the origins of
+ * the hosts associated at start. Any other value, including unset, returns
+ * undefined and mounts nothing. Consent and session checks are unchanged. */
+export async function sandboxTestClientOption(env, placement) {
+  if (env.ENTRYWAY_TEST_CLIENT !== "1") return undefined;
+  const resources = await placement.associatedResources();
+  return {
+    pdsOrigins: [
+      ...new Set(resources.map((resource) => new URL(resource.url).origin)),
+    ],
+  };
+}
+
 export function createRegistryBootstrap({
   config,
   db,
@@ -36,6 +51,8 @@ export function createRegistryBootstrap({
   registryTargets = snapshotPdsRegistryVerifier(registryTargets);
   const app = express();
   app.disable("x-powered-by");
+  // Match the serving app: one ingress hop supplies the client address.
+  app.set("trust proxy", 1);
   app.use((_req, res, next) => {
     res.locals.operationId = randomUUID();
     res.setHeader("x-request-id", res.locals.operationId);
@@ -58,7 +75,10 @@ export function createRegistryBootstrap({
     return next(error);
   });
   const admin = async (req) => {
-    const expected = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+    const basicCredentials = Buffer.from(
+      `admin:${config.adminPassword}`,
+    ).toString("base64");
+    const expected = `Basic ${basicCredentials}`;
     if (!equalSecret(canonicalBasic(req.headers.authorization), expected))
       throw new HttpError(
         401,
@@ -98,21 +118,6 @@ export function createRegistryBootstrap({
       registryTargets,
     ),
   );
-  const lifecycleControl = {
-    transition: (hostId, command, revision, expectedVersion, key) =>
-      db.transact(async () => {
-        const current = await phase.read();
-        if (current.phase !== "registry-serving" || current.generation !== 2)
-          throw new Error("PdsLifecycleModeConflict");
-        return pdsLifecycle.transition(
-          hostId,
-          command,
-          revision,
-          expectedVersion,
-          key,
-        );
-      }),
-  };
   const sweep = createPdsHealthSweep(db, incidents);
   const sweepHealth = () => sweep.run();
   sweepHealth.stop = () => sweep.stop();
@@ -142,7 +147,6 @@ export function createRegistryBootstrap({
     health,
     incidents,
     phase,
-    lifecycleControl,
     keyStatus: () => pdsRegistryKeyStatus(db, registryKeyring),
     checks,
     outboundCheck: (revision, password) =>
@@ -180,7 +184,6 @@ export function createRegistryBootstrap({
     placement,
     phase,
     pdsLifecycle,
-    lifecycleControl,
     registryTargets,
   };
 }

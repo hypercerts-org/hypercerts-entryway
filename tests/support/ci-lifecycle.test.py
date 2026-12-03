@@ -2,10 +2,73 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
 import unittest
+
+
+# The word after `tests/local.sh`, with optional quotes. A target given as a
+# variable or expression cannot be checked statically, so it fails the check.
+LOCAL_TARGET = re.compile(r"tests/local\.sh[\"']? +[\"']?([^\s\"']+)")
+# Jobs that must be live jobs (they run `tests/local.sh up`); the check derives
+# the live jobs from the workflow and requires at least these.
+EXPECTED_LIVE_JOBS = {"integration", "registry", "incoming", "database-shards"}
+
+
+def block(text, start, end):
+    """Return the text after the first `start` and before the next `end`."""
+    if start not in text:
+        raise AssertionError(f"missing {start!r}")
+    return text.split(start, 1)[1].split(end, 1)[0]
+
+
+def increasing(text, markers):
+    positions = [text.find(marker) for marker in markers]
+    if -1 in positions or positions != sorted(set(positions)):
+        raise AssertionError(f"markers not strictly ordered: {markers}")
+
+
+def check_enrollment_ordering(local, workflow, profile_runner):
+    """Raise AssertionError unless every sandbox enrolls before any step."""
+    up = block(local, "\n  up)\n", "\n    ;;\n")
+    last = [line for line in up.splitlines() if line.strip()][-1].strip()
+    if last != '"$root/tests/local.sh" registry-enroll':
+        raise AssertionError("up must end with registry-enroll")
+    if up.count("registry-enroll") != 1 or up.find("compose build") > up.find("registry-enroll"):
+        raise AssertionError("registry-enroll must follow the build, once")
+    group = block(local, "\n  fresh-group)\n", "\n    ;;\n")
+    prepare, enter, step = ('"$run_root/tests/local.sh" prepare', '"$run_root/tests/local.sh" up', 'echo "== $step"')
+    if group.count(prepare) != 1 or group.count(enter) != 1:
+        raise AssertionError("fresh-group must prepare and enter once")
+    increasing(group, [prepare, enter, step])
+    slices = dict(re.findall(r"\n  ([a-z][a-z-]*):\n(.*?)(?=\n  [a-z][a-z-]*:\n|\Z)", workflow, re.S))
+    live = {job for job, steps in slices.items() if "tests/local.sh up" in steps}
+    if not EXPECTED_LIVE_JOBS <= live:
+        raise AssertionError(f"jobs that do not run up: {sorted(EXPECTED_LIVE_JOBS - live)}")
+    for job in sorted(live):
+        steps = slices[job]
+        if steps.count("tests/local.sh prepare") != 1 or steps.count("tests/local.sh up") != 1:
+            raise AssertionError(f"{job} must prepare and enter once")
+        increasing(steps, ["tests/local.sh prepare", "tests/local.sh up"])
+        entered = steps.index("tests/local.sh up")
+        for target in LOCAL_TARGET.finditer(steps):
+            if target.group(1).startswith(("$", "`", "(")):
+                raise AssertionError(f"{job} names a target the check cannot read")
+            if target.group(1) not in ("prepare", "up") and target.start() < entered:
+                raise AssertionError(f"{job} runs a target before up")
+    profiles = block(workflow, "\n  profiles:\n", "\n  profiles-assert:\n")
+    if "bash tests/support/run-resilience-profile.sh" not in profiles:
+        raise AssertionError("profiles must delegate to the profile runner")
+    runs = ['  run prepare "$root/tests/local.sh" prepare\n', '  run up "$root/tests/local.sh" up\n',
+            "  run exercise "]
+    if any(profile_runner.count(run) != 1 for run in runs):
+        raise AssertionError("profile runner must prepare, enter and exercise once")
+    increasing(profile_runner, runs)
+    state = block(local, "\n  registry-bootstrap|registry-operator|registry-stock-check)\n", "\n    ;;\n")
+    if "require_state" not in state:
+        raise AssertionError("registry bootstrap must require an entered sandbox")
 
 
 class LifecycleTests(unittest.TestCase):
@@ -67,7 +130,17 @@ esac
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
         script = shell.split("python3 - <<'PYTHON'\n", 1)[1].rsplit("PYTHON", 1)[0]
         compiled = compile(script, "hosted-network-diagnostics", "exec")
-        self.assertEqual(workflow.count("run: *package-network-diagnostics"), 3)
+        self.assertEqual(workflow.count("run: *package-network-diagnostics"), 4)
+        registry = workflow.split("\n  registry:\n", 1)[1].split("\n  incoming:\n", 1)[0]
+        steps = ["run: *package-network-diagnostics", "ci-ownership.py register",
+                 "run: bash tests/local.sh prepare", "run: bash tests/local.sh up",
+                 "run: bash tests/local.sh registry-placement",
+                 "run: bash tests/local.sh registry-mode-change",
+                 "run: bash tests/local.sh registry-rotation", "if: always()",
+                 "ci-ownership.py cleanup"]
+        positions = [registry.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("timeout-minutes: 40", registry)
         incoming = workflow.split("\n  incoming:\n", 1)[1].split("\n  database-inventory:\n", 1)[0]
         steps = ["run: *package-network-diagnostics", "ci-ownership.py register",
                  "run: bash tests/local.sh prepare", "run: bash tests/local.sh up",
@@ -124,6 +197,141 @@ esac
         self.assertEqual(positions, sorted(positions))
         self.assertTrue(block.rstrip().endswith('(( cases == 0 )) || exit "$cases"'))
         self.assertEqual(block.count("failures cases"), 1)
+
+    def test_registry_gates_are_selectable_and_grouped(self):
+        source = Path(__file__).resolve().parents[2]
+        local = (source / "tests/local.sh").read_text()
+        self.assertIn("start_group registry registry-placement registry-mode-change registry-rotation\n", local)
+        top = block(local, "case \"$command\" in\n  fresh|", "\n")
+        group = block(local, "    for step in \"$@\"; do\n      case \"$step\" in\n", "\n")
+        usage = block(local, "Usage: ", "\n")
+        for target in ["registry-placement", "registry-mode-change", "registry-rotation"]:
+            for where in [top, group, usage]:
+                self.assertRegex(where, rf"(?<![a-z-]){target}(?![a-z-])")
+        phases = block(local, "\n  registry-placement)\n", "\n    ;;\n")
+        order = ["placement accounts", "lifecycle pds1 drain", "placement drained",
+                 "lifecycle pds1 enable", "compose stop pds1", "wait-unhealthy pds1",
+                 "placement unhealthy", "compose up -d --wait pds1", "placement recovered"]
+        positions = [phases.rindex(step) for step in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("placement_restore", phases.split("trap '", 1)[1].split("' EXIT", 1)[0])
+        change = block(local, "\n  registry-mode-change)\n", "\n    ;;\n")
+        order = ["mode_phase prepare", "stage pds1 mode staged --expect-blocked",
+                 "mode_phase finish-claimed", "change_mode staged", "activeRevision=2 staged=true",
+                 "mode_phase after-staged", "change_mode stock", "activeRevision=3 staged=false",
+                 "mode_phase after-stock"]
+        positions = [change.rindex(step) for step in order]
+        self.assertEqual(positions, sorted(positions))
+        steps = block(change, "    change_mode() {\n", "    }\n")
+        order = ["stage pds1 mode", "compose restart pds1", "compose up -d --wait pds1",
+                 "promote pds1 --mode-declared", "restart_entryway_observed", "wait-healthy pds1"]
+        positions = [steps.index(step) for step in order]
+        self.assertEqual(positions, sorted(positions))
+        rotation = block(local, "\n  registry-rotation)\n", "\n    ;;\n")
+        order = ["rotation_phase seed", "rotate_secret outbound pds2", "registry_admin stage pds2 outbound",
+                 "restart_pds2\n    promote_changing outbound", "rotation_phase after-outbound",
+                 "inbound-rotation=proves-stored-verifier-only", "rotate_secret inbound pds2", "registry_admin stage pds2 inbound",
+                 "restart_pds2\n    # Let health settle after the restart before the probe.\n    registry_admin wait-healthy pds2\n    credential_probe inbound pds2 1 2 3 --expect staged",
+                 "promote_changing inbound", "--expect promoted", "revoked=$(registry_admin revoke-callback pds2 2)", "CALLBACK_NOT_REVOKED",
+                 "--expect revoked", "rotate_secret keyring-add", "restart_entryway_observed\n    assert_entryway_ready",
+                 "registry_admin rewrap", "rotate_secret keyring-retire sandbox",
+                 "restart_entryway_observed\n    assert_entryway_ready\n    credential_probe outbound pds1\n    credential_probe outbound pds2",
+                 "rotation_phase after-keyring"]
+        positions = [rotation.index(step) for step in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("previous-", rotation.split("trap '", 1)[0])
+        self.assertIn("rotation_cleanup", rotation.split("trap '", 1)[1].split("' EXIT", 1)[0])
+        restart = block(local, "restart_entryway_observed() {\n", "\n}\n")
+        self.assertIn("RESTART_NOT_OBSERVED", restart)
+
+    def test_local_acceptance_targets_are_selectable_and_ordered(self):
+        source = Path(__file__).resolve().parents[2]
+        local = (source / "tests/local.sh").read_text()
+        ci = (source / ".github/workflows/ci.yml").read_text()
+        top = block(local, "case \"$command\" in\n  fresh|", "\n")
+        group = block(local, "    for step in \"$@\"; do\n      case \"$step\" in\n", "\n")
+        usage = block(local, "Usage: ", "\n")
+        fresh = block(local, "\n  fresh)\n", "\n    ;;\n")
+        start_groups = [line for line in fresh.splitlines() if line.strip().startswith("start_group ")]
+        self.assertTrue(start_groups)
+        for target in ["registry-placement-two-node", "incoming-mode-change"]:
+            for where in [top, group, usage]:
+                self.assertRegex(where, rf"(?<![a-z-]){target}(?![a-z-])")
+            # Local acceptance only: neither is a CI gate or part of `fresh`.
+            self.assertNotIn(target, ci)
+            for line in start_groups:
+                self.assertNotRegex(line, rf"(?<![a-z-]){target}(?![a-z-])")
+        # Each runs alone in its own group, which exports the profile or build.
+        self.assertIn("incoming-mode-change runs in its own fresh group", local)
+        self.assertRegex(local, r"registry-placement-two-node \]\]; then\n\s+\(\( \$# == 1 \)\)")
+        run = block(local, "\n  _incoming-mode-change-run)\n", "\n    ;;\n")
+        order = ["registry_admin show pds1 activeRevision=1 staged=false", "mode_phase unclaimed",
+                 "change_mode staged", "activeRevision=2 staged=true", "mode_phase after-staged",
+                 "mode_phase staged-claim", "stage pds1 mode stock --expect-blocked",
+                 "restart_entryway_observed\n    mode_phase staged-finish", "change_mode stock",
+                 "activeRevision=3 staged=false", "mode_phase after-stock"]
+        positions = [run.rindex(step) for step in order]
+        self.assertEqual(positions, sorted(positions))
+        steps = block(run, "    change_mode() {\n", "    }\n")
+        order = ["stage pds1 mode", "compose restart pds1", "compose up -d --wait pds1",
+                 "promote pds1 --mode-declared", "restart_entryway_observed", "wait-healthy pds1"]
+        positions = [steps.index(step) for step in order]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_every_sandbox_enrolls_before_any_step(self):
+        source = Path(__file__).resolve().parents[2]
+        local = (source / "tests/local.sh").read_text()
+        workflow = (source / ".github/workflows/ci.yml").read_text()
+        runner = (source / "tests/support/run-resilience-profile.sh").read_text()
+        check_enrollment_ordering(local, workflow, runner)
+        enroll = '    "$root/tests/local.sh" registry-enroll\n'
+        prepare = '    "$run_root/tests/local.sh" prepare\n'
+        enter = '    "$run_root/tests/local.sh" up\n'
+        mutations = {
+            "enroll before build": local.replace(enroll, "", 1).replace(
+                "    compose build ", enroll + "    compose build ", 1),
+            "swapped prepare and up": local.replace(prepare, "    @prepare@\n", 1).replace(enter, prepare, 1).replace("    @prepare@\n", enter, 1),
+            "step before up": local.replace(enter, "    echo \"== $step\"\n" + enter, 1),
+            "bootstrap without state": local.replace(
+                "registry-stock-check)\n    require_state\n", "registry-stock-check)\n", 1),
+        }
+        for name, mutated in mutations.items():
+            self.assertNotEqual(mutated, local, name)
+            with self.assertRaises(AssertionError, msg=name):
+                check_enrollment_ordering(mutated, workflow, runner)
+        swapped = workflow.replace("run: bash tests/local.sh prepare", "run: bash tests/local.sh @", 1)
+        swapped = swapped.replace("run: bash tests/local.sh up", "run: bash tests/local.sh prepare", 1)
+        swapped = swapped.replace("tests/local.sh @", "tests/local.sh up", 1)
+        early = workflow.replace("          bash tests/local.sh up\n",
+                                 "          bash tests/local.sh browser\n          bash tests/local.sh up\n", 1)
+        quoted = workflow.replace("          bash tests/local.sh up\n",
+                                  "          bash tests/local.sh \"browser\"\n          bash tests/local.sh up\n", 1)
+        expression = workflow.replace("          bash tests/local.sh up\n",
+                                      "          bash tests/local.sh \"$target\"\n          bash tests/local.sh up\n", 1)
+        extra_job = workflow.replace("\n  database-inventory:\n",
+                                     "\n  extra:\n    steps:\n      - run: bash tests/local.sh up\n      - run: bash tests/local.sh prepare\n"
+                                     "\n  database-inventory:\n", 1)
+        no_up = workflow.replace("run: bash tests/local.sh up", "run: bash tests/local.sh enroll", 1)
+        for name, mutated in {"job order": swapped, "job target before up": early,
+                              "quoted target before up": quoted, "unreadable target": expression,
+                              "a new live job is checked": extra_job, "a job stops entering": no_up}.items():
+            self.assertNotEqual(mutated, workflow, name)
+            with self.assertRaises(AssertionError, msg=name):
+                check_enrollment_ordering(local, mutated, runner)
+        reordered = runner.replace('  run up "$root/tests/local.sh" up\n', "", 1).replace(
+            "  run prepare ", '  run up "$root/tests/local.sh" up\n  run prepare ', 1)
+        with self.assertRaises(AssertionError):
+            check_enrollment_ordering(local, workflow, reordered)
+
+    def test_registry_bootstrap_fixture_leaves_main_registry_files_alone(self):
+        source = Path(__file__).resolve().parents[2]
+        fixture = (source / "tests/support/prepare-registry-bootstrap.mjs").read_text()
+        for main_file in ["registry-keyring.json", "registry-targets.json", "health-contacts.json"]:
+            self.assertNotRegex(fixture, rf'"{re.escape(main_file)}"', main_file)
+            self.assertIn(f'"bootstrap-{main_file}"', fixture)
+        runner = (source / "tests/support/run-registry-bootstrap.sh").read_text()
+        self.assertIn("main-keyring=unchanged", runner)
+        self.assertIn("main-keyring=changed", runner)
 
     def test_repeated_scoped_cleanup(self):
         for _ in range(2):
@@ -213,14 +421,24 @@ esac
                    "tests/support/helpers/stock-plc-mailpit.test.mjs",
                    "tests/support/helpers/incoming-public-io.test.mjs",
                    "tests/support/helpers/incoming-journey.test.mjs",
+                   "tests/support/registry-request-hook.test.mjs",
                    "tests/atmosphere/project-incoming-access.test.mjs",
-                   "tests/atmosphere/registry-http.test.mjs"]
+                   "tests/atmosphere/registry-http.test.mjs",
+                   "tests/support/registry-admin.test.mjs"]
         self.assertEqual(package["scripts"]["test:incoming-helpers"].split(),
                          ["node", "--test", *helpers])
         workflow = (source / ".github/workflows/ci.yml").read_text()
         checks = workflow.split("  integration:", 1)[0]
-        for script in ["test:unit", "test:incoming-helpers", "test:incoming-reconciliation"]:
+        for script in ["test:unit", "test:incoming-helpers", "test:incoming-reconciliation",
+                       "test:registry-transport"]:
             self.assertEqual(checks.count(f"run: npm run {script}\n"), 1)
+        transport = ["tests/atmosphere/existing-registry-routing.test.mjs",
+                     "tests/atmosphere/incoming-registry-stock.test.mjs",
+                     "tests/atmosphere/unbound-registry-key.test.mjs"]
+        self.assertEqual(package["scripts"]["test:registry-transport"].split(),
+                         ["node", "--test", *transport])
+        for transport_test in transport:
+            self.assertNotIn(transport_test, helpers)
         discovery = subprocess.run(["node", "--input-type=module", "-e",
             "import {discoverContracts} from './tests/support/discover-contracts.mjs';"
             "console.log(JSON.stringify(discoverContracts(undefined,{unit:true})))"],

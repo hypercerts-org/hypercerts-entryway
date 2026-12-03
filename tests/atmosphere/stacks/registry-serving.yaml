@@ -9,4 +9,4 @@ services:
     dns: ["${REGISTRY_TEST_DNS:?}"]
     environment:
       <<: *browser-client
-      PDS_REGISTRY_TARGETS_FILE: /config/registry-targets.json
+      PDS_REGISTRY_TARGETS_FILE: /config/bootstrap-registry-targets.json

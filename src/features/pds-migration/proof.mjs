@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { fail } from "../../accounts/security-primitives.mjs";
 
-export function createMigrationProof({ proofs, config, accounts }) {
+export function createMigrationProof({ proofs, accounts }) {
   const { principal, issue, consume } = proofs;
   const requestMigrationProof = async (
     actor,
@@ -9,9 +9,9 @@ export function createMigrationProof({ proofs, config, accounts }) {
     { exposeChallengeId = false } = {},
   ) => {
     const row = await principal(actor);
-    const valid = accounts?.placement
-      ? (await accounts.placement.choices()).some((pds) => pds.id === pdsId)
-      : config.pds.some((pds) => pds.id === pdsId);
+    const valid = (await accounts.placement.choices()).some(
+      (pds) => pds.id === pdsId,
+    );
     if (!valid || row.pdsId === pdsId)
       throw fail(400, "InvalidPds", "Choose another configured PDS");
     return await issue(

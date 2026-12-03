@@ -8,6 +8,73 @@ import { loadPdsRegistryVerifier } from "../../dist/src/pds/registry-targets.mjs
 import { registryPdsFetch } from "../../dist/src/pds/registry-transport.mjs";
 import { checkPdsOutbound } from "../../dist/src/pds/registry-check.mjs";
 
+/** Metadata `resource` the fixture publishes for the current mode. */
+function fixtureResource({ mode, origin }) {
+  if (mode === "staged-valid") return `${origin}/staged/resource`;
+  if (mode === "staged-mismatch") return `${origin}/other`;
+  return origin;
+}
+
+function answerTransportRequest(state, req, res) {
+  state.transportHits++;
+  assert.equal(req.headers.authorization, "Bearer disposable-fixture");
+  if (state.mode === "transport-204" || state.mode === "transport-205") {
+    res.writeHead(Number(state.mode.slice(-3)));
+    res.end();
+  } else if (state.mode === "transport-redirect") {
+    res.writeHead(302, { location: "/redirect-target" });
+    res.end();
+  } else {
+    res.end(Buffer.alloc(100000));
+  }
+}
+
+/** Serves the describeServer endpoint; returns false when the mode falls
+ * through to the generic metadata answer. */
+function answerDescribeServer(state, res) {
+  if (state.mode.startsWith("staged-")) {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ did: "did:web:fixture.test" }));
+  } else if (state.mode === "redirect") {
+    res.writeHead(302, { location: "/redirect-target" });
+    res.end();
+  } else if (state.mode === "oversized") {
+    res.end("x".repeat(65_537));
+  } else if (state.mode !== "timeout") {
+    return false;
+  }
+  return true;
+}
+
+function answerFixtureRequest(state, req, res) {
+  if (req.url === "/transport") {
+    answerTransportRequest(state, req, res);
+    return;
+  }
+  if (req.url === "/redirect-target") {
+    state.redirectHits++;
+    res.end("{}");
+    return;
+  }
+  if (req.url.startsWith("/xrpc/com.atproto.admin.getAccountInfos")) {
+    state.adminHits++;
+    res.end('{"infos":[]}');
+    return;
+  }
+  if (
+    req.url === "/xrpc/com.atproto.server.describeServer" &&
+    answerDescribeServer(state, res)
+  )
+    return;
+  res.setHeader("content-type", "application/json");
+  res.end(
+    JSON.stringify({
+      resource: fixtureResource(state),
+      authorization_servers: ["https://issuer.example"],
+    }),
+  );
+}
+
 if (process.argv.includes("--client")) {
   const origin = process.env.PDS_TEST_ORIGIN;
   if (process.env.PDS_TEST_MODE.startsWith("transport-")) {
@@ -80,7 +147,7 @@ if (process.argv.includes("--client")) {
     const key = join(directory, "key.pem"),
       certificate = join(directory, "cert.pem");
     execFileSync(
-      "openssl",
+      "/usr/bin/openssl",
       [
         "req",
         "-x509",
@@ -102,72 +169,20 @@ if (process.argv.includes("--client")) {
       ],
       { stdio: "ignore" },
     );
-    let mode = "",
-      redirectHits = 0,
-      adminHits = 0,
-      transportHits = 0;
+    const state = {
+      mode: "",
+      origin: "",
+      redirectHits: 0,
+      adminHits: 0,
+      transportHits: 0,
+    };
     const server = https.createServer(
       { key: readFileSync(key), cert: readFileSync(certificate) },
-      (req, res) => {
-        if (req.url === "/transport") {
-          transportHits++;
-          assert.equal(req.headers.authorization, "Bearer disposable-fixture");
-          if (mode === "transport-204" || mode === "transport-205") {
-            res.writeHead(Number(mode.slice(-3)));
-            res.end();
-            return;
-          }
-          if (mode === "transport-redirect") {
-            res.writeHead(302, { location: "/redirect-target" });
-            res.end();
-            return;
-          }
-          res.end(Buffer.alloc(100000));
-          return;
-        }
-        if (req.url === "/redirect-target") {
-          redirectHits++;
-          res.end("{}");
-          return;
-        }
-        if (req.url.startsWith("/xrpc/com.atproto.admin.getAccountInfos")) {
-          adminHits++;
-          res.end('{"infos":[]}');
-          return;
-        }
-        if (req.url === "/xrpc/com.atproto.server.describeServer") {
-          if (mode.startsWith("staged-")) {
-            res.setHeader("content-type", "application/json");
-            res.end(JSON.stringify({ did: "did:web:fixture.test" }));
-            return;
-          }
-          if (mode === "redirect") {
-            res.writeHead(302, { location: "/redirect-target" });
-            res.end();
-            return;
-          }
-          if (mode === "oversized") {
-            res.end("x".repeat(65_537));
-            return;
-          }
-          if (mode === "timeout") return;
-        }
-        res.setHeader("content-type", "application/json");
-        res.end(
-          JSON.stringify({
-            resource:
-              mode === "staged-valid"
-                ? `${origin}/staged/resource`
-                : mode === "staged-mismatch"
-                  ? `${origin}/other`
-                  : origin,
-            authorization_servers: ["https://issuer.example"],
-          }),
-        );
-      },
+      (req, res) => answerFixtureRequest(state, req, res),
     );
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     const origin = `https://fixture.test:${server.address().port}`;
+    state.origin = origin;
     const targetsFile = join(directory, "targets.json"),
       alternateCa = join(directory, "alternate.pem");
     writeFileSync(
@@ -242,7 +257,7 @@ if (process.argv.includes("--client")) {
       /InvalidPdsRegistryVerifier/,
     );
     try {
-      for (mode of [
+      for (const mode of [
         "redirect",
         "oversized",
         "timeout",
@@ -257,6 +272,7 @@ if (process.argv.includes("--client")) {
         "transport-wrong-ip",
         "transport-redirect",
       ]) {
+        state.mode = mode;
         const child = spawn(
           process.execPath,
           ["tests/atmosphere/registry-network-safety.mjs", "--client"],
@@ -280,9 +296,9 @@ if (process.argv.includes("--client")) {
         clearTimeout(timer);
         assert.equal(code, 0);
       }
-      assert.equal(redirectHits, 0);
-      assert.equal(adminHits, 1);
-      assert.equal(transportHits, 4);
+      assert.equal(state.redirectHits, 0);
+      assert.equal(state.adminHits, 1);
+      assert.equal(state.transportHits, 4);
       console.log(
         "registry network: redirect, response bound and deadline controls passed",
       );

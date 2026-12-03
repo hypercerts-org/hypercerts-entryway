@@ -289,7 +289,7 @@ if [[ "$*" == *'sandbox create'* ]]; then
  touch "$SANDBOX_CHECKOUT/compose.real"
  if [[ "$MODE" == owner-fail ]]; then ln -s compose.real "$SANDBOX_CHECKOUT/compose.yaml"; else touch "$SANDBOX_CHECKOUT/compose.yaml"; fi
 fi
-[[ "$*" != *'access --json'* ]] || echo '{}'`,
+[[ "$*" != *'access --json'* ]] || echo '{"network":{"httpsGatewayAddress":"127.0.0.1"}}'`,
   );
   script(
     "docker",

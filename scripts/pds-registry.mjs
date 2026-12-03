@@ -7,7 +7,7 @@ async function protectedFile(path) {
   try {
     const stat = await file.stat();
     if (!stat.isFile() || (stat.mode & 0o077) !== 0 || stat.size > 65_536)
-      throw Error("InvalidProtectedInput");
+      throw new Error("InvalidProtectedInput");
     const buffer = Buffer.alloc(65_537);
     let used = 0;
     while (used < buffer.length) {
@@ -20,17 +20,118 @@ async function protectedFile(path) {
       if (!bytesRead) break;
       used += bytesRead;
     }
-    if (used > 65_536) throw Error("InvalidProtectedInput");
+    if (used > 65_536) throw new Error("InvalidProtectedInput");
     return buffer.subarray(0, used).toString("utf8");
   } finally {
     await file.close();
   }
+}
+const requestFileCommands = new Set([
+  "stage",
+  "stage-successor",
+  "attest",
+  "associate",
+  "reauthorize",
+  "promote",
+  "withdraw",
+  "activate",
+  "lifecycle",
+]);
+const postCommands = new Set([
+  "stage",
+  "stage-successor",
+  "activate",
+  "lifecycle",
+  "check",
+  "policy",
+  "attest",
+  "associate",
+  "reauthorize",
+  "promote",
+  "withdraw",
+  "revoke-callback",
+  "rewrap",
+]);
+const hostActionCommands = new Set([
+  "attest",
+  "associate",
+  "reauthorize",
+  "promote",
+  "withdraw",
+]);
+// Everything printed is either a fixed message or JSON built from fields this
+// script selected. The server's response is never written verbatim: control
+// characters are escaped (JSON.stringify already escapes the C0 range; the
+// rest, such as C1 controls and the Unicode line separators, are escaped here)
+// so a value can never start another log line.
+const CONTROL_CHARACTERS = /[\p{Cc}\p{Zl}\p{Zp}]/gu;
+function printable(text) {
+  return text.replace(
+    CONTROL_CHARACTERS,
+    (character) =>
+      String.raw`\u` + character.codePointAt(0).toString(16).padStart(4, "0"),
+  );
+}
+function printLine(text) {
+  console.log(printable(text));
+}
+// The server's stable error code is a short identifier; anything else is dropped.
+function stableCode(value) {
+  if (typeof value !== "string" || !/^[A-Za-z][A-Za-z0-9]{0,63}$/.test(value))
+    return "";
+  return value.replaceAll(/[^A-Za-z0-9]/g, "");
+}
+function requestBody(command, options, requestFileText) {
+  if (requestFileText !== undefined) return JSON.parse(requestFileText);
+  if (command === "check")
+    return { expectedRevision: Number(options["--revision"]) };
+  if (command === "revoke-callback")
+    return { revision: Number(options["--revision"]) };
+  if (command === "rewrap") return { activeKeyId: options["--active-key-id"] };
+  if (command === "policy")
+    return {
+      revision: Number(options["--revision"]),
+      expectedGeneration: Number(options["--expected-generation"]),
+      fingerprint: options["--fingerprint"],
+    };
+  return undefined;
+}
+const fixedPaths = {
+  phase: "/admin/pds-registry/phase",
+  activate: "/admin/pds-registry/activate",
+  rewrap: "/admin/pds-registry/keyring/rewrap",
+  status: "/admin/pds-registry/status",
+  trust: "/admin/pds-registry/trust",
+};
+const hostSuffixes = {
+  lifecycle: "/lifecycle",
+  "revoke-callback": "/callback/revoke",
+  check: "/check",
+  policy: "/policy",
+  "policy-status": "/policy",
+  show: "",
+};
+function requestPath(command, host) {
+  if (Object.hasOwn(fixedPaths, command)) return fixedPaths[command];
+  if (["list", "stage", "stage-successor"].includes(command))
+    return "/admin/pds-registry/hosts";
+  const hostPath = `/admin/pds-registry/hosts/${encodeURIComponent(host)}`;
+  if (hostActionCommands.has(command)) return `${hostPath}/${command}`;
+  return hostPath + hostSuffixes[command];
+}
+function timeoutFor(command) {
+  if (command === "check") return 35_000;
+  if (command === "rewrap") return 120_000;
+  return 10_000;
 }
 function argumentsFor(argv) {
   const [command, ...rest] = argv;
   if (
     ![
       "stage",
+      "stage-successor",
+      "promote",
+      "withdraw",
       "phase",
       "activate",
       "lifecycle",
@@ -45,10 +146,11 @@ function argumentsFor(argv) {
       "associate",
       "reauthorize",
       "revoke-callback",
+      "rewrap",
     ].includes(command) ||
     rest.length % 2
   )
-    throw Error("InvalidArguments");
+    throw new Error("InvalidArguments");
   const options = {};
   for (let i = 0; i < rest.length; i += 2) {
     const name = rest[i];
@@ -61,11 +163,12 @@ function argumentsFor(argv) {
         "--revision",
         "--expected-generation",
         "--fingerprint",
+        "--active-key-id",
       ].includes(name) ||
       Object.hasOwn(options, name) ||
       !rest[i + 1]
     )
-      throw Error("InvalidArguments");
+      throw new Error("InvalidArguments");
     options[name] = rest[i + 1];
   }
   const hostCommand = [
@@ -78,36 +181,33 @@ function argumentsFor(argv) {
     "reauthorize",
     "revoke-callback",
     "lifecycle",
+    "promote",
+    "withdraw",
   ].includes(command);
   if (
     !options["--url"] ||
     !options["--auth-file"] ||
-    [
-      "stage",
-      "attest",
-      "associate",
-      "reauthorize",
-      "activate",
-      "lifecycle",
-    ].includes(command) !== Boolean(options["--request-file"]) ||
+    requestFileCommands.has(command) !== Boolean(options["--request-file"]) ||
     hostCommand !== Boolean(options["--host"]) ||
     ["check", "policy", "revoke-callback"].includes(command) !==
       Boolean(options["--revision"]) ||
     (command === "policy") !==
       Boolean(options["--expected-generation"] && options["--fingerprint"]) ||
+    (command === "rewrap") !== Boolean(options["--active-key-id"]) ||
+    (options["--active-key-id"] && options["--active-key-id"].length > 256) ||
     (command !== "policy" &&
       (options["--expected-generation"] || options["--fingerprint"])) ||
     (hostCommand &&
       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(options["--host"])) ||
     (options["--revision"] &&
-      (!/^[1-9][0-9]*$/.test(options["--revision"]) ||
+      (!/^[1-9]\d*$/.test(options["--revision"]) ||
         !Number.isSafeInteger(Number(options["--revision"])))) ||
     (command === "policy" &&
-      (!/^(0|[1-9][0-9]*)$/.test(options["--expected-generation"]) ||
+      (!/^(0|[1-9]\d*)$/.test(options["--expected-generation"]) ||
         !Number.isSafeInteger(Number(options["--expected-generation"])) ||
         !/^[a-f0-9]{64}$/.test(options["--fingerprint"])))
   )
-    throw Error("InvalidArguments");
+    throw new Error("InvalidArguments");
   const base = new URL(options["--url"]);
   if (
     base.protocol !== "https:" ||
@@ -117,7 +217,7 @@ function argumentsFor(argv) {
     base.hash ||
     base.pathname !== "/"
   )
-    throw Error("InvalidArguments");
+    throw new Error("InvalidArguments");
   return { command, options, base };
 }
 try {
@@ -126,73 +226,40 @@ try {
     /\r?\n$/,
     "",
   );
-  if (!password) throw Error("InvalidProtectedInput");
-  const body = [
-    "stage",
-    "attest",
-    "associate",
-    "reauthorize",
-    "activate",
-    "lifecycle",
-  ].includes(command)
-    ? JSON.parse(await protectedFile(options["--request-file"]))
-    : command === "check"
-      ? { expectedRevision: Number(options["--revision"]) }
-      : command === "revoke-callback"
-        ? { revision: Number(options["--revision"]) }
-        : command === "policy"
-          ? {
-              revision: Number(options["--revision"]),
-              expectedGeneration: Number(options["--expected-generation"]),
-              fingerprint: options["--fingerprint"],
-            }
-          : undefined;
-  const path =
-    command === "phase"
-      ? "/admin/pds-registry/phase"
-      : command === "activate"
-        ? "/admin/pds-registry/activate"
-        : command === "lifecycle"
-          ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/lifecycle`
-          : command === "status"
-            ? "/admin/pds-registry/status"
-            : command === "trust"
-              ? "/admin/pds-registry/trust"
-              : command === "revoke-callback"
-                ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/callback/revoke`
-                : ["show", "attest", "associate", "reauthorize"].includes(
-                      command,
-                    )
-                  ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}${command === "show" ? "" : `/${command}`}`
-                  : command === "check"
-                    ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/check`
-                    : command === "policy" || command === "policy-status"
-                      ? `/admin/pds-registry/hosts/${encodeURIComponent(options["--host"])}/policy`
-                      : "/admin/pds-registry/hosts";
-  const response = await fetch(new URL(path, base), {
-    method: [
-      "stage",
-      "activate",
-      "lifecycle",
-      "check",
-      "policy",
-      "attest",
-      "associate",
-      "reauthorize",
-      "revoke-callback",
-    ].includes(command)
-      ? "POST"
-      : "GET",
-    headers: {
-      authorization: `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`,
-      ...(body === undefined ? {} : { "content-type": "application/json" }),
+  if (!password) throw new Error("InvalidProtectedInput");
+  const body = requestBody(
+    command,
+    options,
+    requestFileCommands.has(command)
+      ? await protectedFile(options["--request-file"])
+      : undefined,
+  );
+  const credentials = Buffer.from(`admin:${password}`).toString("base64");
+  const response = await fetch(
+    new URL(requestPath(command, options["--host"]), base),
+    {
+      method: postCommands.has(command) ? "POST" : "GET",
+      headers: {
+        authorization: `Basic ${credentials}`,
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      redirect: "error",
+      // Rewrap makes one transaction per stored row. If it times out it is safe
+      // to run again: finished rows stay valid and the repeat continues.
+      signal: AbortSignal.timeout(timeoutFor(command)),
     },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    redirect: "error",
-    signal: AbortSignal.timeout(command === "check" ? 35_000 : 10_000),
-  });
+  );
   if (!response.ok) {
-    console.error(`Registry request failed (${response.status})`);
+    // The stable error code is a fixed identifier chosen by the server; print
+    // it only when it has that shape, never a free-form message.
+    const code = await response
+      .json()
+      .then((failure) => stableCode(failure?.error))
+      .catch(() => "");
+    const status = String(response.status).replaceAll(/\D/g, "");
+    const suffix = code ? ` ${code}` : "";
+    console.error(`Registry request failed (${status}${suffix})`);
     process.exitCode = 1;
   } else {
     const result = await response.json();
@@ -201,8 +268,8 @@ try {
         !["bootstrap", "registry-serving"].includes(result.phase) ||
         !Number.isSafeInteger(result.generation)
       )
-        throw Error("UnexpectedPhaseResult");
-      console.log(
+        throw new Error("UnexpectedPhaseResult");
+      printLine(
         JSON.stringify({ phase: result.phase, generation: result.generation }),
       );
     } else if (command === "lifecycle") {
@@ -213,8 +280,8 @@ try {
         ) ||
         !Number.isSafeInteger(result.lifecycleVersion)
       )
-        throw Error("UnexpectedLifecycleResult");
-      console.log(
+        throw new Error("UnexpectedLifecycleResult");
+      printLine(
         JSON.stringify({
           hostId: result.hostId,
           lifecycle: result.lifecycle,
@@ -223,21 +290,41 @@ try {
         }),
       );
     } else if (command === "revoke-callback") {
-      if (result.revoked !== true) throw Error("UnexpectedRevocationResult");
-      console.log(JSON.stringify({ revoked: true }));
+      if (result.revoked !== true)
+        throw new Error("UnexpectedRevocationResult");
+      printLine(JSON.stringify({ revoked: true }));
     } else if (command === "status")
-      console.log(
+      printLine(
         JSON.stringify({
           configured: result.configured === true,
           ready: result.ready === true,
           missingCount: Number.isSafeInteger(result.missingCount)
             ? result.missingCount
             : null,
+          activeKeyId:
+            typeof result.activeKeyId === "string" ? result.activeKeyId : null,
+          referencedKeyIds: Array.isArray(result.referencedKeyIds)
+            ? result.referencedKeyIds.filter((id) => typeof id === "string")
+            : [],
         }),
       );
-    else if (command === "trust") {
+    else if (command === "rewrap") {
+      const counts = [
+        "rewrapped",
+        "alreadyCurrent",
+        "conflicts",
+        "retiredReplays",
+      ];
+      if (!counts.every((name) => Number.isSafeInteger(result[name])))
+        throw new Error("UnexpectedRewrapResult");
+      printLine(
+        JSON.stringify(
+          Object.fromEntries(counts.map((name) => [name, result[name]])),
+        ),
+      );
+    } else if (command === "trust") {
       const { issuer, serviceDid, jwtPublicKeyHex, plcRotationKeyDid } = result;
-      console.log(
+      printLine(
         JSON.stringify({
           issuer,
           serviceDid,
@@ -252,7 +339,7 @@ try {
           generation: value.generation,
           fingerprint: value.fingerprint,
         };
-      console.log(
+      printLine(
         JSON.stringify({
           current: project(result.current),
           intended: project(result.intended),
@@ -264,15 +351,15 @@ try {
         revision !== Number(options["--revision"]) ||
         fingerprint !== options["--fingerprint"]
       )
-        throw Error("UnexpectedPolicyResult");
-      console.log(
+        throw new Error("UnexpectedPolicyResult");
+      printLine(
         JSON.stringify({ policy: { revision, generation, fingerprint } }),
       );
     } else if (command === "check") {
       const last = result.outbound?.last;
-      if (!last || last.revision !== Number(options["--revision"]))
-        throw Error("UnexpectedCheckRevision");
-      console.log(
+      if (last?.revision !== Number(options["--revision"]))
+        throw new Error("UnexpectedCheckRevision");
+      printLine(
         JSON.stringify({
           outbound: {
             pending: result.outbound?.pending === true,
@@ -302,12 +389,41 @@ try {
           association: result.association,
         }),
       );
-      if (!last || last.reason !== "ok") process.exitCode = 1;
+      if (last?.reason !== "ok") process.exitCode = 1;
     } else if (
       ["show", "attest", "associate", "reauthorize"].includes(command)
     ) {
-      console.log(JSON.stringify(result));
-    } else if (command === "stage") {
+      printLine(JSON.stringify(result));
+    } else if (command === "promote") {
+      const { hostId, revision, previousRevision, changes, lifecycle } = result;
+      if (
+        hostId !== options["--host"] ||
+        !Number.isSafeInteger(revision) ||
+        !Number.isSafeInteger(previousRevision) ||
+        !Array.isArray(changes)
+      )
+        throw new Error("UnexpectedPromoteResult");
+      printLine(
+        JSON.stringify({
+          hostId,
+          revision,
+          previousRevision,
+          changes: changes.filter((change) => typeof change === "string"),
+          lifecycle,
+        }),
+      );
+    } else if (command === "withdraw") {
+      if (result.hostId !== options["--host"])
+        throw new Error("UnexpectedWithdrawResult");
+      printLine(
+        JSON.stringify({
+          hostId: result.hostId,
+          revision: result.revision,
+          activeRevision: result.activeRevision,
+          stagedRevision: result.stagedRevision,
+        }),
+      );
+    } else if (command === "stage" || command === "stage-successor") {
       const {
         hostId,
         serviceDid,
@@ -317,7 +433,7 @@ try {
         revision,
         stagedIncomingMigration,
       } = result.staged;
-      console.log(
+      printLine(
         JSON.stringify({
           staged: {
             hostId,
@@ -331,7 +447,7 @@ try {
         }),
       );
     } else {
-      console.log(
+      printLine(
         JSON.stringify({
           hosts: result.hosts.map(
             ({

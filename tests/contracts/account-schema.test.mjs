@@ -11,15 +11,31 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { openTestDatabase } from "../support/database-fixture.mjs";
+import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
+import { openDatabase } from "../../dist/src/database/connection.js";
+import {
+  createOperationOwnership,
+  requestDigest,
+  signingKeyResult,
+} from "../../dist/src/accounts/operation-ownership.js";
+import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
+import {
+  placementClaimVerifier,
+  seedRegistry,
+  withPlacedAccountWrite,
+} from "../support/registry-fixture.mjs";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { createAccountAccess } from "../../dist/src/accounts/account-access.mjs";
-import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
-import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { createMigrationStartTransactor } from "../../dist/src/database/drizzle/migration-workflow.js";
 import { ExternalMigrationService } from "../../dist/src/features/external-migration/import-account.js";
 
-const pds = [{ id: "pds1", url: "https://pds1.atmosbox.test" }];
+const pds = [
+  {
+    id: "pds1",
+    did: "did:web:pds1.atmosbox.test",
+    url: "https://pds1.atmosbox.test/",
+  },
+];
 const alice = {
   did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
   email: "alice@example.test",
@@ -33,6 +49,93 @@ function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "account-schema-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return { dir, path: join(dir, "account-authority.sqlite") };
+}
+
+// Registry setup precedes every product row. Reopened/restored databases keep
+// the existing authority; read-only storage does not need decrypted credentials.
+async function openRegistryDatabase(path) {
+  return openDatabase(await testDatabaseConfiguration(path));
+}
+async function registryStorage(db) {
+  const seeded = await seedRegistry(db, pds);
+  const placement = seeded.placement(db);
+  const ownership = createOperationOwnership({
+    store: createOperationOwnershipStore(db),
+    workerId: "account-schema-fixture",
+  });
+  const storage = createAccountStorage(
+    db,
+    placementClaimVerifier(placement, ownership),
+  );
+  const ports = { db, placement, ownership };
+  const offer = await placement.offer(pds[0].id);
+  alice.pdsRevision = offer.revision;
+  const intents = new Map();
+  const intent = (input) =>
+    intents.get(input.did) ?? {
+      kind: "external-migration",
+      request: {
+        workflowId: input.workflowId,
+        targetPdsUrl: input.targetPdsUrl ?? input.pdsUrl,
+      },
+    };
+  // Storage-only import contracts retain the real external operation and tuple.
+  // The target marker below is not evidence of an external-workflow journey.
+  return {
+    ...storage,
+    raw: storage,
+    ports,
+    seeded,
+    insertAccount: (row) =>
+      withPlacedAccountWrite(ports, row, (placed) =>
+        storage.insertAccount({ ...row, ...placed }),
+      ),
+    reserveExternalMigration: (input) =>
+      ownership.run(input.did, intent(input), () =>
+        db.transact(async () => {
+          const saved = await placement.reserve(
+            ownership.currentClaim,
+            "external-migration",
+            requestDigest(intent(input).request),
+            ["external-target-key"],
+            input.targetPdsId,
+          );
+          await storage.reserveExternalMigration({
+            ...input,
+            targetPdsRevision: saved.revision,
+          });
+          intents.set(input.did, intent(input));
+          await ownership.checkpoint("owner-confirmed", {
+            workflowId: input.workflowId,
+          });
+        }),
+      ),
+    finalizeImportedAccount: (input) =>
+      ownership.run(input.did, intent(input), async () => {
+        const saved = await placement.read(ownership.currentClaim);
+        await ownership.dispatch(
+          {
+            step: "external-target-key",
+            target: saved.public_target,
+            method: "com.atproto.server.reserveSigningKey",
+            intent: { did: input.did },
+            authorizeFirst: (claim, descriptor) =>
+              placement.beginFirstDispatch(claim, saved.id, descriptor),
+          },
+          {
+            ...signingKeyResult,
+            send: async () => ({
+              signingKey: "did:key:zQ3sh" + "c".repeat(44),
+            }),
+            observe: async () => ({ state: "replay-safe" }),
+          },
+        );
+        return storage.finalizeImportedAccount({
+          ...input,
+          pdsRevision: saved.revision,
+        });
+      }),
+  };
 }
 
 async function foreignKeyTables(db, table) {
@@ -50,7 +153,7 @@ async function foreignKeyTables(db, table) {
 
 test("fresh account schema has versioned DID foreign keys and rejects future versions", async (t) => {
   const { path } = fixture(t);
-  const db = await openTestDatabase(path);
+  const db = await openRegistryDatabase(path);
   assert.equal(db.schema.version, 1);
   for (const table of [
     "handle_claims",
@@ -61,15 +164,78 @@ test("fresh account schema has versioned DID foreign keys and rejects future ver
     assert.ok((await foreignKeyTables(db, table)).includes("accounts"), table);
   await query(db, "UPDATE schema_identity SET version=999", [], "run");
   await db.close();
-  await assert.rejects(openTestDatabase(path), { code: "SchemaConflict" });
+  await assert.rejects(openRegistryDatabase(path), { code: "SchemaConflict" });
+});
+
+test("registry account storage rejects absent placement authority and mismatched host tuples", async (t) => {
+  const { path } = fixture(t);
+  const db = await openRegistryDatabase(path);
+  t.after(() => db.close());
+  const seeded = await seedRegistry(db, pds);
+  const placement = seeded.placement(db);
+  const ownership = createOperationOwnership({
+    store: createOperationOwnershipStore(db),
+    workerId: "account-schema-guard",
+  });
+  const storage = createAccountStorage(
+    db,
+    placementClaimVerifier(placement, ownership),
+  );
+  alice.pdsRevision = (await placement.offer(pds[0].id)).revision;
+  await verifiedUser(db, "owner", alice.email);
+  const now = Date.now();
+  await browserSession(db, "session", "owner", now, now + 600_000);
+  for (const targetPdsRevision of [undefined, 0, alice.pdsRevision + 1]) {
+    await assert.rejects(
+      storage.reserveExternalMigration({
+        workflowId: "unadmitted-target",
+        did: alice.did,
+        handle: alice.handle,
+        userId: "owner",
+        sessionId: "session",
+        targetPdsId: alice.pdsId,
+        targetPdsUrl: alice.pdsUrl,
+        targetPdsRevision,
+      }),
+      { code: "InvalidAccount" },
+    );
+  }
+  assert.deepEqual(await db.read("migration_reservations"), []);
+  await assert.rejects(storage.insertAccount(alice), {
+    code: "InvalidAccount",
+  });
+  for (const changes of [
+    { pdsId: "absent-from-registry" },
+    { pdsUrl: "https://different.example.test/" },
+    { pdsRevision: undefined },
+    {
+      pdsRevision:
+        (await seeded.registry.readHost(pds[0].id)).activeRevision + 1,
+    },
+  ]) {
+    await assert.rejects(
+      withPlacedAccountWrite({ db, placement, ownership }, alice, () =>
+        storage.insertAccount({ ...alice, ...changes }),
+      ),
+      { code: "InvalidAccount" },
+    );
+  }
+  for (const table of [
+    "accounts",
+    "handle_claims",
+    "email_claims",
+    "account_bindings",
+  ])
+    assert.deepEqual(await db.read(table), []);
+  assert.equal(await ownership.pendingExternal(`account:${alice.did}`), null);
 });
 
 test("reopening the database preserves account ownership, claims and stored dates", async (t) => {
   const { path } = await fixture(t);
-  const initial = await openTestDatabase(path);
+  const initial = await openRegistryDatabase(path);
   const expiresAt = new Date("2030-01-02T03:04:05.000Z");
   try {
-    await createAccountStorage(initial, pds).insertAccount(alice);
+    await (await registryStorage(initial)).insertAccount(alice);
     await verifiedUser(initial, "verified-user", alice.email);
     await query(
       initial,
@@ -81,10 +247,10 @@ test("reopening the database preserves account ownership, claims and stored date
   } finally {
     await initial.close();
   }
-  const db = await openTestDatabase(path);
+  const db = await openRegistryDatabase(path);
   try {
-    const storage = createAccountStorage(db, pds);
-    assert.equal((await storage.getByDid(alice.did))?.email, alice.email);
+    const storage = createAccountStorage(db, async () => false);
+    assert.deepEqual(await storage.getByDid(alice.did), alice);
     assert.equal(
       (await storage.getVerifiedBinding(alice.did))?.userId,
       "verified-user",
@@ -122,9 +288,9 @@ test("reopening the database preserves account ownership, claims and stored date
 
 test("bound-account lookup returns only accounts with an established user binding", async (t) => {
   const { path } = fixture(t);
-  const db = await openTestDatabase(path);
+  const db = await openRegistryDatabase(path);
   try {
-    const storage = createAccountStorage(db, pds);
+    const storage = await registryStorage(db);
     await storage.insertAccount(alice);
     await verifiedUser(db, "verified-owner", alice.email);
 
@@ -145,9 +311,9 @@ test("bound-account lookup returns only accounts with an established user bindin
 
 test("one verified owner can bind multiple DID accounts with the same primary email", async (t) => {
   const { path } = fixture(t);
-  const db = await openTestDatabase(path);
+  const db = await openRegistryDatabase(path);
   try {
-    const storage = createAccountStorage(db, pds);
+    const storage = await registryStorage(db);
     const second = {
       ...alice,
       did: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
@@ -226,9 +392,9 @@ test("one verified owner can bind multiple DID accounts with the same primary em
 
 test("email-claim writes serialize primary sharing against exclusive claims", async (t) => {
   const { path } = fixture(t);
-  const db = await openTestDatabase(path);
+  const db = await openRegistryDatabase(path);
   try {
-    const storage = createAccountStorage(db, pds);
+    const storage = await registryStorage(db);
     await storage.insertAccount(alice);
     const second = {
       ...alice,
@@ -334,9 +500,9 @@ test("email-claim writes serialize primary sharing against exclusive claims", as
 
 test("authorized migration can share an email with an unbound DID and roll back its own binding", async (t) => {
   const { path } = fixture(t);
-  const db = await openTestDatabase(path);
+  const db = await openRegistryDatabase(path);
   try {
-    const storage = createAccountStorage(db, pds);
+    const storage = await registryStorage(db);
     const ownerId = "migration-owner";
     const now = Date.now();
     const incoming = {
@@ -353,11 +519,8 @@ test("authorized migration can share an email with an unbound DID and roll back 
     await browserSession(db, incoming.sessionId, ownerId, now, now + 600_000);
     const sourcePlcHead = "bafyreih" + "a".repeat(52);
     const migration = new ExternalMigrationService({
-      ownership: {
-        run: async (_did, _intent, operation) => operation(),
-        checkpoint: async () => {},
-        currentClaim: { operationId: "fixture" },
-      },
+      ownership: storage.ports.ownership,
+      placement: storage.ports.placement,
       transact: (operation) => db.transact(operation),
       workflows: {
         getActiveByDid: async () => null,
@@ -365,7 +528,7 @@ test("authorized migration can share an email with an unbound DID and roll back 
       },
       start: {
         createReservedWorkflow: async ({ reservation }) =>
-          storage.reserveExternalMigration(reservation),
+          storage.raw.reserveExternalMigration(reservation),
       },
       snapshots: {},
       accounts: storage,
@@ -441,6 +604,10 @@ test("authorized migration can share an email with an unbound DID and roll back 
       pdsUrl: incoming.targetPdsUrl,
     });
     assert.equal(imported.status, "provisioning");
+    assert.equal(
+      imported.pdsRevision,
+      (await storage.seeded.registry.readHost(imported.pdsId)).activeRevision,
+    );
     assert.equal(await storage.getVerifiedBinding(alice.did), null);
     assert.equal(
       (await storage.getVerifiedBinding(incoming.did)).userId,
@@ -454,9 +621,9 @@ test("authorized migration can share an email with an unbound DID and roll back 
 
 test("account and claims roll back on unique collision", async (t) => {
   const { path } = fixture(t);
-  const db = await openTestDatabase(path);
+  const db = await openRegistryDatabase(path);
   try {
-    const storage = createAccountStorage(db, pds);
+    const storage = await registryStorage(db);
     await storage.insertAccount(alice);
     const second = {
       ...alice,
@@ -484,13 +651,13 @@ test(
   },
   async (t) => {
     const { path, dir } = fixture(t),
-      db = await openTestDatabase(path);
+      db = await openRegistryDatabase(path);
     try {
-      await createAccountStorage(db, pds).insertAccount(alice);
+      await (await registryStorage(db)).insertAccount(alice);
       await query(db, "VACUUM INTO ?", [join(dir, "backup.sqlite")], "run");
-      const restored = await openTestDatabase(join(dir, "backup.sqlite"));
+      const restored = await openRegistryDatabase(join(dir, "backup.sqlite"));
       try {
-        const reader = createAccountStorage(restored, pds);
+        const reader = createAccountStorage(restored, [], async () => false);
         assert.equal((await reader.getByDid(alice.did)).email, alice.email);
         assert.equal(await reader.getHandleClaim(alice.handle), alice.did);
         assert.equal(restored.schema.version, 1);
@@ -505,9 +672,9 @@ test(
 
 test("synthetic imported DID binds only a recent verified owner then activates after placement", async (t) => {
   const { path } = await fixture(t);
-  const db = await openTestDatabase(path);
+  const db = await openRegistryDatabase(path);
   try {
-    const storage = createAccountStorage(db, pds);
+    const storage = await registryStorage(db);
     await verifiedUser(db, "owner", alice.email);
     await verifiedUser(db, "wrong", "wrong@example.test");
     assert.equal(
@@ -771,9 +938,9 @@ test("synthetic imported DID binds only a recent verified owner then activates a
 
 test("authorized migration shares an existing primary email without acquiring its unbound sibling", async (t) => {
   const { path } = await fixture(t);
-  const db = await openTestDatabase(path);
+  const db = await openRegistryDatabase(path);
   try {
-    const storage = createAccountStorage(db, pds);
+    const storage = await registryStorage(db);
     const now = Date.now();
     const hosted = {
       ...alice,
@@ -862,10 +1029,10 @@ test("authorized migration shares an existing primary email without acquiring it
 
 test("failed workflow insert rolls back identity reservation and permits retry", async (t) => {
   const { path } = await fixture(t);
-  const db = await openTestDatabase(path);
+  const db = await openRegistryDatabase(path);
   try {
-    const accounts = createAccountStorage(db, pds);
-    const start = createMigrationStartTransactor(db, accounts);
+    const accounts = await registryStorage(db);
+    const start = createMigrationStartTransactor(db, accounts.raw);
     const now = Date.now();
     await verifiedUser(db, "atomic-owner", alice.email);
     await browserSession(
@@ -909,9 +1076,7 @@ test("failed workflow insert rolls back identity reservation and permits retry",
       createdAt: timestamp,
       updatedAt: timestamp,
     };
-    const ownership = createOperationOwnership({
-      store: createOperationOwnershipStore(db),
-    });
+    const ownership = accounts.ports.ownership;
     const startOwned = () =>
       ownership.run(
         reservation.did,
@@ -924,9 +1089,19 @@ test("failed workflow insert rolls back identity reservation and permits retry",
         },
         () =>
           db.transact(async () => {
+            const placed = await accounts.ports.placement.reserve(
+              ownership.currentClaim,
+              "external-migration",
+              ownership.currentClaim.requestDigest,
+              ["external-target-key"],
+              reservation.targetPdsId,
+            );
             await start.createReservedWorkflow({
-              reservation,
-              workflow,
+              reservation: {
+                ...reservation,
+                targetPdsRevision: placed.revision,
+              },
+              workflow: { ...workflow, targetPdsRevision: placed.revision },
               owner: ownership.currentClaim,
             });
             await ownership.checkpoint(workflow.phase, {
@@ -1000,7 +1175,7 @@ test("failed workflow insert rolls back identity reservation and permits retry",
 
 test("arrival rows distinguish an unclaimed preparation from a claim, one live preparation per user", async (t) => {
   const { path } = fixture(t);
-  const db = await openTestDatabase(path);
+  const db = await openRegistryDatabase(path);
   try {
     const now = Date.now();
     const insert = (

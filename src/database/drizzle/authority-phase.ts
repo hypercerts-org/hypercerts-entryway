@@ -10,14 +10,8 @@ export function createAuthorityPhase(
 ) {
   const events = db.tables.authority_phase_events;
   async function read() {
-    const [mode] = await db.read("authority_mode");
     const rows = await db.read("authority_phase");
-    if (
-      mode?.id !== 1 ||
-      mode.mode !== "registry-bootstrap" ||
-      rows.length !== 1 ||
-      rows[0]?.id !== 1
-    )
+    if (rows.length !== 1 || rows[0]?.id !== 1)
       throw new Error("AuthorityPhaseConflict");
     const row = rows[0];
     if (
@@ -31,6 +25,16 @@ export function createAuthorityPhase(
   }
   return {
     read: () => db.transact(read),
+    transitionPdsLifecycle(
+      ...args: Parameters<PdsLifecycleStore["transition"]>
+    ) {
+      return db.transact(async () => {
+        const current = await read();
+        if (current.phase !== "registry-serving" || current.generation !== 2)
+          throw new Error("PdsLifecycleModeConflict");
+        return lifecycle.transition(...args);
+      });
+    },
     async activate(expectedGeneration: number, commandKey: string) {
       if (
         expectedGeneration !== 1 ||

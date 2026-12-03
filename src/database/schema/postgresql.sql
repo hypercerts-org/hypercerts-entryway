@@ -141,11 +141,6 @@ CREATE TABLE "arrivals" (
 	CONSTRAINT "arrival_complete" CHECK (("completed_at" IS NULL) OR ("completed_at" IS NOT NULL AND "bound_at" IS NOT NULL AND "activation_method" IS NOT NULL))
 );
 --> statement-breakpoint
-CREATE TABLE "authority_mode" (
-	"id" integer PRIMARY KEY,
-	"mode" text NOT NULL
-);
---> statement-breakpoint
 CREATE TABLE "authority_operations" (
 	"id" text PRIMARY KEY,
 	"kind" text NOT NULL,
@@ -183,13 +178,6 @@ CREATE TABLE "backup_emails" (
 	"email" text PRIMARY KEY,
 	"did" text NOT NULL,
 	"created_at" text NOT NULL
-);
---> statement-breakpoint
-CREATE TABLE "controller_challenges" (
-	"nonce" text PRIMARY KEY,
-	"context" text NOT NULL,
-	"expires_at" bigint NOT NULL,
-	"consumed_at" bigint
 );
 --> statement-breakpoint
 CREATE TABLE "custody_history" (
@@ -305,6 +293,7 @@ CREATE TABLE "migration_reservations" (
 	"session_id" text NOT NULL,
 	"target_pds_id" text NOT NULL,
 	"target_pds_url" text NOT NULL,
+	"target_pds_revision" integer,
 	"state" text NOT NULL,
 	"created_at" text NOT NULL,
 	CONSTRAINT "migration_reservation_state" CHECK ("state" IN ('reserved','placed','complete'))
@@ -564,7 +553,6 @@ CREATE UNIQUE INDEX "arrivals_handle_active" ON "arrivals" (lower("handle")) WHE
 CREATE INDEX "arrivals_handle" ON "arrivals" (lower("handle"),"created_at");--> statement-breakpoint
 CREATE INDEX "authority_operation_lease" ON "authority_operations" ("state","lease_expires_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "backup_emails_ci" ON "backup_emails" (lower("email"));--> statement-breakpoint
-CREATE INDEX "controller_challenge_expiry" ON "controller_challenges" ("expires_at");--> statement-breakpoint
 CREATE INDEX "custody_history_did" ON "custody_history" ("did");--> statement-breakpoint
 CREATE UNIQUE INDEX "email_claims_exclusive_ci" ON "email_claims" (lower("email")) WHERE "purpose" IN ('backup','pending');--> statement-breakpoint
 CREATE INDEX "external_operation_step" ON "external_operation_attempts" ("operation_id","step","created_at");--> statement-breakpoint

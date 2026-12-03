@@ -3,14 +3,26 @@ import assert from "node:assert/strict";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { loadConfig } from "../../dist/src/config.mjs";
-import { openDatabase } from "../../dist/src/database/connection.js";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
+import { placementClaimVerifier } from "../../dist/src/database/drizzle/pds-placement.js";
+import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
+import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
+import { readSandboxConfig } from "./sandbox-hosts.mjs";
+import {
+  openSandboxDatabase,
+  sandboxPlacementHosts,
+  sandboxRegistry,
+} from "./sandbox-registry.mjs";
+import { insertPlacedAccount } from "./registry-fixture.mjs";
 import { waitForMailpitCode } from "./helpers/mailpit.mjs";
 import { candidateIdentity } from "./candidate-identity.mjs";
 import { query } from "./database-inspection.mjs";
 const stage = process.argv[2];
 assert.ok(["login", "restart", "restore"].includes(stage));
-const config = await loadConfig();
+const config = {
+  ...(await loadConfig()),
+  pds: (await readSandboxConfig()).pds,
+};
 assert.equal(config.database.backend, "postgresql");
 assert.equal(process.env.DEPLOYMENT_MODE, "single-node");
 assert.equal(
@@ -18,14 +30,26 @@ assert.equal(
   false,
   "PostgreSQL profile must not create a SQLite fallback",
 );
-const db = await openDatabase(config.database);
-const storage = createAccountStorage(db, config.pds);
+const db = await openSandboxDatabase(config.database);
+// The account row is admitted through the served placement
+// (registry-fixture insertPlacedAccount); the fixture hosts are not a product
+// host source.
+const { placement } = await sandboxRegistry(db, config);
+const ownership = createOperationOwnership({
+  store: createOperationOwnershipStore(db),
+});
+const storage = createAccountStorage(
+  db,
+  placementClaimVerifier(placement, ownership),
+);
+const [host] = await sandboxPlacementHosts(db, config);
+assert.ok(host, "No enabled sandbox host");
 const account = {
   did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
   email: "database-profile@example.test",
   handle: `database-profile${config.handleDomains[0]}`,
-  pdsId: config.pds[0].id,
-  pdsUrl: config.pds[0].url,
+  pdsId: host.id,
+  pdsUrl: host.url,
   status: "active",
 };
 await mkdir("/profile", { recursive: true, mode: 0o700 });
@@ -72,7 +96,7 @@ try {
   if (stage === "login") {
     // This profile starts from an existing hosted account. Seed its trusted
     // Better Auth owner explicitly; login must not infer the binding by email.
-    await storage.insertAccount(account);
+    await insertPlacedAccount({ db, placement, ownership, storage }, account);
     const userId = await storage.ensureVerifiedEmailUser(account.email);
     await storage.bindVerifiedIdentity({
       did: account.did,
@@ -121,7 +145,9 @@ try {
     (await db.read("session")).map((row) => row.id).sort(),
     state.sessionIds,
   );
-  assert.equal((await storage.getByDid(account.did)).email, account.email);
+  const stored = await storage.getByDid(account.did);
+  assert.equal(stored.email, account.email);
+  assert.equal(stored.pdsId, account.pdsId);
   const selected = await query(
     db,
     "SELECT current_database() AS name",

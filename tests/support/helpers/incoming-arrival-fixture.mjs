@@ -9,6 +9,11 @@ import {
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import {
+  testDatabaseConfiguration,
+  verifiedUser,
+  query,
+} from "../database-fixture.mjs";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import { cidForCbor } from "@atproto/common";
 import * as plc from "@did-plc/lib";
@@ -21,49 +26,22 @@ import { createBrowserFlow } from "../../../dist/src/http/browser-flow.mjs";
 import { createOperationOwnership } from "../../../dist/src/accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "../../../dist/src/database/drizzle/operation-ownership.js";
 import { createAccountStorage } from "../../../dist/src/database/drizzle/account-storage.js";
-import {
-  openTestDatabase,
-  testDatabaseConfiguration,
-  verifiedUser,
-  query,
-} from "../database-fixture.mjs";
 import { openDatabase } from "../../../dist/src/database/connection.js";
+import {
+  seedRegistry,
+  placementClaimVerifier,
+  registryAccountResources,
+  withPlacedAccountWrite,
+} from "../registry-fixture.mjs";
 
 export const endpoint = "https://destination.example.test";
 export const sourceEndpoint = "https://source.example.test";
 export const email = "destination@example.test";
 export const handle = "destination.example.test";
 
-export async function fixture(
-  t,
-  mode = "modern",
-  mutation = "",
-  fault = "",
-  placement,
-  options = {},
-) {
-  const directory = mkdtempSync(join(tmpdir(), "arrival-preparation-"));
-  const path = join(directory, "authority.sqlite");
-  const targetEndpoint = options.targetEndpoint ?? endpoint;
-  const open = async () =>
-    options.registry
-      ? openDatabase(
-          await testDatabaseConfiguration(path),
-          "registry-bootstrap",
-        )
-      : openTestDatabase(path);
-  let db = await open();
-  t.after(async () => {
-    await db.close();
-    rmSync(directory, { recursive: true, force: true });
-  });
-  const source = await Secp256k1Keypair.create();
-  const recovery = await Secp256k1Keypair.create();
-  const hot = await Secp256k1Keypair.create({ exportable: true });
-  const repository = await Secp256k1Keypair.create();
-  let predecessor;
-  if (mode === "legacy") {
-    predecessor = await plc.deprecatedSignCreate(
+async function signPredecessor(mode, mutation, { source, recovery }) {
+  if (mode === "legacy")
+    return plc.deprecatedSignCreate(
       {
         type: "create",
         signingKey: source.did(),
@@ -74,24 +52,24 @@ export async function fixture(
       },
       recovery,
     );
-  } else {
-    const keys = [recovery.did(), source.did()];
-    if (mutation === "full" || mutation === "near-full")
-      for (let index = 0; index < (mutation === "full" ? 3 : 2); index++)
-        keys.push((await Secp256k1Keypair.create()).did());
-    predecessor = await plc.signOperation(
-      plc.formatAtprotoOp({
-        signingKey: source.did(),
-        handle: mutation === "distinct-handle" ? "source.example.test" : handle,
-        pds: sourceEndpoint,
-        rotationKeys: keys,
-        prev: null,
-      }),
-      recovery,
-    );
-  }
-  const did = await plc.didForCreateOp(predecessor);
-  const head = String(await cidForCbor(predecessor));
+  const keys = [recovery.did(), source.did()];
+  const extraKeys = { full: 3, "near-full": 2 }[mutation] ?? 0;
+  for (let index = 0; index < extraKeys; index++)
+    keys.push((await Secp256k1Keypair.create()).did());
+  return plc.signOperation(
+    plc.formatAtprotoOp({
+      signingKey: source.did(),
+      handle: mutation === "distinct-handle" ? "source.example.test" : handle,
+      pds: sourceEndpoint,
+      rotationKeys: keys,
+      prev: null,
+    }),
+    recovery,
+  );
+}
+
+/** The directory's audit log for the predecessor, damaged as `mutation` asks. */
+async function auditLog({ did, head, predecessor, mutation, source }) {
   const audit = [
     {
       did,
@@ -121,11 +99,192 @@ export async function fixture(
       createdAt: new Date().toISOString(),
     });
   }
+  return audit;
+}
+
+function getAccountInfoResponse({ backendState, did, handle }, options) {
+  assert.match(options.headers.authorization, /^Basic /);
+  if (backendState.mode === "network") throw new Error("network unavailable");
+  if (backendState.mode === "malformed") return Response.json({ did });
+  if (!backendState.exists)
+    return Response.json({ error: "NotFound" }, { status: 404 });
+  return Response.json({
+    did: backendState.mode === "wrong-did" ? "did:plc:wrong" : did,
+    handle,
+    indexedAt: new Date().toISOString(),
+    ...backendState.adminExtras,
+    ...(backendState.deactivated
+      ? { deactivatedAt: new Date().toISOString() }
+      : {}),
+  });
+}
+
+async function createAccountResponse(context, options) {
+  const { backendState, audit, did, handle, repository } = context;
+  backendState.creates++;
+  const body = JSON.parse(options.body);
+  const recorded = (
+    await query(
+      context.database(),
+      "SELECT operation FROM arrival_signed_operations WHERE kind = 'destination-move'",
+    )
+  )[0];
+  assert.deepEqual(body.plcOp, JSON.parse(recorded.operation));
+  assert.equal((await context.arrivals.readArrivalAccess(did)).bound, false);
+  assert.equal(body.handle, handle);
+  assert.equal(body.did, did);
+  assert.equal(body.plcOp.verificationMethods.atproto, repository.did());
+  assert.equal(
+    body.plcOp.services.atproto_pds.endpoint,
+    context.expectedPlcEndpoint,
+  );
+  assert.equal(typeof body.plcOp.sig, "string");
+  assert.ok(body.plcOp.sig.length > 0);
+  backendState.exactMove = body.plcOp;
+  if (backendState.mode === "creation-rejected")
+    return Response.json({ error: "InvalidRequest" }, { status: 400 });
+  if (backendState.mode !== "unchanged-head")
+    audit.push({
+      did,
+      operation: body.plcOp,
+      cid: String(await cidForCbor(body.plcOp)),
+      nullified: false,
+      createdAt: new Date().toISOString(),
+    });
+  if (backendState.mode === "malformed-head") audit.at(-1).cid = "invalid";
+  if (backendState.mode !== "published-absent") backendState.exists = true;
+  if (["creation-lost", "published-absent"].includes(backendState.mode))
+    throw new Error("creation response lost");
+  return Response.json({
+    did,
+    handle,
+    accessJwt: "discarded-access",
+    refreshJwt: "discarded-refresh",
+  });
+}
+
+async function activationResponse({ backendState }, options) {
+  backendState.activations++;
+  assert.equal(options.headers.authorization.startsWith("Basic "), true);
+  await backendState.onActivate?.();
+  if (backendState.mode === "activation-dropped")
+    throw new Error("activation request dropped");
+  if (backendState.mode === "activation-rejected")
+    return Response.json({ error: "InvalidRequest" }, { status: 400 });
+  if (backendState.mode !== "activation-ignored")
+    backendState.deactivated = false;
+  if (backendState.mode === "activation-lost")
+    throw new Error("activation response lost");
+  return Response.json({});
+}
+
+async function pauseResponse({ backendState, did, arrivals }, options) {
+  backendState.pauses++;
+  assert.deepEqual(JSON.parse(options.body), {
+    subject: { $type: "com.atproto.admin.defs#repoRef", did },
+    deactivated: { applied: true },
+  });
+  assert.equal((await arrivals.readArrivalAccess(did)).bound, false);
+  if (backendState.mode === "pause-rejected")
+    return Response.json({ error: "InvalidRequest" }, { status: 400 });
+  backendState.deactivated = true;
+  if (backendState.mode === "pause-lost")
+    throw new Error("pause response lost");
+  return Response.json({});
+}
+
+async function reservationResponse(context, url, options) {
+  const { backendState, did, repository, targetEndpoint } = context;
+  context.onReservation();
+  assert.equal(
+    String(url),
+    String(
+      new URL("/xrpc/com.atproto.server.reserveSigningKey", targetEndpoint),
+    ),
+  );
+  assert.deepEqual(JSON.parse(options.body), { did });
+  assert.equal(options.headers.authorization, undefined);
+  const rows = await query(
+    context.database(),
+    "SELECT * FROM arrival_reservations",
+  );
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].signing_key, null);
+  if (backendState.reservation === "lost")
+    throw new Error("reservation response lost");
+  if (backendState.reservation === "http")
+    return new Response("{}", { status: 503 });
+  return Response.json({ signingKey: repository.did() });
+}
+
+/** Stub of the destination PDS admin and XRPC endpoints, driven by
+ * `context.backendState`. */
+function backendFetch(context) {
+  const { backendState } = context;
+  return async (url, options) => {
+    const parsedUrl = new URL(url);
+    const route = parsedUrl.pathname;
+    backendState.calls.push(route.split("/").at(-1));
+    if (route.endsWith("importRepo")) {
+      backendState.dataWrites++;
+      return Response.json({});
+    }
+    if (route.endsWith("getAccountInfo"))
+      return getAccountInfoResponse(context, options);
+    if (route.endsWith("createAccount"))
+      return createAccountResponse(context, options);
+    if (route.endsWith("updateSubjectStatus")) {
+      return JSON.parse(options.body).deactivated.applied === false
+        ? activationResponse(context, options)
+        : pauseResponse(context, options);
+    }
+    return reservationResponse(context, url, options);
+  };
+}
+
+export async function fixture(
+  t,
+  mode = "modern",
+  mutation = "",
+  fault = "",
+  options = {},
+) {
+  const directory = mkdtempSync(join(tmpdir(), "arrival-preparation-"));
+  const path = join(directory, "authority.sqlite");
+  const targetEndpoint = options.targetEndpoint ?? endpoint;
+  const open = async () => openDatabase(await testDatabaseConfiguration(path));
+  let db = await open();
+  t.after(async () => {
+    await db.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const source = await Secp256k1Keypair.create();
+  const recovery = await Secp256k1Keypair.create();
+  const hot = await Secp256k1Keypair.create({ exportable: true });
+  const repository = await Secp256k1Keypair.create();
+  const predecessor = await signPredecessor(mode, mutation, {
+    source,
+    recovery,
+  });
+  const did = await plc.didForCreateOp(predecessor);
+  const head = String(await cidForCbor(predecessor));
+  const audit = await auditLog({ did, head, predecessor, mutation, source });
+  // Registry staging normalizes host URLs; keep the configured entry identical
+  // so the account storage host guard admits the placed account.
+  const targetUrl = new URL(targetEndpoint).toString();
+  // Expected DID document endpoint, derived independently of the product's own
+  // policy helper so the stub stays a test oracle, not its mirror: the stock
+  // path publishes the bare origin, a staged revision keeps its exact URL
+  // including any path.
+  const expectedPlcEndpoint =
+    options.stagedIncomingMigration === true
+      ? targetUrl
+      : new URL(targetEndpoint).origin;
   const hosts = [
     {
       id: "pds1",
-      url: targetEndpoint,
-      internalUrl: targetEndpoint,
+      url: targetUrl,
+      internalUrl: targetUrl,
       did: "did:web:destination.example.test",
     },
     {
@@ -134,117 +293,52 @@ export async function fixture(
       did: "did:web:other.example.test",
     },
   ];
-  if (options.registry) {
-    const { randomBytes } = await import("node:crypto");
-    const { createPdsRegistry } =
-      await import("../../../dist/src/database/drizzle/pds-registry.js");
-    const { createPdsOutboundCheckStore } =
-      await import("../../../dist/src/database/drizzle/pds-registry-checks.js");
-    const { createPdsEnrollment } =
-      await import("../../../dist/src/database/drizzle/pds-registry-enrollment.js");
-    const { createPdsHealthStore } =
-      await import("../../../dist/src/database/drizzle/pds-health.js");
-    const { createPdsLifecycle } =
-      await import("../../../dist/src/database/drizzle/pds-lifecycle.js");
-    const { createPdsPlacement } =
-      await import("../../../dist/src/database/drizzle/pds-placement.js");
-    const { parsePdsRegistryKeyring } =
-      await import("../../../dist/src/database/pds-registry-crypto.js");
-    const keys = parsePdsRegistryKeyring({
-      activeKeyId: "key",
-      keys: { key: randomBytes(32).toString("base64") },
-    });
-    const trust = {
-      issuer: "https://entryway.example.test",
-      serviceDid: "did:web:entryway.example.test",
-      jwtPublicKeyHex: "public",
-      plcRotationKeyDid: "did:key:fixture",
-    };
-    const policyFor = options.registryPolicy ?? (() => "policy");
-    const registry = createPdsRegistry(db, keys, () => trust);
-    const checks = createPdsOutboundCheckStore(db, () => trust, policyFor);
-    const health = createPdsHealthStore(db);
-    const enrollment = createPdsEnrollment(db, registry, checks);
-    const lifecycle = createPdsLifecycle(
-      db,
-      registry,
-      health,
-      () => trust,
-      policyFor,
-    );
-    await registry.stageHostWithCredentials(
-      {
-        host: {
-          hostId: "pds1",
-          serviceDid: hosts[0].did,
-          publicUrl: targetEndpoint,
-          internalUrl: targetEndpoint,
-          order: 0,
-        },
-        credentials: {
-          outboundPassword: "fixture-admin-password",
-          inboundToken: randomBytes(32).toString("base64url"),
-        },
-      },
-      0,
-      "stage",
-    );
-    const attempt = await checks.begin("pds1", 1);
-    const receipt = await checks.complete("pds1", 1, attempt.attemptId, {
-      publicDidOk: true,
-      internalDidOk: true,
-      publicMetadataOk: true,
-      internalMetadataOk: true,
-      adminAttempted: true,
-      adminOk: true,
-      reason: "ok",
-    });
-    const attestation = await enrollment.attest("pds1", {
-      revision: 1,
-      receiptId: receipt.receiptId,
-      idempotencyKey: "attest",
-      emptyStock: true,
-      manifestApplied: true,
-      callbackCredentialApplied: true,
-      restartedBeforeCheck: true,
-    });
-    await enrollment.associate("pds1", {
-      revision: 1,
-      attestationId: attestation.attestationId,
-      idempotencyKey: "associate",
-    });
-    for (let index = 0; index < 2; index++)
-      await health.complete(
-        await health.claim(
-          "pds1",
-          1,
-          30000,
-          0,
-          policyFor(await registry.readHostRevision("pds1", 1)),
-        ),
+  // The destination host is a seeded, enabled registry host. Tests may supply
+  // a stub placement instead; only its operator CLI path differs from this
+  // fixture: an unassociated staged revision cannot pass the operator checks,
+  // so a staged fixture seed writes the association rows directly (see
+  // seedRegistry).
+  const seeded = options.placement
+    ? undefined
+    : await seedRegistry(
+        db,
+        [
+          {
+            ...hosts[0],
+            adminPassword: "fixture-admin-password",
+            ...(options.stagedIncomingMigration === true
+              ? { stagedIncomingMigration: true }
+              : {}),
+          },
+        ],
         {
-          publicOk: true,
-          internalOk: true,
+          ...(options.registryVerifier
+            ? { verifier: options.registryVerifier }
+            : {}),
+          ...(options.registryPolicy ? { policy: options.registryPolicy } : {}),
         },
       );
-    await lifecycle.transition("pds1", "enable", 1, 0, "enable");
-    placement = createPdsPlacement(db, () => trust, policyFor, keys);
+  let placement = options.placement ?? seeded?.placement(db);
+  if (seeded)
     options.onRegistry?.({
-      lifecycle,
-      registry,
+      lifecycle: seeded.lifecycle,
+      registry: seeded.registry,
       placement,
-      checks,
-      keys,
-      trust,
+      checks: seeded.checks,
+      enrollment: seeded.enrollment,
+      health: seeded.health,
+      policyFor: seeded.policyFor,
+      keys: seeded.keyring,
+      trust: seeded.trust,
     });
-  }
-  const storage = createAccountStorage(db, hosts);
+  const storage = createAccountStorage(db, (row, state) =>
+    placementClaimVerifier(placement, ownership)(row, state),
+  );
   // The application's own arrival persistence, never a fixture copy.
   const arrivalStorage = () =>
     createIncomingArrivalStorage({
       db,
-      config: { pds: hosts },
-      accounts: { storage, ...(placement ? { placement } : {}) },
+      accounts: { storage, placement },
     });
   const arrivals = arrivalStorage();
   await verifiedUser(db, "destination-user", email);
@@ -277,7 +371,6 @@ export async function fixture(
   };
   const config = {
     inviteCodeRequired: true,
-    pds: hosts,
     issuer: "https://entryway.example.test",
     clientUrl: "https://client.example.test",
     serviceDid: "did:web:entryway.example.test",
@@ -300,15 +393,28 @@ export async function fixture(
   });
   let publicationMode = "normal";
   let directoryFault = "";
+  // A stub placement has no seeded verifier. Composition requires one, so the
+  // stub supplies a verifier that fails loudly if a test reaches host checks.
+  const registryVerifier =
+    options.registryVerifier ??
+    seeded?.verifier ??
+    new Proxy(
+      {},
+      {
+        get: (_target, name) => () => {
+          throw new Error(`Unexpected registry verification: ${String(name)}`);
+        },
+      },
+    );
   let directoryReads = 0;
   let plcReads = 0;
   let credentialsIssued = 0;
   const publicationAttempts = [];
   const accounts = {
-    ...(placement ? { placement } : {}),
-    ...(options.registryVerifier
-      ? { registryVerifier: options.registryVerifier }
-      : {}),
+    placement,
+    resourceFor: (row) => registryAccountResources(placement).resourceFor(row),
+    associatedPds: () => placement.associatedResources(),
+    registryVerifier: registryVerifier,
     ownership,
     storage,
     get: (value) => storage.getByDid(value),
@@ -404,118 +510,20 @@ export async function fixture(
   t.after(() => {
     globalThis.fetch = originalFetch;
   });
-  globalThis.fetch = async (url, options) => {
-    const parsedUrl = new URL(url);
-    backendState.calls.push(parsedUrl.pathname.split("/").at(-1));
-    if (parsedUrl.pathname.endsWith("importRepo")) {
-      backendState.dataWrites++;
-      return Response.json({});
-    }
-    if (parsedUrl.pathname.endsWith("getAccountInfo")) {
-      assert.match(options.headers.authorization, /^Basic /);
-      if (backendState.mode === "network")
-        throw new Error("network unavailable");
-      if (backendState.mode === "malformed") return Response.json({ did });
-      if (!backendState.exists)
-        return Response.json({ error: "NotFound" }, { status: 404 });
-      return Response.json({
-        did: backendState.mode === "wrong-did" ? "did:plc:wrong" : did,
-        handle,
-        indexedAt: new Date().toISOString(),
-        ...backendState.adminExtras,
-        ...(backendState.deactivated
-          ? { deactivatedAt: new Date().toISOString() }
-          : {}),
-      });
-    }
-    if (parsedUrl.pathname.endsWith("createAccount")) {
-      backendState.creates++;
-      const body = JSON.parse(options.body);
-      const recorded = (
-        await query(
-          db,
-          "SELECT operation FROM arrival_signed_operations WHERE kind = 'destination-move'",
-        )
-      )[0];
-      assert.deepEqual(body.plcOp, JSON.parse(recorded.operation));
-      assert.equal((await arrivals.readArrivalAccess(did)).bound, false);
-      assert.equal(body.handle, handle);
-      assert.equal(body.did, did);
-      assert.equal(body.plcOp.verificationMethods.atproto, repository.did());
-      assert.equal(body.plcOp.services.atproto_pds.endpoint, targetEndpoint);
-      assert.equal(typeof body.plcOp.sig, "string");
-      assert.ok(body.plcOp.sig.length > 0);
-      backendState.exactMove = body.plcOp;
-      if (backendState.mode === "creation-rejected")
-        return Response.json({ error: "InvalidRequest" }, { status: 400 });
-      if (backendState.mode !== "unchanged-head")
-        audit.push({
-          did,
-          operation: body.plcOp,
-          cid: String(await cidForCbor(body.plcOp)),
-          nullified: false,
-          createdAt: new Date().toISOString(),
-        });
-      if (backendState.mode === "malformed-head") audit.at(-1).cid = "invalid";
-      if (backendState.mode !== "published-absent") backendState.exists = true;
-      if (["creation-lost", "published-absent"].includes(backendState.mode))
-        throw new Error("creation response lost");
-      return Response.json({
-        did,
-        handle,
-        accessJwt: "discarded-access",
-        refreshJwt: "discarded-refresh",
-      });
-    }
-    if (
-      parsedUrl.pathname.endsWith("updateSubjectStatus") &&
-      JSON.parse(options.body).deactivated.applied === false
-    ) {
-      backendState.activations++;
-      assert.equal(options.headers.authorization.startsWith("Basic "), true);
-      await backendState.onActivate?.();
-      if (backendState.mode === "activation-dropped")
-        throw new Error("activation request dropped");
-      if (backendState.mode === "activation-rejected")
-        return Response.json({ error: "InvalidRequest" }, { status: 400 });
-      if (backendState.mode !== "activation-ignored")
-        backendState.deactivated = false;
-      if (backendState.mode === "activation-lost")
-        throw new Error("activation response lost");
-      return Response.json({});
-    }
-    if (parsedUrl.pathname.endsWith("updateSubjectStatus")) {
-      backendState.pauses++;
-      assert.deepEqual(JSON.parse(options.body), {
-        subject: { $type: "com.atproto.admin.defs#repoRef", did },
-        deactivated: { applied: true },
-      });
-      assert.equal((await arrivals.readArrivalAccess(did)).bound, false);
-      if (backendState.mode === "pause-rejected")
-        return Response.json({ error: "InvalidRequest" }, { status: 400 });
-      backendState.deactivated = true;
-      if (backendState.mode === "pause-lost")
-        throw new Error("pause response lost");
-      return Response.json({});
-    }
-    reservations++;
-    assert.equal(
-      String(url),
-      String(
-        new URL("/xrpc/com.atproto.server.reserveSigningKey", targetEndpoint),
-      ),
-    );
-    assert.deepEqual(JSON.parse(options.body), { did });
-    assert.equal(options.headers.authorization, undefined);
-    const rows = await query(db, "SELECT * FROM arrival_reservations");
-    assert.equal(rows.length, 1);
-    assert.equal(rows[0].signing_key, null);
-    if (backendState.reservation === "lost")
-      throw new Error("reservation response lost");
-    if (backendState.reservation === "http")
-      return new Response("{}", { status: 503 });
-    return Response.json({ signingKey: repository.did() });
-  };
+  globalThis.fetch = backendFetch({
+    backendState,
+    audit,
+    did,
+    handle,
+    repository,
+    expectedPlcEndpoint,
+    targetEndpoint,
+    database: () => db,
+    arrivals,
+    onReservation: () => {
+      reservations++;
+    },
+  });
   const legacy = await createLegacy({ db, config, accounts });
   const composed = await composeIncomingArrival({
     db,
@@ -525,6 +533,10 @@ export async function fixture(
     legacy,
     authentication,
     browserFlow,
+    // Registry destinations speak through the controlled transport; the
+    // TLS atmosphere fixtures pass the pinned transport instead.
+    registryTransport:
+      options.registryTransport ?? ((url, request) => fetch(url, request)),
   });
   return {
     get db() {
@@ -532,15 +544,25 @@ export async function fixture(
     },
     legacy,
     storage,
+    insertPlacedAccount: (row, userId) =>
+      withPlacedAccountWrite({ db, placement, ownership }, row, (placed) =>
+        storage.insertAccount({ ...row, ...placed }, userId),
+      ),
+    get placement() {
+      return placement;
+    },
+    registryVerifier: registryVerifier,
     arrivals,
     backendState,
     async reopen() {
       await db.close();
       db = await open();
+      placement = options.placement ?? seeded?.placement(db);
       return arrivalStorage();
     },
     request,
     config,
+    hosts,
     principal,
     ownership,
     store,

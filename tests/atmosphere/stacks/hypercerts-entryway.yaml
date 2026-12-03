@@ -43,6 +43,7 @@ services:
       - entryway-config:/config
       - pds1-config:/pds1-config
       - pds2-config:/pds2-config
+      - registry-fixture:/fixture
       - source-fixture-public:/run/fixture-public
       - source-fixture-token:/run/secrets
   entryway: &entryway-node
@@ -53,6 +54,7 @@ services:
       - ../artifacts:/app/artifacts:z
       - entryway-config:/config:ro
       - entryway-data:/data
+      - public-ca:/ca:ro
       - source-fixture-token:/run/secrets:ro
     environment:
       <<: *runtime-env
@@ -63,6 +65,16 @@ services:
       OAUTH_TRUSTED_CLIENTS: https://client.entryway.example.com/client-metadata.json,https://client.entryway.example.com/client-metadata-secondary.json
       SOURCE_FIXTURE_URL: http://source-fixture:3313
       SOURCE_FIXTURE_TOKEN_FILE: /run/secrets/source-fixture-token
+      # Registry authority inputs on the entryway config volume (written by the
+      # configure service); /ca holds the sandbox TLS gateway root.
+      PDS_REGISTRY_KEYRING_FILE: /config/registry-keyring.json
+      PDS_REGISTRY_TARGETS_FILE: /config/registry-targets.json
+      PDS_REGISTRY_CA_FILE: /ca/root.crt
+      PDS_HEALTH_CONTACTS_FILE: /config/health-contacts.json
+      PDS_HEALTH_INTERVAL_MS: "1000"
+      PDS_HEALTH_TIMEOUT_MS: "500"
+      # Sandbox test machinery only; never set it in a deployment.
+      ENTRYWAY_TEST_CLIENT: "1"
     depends_on:
       configure: { condition: service_completed_successfully }
       plc: { condition: service_healthy }
@@ -175,6 +187,7 @@ services:
       MAILPIT_URL: https://mailpit.atmosbox.test
     volumes:
       - entryway-config:/config:ro
+      - registry-fixture:/fixture:ro
       # Writable so contracts can record the access tokens they mint, as the
       # provider records the tokens it issues; the browser service is too.
       - entryway-data:/entryway-data
@@ -199,6 +212,7 @@ services:
       MAILPIT_URL: https://mailpit.atmosbox.test
     volumes:
       - entryway-config:/config:ro
+      - registry-fixture:/fixture:ro
       - entryway-data:/entryway-data
       - mail-capture-data:/capture:ro
       - ../artifacts:/app/artifacts:z
@@ -213,6 +227,7 @@ volumes:
   entryway-config: {}
   pds1-config: {}
   pds2-config: {}
+  registry-fixture: {}
   entryway-data: {}
   cluster1-data: {}
   cluster2-data: {}

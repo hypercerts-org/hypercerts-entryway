@@ -5,7 +5,7 @@ const config = JSON.parse(
   await readFile(process.env.SERVICE_CONFIG_PATH, "utf8"),
 );
 assert.deepEqual(
-  Object.keys(config).sort(),
+  Object.keys(config).sort((a, b) => Number(a > b) - Number(a < b)),
   [
     "handleDomains",
     "issuer",
@@ -14,7 +14,7 @@ assert.deepEqual(
     "plcRotationKeyDid",
     "plcUrl",
     "serviceDid",
-  ].sort(),
+  ].sort((a, b) => Number(a > b) - Number(a < b)),
 );
 assert.equal(config.pds.length, 1);
 const host = config.pds[0];

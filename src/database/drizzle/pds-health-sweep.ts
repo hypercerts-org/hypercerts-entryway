@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, gt, ne } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, ne } from "drizzle-orm";
 import type { DatabaseExecutor } from "../executor.js";
 import type { PdsHealthIncidents } from "./pds-health-incidents.js";
 
@@ -23,8 +23,7 @@ export function createPdsHealthSweep(
     const [row] = await db.read("pds_health_sweep", { where: eq(sweep.id, 1) });
     const now = Math.max(await db.databaseTime(), row?.last_clock ?? 0);
     if (
-      !row ||
-      row.claim_id !== claim.id ||
+      row?.claim_id !== claim.id ||
       row.generation !== claim.generation ||
       row.lease_expires_at === null ||
       row.lease_expires_at <= now
@@ -96,14 +95,11 @@ export function createPdsHealthSweep(
           );
           return false;
         }
-        if (
-          host.active_revision !== null &&
-          host.active_revision === host.revision
-        ) {
+        if (host.active_revision !== null) {
           const [association] = await db.read("pds_host_enrollment_events", {
             where: and(
               eq(events.host_id, host.id),
-              eq(events.kind, "associate"),
+              inArray(events.kind, ["associate", "promote"]),
               eq(events.revision, host.active_revision),
             ),
             limit: 1,

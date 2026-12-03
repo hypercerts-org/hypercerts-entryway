@@ -2,10 +2,13 @@ import { noExternalResult } from "./operation-ownership.js";
 import { ensureValidHandle, isValidDid, isValidHandle } from "@atproto/syntax";
 import { validateHostedHandle } from "./input-schema.js";
 import { HttpError } from "../http/http-error.mjs";
-import { xrpc, registryXrpc } from "../pds/client.mjs";
+import { registryXrpc } from "../pds/client.mjs";
 import { authorizeRegistryAttempt } from "../pds/registry-policy.mjs";
 import { pdsVerifierPolicy } from "../pds/registry-targets.mjs";
-import { registryPdsTarget } from "../pds/registry-transport.mjs";
+import {
+  registryPdsTarget,
+  registryPdsFetch,
+} from "../pds/registry-transport.mjs";
 
 export function createAccountPrimitives({
   db,
@@ -14,6 +17,7 @@ export function createAccountPrimitives({
   ownership,
   placement,
   registryVerifier,
+  registryTransport = registryPdsFetch,
 }) {
   const claimHandle = async (handle, did) =>
     await storage.reserveHandle(handle, did);
@@ -37,14 +41,14 @@ export function createAccountPrimitives({
   const list = async () => await storage.listAccounts();
   const save = async (row) => await storage.saveAccount(row);
   const pdsFor = async (row) => {
-    if (!placement) return config.pds.find((p) => p.id === row.pdsId);
     if (!Number.isSafeInteger(row.pdsRevision) || row.pdsRevision < 1)
       throw new HttpError(
         409,
         "AccountUnavailable",
         "The saved data server is unavailable",
       );
-    const pds = await placement.resolveAuthenticated(
+    // A settled account follows its host's active revision.
+    const pds = await placement.resolveAuthenticatedCurrent(
       row.pdsId,
       row.pdsRevision,
       (revision) => pdsVerifierPolicy(revision, registryVerifier),
@@ -59,9 +63,7 @@ export function createAccountPrimitives({
   };
   const admin = async (row, nsid, body, { previousHandle } = {}) => {
     const p = await pdsFor(row);
-    const credentials = placement
-      ? await placement.resolveMigration(row.pdsId, row.pdsRevision)
-      : p;
+    const credentials = await placement.resolveMigration(row.pdsId, p.revision);
     if (
       !p ||
       !credentials ||
@@ -74,40 +76,37 @@ export function createAccountPrimitives({
         "The saved data server is unavailable",
       );
     const call = async (method, input) => {
-      if (placement) await pdsFor(row);
-      return placement
-        ? registryXrpc(
-            p.internalUrl,
-            method,
-            input,
-            authorization,
-            registryVerifier,
-          )
-        : xrpc(p.internalUrl, method, input, authorization);
-    };
-    if (placement)
-      registryPdsTarget(
-        new URL(`/xrpc/${nsid}`, p.internalUrl),
+      await pdsFor(row);
+      return registryXrpc(
+        p.internalUrl,
+        method,
+        input,
+        authorization,
         registryVerifier,
-        1024 * 1024,
+        registryTransport,
       );
-    const authorization = `Basic ${Buffer.from(`admin:${credentials.adminPassword}`).toString("base64")}`;
+    };
+    registryPdsTarget(
+      new URL(`/xrpc/${nsid}`, p.internalUrl),
+      registryVerifier,
+      1024 * 1024,
+    );
+    const basicCredentials = Buffer.from(
+      `admin:${credentials.adminPassword}`,
+    ).toString("base64");
+    const authorization = `Basic ${basicCredentials}`;
     return ownership.dispatch(
       {
         step: nsid,
         target: p.url ?? p.internalUrl,
         method: nsid,
         intent: body,
-        ...(placement
-          ? {
-              authorizeAttempt: authorizeRegistryAttempt(
-                db,
-                placement,
-                registryVerifier,
-                p,
-              ),
-            }
-          : {}),
+        authorizeAttempt: authorizeRegistryAttempt(
+          db,
+          placement,
+          registryVerifier,
+          p,
+        ),
       },
       {
         ...noExternalResult,

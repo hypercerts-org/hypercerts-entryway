@@ -1,3 +1,9 @@
+import {
+  seedRegistry,
+  registryWorkerContext,
+  placementClaimVerifier,
+  insertPlacedAccount,
+} from "../support/registry-fixture.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { eq } from "drizzle-orm";
@@ -170,7 +176,7 @@ test("acknowledged public projection resumes without replay and malformed persis
   await assert.rejects(
     owner.run("did:plc:projection", request, async () => {
       await owner.dispatch(input, callbacks);
-      throw Error("paused after acknowledgement");
+      throw new Error("paused after acknowledgement");
     }),
     /paused after acknowledgement/,
   );
@@ -188,7 +194,7 @@ test("acknowledged public projection resumes without replay and malformed persis
       await owner.dispatch(descriptor, {
         ...noExternalResult,
         send: async () => {
-          throw Error("response lost");
+          throw new Error("response lost");
         },
         observe: async () => ({ state: "diverged" }),
       });
@@ -221,7 +227,7 @@ test("operator-approved unapplied recovery records a new attempt; divergent obse
     ...noExternalResult,
     send: async () => {
       sends++;
-      if (sends === 1) throw Error("before acknowledgement");
+      if (sends === 1) throw new Error("before acknowledgement");
     },
     observe: async () => ({ state }),
   };
@@ -256,7 +262,7 @@ test("replay-safe recovery retains a truthful previous-attempt disposition", asy
   const callbacks = {
     ...noExternalResult,
     send: async () => {
-      if (++sends === 1) throw Error("response lost after effect");
+      if (++sends === 1) throw new Error("response lost after effect");
     },
     observe: async () => ({ state: "replay-safe" }),
   };
@@ -353,22 +359,34 @@ for (const fault of ["delayed-response", "paused-preflight"])
         pds: [
           {
             id: "pds1",
-            url: origin,
-            internalUrl: origin,
+            url: "https://pds.example.test/",
+            internalUrl: "https://pds.example.test/",
+            did: "did:web:pds.example.test",
             adminPassword: "fixture-only",
           },
         ],
       };
       const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
-      await createAccountStorage(db, config.pds).insertAccount({
-        did,
-        email: "owned@example.test",
-        handle: "owned.example.test",
-        pdsId: "pds1",
-        pdsUrl: origin,
-        status: "deactivated",
-        createdAt: new Date().toISOString(),
-      });
+      const seeded = await seedRegistry(db, config.pds);
+      const placement = seeded.placement(db);
+      const coordinator = createOperationOwnership({ store });
+      const storage = createAccountStorage(
+        db,
+        placementClaimVerifier(placement, coordinator),
+      );
+      const registry = registryWorkerContext(seeded);
+      await insertPlacedAccount(
+        { db, placement, ownership: coordinator, storage },
+        {
+          did,
+          email: "owned@example.test",
+          handle: "owned.example.test",
+          pdsId: "pds1",
+          pdsUrl: origin,
+          status: "deactivated",
+          createdAt: new Date().toISOString(),
+        },
+      );
       const first = await ownershipProcess(t, configuration),
         second = await ownershipProcess(t, configuration);
       assert.notEqual(first.identity.processId, second.identity.processId);
@@ -377,10 +395,17 @@ for (const fault of ["delayed-response", "paused-preflight"])
       // time is allowed to expire naturally, without altering persisted claims.
       await first.command("accountOperationsOpen", {
         config,
+        registry,
+        transportOrigin: origin,
         leaseMs: 2000,
         pausePreflight: fault === "paused-preflight",
       });
-      await second.command("accountOperationsOpen", { config, leaseMs: 10000 });
+      await second.command("accountOperationsOpen", {
+        config,
+        registry,
+        transportOrigin: origin,
+        leaseMs: 10000,
+      });
       const preflight =
         fault === "paused-preflight"
           ? first.event("external-preflight-paused")
@@ -435,6 +460,8 @@ for (const fault of ["delayed-response", "paused-preflight"])
       const restarted = await ownershipProcess(t, configuration);
       await restarted.command("accountOperationsOpen", {
         config,
+        registry,
+        transportOrigin: origin,
         leaseMs: 10000,
       });
       await assert.rejects(
@@ -447,10 +474,7 @@ for (const fault of ["delayed-response", "paused-preflight"])
       );
       assert.equal(sends, 1);
       assert.equal(await store.pendingExternal(did), null);
-      assert.equal(
-        (await createAccountStorage(db, config.pds).getByDid(did)).status,
-        "active",
-      );
+      assert.equal((await storage.getByDid(did)).status, "active");
       t.diagnostic(
         JSON.stringify({
           fault,
@@ -475,7 +499,7 @@ for (const disposition of ["unapplied", "replay-safe"])
     const callbacks = {
       ...noExternalResult,
       send: async () => {
-        if (++sends === 1) throw Error("Original response lost");
+        if (++sends === 1) throw new Error("Original response lost");
       },
       observe: async () => {
         observations++;
@@ -522,7 +546,7 @@ for (const disposition of ["unapplied", "replay-safe"])
     const active = successor.run(resource, request, async () => {
       entered.resolve();
       await release.promise;
-      throw Error("Paused owner ended");
+      throw new Error("Paused owner ended");
     });
     const rejected = assert.rejects(active, /Paused owner ended/);
     await entered.promise;
@@ -631,7 +655,7 @@ test(
         owner.dispatch(descriptor, {
           ...noExternalResult,
           send: async () => {
-            throw Error("Completed transport rejection");
+            throw new Error("Completed transport rejection");
           },
           observe: async () => ({ state: "unapplied" }),
         }),
@@ -709,7 +733,7 @@ test("attempt authorization refusal preserves the original approved uncertain ma
     ...noExternalResult,
     send: async () => {
       sends++;
-      throw Error("response lost");
+      throw new Error("response lost");
     },
     observe: async () => ({ state: "unapplied" }),
   };
@@ -727,7 +751,7 @@ test("attempt authorization refusal preserves the original approved uncertain ma
         {
           ...descriptor,
           authorizeAttempt: async () => {
-            throw Error("policy changed");
+            throw new Error("policy changed");
           },
         },
         callbacks,

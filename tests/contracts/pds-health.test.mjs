@@ -13,11 +13,8 @@ async function fixture(t) {
   const config = await testDatabaseConfiguration(
     join(directory, "authority.sqlite"),
   );
-  const db = await openDatabase(config, "registry-bootstrap");
-  const peer =
-    db.backend === "postgresql"
-      ? await openDatabase(config, "registry-bootstrap")
-      : db;
+  const db = await openDatabase(config);
+  const peer = db.backend === "postgresql" ? await openDatabase(config) : db;
   t.after(async () => {
     if (peer !== db) await peer.close();
     await db.close();
@@ -130,6 +127,43 @@ test("claims fence competing workers and observations age from database start ti
   );
 });
 
+test("a completion is refused unless its claim still matches the row and the policy", async (t) => {
+  const { db, store } = await fixture(t);
+  await associate(db);
+  const claim = await store.claim("host", 1, 30_000, 0, "policy");
+  const observation = { publicOk: true, internalOk: true };
+  const conflict = { message: "PdsHealthClaimConflict" };
+  for (const changed of [
+    { revision: 2 },
+    { claimId: "another" },
+    { generation: claim.generation + 1 },
+    { observedAt: claim.observedAt + 1 },
+    { policyGeneration: 2 },
+    { policyFingerprint: "another" },
+  ])
+    await assert.rejects(
+      store.complete({ ...claim, ...changed }, observation),
+      changed.revision ? { message: "PdsHealthRevisionConflict" } : conflict,
+    );
+  const row = eq(db.tables.pds_host_health.host_id, "host");
+  const policy = eq(db.tables.pds_host_verifier_policies.host_id, "host");
+  await db.update("pds_host_health", { claim_expires_at: 0 }, row);
+  await assert.rejects(store.complete(claim, observation), conflict);
+  await db.update(
+    "pds_host_health",
+    { claim_expires_at: (await db.databaseTime()) + 30_000 },
+    row,
+  );
+  await db.update("pds_host_verifier_policies", { generation: 2 }, policy);
+  await assert.rejects(store.complete(claim, observation), conflict);
+  await db.update("pds_host_verifier_policies", { generation: 1 }, policy);
+  await db.update("pds_host_verifier_policies", { revision: 2 }, policy);
+  await assert.rejects(store.complete(claim, observation), conflict);
+  await db.update("pds_host_verifier_policies", { revision: 1 }, policy);
+  assert.equal((await store.complete(claim, observation)).failures, 0);
+  await assert.rejects(store.complete(claim, observation), conflict);
+});
+
 test("a previously healthy sample expiring during a probe cannot be carried forward", async (t) => {
   const { db, store } = await fixture(t);
   await associate(db);
@@ -195,4 +229,22 @@ test("sample interval and verifier policy are fenced across workers", async (t) 
   });
   assert.equal(result.state, "unknown");
   assert.equal(result.successes, 1);
+});
+
+test("a sample under a superseded revision reads as unknown and stale instead of failing", async (t) => {
+  const { db, store } = await fixture(t);
+  await associate(db);
+  const observed = await sample(store, true, true);
+  await sample(store, true, true);
+  assert.equal(observed.revision, 1);
+  assert.equal((await store.status("host")).state, "healthy");
+  await db.update(
+    "pds_hosts",
+    { revision: 2, active_revision: 2 },
+    eq(db.tables.pds_hosts.id, "host"),
+  );
+  const status = await store.status("host");
+  assert.equal(status.state, "unknown");
+  assert.equal(status.fresh, false);
+  assert.equal(status.revision, 1);
 });

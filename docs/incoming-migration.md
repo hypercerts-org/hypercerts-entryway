@@ -26,7 +26,7 @@ binding change. The two-update handoff described below is the default for existi
 
 ## Stage the transfer before moving the DID
 
-Set `stagedIncomingMigration` to `true` on the selected entry in the service configuration’s `pds` array when that server supports authenticated, deactivated creation for an existing DID. The sandbox profile builds this capability from [upstream PDS PR #5831](https://github.com/bluesky-social/atproto/pull/5831). The default is `false`. Each arrival records its mode at preparation.
+The mode is stored on the host’s serving registry revision; the default is `false`. A host whose server supports authenticated, deactivated creation for an existing DID can use staged mode. The sandbox profile builds this capability from [upstream PDS PR #5831](https://github.com/bluesky-social/atproto/pull/5831). To change the mode on an associated host, stage a successor with `stagedIncomingMigration: true`, run the stock check and promote it with `modeDeclared: true` ([changing an associated host](database.md#changing-an-associated-host)). The change is refused while the host has unfinished work, and offers prepared earlier are refused with `ArrivalDestinationChanged`. Each arrival records host, revision and mode at preparation.
 
 1. Verify the destination email and prepare the arrival at `/incoming`. A staged response contains `migrationMode: "staged"`, `expectedPlcHead`, `approvedRotationKeys`, the destination endpoint and the one-time arrival code. To remove source keys at cutover, supply their public DIDs as `retireRotationKeys` during preparation. The default preserves the original keys in order. Entryway includes its configured rotation key in the approved list.
 2. Call Entryway’s `com.atproto.server.createAccount` with the arrival code and the source’s service JWT for that method. Entryway creates the destination already deactivated. The returned migration credentials work against the selected PDS for repository and blob import. The DID and its rotation keys still belong to the source configuration.
@@ -745,7 +745,7 @@ A session holds the standard fields `did`, `handle`, `email`, `emailConfirmed`,
 with scope `com.atproto.refresh`. These are the existing legacy families.
 
 Issuance and recovery require observed provisioning, observed deactivation, the
-saved-user binding, a pending (`provisioning`) account on the configured host that
+saved-user binding, a pending (`provisioning`) account on the registry host that
 matches the saved arrival, and no unresolved attempt. Refresh requires the same saved
 facts and bound unfinished state under the fence, but is not refused by an unresolved
 attempt (accepted decision). The family, its arrival association and, for recovery, the
@@ -780,8 +780,8 @@ ownership it checks, before journaling anything: the canonical PLC head is the e
 saved destination move and its endpoint, repository key, ordered rotation custody (the
 recovery key first when supplied, then the approved list; any other foreign key is
 refused) and handle equal the saved facts (`IdentityConflict`; an unreadable directory is
-`AccountUnavailable`); the configured host (a changed or removed placement is `OperationConflict` for
-saved-user activation; a credential for a removed host fails its own authorization
+`AccountUnavailable`); the registry host (a changed or retired placement is `OperationConflict` for
+saved-user activation; a credential for a retired host fails its own authorization
 first),
 local account and saved-user binding match (`OperationConflict`, `AccountMismatch`); no
 other unresolved attempt exists; and the backend is observed, is the same DID and

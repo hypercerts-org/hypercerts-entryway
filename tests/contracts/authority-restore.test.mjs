@@ -135,7 +135,7 @@ compose() {
     // The drill's fixture-log pipeline needs a consumer, not host Python.
     await writeFile(
       join(stubBin, "python3"),
-      "#!/bin/sh\nexec node -e 'process.stdin.resume()'\n",
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} -e 'process.stdin.resume()'\n`,
       { mode: 0o755 },
     );
     for (const missing of ["yes", "no"]) {

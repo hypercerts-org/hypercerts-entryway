@@ -15,7 +15,6 @@ import { cidForCbor } from "@atproto/common";
 import { HttpError } from "../../http/http-error.mjs";
 import { registryPlcEndpoint } from "../../plc/policy.js";
 import { readCustodyObservation } from "../../plc/observations.js";
-import { xrpc } from "../../pds/client.mjs";
 import { readXrpcResponse } from "../../pds/xrpc-response.js";
 import { snapshotPdsRegistryVerifier } from "../../pds/registry-targets.mjs";
 import {
@@ -145,13 +144,7 @@ export async function createAccountMigration({
     });
     return updated;
   };
-  const choose = (pdsId) => {
-    const pds = config.pds.find((candidate) => candidate.id === pdsId);
-    if (!pds) throw error("InvalidPds", "Choose a configured PDS");
-    return pds;
-  };
   const chooseTarget = async (pdsId, revision) => {
-    if (!placement) return choose(pdsId);
     const candidate = await placement.resolve(pdsId, revision);
     if (!candidate)
       throw error("InvalidPds", "Choose an enrolled destination PDS");
@@ -166,7 +159,6 @@ export async function createAccountMigration({
     return target;
   };
   const chooseSource = async (operation) => {
-    if (!placement) return choose(operation.sourcePdsId);
     if (
       !Number.isSafeInteger(operation.sourcePdsRevision) ||
       operation.sourcePdsRevision < 1 ||
@@ -228,14 +220,10 @@ export async function createAccountMigration({
       .setJti(randomUUID())
       .sign(signingKey);
   const fetchPds = async (pds, url, options, limit) => {
-    if (placement)
-      await authorizeRegistryTarget(placement, registryVerifier, pds);
-    return placement
-      ? registryTransport(url, options, registryVerifier, limit)
-      : fetch(url, options);
+    await authorizeRegistryTarget(placement, registryVerifier, pds);
+    return registryTransport(url, options, registryVerifier, limit);
   };
   const pdsXrpc = async (pds, method, body, authorization) => {
-    if (!placement) return xrpc(pds.internalUrl, method, body, authorization);
     const response = await fetchPds(
       pds,
       new URL(`/xrpc/${method}`, pds.internalUrl),
@@ -306,26 +294,20 @@ export async function createAccountMigration({
       },
     );
   const reserveKey = async (did, target, head) => {
-    const reservation = placement
-      ? await placement.read(ownership.currentClaim)
-      : undefined;
+    const reservation = await placement.read(ownership.currentClaim);
     return ownership.dispatch(
       {
         step: `reserve-target-key:${head}`,
         target: target.url,
         method: "com.atproto.server.reserveSigningKey",
         intent: { did },
-        ...(placement
-          ? {
-              authorizeAttempt: authorizeRegistryAttempt(
-                db,
-                placement,
-                registryVerifier,
-                target,
-              ),
-            }
-          : {}),
-        ...(placement && reservation?.state !== "dispatched"
+        authorizeAttempt: authorizeRegistryAttempt(
+          db,
+          placement,
+          registryVerifier,
+          target,
+        ),
+        ...(reservation?.state !== "dispatched"
           ? {
               authorizeFirst: (claim, descriptor) =>
                 placement.beginFirstDispatch(claim, reservation.id, descriptor),
@@ -552,13 +534,9 @@ export async function createAccountMigration({
     // slash, while new stock documents use the origin. Both identify this exact
     // recorded source; the signed operation still binds the observed PLC head.
     const sourceEndpoints = [source.url];
-    if (operation.targetPlcEndpoint !== undefined)
-      sourceEndpoints.push(
-        registryPlcEndpoint(
-          source.url,
-          source.stagedIncomingMigration === true,
-        ),
-      );
+    sourceEndpoints.push(
+      registryPlcEndpoint(source.url, source.stagedIncomingMigration === true),
+    );
     if (!sourceEndpoints.includes(normalized.services.atproto_pds?.endpoint))
       throw error(
         "IdentityChanged",
@@ -577,7 +555,7 @@ export async function createAccountMigration({
     const expected = await accounts.plcSigner.signManagedMove(
       current,
       reservedKey,
-      operation.targetPlcEndpoint ?? target.url,
+      operation.targetPlcEndpoint,
       async (candidate, facts) => {
         if (operation.requestedPlcOp) {
           await plc.assureValidOp(operation.requestedPlcOp);
@@ -732,16 +710,12 @@ export async function createAccountMigration({
           handle: operation.handle,
           plcOp: operation.plcOp,
         },
-        ...(placement
-          ? {
-              authorizeAttempt: authorizeRegistryAttempt(
-                db,
-                placement,
-                registryVerifier,
-                target,
-              ),
-            }
-          : {}),
+        authorizeAttempt: authorizeRegistryAttempt(
+          db,
+          placement,
+          registryVerifier,
+          target,
+        ),
       },
       {
         project: (outcome) => outcome,
@@ -1145,9 +1119,7 @@ export async function createAccountMigration({
   const resume = async (initial) => {
     let operation = initial;
     const source = await chooseSource(operation);
-    const reservation = placement
-      ? await placement.read(ownership.currentClaim)
-      : undefined;
+    const reservation = await placement.read(ownership.currentClaim);
     const target = await chooseTarget(
       operation.targetPdsId,
       reservation?.revision,
@@ -1161,11 +1133,7 @@ export async function createAccountMigration({
           "The saved destination cannot accept a new migration",
           409,
         );
-      if (
-        placement &&
-        !operation.plcOp &&
-        reservation?.state !== "dispatched"
-      ) {
+      if (!operation.plcOp && reservation?.state !== "dispatched") {
         if (!reservation)
           throw error(
             "OperationRecoveryRequired",
@@ -1205,16 +1173,12 @@ export async function createAccountMigration({
             target: target.url,
             method: "com.atproto.admin.getAccountInfo",
             intent: { did: operation.did },
-            ...(placement
-              ? {
-                  authorizeAttempt: authorizeRegistryAttempt(
-                    db,
-                    placement,
-                    registryVerifier,
-                    target,
-                  ),
-                }
-              : {}),
+            authorizeAttempt: authorizeRegistryAttempt(
+              db,
+              placement,
+              registryVerifier,
+              target,
+            ),
             authorizeFirst: (claim, descriptor) =>
               db.transact(async () => {
                 const outcome = await placement.beginTargetRead(
@@ -1249,15 +1213,6 @@ export async function createAccountMigration({
         if (targetExists || operation.returnIntent)
           operation = await retainReturnIntent(operation, target);
       }
-      if (
-        !placement &&
-        !operation.plcOp &&
-        (["authorized", "return-pending"].includes(operation.phase) ||
-          (operation.returnIntent &&
-            ["source-frozen", "snapshot-ready"].includes(operation.phase))) &&
-        (operation.returnIntent || (await probeTarget(operation, target)))
-      )
-        operation = await retainReturnIntent(operation, target);
       if (operation.plcOp) {
         const head = (
           await cidForCbor(await accounts.plcClient.getLastOp(operation.did))
@@ -1675,16 +1630,12 @@ export async function createAccountMigration({
             target: target.url,
             method: "com.atproto.repo.applyWrites",
             intent: { did: operation.did, writes: [] },
-            ...(placement
-              ? {
-                  authorizeAttempt: authorizeRegistryAttempt(
-                    db,
-                    placement,
-                    registryVerifier,
-                    target,
-                  ),
-                }
-              : {}),
+            authorizeAttempt: authorizeRegistryAttempt(
+              db,
+              placement,
+              registryVerifier,
+              target,
+            ),
           },
           {
             ...noExternalResult,
@@ -1944,15 +1895,13 @@ export async function createAccountMigration({
     const row = await requireOwner(principal);
     if (row.pdsId === pdsId)
       throw error("InvalidPds", "Choose another configured PDS");
-    if (placement) {
-      const target = await chooseTarget(pdsId);
-      if (!(await placement.eligible(pdsId, target.revision)))
-        throw error(
-          "PdsLifecycleIneligible",
-          "The destination cannot accept a new migration",
-          409,
-        );
-    } else choose(pdsId);
+    const target = await chooseTarget(pdsId);
+    if (!(await placement.eligible(pdsId, target.revision)))
+      throw error(
+        "PdsLifecycleIneligible",
+        "The destination cannot accept a new migration",
+        409,
+      );
     return await issueProof(principal, { pdsId });
   };
   return {
@@ -1997,9 +1946,7 @@ export async function createAccountMigration({
           let operation = await read(row.did);
           if (input[browserSelection] !== undefined)
             await assertRetrySelector(operation, input);
-          const savedReservation = placement
-            ? await placement.read(ownership.currentClaim)
-            : undefined;
+          const savedReservation = await placement.read(ownership.currentClaim);
           const target = await chooseTarget(
             input.pdsId,
             savedReservation?.revision,

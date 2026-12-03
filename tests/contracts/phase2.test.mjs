@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { before, after, test } from "node:test";
-import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { randomBytes } from "node:crypto";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   waitForMailpitCode,
   waitForMailpitSubject,
@@ -109,7 +109,7 @@ async function signup(label, pdsId = "pds1", extra = {}) {
 }
 before(async () => {
   if (!process.env.SERVICE_CONFIG_PATH) return;
-  config = JSON.parse(readFileSync(process.env.SERVICE_CONFIG_PATH, "utf8"));
+  config = await readSandboxConfig();
   db = new DatabaseSync("/entryway-data/account-authority.sqlite", {
     readOnly: true,
   });
@@ -527,25 +527,36 @@ integration(
     assert.equal(typeof status.repoCommit, "string");
     const key = await call("server.reserveSigningKey", { pdsId: "pds2" });
     assert.ok(key.signingKey.startsWith("did:key:"));
-    await call("server.reserveSigningKey", { pdsId: "untrusted" }, undefined, {
-      status: 400,
-    });
+    const rejected = await call(
+      "server.reserveSigningKey",
+      { pdsId: "untrusted" },
+      undefined,
+      { status: 409 },
+    );
+    assert.equal(rejected.error, "AccountUnavailable");
   },
 );
 integration(
   "admin mail/password/email operations authenticate and respect the selected PDS boundary",
   async () => {
-    await call(
+    const deniedPassword = await call(
       "admin.updateAccountPassword",
       { did: adminAccount.did, password },
       admin(config.pds[0]),
-      { status: 403 },
+      { status: 401 },
     );
-    await call(
+    assert.equal(deniedPassword.error, "AuthRequired");
+    const deniedForwardedPassword = await call(
       "admin.updateAccountPassword",
       { did: adminAccount.did, password: `${password}-admin` },
       admin(adminAccount.pds),
-      { origin: adminAccount.pds.url },
+      { origin: adminAccount.pds.url, status: 401 },
+    );
+    assert.equal(deniedForwardedPassword.error, "AuthRequired");
+    await call(
+      "admin.updateAccountPassword",
+      { did: adminAccount.did, password: `${password}-admin` },
+      admin(),
     );
     const session = await call("server.createSession", {
       identifier: adminAccount.handle,
@@ -553,7 +564,7 @@ integration(
     });
     assert.equal(session.did, adminAccount.did);
     const adminMailSince = Date.now();
-    await call(
+    const deniedMail = await call(
       "admin.sendEmail",
       {
         recipientDid: adminAccount.did,
@@ -562,8 +573,9 @@ integration(
         content: "A denied local mail delivery test",
       },
       admin(config.pds[0]),
-      { status: 403 },
+      { status: 401 },
     );
+    assert.equal(deniedMail.error, "AuthRequired");
     await assert.rejects(
       waitForMailpitSubject({
         recipient: adminAccount.email,
@@ -592,11 +604,17 @@ integration(
     });
     assert.equal(message.Text.includes("A local mail delivery test"), true);
     const newEmail = `api-${unique}-admin-new@example.com`;
-    await call(
+    const deniedForwardedEmail = await call(
       "admin.updateAccountEmail",
       { account: adminAccount.did, email: newEmail },
       admin(adminAccount.pds),
-      { origin: adminAccount.pds.url },
+      { origin: adminAccount.pds.url, status: 401 },
+    );
+    assert.equal(deniedForwardedEmail.error, "AuthRequired");
+    await call(
+      "admin.updateAccountEmail",
+      { account: adminAccount.did, email: newEmail },
+      admin(),
     );
     const row = JSON.parse(
       db.prepare("SELECT data FROM accounts WHERE did=?").get(adminAccount.did)

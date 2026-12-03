@@ -1,7 +1,10 @@
 import { mkdirSync } from "node:fs";
 import { loadConfig } from "./config.mjs";
 import { createApp } from "./app.mjs";
-import { createRegistryBootstrap } from "./compose-registry-bootstrap.mjs";
+import {
+  createRegistryBootstrap,
+  sandboxTestClientOption,
+} from "./compose-registry-bootstrap.mjs";
 import { openDatabase } from "./database/connection.js";
 import { createMailFeature } from "./mail/create-mail.js";
 import { createMailOutbox } from "./database/drizzle/mail-outbox.js";
@@ -14,7 +17,7 @@ import { bootstrapPdsRegistryKeyring } from "./database/pds-registry-bootstrap.j
 const config = await loadConfig();
 const dataDir = process.env.STATE_DIRECTORY ?? "/data";
 mkdirSync(dataDir, { recursive: true });
-const db = await openDatabase(config.database, config.authorityMode);
+const db = await openDatabase(config.database);
 let registryKeyring, registryTargets, healthContacts;
 try {
   ({ keyring: registryKeyring } = await bootstrapPdsRegistryKeyring(
@@ -37,7 +40,7 @@ const lifecycle = createLifecycle({
   configuration: config.lifecycle,
 });
 let app, reconcile, mail, sampleHealth, processHealthNotices, sweepHealth;
-if (config.authorityMode === "registry-bootstrap") {
+{
   const runtime = createRegistryBootstrap({
     config,
     db,
@@ -63,22 +66,11 @@ if (config.authorityMode === "registry-bootstrap") {
       registryKeyring,
       registryTargets,
       registryRuntime: runtime,
+      // Sandbox test client only (ENTRYWAY_TEST_CLIENT=1); never set it in a
+      // deployment.
+      testClient: await sandboxTestClientOption(process.env, runtime.placement),
     }));
   }
-} else {
-  mail = createMailFeature({
-    workerId: lifecycle.instanceId,
-    outbox: createMailOutbox(db),
-    transport: createSmtpMailTransport(config.mail),
-  });
-  ({ app, reconcile } = await createApp({
-    config,
-    db,
-    mail,
-    lifecycle,
-    registryKeyring,
-    registryTargets,
-  }));
 }
 lifecycle.initialize();
 const server = app.listen(Number(process.env.PORT ?? 3000), "0.0.0.0", () =>

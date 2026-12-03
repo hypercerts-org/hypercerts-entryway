@@ -29,6 +29,8 @@ export interface MigrationWorkflow {
   readonly sourcePdsUrl: string;
   readonly targetPdsId: string;
   readonly targetPdsUrl: string;
+  readonly targetPdsRevision?: number;
+  readonly authorityOperationId?: string;
   readonly handle: string;
   readonly authority: PublicAuthorityEvidence;
   readonly phase: MigrationPhase;

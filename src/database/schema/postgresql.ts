@@ -21,10 +21,6 @@ const time = customType<{ data: Date; driverData: string }>({
   fromDriver: (value) => new Date(Number(value)),
 });
 const count = (name: string) => bigint(name, { mode: "number" });
-export const authority_mode = table("authority_mode", {
-  id: integer("id").primaryKey(),
-  mode: text("mode").notNull(),
-});
 export const authority_phase = table("authority_phase", {
   id: integer("id").primaryKey(),
   phase: text("phase").notNull(),
@@ -178,6 +174,7 @@ export const migration_reservations = table(
     session_id: text("session_id").notNull(),
     target_pds_id: text("target_pds_id").notNull(),
     target_pds_url: text("target_pds_url").notNull(),
+    target_pds_revision: integer("target_pds_revision"),
     state: text("state").$type<ExternalEmailReservationState>().notNull(),
     created_at: text("created_at").notNull(),
   },
@@ -873,17 +870,6 @@ export const pds_placement_reservations = table(
     created_at: count("created_at").notNull(),
   },
   (t) => [uniqueIndex("pds_placement_operation").on(t.operation_id)],
-);
-
-export const controller_challenges = table(
-  "controller_challenges",
-  {
-    nonce: text("nonce").primaryKey(),
-    context: text("context").notNull(),
-    expires_at: count("expires_at").notNull(),
-    consumed_at: count("consumed_at"),
-  },
-  (t) => [index("controller_challenge_expiry").on(t.expires_at)],
 );
 
 export const active_did_transfers = table("active_did_transfers", {

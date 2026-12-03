@@ -16,11 +16,8 @@ async function fixture(t) {
   const config = await testDatabaseConfiguration(
     join(directory, "authority.sqlite"),
   );
-  const db = await openDatabase(config, "registry-bootstrap");
-  const peer =
-    db.backend === "postgresql"
-      ? await openDatabase(config, "registry-bootstrap")
-      : db;
+  const db = await openDatabase(config);
+  const peer = db.backend === "postgresql" ? await openDatabase(config) : db;
   t.after(async () => {
     if (peer !== db) await peer.close();
     await db.close();
@@ -187,4 +184,51 @@ test("retired hosts do not produce new stale-monitoring incidents", async (t) =>
   );
   await sweep.run();
   assert.equal(await incidents.status("host"), null);
+});
+
+test("a promoted revision anchors monitoring freshness at its promotion", async (t) => {
+  const { db, health, incidents, sweep } = await fixture(t);
+  const claim = await health.claim("host", 1, 30_000, 0, "policy");
+  await health.complete(claim, { publicOk: true, internalOk: true });
+  await db.update(
+    "pds_hosts",
+    { revision: 2, active_revision: 2 },
+    eq(db.tables.pds_hosts.id, "host"),
+  );
+  // The earlier association must not anchor the promoted revision.
+  await db.update(
+    "pds_host_enrollment_events",
+    { created_at: (await db.databaseTime()) - 90_000 },
+    eq(db.tables.pds_host_enrollment_events.id, "association"),
+  );
+  const now = await db.databaseTime();
+  await db.insert("pds_host_enrollment_events", {
+    id: "promotion",
+    host_id: "host",
+    revision: 2,
+    kind: "promote",
+    principal_class: "global-admin",
+    idempotency_key: "promotion",
+    request: "[]",
+    receipt_id: "receipt-2",
+    attestation_id: "attestation-2",
+    generation: 2,
+    policy_generation: 2,
+    manifest_fingerprint: "manifest",
+    receipt_snapshot: "{}",
+    expires_at: now + 60_000,
+    created_at: now,
+    result: "{}",
+  });
+  await sweep.run();
+  assert.equal(await incidents.status("host"), null);
+  assert.equal((await db.read("mail_outbox")).length, 0);
+  await db.update(
+    "pds_host_enrollment_events",
+    { created_at: (await db.databaseTime()) - 45_000 },
+    eq(db.tables.pds_host_enrollment_events.id, "promotion"),
+  );
+  await sweep.run();
+  assert.equal((await incidents.status("host")).cause, "monitoring-stale");
+  assert.equal((await db.read("mail_outbox")).length, 2);
 });

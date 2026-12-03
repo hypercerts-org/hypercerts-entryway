@@ -9,7 +9,11 @@ import { cidForCbor } from "@atproto/common";
 import { createCustodyInventoryStorage } from "../../../dist/src/database/drizzle/migration-custody.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fixture, alice } from "../../../tests/support/account-fixture.mjs";
+import {
+  fixture,
+  alice,
+  insertPlacedAccount,
+} from "../../../tests/support/account-fixture.mjs";
 import { createAccountAccess } from "../../../dist/src/accounts/account-access.mjs";
 import {
   failureTrigger,
@@ -60,7 +64,7 @@ test("verified registration activates and binds the original browser user", asyn
 test("registration rereads an account whose arrival activation completes during the pending check", async (t) => {
   const f = await fixture(t);
   const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
-  await f.accounts.storage.insertAccount({
+  await insertPlacedAccount(f, {
     ...alice,
     did,
     emailVerified: true,
@@ -105,7 +109,7 @@ test("registration cannot acquire an already active unbound row by verified emai
     emailVerified: true,
     status: "active",
   };
-  await f.accounts.storage.insertAccount(unbound);
+  await insertPlacedAccount(f, unbound);
   const callsBeforeAttempt = f.calls.length;
   const userId = "unrelated-registration-owner";
   await verifiedUser(f.db, userId, alice.email);
@@ -234,7 +238,7 @@ test("registration reconciliation isolates shared-email intents and processes la
     ["did:plc:cccccccccccccccccccccccc", "shared-one.entryway.atmosbox.test"],
     ["did:plc:dddddddddddddddddddddddd", "shared-two.entryway.atmosbox.test"],
   ]) {
-    await f.accounts.storage.insertAccount({
+    await insertPlacedAccount(f, {
       did,
       email: sharedEmail,
       handle,
@@ -294,8 +298,8 @@ test("registration reconciliation recognizes a persisted intent account by handl
     pdsId: "pds1",
     status: "active",
   };
-  await f.accounts.storage.insertAccount(persisted);
-  await f.accounts.storage.insertAccount({
+  await insertPlacedAccount(f, persisted);
+  await insertPlacedAccount(f, {
     ...persisted,
     did: "did:plc:dddddddddddddddddddddddd",
     handle: "sibling.entryway.atmosbox.test",
@@ -432,7 +436,7 @@ test("registration maps malformed fields before signing or PDS mutation", async 
   let signatures = 0;
   f.accounts.plcSigner.signGenesis = async () => {
     signatures++;
-    throw Error("Unexpected signing");
+    throw new Error("Unexpected signing");
   };
   for (const [input, error] of [
     [null, "InvalidRequest"],
@@ -480,7 +484,7 @@ test("registration rejects invalid hosted handles before signing or PDS mutation
   let signatures = 0;
   f.accounts.plcSigner.signGenesis = async () => {
     signatures++;
-    throw Error("Unexpected signing");
+    throw new Error("Unexpected signing");
   };
   for (const handle of [
     "ab.entryway.atmosbox.test",
@@ -545,7 +549,7 @@ for (const domain of [".entryway.atmosbox.test", "entryway.atmosbox.test"]) {
     let signatures = 0;
     f.accounts.plcSigner.signGenesis = async () => {
       signatures++;
-      throw Error("Unexpected signing");
+      throw new Error("Unexpected signing");
     };
     for (const handle of [
       "aliceentryway.atmosbox.test",
@@ -790,6 +794,31 @@ test("provisioning retries reuse the persisted DID and signed operation after a 
     (await db.get("operations", `create:${pending.did}`)).phase,
     "complete",
   );
+});
+test("a resumed registration refuses a saved reservation that no longer matches the host", async (t) => {
+  let failed = false;
+  const { db, accounts, calls } = await fixture(t, ({ method }) => {
+    if (method === "com.atproto.server.createAccount" && !failed) {
+      failed = true;
+      return {
+        status: 503,
+        body: { error: "Unavailable", message: "Injected PDS failure" },
+      };
+    }
+  });
+  await assert.rejects(accounts.create(alice), { error: "Unavailable" });
+  const before = createAccountCalls(calls).length;
+  await query(
+    db,
+    "UPDATE pds_placement_reservations SET public_target = ?",
+    ["https://other.example.test"],
+    "run",
+  );
+  await assert.rejects(accounts.create(alice), {
+    error: "PdsLifecycleIneligible",
+    message: "The saved PDS configuration is unavailable",
+  });
+  assert.equal(createAccountCalls(calls).length, before);
 });
 test("concurrent provisioning coalesces matching requests and rejects conflicting email ownership", async (t) => {
   const { accounts, calls } = await fixture(t);
@@ -1316,7 +1345,7 @@ test("reservation-time ineligibility keeps a stable pending refusal", async (t) 
       };
     },
     async beginFirstDispatch() {
-      throw Error("must not dispatch");
+      throw new Error("must not dispatch");
     },
   };
   const f = await fixture(t, undefined, { placement });

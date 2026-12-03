@@ -145,14 +145,22 @@ test("updates preserve omission and pinned duplicate behavior, enforce bounds an
     });
 });
 
-test("stock PLC endpoint uses the exact origin while staged profiles retain their nominated endpoint", () => {
+test("stock PLC endpoint uses the exact origin; staged root hosts use it too and staged path hosts keep their nominated URL", () => {
   assert.equal(
     registryPlcEndpoint("https://pds.example/", false),
     "https://pds.example",
   );
   assert.equal(
     registryPlcEndpoint("https://pds.example/", true),
-    "https://pds.example/",
+    "https://pds.example",
+  );
+  assert.equal(
+    registryPlcEndpoint("https://pds.example", true),
+    "https://pds.example",
+  );
+  assert.equal(
+    registryPlcEndpoint("https://pds.example/qualified/path", true),
+    "https://pds.example/qualified/path",
   );
   assert.throws(() => registryPlcEndpoint("https://pds.example/path", false), {
     code: "InvalidPlcOperation",

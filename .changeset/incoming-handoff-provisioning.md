@@ -28,7 +28,7 @@ journals. Supported creation fields are handle and optional DID, email and invit
 other stock optional fields are explicitly rejected. Dormant creation continuation
 now uses the saved owner and admission without a new source JWT or arrival code.
 It journals the exact destination move, observes and pauses the backend using
-configured administrator credentials, and atomically binds the pending account
+the destination revision's administrator credentials, and atomically binds the pending account
 with invitation completion. Lost creation or pause responses still require
 verified isolation/drain recovery. A published move without a backend stays
 pending without blind creation or fresh key reservation. Public migration

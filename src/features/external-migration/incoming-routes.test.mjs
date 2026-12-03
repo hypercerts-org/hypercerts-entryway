@@ -470,6 +470,13 @@ test("unavailable placement is recoverable and reveals a claimed arrival only to
         stagedIncomingMigration: false,
       };
     },
+    async resolve() {
+      return {
+        revision: 1,
+        url: "https://destination.example.test",
+        stagedIncomingMigration: false,
+      };
+    },
     async reserve() {
       return { revision: 1, public_target: "https://destination.example.test" };
     },
@@ -483,7 +490,7 @@ test("unavailable placement is recoverable and reveals a claimed arrival only to
       };
     },
   };
-  f = await fixture(t, "modern", "", "", placement);
+  f = await fixture(t, "modern", "", "", { placement });
   const h = await incomingHttp(t, f);
   available = false;
   const empty = await h.browser("/incoming/prepare", prepareBody(f));
@@ -519,7 +526,7 @@ test("a placement race keeps the earlier unclaimed offer and returns a stable re
       };
     },
   };
-  const f = await fixture(t, "modern", "", "", placement);
+  const f = await fixture(t, "modern", "", "", { placement });
   const h = await incomingHttp(t, f);
   const first = await h.browser("/incoming/prepare", prepareBody(f));
   assert.equal(first.status, 200);
@@ -538,25 +545,25 @@ test("a placement race keeps the earlier unclaimed offer and returns a stable re
   );
 });
 
-test("published incoming offer cannot claim a different or drained revision", async (t) => {
+test("a published incoming offer cannot be claimed after its host changed or became unavailable", async (t) => {
   let revision = 1;
+  let url = "https://destination.example.test";
+  let staged = false;
   let available = true;
   const placement = {
     async offer() {
-      if (!available) throw Error("PdsLifecycleIneligible");
-      return {
-        id: "pds1",
-        url: "https://destination.example.test",
-        revision,
-        stagedIncomingMigration: false,
-      };
+      if (!available) throw new Error("PdsLifecycleIneligible");
+      return { id: "pds1", url, revision, stagedIncomingMigration: staged };
     },
     async reserve() {
-      if (!available) throw Error("PdsLifecycleIneligible");
-      return { revision, public_target: "https://destination.example.test" };
+      if (!available) throw new Error("PdsLifecycleIneligible");
+      return { revision, public_target: url };
+    },
+    async resolve() {
+      return { revision, url, stagedIncomingMigration: staged };
     },
   };
-  const f = await fixture(t, "modern", "", "", placement);
+  const f = await fixture(t, "modern", "", "", { placement });
   const h = await incomingHttp(t, f);
   const prepared = (await h.browser("/incoming/prepare", prepareBody(f))).json;
   const operation = await plc.signOperation(prepared.handoff, f.source);
@@ -568,30 +575,82 @@ test("published incoming offer cannot claim a different or drained revision", as
       presentation: await f.credential(),
       arrivalCode: prepared.arrivalCode,
     });
+  const unclaimed = async () => {
+    assert.equal(
+      (await f.arrivals.readArrival(prepared.operationId, f.principal.userId))
+        .claimOperationId,
+      null,
+    );
+    assert.equal(f.publicationAttempts.length, 0);
+  };
+  // Same revision, host unavailable: temporarily ineligible.
   available = false;
-  await assert.rejects(attempt(), { code: "PdsLifecycleIneligible" });
-  assert.equal(
-    (await f.arrivals.readArrival(prepared.operationId, f.principal.userId))
-      .claimOperationId,
-    null,
-  );
-  assert.equal(f.publicationAttempts.length, 0);
+  await assert.rejects(attempt(), {
+    code: "PdsLifecycleIneligible",
+    status: 409,
+    message:
+      "The saved destination cannot accept this arrival. Keep the original offer and try again later.",
+  });
+  await unclaimed();
+  // Another revision is active: the destination's configuration changed.
   available = true;
   revision = 2;
-  await assert.rejects(attempt(), { code: "PdsLifecycleIneligible" });
-  assert.equal(
-    (await f.arrivals.readArrival(prepared.operationId, f.principal.userId))
-      .claimOperationId,
-    null,
-  );
-  assert.equal(f.publicationAttempts.length, 0);
+  await assert.rejects(attempt(), {
+    code: "ArrivalDestinationChanged",
+    status: 409,
+  });
+  await unclaimed();
+  // The same revision number cannot hide a different endpoint or mode.
+  revision = 1;
+  url = "https://other.example.test";
+  await assert.rejects(attempt(), { code: "ArrivalDestinationChanged" });
+  url = "https://destination.example.test";
+  staged = true;
+  await assert.rejects(attempt(), { code: "ArrivalDestinationChanged" });
+  await unclaimed();
+  // A different revision whose host is also unavailable is still a change.
+  staged = false;
+  revision = 2;
+  available = false;
+  await assert.rejects(attempt(), { code: "ArrivalDestinationChanged" });
+  await unclaimed();
 });
 
-test("changed static destination is refused before a new PLC dispatch marker", async (t) => {
+test("a changed destination refused by the JSON route carries its stable code", async (t) => {
+  const f = await fixture(t);
+  const h = await incomingHttp(t, f);
+  f.composed.reconcileArrival = async () => {
+    throw new DomainError(
+      "ArrivalDestinationChanged",
+      409,
+      "The destination's configuration changed after this arrival was prepared. Prepare the arrival again.",
+    );
+  };
+  const refused = await h.browser("/incoming/resume", {
+    operationId: "arrival",
+    otp: undefined,
+  });
+  assert.equal(refused.status, 409);
+  assert.deepEqual(refused.json, {
+    error: "ArrivalDestinationChanged",
+    message:
+      "The destination's configuration changed after this arrival was prepared. Prepare the arrival again.",
+  });
+});
+
+test("a saved destination that no longer matches the host is refused before a new PLC dispatch marker", async (t) => {
   const f = await fixture(t);
   const prepared = await f.prepare();
   const operation = await plc.signOperation(prepared.handoff, f.source);
-  f.config.pds[0].url = "https://changed.example.test";
+  // Host revisions are immutable; a drifted saved contract is the registry
+  // form of a changed destination.
+  await query(
+    f.db,
+    "UPDATE arrivals SET endpoint = 'https://changed.example.test/' WHERE operation_id = ?",
+    [prepared.operationId],
+    "run",
+  );
+  // The saved-offer check precedes the claim, so nothing is recorded at all.
   await assert.rejects(
     f.composed.admitIncoming(f.request, {
       operationId: prepared.operationId,
@@ -600,11 +659,16 @@ test("changed static destination is refused before a new PLC dispatch marker", a
       presentation: await f.credential(),
       arrivalCode: prepared.arrivalCode,
     }),
-    { code: "OperationConflict" },
+    { code: "ArrivalDestinationChanged", status: 409 },
   );
   assert.equal(f.publicationAttempts.length, 0);
   assert.equal((await f.db.read("external_operation_attempts")).length, 0);
-  assert.equal((await f.db.read("arrival_signed_operations")).length, 1);
+  assert.equal((await f.db.read("arrival_signed_operations")).length, 0);
+  assert.equal(
+    (await f.arrivals.readArrival(prepared.operationId, f.principal.userId))
+      .claimOperationId,
+    null,
+  );
 });
 
 test("changed static destination after key allocation writes no creation marker", async (t) => {
@@ -625,7 +689,14 @@ test("changed static destination after key allocation writes no creation marker"
   globalThis.fetch = async (url, options) => {
     const response = await existingFetch(url, options);
     if (new URL(url).pathname.endsWith("reserveSigningKey"))
-      f.config.pds[0].url = "https://changed.example.test";
+      // Host revisions are immutable; drift the saved contract instead of the
+      // configured host list.
+      await query(
+        f.db,
+        "UPDATE arrivals SET endpoint = 'https://changed.example.test/'",
+        [],
+        "run",
+      );
     return response;
   };
   const response = await h.tool("/xrpc/com.atproto.server.createAccount", {

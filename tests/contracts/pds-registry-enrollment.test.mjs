@@ -7,12 +7,12 @@ import { openDatabase } from "../../dist/src/database/connection.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
 import { assertFreshPdsEnrollment } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
-async function fixture(t, mode = "registry-bootstrap") {
+async function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-enrollment-"));
   const config = await testDatabaseConfiguration(
     join(directory, "authority.sqlite"),
   );
-  const db = await openDatabase(config, mode);
+  const db = await openDatabase(config);
   t.after(async () => {
     await db.close();
     rmSync(directory, { recursive: true, force: true });
@@ -71,17 +71,7 @@ test("fresh enrollment rejects historical identity and cross-role endpoint alias
   );
   await assert.rejects(guard(db, first), /PdsEnrollmentAliasConflict/);
 });
-test("fresh enrollment refuses static mode and any retained product journal", async (t) => {
-  const staticDb = await fixture(t, "static");
-  const staticHost = await createPdsRegistry(staticDb).stageHost(
-    host("one", "did:web:one.example", "https://one.example"),
-    0,
-    "a",
-  );
-  await assert.rejects(
-    guard(staticDb, staticHost),
-    /PdsEnrollmentModeConflict/,
-  );
+test("fresh enrollment refuses any retained product journal", async (t) => {
   const db = await fixture(t);
   const candidate = await createPdsRegistry(db).stageHost(
     host("one", "did:web:one.example", "https://one.example"),
@@ -111,6 +101,182 @@ test("invalid staged identities cannot block enrollment of an unrelated host", a
     "unrelated",
   );
   await guard(db, unrelated);
+});
+
+test("attestation and association refuse a staged stock host with no outbound receipt", async (t) => {
+  const { randomBytes, randomUUID } = await import("node:crypto");
+  const { parsePdsRegistryKeyring } =
+    await import("../../dist/src/database/pds-registry-crypto.js");
+  const { createPdsOutboundCheckStore } =
+    await import("../../dist/src/database/drizzle/pds-registry-checks.js");
+  const { createPdsEnrollment } =
+    await import("../../dist/src/database/drizzle/pds-registry-enrollment.js");
+  const db = await fixture(t);
+  const keys = parsePdsRegistryKeyring({
+    activeKeyId: "key",
+    keys: { key: randomBytes(32).toString("base64") },
+  });
+  const trust = {
+    issuer: "https://entryway.example",
+    serviceDid: "did:web:entryway.example",
+    jwtPublicKeyHex: "key",
+    plcRotationKeyDid: "did:key:fixture",
+  };
+  const registry = createPdsRegistry(db, keys, () => trust);
+  const checks = createPdsOutboundCheckStore(
+    db,
+    () => trust,
+    () => "policy",
+  );
+  const enrollment = createPdsEnrollment(db, registry, checks);
+  const { hostId, revision } = await registry.stageHostWithCredentials(
+    {
+      host: host("first", "did:web:first.example", "https://first.example"),
+      credentials: {
+        outboundPassword: randomBytes(32).toString("base64url"),
+        inboundToken: randomBytes(32).toString("base64url"),
+      },
+    },
+    0,
+    "stage",
+  );
+  const staged = await registry.readHost(hostId);
+  assert.equal(staged.stagedRevision, revision);
+  assert.equal(staged.lifecycle, "disabled");
+  assert.equal(staged.association, "unassociated");
+  assert.equal(staged.activeRevision, null);
+  assert.ok(await registry.readManifest(hostId, revision));
+  assert.deepEqual(await checks.status(hostId), { pending: false, last: null });
+
+  await assert.rejects(
+    enrollment.attest(hostId, {
+      revision,
+      receiptId: randomUUID(),
+      idempotencyKey: "attest",
+      emptyStock: true,
+      manifestApplied: true,
+      callbackCredentialApplied: true,
+      restartedBeforeCheck: true,
+    }),
+    /PdsEnrollmentConflict/,
+  );
+  await assert.rejects(
+    enrollment.associate(hostId, {
+      revision,
+      attestationId: randomUUID(),
+      idempotencyKey: "associate",
+    }),
+    /PdsEnrollmentConflict/,
+  );
+
+  assert.deepEqual(await registry.readHost(hostId), staged);
+  assert.equal(await enrollment.status(hostId), null);
+  assert.deepEqual(await db.read("pds_host_checks"), []);
+  assert.deepEqual(await db.read("pds_host_enrollment_events"), []);
+  assert.deepEqual(await db.read("pds_host_lifecycle_events"), []);
+});
+
+test("a checked staged-mode revision is refused enrollment and restaging as stock enrolls normally", async (t) => {
+  const { randomBytes } = await import("node:crypto");
+  const { parsePdsRegistryKeyring } =
+    await import("../../dist/src/database/pds-registry-crypto.js");
+  const { createPdsOutboundCheckStore } =
+    await import("../../dist/src/database/drizzle/pds-registry-checks.js");
+  const { createPdsEnrollment } =
+    await import("../../dist/src/database/drizzle/pds-registry-enrollment.js");
+  const db = await fixture(t);
+  const keys = parsePdsRegistryKeyring({
+    activeKeyId: "key",
+    keys: { key: randomBytes(32).toString("base64") },
+  });
+  const trust = {
+    issuer: "https://entryway.example",
+    serviceDid: "did:web:entryway.example",
+    jwtPublicKeyHex: "key",
+    plcRotationKeyDid: "did:key:fixture",
+  };
+  const registry = createPdsRegistry(db, keys, () => trust);
+  const checks = createPdsOutboundCheckStore(
+    db,
+    () => trust,
+    () => "policy",
+  );
+  const enrollment = createPdsEnrollment(db, registry, checks);
+  const candidate = host(
+    "first",
+    "did:web:first.example",
+    "https://first.example",
+  );
+  const credentials = {
+    outboundPassword: randomBytes(32).toString("base64url"),
+    inboundToken: randomBytes(32).toString("base64url"),
+  };
+  const passing = {
+    publicDidOk: true,
+    internalDidOk: true,
+    publicMetadataOk: true,
+    internalMetadataOk: true,
+    adminAttempted: true,
+    adminOk: true,
+    reason: "ok",
+  };
+  const attestation = (revision, receiptId, idempotencyKey) => ({
+    revision,
+    receiptId,
+    idempotencyKey,
+    emptyStock: true,
+    manifestApplied: true,
+    callbackCredentialApplied: true,
+    restartedBeforeCheck: true,
+  });
+  await registry.stageHostWithCredentials(
+    { host: { ...candidate, stagedIncomingMigration: true }, credentials },
+    0,
+    "stage-staged",
+  );
+  const stagedCheck = await checks.begin("first", 1);
+  const stagedReceipt = await checks.complete(
+    "first",
+    1,
+    stagedCheck.attemptId,
+    passing,
+  );
+  await assert.rejects(
+    enrollment.attest(
+      "first",
+      attestation(1, stagedReceipt.receiptId, "attest-staged"),
+    ),
+    /PdsEnrollmentConflict/,
+  );
+  assert.equal((await registry.readHost("first")).association, "unassociated");
+
+  await registry.stageHostWithCredentials(
+    { host: candidate, credentials },
+    1,
+    "stage-stock",
+  );
+  await checks.transitionPolicy("first", 2, 1, "policy");
+  const stockCheck = await checks.begin("first", 2);
+  const stockReceipt = await checks.complete(
+    "first",
+    2,
+    stockCheck.attemptId,
+    passing,
+  );
+  const stockAttestation = await enrollment.attest(
+    "first",
+    attestation(2, stockReceipt.receiptId, "attest-stock"),
+  );
+  const result = await enrollment.associate("first", {
+    revision: 2,
+    attestationId: stockAttestation.attestationId,
+    idempotencyKey: "associate-stock",
+  });
+  assert.equal(result.association, "associated");
+  assert.equal(
+    (await registry.readManifest("first", 2)).manifest.stagedIncomingMigration,
+    false,
+  );
 });
 
 test("attestation and association consume exact fresh receipt once and preserve idempotent retries", async (t) => {
@@ -177,6 +343,40 @@ test("attestation and association consume exact fresh receipt once and preserve 
     enrollment.attest("first", { ...input, emptyStock: false }),
     /PdsEnrollmentConflict/,
   );
+  await registry.stageHostWithCredentials(
+    {
+      host: host("second", "did:web:second.example", "https://second.example"),
+      credentials: {
+        ...credentials,
+        inboundToken: randomBytes(32).toString("base64url"),
+      },
+    },
+    0,
+    "stage",
+  );
+  const otherCheck = await checks.begin("second", 1);
+  const otherReceipt = await checks.complete(
+    "second",
+    1,
+    otherCheck.attemptId,
+    {
+      publicDidOk: true,
+      internalDidOk: true,
+      publicMetadataOk: true,
+      internalMetadataOk: true,
+      adminAttempted: true,
+      adminOk: true,
+      reason: "ok",
+    },
+  );
+  assert.notEqual(
+    otherReceipt.manifestFingerprint,
+    receipt.manifestFingerprint,
+  );
+  await assert.rejects(
+    enrollment.attest("second", input),
+    /PdsEnrollmentConflict/,
+  );
   const attestation = await enrollment.attest("first", input);
   assert.equal((await registry.readHost("first")).association, "unassociated");
   const request = {
@@ -199,8 +399,14 @@ test("attestation and association consume exact fresh receipt once and preserve 
     { receipt_expires_at: receipt.expiresAt },
     eq(db.tables.pds_host_checks.host_id, "first"),
   );
+  await assert.rejects(
+    enrollment.associate("second", request),
+    /PdsEnrollmentConflict/,
+  );
+  assert.equal((await registry.readHost("second")).activeRevision, null);
   const result = await enrollment.associate("first", request);
   assert.equal(result.association, "associated");
+  assert.equal(result.inbound, "unproven");
   assert.equal((await registry.readHost("first")).lifecycle, "disabled");
   assert.deepEqual(
     (await enrollment.status("first")).associationReceipt,
@@ -339,11 +545,9 @@ test("competing alias staging and association serialize across connections", asy
   const config = await testDatabaseConfiguration(
     join(directory, "authority.sqlite"),
   );
-  const first = await openDatabase(config, "registry-bootstrap"),
+  const first = await openDatabase(config),
     second =
-      first.backend === "postgresql"
-        ? await openDatabase(config, "registry-bootstrap")
-        : first;
+      first.backend === "postgresql" ? await openDatabase(config) : first;
   t.after(async () => {
     if (second !== first) await second.close();
     await first.close();

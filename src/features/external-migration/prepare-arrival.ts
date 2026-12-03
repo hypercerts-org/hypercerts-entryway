@@ -39,8 +39,8 @@ export interface ArrivalHandoffFacts {
 type Placement = {
   id: string;
   url: string;
-  revision?: number;
-  stagedIncomingMigration?: boolean;
+  revision: number;
+  stagedIncomingMigration: boolean;
 };
 export type PrepareArrivalInput = {
   did: string;
@@ -54,7 +54,7 @@ export function createIncomingPreparation({
   checkCsrf,
   loadBrowser,
   rateLimit,
-  choosePds,
+  offerPds,
   plcClient,
   entrywayKey,
   entrywayDid,
@@ -67,7 +67,7 @@ export function createIncomingPreparation({
   checkCsrf: (request: BrowserRequest, browser: unknown) => void;
   loadBrowser: (request: BrowserRequest) => Promise<unknown>;
   rateLimit: (subject: string) => Promise<void>;
-  choosePds: () => Placement | Promise<Placement>;
+  offerPds: () => Promise<Placement>;
   plcClient: plc.Client;
   entrywayKey: string;
   entrywayDid: string;
@@ -88,7 +88,7 @@ export function createIncomingPreparation({
       throw new HttpError(400, "InvalidRequest", "A PLC DID is required");
     ensureValidHandle(input.handle);
     try {
-      const pds = await choosePds();
+      const pds = await offerPds();
       return await prepareOwned(identity, input, pds);
     } catch (error) {
       if (
@@ -151,10 +151,9 @@ export function createIncomingPreparation({
     pds: Placement,
   ) {
     const observed = await readIncomingObservation(plcClient, input.did);
-    const staged =
-      pds.stagedIncomingMigration === true
-        ? { entrywayKey, retireRotationKeys: input.retireRotationKeys ?? [] }
-        : undefined;
+    const staged = pds.stagedIncomingMigration
+      ? { entrywayKey, retireRotationKeys: input.retireRotationKeys ?? [] }
+      : undefined;
     if (input.retireRotationKeys && !staged)
       throw new HttpError(
         400,
@@ -192,16 +191,10 @@ export function createIncomingPreparation({
       userId: identity.userId,
       email: identity.email,
       pdsId: pds.id,
-      ...(pds.revision === undefined
-        ? {}
-        : {
-            pdsRevision: pds.revision,
-            stagedIncomingMigration: pds.stagedIncomingMigration === true,
-          }),
+      pdsRevision: pds.revision,
+      stagedIncomingMigration: pds.stagedIncomingMigration,
       endpoint: pds.url,
-      ...(pds.revision !== undefined && pds.stagedIncomingMigration !== true
-        ? { plcEndpoint: registryPlcEndpoint(pds.url, false) }
-        : {}),
+      plcEndpoint: registryPlcEndpoint(pds.url, pds.stagedIncomingMigration),
       sourcePredecessor: observed.sourcePredecessor,
       sourcePlcHead: observed.sourcePlcHead,
       source: observed.source,

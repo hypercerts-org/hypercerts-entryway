@@ -7,6 +7,14 @@ import { once } from "node:events";
 import { writeFile } from "node:fs/promises";
 import { loadConfig } from "../../dist/src/config.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
+import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
+import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
+import {
+  seedRegistry,
+  registryWorkerContext,
+  insertPlacedAccount,
+  placementClaimVerifier,
+} from "../support/registry-fixture.mjs";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 import { ownershipProcess } from "../support/ownership-process.mjs";
@@ -64,36 +72,49 @@ test(
         }),
     );
     const target = `http://127.0.0.1:${remote.address().port}`;
-    const config = {
-      ...(await loadConfig()),
-      pds: [
-        {
-          id: "controlled",
-          url: target,
-          internalUrl: target,
-          did: "did:web:controlled.invalid",
-          adminPassword: "controlled-only",
-        },
-      ],
-    };
-    const storage = createAccountStorage(db, config.pds);
+    const destination = "https://controlled.example.test/";
+    const config = await loadConfig();
+    const seeded = await seedRegistry(db, [
+      {
+        id: "controlled",
+        url: destination,
+        did: "did:web:controlled.example.test",
+        adminPassword: "controlled-only",
+      },
+    ]);
+    const registry = registryWorkerContext(seeded);
+    const placement = seeded.placement(db);
+    const ownership = createOperationOwnership({
+      store: createOperationOwnershipStore(db),
+    });
+    const storage = createAccountStorage(
+      db,
+      placementClaimVerifier(placement, ownership),
+    );
     for (const [index, identity] of [did, unrelated, uncertain].entries())
-      await storage.insertAccount({
-        did: identity,
-        email: `controlled-${index}@example.test`,
-        handle: `controlled-${index}${config.handleDomains[0]}`,
-        pdsId: "controlled",
-        pdsUrl: target,
-        status: "active",
-      });
+      await insertPlacedAccount(
+        { db, placement, ownership, storage },
+        {
+          did: identity,
+          email: `controlled-${index}@example.test`,
+          handle: `controlled-${index}${config.handleDomains[0]}`,
+          pdsId: "controlled",
+          pdsUrl: destination,
+          status: "active",
+        },
+      );
     const firstAccount = await first.command("accountOperationsOpen", {
       config,
+      registry,
+      transportOrigin: target,
       leaseMs: 120_000,
       heartbeatMs: 30_000,
       pauseAfterAcknowledgement: true,
     });
     const secondAccount = await second.command("accountOperationsOpen", {
       config,
+      registry,
+      transportOrigin: target,
       leaseMs: 120_000,
       heartbeatMs: 30_000,
     });
@@ -195,7 +216,7 @@ test(
     const attempt = await second.command("pendingExternal", {
       resource: uncertain,
     });
-    assert.equal(attempt.target, target);
+    assert.equal(attempt.target, destination);
     await second.command("accountReconcile", {});
     await assert.rejects(
       second.command("accountStatus", { did: uncertain, status: "active" }),

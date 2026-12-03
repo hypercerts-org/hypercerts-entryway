@@ -79,10 +79,7 @@ export async function createLegacy({ db, config, accounts }) {
       );
     return account;
   };
-  const resourceFor = async (account) =>
-    accounts.resourceFor
-      ? accounts.resourceFor(account)
-      : config.pds.find((pds) => pds.id === account.pdsId);
+  const resourceFor = async (account) => accounts.resourceFor(account);
   const pdsDid = async (account) => {
     const pds = await resourceFor(account);
     if (!pds)
@@ -94,12 +91,7 @@ export async function createLegacy({ db, config, accounts }) {
     return pds.did;
   };
   const audiences = async () => [
-    ...new Set(
-      (accounts.associatedPds
-        ? await accounts.associatedPds()
-        : config.pds
-      ).map((pds) => pds.did),
-    ),
+    ...new Set((await accounts.associatedPds()).map((pds) => pds.did)),
   ];
   const appsFor = async (did) =>
     (await list("apps")).filter(({ value }) => value.did === did);
@@ -675,12 +667,8 @@ export async function createLegacy({ db, config, accounts }) {
     /** Signs a first family for a bound-pending account. Persists nothing, so a
      * failed later step leaves no usable family and no token ever leaves. */
     async prepare({ did, pdsId }) {
-      const account = accounts.resourceFor
-        ? await accounts.get(did)
-        : undefined;
-      const pds = accounts.resourceFor
-        ? account?.pdsId === pdsId && (await resourceFor(account))
-        : config.pds.find((candidate) => candidate.id === pdsId);
+      const account = await accounts.get(did);
+      const pds = account?.pdsId === pdsId && (await resourceFor(account));
       if (!pds)
         throw new HttpError(
           403,

@@ -43,6 +43,21 @@ async function fixture(t) {
   });
   return { first, second, configuration };
 }
+test("staging refuses an expected revision or key that cannot identify a request", async (t) => {
+  const { first } = await fixture(t);
+  const registry = registryWithTrust(first);
+  for (const [expected, key] of [
+    [-1, "key"],
+    [1.5, "key"],
+    [Number.MAX_SAFE_INTEGER, "key"],
+    [0, ""],
+  ])
+    await assert.rejects(
+      registry.stageHost(input("alpha", 2), expected, key),
+      /InvalidPdsHostRequest/,
+    );
+  assert.deepEqual(await first.read("pds_hosts"), []);
+});
 test("staged revisions are immutable, ordered, and idempotent across restart", async (t) => {
   const { first, configuration } = await fixture(t);
   const registry = registryWithTrust(first),
@@ -364,7 +379,13 @@ test("bootstrap protects keyring files and checks all retained key references", 
     link = join(directory, "mount-link");
   assert.deepEqual(
     (await bootstrapPdsRegistryKeyring(first, undefined)).status,
-    { configured: false, ready: false, missingCount: 0 },
+    {
+      configured: false,
+      ready: false,
+      missingCount: 0,
+      activeKeyId: null,
+      referencedKeyIds: [],
+    },
   );
   writeFileSync(file, JSON.stringify({ activeKeyId: "a", keys: { a: keyA } }), {
     mode: 0o600,
@@ -375,6 +396,8 @@ test("bootstrap protects keyring files and checks all retained key references", 
     configured: true,
     ready: true,
     missingCount: 0,
+    activeKeyId: "a",
+    referencedKeyIds: [],
   });
   chmodSync(file, 0o644);
   await assert.rejects(
@@ -408,6 +431,8 @@ test("bootstrap protects keyring files and checks all retained key references", 
     configured: true,
     ready: false,
     missingCount: 1,
+    activeKeyId: "b",
+    referencedKeyIds: ["a", "b"],
   });
   writeFileSync(file, JSON.stringify({ activeKeyId: "b", keys: { b: keyB } }));
   await assert.rejects(
@@ -422,6 +447,8 @@ test("bootstrap protects keyring files and checks all retained key references", 
     configured: true,
     ready: true,
     missingCount: 0,
+    activeKeyId: "b",
+    referencedKeyIds: ["a", "b"],
   });
   writeFileSync(file, "x".repeat(16_385));
   await assert.rejects(

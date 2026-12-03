@@ -44,7 +44,6 @@ test("registry OAuth authentication binds token audience to the subject's associ
     db: {},
     config: {
       issuer: "https://entryway.example",
-      pds: [],
       adminPassword: "fixture",
     },
     accounts,
@@ -108,7 +107,6 @@ test("registry callback tokens cannot access privileged admin or no-DID routes",
     db: {},
     config: {
       issuer: "https://entryway.example",
-      pds: [],
       adminPassword: "global-admin-fixture",
     },
     accounts,
@@ -156,13 +154,12 @@ test("registry callback tokens cannot access privileged admin or no-DID routes",
   );
 });
 
-test("admin Basic credentials preserve scheme handling and host scope", async () => {
+test("admin Basic credentials accept only the global password", async () => {
   const { admin } = await createProtocolRouting({
     app: express(),
     db: {},
     config: {
       adminPassword: "global-fixture",
-      pds: [{ id: "a", adminPassword: "host-fixture" }],
     },
     accounts: { get: async (did) => ({ pdsId: did }) },
     accountAccess: {},
@@ -176,18 +173,19 @@ test("admin Basic credentials preserve scheme handling and host scope", async ()
     (await admin(req(basic("global-fixture", "bAsIc")), "b", true)).kind,
     "admin",
   );
-  assert.equal((await admin(req(basic("host-fixture")), "a")).kind, "admin");
-  await assert.rejects(admin(req(basic("host-fixture")), "b"), {
-    status: 403,
-    error: "Forbidden",
-  });
-  await assert.rejects(admin(req(basic("host-fixture")), "a", true), {
-    status: 401,
-    error: "AuthRequired",
-  });
+  for (const did of ["a", "b", undefined]) {
+    await assert.rejects(admin(req(basic("host-fixture")), did), {
+      status: 401,
+      error: "AuthRequired",
+    });
+    await assert.rejects(admin(req(basic("host-fixture")), did, true), {
+      status: 401,
+      error: "AuthRequired",
+    });
+  }
   for (const value of [
-    basic("host-fixturE"),
-    basic("host-fixture", "Bearer"),
+    basic("global-fixturE"),
+    basic("global-fixture", "Bearer"),
     undefined,
   ]) {
     await assert.rejects(admin(req(value), "a"), {

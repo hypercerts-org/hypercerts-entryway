@@ -35,18 +35,25 @@ export function createPdsHealthIncidents(
       .digest("hex");
     if (!(await outbox.status(id))) {
       const opened = notice.phase === "open";
+      const stale = incident.cause === "monitoring-stale";
+      let subject = "Entryway PDS health recovered";
+      let description = "has recovered after a health incident";
+      if (opened) {
+        subject = stale
+          ? "Entryway PDS monitoring stale"
+          : "Entryway PDS health incident";
+        description = stale
+          ? "has stale health monitoring"
+          : "has a failed health observation";
+      }
       await outbox.enqueue({
         id,
         recipient,
         purpose: "pds-health",
         payload: {
           kind: "admin",
-          subject: opened
-            ? incident.cause === "monitoring-stale"
-              ? "Entryway PDS monitoring stale"
-              : "Entryway PDS health incident"
-            : "Entryway PDS health recovered",
-          text: `PDS ${incident.host_id} (revision ${incident.revision}) ${opened ? (incident.cause === "monitoring-stale" ? "has stale health monitoring" : "has a failed health observation") : "has recovered after a health incident"}. Review the operator status for current details.`,
+          subject,
+          text: `PDS ${incident.host_id} (revision ${incident.revision}) ${description}. Review the operator status for current details.`,
         },
         createdAt: now,
         expiresAt: END_OF_TIME,
@@ -61,6 +68,17 @@ export function createPdsHealthIncidents(
       eq(notices.id, notice.id),
     );
   }
+  function contactFor(incident: Incident, notice: Notice) {
+    if (notice.role === "fleet") return contacts.fleet;
+    return Object.hasOwn(contacts.hosts, incident.host_id)
+      ? contacts.hosts[incident.host_id]
+      : undefined;
+  }
+  async function noticeState(notice: Notice) {
+    if (notice.outbox_id)
+      return (await outbox.status(notice.outbox_id))?.state ?? "missing";
+    return notice.phase === "recovery" ? "waiting" : "missing-contact";
+  }
   async function reconcileIncident(incident: Incident, now: number) {
     const rows = await db.read("pds_health_notices", {
       where: eq(notices.incident_id, incident.id),
@@ -68,13 +86,7 @@ export function createPdsHealthIncidents(
     for (const notice of rows.filter(
       (row) => row.phase === "open" && !row.outbox_id,
     )) {
-      const recipient =
-        notice.recipient ??
-        (notice.role === "fleet"
-          ? contacts.fleet
-          : Object.hasOwn(contacts.hosts, incident.host_id)
-            ? contacts.hosts[incident.host_id]
-            : undefined);
+      const recipient = notice.recipient ?? contactFor(incident, notice);
       if (recipient) await enqueue(incident, notice, recipient, now);
     }
     const updated = await db.read("pds_health_notices", {
@@ -188,7 +200,7 @@ export function createPdsHealthIncidents(
           });
           if (incident) await reconcileIncident(incident, now);
         }
-        if (pending.length) reconcileCursor = pending[pending.length - 1]!.id;
+        if (pending.length) reconcileCursor = pending.at(-1)!.id;
       });
     },
     async status(hostId: string) {
@@ -203,11 +215,7 @@ export function createPdsHealthIncidents(
         for (const notice of await db.read("pds_health_notices", {
           where: eq(notices.incident_id, latest.id),
         })) {
-          const state = notice.outbox_id
-            ? ((await outbox.status(notice.outbox_id))?.state ?? "missing")
-            : notice.phase === "recovery"
-              ? "waiting"
-              : "missing-contact";
+          const state = await noticeState(notice);
           result.push({ phase: notice.phase, role: notice.role, state });
         }
         return {

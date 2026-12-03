@@ -4,7 +4,12 @@ import { isIP } from "node:net";
 const address = process.env.REGISTRY_TEST_GATEWAY_IP;
 if (!address || !isIP(address)) throw new Error("InvalidSandboxGateway");
 const config = JSON.parse(await readFile("/config/config.json", "utf8"));
-const pdsConfig = structuredClone(config);
+// The Entryway configuration carries no hosts. PDS-side configuration and the
+// registry enrollment inputs take them from the sandbox fixture file.
+const pdsConfig = {
+  ...structuredClone(config),
+  pds: JSON.parse(await readFile("/fixture/hosts.json", "utf8")),
+};
 for (const host of pdsConfig.pds) {
   if (
     typeof host.callbackToken !== "string" ||
@@ -23,7 +28,6 @@ if (!pds) throw new Error("MissingSandboxPds");
 pds.adminPassword = randomBytes(32).toString("base64url");
 if (pds.callbackToken === pds.adminPassword)
   pds.callbackToken = randomBytes(32).toString("base64url");
-config.pds = [];
 const keyId = "sandbox";
 const keyring = {
   activeKeyId: keyId,
@@ -55,15 +59,18 @@ if (!second) throw new Error("MissingSecondSandboxPds");
 const secondOrigin = new URL(second.url).origin;
 for (const [name, contents] of Object.entries({
   "bootstrap.json": config,
-  "health-contacts.json": {
+  "bootstrap-health-contacts.json": {
     fleet: `fleet-${randomBytes(8).toString("hex")}@example.test`,
     hosts: {
       "pds-monitor": `pds-${randomBytes(8).toString("hex")}@example.test`,
     },
   },
   "outbound-pds1.json": pdsConfig,
-  "registry-keyring.json": keyring,
-  "registry-targets.json": { [origin]: [address], [secondOrigin]: [address] },
-  "registry-targets-other.json": { [origin]: ["127.0.0.2"] },
+  "bootstrap-registry-keyring.json": keyring,
+  "bootstrap-registry-targets.json": {
+    [origin]: [address],
+    [secondOrigin]: [address],
+  },
+  "bootstrap-registry-targets-other.json": { [origin]: ["127.0.0.2"] },
 }))
   await writeFile(`/config/${name}`, JSON.stringify(contents), { mode: 0o600 });

@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import { cidForCbor } from "@atproto/common";
 import * as plc from "@did-plc/lib";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 
 // This explicit qualification creates its own account through browser proof.
 // No SQL, private fixture API or operator signing key establishes DID authority.
@@ -16,9 +17,7 @@ test(
     const { chromium } = await import("playwright");
     const { createAccount } =
       await import("../support/helpers/browser-oauth.mjs");
-    const config = JSON.parse(
-      readFileSync(process.env.SERVICE_CONFIG_PATH, "utf8"),
-    );
+    const config = await readSandboxConfig();
     const receipts = [];
     const browser = await chromium.launch({ headless: true });
     try {

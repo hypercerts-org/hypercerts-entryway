@@ -17,13 +17,25 @@ artifacts=${ACCEPTANCE_REPORT_DIR:-"$root/tests/artifacts"}
 export SANDBOX_CHECKOUT="$sandbox" SANDBOX_PROJECT="$project" ACCEPTANCE_REPORT_DIR="$artifacts"
 [[ "$project" =~ ^hypercerts-entryway(-[a-z0-9_-]+)?$ ]] || { echo "Invalid Entryway project name" >&2; exit 2; }
 command=${1:-help}
+# Exit with the conventional status of the signal; the EXIT trap does the cleanup.
+exit_on_signals() {
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
 # Reject invalid selectors before Docker or sandbox provisioning.
 if [[ ${DATABASE_DOMAIN+x} ]]; then
   node "$root/tests/support/database-domains.mjs" --validate "$DATABASE_DOMAIN"
 fi
-if [[ ${1:-} == _incoming-before-signed-submit-run || ${1:-} == _incoming-after-signed-publication-run || ${1:-} == _incoming-stock-run || ( ${ENTRYWAY_INCOMING_RESTART:-0} == 1 && ( ${1:-} == prepare || ${1:-} == up ) ) ]]; then
+if [[ ${1:-} == _incoming-before-signed-submit-run || ${1:-} == _incoming-after-signed-publication-run || ${1:-} == _incoming-stock-run || ( ${ENTRYWAY_INCOMING_RESTART:-0} == 1 && ( ${1:-} == prepare || ${1:-} == up || ${1:-} == registry-enroll ) ) ]]; then
   node "$root/tests/support/incoming-owner-guard.mjs" "$root" "${INCOMING_OWNER_MANIFEST:-}" "$project" "$sandbox" "${ENTRYWAY_DOCKER_CONTEXT:-rootless}" || exit 75
 fi
+# Test images `up` builds. Database-only runs use `test`, so they do not depend
+# on the browser image's Ubuntu package mirror.
+read -r -a test_images <<< "${TEST_IMAGES:-test browser}"
+(( ${#test_images[@]} > 0 )) || { echo 'TEST_IMAGES names no image' >&2; exit 2; }
+for image in "${test_images[@]}"; do
+  [[ "$image" == test || "$image" == browser ]] || { echo "Unknown test image: $image" >&2; exit 2; }
+done
 mkdir -p "$sandbox"
 cd "$sandbox"
 sandbox=$PWD
@@ -31,7 +43,7 @@ export SANDBOX_CHECKOUT="$sandbox"
 mkdir -p "$artifacts"
 # Phase identity comes from the controller, never from a command or request body.
 case "$command" in
-  incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|fresh|fresh-group|prepare|up|controller-launch|managed-create-barrier|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-qualification|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help) ;;
+  fresh|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|fresh-group|prepare|up|managed-create-barrier|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change) ;;
   *) echo 'code=UNKNOWN_PHASE'; exit 2 ;;
 esac
 printf 'phase=%s status=started\n' "$command"
@@ -92,8 +104,46 @@ JS
   fi
   mv -f -- "$temporary" "$sandbox/incoming-access.json"
 }
-browser() { compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" -e INCOMING_ACCESS_PATH=/run/incoming-access.json browser npx --no-install playwright test --config tests/playwright.config.mjs "$@"; }
+browser() {
+  local -a options=()
+  local candidate gallery status
+  if [[ -n ${VISUAL_GALLERY_RUN_ID:-} ]]; then
+    [[ "$VISUAL_GALLERY_RUN_ID" =~ ^[a-zA-Z0-9._-]+$ ]] || { echo 'Invalid visual gallery run ID' >&2; return 2; }
+    status=$(git -C "$root" status --porcelain) || return
+    [[ -z "$status" ]] || { echo 'Visual gallery requires a clean worktree' >&2; return 2; }
+    candidate=$(git -C "$root" rev-parse HEAD) || return
+    gallery="$artifacts/visual-gallery"
+    mkdir -- "$gallery" || return
+    options=(-e VISUAL_GALLERY_DIR=/app/artifacts/visual-gallery -e "VISUAL_GALLERY_CANDIDATE_ID=$candidate" -e "VISUAL_GALLERY_RUN_ID=$VISUAL_GALLERY_RUN_ID")
+  fi
+  compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" -e INCOMING_ACCESS_PATH=/run/incoming-access.json "${options[@]}" browser npx --no-install playwright test --config tests/playwright.config.mjs "$@" || return
+  if [[ -n ${VISUAL_GALLERY_RUN_ID:-} ]]; then
+    node "$root/tests/browser/support/visual-gallery.mjs" "$gallery" "$candidate" "$VISUAL_GALLERY_RUN_ID"
+  fi
+}
 external_browser() { local phase=$1; compose run --rm --no-deps -e "EXTERNAL_PHASE=$phase" browser npx --no-install playwright test --config tests/external.playwright.config.mjs 2>&1 | tee "$artifacts/external-browser-$phase.log" | python3 "$root/scripts/ci-summary.py"; }
+registry_admin() { compose run --rm --no-deps test node tests/support/registry-admin.mjs "$@"; }
+# The one Entryway container's start time, to prove a restart happened.
+entryway_started() {
+  local id
+  id=$(compose ps --quiet entryway) || return 1
+  [[ -n "$id" && "$id" != *$'\n'* ]] || { echo 'Expected exactly one Entryway container' >&2; return 1; }
+  docker --context "$DOCKER_CONTEXT" inspect --format '{{.State.StartedAt}}' "$id"
+}
+restart_entryway_observed() {
+  local started restarted
+  started=$(entryway_started) || return 1
+  compose restart entryway
+  compose up -d --wait entryway
+  restarted=$(entryway_started) || return 1
+  [[ -n "$started" && -n "$restarted" && "$restarted" != "$started" ]] || { echo 'code=RESTART_NOT_OBSERVED' >&2; return 1; }
+  echo 'entryway-restart=observed'
+}
+# Readiness of the one Entryway container, asked explicitly (the health wait of
+# `up --wait` is not the same statement), without printing the body.
+assert_entryway_ready() {
+  compose exec -T entryway node -e 'fetch("http://localhost:3000/_readyz",{signal:AbortSignal.timeout(10000)}).then((r)=>{console.log("readyz="+r.status);process.exit(r.status===200?0:1)}).catch(()=>{console.log("readyz=unreachable");process.exit(1)})'
+}
 migration_command() { compose exec -T entryway node tests/support/external-migration.mjs "$@"; }
 case "$command" in
   transfer-history)
@@ -219,6 +269,7 @@ JS
     start_group incoming incoming-public-journey incoming-public-failures
     start_group journeys browser contracts resilience
     start_group migration migration interop-acceptance
+    start_group registry registry-placement registry-mode-change registry-rotation
     start_group faults plc-recovery process-crash managed-recovery authority-drills
     result=0
     for i in "${!pids[@]}"; do
@@ -236,7 +287,7 @@ JS
     (( $# > 0 )) || { echo 'fresh-group needs at least one step' >&2; exit 2; }
     for step in "$@"; do
       case "$step" in
-        _incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|registry-bootstrap|registry-operator|registry-qualification|browser|contracts|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience) ;;
+        _incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|registry-bootstrap|registry-operator|browser|contracts|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|registry-stock-check|registry-enroll|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change) ;;
         *) echo "Unknown fresh-group step: $step" >&2; exit 2 ;;
       esac
     done
@@ -252,12 +303,20 @@ JS
         (( $# == 1 )) || { echo 'incoming-late-cutover runs in its own fresh group' >&2; exit 2; }
         export ENTRYWAY_LATE_CUTOVER=1
       fi
-      if [[ "$step" == incoming-two-node || "$step" == cross-entry-incoming-first || "$step" == cross-entry-managed-first || "$step" == account-lifecycle-two-node ]]; then
+      if [[ "$step" == incoming-mode-change ]]; then
+        (( $# == 1 )) || { echo 'incoming-mode-change runs in its own fresh group' >&2; exit 2; }
+        export ENTRYWAY_LATE_CUTOVER=1
+      fi
+      if [[ "$step" == incoming-two-node || "$step" == cross-entry-incoming-first || "$step" == cross-entry-managed-first || "$step" == account-lifecycle-two-node || "$step" == registry-placement-two-node ]]; then
         (( $# == 1 )) || { echo 'two-node journey runs alone in its own group' >&2; exit 2; }
         export DATABASE_BACKEND=postgresql DEPLOYMENT_MODE=multi-node ENTRYWAY_PROFILE_NODE_COUNT=2
         export DATABASE_URL=postgresql://authority_owner@entryway-postgres/account_authority
       fi
     done
+    # A group of only database contracts never runs the browser image.
+    database_only=1
+    for step in "$@"; do [[ "$step" == database-contracts ]] || database_only=0; done
+    if (( database_only )); then export TEST_IMAGES=${TEST_IMAGES:-test}; fi
     # Cleanup removes the project's volumes, so never target the persistent project.
     if [[ "$SANDBOX_PROJECT" == hypercerts-entryway ]]; then
       export SANDBOX_PROJECT="hypercerts-entryway-group-$(date +%s)-$$"
@@ -363,8 +422,7 @@ JS
       exit "$result"
     }
     trap cleanup EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    exit_on_signals
     "$run_root/tests/local.sh" prepare
     if (( incoming_owned )); then
       guard_incoming_owner state || exit 75
@@ -375,6 +433,8 @@ JS
       echo "== $step"
       if [[ "$step" == incoming-late-cutover ]]; then
         "$root/tests/local.sh" _incoming-late-cutover-run
+      elif [[ "$step" == incoming-mode-change ]]; then
+        "$root/tests/local.sh" _incoming-mode-change-run
       else
         "$run_root/tests/local.sh" "$step"
       fi
@@ -404,9 +464,12 @@ JS
     fi
     deno task sandbox up --build
     compose up -d --wait --no-deps pds3
-    compose build test browser
+    compose build "${test_images[@]}"
     deno task sandbox access --json > "$sandbox/access.json"
     node "$root/tests/atmosphere/validate-access.mjs" "$sandbox/access.json" "$project"
+    # Every sandbox enrolls and enables all its hosts in a bootstrapped
+    # registry before any journey runs.
+    "$root/tests/local.sh" registry-enroll
     ;;
   managed-create-barrier)
     require_state
@@ -414,12 +477,45 @@ JS
     [[ "${1:-}" == -- ]] && shift
     bash "$root/tests/support/run-managed-create-barrier.sh" "$root" "$sandbox" "$project" "$@"
     ;;
-  controller-launch)
+  registry-enroll)
+    if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
+      guard_incoming_owner state || exit 75
+      guard_incoming_compose || exit 75
+    fi
     require_state
-    [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 ]] || { echo 'Controller launch test requires a disposable staged sandbox' >&2; exit 2; }
-    mode=${2:-test}
-    [[ $# -le 2 && ( "$mode" == test || "$mode" == cleanup ) ]] || { echo 'Usage: ./tests/local.sh controller-launch [cleanup]' >&2; exit 2; }
-    "$root/tests/support/run-controller-launch.sh" "$root" "$sandbox" "$project" "$mode"
+    registry_gateway=$(node --input-type=module -e 'import {readFileSync} from "node:fs"; const access=JSON.parse(readFileSync(process.argv[1], "utf8")); console.log(access.network.httpsGatewayAddress)' "$sandbox/access.json")
+    registry_nodes=(entryway)
+    [[ "${ENTRYWAY_PROFILE_NODE_COUNT:-1}" == 2 ]] && registry_nodes+=(entryway-replica)
+    registry_prepare=$(mktemp "$sandbox/.registry-prepare.XXXXXX")
+    compose run --rm --no-deps -e "REGISTRY_TEST_GATEWAY_IP=$registry_gateway" configure node tests/support/prepare-registry.mjs > "$registry_prepare"
+    cat "$registry_prepare"
+    if grep -q '^registry-targets=updated$' "$registry_prepare"; then
+      # The verifier snapshot is taken at process start; dial-address changes
+      # take effect only after a restart of every Entryway node.
+      echo 'registry-targets changed; restarting entryway nodes'
+      if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
+        guard_incoming_owner state || exit 75
+        guard_incoming_compose || exit 75
+      fi
+      compose restart "${registry_nodes[@]}"
+      compose up -d --wait "${registry_nodes[@]}"
+    fi
+    rm -f "$registry_prepare"
+    registry_associate=$(mktemp "$sandbox/.registry-enroll.XXXXXX")
+    compose run --rm --no-deps test node tests/support/enroll-registry.mjs associate > "$registry_associate"
+    cat "$registry_associate"
+    if grep -q 'activated=true' "$registry_associate"; then
+      # A node started in the bootstrap phase serves administration only until
+      # restarted into the serving phase.
+      if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
+        guard_incoming_owner state || exit 75
+        guard_incoming_compose || exit 75
+      fi
+      compose restart "${registry_nodes[@]}"
+      compose up -d --wait "${registry_nodes[@]}"
+    fi
+    rm -f "$registry_associate"
+    compose run --rm --no-deps test node tests/support/enroll-registry.mjs enable
     ;;
   incoming-before-signed-submit)
     export ENTRYWAY_INCOMING_RESTART=1
@@ -468,18 +564,220 @@ JS
   _incoming-late-cutover-run)
     require_state
     prepare_incoming_access
-    private=$(mktemp -d "$sandbox/.staged-controller.XXXXXX")
-    results=$(mktemp "$sandbox/.staged-results.XXXXXX")
-    node "$root/tests/support/staged-qualification.mjs" before "$project" "$private"
+    # Enrollment is stock; a real mode change (successor, restart, check,
+    # promote with the operator's declaration) makes pds1 stage-capable.
+    compose run --rm --no-deps test node tests/support/registry-admin.mjs stage pds1 mode staged
+    compose restart pds1
+    compose up -d --wait pds1
+    compose run --rm --no-deps test node tests/support/registry-admin.mjs promote pds1 --mode-declared
     compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" \
-      --volume "$results:/qualification-results.json" -e STAGED_QUALIFICATION_RESULTS=/qualification-results.json \
       -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e INCOMING_LATE_CUTOVER=1 \
       browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/incoming-late-cutover.log" | python3 "$root/scripts/ci-summary.py"
-    mv "$results" "$private/staged-qualification-results.json"
-    node "$root/tests/support/staged-qualification.mjs" after "$project" "$private"
-    receipt="$artifacts/staged-qualification-$(basename "$private").json"
-    cp "$private/staged-qualification.json" "$receipt"
-    echo "Staged observation: $receipt"
+    ;;
+  registry-placement)
+    require_state
+    prepare_incoming_access
+    # Node placement in the registry: configured order, a drained host, an
+    # unhealthy preferred host, a requested host that cannot take the account.
+    # Specs cannot drain or stop hosts, so each phase is a browser run and the
+    # controller changes the hosts between phases. Cross-phase state is one
+    # private file outside the artifact directory. The exit trap always starts
+    # pds1 again and enables it, then removes the state.
+    placement_state=$(mktemp -d "$sandbox/.registry-placement.XXXXXX")
+    placement_restore() {
+      compose up -d --wait pds1 || return
+      registry_admin wait-healthy pds1 || return
+      registry_admin show pds1 lifecycle=enabled > /dev/null 2>&1 || registry_admin lifecycle pds1 enable
+    }
+    trap 'result=$?; placement_restore || (( result )) || result=1; rm -rf -- "$placement_state" || (( result )) || result=1; printf "phase=%s status=finished exit=%s\n" "$command" "$result"; exit "$result"' EXIT
+    exit_on_signals
+    placement() {
+      local phase=$1
+      printf 'placement-phase=%s status=started\n' "$phase"
+      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$placement_state:/run/registry-placement" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_PLACEMENT=1 -e "REGISTRY_PLACEMENT_PHASE=$phase" -e REGISTRY_PLACEMENT_STATE=/run/registry-placement/state.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/registry-placement-$phase.log" | python3 "$root/scripts/ci-summary.py"
+    }
+    registry_admin show pds1 lifecycle=enabled health=healthy
+    registry_admin show pds2 lifecycle=enabled health=healthy
+    placement accounts
+    registry_admin lifecycle pds1 drain
+    placement drained
+    registry_admin wait-healthy pds1
+    registry_admin lifecycle pds1 enable
+    registry_admin show pds1 lifecycle=enabled
+    compose stop pds1
+    registry_admin wait-unhealthy pds1
+    placement unhealthy
+    registry_admin show pds1 lifecycle=enabled health=unhealthy
+    compose up -d --wait pds1
+    registry_admin wait-healthy pds1
+    placement recovered
+    ;;
+  registry-mode-change)
+    require_state
+    prepare_incoming_access
+    # A real mode change of pds1 on stock hosts: stock to staged and back.
+    # Each change is successor, PDS restart, check, promote with the operator's
+    # declaration, Entryway restart. Cross-phase state is one private file
+    # outside the artifact directory, removed whatever the outcome.
+    mode_state=$(mktemp -d "$sandbox/.registry-mode-change.XXXXXX")
+    trap 'result=$?; rm -rf -- "$mode_state" || (( result )) || result=1; printf "phase=%s status=finished exit=%s\n" "$command" "$result"; exit "$result"' EXIT
+    exit_on_signals
+    mode_phase() {
+      local phase=$1
+      printf 'mode-change-phase=%s status=started\n' "$phase"
+      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$mode_state:/run/registry-mode-change" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_MODE_CHANGE=1 -e "REGISTRY_MODE_CHANGE_PHASE=$phase" -e REGISTRY_MODE_CHANGE_STATE=/run/registry-mode-change/state.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/registry-mode-change-$phase.log" | python3 "$root/scripts/ci-summary.py"
+    }
+    # The sandbox PDS reads no mode flag, so the restart applies no setting;
+    # the declaration is a fixture declaration (see registry-admin.mjs).
+    change_mode() {
+      local mode=$1
+      registry_admin stage pds1 mode "$mode"
+      compose restart pds1
+      compose up -d --wait pds1
+      registry_admin promote pds1 --mode-declared
+      restart_entryway_observed
+      registry_admin wait-healthy pds1
+    }
+    registry_admin show pds1 activeRevision=1 staged=false lifecycle=enabled candidate=none
+    mode_phase prepare
+    registry_admin stage pds1 mode staged --expect-blocked
+    mode_phase finish-claimed
+    change_mode staged
+    registry_admin show pds1 activeRevision=2 staged=true lifecycle=enabled candidate=none
+    mode_phase after-staged
+    change_mode stock
+    registry_admin show pds1 activeRevision=3 staged=false lifecycle=enabled candidate=none
+    mode_phase after-stock
+    ;;
+  incoming-mode-change)
+    exec "$root/tests/local.sh" fresh-group incoming-mode-change
+    ;;
+  _incoming-mode-change-run)
+    require_state
+    prepare_incoming_access
+    # Local acceptance on the pinned capability build (fresh-group exports
+    # ENTRYWAY_LATE_CUTOVER). A real mode change of pds1 in both directions,
+    # each as stage, PDS restart, promote with the operator's declaration and
+    # Entryway restart, with a staged migration claimed under the staged mode,
+    # refused a mode change while unfinished, and completed after a restart.
+    # Cross-phase state is one private file outside the artifact directory.
+    mode_state=$(mktemp -d "$sandbox/.incoming-mode-change.XXXXXX")
+    trap 'result=$?; rm -rf -- "$mode_state" || (( result )) || result=1; printf "phase=%s status=finished exit=%s\n" "$command" "$result"; exit "$result"' EXIT
+    exit_on_signals
+    mode_phase() {
+      local phase=$1
+      printf 'mode-change-phase=%s status=started\n' "$phase"
+      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$mode_state:/run/registry-mode-change" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_MODE_CHANGE=1 -e MODE_CHANGE_LIVE=1 -e "REGISTRY_MODE_CHANGE_PHASE=$phase" -e REGISTRY_MODE_CHANGE_STATE=/run/registry-mode-change/state.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/incoming-mode-change-$phase.log" | python3 "$root/scripts/ci-summary.py"
+    }
+    # The sandbox PDS reads no mode flag, so the restart applies no setting;
+    # the declaration is a fixture declaration (see registry-admin.mjs).
+    change_mode() {
+      local mode=$1
+      registry_admin stage pds1 mode "$mode"
+      compose restart pds1
+      compose up -d --wait pds1
+      registry_admin promote pds1 --mode-declared
+      restart_entryway_observed
+      registry_admin wait-healthy pds1
+    }
+    registry_admin show pds1 activeRevision=1 staged=false lifecycle=enabled candidate=none
+    mode_phase unclaimed
+    change_mode staged
+    registry_admin show pds1 activeRevision=2 staged=true lifecycle=enabled candidate=none
+    mode_phase after-staged
+    mode_phase staged-claim
+    registry_admin stage pds1 mode stock --expect-blocked
+    restart_entryway_observed
+    mode_phase staged-finish
+    change_mode stock
+    registry_admin show pds1 activeRevision=3 staged=false lifecycle=enabled candidate=none
+    mode_phase after-stock
+    ;;
+  registry-rotation)
+    require_state
+    prepare_incoming_access
+    # Credential rotation of an associated host without re-enrolling it: the
+    # outbound admin password and the inbound callback token of pds2, then the
+    # registry keyring. Every rotation follows the runbook: stage a successor,
+    # apply on the PDS and restart it, check, promote. The previous secrets
+    # copied to /fixture for the probe are deleted by the exit trap, and so is
+    # the private cross-phase state. Rotation rewrites sandbox secrets, so this
+    # runs last in its sandbox.
+    rotation_state=$(mktemp -d "$sandbox/.registry-rotation.XXXXXX")
+    rotation_cleanup() {
+      compose run --rm --no-deps configure node -e 'const fs = require("fs"); for (const name of fs.readdirSync("/fixture")) if (name.startsWith("previous-")) fs.unlinkSync(`/fixture/${name}`)'
+    }
+    trap 'result=$?; rotation_cleanup || (( result )) || result=1; rm -rf -- "$rotation_state" || (( result )) || result=1; printf "phase=%s status=finished exit=%s\n" "$command" "$result"; exit "$result"' EXIT
+    exit_on_signals
+    rotation_phase() {
+      local phase=$1
+      printf 'rotation-phase=%s status=started\n' "$phase"
+      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$rotation_state:/run/registry-rotation" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_ROTATION=1 -e "REGISTRY_ROTATION_PHASE=$phase" -e REGISTRY_ROTATION_STATE=/run/registry-rotation/state.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/registry-rotation-$phase.log" | python3 "$root/scripts/ci-summary.py"
+    }
+    rotate_secret() { compose run --rm --no-deps configure node tests/support/rotate-sandbox-secret.mjs "$@"; }
+    credential_probe() { compose run --rm --no-deps test node tests/support/registry-credential-probe.mjs "$@"; }
+    # A promotion that changes exactly the named credential.
+    promote_changing() {
+      local promoted
+      local credential=$1
+      promoted=$(registry_admin promote pds2) || return 1
+      echo "$promoted"
+      [[ "$promoted" == *"\"changes\":[\"$credential\"]"* ]] || { echo "code=UNEXPECTED_CHANGES expected=$credential" >&2; return 1; }
+    }
+    restart_pds2() {
+      compose restart pds2
+      compose up -d --wait pds2
+    }
+    registry_admin show pds2 activeRevision=1 lifecycle=enabled association=associated candidate=none
+    rotation_phase seed
+    # Outbound password: the PDS operator sets it on the PDS, the registry
+    # stages it, and the account admin call then needs the new revision.
+    rotate_secret outbound pds2
+    registry_admin stage pds2 outbound
+    restart_pds2
+    promote_changing outbound
+    registry_admin show pds2 activeRevision=2 lifecycle=enabled association=associated candidate=none
+    credential_probe outbound pds2
+    rotation_phase after-outbound
+    # Inbound token: Entryway's stored verifier only. The reference PDS never
+    # sends the token, so this does not prove inbound use by the PDS.
+    echo 'inbound-rotation=proves-stored-verifier-only inbound-use-by-pds=unproven'
+    rotate_secret inbound pds2
+    registry_admin stage pds2 inbound
+    restart_pds2
+    # Let health settle after the restart before the probe.
+    registry_admin wait-healthy pds2
+    credential_probe inbound pds2 1 2 3 --expect staged
+    promote_changing inbound
+    registry_admin show pds2 activeRevision=3 lifecycle=enabled association=associated candidate=none
+    credential_probe inbound pds2 1 2 3 --expect promoted
+    revoked=$(registry_admin revoke-callback pds2 2) || exit 1
+    echo "$revoked"
+    [[ "$revoked" == *'"revoked":true'* ]] || { echo 'code=CALLBACK_NOT_REVOKED' >&2; exit 1; }
+    credential_probe inbound pds2 1 2 3 --expect revoked
+    # Keyring: a new active key, Entryway restarted with both keys, every
+    # stored credential rewrapped, then restarted with only the new key.
+    key_id=$(rotate_secret keyring-add | sed -n 's/^keyring active //p' | tr -d '\r')
+    [[ "$key_id" =~ ^sandbox-[0-9]+$ ]] || { echo 'code=NEW_KEY_NOT_REPORTED' >&2; exit 1; }
+    restart_entryway_observed
+    assert_entryway_ready
+    rewrapped=$(registry_admin rewrap "$key_id")
+    echo "$rewrapped"
+    [[ "$rewrapped" == *'"conflicts":0'* ]] || { echo 'code=REWRAP_CONFLICTS' >&2; exit 1; }
+    referenced=
+    for _ in $(seq 1 30); do
+      referenced=$(registry_admin status)
+      [[ "$referenced" == *"\"referencedKeyIds\":[\"$key_id\"]"* ]] && break
+      sleep 1
+    done
+    echo "$referenced"
+    [[ "$referenced" == *"\"referencedKeyIds\":[\"$key_id\"]"* ]] || { echo 'code=OLD_KEY_STILL_REFERENCED' >&2; exit 1; }
+    rotate_secret keyring-retire sandbox
+    restart_entryway_observed
+    assert_entryway_ready
+    credential_probe outbound pds1
+    credential_probe outbound pds2
+    rotation_phase after-keyring
     ;;
   contracts)
     require_state
@@ -528,7 +826,7 @@ JS
       echo 'Database standalone PostgreSQL profile: skipped (database-dialects)'
     fi
     ;;
-  registry-bootstrap|registry-operator|registry-qualification)
+  registry-bootstrap|registry-operator|registry-stock-check)
     require_state
     [[ "$project" != hypercerts-entryway ]] || { echo 'Use a dedicated sandbox project for registry bootstrap' >&2; exit 2; }
     prepare_incoming_access
@@ -587,6 +885,15 @@ JS
     prepare_incoming_access
     compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e CROSS_ENTRY_INCOMING_FIRST=1 browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/cross-entry-incoming-first.log" | python3 "$root/scripts/ci-summary.py"
     ;;
+  registry-placement-two-node)
+    require_state
+    # Local acceptance, not a CI gate. Needs the two-node PostgreSQL profile,
+    # which fresh-group exports before prepare and up.
+    [[ "${DATABASE_BACKEND:-}" == postgresql && "${DEPLOYMENT_MODE:-}" == multi-node && "${ENTRYWAY_PROFILE_NODE_COUNT:-}" == 2 && -n "${DATABASE_URL:-}" ]] \
+      || { echo 'registry-placement-two-node needs the two-node PostgreSQL profile; run ./tests/local.sh fresh-group registry-placement-two-node' >&2; exit 2; }
+    prepare_incoming_access
+    compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_PLACEMENT_TWO_NODE=1 browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/registry-placement-two-node.log" | python3 "$root/scripts/ci-summary.py"
+    ;;
   incoming-two-node)
     require_state
     # One-off evidence, not a CI gate. The deployment must already be the
@@ -608,11 +915,11 @@ JS
     # the outcome.
     failure_state=$(mktemp -d "$sandbox/.incoming-failures.XXXXXX")
     trap 'result=$?; rm -rf -- "$failure_state" || (( result )) || result=1; printf "phase=%s status=finished exit=%s\n" "$command" "$result"; exit "$result"' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    exit_on_signals
     failures() {
-      printf 'failure-phase=%s status=started\n' "$1"
-      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$failure_state:/run/incoming-failures" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e INCOMING_PUBLIC_FAILURES=1 -e "INCOMING_FAILURES_PHASE=$1" -e INCOMING_FAILURES_STATE=/run/incoming-failures/restart.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/incoming-public-failures-$1.log" | python3 "$root/scripts/ci-summary.py"
+      local phase=$1
+      printf 'failure-phase=%s status=started\n' "$phase"
+      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$failure_state:/run/incoming-failures" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e INCOMING_PUBLIC_FAILURES=1 -e "INCOMING_FAILURES_PHASE=$phase" -e INCOMING_FAILURES_STATE=/run/incoming-failures/restart.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/incoming-public-failures-$phase.log" | python3 "$root/scripts/ci-summary.py"
     }
     # The one Entryway container's start time, to prove the restart happened.
     entryway_started() {
@@ -753,7 +1060,7 @@ JS
     deno task sandbox status
     ;;
   *)
-    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|controller-launch|managed-create-barrier -- <browser driver command...>|browser|incoming-late-cutover|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-empty|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
+    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|transfer-history|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|managed-create-barrier -- <browser driver command...>|registry-enroll|browser|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-empty|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
     echo 'all requires a fresh project fixture; down retains state and volumes. No implicit reset.'
     ;;
 esac

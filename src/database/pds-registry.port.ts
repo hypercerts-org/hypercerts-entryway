@@ -46,7 +46,9 @@ export interface PdsCredentialRegistryStore {
   stageHostWithCredentials(
     input: {
       host: PdsHostConfiguration;
-      credentials: { outboundPassword: string; inboundToken: string };
+      /** Both are required for an unassociated host. A successor of an associated
+       * host omits a secret to carry the active revision's forward. */
+      credentials: { outboundPassword?: string; inboundToken?: string };
     },
     expectedRevision: number,
     idempotencyKey: string,
@@ -66,4 +68,13 @@ export interface PdsCredentialRegistryStore {
     credentialVersion: number,
     expectedKeyId: string,
   ): Promise<"rewrapped" | "already-current" | "conflict">;
+  /** Move every credential row, of every revision, under the keyring's active
+   * key. Refuses with PdsRegistryKeyringMismatch when this node's active key is
+   * not `expectedActiveKeyId`. Counts only; no secret leaves the store. */
+  rewrapAll(expectedActiveKeyId: string): Promise<{
+    rewrapped: number;
+    alreadyCurrent: number;
+    conflicts: number;
+    retiredReplays: number;
+  }>;
 }

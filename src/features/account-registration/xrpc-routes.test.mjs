@@ -1,3 +1,6 @@
+import { seedRegistry } from "../../../tests/support/registry-fixture.mjs";
+import { openDatabase } from "../../../dist/src/database/connection.js";
+import { testDatabaseConfiguration } from "../../../tests/support/database-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { once } from "node:events";
@@ -7,6 +10,16 @@ import { mountAccountRegistrationXrpc } from "../../../dist/src/features/account
 test("createAccount rejects JSON email coercion before signup, invite or provisioning work", async (t) => {
   const app = express();
   app.use(express.json());
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  const seeded = await seedRegistry(db, [
+    {
+      id: "pds1",
+      did: "did:web:pds.example.test",
+      url: "https://pds.example.test/",
+    },
+  ]);
+  const placement = seeded.placement(db);
   const calls = [];
   let saved = null;
   const record =
@@ -17,8 +30,10 @@ test("createAccount rejects JSON email coercion before signup, invite or provisi
     };
   mountAccountRegistrationXrpc({
     app,
-    config: { pds: [{ id: "pds1" }] },
+    config: {},
     accounts: {
+      placement,
+      selectRegistrationPds: () => placement.select(),
       create: record("create", { did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa" }),
       pendingRegistration: async () => saved,
       storage: {

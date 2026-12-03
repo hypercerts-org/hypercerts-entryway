@@ -182,6 +182,8 @@ for (const cut of [...cases, "divergent", "tombstone", "uncertain"]) {
       const checkpoint = inspected.snapshot;
       assert.ok(checkpoint.aggregate);
       const aggregate = checkpoint.aggregate;
+      assert.equal(aggregate.arrival.pdsId, "pds1");
+      assert.equal(aggregate.arrival.pdsRevision, 1);
       if (cut === "intent-response-missing") {
         assert.ok(aggregate.reservation);
         assert.equal(aggregate.arrival.signingKey, null);
@@ -270,6 +272,14 @@ for (const cut of [...cases, "divergent", "tombstone", "uncertain"]) {
       assert.notEqual(stopped.pid, recovered.pid);
       assert.notEqual(inspected.pid, recovered.pid);
       const after = recovered.snapshot;
+      assert.deepEqual(
+        [
+          after.aggregate.arrival.pdsId,
+          after.aggregate.arrival.pdsRevision,
+          after.aggregate.arrival.endpoint,
+        ],
+        ["pds1", 1, "https://destination.example.test/"],
+      );
       const expectedErrors = {
         divergent: "OperationRecoveryRequired",
         "move-without-backend": "OperationRecoveryRequired",
@@ -367,6 +377,14 @@ for (const cut of [...cases, "divergent", "tombstone", "uncertain"]) {
         assert.equal(after.currentKey, remote.repository);
         // A further new process consumes the committed binding without effects.
         const repeat = await worker(directory, "resume", cut);
+        assert.deepEqual(
+          [
+            repeat.snapshot.aggregate.arrival.pdsId,
+            repeat.snapshot.aggregate.arrival.pdsRevision,
+            repeat.snapshot.aggregate.arrival.endpoint,
+          ],
+          ["pds1", 1, "https://destination.example.test/"],
+        );
         assert.deepEqual(repeat.snapshot.counts, after.counts);
         assert.deepEqual(repeat.snapshot.invites, after.invites);
         assert.equal(

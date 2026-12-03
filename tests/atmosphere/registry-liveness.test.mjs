@@ -4,14 +4,18 @@ import { once } from "node:events";
 import http from "node:http";
 import test from "node:test";
 import { Secp256k1Keypair } from "@atproto/crypto";
-import { openTestDatabase } from "../support/database-fixture.mjs";
+import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
+import { openDatabase } from "../../dist/src/database/connection.js";
+import { seedRegistry } from "../support/registry-fixture.mjs";
+import { createRegistryBootstrap } from "../../dist/src/compose-registry-bootstrap.mjs";
+import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
 import { createLifecycle } from "../../dist/src/http/lifecycle.js";
 import { createMailFeature } from "../../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
 
 test("registry application liveness does not read the unavailable authority", async (t) => {
-  const db = await openTestDatabase();
+  const db = await openDatabase(await testDatabaseConfiguration());
   t.after(() => db.close());
   const rotation = await Secp256k1Keypair.create({ exportable: true });
   const offline = await Secp256k1Keypair.create();
@@ -33,10 +37,21 @@ test("registry application liveness does not read the unavailable authority", as
     dpopSecret: randomBytes(32).toString("hex"),
     betterAuthSecret: randomBytes(32).toString("hex"),
     adminPassword: randomBytes(32).toString("hex"),
-    pds: [],
+    mail: { host: "mail.invalid", port: 25 },
+    pdsHealth: { intervalMs: 30000, timeoutMs: 3000 },
   };
-  const accounts = await createAccounts({ db, config });
-  accounts.placement = {};
+  config.jwtPublicHex = `04${Buffer.from(config.jwtJwk.x, "base64url").toString("hex")}${Buffer.from(config.jwtJwk.y, "base64url").toString("hex")}`;
+  const seeded = await seedRegistry(
+    db,
+    [{ id: "host", did: "did:web:host.example", url: "https://host.example/" }],
+    { trust: pdsPublicTrust(config) },
+  );
+  const accounts = await createAccounts({
+    db,
+    config,
+    placement: seeded.placement(db),
+    registryVerifier: seeded.verifier,
+  });
   const callbackDid = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
   const originalGet = accounts.get;
   accounts.get = async (value) =>
@@ -52,7 +67,7 @@ test("registry application liveness does not read the unavailable authority", as
   let resourceReads = 0;
   accounts.associatedPds = async () => {
     resourceReads++;
-    throw Error("authority unavailable");
+    throw new Error("authority unavailable");
   };
   t.mock.module(
     new URL("../../dist/src/compose-accounts.mjs", import.meta.url),
@@ -69,7 +84,22 @@ test("registry application liveness does not read the unavailable authority", as
     outbox: createMailOutbox(db),
     transport: { send: async () => {} },
   });
-  const { app } = await createApp({ config, db, mail, lifecycle });
+  const runtime = createRegistryBootstrap({
+    config,
+    db,
+    lifecycle,
+    registryKeyring: seeded.keyring,
+    registryTargets: seeded.verifier,
+  });
+  const { app } = await createApp({
+    config,
+    db,
+    mail,
+    lifecycle,
+    registryKeyring: seeded.keyring,
+    registryTargets: seeded.verifier,
+    registryRuntime: runtime,
+  });
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -136,7 +166,7 @@ test("registry application liveness does not read the unavailable authority", as
   state.available = false;
   const live = await call("/_health");
   assert.equal(live.status, 200);
-  assert.deepEqual(live.body, { status: "ok", role: "entryway", pds: [] });
+  assert.deepEqual(live.body, { status: "ok", role: "entryway" });
   assert.equal(resourceReads, 0);
   const ready = await call("/_readyz");
   assert.equal(ready.status, 503);

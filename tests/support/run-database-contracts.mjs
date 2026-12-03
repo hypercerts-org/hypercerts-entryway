@@ -4,15 +4,15 @@ import { spawnSync } from "node:child_process";
 import { candidateIdentity } from "./candidate-identity.mjs";
 const backend = process.env.CONTRACT_DATABASE_BACKEND;
 if (!["sqlite", "postgresql"].includes(backend))
-  throw Error("SelectContractBackend");
+  throw new Error("SelectContractBackend");
 const directory = process.env.DATABASE_REPORT_DIR ?? "/app/artifacts";
 mkdirSync(directory, { recursive: true });
 const domain = process.env.DATABASE_DOMAIN || undefined;
 const files = databaseFiles(domain);
 const reportName = `database-${domain ?? "all"}-${backend}`;
 const concurrency = process.env.DATABASE_CONTRACT_CONCURRENCY;
-if (concurrency !== undefined && !/^[1-9][0-9]*$/.test(concurrency))
-  throw Error("InvalidDatabaseContractConcurrency");
+if (concurrency !== undefined && !/^[1-9]\d*$/.test(concurrency))
+  throw new Error("InvalidDatabaseContractConcurrency");
 const args = [
   "--test",
   ...(concurrency ? [`--test-concurrency=${concurrency}`] : []),

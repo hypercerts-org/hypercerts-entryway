@@ -54,6 +54,42 @@ function acceptedReplay(
   return accepted;
 }
 
+type HandoffObservation = Awaited<ReturnType<typeof observeIncomingHandoff>>;
+type SignedOperation = ArrivalAggregate["signedOperations"][number];
+
+function savedHandoff(aggregate: ArrivalAggregate) {
+  const saved = aggregate.arrival;
+  const admission = aggregate.admissions.find(
+    (item) => item.method === incomingHandoffMethod,
+  );
+  const handoff = aggregate.signedOperations.find(
+    (item) => item.kind === (saved.staged ? "destination-move" : "handoff"),
+  );
+  if (
+    !admission ||
+    !handoff ||
+    admission.userId !== saved.userId ||
+    admission.did !== saved.did ||
+    !isRecordedAdmissionGeneration(admission.generation, saved.generation)
+  )
+    throw new DomainError(
+      "AccountMismatch",
+      403,
+      "An accepted saved handoff is required",
+    );
+  return { saved, handoff };
+}
+
+function replayObservation(observed: HandoffObservation) {
+  if (observed.canonical) return { state: "applied" as const, result: null };
+  return {
+    state: observed.diverged ? ("diverged" as const) : ("replay-safe" as const),
+  };
+}
+
+export const arrivalDestinationChangedMessage =
+  "The destination's configuration changed after this arrival was prepared. Prepare the arrival again.";
+
 /** Internal composition consumes a trusted browser user separately from the
  * operation resource. No caller observation or digest can authorize publication. */
 export function createAuthenticatedArrival({
@@ -82,7 +118,7 @@ export function createAuthenticatedArrival({
   authorizeDestinationAttempt?: (
     saved: ArrivalRecord,
   ) => Parameters<OperationOwnership["dispatch"]>[0]["authorizeAttempt"];
-  placement?: {
+  placement: {
     reserve(
       owner: OperationClaim,
       purpose: string,
@@ -90,6 +126,15 @@ export function createAuthenticatedArrival({
       steps: readonly string[],
       hostId: string,
     ): Promise<{ revision: number; public_target: string }>;
+    /** The host's active revision, read without a revision argument. */
+    resolve(hostId: string): Promise<
+      | {
+          revision: number;
+          url: string;
+          stagedIncomingMigration: boolean;
+        }
+      | undefined
+    >;
     read(owner: OperationClaim): Promise<{ id: string } | undefined>;
     beginSourceHandoff(
       owner: OperationClaim,
@@ -137,21 +182,6 @@ export function createAuthenticatedArrival({
   ) => Promise<unknown>;
 }) {
   const reserveOffer = async (owner: OperationClaim, saved: ArrivalRecord) => {
-    if (saved.pdsRevision === undefined) {
-      if (placement)
-        throw new DomainError(
-          "OperationRecoveryRequired",
-          409,
-          "The saved destination revision requires reconciliation",
-        );
-      return;
-    }
-    if (!placement)
-      throw new DomainError(
-        "PdsLifecycleIneligible",
-        409,
-        "The saved destination is unavailable",
-      );
     try {
       const reservation = await placement.reserve(
         owner,
@@ -179,6 +209,20 @@ export function createAuthenticatedArrival({
         error.message !== "PdsLifecycleIneligible"
       )
         throw error;
+      // Prepared under one configuration, claimed under another: a stable code
+      // tells the user to prepare again rather than wait.
+      const active = await placement.resolve(saved.pdsId);
+      if (
+        active &&
+        (active.revision !== saved.pdsRevision ||
+          active.url !== saved.endpoint ||
+          active.stagedIncomingMigration !== saved.stagedIncomingMigration)
+      )
+        throw new DomainError(
+          "ArrivalDestinationChanged",
+          409,
+          arrivalDestinationChangedMessage,
+        );
       throw new DomainError(
         "PdsLifecycleIneligible",
         409,
@@ -226,74 +270,70 @@ export function createAuthenticatedArrival({
       },
     );
   };
-  const dispatchSaved = async (
+  const adoptCanonicalBeforeDispatch = async (
     owner: OperationClaim,
-    aggregate: ArrivalAggregate,
+    saved: ArrivalRecord,
+    handoff: SignedOperation,
+    before: HandoffObservation,
   ) => {
-    const saved = aggregate.arrival;
-    const admission = aggregate.admissions.find(
-      (item) => item.method === incomingHandoffMethod,
-    );
-    const handoff = aggregate.signedOperations.find(
-      (item) => item.kind === (saved.staged ? "destination-move" : "handoff"),
-    );
-    if (
-      !admission ||
-      !handoff ||
-      admission.userId !== saved.userId ||
-      admission.did !== saved.did ||
-      !isRecordedAdmissionGeneration(admission.generation, saved.generation)
-    )
+    if (saved.staged || !before.canonical) return undefined;
+    const existing = await receipts.readExternal(owner, {
+      step: "incoming-handoff",
+      target: client.url,
+      method: incomingHandoffMethod,
+      intentDigest: requestDigest({ did: saved.did, cid: handoff.cid }),
+    });
+    if (existing) return undefined;
+    const current = await read(saved.operationId, saved.userId);
+    await arrivals.recordCanonicalHandoff(owner, current.arrival.version, {
+      operationId: saved.operationId,
+      did: saved.did,
+      cid: handoff.cid,
+    });
+    return { state: "published" as const, cid: handoff.cid };
+  };
+  const assertStagedSourceReady = async (
+    saved: ArrivalRecord,
+    before: HandoffObservation,
+  ) => {
+    if (!saved.staged || before.canonical) return;
+    if (before.diverged)
       throw new DomainError(
-        "AccountMismatch",
-        403,
-        "An accepted saved handoff is required",
+        "IdentityConflict",
+        409,
+        "The prepared source identity has changed",
       );
-    const observe = () =>
-      observeIncomingHandoff(
-        client,
-        saved.did,
-        handoff.cid,
-        saved.sourcePlcHead,
+    await checkStagedReadiness(saved);
+  };
+  const sendHandoff = async (
+    saved: ArrivalRecord,
+    handoff: SignedOperation,
+    current: HandoffObservation,
+  ) => {
+    if (current.canonical) return null;
+    if (current.diverged)
+      throw new DomainError(
+        "OperationRecoveryRequired",
+        409,
+        "Canonical identity changed before handoff dispatch",
       );
-    // Observed before the dispatch marker is written: a directory outage or a
-    // head race here leaves no marker, so the exact request is simply retried.
-    const before = await observe();
-    if (!saved.staged && before.canonical) {
-      const existing = await receipts.readExternal(owner, {
-        step: "incoming-handoff",
-        target: client.url,
-        method: incomingHandoffMethod,
-        intentDigest: requestDigest({ did: saved.did, cid: handoff.cid }),
-      });
-      if (!existing) {
-        const current = await read(saved.operationId, saved.userId);
-        await arrivals.recordCanonicalHandoff(owner, current.arrival.version, {
-          operationId: saved.operationId,
-          did: saved.did,
-          cid: handoff.cid,
-        });
-        return { state: "published" as const, cid: handoff.cid };
-      }
-    }
-    if (saved.staged && !before.canonical) {
-      if (before.diverged)
-        throw new DomainError(
-          "IdentityConflict",
-          409,
-          "The prepared source identity has changed",
-        );
-      await checkStagedReadiness(saved);
-    }
-    const registryReservation =
-      !saved.staged && saved.pdsRevision !== undefined
-        ? await placement?.read(owner)
-        : undefined;
-    if (
-      !saved.staged &&
-      saved.pdsRevision !== undefined &&
-      !registryReservation
-    )
+    await client.sendOperation(
+      saved.did,
+      handoff.operation as unknown as plc.Operation,
+    );
+    return null;
+  };
+  const dispatchHandoff = async (
+    owner: OperationClaim,
+    saved: ArrivalRecord,
+    handoff: SignedOperation,
+    before: HandoffObservation,
+    observe: () => Promise<HandoffObservation>,
+  ) => {
+    const registryReservation = saved.staged
+      ? undefined
+      : await placement.read(owner);
+    if (!saved.staged && !registryReservation)
       throw new DomainError(
         "OperationRecoveryRequired",
         409,
@@ -312,7 +352,7 @@ export function createAuthenticatedArrival({
         ...(validateDestination
           ? { beforeFirst: () => validateDestination(saved) }
           : {}),
-        ...(placement && registryReservation
+        ...(registryReservation
           ? {
               authorizeFirst: (
                 claim: OperationClaim,
@@ -327,21 +367,8 @@ export function createAuthenticatedArrival({
           : {}),
       },
       {
-        send: async () => {
-          const current = saved.staged ? await observe() : before;
-          if (current.canonical) return null;
-          if (current.diverged)
-            throw new DomainError(
-              "OperationRecoveryRequired",
-              409,
-              "Canonical identity changed before handoff dispatch",
-            );
-          await client.sendOperation(
-            saved.did,
-            handoff.operation as unknown as plc.Operation,
-          );
-          return null;
-        },
+        send: async () =>
+          sendHandoff(saved, handoff, saved.staged ? await observe() : before),
         project: () => null,
         resume: (value) => {
           if (value !== null)
@@ -352,18 +379,34 @@ export function createAuthenticatedArrival({
             );
           return null;
         },
-        observe: async () => {
-          const observed = await observe();
-          return observed.canonical
-            ? { state: "applied" as const, result: null }
-            : {
-                state: observed.diverged
-                  ? ("diverged" as const)
-                  : ("replay-safe" as const),
-              };
-        },
+        observe: async () => replayObservation(await observe()),
       },
     );
+  };
+  const dispatchSaved = async (
+    owner: OperationClaim,
+    aggregate: ArrivalAggregate,
+  ) => {
+    const { saved, handoff } = savedHandoff(aggregate);
+    const observe = () =>
+      observeIncomingHandoff(
+        client,
+        saved.did,
+        handoff.cid,
+        saved.sourcePlcHead,
+      );
+    // Observed before the dispatch marker is written: a directory outage or a
+    // head race here leaves no marker, so the exact request is simply retried.
+    const before = await observe();
+    const adopted = await adoptCanonicalBeforeDispatch(
+      owner,
+      saved,
+      handoff,
+      before,
+    );
+    if (adopted) return adopted;
+    await assertStagedSourceReady(saved, before);
+    await dispatchHandoff(owner, saved, handoff, before, observe);
     const observed = await observe();
     if (!observed.canonical)
       return {

@@ -1,9 +1,11 @@
+import { openAccountView } from "./support/account-navigation.mjs";
 import { test, expect } from "@playwright/test";
 import { readFile, writeFile, mkdir, access } from "node:fs/promises";
 import { createPublicKey, randomUUID } from "node:crypto";
 import { SignJWT, importJWK, exportJWK } from "jose";
+import { openSandboxDatabase } from "../support/sandbox-registry.mjs";
 import { loadConfig } from "../../dist/src/config.mjs";
-import { openDatabase } from "../../dist/src/database/connection.js";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
 import { candidateIdentity } from "../support/candidate-identity.mjs";
 import {
@@ -19,7 +21,11 @@ import {
   selectionForm,
   verifyVisibleCode,
 } from "./support/oauth-client.mjs";
-const config = await loadConfig();
+// Process configuration (database selection) plus the fixture sandbox hosts.
+const config = {
+  ...(await loadConfig()),
+  pds: (await readSandboxConfig()).pds,
+};
 const stage = process.env.PROFILE_STAGE;
 const label = process.env.PROFILE_LABEL ?? stage;
 const count = Number(process.env.ENTRYWAY_PROFILE_NODE_COUNT);
@@ -100,9 +106,7 @@ async function signin(page, identity, create = false) {
       .getByRole("button", { name: "Create account", exact: true })
       .click();
   }
-  await expect(
-    page.getByRole("heading", { name: "Account settings" }),
-  ).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
   const did = await page.getByTestId("account-did").textContent();
   if (identity.did) expect(did).toBe(identity.did);
   else identity.did = did;
@@ -291,7 +295,9 @@ test(`fresh deployment profile ${stage}`, async ({ browser }) => {
   test.skip(stage === "cross-node-signin", "Has its own test below");
   await mkdir("/profile", { recursive: true, mode: 0o700 });
   const db =
-    stage === "database-refusal" ? null : await openDatabase(configuration);
+    stage === "database-refusal"
+      ? null
+      : await openSandboxDatabase(configuration);
   const identity =
     stage === "journey"
       ? {
@@ -410,6 +416,7 @@ test(`fresh deployment profile ${stage}`, async ({ browser }) => {
       );
       await context.setExtraHTTPHeaders(select(nodes[0]));
       await page.goto(`${config.issuer}/account`);
+      await openAccountView(page, "Apps");
       await page
         .locator('form[action="/account/grant-revoke"]')
         .filter({

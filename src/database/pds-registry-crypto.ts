@@ -49,7 +49,7 @@ export function parsePdsRegistryKeyring(value: unknown): PdsRegistryKeyring {
 }
 function requireKey(keyring: PdsRegistryKeyring, keyId: string): Buffer {
   const key = keyring.keys.get(keyId);
-  if (!key || key.length !== 32) throw new Error("PdsRegistryKeyUnavailable");
+  if (key?.length !== 32) throw new Error("PdsRegistryKeyUnavailable");
   return key;
 }
 function aad(

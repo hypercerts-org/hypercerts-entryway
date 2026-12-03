@@ -8,13 +8,14 @@ import test from "node:test";
 import express from "express";
 import { NodeOAuthClient } from "@atproto/oauth-client-node";
 import { mountClient } from "../../dist/tests/fixtures/synthetic-client.mjs";
-import { openTestDatabase } from "../support/database-fixture.mjs";
+import { openDatabase } from "../../dist/src/database/connection.js";
+import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
+import { seedRegistry } from "../support/registry-fixture.mjs";
 
 const config = {
   clientUrl: "https://client.entryway.example.com",
   issuer: "https://entryway.example.com",
   plcUrl: "https://plc.example.com",
-  pds: [{ url: "https://pds.example.com" }],
   handleDomains: [".entryway.example.com"],
 };
 const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
@@ -25,6 +26,7 @@ async function fixture(t) {
   const path = join(directory, "authority.sqlite");
   let db;
   let server;
+  let seeded;
   const result = {};
   async function close() {
     if (server) {
@@ -36,9 +38,19 @@ async function fixture(t) {
     await db?.close();
   }
   async function open() {
-    db = await openTestDatabase(path);
+    db = await openDatabase(await testDatabaseConfiguration(path));
     const app = express();
-    const mounted = await mountClient({ app, db, config });
+    seeded ??= await seedRegistry(db, [
+      {
+        id: "pds1",
+        did: "did:web:pds.example.com",
+        url: "https://pds.example.com/",
+      },
+    ]);
+    const pdsOrigins = (await seeded.placement(db).associatedResources()).map(
+      (host) => new URL(host.url).origin,
+    );
+    const mounted = await mountClient({ app, db, config, pdsOrigins });
     server = app.listen(0, "127.0.0.1");
     await once(server, "listening");
     const address = `http://127.0.0.1:${server.address().port}`;
@@ -309,16 +321,26 @@ test("client routes persist flow, callback, write and logout with controlled pro
 test("simultaneous cold client instances share the committed public signing keys", async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "client-cold-start-"));
   const path = join(directory, "authority.sqlite");
-  const firstDb = await openTestDatabase(path);
+  const firstDb = await openDatabase(await testDatabaseConfiguration(path));
   const secondDb =
     process.env.CONTRACT_DATABASE_BACKEND === "postgresql"
-      ? await openTestDatabase(path)
+      ? await openDatabase(await testDatabaseConfiguration(path))
       : firstDb;
   t.after(async () => {
     await firstDb.close();
     if (secondDb !== firstDb) await secondDb.close();
     rmSync(directory, { recursive: true, force: true });
   });
+  const seeded = await seedRegistry(firstDb, [
+    {
+      id: "pds1",
+      did: "did:web:pds.example.com",
+      url: "https://pds.example.com/",
+    },
+  ]);
+  const pdsOrigins = (
+    await seeded.placement(firstDb).associatedResources()
+  ).map((host) => new URL(host.url).origin);
   let enter, release;
   const entered = new Promise((done) => {
     enter = done;
@@ -345,9 +367,19 @@ test("simultaneous cold client instances share the committed public signing keys
       return value;
     },
   });
-  const first = mountClient({ app: express(), db: wrap(firstDb, 0), config });
+  const first = mountClient({
+    app: express(),
+    db: wrap(firstDb, 0),
+    config,
+    pdsOrigins,
+  });
   await entered;
-  const second = mountClient({ app: express(), db: wrap(secondDb, 1), config });
+  const second = mountClient({
+    app: express(),
+    db: wrap(secondDb, 1),
+    config,
+    pdsOrigins,
+  });
   // Inspect the second physical PG backend waiting for the first transaction
   // in the dedicated PostgreSQL process contracts; this barrier proves the
   // client-specific absent-read interleaving without exposing private keys.

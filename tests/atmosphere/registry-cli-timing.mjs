@@ -11,7 +11,7 @@ try {
     certificate = join(directory, "cert.pem"),
     auth = join(directory, "auth");
   execFileSync(
-    "openssl",
+    "/usr/bin/openssl",
     [
       "req",
       "-x509",
