@@ -1,4 +1,8 @@
-import { registryRequest, validateRegistryOrigin } from "./registry-http.mjs";
+import {
+  adminAuthorization,
+  registryRequest,
+  validateRegistryOrigin,
+} from "./registry-http.mjs";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { readFile, mkdtemp, writeFile, rm } from "node:fs/promises";
@@ -10,7 +14,7 @@ validateRegistryOrigin(config.issuer);
 assert.equal(new URL(config.issuer).protocol, "https:");
 const source = JSON.parse(await readFile("/config/outbound-pds1.json", "utf8"));
 const host = source.pds.find((item) => item.id === "pds1");
-const auth = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+const auth = adminAuthorization(config.adminPassword);
 const request = async (node, path, body, authenticated = true) => {
   const response = await registryRequest(config.issuer, path, {
     method: body ? "POST" : "GET",
@@ -180,7 +184,7 @@ try {
         headers: {
           "x-bootstrap-node": "bootstrap-a",
           "content-type": "application/json",
-          authorization: `Basic ${Buffer.from(`admin:${credential}`).toString("base64")}`,
+          authorization: adminAuthorization(credential),
         },
         body: JSON.stringify(attest),
       });
@@ -300,7 +304,7 @@ try {
       headers: {
         "x-bootstrap-node": "bootstrap-a",
         "content-type": "application/json",
-        authorization: `Basic ${Buffer.from(`admin:${inboundToken}`).toString("base64")}`,
+        authorization: adminAuthorization(inboundToken),
       },
       body: JSON.stringify({ revision: 1 }),
     },

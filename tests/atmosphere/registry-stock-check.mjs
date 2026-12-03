@@ -1,4 +1,8 @@
-import { registryRequest, validateRegistryOrigin } from "./registry-http.mjs";
+import {
+  adminAuthorization,
+  registryRequest,
+  validateRegistryOrigin,
+} from "./registry-http.mjs";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -178,7 +182,7 @@ try {
     `/admin/pds-registry/hosts/${good}`,
     {
       headers: {
-        authorization: `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`,
+        authorization: adminAuthorization(config.adminPassword),
       },
     },
   );
@@ -212,7 +216,7 @@ try {
     lifecycle: "disabled",
     inbound: "unproven",
   });
-  const callbackAuth = `Basic ${Buffer.from(`admin:${inboundToken}`).toString("base64")}`;
+  const callbackAuth = adminAuthorization(inboundToken);
   const forbidden = await registryRequest(
     config.issuer,
     `/admin/pds-registry/hosts/${good}/callback/revoke`,

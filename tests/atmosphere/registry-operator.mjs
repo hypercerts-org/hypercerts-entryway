@@ -1,4 +1,8 @@
-import { registryRequest, validateRegistryOrigin } from "./registry-http.mjs";
+import {
+  adminAuthorization,
+  registryRequest,
+  validateRegistryOrigin,
+} from "./registry-http.mjs";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -79,8 +83,8 @@ try {
     true,
   );
   assert.notEqual(call("status", wrongFile).status, 0);
-  const global = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
-  const staged = `Basic ${Buffer.from(`admin:${inbound}`).toString("base64")}`;
+  const global = adminAuthorization(config.adminPassword);
+  const staged = adminAuthorization(inbound);
   for (const path of [
     "/admin/pds-registry/hosts",
     "/ADMIN/PDS-REGISTRY/HOSTS",

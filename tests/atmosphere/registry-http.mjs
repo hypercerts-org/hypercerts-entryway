@@ -19,6 +19,12 @@ const routes = [
   ],
 ];
 
+/** Basic authorization header value for the global administrator. */
+export function adminAuthorization(password) {
+  const credentials = Buffer.from(`admin:${password}`).toString("base64");
+  return `Basic ${credentials}`;
+}
+
 export function validateRegistryOrigin(
   configuredIssuer,
   trustedOrigin = process.env.REGISTRY_TEST_ENTRYWAY_ORIGIN,

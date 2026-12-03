@@ -1,4 +1,8 @@
-import { registryRequest, validateRegistryOrigin } from "./registry-http.mjs";
+import {
+  adminAuthorization,
+  registryRequest,
+  validateRegistryOrigin,
+} from "./registry-http.mjs";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -46,7 +50,7 @@ try {
   );
   const second = configured.pds.find((item) => item.id === "pds2");
   assert.ok(second);
-  const authorization = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+  const authorization = adminAuthorization(config.adminPassword);
   const admin = async (path, body) => {
     const response = await registryRequest(config.issuer, path, {
       method: "POST",
