@@ -486,6 +486,78 @@ Target creation is not atomically inactive. Public identity can change before re
 Investigate client and relay observations, interruption recovery and public-protocol compatibility around the known PDS contract.
 No PDS modification is proposed.
 
+### Retained source after public departure
+
+The owner disposition recorded 2026-12-03 in the TECH-690 Linear thread (comment
+`8c21fb02-549d-470b-aed7-1fa0c00ae0c2`) accepts the following retained-source
+contract for a DID that has publicly departed the managed host. It records decided
+policy, not verified stock behavior: it alone authorizes no code, schema, evidence
+or admission-logic change, and runtime qualification remains separate work.
+
+Two facts establish verified departure: a validated canonical PLC update points
+away from the managed host with approved replacement custody, and the old PDS is
+independently observed as deactivated. Revocation of departed-DID authority is
+immediate once both facts are present, with no grace window. An unconfirmed
+request, a transient missing response or ordinary user deactivation without
+external cutover does not establish departure.
+
+Old source password login, refresh and session metadata for a departed DID answer
+as an inactive informational session: HTTP 200, `active: false`, status
+`deactivated`. A session receipt is not a write credential. Every
+authority-bearing operation refuses, including writes, activation, signing,
+app-password issuance and OTP reclaim; a former signer must not authorize PLC
+updates with removed keys, and a recorded mismatch is a gap, not an accepted
+alternate outcome. DID-scoped app passwords, refresh authority and grants retire,
+selected sessions and devices disconnect from this DID without blanket revocation
+of sibling browser sessions, and no credential is copied to the destination.
+Refusal is verified by observation even during a token's remaining lifetime, which
+does not claim cryptographic invalidation; the access-JWT revocation gap recorded
+in the [client-managed migration design
+reference](reuse-assessment.md#client-managed-migration-design-reference) remains
+open.
+
+Handle and email claims of a departed DID stay retained as same-DID reservations
+and preserve their history; they are not released to other accounts while
+retained. Neither a reservation, an old email OTP nor backup-email recovery
+confers ownership. The departed DID is excluded from active sign-in and chooser
+selection, and a link kept for audit is non-authorizing. Other DIDs of the same
+user, their verified emails and their sessions are untouched.
+
+Old credentials can never reactivate a retained source: retained repositories and
+blobs stay inactive with no source writes, and matching DID is a lookup only. A
+return runs through the supported return operations with fresh verified owner,
+source and PLC authority, never through legacy reactivation.
+
+Retained source account, repository, blobs and backups are kept by default. Only
+an operator-authorized procedure erases retained data, with explicit authority for
+this DID, no unresolved move, retry or return, no conflicting hold, and explicit
+acknowledgement of which copies would be lost and what independently verified
+backups exist, possibly none. Erasure is refused when identity, target,
+authorization or holds are uncertain. No automatic deletion, timer or auto-purge
+runs, and unrelated or shared bytes are never deleted because a single DID left.
+Retained, inaccessible, verified-deleted and unknown stay distinct: not publicly
+served is not erased, and a recovered PLC key restores control, not an unavailable
+CAR or missing blob bytes. No retention period, backup guarantee or recovery of
+private AppView preferences is implied.
+
+A partial or uncertain move is held indefinitely for operator reconciliation: it
+is never automatically retried, completed or reverted, and neither erased nor
+restored on partial evidence; logs retain only stable state and operation
+identifiers. The adopted incoming and return path stages the transfer before
+switching the DID (merged as PR #44, `d26d65b`, with the staged profile built from
+[upstream PDS PR #5831](https://github.com/bluesky-social/atproto/pull/5831); see
+[staged migration](incoming-migration.md#stage-the-transfer-before-moving-the-did)).
+The DID keeps its original rotation keys at the source while the client transfers and
+verifies the repository and blobs, one source-signed operation then moves the DID
+and retires only the explicitly selected keys, and the source deactivates after
+destination activation. The hold is not a workaround for the legacy default path,
+whose early cutover followed by active creation and a pause remains as described
+in the [accepted public incoming pathway](#accepted-public-incoming-pathway) until
+a later documentation pass reconciles it: even with the staged ordering, an
+interrupted arrival can leave a published handoff with an incomplete transfer, a
+lost response or a retry whose effect is unclear. Neither publication nor
+destination account state alone authorizes the next action.
+
 ## 6. Decisions and corrections required
 
 | Item                                   | Required outcome                                                               |
