@@ -39,29 +39,9 @@ export const sourceEndpoint = "https://source.example.test";
 export const email = "destination@example.test";
 export const handle = "destination.example.test";
 
-export async function fixture(
-  t,
-  mode = "modern",
-  mutation = "",
-  fault = "",
-  options = {},
-) {
-  const directory = mkdtempSync(join(tmpdir(), "arrival-preparation-"));
-  const path = join(directory, "authority.sqlite");
-  const targetEndpoint = options.targetEndpoint ?? endpoint;
-  const open = async () => openDatabase(await testDatabaseConfiguration(path));
-  let db = await open();
-  t.after(async () => {
-    await db.close();
-    rmSync(directory, { recursive: true, force: true });
-  });
-  const source = await Secp256k1Keypair.create();
-  const recovery = await Secp256k1Keypair.create();
-  const hot = await Secp256k1Keypair.create({ exportable: true });
-  const repository = await Secp256k1Keypair.create();
-  let predecessor;
-  if (mode === "legacy") {
-    predecessor = await plc.deprecatedSignCreate(
+async function signPredecessor(mode, mutation, { source, recovery }) {
+  if (mode === "legacy")
+    return plc.deprecatedSignCreate(
       {
         type: "create",
         signingKey: source.did(),
@@ -72,24 +52,24 @@ export async function fixture(
       },
       recovery,
     );
-  } else {
-    const keys = [recovery.did(), source.did()];
-    if (mutation === "full" || mutation === "near-full")
-      for (let index = 0; index < (mutation === "full" ? 3 : 2); index++)
-        keys.push((await Secp256k1Keypair.create()).did());
-    predecessor = await plc.signOperation(
-      plc.formatAtprotoOp({
-        signingKey: source.did(),
-        handle: mutation === "distinct-handle" ? "source.example.test" : handle,
-        pds: sourceEndpoint,
-        rotationKeys: keys,
-        prev: null,
-      }),
-      recovery,
-    );
-  }
-  const did = await plc.didForCreateOp(predecessor);
-  const head = String(await cidForCbor(predecessor));
+  const keys = [recovery.did(), source.did()];
+  const extraKeys = { full: 3, "near-full": 2 }[mutation] ?? 0;
+  for (let index = 0; index < extraKeys; index++)
+    keys.push((await Secp256k1Keypair.create()).did());
+  return plc.signOperation(
+    plc.formatAtprotoOp({
+      signingKey: source.did(),
+      handle: mutation === "distinct-handle" ? "source.example.test" : handle,
+      pds: sourceEndpoint,
+      rotationKeys: keys,
+      prev: null,
+    }),
+    recovery,
+  );
+}
+
+/** The directory's audit log for the predecessor, damaged as `mutation` asks. */
+async function auditLog({ did, head, predecessor, mutation, source }) {
   const audit = [
     {
       did,
@@ -119,6 +99,176 @@ export async function fixture(
       createdAt: new Date().toISOString(),
     });
   }
+  return audit;
+}
+
+function getAccountInfoResponse({ backendState, did, handle }, options) {
+  assert.match(options.headers.authorization, /^Basic /);
+  if (backendState.mode === "network") throw new Error("network unavailable");
+  if (backendState.mode === "malformed") return Response.json({ did });
+  if (!backendState.exists)
+    return Response.json({ error: "NotFound" }, { status: 404 });
+  return Response.json({
+    did: backendState.mode === "wrong-did" ? "did:plc:wrong" : did,
+    handle,
+    indexedAt: new Date().toISOString(),
+    ...backendState.adminExtras,
+    ...(backendState.deactivated
+      ? { deactivatedAt: new Date().toISOString() }
+      : {}),
+  });
+}
+
+async function createAccountResponse(context, options) {
+  const { backendState, audit, did, handle, repository } = context;
+  backendState.creates++;
+  const body = JSON.parse(options.body);
+  const recorded = (
+    await query(
+      context.database(),
+      "SELECT operation FROM arrival_signed_operations WHERE kind = 'destination-move'",
+    )
+  )[0];
+  assert.deepEqual(body.plcOp, JSON.parse(recorded.operation));
+  assert.equal((await context.arrivals.readArrivalAccess(did)).bound, false);
+  assert.equal(body.handle, handle);
+  assert.equal(body.did, did);
+  assert.equal(body.plcOp.verificationMethods.atproto, repository.did());
+  assert.equal(
+    body.plcOp.services.atproto_pds.endpoint,
+    context.expectedPlcEndpoint,
+  );
+  assert.equal(typeof body.plcOp.sig, "string");
+  assert.ok(body.plcOp.sig.length > 0);
+  backendState.exactMove = body.plcOp;
+  if (backendState.mode === "creation-rejected")
+    return Response.json({ error: "InvalidRequest" }, { status: 400 });
+  if (backendState.mode !== "unchanged-head")
+    audit.push({
+      did,
+      operation: body.plcOp,
+      cid: String(await cidForCbor(body.plcOp)),
+      nullified: false,
+      createdAt: new Date().toISOString(),
+    });
+  if (backendState.mode === "malformed-head") audit.at(-1).cid = "invalid";
+  if (backendState.mode !== "published-absent") backendState.exists = true;
+  if (["creation-lost", "published-absent"].includes(backendState.mode))
+    throw new Error("creation response lost");
+  return Response.json({
+    did,
+    handle,
+    accessJwt: "discarded-access",
+    refreshJwt: "discarded-refresh",
+  });
+}
+
+async function activationResponse({ backendState }, options) {
+  backendState.activations++;
+  assert.equal(options.headers.authorization.startsWith("Basic "), true);
+  await backendState.onActivate?.();
+  if (backendState.mode === "activation-dropped")
+    throw new Error("activation request dropped");
+  if (backendState.mode === "activation-rejected")
+    return Response.json({ error: "InvalidRequest" }, { status: 400 });
+  if (backendState.mode !== "activation-ignored")
+    backendState.deactivated = false;
+  if (backendState.mode === "activation-lost")
+    throw new Error("activation response lost");
+  return Response.json({});
+}
+
+async function pauseResponse({ backendState, did, arrivals }, options) {
+  backendState.pauses++;
+  assert.deepEqual(JSON.parse(options.body), {
+    subject: { $type: "com.atproto.admin.defs#repoRef", did },
+    deactivated: { applied: true },
+  });
+  assert.equal((await arrivals.readArrivalAccess(did)).bound, false);
+  if (backendState.mode === "pause-rejected")
+    return Response.json({ error: "InvalidRequest" }, { status: 400 });
+  backendState.deactivated = true;
+  if (backendState.mode === "pause-lost")
+    throw new Error("pause response lost");
+  return Response.json({});
+}
+
+async function reservationResponse(context, url, options) {
+  const { backendState, did, repository, targetEndpoint } = context;
+  context.onReservation();
+  assert.equal(
+    String(url),
+    String(
+      new URL("/xrpc/com.atproto.server.reserveSigningKey", targetEndpoint),
+    ),
+  );
+  assert.deepEqual(JSON.parse(options.body), { did });
+  assert.equal(options.headers.authorization, undefined);
+  const rows = await query(
+    context.database(),
+    "SELECT * FROM arrival_reservations",
+  );
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].signing_key, null);
+  if (backendState.reservation === "lost")
+    throw new Error("reservation response lost");
+  if (backendState.reservation === "http")
+    return new Response("{}", { status: 503 });
+  return Response.json({ signingKey: repository.did() });
+}
+
+/** Stub of the destination PDS admin and XRPC endpoints, driven by
+ * `context.backendState`. */
+function backendFetch(context) {
+  const { backendState } = context;
+  return async (url, options) => {
+    const parsedUrl = new URL(url);
+    const route = parsedUrl.pathname;
+    backendState.calls.push(route.split("/").at(-1));
+    if (route.endsWith("importRepo")) {
+      backendState.dataWrites++;
+      return Response.json({});
+    }
+    if (route.endsWith("getAccountInfo"))
+      return getAccountInfoResponse(context, options);
+    if (route.endsWith("createAccount"))
+      return createAccountResponse(context, options);
+    if (route.endsWith("updateSubjectStatus")) {
+      return JSON.parse(options.body).deactivated.applied === false
+        ? activationResponse(context, options)
+        : pauseResponse(context, options);
+    }
+    return reservationResponse(context, url, options);
+  };
+}
+
+export async function fixture(
+  t,
+  mode = "modern",
+  mutation = "",
+  fault = "",
+  options = {},
+) {
+  const directory = mkdtempSync(join(tmpdir(), "arrival-preparation-"));
+  const path = join(directory, "authority.sqlite");
+  const targetEndpoint = options.targetEndpoint ?? endpoint;
+  const open = async () => openDatabase(await testDatabaseConfiguration(path));
+  let db = await open();
+  t.after(async () => {
+    await db.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const source = await Secp256k1Keypair.create();
+  const recovery = await Secp256k1Keypair.create();
+  const hot = await Secp256k1Keypair.create({ exportable: true });
+  const repository = await Secp256k1Keypair.create();
+  const predecessor = await signPredecessor(mode, mutation, {
+    source,
+    recovery,
+  });
+  const did = await plc.didForCreateOp(predecessor);
+  const head = String(await cidForCbor(predecessor));
+  const audit = await auditLog({ did, head, predecessor, mutation, source });
   // Registry staging normalizes host URLs; keep the configured entry identical
   // so the account storage host guard admits the placed account.
   const targetUrl = new URL(targetEndpoint).toString();
@@ -360,121 +510,20 @@ export async function fixture(
   t.after(() => {
     globalThis.fetch = originalFetch;
   });
-  globalThis.fetch = async (url, options) => {
-    const parsedUrl = new URL(url);
-    backendState.calls.push(parsedUrl.pathname.split("/").at(-1));
-    if (parsedUrl.pathname.endsWith("importRepo")) {
-      backendState.dataWrites++;
-      return Response.json({});
-    }
-    if (parsedUrl.pathname.endsWith("getAccountInfo")) {
-      assert.match(options.headers.authorization, /^Basic /);
-      if (backendState.mode === "network")
-        throw new Error("network unavailable");
-      if (backendState.mode === "malformed") return Response.json({ did });
-      if (!backendState.exists)
-        return Response.json({ error: "NotFound" }, { status: 404 });
-      return Response.json({
-        did: backendState.mode === "wrong-did" ? "did:plc:wrong" : did,
-        handle,
-        indexedAt: new Date().toISOString(),
-        ...backendState.adminExtras,
-        ...(backendState.deactivated
-          ? { deactivatedAt: new Date().toISOString() }
-          : {}),
-      });
-    }
-    if (parsedUrl.pathname.endsWith("createAccount")) {
-      backendState.creates++;
-      const body = JSON.parse(options.body);
-      const recorded = (
-        await query(
-          db,
-          "SELECT operation FROM arrival_signed_operations WHERE kind = 'destination-move'",
-        )
-      )[0];
-      assert.deepEqual(body.plcOp, JSON.parse(recorded.operation));
-      assert.equal((await arrivals.readArrivalAccess(did)).bound, false);
-      assert.equal(body.handle, handle);
-      assert.equal(body.did, did);
-      assert.equal(body.plcOp.verificationMethods.atproto, repository.did());
-      assert.equal(
-        body.plcOp.services.atproto_pds.endpoint,
-        expectedPlcEndpoint,
-      );
-      assert.equal(typeof body.plcOp.sig, "string");
-      assert.ok(body.plcOp.sig.length > 0);
-      backendState.exactMove = body.plcOp;
-      if (backendState.mode === "creation-rejected")
-        return Response.json({ error: "InvalidRequest" }, { status: 400 });
-      if (backendState.mode !== "unchanged-head")
-        audit.push({
-          did,
-          operation: body.plcOp,
-          cid: String(await cidForCbor(body.plcOp)),
-          nullified: false,
-          createdAt: new Date().toISOString(),
-        });
-      if (backendState.mode === "malformed-head") audit.at(-1).cid = "invalid";
-      if (backendState.mode !== "published-absent") backendState.exists = true;
-      if (["creation-lost", "published-absent"].includes(backendState.mode))
-        throw new Error("creation response lost");
-      return Response.json({
-        did,
-        handle,
-        accessJwt: "discarded-access",
-        refreshJwt: "discarded-refresh",
-      });
-    }
-    if (
-      parsedUrl.pathname.endsWith("updateSubjectStatus") &&
-      JSON.parse(options.body).deactivated.applied === false
-    ) {
-      backendState.activations++;
-      assert.equal(options.headers.authorization.startsWith("Basic "), true);
-      await backendState.onActivate?.();
-      if (backendState.mode === "activation-dropped")
-        throw new Error("activation request dropped");
-      if (backendState.mode === "activation-rejected")
-        return Response.json({ error: "InvalidRequest" }, { status: 400 });
-      if (backendState.mode !== "activation-ignored")
-        backendState.deactivated = false;
-      if (backendState.mode === "activation-lost")
-        throw new Error("activation response lost");
-      return Response.json({});
-    }
-    if (parsedUrl.pathname.endsWith("updateSubjectStatus")) {
-      backendState.pauses++;
-      assert.deepEqual(JSON.parse(options.body), {
-        subject: { $type: "com.atproto.admin.defs#repoRef", did },
-        deactivated: { applied: true },
-      });
-      assert.equal((await arrivals.readArrivalAccess(did)).bound, false);
-      if (backendState.mode === "pause-rejected")
-        return Response.json({ error: "InvalidRequest" }, { status: 400 });
-      backendState.deactivated = true;
-      if (backendState.mode === "pause-lost")
-        throw new Error("pause response lost");
-      return Response.json({});
-    }
-    reservations++;
-    assert.equal(
-      String(url),
-      String(
-        new URL("/xrpc/com.atproto.server.reserveSigningKey", targetEndpoint),
-      ),
-    );
-    assert.deepEqual(JSON.parse(options.body), { did });
-    assert.equal(options.headers.authorization, undefined);
-    const rows = await query(db, "SELECT * FROM arrival_reservations");
-    assert.equal(rows.length, 1);
-    assert.equal(rows[0].signing_key, null);
-    if (backendState.reservation === "lost")
-      throw new Error("reservation response lost");
-    if (backendState.reservation === "http")
-      return new Response("{}", { status: 503 });
-    return Response.json({ signingKey: repository.did() });
-  };
+  globalThis.fetch = backendFetch({
+    backendState,
+    audit,
+    did,
+    handle,
+    repository,
+    expectedPlcEndpoint,
+    targetEndpoint,
+    database: () => db,
+    arrivals,
+    onReservation: () => {
+      reservations++;
+    },
+  });
   const legacy = await createLegacy({ db, config, accounts });
   const composed = await composeIncomingArrival({
     db,
