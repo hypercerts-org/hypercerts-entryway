@@ -117,8 +117,7 @@ export function createPdsOutboundCheckStore(
           where: eq(hosts.id, hostId),
         });
         if (
-          !host ||
-          host.staged_revision !== version ||
+          host?.staged_revision !== version ||
           (host.association === "associated" &&
             host.staged_revision !== host.active_revision)
         )
@@ -133,11 +132,7 @@ export function createPdsOutboundCheckStore(
         });
         if ((policy?.generation ?? 0) !== expectedGeneration)
           throw new Error("PdsVerifierPolicyConflict");
-        if (
-          policy &&
-          policy.revision === version &&
-          policy.fingerprint === fingerprint
-        )
+        if (policy?.revision === version && policy.fingerprint === fingerprint)
           return {
             revision: version,
             generation: policy.generation,
@@ -178,7 +173,7 @@ export function createPdsOutboundCheckStore(
         const [host] = await db.read("pds_hosts", {
           where: eq(hosts.id, hostId),
         });
-        if (!host || host.staged_revision !== expectedRevision)
+        if (host?.staged_revision !== expectedRevision)
           throw new Error("PdsHostRevisionConflict");
         const { revision, fingerprint } = await currentManifest(
           hostId,
@@ -257,10 +252,8 @@ export function createPdsOutboundCheckStore(
         });
         const now = await db.databaseTime();
         if (
-          !host ||
-          host.staged_revision !== revision ||
-          !state ||
-          state.attempt_id !== attemptId ||
+          host?.staged_revision !== revision ||
+          state?.attempt_id !== attemptId ||
           state.attempt_revision !== revision ||
           state.expires_at === null ||
           state.started_at === null ||
