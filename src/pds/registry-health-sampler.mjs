@@ -95,7 +95,8 @@ export function createPdsHealthSampler({
     const ordered = [...hosts.slice(start), ...hosts.slice(0, start)];
     let next = 0;
     const worker = async () => {
-      while (!stopping && next < ordered.length) {
+      for (let index = 0; index < ordered.length; index++) {
+        if (stopping || next >= ordered.length) return;
         await sampleHost(ordered[next++]);
       }
     };

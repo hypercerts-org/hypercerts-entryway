@@ -69,7 +69,7 @@ function printable(text) {
   return text.replace(
     CONTROL_CHARACTERS,
     (character) =>
-      `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
+      `\\u${character.codePointAt(0).toString(16).padStart(4, "0")}`,
   );
 }
 function printLine(text) {
