@@ -278,6 +278,34 @@ esac
         positions = [steps.index(step) for step in order]
         self.assertEqual(positions, sorted(positions))
 
+    def test_transfer_history_enrolls_and_enables_all_fixture_hosts(self):
+        source = Path(__file__).resolve().parents[2]
+        configure = (source / "tests/support/configure.mjs").read_text()
+        enroll = (source / "tests/support/enroll-registry.mjs").read_text()
+        local = (source / "tests/local.sh").read_text()
+        self.assertIn('["pds1", "pds2", ...(historyMode ? ["pds-history-c"] : [])]', configure)
+        self.assertIn('const config = await readSandboxConfig();', enroll)
+        self.assertIn('for (const [index, host] of hosts.entries())', enroll)
+        self.assertIn('for (const host of hosts)', enroll)
+        self.assertIn('assert.equal(row.lifecycle, "enabled"', enroll)
+        transfer = block(local, "  transfer-history)\n", "\n    ;;\n")
+        self.assertIn("export ENTRYWAY_TRANSFER_HISTORY=1", transfer)
+
+    def test_both_owned_cutpoints_promote_staged_revision_before_browser(self):
+        source = Path(__file__).resolve().parents[2]
+        local = (source / "tests/local.sh").read_text()
+        helper = block(local, "promote_staged_incoming_host() {\n", "\n}\n")
+        increasing(helper, ["guard_incoming_owner state", "guard_incoming_compose",
+                            "registry_admin stage pds1 mode staged", "compose restart pds1",
+                            "compose up -d --wait pds1", "registry_admin promote pds1 --mode-declared",
+                            "registry_admin wait-healthy pds1", "registry_admin show pds1 activeRevision=2 staged=true"])
+        self.assertGreaterEqual(helper.count("guard_incoming_owner state"), 3)
+        self.assertGreaterEqual(helper.count("guard_incoming_compose"), 3)
+        cutpoints = block(local, "  _incoming-before-signed-submit-run|_incoming-after-signed-publication-run)\n", "\n    ;;\n")
+        increasing(cutpoints, ["guard_incoming_owner state", "guard_incoming_compose", "cutpoint=before",
+                               "_incoming-after-signed-publication-run", "cutpoint=after",
+                               "promote_staged_incoming_host", "run-incoming-before-signed-submit.sh"])
+
     def test_every_sandbox_enrolls_before_any_step(self):
         source = Path(__file__).resolve().parents[2]
         local = (source / "tests/local.sh").read_text()

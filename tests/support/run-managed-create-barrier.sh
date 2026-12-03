@@ -12,13 +12,15 @@ exec 9>"$sandbox/.managed-create-barrier.lock"
 flock -n 9 || { echo 'A managed create barrier already owns this sandbox' >&2; exit 1; }
 # Verify every staged candidate file in both images, not a host bind mount.
 for service in entryway browser; do
-  for file in docs/testing.md tests/browser/cross-entry-managed-first.spec.mjs tests/local.sh tests/playwright.config.mjs tests/support/run-managed-create-barrier.sh tests/support/managed-create-barrier.mjs tests/support/managed-create-barrier-preload.mjs; do
+  for file in docs/testing.md tests/browser/cross-entry-managed-first.spec.mjs tests/local.sh tests/playwright.config.mjs tests/support/run-managed-create-barrier.sh tests/support/managed-create-barrier.mjs tests/support/managed-create-barrier-preload.mjs tests/support/registry-request-hook.mjs tests/support/sandbox-hosts.mjs tests/browser/support/account-navigation.mjs; do
     expected=$(sha256sum "$root/$file" | cut -d' ' -f1)
     actual=$(timeout 30s "${base[@]}" run --rm --no-deps --entrypoint sha256sum "$service" "/app/$file" | cut -d' ' -f1)
     [[ "$actual" == "$expected" ]] || { echo "Candidate image mismatch: $service $file" >&2; exit 1; }
   done
   echo "Candidate files verified in $service image"
 done
+export MANAGED_CREATE_BARRIER_ORIGIN
+MANAGED_CREATE_BARRIER_ORIGIN=$(timeout 30s "${base[@]}" run --rm --no-deps test node --input-type=module -e 'import { readSandboxConfig } from "./tests/support/sandbox-hosts.mjs"; const { pds } = await readSandboxConfig(); const host = pds.find(({ id }) => id === "pds1"); const url = new URL(host.url); if (url.protocol !== "https:" || url.origin !== host.url) throw new Error("Invalid barrier origin"); console.log(url.origin);')
 umask 077
 export MANAGED_CREATE_BARRIER_HOST_DIRECTORY
 MANAGED_CREATE_BARRIER_HOST_DIRECTORY=$(mktemp -d "$sandbox/.managed-create-barrier.XXXXXX")

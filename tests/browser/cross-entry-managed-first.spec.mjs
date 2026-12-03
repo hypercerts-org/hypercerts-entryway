@@ -4,6 +4,11 @@ import { readFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import {
+  openAccountSection,
+  openAccountView,
+} from "./support/account-navigation.mjs";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
 import {
   plcAudit,
@@ -21,9 +26,7 @@ test("pending managed migration refuses incoming preparation on the replica", as
     readFileSync(process.env.INCOMING_ACCESS_PATH, "utf8"),
   );
   expect(access.project).toBe(process.env.INCOMING_PROJECT);
-  const config = JSON.parse(
-    readFileSync(process.env.SERVICE_CONFIG_PATH, "utf8"),
-  );
+  const config = await readSandboxConfig();
   const nodes = nodeRouting(config.issuer, ["entryway", "entryway-replica"]);
   await nodes.load();
   const topology = await (
@@ -67,10 +70,13 @@ test("pending managed migration refuses incoming preparation on the replica", as
         .getByRole("button", { name: "Create account", exact: true })
         .click();
       await expect(
-        page.getByRole("heading", { name: "Account settings", exact: true }),
+        page.getByRole("heading", { name: "Home", exact: true }),
       ).toBeVisible();
+      await openAccountView(page, "Account");
+      await openAccountSection(page, "Email and identity");
       did = await page.getByTestId("account-did").textContent();
       csrf = await page.locator('input[name="csrf"]').first().inputValue();
+      await openAccountSection(page, "Data server");
       await form("migration-request")
         .getByLabel("Destination data server")
         .selectOption(target.id);
@@ -148,6 +154,7 @@ test("pending managed migration refuses incoming preparation on the replica", as
   let heldChecked = false;
   let failure;
   try {
+    await writeFile(join(directory, "expected-did"), did, { flag: "wx" });
     winner = page.request.post(`${config.issuer}/account/migration-confirm`, {
       headers: { origin: config.issuer, ...nodes.headers(0) },
       form: { csrf, did, pdsId: target.id, challengeId, token: migrationCode },

@@ -8,11 +8,14 @@ import {
   SECP256K1_JWT_ALG,
   P256_JWT_ALG,
 } from "@atproto/crypto";
+import {
+  openAccountSection,
+  openAccountView,
+} from "./support/account-navigation.mjs";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
 
-const config = JSON.parse(
-  readFileSync(process.env.SERVICE_CONFIG_PATH, "utf8"),
-);
+const config = await readSandboxConfig();
 const hosts = ["pds1", "pds2", "pds-history-c"].map((id) =>
   config.pds.find((host) => host.id === id),
 );
@@ -53,8 +56,10 @@ async function signIn(page, email, create, handle) {
       );
   }
   await expect(
-    page.getByRole("heading", { name: "Account settings", exact: true }),
+    page.getByRole("heading", { name: "Home", exact: true }),
   ).toBeVisible();
+  await openAccountView(page, "Account");
+  await openAccountSection(page, "Email and identity");
 }
 async function verifyPlacement(page, did, host) {
   await expect(page.getByTestId("account-did")).toHaveText(did);
@@ -67,6 +72,7 @@ async function verifyPlacement(page, did, host) {
   ).toBeTruthy();
 }
 async function move(page, email, did, host) {
+  await openAccountSection(page, "Data server");
   await form(page, "migration-request")
     .getByLabel("Destination data server")
     .selectOption(host.id);

@@ -32,30 +32,43 @@ export async function createManagedCreateBarrier({ timeoutMs = 30_000 } = {}) {
   };
 }
 
-export function managedCreateBarrierFetch({
-  fetch,
+// A browser writes the expected DID before triggering the managed create.
+// Only that exact request on the approved HTTPS registry origin is held.
+export function managedCreateBarrierDecision({
   origin,
   directory,
   timeoutMs = 30_000,
 }) {
   const expectedOrigin = new URL(origin);
-  if (expectedOrigin.origin !== origin)
-    throw new Error("Expected an exact origin");
+  if (expectedOrigin.protocol !== "https:" || expectedOrigin.origin !== origin)
+    throw new Error("Expected an exact HTTPS origin");
   let armed = true;
-  return async (input, init) => {
-    const url = new URL(input instanceof Request ? input.url : String(input));
-    const method =
-      init?.method ?? (input instanceof Request ? input.method : "GET");
+  return async ({ url, method, body }) => {
+    const target = new URL(url);
     if (
-      armed &&
-      url.origin === origin &&
-      url.pathname === createPath &&
-      method === "POST"
-    ) {
-      armed = false;
-      await writeFile(join(directory, "reached"), "", { flag: "wx" });
-      await waitForFile(join(directory, "release"), timeoutMs);
+      !armed ||
+      target.origin !== origin ||
+      target.pathname !== createPath ||
+      target.search ||
+      method !== "POST"
+    )
+      return;
+    let input;
+    try {
+      input = JSON.parse(body);
+    } catch {
+      return;
     }
-    return fetch(input, init);
+    let expectedDid;
+    try {
+      expectedDid = await readFile(join(directory, "expected-did"), "utf8");
+    } catch (error) {
+      if (error.code === "ENOENT") return;
+      throw error;
+    }
+    if (!armed || !expectedDid || input?.did !== expectedDid) return;
+    armed = false;
+    await writeFile(join(directory, "reached"), "", { flag: "wx" });
+    await waitForFile(join(directory, "release"), timeoutMs);
   };
 }

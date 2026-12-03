@@ -117,6 +117,7 @@ test("a held decision answers the intercepted call without sending", async (t) =
   assert.deepEqual(contexts, [
     {
       url: "https://pds1.test/xrpc/com.atproto.server.createAccount",
+      method: "GET",
       headers: { authorization: "Bearer fixture" },
       body: '{"handle":"crash-x"}',
     },

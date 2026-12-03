@@ -1,68 +1,135 @@
 import assert from "node:assert/strict";
-import { access } from "node:fs/promises";
+import https from "node:https";
+import { access, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
   createManagedCreateBarrier,
-  managedCreateBarrierFetch,
+  managedCreateBarrierDecision,
 } from "./managed-create-barrier.mjs";
+import { interceptRegistryXrpc } from "./registry-request-hook.mjs";
 
 const origin = "https://destination.example";
 const target = `${origin}/xrpc/com.atproto.server.createAccount`;
+const did = "did:plc:syntheticfixture";
+const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-test("managed create barrier pauses only the first exact route and forwards it unchanged", async () => {
+test("registry barrier holds only the expected create and forwards its bytes and transport options unchanged", async (t) => {
   const barrier = await createManagedCreateBarrier({ timeoutMs: 1000 });
+  t.after(() => barrier.cleanup());
   const calls = [];
-  const response = new Response("stand-in", { status: 201 });
-  const fetch = managedCreateBarrierFetch({
-    origin,
-    directory: barrier.directory,
-    timeoutMs: 1000,
-    fetch: async (...args) => {
-      calls.push(args);
-      return response;
-    },
+  const original = https.request;
+  https.request = (url, options) => {
+    const sent = { url: String(url), options, chunks: [], ended: false };
+    calls.push(sent);
+    return {
+      on() {
+        return this;
+      },
+      write(chunk) {
+        sent.chunks.push(Buffer.from(chunk));
+      },
+      end() {
+        sent.ended = true;
+      },
+    };
+  };
+  t.after(() => {
+    https.request = original;
   });
+  interceptRegistryXrpc(
+    "com.atproto.server.createAccount",
+    managedCreateBarrierDecision({
+      origin,
+      directory: barrier.directory,
+      timeoutMs: 1000,
+    }),
+  );
+  await writeFile(join(barrier.directory, "expected-did"), did);
+  const options = {
+    method: "POST",
+    lookup() {},
+    headers: { authorization: "synthetic", "content-type": "application/json" },
+    rejectUnauthorized: true,
+  };
+  const send = (url, opts, body) => {
+    const request = https.request(new URL(url), opts, () => {});
+    request.write(body);
+    request.end();
+  };
+  const body = JSON.stringify({ did, handle: "synthetic.test" });
+  send(target, options, body);
+  await barrier.reached();
+  assert.equal(calls.length, 0);
+  send(target.replace(origin, "https://other.example"), options, body);
+  send(target, { ...options, method: "GET" }, body);
+  send(target, options, JSON.stringify({ did: "did:plc:other" }));
+  send(`${origin}/xrpc/com.atproto.server.other`, options, body);
+  send(target, options, body);
+  await tick();
+  assert.equal(calls.length, 5);
+  await barrier.release();
+  for (let attempt = 0; attempt < 50 && calls.length < 6; attempt++)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(calls.length, 6);
+  const sent = calls[5];
+  assert.equal(sent.url, target);
+  assert.equal(sent.options.lookup, options.lookup);
+  assert.equal(sent.options.rejectUnauthorized, true);
+  assert.deepEqual(sent.options.headers, options.headers);
+  assert.equal(Buffer.concat(sent.chunks).toString(), body);
+  assert.equal(sent.ended, true);
+});
+
+test("barrier bounds waits, rejects unsafe origins and cleans up", async () => {
+  const barrier = await createManagedCreateBarrier({ timeoutMs: 30 });
   try {
-    const options = { method: "POST", body: Symbol("opaque") };
-    const pending = fetch(target, options);
-    await barrier.reached();
-    assert.equal(calls.length, 0);
-    for (const [url, init] of [
-      [target, { method: "GET" }],
-      [target.replace(origin, "https://other.example"), options],
-      [`${target}/other`, options],
-      [target, options],
-    ])
-      assert.equal(await fetch(url, init), response);
-    assert.equal(calls.length, 4);
-    await barrier.release();
-    assert.equal(await pending, response);
-    assert.equal(calls.length, 5);
-    assert.equal(calls[4][0], target);
-    assert.equal(calls[4][1], options);
+    assert.throws(
+      () =>
+        managedCreateBarrierDecision({
+          origin: "http://destination.example",
+          directory: barrier.directory,
+        }),
+      /HTTPS/,
+    );
+    const decide = managedCreateBarrierDecision({
+      origin,
+      directory: barrier.directory,
+      timeoutMs: 30,
+    });
+    await writeFile(join(barrier.directory, "expected-did"), did);
+    await assert.rejects(barrier.reached(), /timed out/);
+    await assert.rejects(
+      decide({ url: target, method: "POST", body: JSON.stringify({ did }) }),
+      /timed out/,
+    );
   } finally {
     await barrier.cleanup();
   }
   await assert.rejects(access(barrier.directory), { code: "ENOENT" });
 });
 
-test("managed create barrier bounds both waits and cleanup after errors", async () => {
-  const barrier = await createManagedCreateBarrier({ timeoutMs: 30 });
-  let calls = 0;
-  const fetch = managedCreateBarrierFetch({
+test("concurrent exact creates arm the barrier only once", async (t) => {
+  const barrier = await createManagedCreateBarrier({ timeoutMs: 1000 });
+  t.after(() => barrier.cleanup());
+  await writeFile(join(barrier.directory, "expected-did"), did);
+  const decide = managedCreateBarrierDecision({
     origin,
     directory: barrier.directory,
-    timeoutMs: 30,
-    fetch: async () => {
-      calls++;
-    },
+    timeoutMs: 1000,
   });
-  try {
-    await assert.rejects(barrier.reached(), /timed out/);
-    await assert.rejects(fetch(target, { method: "POST" }), /timed out/);
-    assert.equal(calls, 0);
-  } finally {
-    await barrier.cleanup();
-  }
-  await assert.rejects(access(barrier.directory), { code: "ENOENT" });
+  const input = { url: target, method: "POST", body: JSON.stringify({ did }) };
+  let settled = 0;
+  const attempts = [decide(input), decide(input)].map((attempt) =>
+    attempt.then(() => {
+      settled++;
+    }),
+  );
+  await barrier.reached();
+  for (let attempt = 0; attempt < 50 && settled === 0; attempt++)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(settled, 1);
+  await barrier.release();
+  await Promise.all(attempts);
+  assert.equal(settled, 2);
 });

@@ -145,6 +145,31 @@ assert_entryway_ready() {
   compose exec -T entryway node -e 'fetch("http://localhost:3000/_readyz",{signal:AbortSignal.timeout(10000)}).then((r)=>{console.log("readyz="+r.status);process.exit(r.status===200?0:1)}).catch(()=>{console.log("readyz=unreachable");process.exit(1)})'
 }
 migration_command() { compose exec -T entryway node tests/support/external-migration.mjs "$@"; }
+# Test operators promote the pinned staged image through the registry successor flow.
+promote_staged_incoming_host() {
+  if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
+    guard_incoming_owner state || return 75
+    guard_incoming_compose || return 75
+  fi
+  registry_admin stage pds1 mode staged
+  if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
+    guard_incoming_owner state || return 75
+    guard_incoming_compose || return 75
+  fi
+  compose restart pds1
+  if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
+    guard_incoming_owner state || return 75
+    guard_incoming_compose || return 75
+  fi
+  compose up -d --wait pds1
+  if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
+    guard_incoming_owner state || return 75
+    guard_incoming_compose || return 75
+  fi
+  registry_admin promote pds1 --mode-declared
+  registry_admin wait-healthy pds1
+  registry_admin show pds1 activeRevision=2 staged=true lifecycle=enabled candidate=none
+}
 case "$command" in
   transfer-history)
     export ENTRYWAY_TRANSFER_HISTORY=1
@@ -217,6 +242,7 @@ for (const shape of ['empty', 'populated', 'retained-host-return']) {
       targetPdsId: outbound.sourcePdsId,
       targetPdsUrl: outbound.sourcePdsUrl,
       targetPdsDid: outbound.sourcePdsDid,
+      targetPdsRevision: outbound.sourcePdsRevision,
       ...originalRepo,
     });
     assert.deepEqual(returned.retainedSource, { activated: false, repoCommit: sourceRepo.repoCommit });
@@ -556,6 +582,7 @@ JS
     prepare_incoming_access
     cutpoint=before
     [[ "$command" != _incoming-after-signed-publication-run ]] || cutpoint=after
+    promote_staged_incoming_host
     bash "$root/tests/support/run-incoming-before-signed-submit.sh" "$root" "$sandbox" "$project" "$DOCKER_CONTEXT" "$cutpoint"
     ;;
   incoming-late-cutover)
@@ -566,10 +593,7 @@ JS
     prepare_incoming_access
     # Enrollment is stock; a real mode change (successor, restart, check,
     # promote with the operator's declaration) makes pds1 stage-capable.
-    compose run --rm --no-deps test node tests/support/registry-admin.mjs stage pds1 mode staged
-    compose restart pds1
-    compose up -d --wait pds1
-    compose run --rm --no-deps test node tests/support/registry-admin.mjs promote pds1 --mode-declared
+    promote_staged_incoming_host
     compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" \
       -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e INCOMING_LATE_CUTOVER=1 \
       browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/incoming-late-cutover.log" | python3 "$root/scripts/ci-summary.py"

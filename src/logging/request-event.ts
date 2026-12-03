@@ -20,6 +20,7 @@ const safeCodes = new Set([
   "AuthenticationRequired",
   "AuthorityNotManaged",
   "BlobIntegrityError",
+  "CustodyConflict",
   "BackupLimitExceeded",
   "EmailNotAvailable",
   "EmailReserved",
