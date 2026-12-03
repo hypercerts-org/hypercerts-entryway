@@ -177,8 +177,7 @@ export function createDurableArrivalProvisioning({
       }
       const registryReservation = await placement.read(owner);
       if (
-        !registryReservation ||
-        registryReservation.host_id !== saved.pdsId ||
+        registryReservation?.host_id !== saved.pdsId ||
         registryReservation.revision !== saved.pdsRevision ||
         registryReservation.public_target !== saved.endpoint
       )
