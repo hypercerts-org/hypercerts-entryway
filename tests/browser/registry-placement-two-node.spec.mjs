@@ -242,6 +242,11 @@ test("a drain issued on one node while the other places signups leaves consisten
   );
   expect(events.length, "the drain is audited once").toBe(1);
 
+  // Outcomes are not ordered by timestamp: database time is per transaction,
+  // not commit order, so a drain and a placement are ordered by the lock that
+  // tests/contracts/pds-lifecycle.test.mjs ("placement reserves once and
+  // commits refusal before dispatch when host drains") exercises. This run
+  // asserts only that every outcome is consistent.
   // Each signup either succeeded on a host or was refused for the drain.
   const succeeded = [];
   const turnedAway = [];

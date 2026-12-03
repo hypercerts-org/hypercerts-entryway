@@ -251,12 +251,16 @@ esac
         top = block(local, "case \"$command\" in\n  fresh|", "\n")
         group = block(local, "    for step in \"$@\"; do\n      case \"$step\" in\n", "\n")
         usage = block(local, "Usage: ", "\n")
+        fresh = block(local, "\n  fresh)\n", "\n    ;;\n")
+        start_groups = [line for line in fresh.splitlines() if line.strip().startswith("start_group ")]
+        self.assertTrue(start_groups)
         for target in ["registry-placement-two-node", "incoming-mode-change"]:
             for where in [top, group, usage]:
                 self.assertRegex(where, rf"(?<![a-z-]){target}(?![a-z-])")
             # Local acceptance only: neither is a CI gate or part of `fresh`.
             self.assertNotIn(target, ci)
-            self.assertNotIn(f"start_group {target}", local)
+            for line in start_groups:
+                self.assertNotRegex(line, rf"(?<![a-z-]){target}(?![a-z-])")
         # Each runs alone in its own group, which exports the profile or build.
         self.assertIn("incoming-mode-change runs in its own fresh group", local)
         self.assertRegex(local, r"registry-placement-two-node \]\]; then\n\s+\(\( \$# == 1 \)\)")

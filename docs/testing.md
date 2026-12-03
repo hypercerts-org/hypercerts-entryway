@@ -202,15 +202,15 @@ three steps in this order, rotation last because it rewrites sandbox secrets):
   claim. The reference PDS reads no mode flag, so the mode is Entryway's
   registry declaration only: the PDS restart applies no setting and the
   promotion is logged as `fixture-declaration=configurationApplied`.
-- `registry-rotation` (step "Credential rotation"): the outbound admin password,
-  the inbound callback token and the registry keyring of `pds2`, without
-  re-enrolling it. Each rotation is stage, apply on the PDS and restart it,
-  check, promote. The inbound rotation proves Entryway's stored verifier only
-  (the reference PDS never sends the token): the probe covers every revision of
-  the host (staged, promoted and after `revoke-callback`, which revokes the
-  token on every revision), and the log says so. The keyring rotation restarts
-  Entryway with both keys, rewraps every stored credential, retires the old key,
-  restarts again with `/_readyz` checked, and decrypts every historical revision.
+- `registry-rotation` (step "Credential rotation"): the outbound admin password
+  and the inbound callback token of `pds2` (each staged, applied on the PDS,
+  restarted, checked and promoted, without re-enrolling it) and Entryway's
+  registry keyring (add the new key, restart Entryway, rewrap, retire the old
+  key, restart again with `/_readyz` checked). The inbound rotation proves
+  Entryway's stored verifier only (the reference PDS never sends the token): the
+  probe covers every revision of the host (staged, promoted and after
+  `revoke-callback`, which revokes the token on every revision), and the log
+  says so. The keyring decrypt check covers `pds1` and `pds2`.
 
 Local acceptance, not CI gates (run one at a time, each alone in its own group,
 with its own `SANDBOX_PROJECT`):
