@@ -46,7 +46,9 @@ export async function pdsRegistryKeyStatus(
     ready: keyring !== undefined && missingCount === 0,
     missingCount,
     activeKeyId: keyring?.activeKeyId ?? null,
-    referencedKeyIds: [...referenced].sort(),
+    referencedKeyIds: [...referenced].sort((left, right) =>
+      left < right ? -1 : Number(left > right),
+    ),
   };
 }
 
