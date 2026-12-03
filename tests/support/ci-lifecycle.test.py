@@ -352,6 +352,31 @@ esac
             self.assertEqual(result.returncode, 2)
             self.assertFalse(self.calls.exists())
 
+    def test_real_managed_return_allocation_passes_owner_guard_and_foreign_is_rejected(self):
+        source = Path(__file__).resolve().parents[2]
+        (self.root / "tests/atmosphere").mkdir(exist_ok=True)
+        for name in ["local.sh", "support/managed-return-owner-guard.mjs", "support/managed-return-compose-guard.mjs"]:
+            shutil.copy(source / "tests" / name, self.root / "tests" / name)
+        reached = self.root / "prepare-reached"
+        stub = self.root / "tests/atmosphere/prepare.sh"
+        stub.write_text(f'#!/bin/bash\ntouch "{reached}"\nexit 1\n')
+        stub.chmod(0o755)
+        env = {k: v for k, v in self.env.items() if not k.startswith(("SANDBOX_", "MANAGED_RETURN_"))}
+        with self.subTest(condition="launcher-minted allocation"):
+            self.calls.unlink(missing_ok=True)
+            result = subprocess.run(["bash", str(self.root / "tests/local.sh"), "managed-return-restart"], env=env, capture_output=True, text=True, timeout=60)
+            self.assertTrue(reached.exists(), result.stdout + result.stderr)
+            self.assertNotIn("ownership not established", (result.stdout + result.stderr).lower())
+            self.assertNotRegex(self.calls.read_text(), r" (up|down|kill|start) ")
+        for resource in ["container", "volume", "network", "image"]:
+            with self.subTest(condition="occupied", resource=resource):
+                reached.unlink(missing_ok=True)
+                self.calls.unlink(missing_ok=True)
+                result = subprocess.run(["bash", str(self.root / "tests/local.sh"), "managed-return-restart"], env={**env, "LEAK_RESOURCE": resource}, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(reached.exists())
+                self.assertNotRegex(self.calls.read_text(), r" (up|down|kill|start) ")
+
     def test_both_owned_cutpoints_promote_staged_revision_before_browser(self):
         source = Path(__file__).resolve().parents[2]
         local = (source / "tests/local.sh").read_text()

@@ -7,6 +7,7 @@ const [context, project, sandbox, root, variant] = process.argv.slice(2);
 function docker(...args) {
   const result = spawnSync("docker", ["--context", context, ...args], {
     encoding: "utf8",
+    timeout: 30000,
     maxBuffer: 20 * 1024 * 1024,
   });
   if (result.status !== 0 || result.error) throw Error();

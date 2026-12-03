@@ -397,7 +397,8 @@ JS
     fi
     export SANDBOX_CHECKOUT="$temp/atmosphereinabox"
     if [[ "$*" == _managed-return-restart-run ]]; then
-      export SANDBOX_PROJECT="hypercerts-entryway-group-$(basename "$temp" | sha256sum | cut -c1-32)"
+      # Same derivation as managed-return-owner-guard.mjs: sha256 of the bare name, no newline.
+      export SANDBOX_PROJECT="hypercerts-entryway-group-$(printf '%s' "$(basename "$temp")" | sha256sum | cut -c1-32)"
       export ACCEPTANCE_REPORT_DIR="$root/tests/artifacts/$SANDBOX_PROJECT"
       for resource in container volume network; do
         args=(); [[ "$resource" != container ]] || args+=(--all)
