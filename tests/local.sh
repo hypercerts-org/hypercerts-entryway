@@ -417,7 +417,7 @@ JS
       tree=$(git -C "$root" write-tree)
       mkdir "$temp/source"
       git -C "$root" archive "$tree" | tar -x -C "$temp/source"
-      git -C "$root" ls-tree -r --name-only "$tree" -- src tests/browser/incoming-late-cutover.spec.mjs tests/browser/incoming-public-journey.spec.mjs tests/support/helpers tests/playwright.config.mjs package.json package-lock.json > "$temp/source-files"
+      git -C "$root" ls-tree -r --name-only "$tree" -- src tests/browser/incoming-late-cutover.spec.mjs tests/browser/incoming-public-journey.spec.mjs tests/support/helpers tests/support/incoming-staged-projection.mjs tests/playwright.config.mjs package.json package-lock.json > "$temp/source-files"
       printf '%s\n' "$tree" > "$ACCEPTANCE_REPORT_DIR/source-tree.txt"
       cp "$temp/source-files" "$ACCEPTANCE_REPORT_DIR/source-files.txt"
       export INCOMING_SOURCE_FILES="$temp/source-files"

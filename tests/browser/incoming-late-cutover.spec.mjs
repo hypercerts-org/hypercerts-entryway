@@ -2,7 +2,12 @@ import { test, expect } from "@playwright/test";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import { cidForCbor } from "@atproto/common";
 import { readCarWithRoot } from "@atproto/repo";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import {
+  assertStagedCutoverAdded,
+  readStagedArrivalProjection,
+} from "../support/incoming-staged-projection.mjs";
 import { access as fileAccess, readFile, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -260,6 +265,34 @@ test(cutoverCase, async ({ page }) => {
   expect(await plcAudit(access, did)).toEqual(historyBeforeMove);
   expect((await sourceHead()).cid).toBe(last.cid);
   const signedCid = String(await cidForCbor(operation));
+  const projection = () => {
+    const db = new DatabaseSync(
+      process.env.TEST_ACCOUNT_DATABASE_PATH ??
+        "/entryway-data/account-authority.sqlite",
+      { readOnly: true },
+    );
+    try {
+      return readStagedArrivalProjection(db, prepared.operationId, did);
+    } finally {
+      db.close();
+    }
+  };
+  const digest = (value) =>
+    createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const checkTuple = (saved) => {
+    expect(saved.tuple).toMatchObject({
+      operationId: prepared.operationId,
+      did,
+      staged: true,
+      sourcePlcHead: predecessor,
+      repositoryKeyDigest: digest(recommended.verificationMethods.atproto),
+      approvedRotationKeysDigest: digest(rotationKeys),
+    });
+    expect(saved.tuple.plcEndpoint ?? saved.tuple.endpoint).toBe(endpoint);
+    expect(saved.pending.active).toBe(1);
+    expect(saved.pending.boundAt).not.toBeNull();
+  };
+  let beforeCut;
   if (process.env.INCOMING_BEFORE_SIGNED_SUBMIT === "1") {
     expect(afterPublished).toBe(false);
     expect(direct).toBe(false);
@@ -269,6 +302,14 @@ test(cutoverCase, async ({ page }) => {
       prepared.operationId,
     );
     const sourceBeforeRestart = await plcData(access, did);
+    beforeCut = projection();
+    checkTuple(beforeCut);
+    expect(beforeCut.signedCid).toBeNull();
+    expect(
+      beforeCut.attempts.filter(
+        (attempt) => attempt.step === "incoming-cutover",
+      ),
+    ).toHaveLength(0);
     await writeFile("/run/incoming-barrier/ready", "ready\n");
     let released = false;
     for (let attempt = 0; attempt < 300; attempt++) {
@@ -284,6 +325,11 @@ test(cutoverCase, async ({ page }) => {
     expect(await arrivalSummary(page, config, prepared.operationId)).toEqual(
       beforeRestart,
     );
+    expect(projection()).toEqual(beforeCut);
+    expect(await status()).toMatchObject({
+      activated: false,
+      repoCommit: last.cid,
+    });
     expect(await plcAudit(access, did)).toEqual(historyBeforeMove);
     expect(await plcData(access, did)).toEqual(sourceBeforeRestart);
     expect(sourceBeforeRestart.services.atproto_pds.endpoint).toBe(
@@ -343,7 +389,22 @@ test(cutoverCase, async ({ page }) => {
         .locator("+ ol li code")
         .allTextContents(),
     ).toEqual(rotationKeys);
-    expect((await status()).activated).toBe(false);
+    expect(await status()).toMatchObject({
+      activated: false,
+      repoCommit: last.cid,
+    });
+    const publishedProjection = projection();
+    checkTuple(publishedProjection);
+    expect(publishedProjection.signedCid).toBe(signedCid);
+    const cutovers = publishedProjection.attempts.filter(
+      (attempt) => attempt.step === "incoming-cutover",
+    );
+    expect(cutovers).toHaveLength(1);
+    expect(cutovers[0]).toMatchObject({
+      method: handoffMethod,
+      state: "acknowledged",
+      target: config.plcUrl,
+    });
     await writeFile("/run/incoming-after-publication/ready", "ready\n");
     let released = false;
     for (let attempt = 0; attempt < 300; attempt++) {
@@ -359,6 +420,7 @@ test(cutoverCase, async ({ page }) => {
     expect(await arrivalSummary(page, config, prepared.operationId)).toEqual(
       saved,
     );
+    expect(projection()).toEqual(publishedProjection);
     await expect(
       page.getByText("Entryway checks for missing referenced blobs.", {
         exact: false,
@@ -374,7 +436,10 @@ test(cutoverCase, async ({ page }) => {
     ).toEqual(rotationKeys);
     expect(await plcAudit(access, did)).toEqual(publishedAudit);
     expect(await plcData(access, did)).toEqual(publishedData);
-    expect((await status()).activated).toBe(false);
+    expect(await status()).toMatchObject({
+      activated: false,
+      repoCommit: last.cid,
+    });
     const afterRestartCredentials = json(
       await xrpc(endpoint, "identity.getRecommendedDidCredentials", {
         token,
@@ -388,9 +453,15 @@ test(cutoverCase, async ({ page }) => {
       200,
     );
     expect(await plcAudit(access, did)).toEqual(publishedAudit);
+    expect(projection()).toEqual(publishedProjection);
   } else {
     const submitted = await admitted(handoffMethod, { operation });
     expect(submitted.status, submitted.error ?? "submitPlcOperation").toBe(200);
+    if (beforeCut) {
+      const afterCut = projection();
+      assertStagedCutoverAdded(beforeCut, afterCut, signedCid);
+      expect(afterCut.attempts.at(-1).target).toBe(config.plcUrl);
+    }
   }
   const audit = await plcAudit(access, did);
   expect(audit.slice(0, -1)).toEqual(historyBeforeMove);
@@ -401,6 +472,10 @@ test(cutoverCase, async ({ page }) => {
   expect(moved.verificationMethods.atproto).toBe(
     recommended.verificationMethods.atproto,
   );
+  expect(await status()).toMatchObject({
+    activated: false,
+    repoCommit: last.cid,
+  });
   await xrpc(endpoint, "server.activateAccount", { token });
   // Retry the same request as if the first success response had been lost.
   await xrpc(endpoint, "server.activateAccount", { token });

@@ -171,6 +171,13 @@ suite does not establish.
 
 ### Fresh staged migration
 
+For operators checking staged restart continuity, `./tests/local.sh incoming-before-signed-submit`
+and `./tests/local.sh incoming-after-signed-publication` each use an isolated
+sandbox. They compare the saved owner, booking, destination and digest-only key
+and journal projections around the restart. The latter loses a browser-client
+reply after Entryway has acknowledged publication; it is not an upstream
+uncertain-write drill.
+
 Run `./tests/local.sh incoming-late-cutover` to create and remove a disposable project. Its first managed PDS is built from the pinned #5831 upstream source. The standalone source runs the normal sandbox image. The browser verifies the destination email and uses the public Entryway and PDS endpoints to migrate two new accounts. Both check the source DID and PLC history during import, a source write caught up by revision, the single final migration operation, destination sign-in and write, and source deactivation. One account changes its handle at the source, reapproves the new PLC head, and retires its source keys through Entryway. The other submits through the destination PDS and keeps its original keys. A separate signup checks ordinary registration on the same PDS. Enrollment leaves `pds1` stock; the run then moves it to staged mode with a real successor (`stage-successor`, a PDS restart, `check` and `promote` with `modeDeclared`), so the promotion reports a `mode` change. The phase log is under `tests/artifacts/`.
 
 ### Registry gates
