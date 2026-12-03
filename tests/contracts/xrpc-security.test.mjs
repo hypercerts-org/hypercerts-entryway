@@ -80,7 +80,6 @@ async function fixture(t, { oauth = {} } = {}) {
       }),
       alg: "ES256K",
     },
-    pds: [],
   };
   const ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),

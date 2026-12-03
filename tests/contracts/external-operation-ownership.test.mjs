@@ -375,7 +375,6 @@ for (const fault of ["delayed-response", "paused-preflight"])
         placementClaimVerifier(placement, coordinator),
       );
       const registry = registryWorkerContext(seeded);
-      config.pds = [];
       await insertPlacedAccount(
         { db, placement, ownership: coordinator, storage },
         {

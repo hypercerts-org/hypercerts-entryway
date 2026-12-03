@@ -250,7 +250,7 @@ test("code, refresh, replay and grant races preserve exactly one consumer and al
       status: "active",
     }),
   };
-  const config = { pds: [] };
+  const config = {};
   const stores = [first, second].map((db) =>
     createOAuthStores(
       db,
@@ -446,7 +446,7 @@ async function oauthRaceFixture(t) {
       status: "active",
     }),
   };
-  const config = { pds: [] };
+  const config = {};
   const stores = [connections.first, connections.second].map((db) =>
     createOAuthStores(
       db,

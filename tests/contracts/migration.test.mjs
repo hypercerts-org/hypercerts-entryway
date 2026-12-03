@@ -63,7 +63,6 @@ async function fixture(
   const config = {
     issuer: "https://entryway.atmosbox.test",
     jwtJwk: { ...(await exportJWK(privateKey)), alg: "ES256K" },
-    pds: [],
   };
   const registryVerifier = {
     targets: new Map([

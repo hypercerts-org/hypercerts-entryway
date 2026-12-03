@@ -42,9 +42,7 @@ async function fixture(t) {
         [candidate.did, candidate.handle, candidate.email].includes(id),
       ) ?? null,
   };
-  const config = {
-    pds: [],
-  };
+  const config = {};
   const fixture = {
     row,
     rows,

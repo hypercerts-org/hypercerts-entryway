@@ -166,7 +166,6 @@ async function admissionFixture(required = true) {
   const f = await fixture();
   const config = {
     inviteCodeRequired: required,
-    pds: [],
     jwtJwk: {
       ...generateKeyPairSync("ec", {
         namedCurve: "secp256k1",

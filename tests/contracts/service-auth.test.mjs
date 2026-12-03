@@ -40,7 +40,6 @@ test("entryway verifies real service JWT signature, audience, method, subject an
     const doc = plc.formatDidDoc({ did, ...op });
     const config = {
       serviceDid: "did:web:entryway.atmosbox.test",
-      pds: [],
       jwtJwk: {
         ...generateKeyPairSync("ec", {
           namedCurve: "secp256k1",

@@ -104,7 +104,7 @@ test("saved account routes to its historical registry revision after drain and r
   };
   const shared = createAccountPrimitives({
     db: f.db,
-    config: { ...f.config, pds: [] },
+    config: f.config,
     storage: { getByDid: async () => row },
     ownership,
     placement,
@@ -122,7 +122,7 @@ test("saved account routes to its historical registry revision after drain and r
   };
   const protocol = await createPdsAccountClient({ config: f.config, accounts });
   assert.equal((await shared.pdsFor(row)).revision, 1);
-  const oauth = createOAuthStores(f.db, accounts, { ...f.config, pds: [] });
+  const oauth = createOAuthStores(f.db, accounts, f.config);
   assert.equal(
     (await oauth.getAccount(row.did)).account.pds,
     "did:web:destination.example.test",
@@ -164,7 +164,7 @@ test("saved account routes to its historical registry revision after drain and r
   );
   const nodeB = createAccountPrimitives({
     db: f.db,
-    config: { ...f.config, pds: [] },
+    config: f.config,
     storage: { getByDid: async () => row },
     ownership,
     placement: nodeBPlacement,

@@ -53,7 +53,6 @@ async function fixture(t, { persistent = false } = {}) {
     issuer: "https://entryway.atmosbox.test",
     serviceDid: "did:web:entryway.atmosbox.test",
     jwtJwk: { ...privateKey.export({ format: "jwk" }), alg: "ES256K" },
-    pds: [],
   };
   const alice = {
     did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",

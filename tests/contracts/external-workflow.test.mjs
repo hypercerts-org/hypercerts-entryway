@@ -78,7 +78,6 @@ async function fixture({ concreteKey = false } = {}) {
       plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
       plcRecoveryKeyDid: offline.did(),
       plcUrl: "https://plc.test",
-      pds: [],
     },
   });
   const accounts = composed.storage;

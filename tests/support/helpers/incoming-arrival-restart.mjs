@@ -318,7 +318,6 @@ const principal = {
 };
 const config = {
   inviteCodeRequired: true,
-  pds: [],
   issuer: "https://entryway.example.test",
   clientUrl: "https://client.example.test",
   serviceDid: "did:web:entryway.example.test",

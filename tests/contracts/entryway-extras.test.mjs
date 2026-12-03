@@ -37,7 +37,6 @@ async function fixture(t, plcMail) {
     issuer: "https://entryway.atmosbox.test",
     betterAuthSecret: "protocol-operations-test-secret-at-least-32-characters",
     jwtJwk: { ...privateKey.export({ format: "jwk" }), alg: "ES256K" },
-    pds: [],
   };
   const { did, op } = await plc.createOp({
     signingKey: repo.did(),

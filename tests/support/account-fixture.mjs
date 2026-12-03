@@ -33,8 +33,6 @@ export async function fixture(
     plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
     plcUrl: "https://plc.invalid",
     handleDomains: [".entryway.atmosbox.test"],
-    // Hosts come only from the seeded registry; this key is inert.
-    pds: [],
   };
   const calls = [];
   const remote = new Map();

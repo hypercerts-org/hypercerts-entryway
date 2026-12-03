@@ -485,7 +485,6 @@ for (const nomination of ["pending-status", "scheduled-delete"])
         placementClaimVerifier(placement, ownership),
       );
       const registry = registryWorkerContext(seeded);
-      config.pds = [];
       await insertPlacedAccount(
         { db, placement, ownership, storage },
         {

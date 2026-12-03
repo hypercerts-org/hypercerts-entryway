@@ -55,8 +55,6 @@ async function fixture(t, { initialLogin = true, independent = false } = {}) {
     dpopSecret: randomBytes(32).toString("hex"),
     betterAuthSecret: randomBytes(32).toString("hex"),
     handleDomains: [".entryway.atmosbox.test"],
-    // Transitional provider constructor input; never a host source.
-    pds: [],
   };
   const hosts = [
     {
