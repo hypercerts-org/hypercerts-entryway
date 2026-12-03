@@ -13,6 +13,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { hermeticDockerEnv } from "./helpers/hermetic-docker-env.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
@@ -57,8 +58,7 @@ exec "${realGit}" "$@"
   );
   const result = spawnSync("bash", [join(root, "tests/local.sh"), command], {
     encoding: "utf8",
-    env: {
-      ...process.env,
+    env: hermeticDockerEnv({
       PATH: `${bin}:${process.env.PATH}`,
       MOCK_LOG: log,
       MODE: mode,
@@ -66,7 +66,7 @@ exec "${realGit}" "$@"
       SANDBOX_CHECKOUT: foreign,
       ACCEPTANCE_REPORT_DIR: join(foreign, "reports"),
       KEEP_FAILED_SANDBOX: "1",
-    },
+    }),
   });
   const calls = existsSync(log) ? readFileSync(log, "utf8") : "";
   assert.equal(readFileSync(join(foreign, "sentinel"), "utf8"), "untouched");
@@ -134,14 +134,13 @@ esac
         [join(root, "tests/local.sh"), "_incoming-before-signed-submit-run"],
         {
           encoding: "utf8",
-          env: {
-            ...process.env,
+          env: hermeticDockerEnv({
             PATH: `${bin}:${process.env.PATH}`,
             SANDBOX_CHECKOUT: checkout,
             SANDBOX_PROJECT: "hypercerts-entryway-owned",
             ACCEPTANCE_REPORT_DIR: join(dir, "reports"),
             INCOMING_OWNER_MANIFEST: marker,
-          },
+          }),
         },
       );
       assert.notEqual(result.status, 0);
@@ -178,13 +177,12 @@ test("forged allocation fails before internal runner writes or Docker", () => {
         : [root, checkout, "hypercerts-entryway-forged", "rootless", "before"];
       const result = spawnSync("bash", [script, ...args], {
         encoding: "utf8",
-        env: {
-          ...process.env,
+        env: hermeticDockerEnv({
           SANDBOX_CHECKOUT: checkout,
           SANDBOX_PROJECT: "hypercerts-entryway-forged",
           ACCEPTANCE_REPORT_DIR: reports,
           INCOMING_OWNER_MANIFEST: marker,
-        },
+        }),
       });
       assert.notEqual(result.status, 0);
       assert.match(result.stderr, /Invalid incoming controller ownership/);
@@ -231,13 +229,12 @@ test("symlinked checkout is rejected before internal runner writes", () => {
       [join(root, "tests/local.sh"), "_incoming-before-signed-submit-run"],
       {
         encoding: "utf8",
-        env: {
-          ...process.env,
+        env: hermeticDockerEnv({
           SANDBOX_CHECKOUT: checkout,
           SANDBOX_PROJECT: project,
           ACCEPTANCE_REPORT_DIR: reports,
           INCOMING_OWNER_MANIFEST: marker,
-        },
+        }),
       },
     );
     assert.notEqual(result.status, 0);
@@ -320,8 +317,7 @@ esac`,
   const result = spawnSync("bash", [join(root, "tests/local.sh"), command], {
     encoding: "utf8",
     timeout: 30000,
-    env: {
-      ...process.env,
+    env: hermeticDockerEnv({
       PATH: `${bin}:${process.env.PATH}`,
       MOCK_LOG: log,
       MOCK_DIR: dir,
@@ -335,7 +331,7 @@ esac`,
       ENTRYWAY_INCOMING_RESTART: "1",
       ENTRYWAY_LATE_CUTOVER: "1",
       ENTRYWAY_TRANSFER_HISTORY: "1",
-    },
+    }),
   });
   const calls = existsSync(log) ? readFileSync(log, "utf8") : "";
   assert.equal(readFileSync(join(foreign, "sentinel"), "utf8"), "safe");
@@ -500,15 +496,14 @@ test("ambient restart flag cannot make an unowned fresh group remove image tags"
       [join(root, "tests/local.sh"), "fresh-group", "incoming-public-journey"],
       {
         encoding: "utf8",
-        env: {
-          ...process.env,
+        env: hermeticDockerEnv({
           PATH: `${bin}:${process.env.PATH}`,
           MOCK_LOG: log,
           ENTRYWAY_INCOMING_RESTART: "1",
           SANDBOX_PROJECT: "hypercerts-entryway-foreign",
           SANDBOX_CHECKOUT: join(dir, "checkout"),
           ACCEPTANCE_REPORT_DIR: join(dir, "reports"),
-        },
+        }),
       },
     );
     assert.notEqual(result.status, 0);

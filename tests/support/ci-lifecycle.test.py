@@ -94,7 +94,8 @@ esac
         docker.chmod(0o755)
         self.manifest = self.root / "reports/ownership.json"
         self.calls = self.root / "calls"
-        self.env = {**os.environ, "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}",
+        ambient = {k: v for k, v in os.environ.items() if not re.match(r"(DOCKER_|COMPOSE_|ENTRYWAY_DOCKER_)", k)}
+        self.env = {**ambient, "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}",
                     "ENTRYWAY_DOCKER_CONTEXT": "rootless", "CALLS": str(self.calls)}
         self.checkout = self.root / "tests/.runtime/parent"
         self.assertEqual(self.ownership("init").returncode, 0)

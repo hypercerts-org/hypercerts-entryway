@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { hermeticDockerEnv } from "./helpers/hermetic-docker-env.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 test("resolved model and existing resources fail closed without exposing config", () => {
@@ -61,13 +62,12 @@ if (args.includes('config')) {
         ],
         {
           encoding: "utf8",
-          env: {
-            ...process.env,
+          env: hermeticDockerEnv({
             PATH: `${bin}:${process.env.PATH}`,
             ENTRYWAY_DOCKER_BIN: join(bin, "docker"),
             LOG: log,
             MODE: mode,
-          },
+          }),
         },
       );
       assert.equal(result.status === 0, mode === "owned", mode);

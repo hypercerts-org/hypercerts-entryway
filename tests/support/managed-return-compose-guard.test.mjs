@@ -13,6 +13,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { hermeticDockerEnv } from "./helpers/hermetic-docker-env.mjs";
 import test from "node:test";
 
 // Mirrors the launcher: an unguessable 24-character private directory.
@@ -104,8 +105,7 @@ function environment(
   log,
   extra = {},
 ) {
-  return {
-    ...process.env,
+  return hermeticDockerEnv({
     PATH: `${join(root, "bin")}:${process.env.PATH}`,
     ENTRYWAY_DOCKER_BIN: join(root, "bin/docker"),
     LOG: log,
@@ -120,7 +120,7 @@ function environment(
     ENTRYWAY_TRANSFER_HISTORY: "1",
     MANAGED_RETURN_FAULT_CONFIG: "/app/artifacts/fixture/fault-config.json",
     ...extra,
-  };
+  });
 }
 
 const modes = [
