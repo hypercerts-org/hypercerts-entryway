@@ -305,6 +305,24 @@ esac
         self.assertIn('== "$primary"', run)
         self.assertIn('false 137', run)
 
+    def test_managed_return_rejects_wrong_context_and_occupied_projects_before_mutation(self):
+        source = Path(__file__).resolve().parents[2]
+        shutil.copy(source / "tests/local.sh", self.root / "tests/local.sh")
+        for command in [["managed-return-restart"], ["fresh-group", "_managed-return-restart-run"]]:
+            with self.subTest(command=command, condition="wrong-context"):
+                self.calls.unlink(missing_ok=True)
+                result = subprocess.run(["bash", str(self.root / "tests/local.sh"), *command], env={**self.env, "ENTRYWAY_DOCKER_CONTEXT": "default"}, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.calls.exists())
+            for resource in ["container", "volume", "network", "image"]:
+                with self.subTest(command=command, resource=resource):
+                    self.calls.unlink(missing_ok=True)
+                    result = subprocess.run(["bash", str(self.root / "tests/local.sh"), *command], env={**self.env, "SANDBOX_PROJECT": "hypercerts-entryway-foreign", "LEAK_RESOURCE": resource}, capture_output=True, text=True, timeout=30)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    calls = self.calls.read_text()
+                    self.assertNotIn(" compose ", calls)
+                    self.assertNotIn("hypercerts-entryway-foreign", calls)
+
     def test_both_owned_cutpoints_promote_staged_revision_before_browser(self):
         source = Path(__file__).resolve().parents[2]
         local = (source / "tests/local.sh").read_text()

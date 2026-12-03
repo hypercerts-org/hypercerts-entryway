@@ -56,7 +56,7 @@ volume=$(docker --context "$DOCKER_CONTEXT" inspect --format '{{range .Mounts}}{
 for file in tests/support/managed-return-fault.mjs tests/support/managed-return-fault-preload.mjs tests/support/managed-return-controller-cli.mjs tests/support/managed-return-controller-evidence.mjs tests/support/managed-return-projection.mjs; do
   [[ "$(sha256sum "$root/$file" | cut -d' ' -f1)" == "$(docker --context "$DOCKER_CONTEXT" exec "$primary" sha256sum "/app/$file" | cut -d' ' -f1)" ]] || { echo "Entryway image source mismatch: $file" >&2; exit 1; }
 done
-for file in tests/browser/transfer-history.spec.mjs tests/support/managed-return-projection.mjs; do
+for file in tests/browser/transfer-history.spec.mjs tests/support/managed-return-projection.mjs tests/support/managed-return-browser-cut.mjs tests/support/managed-return-secret-input.mjs; do
   [[ "$(sha256sum "$root/$file" | cut -d' ' -f1)" == "$(docker --context "$DOCKER_CONTEXT" run --rm --entrypoint sha256sum "$project-browser:local" "/app/$file" | cut -d' ' -f1)" ]] || { echo "Browser image source mismatch: $file" >&2; exit 1; }
 done
 pds_image=$(docker --context "$DOCKER_CONTEXT" inspect "${project}-pds1-1" --format '{{.Image}}')

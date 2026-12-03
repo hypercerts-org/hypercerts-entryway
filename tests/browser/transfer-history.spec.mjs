@@ -5,6 +5,8 @@ import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { readManagedReturnProjection } from "../support/managed-return-projection.mjs";
+import { observeManagedReturnDisconnect } from "../support/managed-return-browser-cut.mjs";
+import { fillManagedReturnSecret } from "../support/managed-return-secret-input.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { verifyRepoCar } from "@atproto/repo";
 import {
@@ -209,7 +211,9 @@ async function addBlobRecord(page, host, did, handle, bytes) {
   await page.getByRole("link", { name: "Create app password" }).click();
   await form(page, "app-password-create")
     .getByLabel("App password name")
-    .fill(`transfer fixture ${host.id}`);
+    .fill(
+      `transfer ${host.id} ${createHash("sha256").update(bytes).digest("hex").slice(0, 12)}`,
+    );
   await form(page, "app-password-create").getByRole("button").click();
   const password = await page.getByTestId("app-password").textContent();
   const session = await page.request.post(
@@ -542,17 +546,12 @@ if (process.env.MANAGED_RETURN_RESTART === "1")
     const since = Date.now();
     await form(page, "migration-request").getByRole("button").click();
     const { code } = await waitForMailpitCode({ recipient: email, since });
-    await page.getByLabel("Migration code").fill(code);
-    const disconnected = page.waitForEvent("requestfailed", {
-      predicate: (request) =>
-        new URL(request.url()).pathname === "/account/migration-confirm" &&
-        request.method() === "POST",
-      timeout: 180000,
-    });
-    await form(page, "migration-confirm").evaluate((element) =>
-      element.requestSubmit(),
+    await fillManagedReturnSecret(page.getByLabel("Migration code"), code);
+    await observeManagedReturnDisconnect(page, config.issuer, () =>
+      form(page, "migration-confirm").evaluate((element) =>
+        element.requestSubmit(),
+      ),
     );
-    await disconnected;
     const restarted = await wait("restarted");
     expect(restarted).toMatchObject({
       did,
@@ -561,6 +560,7 @@ if (process.env.MANAGED_RETURN_RESTART === "1")
       dispatcherStopped: true,
       sameNode: true,
       sendCount: 1,
+      fixtureSendCount: 1,
     });
     expect(restarted.canonicalCid).toBe(restarted.operationCid);
     expect(restarted.before.operation).toMatchObject({
@@ -700,6 +700,7 @@ if (process.env.MANAGED_RETURN_RESTART === "1")
     expect(final).toMatchObject({
       did,
       sendCount: 1,
+      fixtureSendCount: 1,
       canonicalCid: restarted.operationCid,
       custodyCid: restarted.operationCid,
     });

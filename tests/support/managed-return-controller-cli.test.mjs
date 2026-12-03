@@ -61,6 +61,11 @@ test("controller arm publishes the bound configuration and one safe ready marker
     ...ready,
     holdMs: 300000,
   });
+  const counter = JSON.parse(
+    readFileSync(join(directory, "plc-return-sends.json"), "utf8"),
+  );
+  assert.equal(counter.sendCount, 0);
+  assert.match(counter.binding, /^[a-f0-9]{64}$/);
   assert.equal(
     JSON.stringify({ armed, fault }).includes("fixture-private-value"),
     false,

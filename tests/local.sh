@@ -3,7 +3,8 @@
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 # The managed restart profile owns a fresh project and report directory.
-if [[ ${1:-} == managed-return-restart ]]; then
+if [[ ${1:-} == managed-return-restart || ( ${1:-} == fresh-group && ${2:-} == _managed-return-restart-run ) ]]; then
+  [[ "${ENTRYWAY_DOCKER_CONTEXT:-rootless}" == rootless ]] || { echo 'Managed return requires rootless Docker' >&2; exit 2; }
   unset SANDBOX_CHECKOUT SANDBOX_PROJECT ACCEPTANCE_REPORT_DIR KEEP_FAILED_SANDBOX MANAGED_RETURN_OWNER_MANIFEST DATABASE_URL ENTRYWAY_PROFILE_NODE_COUNT ENTRYWAY_LATE_CUTOVER ENTRYWAY_INCOMING_RESTART NODE_OPTIONS
 fi
 # This dedicated destructive scenario must not even create an inherited checkout
@@ -374,6 +375,8 @@ JS
     mkdir -p "$root/tests/.runtime"
     [[ ! -L "$root/tests/.runtime" && "$(realpath "$root/tests/.runtime")" == "$root/tests/.runtime" ]] || { echo "Invalid runtime directory" >&2; exit 1; }
     incoming_owned=0
+    managed_owned=0
+    [[ "$*" != _managed-return-restart-run ]] || managed_owned=1
     if [[ "$*" == _incoming-before-signed-submit-run || "$*" == _incoming-after-signed-publication-run || "$*" == _incoming-stock-run ]]; then
       incoming_owned=1
       export ENTRYWAY_INCOMING_RESTART=1 DATABASE_BACKEND=sqlite DEPLOYMENT_MODE=single-node
@@ -384,6 +387,18 @@ JS
     fi
     export SANDBOX_CHECKOUT="$temp/atmosphereinabox"
     if [[ "$*" == _managed-return-restart-run ]]; then
+      export SANDBOX_PROJECT="hypercerts-entryway-group-$(basename "$temp" | sha256sum | cut -c1-32)"
+      export ACCEPTANCE_REPORT_DIR="$root/tests/artifacts/$SANDBOX_PROJECT"
+      for resource in container volume network; do
+        args=(); [[ "$resource" != container ]] || args+=(--all)
+        existing=$(docker --context "$DOCKER_CONTEXT" "$resource" ls "${args[@]}" -q --filter "label=com.docker.compose.project=$SANDBOX_PROJECT") || { rm -rf -- "$temp"; exit 1; }
+        [[ -z "$existing" ]] || { echo 'Fresh managed-return project already has resources' >&2; rm -rf -- "$temp"; exit 1; }
+      done
+      for tag in "$SANDBOX_PROJECT:local" "$SANDBOX_PROJECT-late-cutover-pds:local" "$SANDBOX_PROJECT-browser:local" "$SANDBOX_PROJECT-pds-moover:local" "$SANDBOX_PROJECT-entryway-browser-client:latest" "$SANDBOX_PROJECT-entryway-oauth-web-app:latest"; do
+        existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { rm -rf -- "$temp"; exit 1; }
+        [[ -z "$existing" ]] || { echo 'Fresh managed-return image tag already exists' >&2; rm -rf -- "$temp"; exit 1; }
+      done
+      mkdir -p "$ACCEPTANCE_REPORT_DIR"
       export MANAGED_RETURN_OWNER_MANIFEST="$temp/managed-return-owner.json"
       node --input-type=module - "$MANAGED_RETURN_OWNER_MANIFEST" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" <<'JS'
 import {writeFileSync} from 'node:fs'
@@ -426,8 +441,23 @@ JS
     else
       run_root="$root"
     fi
+    guard_managed_return() {
+      node "$root/tests/support/managed-return-owner-guard.mjs" "$MANAGED_RETURN_OWNER_MANIFEST" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" || return 1
+      if [[ -f "$SANDBOX_CHECKOUT/compose.yaml" && ! -f "$SANDBOX_CHECKOUT/state/manifest.json" ]]; then return 1; fi
+      if [[ -f "$SANDBOX_CHECKOUT/state/manifest.json" ]]; then
+        node --input-type=module - "$SANDBOX_CHECKOUT/state/manifest.json" "$SANDBOX_PROJECT" <<'JS'
+import {readFileSync} from 'node:fs'
+const [path,project]=process.argv.slice(2)
+if(JSON.parse(readFileSync(path,'utf8')).project!==project) throw Error('ManagedReturnStateOwnerMismatch')
+JS
+      fi
+    }
     cleanup() {
       result=$?
+      if (( managed_owned )) && ! guard_managed_return; then
+        echo "Managed-return ownership not established; preserving project $SANDBOX_PROJECT" >&2
+        exit 1
+      fi
       if (( incoming_owned && result == 75 )); then
         echo "Guard rejected this run; preserved $temp without teardown" >&2
         exit 75
@@ -477,7 +507,9 @@ JS
     }
     trap cleanup EXIT
     exit_on_signals
+    if [[ "$*" == _managed-return-restart-run ]]; then guard_managed_return || exit 1; fi
     "$run_root/tests/local.sh" prepare
+    if [[ "$*" == _managed-return-restart-run ]]; then guard_managed_return || exit 1; fi
     if (( incoming_owned )); then
       guard_incoming_owner state || exit 75
       guard_incoming_compose || exit 75

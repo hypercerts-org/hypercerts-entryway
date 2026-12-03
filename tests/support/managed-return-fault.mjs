@@ -72,6 +72,7 @@ export function createManagedReturnFault({
     .update(JSON.stringify([origin, did, predecessor, signingKey, endpoint]))
     .digest("hex");
   const marker = join(directory, "plc-return-fault.json");
+  const counter = join(directory, "plc-return-sends.json");
   const pending = new Set();
   let closed = false;
   let matchedSends = 0;
@@ -93,14 +94,14 @@ export function createManagedReturnFault({
       throw error;
     }
   };
-  const writeMarker = (saved) => {
+  const writeMarker = (saved, destination = marker) => {
     const temporary = join(directory, `.plc-return-${randomUUID()}`);
     try {
       writeFileSync(temporary, JSON.stringify(saved), {
         mode: 0o600,
         flag: "wx",
       });
-      renameSync(temporary, marker);
+      renameSync(temporary, destination);
     } catch (failure) {
       try {
         unlinkSync(temporary);
@@ -116,13 +117,26 @@ export function createManagedReturnFault({
   };
   const saved = readMarker();
   matchedSends = saved?.sendCount ?? 0;
+  const readCounter = () => {
+    const fd = openSync(counter, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const value = JSON.parse(readFileSync(fd, "utf8"));
+      assert.equal(value.binding, binding);
+      assert.ok(Number.isSafeInteger(value.sendCount) && value.sendCount >= 0);
+      return value;
+    } finally {
+      closeSync(fd);
+    }
+  };
+  readCounter();
   const wrapper = async function (...args) {
     const [actualDid, operation] = args;
     let matches = false;
+    let scoped = false;
     try {
+      scoped = new URL(this.url).origin === origin && actualDid === did;
       matches =
-        new URL(this.url).origin === origin &&
-        actualDid === did &&
+        scoped &&
         operation?.type === "plc_operation" &&
         operation.prev === predecessor &&
         operation.verificationMethods?.atproto === signingKey &&
@@ -132,7 +146,12 @@ export function createManagedReturnFault({
     } catch {
       /* Nonmatching calls remain untouched. */
     }
-    if (!matches || closed) return delegate.apply(this, args);
+    if (closed) return delegate.apply(this, args);
+    if (scoped) {
+      const prior = readCounter();
+      writeMarker({ binding, sendCount: prior.sendCount + 1 }, counter);
+    }
+    if (!matches) return delegate.apply(this, args);
     matchedSends += 1;
     const priorMarker = readMarker();
     if (priorMarker) writeMarker({ ...priorMarker, sendCount: matchedSends });

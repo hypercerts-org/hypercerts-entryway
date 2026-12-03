@@ -1,6 +1,6 @@
 // Test-only, read-only database and PLC evidence for the owned restart controller.
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   linkSync,
   lstatSync,
@@ -83,6 +83,18 @@ if (phase === "arm") {
     typeof ready.signingKey === "string" &&
       ready.signingKey.startsWith("did:key:"),
   );
+  const binding = createHash("sha256")
+    .update(
+      JSON.stringify([
+        origin,
+        ready.did,
+        ready.predecessor,
+        ready.signingKey,
+        ready.endpoint,
+      ]),
+    )
+    .digest("hex");
+  write("plc-return-sends", { binding, sendCount: 0 });
   write("fault-config", { directory, origin, ...ready, holdMs: 300000 });
   write("armed", {
     did: ready.did,
@@ -91,6 +103,9 @@ if (phase === "arm") {
   });
 } else if (phase === "cut") {
   const fault = read("plc-return-fault");
+  const sends = read("plc-return-sends");
+  assert.equal(sends.binding, fault.binding);
+  assert.equal(sends.sendCount, 1);
   const before = projection();
   const canonicalCid = await canonical();
   validateManagedReturnCut({
@@ -110,6 +125,9 @@ if (phase === "arm") {
 } else if (phase === "restart") {
   const cut = read("cut");
   const fault = read("plc-return-fault");
+  const sends = read("plc-return-sends");
+  assert.equal(sends.binding, fault.binding);
+  assert.equal(sends.sendCount, 1);
   const after = projection();
   const canonicalCid = await canonical();
   validateManagedReturnCut({
@@ -128,6 +146,7 @@ if (phase === "arm") {
     dispatcherStopped: true,
     sameNode: true,
     sendCount: fault.sendCount,
+    fixtureSendCount: sends.sendCount,
     canonicalCid,
     operationCid: fault.operationCid,
     before: cut.before,
@@ -139,6 +158,9 @@ if (phase === "arm") {
   const completed = read("completed");
   const cut = read("cut");
   const fault = read("plc-return-fault");
+  const sends = read("plc-return-sends");
+  assert.equal(sends.binding, fault.binding);
+  assert.equal(sends.sendCount, 1);
   const canonicalCid = await canonical();
   const current = projection();
   assert.equal(completed.did, ready.did);
@@ -188,6 +210,7 @@ if (phase === "arm") {
   write("final", {
     did: ready.did,
     sendCount: fault.sendCount,
+    fixtureSendCount: sends.sendCount,
     canonicalCid,
     custodyCid,
     projection: current,

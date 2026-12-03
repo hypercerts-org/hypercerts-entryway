@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   mkdtempSync,
   readFileSync,
@@ -27,6 +28,16 @@ const operation = {
   sig: "fixture-signature",
 };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+function armCounter(directory) {
+  const binding = createHash("sha256")
+    .update(JSON.stringify([origin, did, operation.prev, signingKey, endpoint]))
+    .digest("hex");
+  writeFileSync(
+    join(directory, "plc-return-sends.json"),
+    JSON.stringify({ binding, sendCount: 0 }),
+    { mode: 0o600, flag: "wx" },
+  );
+}
 function setup(t, delegate, holdMs = 1000) {
   const directory = mkdtempSync(join(tmpdir(), "managed-return-fault-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -40,6 +51,7 @@ function setup(t, delegate, holdMs = 1000) {
     endpoint,
     holdMs,
   };
+  armCounter(directory);
   const fault = createManagedReturnFault(config);
   t.after(() => fault.close());
   const marker = () =>
@@ -60,7 +72,12 @@ test("delegates exact arguments and holds only after successful upstream complet
   const invocation = fault.wrapper.call(receiver, did, operation);
   const result = invocation.catch((error) => error);
   await tick();
-  assert.deepEqual(readdirSync(directory), []);
+  assert.deepEqual(readdirSync(directory), ["plc-return-sends.json"]);
+  assert.equal(
+    JSON.parse(readFileSync(join(directory, "plc-return-sends.json")))
+      .sendCount,
+    1,
+  );
   assert.equal(calls.length, 1);
   assert.equal(calls[0].receiver, receiver);
   assert.equal(calls[0].args[0], did);
@@ -122,7 +139,12 @@ test("nonmatches pass through unchanged and failed sends never create a marker",
     (error) => error === failure,
   );
   assert.equal(calls.length, cases.length + 1);
-  assert.deepEqual(readdirSync(directory), []);
+  assert.deepEqual(readdirSync(directory), ["plc-return-sends.json"]);
+  assert.equal(
+    JSON.parse(readFileSync(join(directory, "plc-return-sends.json")))
+      .sendCount,
+    5,
+  );
 });
 
 test("restart retains first CID, counts subsequent matching sends and never re-holds", async (t) => {
@@ -156,6 +178,22 @@ test("restart retains first CID, counts subsequent matching sends and never re-h
     message: "failed after restart",
   });
   assert.equal(marker().sendCount, 3);
+  await assert.rejects(
+    failed.wrapper.call({ url: origin }, did, {
+      ...operation,
+      prev: "changed",
+    }),
+    { message: "failed after restart" },
+  );
+  assert.equal(marker().sendCount, 3);
+  assert.equal(
+    JSON.parse(readFileSync(join(config.directory, "plc-return-sends.json")))
+      .sendCount,
+    4,
+  );
+  failed.close();
+  rmSync(join(config.directory, "plc-return-sends.json"));
+  assert.throws(() => createManagedReturnFault(config), { code: "ENOENT" });
 });
 
 test("hold has a bounded timeout and cleanup prevents later holds", async (t) => {
@@ -207,6 +245,7 @@ test("lazy arm passes through only absent configuration and then holds exact suc
       holdMs: 1000,
     }),
   );
+  armCounter(directory);
   const pending = fault.wrapper
     .call({ url: origin }, did, operation)
     .catch((error) => error);
