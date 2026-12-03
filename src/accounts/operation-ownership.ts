@@ -82,6 +82,37 @@ export const requestDigest = (value: unknown) =>
 /** Scheduling may coalesce local work; durable admission and fencing own safety.
  * Lease renewal is created outside the fenced callback, so its narrow store
  * operation does not inherit an expired application mutation context. */
+/** Refuse, resume or pass on the attempt an authorization granted. */
+function admittedAttempt<T>(
+  authorization: AttemptAuthorization,
+  callbacks: DispatchCallbacks<T>,
+): { resumed: true; result: T } | { resumed: false; attempt: ExternalAttempt } {
+  if (authorization.kind === "refused")
+    throw new DomainError(
+      "PdsLifecycleIneligible",
+      409,
+      "The selected PDS cannot accept a new account.",
+    );
+  if (
+    authorization.kind === "existing" &&
+    authorization.attempt.state === "acknowledged"
+  )
+    return {
+      resumed: true,
+      result: callbacks.resume(authorization.attempt.result),
+    };
+  if (
+    authorization.kind === "prior-dispatch" ||
+    authorization.kind === "existing"
+  )
+    throw new DomainError(
+      "OperationRecoveryRequired",
+      409,
+      "An external account change is pending. Retry after the operator verifies recovery.",
+    );
+  return { resumed: false, attempt: authorization.attempt };
+}
+
 export function createOperationOwnership({
   store,
   workerId = randomUUID(),
@@ -314,38 +345,6 @@ export function createOperationOwnership({
         "The observed account state does not permit this recovery. Keep the account pending for operator investigation.",
       );
     return { applied: false, disposition: observed.state };
-  }
-  /** Refuse, resume or pass on the attempt an authorization granted. */
-  function admittedAttempt<T>(
-    authorization: AttemptAuthorization,
-    callbacks: DispatchCallbacks<T>,
-  ):
-    | { resumed: true; result: T }
-    | { resumed: false; attempt: ExternalAttempt } {
-    if (authorization.kind === "refused")
-      throw new DomainError(
-        "PdsLifecycleIneligible",
-        409,
-        "The selected PDS cannot accept a new account.",
-      );
-    if (
-      authorization.kind === "existing" &&
-      authorization.attempt.state === "acknowledged"
-    )
-      return {
-        resumed: true,
-        result: callbacks.resume(authorization.attempt.result),
-      };
-    if (
-      authorization.kind === "prior-dispatch" ||
-      authorization.kind === "existing"
-    )
-      throw new DomainError(
-        "OperationRecoveryRequired",
-        409,
-        "An external account change is pending. Retry after the operator verifies recovery.",
-      );
-    return { resumed: false, attempt: authorization.attempt };
   }
   async function dispatch<T>(
     input: Omit<ExternalAttemptInput, "intentDigest"> & {

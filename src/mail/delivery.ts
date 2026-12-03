@@ -50,12 +50,7 @@ function messageFor(
       entry.purpose,
       payload.token,
     );
-  return createOtpMessage(
-    entry.recipient,
-    payload.code,
-    entry.purpose,
-    undefined,
-  );
+  return createOtpMessage(entry.recipient, payload.code, entry.purpose);
 }
 
 function retryDelayFor(entry: MailOutboxEntry): number | undefined {
