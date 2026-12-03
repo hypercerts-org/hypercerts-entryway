@@ -37,6 +37,46 @@ function project(
     completedAt: row.completed_at,
   };
 }
+/** The completing claim is still the row's live claim under the same policy. */
+function assertClaimHeld(
+  row: StoredRow<"pds_host_health"> | undefined,
+  policy: StoredRow<"pds_host_verifier_policies"> | undefined,
+  claim: PdsHealthClaim,
+  now: number,
+): asserts row is StoredRow<"pds_host_health"> {
+  if (
+    row?.revision !== claim.revision ||
+    row.claim_id !== claim.claimId ||
+    row.generation !== claim.generation ||
+    row.claim_started_at !== claim.observedAt ||
+    row.policy_generation !== claim.policyGeneration ||
+    row.policy_fingerprint !== claim.policyFingerprint ||
+    policy?.revision !== claim.revision ||
+    policy.generation !== claim.policyGeneration ||
+    policy.fingerprint !== claim.policyFingerprint ||
+    row.claim_expires_at === null ||
+    row.claim_expires_at <= now
+  )
+    throw new Error("PdsHealthClaimConflict");
+}
+
+/** Counters carry over only from a fresh observation; thresholds flip the state. */
+function nextCounters(
+  passed: boolean,
+  fresh: StoredRow<"pds_host_health"> | undefined,
+  prior: PdsHealthStatus["state"],
+) {
+  const failures = passed
+    ? 0
+    : Math.min(FAILURE_THRESHOLD, (fresh?.failures ?? 0) + 1);
+  const successes = passed
+    ? Math.min(RECOVERY_THRESHOLD, (fresh?.successes ?? 0) + 1)
+    : 0;
+  let state = prior;
+  if (failures >= FAILURE_THRESHOLD) state = "unhealthy";
+  else if (successes >= RECOVERY_THRESHOLD) state = "healthy";
+  return { failures, successes, state };
+}
 export function createPdsHealthStore(
   db: DatabaseExecutor,
   incidents?: PdsHealthIncidents,
@@ -51,8 +91,7 @@ export function createPdsHealthStore(
   ) {
     const [host] = await db.read("pds_hosts", { where: eq(hosts.id, hostId) });
     if (
-      !host ||
-      host.association !== "associated" ||
+      host?.association !== "associated" ||
       (!allowRetired && host.lifecycle === "retired") ||
       host.active_revision !== revision
     )
@@ -80,8 +119,7 @@ export function createPdsHealthStore(
           where: eq(policies.host_id, hostId),
         });
         if (
-          !policy ||
-          policy.revision !== revision ||
+          policy?.revision !== revision ||
           policy.fingerprint !== policyFingerprint
         )
           throw new Error("PdsHealthPolicyConflict");
@@ -182,38 +220,16 @@ export function createPdsHealthStore(
         const [policy] = await db.read("pds_host_verifier_policies", {
           where: eq(policies.host_id, claim.hostId),
         });
-        if (
-          !row ||
-          row.revision !== claim.revision ||
-          row.claim_id !== claim.claimId ||
-          row.generation !== claim.generation ||
-          row.claim_started_at !== claim.observedAt ||
-          row.policy_generation !== claim.policyGeneration ||
-          row.policy_fingerprint !== claim.policyFingerprint ||
-          !policy ||
-          policy.revision !== claim.revision ||
-          policy.generation !== claim.policyGeneration ||
-          policy.fingerprint !== claim.policyFingerprint ||
-          row.claim_expires_at === null ||
-          row.claim_expires_at <= now
-        )
-          throw new Error("PdsHealthClaimConflict");
+        assertClaimHeld(row, policy, claim, now);
         const wasFresh =
           row.observed_at !== null && row.observed_at + FRESHNESS_MS > now;
         const prior = wasFresh ? project(row, now).state : "unknown";
         const passed = observation.publicOk && observation.internalOk;
-        const failures = passed
-          ? 0
-          : Math.min(FAILURE_THRESHOLD, (wasFresh ? row.failures : 0) + 1);
-        const successes = passed
-          ? Math.min(RECOVERY_THRESHOLD, (wasFresh ? row.successes : 0) + 1)
-          : 0;
-        const state =
-          failures >= FAILURE_THRESHOLD
-            ? "unhealthy"
-            : successes >= RECOVERY_THRESHOLD
-              ? "healthy"
-              : prior;
+        const { failures, successes, state } = nextCounters(
+          passed,
+          wasFresh ? row : undefined,
+          prior,
+        );
         const changed = await db.update(
           "pds_host_health",
           {
@@ -273,8 +289,7 @@ export function createPdsHealthStore(
           where: eq(policies.host_id, hostId),
         });
         if (
-          !policy ||
-          policy.revision !== row.revision ||
+          policy?.revision !== row.revision ||
           policy.generation !== row.policy_generation ||
           policy.fingerprint !== row.policy_fingerprint
         )
