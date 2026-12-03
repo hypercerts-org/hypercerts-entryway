@@ -16,6 +16,7 @@ import { readManagedReturnProjection } from "./managed-return-projection.mjs";
 import {
   validateManagedReturnCut,
   validateManagedReturnRestart,
+  publishManagedReturnFinal,
 } from "./managed-return-controller-evidence.mjs";
 
 const [phase, directory, run] = process.argv.slice(2);
@@ -207,13 +208,20 @@ if (phase === "arm") {
   } finally {
     database.close();
   }
-  write("final", {
+  publishManagedReturnFinal({
     did: ready.did,
-    sendCount: fault.sendCount,
-    fixtureSendCount: sends.sendCount,
+    readCut: () => read("cut"),
+    readFault: () => read("plc-return-fault"),
+    readSends: () => read("plc-return-sends"),
     canonicalCid,
-    custodyCid,
-    projection: current,
-    historyIds,
+    publish: (counts) =>
+      write("final", {
+        did: ready.did,
+        ...counts,
+        canonicalCid,
+        custodyCid,
+        projection: current,
+        historyIds,
+      }),
   });
 }

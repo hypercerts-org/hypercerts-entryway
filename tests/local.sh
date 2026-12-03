@@ -5,7 +5,7 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 # The managed restart profile owns a fresh project and report directory.
 if [[ ${1:-} == managed-return-restart || ( ${1:-} == fresh-group && ${2:-} == _managed-return-restart-run ) ]]; then
   [[ "${ENTRYWAY_DOCKER_CONTEXT:-rootless}" == rootless ]] || { echo 'Managed return requires rootless Docker' >&2; exit 2; }
-  unset SANDBOX_CHECKOUT SANDBOX_PROJECT ACCEPTANCE_REPORT_DIR KEEP_FAILED_SANDBOX MANAGED_RETURN_OWNER_MANIFEST DATABASE_URL ENTRYWAY_PROFILE_NODE_COUNT ENTRYWAY_LATE_CUTOVER ENTRYWAY_INCOMING_RESTART NODE_OPTIONS
+  unset SANDBOX_CHECKOUT SANDBOX_PROJECT ACCEPTANCE_REPORT_DIR KEEP_FAILED_SANDBOX MANAGED_RETURN_OWNER_MANIFEST MANAGED_RETURN_ALLOCATION_TOKEN DATABASE_URL ENTRYWAY_PROFILE_NODE_COUNT ENTRYWAY_LATE_CUTOVER ENTRYWAY_INCOMING_RESTART NODE_OPTIONS
 fi
 # This dedicated destructive scenario must not even create an inherited checkout
 # or write to an inherited report directory before allocating its own group.
@@ -15,6 +15,14 @@ fi
 # Internal execution is permitted only through the private controller manifest.
 if [[ ( ${1:-} == _incoming-before-signed-submit-run || ${1:-} == _incoming-after-signed-publication-run || ${1:-} == _incoming-stock-run ) && -z ${INCOMING_OWNER_MANIFEST:-} ]]; then
   echo 'Missing incoming controller ownership' >&2; exit 2
+fi
+# The managed-return internal step and its prepare/up children need the exact
+# launcher-created allocation; there is no direct or inherited entry.
+if [[ ${1:-} == _managed-return-restart-run ]] && [[ -z ${MANAGED_RETURN_OWNER_MANIFEST:-} || -z ${MANAGED_RETURN_ALLOCATION_TOKEN:-} ]]; then
+  echo 'Missing managed-return allocation ownership' >&2; exit 2
+fi
+if [[ -n ${MANAGED_RETURN_OWNER_MANIFEST:-} && ( ${1:-} == prepare || ${1:-} == up || ${1:-} == _managed-return-restart-run ) ]]; then
+  node "$root/tests/support/managed-return-owner-guard.mjs" "$MANAGED_RETURN_OWNER_MANIFEST" "${SANDBOX_PROJECT:-}" "${SANDBOX_CHECKOUT:-}" || exit 75
 fi
 sandbox=${SANDBOX_CHECKOUT:-"$root/tests/.runtime/atmosphereinabox"}
 project=${SANDBOX_PROJECT:-hypercerts-entryway}
@@ -382,6 +390,8 @@ JS
       export ENTRYWAY_INCOMING_RESTART=1 DATABASE_BACKEND=sqlite DEPLOYMENT_MODE=single-node
       unset DATABASE_URL ENTRYWAY_PROFILE_NODE_COUNT
       temp=$(mktemp -d "$root/tests/.runtime/incoming-XXXXXXXXXXXXXXXXXXXXXXXX")
+    elif (( managed_owned )); then
+      temp=$(mktemp -d "$root/tests/.runtime/managed-return-XXXXXXXXXXXXXXXXXXXXXXXX")
     else
       temp=$(mktemp -d "$root/tests/.runtime/hypercerts-entryway-e2e.XXXXXX")
     fi
@@ -400,10 +410,12 @@ JS
       done
       mkdir -p "$ACCEPTANCE_REPORT_DIR"
       export MANAGED_RETURN_OWNER_MANIFEST="$temp/managed-return-owner.json"
+      export MANAGED_RETURN_ALLOCATION_TOKEN
+      MANAGED_RETURN_ALLOCATION_TOKEN=$(node --input-type=module -e 'import {randomBytes} from "node:crypto"; process.stdout.write(randomBytes(32).toString("hex"))')
       node --input-type=module - "$MANAGED_RETURN_OWNER_MANIFEST" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" <<'JS'
 import {writeFileSync} from 'node:fs'
 const [path,project,sandbox]=process.argv.slice(2)
-writeFileSync(path,JSON.stringify({project,sandbox}),{mode:0o600,flag:'wx'})
+writeFileSync(path,JSON.stringify({project,sandbox,token:process.env.MANAGED_RETURN_ALLOCATION_TOKEN}),{mode:0o600,flag:'wx'})
 JS
     fi
     if [[ "$*" == _incoming-before-signed-submit-run || "$*" == _incoming-after-signed-publication-run || "$*" == _incoming-stock-run ]]; then
@@ -450,6 +462,10 @@ import {readFileSync} from 'node:fs'
 const [path,project]=process.argv.slice(2)
 if(JSON.parse(readFileSync(path,'utf8')).project!==project) throw Error('ManagedReturnStateOwnerMismatch')
 JS
+      fi
+      if [[ -f "$SANDBOX_CHECKOUT/compose.yaml" ]]; then
+        node "$root/tests/support/managed-return-compose-guard.mjs" "$DOCKER_CONTEXT" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" "$root" base || return 1
+        MANAGED_RETURN_FAULT_CONFIG=/app/artifacts/validation/fault-config.json node "$root/tests/support/managed-return-compose-guard.mjs" "$DOCKER_CONTEXT" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" "$root" overlay || return 1
       fi
     }
     cleanup() {

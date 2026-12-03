@@ -15,6 +15,13 @@ export async function observeManagedReturnDisconnect(page, issuer, submit) {
       throw new Error("ManagedReturnMissingFailureEvidence");
     return "transport-failure";
   }
-  if (response.status() === 502) return "gateway-502";
+  if (response.status() === 502) {
+    const headers = response.headers();
+    if (
+      headers["x-entryway-test-gateway-error"] === "1" &&
+      !("x-request-id" in headers)
+    )
+      return "gateway-502";
+  }
   throw new Error(`ManagedReturnUnexpectedResponse:${response.status()}`);
 }

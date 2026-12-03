@@ -63,6 +63,31 @@ export function validateManagedReturnCut({
   };
 }
 
+// Synchronous on purpose: every durable fixture is re-read here and published
+// before control returns, so no await can separate validation from the receipt.
+export function publishManagedReturnFinal({
+  did,
+  readCut,
+  readFault,
+  readSends,
+  canonicalCid,
+  publish,
+}) {
+  const cut = readCut();
+  const fault = readFault();
+  const sends = readSends();
+  assert.equal(cut.did, did);
+  assert.equal(cut.operationCid, canonicalCid);
+  assert.equal(cut.sendCount, 1);
+  assert.equal(sends.binding, fault.binding);
+  assert.equal(sends.sendCount, 1);
+  assert.equal(fault.sendCount, 1);
+  assert.equal(fault.operationCid, canonicalCid);
+  assert.equal(fault.lastOperationCid, canonicalCid);
+  assert.equal(fault.responseDrained, true);
+  publish({ sendCount: fault.sendCount, fixtureSendCount: sends.sendCount });
+}
+
 export function validateManagedReturnRestart(before, after) {
   assert.deepEqual(after.operation, before.operation);
   assert.deepEqual(after.transfer, before.transfer);

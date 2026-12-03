@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Operators: run only in the isolated, disposable SQLite transfer-history project.
+# Internal step: only the launcher's private allocation and token may enter.
+[[ -n "${MANAGED_RETURN_OWNER_MANIFEST:-}" && -n "${MANAGED_RETURN_ALLOCATION_TOKEN:-}" && -n "${SANDBOX_CHECKOUT:-}" && -n "${SANDBOX_PROJECT:-}" ]] || { echo 'Missing managed-return allocation ownership' >&2; exit 2; }
 source "$(dirname -- "${BASH_SOURCE[0]}")/operational-common.sh"
 [[ "$DOCKER_CONTEXT" == rootless ]] || { echo 'Managed return requires rootless Docker' >&2; exit 2; }
 [[ "$project" == hypercerts-entryway-group-* && "${ENTRYWAY_TRANSFER_HISTORY:-0}" == 1 ]] || { echo 'Managed return requires a disposable transfer-history project' >&2; exit 2; }
@@ -11,6 +13,13 @@ name="managed-return-$run"
 directory="$artifacts/$name"
 mkdir -m 700 "$directory"
 export MANAGED_RETURN_FAULT_CONFIG="/app/artifacts/$name/fault-config.json"
+# Validate the owned allocation and the rendered base and overlay models
+# immediately before each mutation; a mismatch preserves all state.
+guard_owned() {
+  node "$root/tests/support/managed-return-owner-guard.mjs" "$MANAGED_RETURN_OWNER_MANIFEST" "$project" "$sandbox" || return 1
+  node "$root/tests/support/managed-return-compose-guard.mjs" "$DOCKER_CONTEXT" "$project" "$sandbox" "$root" base || return 1
+  node "$root/tests/support/managed-return-compose-guard.mjs" "$DOCKER_CONTEXT" "$project" "$sandbox" "$root" overlay || return 1
+}
 compose() { timeout --foreground "${OPERATIONAL_COMMAND_TIMEOUT_SECONDS:-240}" docker --context "$DOCKER_CONTEXT" compose --project-name "$project" -f "$sandbox/compose.yaml" -f "$root/tests/atmosphere/stacks/managed-return-restart.yaml" "$@"; }
 browser_name="${project}-managed-return-browser"
 browser_pid=''
@@ -43,6 +52,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 # Recreate this owned service before the browser starts so the same container
 # can be killed and restarted with the lazily armed test-only preload.
+guard_owned || exit 1
 compose up -d --no-deps --force-recreate entryway >/dev/null
 health
 record_candidate managed-return-restart
@@ -72,6 +82,7 @@ wait_file "$directory/plc-return-fault.json"
 # projection while the successful delegate is still held inside this worker.
 compose exec -T entryway node tests/support/managed-return-controller-cli.mjs cut "/app/artifacts/$name" "$run"
 started=$(docker --context "$DOCKER_CONTEXT" inspect --format '{{.State.StartedAt}}' "$primary")
+guard_owned || exit 1
 docker --context "$DOCKER_CONTEXT" kill --signal KILL "$primary" >/dev/null
 [[ "$(docker --context "$DOCKER_CONTEXT" inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$primary")" == 'false 137' ]] || { echo 'Worker was not isolated by SIGKILL' >&2; exit 1; }
 # The overlay sets the lease to 15 seconds. Wait beyond the full bound after
@@ -79,6 +90,7 @@ docker --context "$DOCKER_CONTEXT" kill --signal KILL "$primary" >/dev/null
 sleep 16
 # The accepted response was fully drained before the persisted cut marker;
 # successful canonical read proves the nominated upstream has settled.
+guard_owned || exit 1
 docker --context "$DOCKER_CONTEXT" start "$primary" >/dev/null
 [[ "$(compose ps -q entryway)" == "$primary" ]] || exit 1
 [[ "$(docker --context "$DOCKER_CONTEXT" inspect --format '{{.Image}}' "$primary")" == "$image" ]] || exit 1

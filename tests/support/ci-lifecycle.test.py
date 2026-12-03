@@ -301,6 +301,11 @@ esac
         internal = block(local, "  _managed-return-restart-run)\n", "\n    ;;\n")
         increasing(internal, ["require_state", "managed-return-owner-guard.mjs", "run-managed-return-restart.sh"])
         increasing(run, ["managed-return-owner-guard.mjs", "compose up -d --no-deps --force-recreate entryway", "wait_file \"$directory/ready.json\"", "managed-return-controller-cli.mjs arm", "wait_file \"$directory/plc-return-fault.json\"", "managed-return-controller-cli.mjs cut", "kill --signal KILL", "start \"$primary\"", "managed-return-controller-cli.mjs restart", "wait_file \"$directory/completed.json\"", "managed-return-controller-cli.mjs final"])
+        for mutation in ["compose up -d --no-deps --force-recreate entryway", "kill --signal KILL", 'start "$primary"']:
+            lines = run.splitlines()
+            index = next(i for i, line in enumerate(lines) if mutation in line)
+            self.assertEqual(lines[index - 1], "guard_owned || exit 1", mutation)
+        self.assertIn("managed-return-compose-guard.mjs", block(run, "guard_owned() {\n", "\n}\n"))
         self.assertIn('== "$volume"', run)
         self.assertIn('== "$primary"', run)
         self.assertIn('false 137', run)
@@ -322,6 +327,30 @@ esac
                     calls = self.calls.read_text()
                     self.assertNotIn(" compose ", calls)
                     self.assertNotIn("hypercerts-entryway-foreign", calls)
+
+    def test_managed_return_internal_entry_requires_launcher_allocation(self):
+        source = Path(__file__).resolve().parents[2]
+        shutil.copy(source / "tests/local.sh", self.root / "tests/local.sh")
+        fixture = {"SANDBOX_PROJECT": "hypercerts-entryway-group-foreign", "SANDBOX_CHECKOUT": str(self.root / "tests/.runtime/foreign")}
+        for label, missing in [("neither", []), ("manifest only", ["MANAGED_RETURN_ALLOCATION_TOKEN"])]:
+            with self.subTest(entry="local", condition=label):
+                self.calls.unlink(missing_ok=True)
+                env = {**self.env, **fixture, "MANAGED_RETURN_OWNER_MANIFEST": str(self.root / "missing.json")}
+                for name in missing + ([] if missing else ["MANAGED_RETURN_OWNER_MANIFEST"]):
+                    env.pop(name, None)
+                result = subprocess.run(["bash", str(self.root / "tests/local.sh"), "_managed-return-restart-run"], env=env, capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.calls.exists())
+        with self.subTest(entry="local", condition="forged manifest for prepare"):
+            self.calls.unlink(missing_ok=True)
+            result = subprocess.run(["bash", str(self.root / "tests/local.sh"), "prepare"], env={**self.env, **fixture, "MANAGED_RETURN_OWNER_MANIFEST": str(self.root / "missing.json"), "MANAGED_RETURN_ALLOCATION_TOKEN": "a" * 64}, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(self.calls.exists())
+        with self.subTest(entry="restart script"):
+            self.calls.unlink(missing_ok=True)
+            result = subprocess.run(["bash", str(source / "tests/support/run-managed-return-restart.sh")], env={**self.env, **fixture}, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(self.calls.exists())
 
     def test_both_owned_cutpoints_promote_staged_revision_before_browser(self):
         source = Path(__file__).resolve().parents[2]

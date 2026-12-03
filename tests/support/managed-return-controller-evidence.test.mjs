@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   validateManagedReturnCut,
   validateManagedReturnRestart,
+  publishManagedReturnFinal,
 } from "./managed-return-controller-evidence.mjs";
 
 function fixture() {
@@ -114,4 +115,70 @@ test("restart refuses replaced operations, attempts, placement and transfer", ()
         ...change,
       }),
     );
+});
+
+test("a counted resend during canonical lookup prevents the final receipt", async () => {
+  const { fault } = fixture();
+  let sends = { binding: fault.binding, sendCount: 1 };
+  const cut = {
+    did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+    operationCid: "cid",
+    sendCount: 1,
+  };
+  let resolveCanonical;
+  const canonical = new Promise((resolve) => {
+    resolveCanonical = resolve;
+  });
+  let published = false;
+  const final = (async () => {
+    const canonicalCid = await canonical;
+    publishManagedReturnFinal({
+      did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+      readCut: () => cut,
+      readFault: () => fault,
+      readSends: () => sends,
+      canonicalCid,
+      publish: () => {
+        published = true;
+      },
+    });
+  })();
+  sends = { ...sends, sendCount: 2 };
+  resolveCanonical("cid");
+  await assert.rejects(final);
+  assert.equal(published, false);
+});
+
+test("final receipt is published only for matching durable counter and cut marker", () => {
+  const { fault } = fixture();
+  const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+  const final = (cut) => {
+    const published = [];
+    const run = () =>
+      publishManagedReturnFinal({
+        did,
+        readCut: () => cut,
+        readFault: () => fault,
+        readSends: () => ({ binding: fault.binding, sendCount: 1 }),
+        canonicalCid: "cid",
+        publish: (counts) => published.push(counts),
+      });
+    return { published, run };
+  };
+  const accepted = final({ did, operationCid: "cid", sendCount: 1 });
+  accepted.run();
+  assert.deepEqual(accepted.published, [{ sendCount: 1, fixtureSendCount: 1 }]);
+  for (const cut of [
+    { did, operationCid: "other", sendCount: 1 },
+    {
+      did: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+      operationCid: "cid",
+      sendCount: 1,
+    },
+    { did, operationCid: "cid", sendCount: 2 },
+  ]) {
+    const rejected = final(cut);
+    assert.throws(rejected.run);
+    assert.deepEqual(rejected.published, []);
+  }
 });

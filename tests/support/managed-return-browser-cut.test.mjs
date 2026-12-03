@@ -22,7 +22,12 @@ for (const mode of ["failure", "gateway"]) {
         url: () => "https://entryway.example/account/migration-confirm",
         method: () => "POST",
         response: async () =>
-          mode === "failure" ? null : { status: () => 502 },
+          mode === "failure"
+            ? null
+            : {
+                status: () => 502,
+                headers: () => ({ "x-entryway-test-gateway-error": "1" }),
+              },
         failure: () =>
           mode === "failure" ? { errorText: "connection closed" } : null,
       };
@@ -64,7 +69,10 @@ test("cut observer ignores foreign origins and unrelated methods", async () => {
   const request = {
     url: () => "https://entryway.example/account/migration-confirm",
     method: () => "POST",
-    response: async () => ({ status: () => 502 }),
+    response: async () => ({
+      status: () => 502,
+      headers: () => ({ "x-entryway-test-gateway-error": "1" }),
+    }),
   };
   const page = {
     waitForRequest: async (predicate) => {
@@ -87,4 +95,24 @@ test("cut observer ignores foreign origins and unrelated methods", async () => {
     ),
     "gateway-502",
   );
+});
+
+test("same-origin upstream 502 is not a gateway failure", async () => {
+  for (const headers of [
+    { "x-request-id": "app-request" },
+    { "x-request-id": "app-request", "x-entryway-test-gateway-error": "1" },
+    {},
+  ]) {
+    const request = {
+      response: async () => ({ status: () => 502, headers: () => headers }),
+    };
+    await assert.rejects(
+      observeManagedReturnDisconnect(
+        { waitForRequest: async () => request },
+        "https://entryway.example",
+        async () => {},
+      ),
+      { message: "ManagedReturnUnexpectedResponse:502" },
+    );
+  }
 });
