@@ -503,7 +503,12 @@ external cutover does not establish departure.
 
 Old source password login, refresh and session metadata for a departed DID answer
 as an inactive informational session: HTTP 200, `active: false`, status
-`deactivated`. A session receipt is not a write credential. Every
+`deactivated`. This informational rule applies to applicable metadata and session
+reads involving old browser sessions, OTPs, app passwords, legacy access and
+refresh credentials, and OAuth DPoP access and refresh credentials. It does not
+assert that every endpoint accepts every credential type. Neither OTP nor a
+credential exchange grants authority, and a session receipt is not a write
+credential. Every
 authority-bearing operation refuses, including writes, activation, signing,
 app-password issuance and OTP reclaim; a former signer must not authorize PLC
 updates with removed keys, and a recorded mismatch is a gap, not an accepted
@@ -523,10 +528,14 @@ confers ownership. The departed DID is excluded from active sign-in and chooser
 selection, and a link kept for audit is non-authorizing. Other DIDs of the same
 user, their verified emails and their sessions are untouched.
 
-Old credentials can never reactivate a retained source: retained repositories and
-blobs stay inactive with no source writes, and matching DID is a lookup only. A
-return runs through the supported return operations with fresh verified owner,
-source and PLC authority, never through legacy reactivation.
+Retain a DID-keyed, inactive historical placement, never advertised as an active
+host. Preserve signed history: releasing a signature is not observation of
+canonical publication. Old credentials can never reactivate a retained source:
+retained repositories and blobs stay inactive with no source writes, and matching
+DID is a lookup only. Active, provisioning or uncertain states remain blocking.
+A return runs through the supported return operations with fresh verified owner,
+source and PLC authority, never through legacy reactivation; reuse a qualifying
+inactive retained actor rather than clone it.
 
 Retained source account, repository, blobs and backups are kept by default. Only
 an operator-authorized procedure erases retained data, with explicit authority for
