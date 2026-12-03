@@ -135,6 +135,12 @@ export function assertSummary(summary, expectations) {
   );
 }
 
+/** The newest revision is "next", the one before it "serving", the rest "earlier". */
+function stageRole(index, last) {
+  if (index === last) return "next";
+  return index === last - 1 ? "serving" : "earlier";
+}
+
 /**
  * What the stored inbound verifier must answer for the previous and the
  * current callback token on every revision of an inbound rotation, by stage.
@@ -193,9 +199,7 @@ export function inboundExpectation(stage, revisions) {
     ["previous", "current"].flatMap((token) =>
       revisions.map((revision, index) => [
         `${token}Rev${revision}`,
-        table[token][
-          index === last ? "next" : index === last - 1 ? "serving" : "earlier"
-        ],
+        table[token][stageRole(index, last)],
       ]),
     ),
   );
@@ -378,7 +382,7 @@ async function execute(cli, [command, ...rest]) {
     }
     case "revoke-callback": {
       const [hostId, revision] = rest;
-      assert.match(revision, /^[1-9][0-9]*$/, "InvalidRevision");
+      assert.match(revision, /^[1-9]\d*$/, "InvalidRevision");
       const result = await cli.run("revoke-callback", {
         host: hostId,
         revision: Number(revision),

@@ -124,11 +124,7 @@ try {
       let lifecycleVersion;
       for (;;) {
         const detail = await run("show", { host: host.id });
-        if (
-          detail.health &&
-          detail.health.state === "healthy" &&
-          detail.health.fresh
-        ) {
+        if (detail.health?.state === "healthy" && detail.health.fresh) {
           lifecycleVersion = detail.host.lifecycleVersion;
           break;
         }

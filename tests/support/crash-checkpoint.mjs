@@ -7,10 +7,10 @@ const mode = process.env.CRASH_PROBE_MODE;
 assert.match(run ?? "", /^[a-z0-9-]+$/);
 assert.ok(["before-pds", "after-pds"].includes(mode));
 let armed = true;
-const parse = (body) =>
-  typeof body === "string"
-    ? JSON.parse(body.startsWith("{") ? body : "{}")
-    : {};
+const parse = (body) => {
+  if (typeof body !== "string") return {};
+  return JSON.parse(body.startsWith("{") ? body : "{}");
+};
 const checkpoint = async (body) => {
   armed = false;
   writeFileSync(

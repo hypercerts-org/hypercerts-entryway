@@ -101,14 +101,11 @@ export async function fixture(
   // Tests may supply a stub placement; otherwise the fixture seeds a real
   // registry host and composes the product over it through the controlled
   // registry transport above.
+  const seedOptions = registryVerifier ? [{ verifier: registryVerifier }] : [];
   const seeded =
     placement || placementFactory
       ? undefined
-      : await seedRegistry(
-          db,
-          [host],
-          ...(registryVerifier ? [{ verifier: registryVerifier }] : []),
-        );
+      : await seedRegistry(db, [host], ...seedOptions);
   let accounts;
   const boot = async () => {
     accounts = await createAccounts({
