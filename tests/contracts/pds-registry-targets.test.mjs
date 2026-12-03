@@ -162,3 +162,118 @@ test("a staged root-URL host passes with its origin as the protected resource", 
     requested.some((path) => path.endsWith("oauth-protected-resource")),
   );
 });
+
+test("the stock check reports the first failure and stops before the admin read", async (t) => {
+  const { checkPdsOutbound } =
+    await import("../../dist/src/pds/registry-check.mjs");
+  const issuer = "https://issuer.example";
+  const good = {
+    describe: { did: "did:web:pds.example" },
+    metadata: {
+      resource: "https://pds.example",
+      authorization_servers: [issuer],
+    },
+    admin: { infos: [] },
+  };
+  let served = good;
+  const requested = [];
+  t.mock.method(https, "request", (url, _options, onResponse) => {
+    const request = new EventEmitter();
+    request.destroy = () => {};
+    request.end = () => {
+      const { hostname, pathname } = new URL(url);
+      requested.push(`${hostname}${pathname}`);
+      const kind = pathname.endsWith("describeServer")
+        ? "describe"
+        : pathname.endsWith("oauth-protected-resource")
+          ? "metadata"
+          : "admin";
+      const reply = served[kind];
+      const response = new EventEmitter();
+      response.statusCode = reply.status ?? 200;
+      response.destroy = () => {};
+      onResponse(response);
+      response.emit("data", Buffer.from(reply.raw ?? JSON.stringify(reply)));
+      response.emit("end");
+    };
+    return request;
+  });
+  const verifier = {
+    targets: new Map([
+      ["https://pds.example", ["192.0.2.1"]],
+      ["https://internal.example", ["192.0.2.2"]],
+    ]),
+    ca: Buffer.alloc(0),
+  };
+  const revision = {
+    publicUrl: "https://pds.example",
+    internalUrl: "https://internal.example",
+    serviceDid: "did:web:pds.example",
+    stagedIncomingMigration: false,
+  };
+  const run = async (override) => {
+    served = { ...good, ...override };
+    requested.length = 0;
+    return checkPdsOutbound(revision, issuer, "secret", verifier);
+  };
+  const ok = await run({});
+  assert.deepEqual(ok, {
+    publicDidOk: true,
+    internalDidOk: true,
+    publicMetadataOk: true,
+    internalMetadataOk: true,
+    adminAttempted: true,
+    adminOk: true,
+    reason: "ok",
+  });
+  assert.deepEqual(requested, [
+    "pds.example/xrpc/com.atproto.server.describeServer",
+    "pds.example/.well-known/oauth-protected-resource",
+    "internal.example/xrpc/com.atproto.server.describeServer",
+    "internal.example/.well-known/oauth-protected-resource",
+    "internal.example/xrpc/com.atproto.admin.getAccountInfos",
+  ]);
+  const wrongDid = { did: "did:web:other.example" };
+  const wrongResource = { ...good.metadata, resource: "https://other.example" };
+  const cases = [
+    [{ describe: wrongDid }, "did-mismatch", false],
+    [{ describe: { raw: "null" } }, "did-mismatch", false],
+    [{ describe: { status: 500 } }, "unexpected-status", false],
+    [{ metadata: wrongResource }, "metadata-mismatch", false],
+    [
+      {
+        metadata: {
+          ...good.metadata,
+          authorization_servers: [issuer, issuer],
+        },
+      },
+      "metadata-mismatch",
+      false,
+    ],
+    [
+      {
+        metadata: { ...good.metadata, authorization_servers: [`${issuer}x`] },
+      },
+      "metadata-mismatch",
+      false,
+    ],
+    [{ metadata: { raw: "null" } }, "metadata-mismatch", false],
+    [{ metadata: { status: 404 } }, "unexpected-status", false],
+    [{ describe: wrongDid, metadata: wrongResource }, "did-mismatch", false],
+    [{ admin: { status: 401 } }, "admin-rejected", true],
+    [{ admin: { status: 403 } }, "admin-rejected", true],
+    [{ admin: { status: 500 } }, "unexpected-status", true],
+    [{ admin: { raw: "{}" } }, "invalid-response", true],
+    [{ admin: { raw: "null" } }, "invalid-response", true],
+  ];
+  for (const [override, reason, adminAttempted] of cases) {
+    const result = await run(override);
+    assert.equal(result.reason, reason, JSON.stringify(override));
+    assert.equal(result.adminAttempted, adminAttempted);
+    assert.equal(result.adminOk, false);
+    assert.equal(
+      requested.some((entry) => entry.endsWith("getAccountInfos")),
+      adminAttempted,
+    );
+  }
+});
