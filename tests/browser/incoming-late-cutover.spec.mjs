@@ -1,8 +1,15 @@
 import { test, expect } from "@playwright/test";
 import { Secp256k1Keypair } from "@atproto/crypto";
+import { cidForCbor } from "@atproto/common";
 import { readCarWithRoot } from "@atproto/repo";
-import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import {
+  assertStagedCutoverAdded,
+  readStagedArrivalProjection,
+} from "../support/incoming-staged-projection.mjs";
+import { access as fileAccess, readFile, writeFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   call,
   createSourceAccount,
@@ -11,6 +18,7 @@ import {
   json,
 } from "../support/helpers/incoming-journey.mjs";
 import {
+  arrivalStates,
   arrivalSummary,
   changeSourceHandle,
   creationMethod,
@@ -28,6 +36,12 @@ import {
   wellKnownDid,
 } from "../support/helpers/incoming-failures.mjs";
 import { expectSourceCutover } from "../support/helpers/incoming-post-move.mjs";
+import { submitWithoutClientResponse } from "../support/helpers/incoming-lost-response.mjs";
+
+const afterPublished = process.env.INCOMING_AFTER_SIGNED_PUBLICATION === "1";
+const cutoverCase = afterPublished
+  ? "staged signed publication survives a lost client response and restart"
+  : "a public incoming migration keeps the source DID until the staged repository is ready";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 
 async function sandbox() {
@@ -45,10 +59,12 @@ async function xrpc(origin, method, options) {
   return response;
 }
 
-test("a public incoming migration keeps the source DID until the staged repository is ready", async ({
-  page,
-}) => {
+test(cutoverCase, async ({ page }) => {
   const direct = test.info().project.metadata.submitAt === "destination";
+  test.skip(
+    afterPublished && direct,
+    "The lost response is at Entryway's signed handoff endpoint",
+  );
   const { access, config } = await sandbox();
   const unique = randomUUID().replaceAll("-", "").slice(0, 14);
   const sourceEmail = `source-${unique}@example.com`;
@@ -109,7 +125,9 @@ test("a public incoming migration keeps the source DID until the staged reposito
 
   const sourceHead = async () =>
     json(
-      await xrpc(access.sourceUrl, "sync.getLatestCommit", { params: { did } }),
+      await xrpc(access.sourceUrl, "sync.getLatestCommit", {
+        params: { did },
+      }),
     );
   async function transfer(since) {
     const exported = await xrpc(access.sourceUrl, "sync.getRepo", {
@@ -246,23 +264,223 @@ test("a public incoming migration keeps the source DID until the staged reposito
   expect(operation.prev).toBe(predecessor);
   expect(await plcAudit(access, did)).toEqual(historyBeforeMove);
   expect((await sourceHead()).cid).toBe(last.cid);
+  const signedCid = String(await cidForCbor(operation));
+  const projection = () => {
+    const db = new DatabaseSync(
+      process.env.TEST_ACCOUNT_DATABASE_PATH ??
+        "/entryway-data/account-authority.sqlite",
+      { readOnly: true },
+    );
+    try {
+      return readStagedArrivalProjection(db, prepared.operationId, did);
+    } finally {
+      db.close();
+    }
+  };
+  const digest = (value) =>
+    createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const checkTuple = (saved) => {
+    expect(saved.tuple).toMatchObject({
+      operationId: prepared.operationId,
+      did,
+      claim: {
+        did,
+        operationId: prepared.operationId,
+        transferKind: "incoming",
+      },
+      staged: true,
+      sourcePlcHead: predecessor,
+      repositoryKeyDigest: digest(recommended.verificationMethods.atproto),
+      approvedRotationKeysDigest: digest(rotationKeys),
+    });
+    expect(saved.tuple.plcEndpoint ?? saved.tuple.endpoint).toBe(endpoint);
+    expect(saved.pending.active).toBe(1);
+    expect(saved.pending.boundAt).not.toBeNull();
+  };
+  let beforeCut;
+  if (process.env.INCOMING_BEFORE_SIGNED_SUBMIT === "1") {
+    expect(afterPublished).toBe(false);
+    expect(direct).toBe(false);
+    const beforeRestart = await arrivalSummary(
+      page,
+      config,
+      prepared.operationId,
+    );
+    const sourceBeforeRestart = await plcData(access, did);
+    beforeCut = projection();
+    checkTuple(beforeCut);
+    expect(beforeCut.signedCid).toBeNull();
+    expect(
+      beforeCut.attempts.filter(
+        (attempt) => attempt.step === "incoming-cutover",
+      ),
+    ).toHaveLength(0);
+    await writeFile("/run/incoming-barrier/ready", "ready\n");
+    let released = false;
+    for (let attempt = 0; attempt < 300; attempt++) {
+      try {
+        await fileAccess("/run/incoming-barrier/release");
+        released = true;
+        break;
+      } catch {
+        await delay(1000);
+      }
+    }
+    expect(released, "Entryway restart barrier released").toBe(true);
+    expect(await arrivalSummary(page, config, prepared.operationId)).toEqual(
+      beforeRestart,
+    );
+    expect(projection()).toEqual(beforeCut);
+    expect(await status()).toMatchObject({
+      activated: false,
+      repoCommit: last.cid,
+    });
+    expect(await plcAudit(access, did)).toEqual(historyBeforeMove);
+    expect(await plcData(access, did)).toEqual(sourceBeforeRestart);
+    expect(sourceBeforeRestart.services.atproto_pds.endpoint).toBe(
+      access.sourceUrl,
+    );
+    expect((await sourceHead()).cid).toBe(last.cid);
+    expect(operation.prev).toBe(predecessor);
+    expect(String(await cidForCbor(operation))).toBe(signedCid);
+    expect(
+      await page
+        .getByText("Approved rotation keys, in priority order", {
+          exact: true,
+        })
+        .locator("+ ol li code")
+        .allTextContents(),
+    ).toEqual(rotationKeys);
+  }
   if (direct) {
     await xrpc(endpoint, "identity.submitPlcOperation", {
       token,
       body: { operation },
     });
+  } else if (afterPublished) {
+    const lost = await submitWithoutClientResponse(config, {
+      jwt: await serviceAuth(access, config, source, handoffMethod),
+      code: prepared.arrivalCode,
+      body: { operation },
+    });
+    expect(lost.upstreamStatus, "Entryway completed the public handoff").toBe(
+      200,
+    );
+    expect(lost.clientFailed, "migration client received no success").toBe(
+      true,
+    );
+    const publishedAudit = await plcAudit(access, did);
+    expect(publishedAudit.slice(0, -1)).toEqual(historyBeforeMove);
+    expect(publishedAudit.at(-1)).toMatchObject({
+      cid: signedCid,
+      operation,
+    });
+    const publishedData = await plcData(access, did);
+    expect(publishedData.services.atproto_pds.endpoint).toBe(endpoint);
+    expect(publishedData.rotationKeys).toEqual(rotationKeys);
+    const saved = await arrivalSummary(page, config, prepared.operationId);
+    expect(saved.did).toBe(did);
+    expect(saved.state).toBe(arrivalStates.pausedPending);
+    await expect(
+      page.getByText("Entryway checks for missing referenced blobs.", {
+        exact: false,
+      }),
+    ).toBeVisible();
+    expect(
+      await page
+        .getByText("Approved rotation keys, in priority order", {
+          exact: true,
+        })
+        .locator("+ ol li code")
+        .allTextContents(),
+    ).toEqual(rotationKeys);
+    expect(await status()).toMatchObject({
+      activated: false,
+      repoCommit: last.cid,
+    });
+    const publishedProjection = projection();
+    checkTuple(publishedProjection);
+    expect(publishedProjection.signedCid).toBe(signedCid);
+    const cutovers = publishedProjection.attempts.filter(
+      (attempt) => attempt.step === "incoming-cutover",
+    );
+    expect(cutovers).toHaveLength(1);
+    expect(cutovers[0]).toMatchObject({
+      method: handoffMethod,
+      state: "acknowledged",
+      target: config.plcUrl,
+    });
+    await writeFile("/run/incoming-after-publication/ready", "ready\n");
+    let released = false;
+    for (let attempt = 0; attempt < 300; attempt++) {
+      try {
+        await fileAccess("/run/incoming-after-publication/release");
+        released = true;
+        break;
+      } catch {
+        await delay(1000);
+      }
+    }
+    expect(released, "after-publication restart barrier released").toBe(true);
+    expect(await arrivalSummary(page, config, prepared.operationId)).toEqual(
+      saved,
+    );
+    expect(projection()).toEqual(publishedProjection);
+    await expect(
+      page.getByText("Entryway checks for missing referenced blobs.", {
+        exact: false,
+      }),
+    ).toBeVisible();
+    expect(
+      await page
+        .getByText("Approved rotation keys, in priority order", {
+          exact: true,
+        })
+        .locator("+ ol li code")
+        .allTextContents(),
+    ).toEqual(rotationKeys);
+    expect(await plcAudit(access, did)).toEqual(publishedAudit);
+    expect(await plcData(access, did)).toEqual(publishedData);
+    expect(await status()).toMatchObject({
+      activated: false,
+      repoCommit: last.cid,
+    });
+    const afterRestartCredentials = json(
+      await xrpc(endpoint, "identity.getRecommendedDidCredentials", {
+        token,
+      }),
+    );
+    expect(afterRestartCredentials.services.atproto_pds.endpoint).toBe(
+      endpoint,
+    );
+    const retried = await admitted(handoffMethod, { operation });
+    expect(retried.status, retried.error ?? "retry submitPlcOperation").toBe(
+      200,
+    );
+    expect(await plcAudit(access, did)).toEqual(publishedAudit);
+    expect(projection()).toEqual(publishedProjection);
   } else {
     const submitted = await admitted(handoffMethod, { operation });
     expect(submitted.status, submitted.error ?? "submitPlcOperation").toBe(200);
+    if (beforeCut) {
+      const afterCut = projection();
+      assertStagedCutoverAdded(beforeCut, afterCut, signedCid);
+      expect(afterCut.attempts.at(-1).target).toBe(config.plcUrl);
+    }
   }
   const audit = await plcAudit(access, did);
   expect(audit.slice(0, -1)).toEqual(historyBeforeMove);
   expect(audit.at(-1).operation).toEqual(operation);
+  expect(audit.at(-1).cid).toBe(signedCid);
   const moved = await plcData(access, did);
   expect(moved.rotationKeys).toEqual(rotationKeys);
   expect(moved.verificationMethods.atproto).toBe(
     recommended.verificationMethods.atproto,
   );
+  expect(await status()).toMatchObject({
+    activated: false,
+    repoCommit: last.cid,
+  });
   await xrpc(endpoint, "server.activateAccount", { token });
   // Retry the same request as if the first success response had been lost.
   await xrpc(endpoint, "server.activateAccount", { token });
@@ -282,7 +500,10 @@ test("a public incoming migration keeps the source DID until the staged reposito
       body: {
         repo: did,
         collection: record.$type,
-        record: { ...record, text: "Written after sign-in at the destination" },
+        record: {
+          ...record,
+          text: "Written after sign-in at the destination",
+        },
       },
     }),
   );
@@ -304,7 +525,9 @@ test("a public incoming migration keeps the source DID until the staged reposito
 });
 
 test("ordinary signup on the staged-capable PDS", async ({ page }) => {
-  test.skip(test.info().project.metadata.submitAt !== "entryway");
+  test.skip(
+    afterPublished || test.info().project.metadata.submitAt !== "entryway",
+  );
   const { access, config } = await sandbox();
   const label = `u${randomUUID().slice(0, 8)}`;
   const ordinary = await signUpOrdinary(page, {

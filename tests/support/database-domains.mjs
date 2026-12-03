@@ -30,6 +30,7 @@ export const databaseDomains = {
     "xrpc-security",
   ],
   migration: [
+    "active-did-transfer",
     "repository-verification",
     "migration",
     "migration-payload",
@@ -53,6 +54,7 @@ export const databaseDomains = {
     "pds-registry-targets",
   ],
   routes: [
+    "log-redaction",
     "src/features/email-login/routes.test.mjs",
     "src/features/account-settings/operation-recovery-routes.test.mjs",
   ],

@@ -522,7 +522,10 @@ test("authorized migration can share an email with an unbound DID and roll back 
       ownership: storage.ports.ownership,
       placement: storage.ports.placement,
       transact: (operation) => db.transact(operation),
-      workflows: { getByDid: async () => null },
+      workflows: {
+        getActiveByDid: async () => null,
+        getById: async () => null,
+      },
       start: {
         createReservedWorkflow: async ({ reservation }) =>
           storage.raw.reserveExternalMigration(reservation),
@@ -1029,7 +1032,7 @@ test("failed workflow insert rolls back identity reservation and permits retry",
   const db = await openRegistryDatabase(path);
   try {
     const accounts = await registryStorage(db);
-    const start = createMigrationStartTransactor(db, accounts);
+    const start = createMigrationStartTransactor(db, accounts.raw);
     const now = Date.now();
     await verifiedUser(db, "atomic-owner", alice.email);
     await browserSession(
@@ -1073,16 +1076,46 @@ test("failed workflow insert rolls back identity reservation and permits retry",
       createdAt: timestamp,
       updatedAt: timestamp,
     };
+    const ownership = accounts.ports.ownership;
+    const startOwned = () =>
+      ownership.run(
+        reservation.did,
+        {
+          kind: "external-migration",
+          request: {
+            workflowId: workflow.id,
+            targetPdsUrl: workflow.targetPdsUrl,
+          },
+        },
+        () =>
+          db.transact(async () => {
+            const placed = await accounts.ports.placement.reserve(
+              ownership.currentClaim,
+              "external-migration",
+              ownership.currentClaim.requestDigest,
+              ["external-target-key"],
+              reservation.targetPdsId,
+            );
+            await start.createReservedWorkflow({
+              reservation: {
+                ...reservation,
+                targetPdsRevision: placed.revision,
+              },
+              workflow: { ...workflow, targetPdsRevision: placed.revision },
+              owner: ownership.currentClaim,
+            });
+            await ownership.checkpoint(workflow.phase, {
+              workflowId: workflow.id,
+            });
+          }),
+      );
     await failureTrigger(
       db,
       "reject_journal",
       "migration_workflow",
       "synthetic journal failure",
     );
-    await assert.rejects(
-      start.createReservedWorkflow({ reservation, workflow }),
-      hasFailure("synthetic journal failure"),
-    );
+    await assert.rejects(startOwned(), hasFailure("synthetic journal failure"));
     assert.equal(
       (
         await query(
@@ -1108,7 +1141,7 @@ test("failed workflow insert rolls back identity reservation and permits retry",
     assert.equal(await accounts.getEmailClaim(alice.email), null);
     assert.equal(await accounts.getHandleClaim(alice.handle), null);
     await removeFailureTrigger(db, "reject_journal", "migration_workflow");
-    await start.createReservedWorkflow({ reservation, workflow });
+    await startOwned();
     assert.equal(
       (
         await query(

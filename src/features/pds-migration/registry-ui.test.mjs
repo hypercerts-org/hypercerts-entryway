@@ -178,3 +178,52 @@ test("a completed move can be replayed", async () => {
   await actions["migration-confirm"](input);
   assert.equal(calls, 1);
 });
+
+test("migration challenges bind distinct server-side operation IDs", async () => {
+  const data = [];
+  const proof = createMigrationProof({
+    accounts: { placement: { choices: async () => [{ id: "target" }] } },
+    proofs: {
+      principal: async () => ({
+        did: "did:plc:test",
+        pdsId: "source",
+        email: "x",
+      }),
+      issue: async (_purpose, _row, _email, binding) => {
+        data.push(binding);
+        return {};
+      },
+      consume: async () => ({ data: data[0] }),
+    },
+  });
+  await proof.requestMigrationProof({}, { pdsId: "target" });
+  await proof.requestMigrationProof({}, { pdsId: "target" });
+  assert.notEqual(data[0].operationId, data[1].operationId);
+  assert.equal(
+    (await proof.confirmMigrationProof({}, { pdsId: "target", token: "proof" }))
+      .operationId,
+    data[0].operationId,
+  );
+});
+
+test("refused migration is not described as completed", () => {
+  const panel = renderMigrationPanel({
+    servers: [],
+    pdsId: "source",
+    csrf: "x",
+    did: "did:plc:test",
+    recoveryRequired: false,
+    registry: true,
+    migrationState: {
+      id: "refused-id",
+      targetPdsId: "target",
+      phase: "refused",
+      updatedAt: new Date(),
+    },
+  }).body;
+  assert.match(panel, /migration to target\s+was refused/);
+  assert.doesNotMatch(
+    panel,
+    /migration completed|Resume data server migration/,
+  );
+});

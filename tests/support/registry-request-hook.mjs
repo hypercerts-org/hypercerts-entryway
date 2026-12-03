@@ -6,7 +6,7 @@ import https from "node:https";
 
 /**
  * Intercept registry transport requests whose path is `/xrpc/<method>`.
- * The request is sent only after `decide({ url, headers, body })` resolves:
+ * The request is sent only after `decide({ url, method, headers, body })` resolves:
  * - `{ hold: true }` never sends it (the process is about to be killed);
  * - `{ headers }` sends it with replaced headers;
  * - `{ onResponse(response, deliver, fail) }` receives the real response and
@@ -40,7 +40,12 @@ export function interceptRegistryXrpc(method, decide) {
             if (event === "error") listener(error);
         };
         Promise.resolve(
-          decide({ url: target.href, headers: options.headers, body }),
+          decide({
+            url: target.href,
+            method: options.method ?? "GET",
+            headers: options.headers,
+            body,
+          }),
         )
           .then((decision) => {
             if (decision?.hold) return;

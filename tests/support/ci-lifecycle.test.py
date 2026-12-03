@@ -39,7 +39,7 @@ def check_enrollment_ordering(local, workflow, profile_runner):
     if up.count("registry-enroll") != 1 or up.find("compose build") > up.find("registry-enroll"):
         raise AssertionError("registry-enroll must follow the build, once")
     group = block(local, "\n  fresh-group)\n", "\n    ;;\n")
-    prepare, enter, step = ('"$root/tests/local.sh" prepare', '"$root/tests/local.sh" up', 'echo "== $step"')
+    prepare, enter, step = ('"$run_root/tests/local.sh" prepare', '"$run_root/tests/local.sh" up', 'echo "== $step"')
     if group.count(prepare) != 1 or group.count(enter) != 1:
         raise AssertionError("fresh-group must prepare and enter once")
     increasing(group, [prepare, enter, step])
@@ -94,7 +94,8 @@ esac
         docker.chmod(0o755)
         self.manifest = self.root / "reports/ownership.json"
         self.calls = self.root / "calls"
-        self.env = {**os.environ, "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}",
+        ambient = {k: v for k, v in os.environ.items() if not re.match(r"(DOCKER_|COMPOSE_|ENTRYWAY_DOCKER_)", k)}
+        self.env = {**ambient, "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}",
                     "ENTRYWAY_DOCKER_CONTEXT": "rootless", "CALLS": str(self.calls)}
         self.checkout = self.root / "tests/.runtime/parent"
         self.assertEqual(self.ownership("init").returncode, 0)
@@ -278,6 +279,120 @@ esac
         positions = [steps.index(step) for step in order]
         self.assertEqual(positions, sorted(positions))
 
+    def test_transfer_history_enrolls_and_enables_all_fixture_hosts(self):
+        source = Path(__file__).resolve().parents[2]
+        configure = (source / "tests/support/configure.mjs").read_text()
+        enroll = (source / "tests/support/enroll-registry.mjs").read_text()
+        local = (source / "tests/local.sh").read_text()
+        self.assertIn('["pds1", "pds2", ...(historyMode ? ["pds-history-c"] : [])]', configure)
+        self.assertIn('const config = await readSandboxConfig();', enroll)
+        self.assertIn('for (const [index, host] of hosts.entries())', enroll)
+        self.assertIn('for (const host of hosts)', enroll)
+        self.assertIn('assert.equal(row.lifecycle, "enabled"', enroll)
+        transfer = block(local, "  transfer-history)\n", "\n    ;;\n")
+        self.assertIn("export ENTRYWAY_TRANSFER_HISTORY=1", transfer)
+
+    def test_managed_return_profile_is_owned_and_restart_is_ordered(self):
+        source = Path(__file__).resolve().parents[2]
+        local = (source / "tests/local.sh").read_text()
+        run = (source / "tests/support/run-managed-return-restart.sh").read_text()
+        public = block(local, "  managed-return-restart)\n", "\n    ;;\n")
+        self.assertIn("ENTRYWAY_TRANSFER_HISTORY=1 DATABASE_BACKEND=sqlite DEPLOYMENT_MODE=single-node", public)
+        self.assertIn("fresh-group _managed-return-restart-run", public)
+        internal = block(local, "  _managed-return-restart-run)\n", "\n    ;;\n")
+        increasing(internal, ["require_state", "managed-return-owner-guard.mjs", "run-managed-return-restart.sh"])
+        increasing(run, ["managed-return-owner-guard.mjs", "compose up -d --no-deps --force-recreate entryway", "wait_file \"$directory/ready.json\"", "managed-return-controller-cli.mjs arm", "wait_file \"$directory/plc-return-fault.json\"", "managed-return-controller-cli.mjs cut", "kill --signal KILL", "start \"$primary\"", "managed-return-controller-cli.mjs restart", "wait_file \"$directory/completed.json\"", "managed-return-controller-cli.mjs final"])
+        for mutation in ["compose up -d --no-deps --force-recreate entryway", "kill --signal KILL", 'start "$primary"']:
+            lines = run.splitlines()
+            index = next(i for i, line in enumerate(lines) if mutation in line)
+            self.assertEqual(lines[index - 1], "guard_owned || exit 1", mutation)
+        self.assertIn("managed-return-compose-guard.mjs", block(run, "guard_owned() {\n", "\n}\n"))
+        self.assertIn('== "$volume"', run)
+        self.assertIn('== "$primary"', run)
+        self.assertIn('false 137', run)
+
+    def test_managed_return_rejects_wrong_context_and_occupied_projects_before_mutation(self):
+        source = Path(__file__).resolve().parents[2]
+        shutil.copy(source / "tests/local.sh", self.root / "tests/local.sh")
+        for command in [["managed-return-restart"], ["fresh-group", "_managed-return-restart-run"]]:
+            with self.subTest(command=command, condition="wrong-context"):
+                self.calls.unlink(missing_ok=True)
+                result = subprocess.run(["bash", str(self.root / "tests/local.sh"), *command], env={**self.env, "ENTRYWAY_DOCKER_CONTEXT": "default"}, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.calls.exists())
+            for resource in ["container", "volume", "network", "image"]:
+                with self.subTest(command=command, resource=resource):
+                    self.calls.unlink(missing_ok=True)
+                    result = subprocess.run(["bash", str(self.root / "tests/local.sh"), *command], env={**self.env, "SANDBOX_PROJECT": "hypercerts-entryway-foreign", "LEAK_RESOURCE": resource}, capture_output=True, text=True, timeout=30)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    calls = self.calls.read_text()
+                    self.assertNotIn(" compose ", calls)
+                    self.assertNotIn("hypercerts-entryway-foreign", calls)
+
+    def test_managed_return_internal_entry_requires_launcher_allocation(self):
+        source = Path(__file__).resolve().parents[2]
+        shutil.copy(source / "tests/local.sh", self.root / "tests/local.sh")
+        fixture = {"SANDBOX_PROJECT": "hypercerts-entryway-group-foreign", "SANDBOX_CHECKOUT": str(self.root / "tests/.runtime/foreign")}
+        for label, missing in [("neither", []), ("manifest only", ["MANAGED_RETURN_ALLOCATION_TOKEN"])]:
+            with self.subTest(entry="local", condition=label):
+                self.calls.unlink(missing_ok=True)
+                env = {**self.env, **fixture, "MANAGED_RETURN_OWNER_MANIFEST": str(self.root / "missing.json")}
+                for name in missing + ([] if missing else ["MANAGED_RETURN_OWNER_MANIFEST"]):
+                    env.pop(name, None)
+                result = subprocess.run(["bash", str(self.root / "tests/local.sh"), "_managed-return-restart-run"], env=env, capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.calls.exists())
+        with self.subTest(entry="local", condition="forged manifest for prepare"):
+            self.calls.unlink(missing_ok=True)
+            result = subprocess.run(["bash", str(self.root / "tests/local.sh"), "prepare"], env={**self.env, **fixture, "MANAGED_RETURN_OWNER_MANIFEST": str(self.root / "missing.json"), "MANAGED_RETURN_ALLOCATION_TOKEN": "a" * 64}, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(self.calls.exists())
+        with self.subTest(entry="restart script"):
+            self.calls.unlink(missing_ok=True)
+            result = subprocess.run(["bash", str(source / "tests/support/run-managed-return-restart.sh")], env={**self.env, **fixture}, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(self.calls.exists())
+
+    def test_real_managed_return_allocation_passes_owner_guard_and_foreign_is_rejected(self):
+        source = Path(__file__).resolve().parents[2]
+        (self.root / "tests/atmosphere").mkdir(exist_ok=True)
+        for name in ["local.sh", "support/managed-return-owner-guard.mjs", "support/managed-return-compose-guard.mjs"]:
+            shutil.copy(source / "tests" / name, self.root / "tests" / name)
+        reached = self.root / "prepare-reached"
+        stub = self.root / "tests/atmosphere/prepare.sh"
+        stub.write_text(f'#!/bin/bash\ntouch "{reached}"\nexit 1\n')
+        stub.chmod(0o755)
+        env = {k: v for k, v in self.env.items() if not k.startswith(("SANDBOX_", "MANAGED_RETURN_"))}
+        with self.subTest(condition="launcher-minted allocation"):
+            self.calls.unlink(missing_ok=True)
+            result = subprocess.run(["bash", str(self.root / "tests/local.sh"), "managed-return-restart"], env=env, capture_output=True, text=True, timeout=60)
+            self.assertTrue(reached.exists(), result.stdout + result.stderr)
+            self.assertNotIn("ownership not established", (result.stdout + result.stderr).lower())
+            self.assertNotRegex(self.calls.read_text(), r" (up|down|kill|start) ")
+        for resource in ["container", "volume", "network", "image"]:
+            with self.subTest(condition="occupied", resource=resource):
+                reached.unlink(missing_ok=True)
+                self.calls.unlink(missing_ok=True)
+                result = subprocess.run(["bash", str(self.root / "tests/local.sh"), "managed-return-restart"], env={**env, "LEAK_RESOURCE": resource}, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(reached.exists())
+                self.assertNotRegex(self.calls.read_text(), r" (up|down|kill|start) ")
+
+    def test_both_owned_cutpoints_promote_staged_revision_before_browser(self):
+        source = Path(__file__).resolve().parents[2]
+        local = (source / "tests/local.sh").read_text()
+        helper = block(local, "promote_staged_incoming_host() {\n", "\n}\n")
+        increasing(helper, ["guard_incoming_owner state", "guard_incoming_compose",
+                            "registry_admin stage pds1 mode staged", "compose restart pds1",
+                            "compose up -d --wait pds1", "registry_admin promote pds1 --mode-declared",
+                            "registry_admin wait-healthy pds1", "registry_admin show pds1 activeRevision=2 staged=true"])
+        self.assertGreaterEqual(helper.count("guard_incoming_owner state"), 3)
+        self.assertGreaterEqual(helper.count("guard_incoming_compose"), 3)
+        cutpoints = block(local, "  _incoming-before-signed-submit-run|_incoming-after-signed-publication-run)\n", "\n    ;;\n")
+        increasing(cutpoints, ["guard_incoming_owner state", "guard_incoming_compose", "cutpoint=before",
+                               "_incoming-after-signed-publication-run", "cutpoint=after",
+                               "promote_staged_incoming_host", "run-incoming-before-signed-submit.sh"])
+
     def test_every_sandbox_enrolls_before_any_step(self):
         source = Path(__file__).resolve().parents[2]
         local = (source / "tests/local.sh").read_text()
@@ -285,12 +400,12 @@ esac
         runner = (source / "tests/support/run-resilience-profile.sh").read_text()
         check_enrollment_ordering(local, workflow, runner)
         enroll = '    "$root/tests/local.sh" registry-enroll\n'
-        prepare = '    "$root/tests/local.sh" prepare\n'
-        enter = '    "$root/tests/local.sh" up\n'
+        prepare = '    "$run_root/tests/local.sh" prepare\n'
+        enter = '    "$run_root/tests/local.sh" up\n'
         mutations = {
             "enroll before build": local.replace(enroll, "", 1).replace(
                 "    compose build ", enroll + "    compose build ", 1),
-            "swapped prepare and up": local.replace(prepare + enter, enter + prepare, 1),
+            "swapped prepare and up": local.replace(prepare, "    @prepare@\n", 1).replace(enter, prepare, 1).replace("    @prepare@\n", enter, 1),
             "step before up": local.replace(enter, "    echo \"== $step\"\n" + enter, 1),
             "bootstrap without state": local.replace(
                 "registry-stock-check)\n    require_state\n", "registry-stock-check)\n", 1),
@@ -416,7 +531,8 @@ esac
     def test_incoming_native_coverage_is_explicit_and_unique(self):
         source = Path(__file__).resolve().parents[2]
         package = json.loads((source / "package.json").read_text())
-        helpers = ["tests/support/helpers/mailpit.test.mjs",
+        helpers = ["tests/support/managed-create-barrier.test.mjs",
+                   "tests/support/helpers/mailpit.test.mjs",
                    "tests/support/helpers/stock-plc-mailpit.test.mjs",
                    "tests/support/helpers/incoming-public-io.test.mjs",
                    "tests/support/helpers/incoming-journey.test.mjs",
@@ -428,7 +544,8 @@ esac
                          ["node", "--test", *helpers])
         workflow = (source / ".github/workflows/ci.yml").read_text()
         checks = workflow.split("  integration:", 1)[0]
-        for script in ["test:unit", "test:incoming-helpers", "test:incoming-reconciliation",
+        for script in ["test:unit", "test:incoming-helpers", "test:transfer-helpers",
+                       "test:incoming-reconciliation",
                        "test:registry-transport"]:
             self.assertEqual(checks.count(f"run: npm run {script}\n"), 1)
         transport = ["tests/atmosphere/existing-registry-routing.test.mjs",

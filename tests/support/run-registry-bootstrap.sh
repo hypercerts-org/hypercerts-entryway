@@ -80,6 +80,9 @@ serving_compose up -d --no-deps --wait bootstrap-a bootstrap-b
 serving_compose run --rm --no-deps -e "REGISTRY_TEST_ENTRYWAY_ORIGIN=$registry_origin" test node tests/atmosphere/registry-serving.mjs verify
 serving_compose up -d --no-deps --wait entryway-browser-client
 serving_compose build browser
+actual=$(docker --context "$DOCKER_CONTEXT" run --rm --entrypoint sha256sum "$SANDBOX_PROJECT-browser:local" "${fixture_files[@]}")
+[[ "$actual" == "$expected" ]] || { echo 'Candidate browser fixture image mismatch' >&2; exit 1; }
+echo 'candidate-browser-fixture-image=verified'
 serving_compose run --rm --no-deps -e "REGISTRY_TEST_DATABASE_URL=postgresql://authority_owner@entryway-postgres/$REGISTRY_BOOTSTRAP_DATABASE" -e "REGISTRY_TEST_ENTRYWAY_ORIGIN=$registry_origin" browser node tests/atmosphere/registry-serving-browser.mjs
 
 if [[ "$mode" == operator ]]; then

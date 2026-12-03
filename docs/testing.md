@@ -79,6 +79,9 @@ and requires no host dependency install:
 | `./tests/local.sh registry-rotation`           | Outbound, inbound and keyring rotation of an associated host. Last step of CI job `registry`; see [registry gates](#registry-gates)                                                                                                       |
 | `./tests/local.sh registry-placement-two-node` | Concurrent placement and a drain race on the two-node PostgreSQL profile; run `fresh-group registry-placement-two-node`. Local acceptance, not a CI gate; see [registry gates](#registry-gates)                                           |
 | `./tests/local.sh incoming-mode-change`        | A real mode change of `pds1` in both directions with a staged migration claimed under the staged mode, across an Entryway restart, on the pinned capability build. Local acceptance, not a CI gate; see [registry gates](#registry-gates) |
+| `./tests/local.sh cross-entry-incoming-first` | Pending incoming arrival followed by managed console refusal on the other node; run as `fresh-group cross-entry-incoming-first`. One-off evidence, not a CI gate; see below                                |
+| `./tests/local.sh cross-entry-managed-first`  | Held managed migration followed by incoming refusal on the other node; run as `fresh-group cross-entry-managed-first`. One-off evidence, not a CI gate; see below                                             |
+| `./tests/local.sh transfer-history`           | Fresh stock-PDS managed moves A→B→C (empty and populated) and A→B→A (populated retained-host return), then restart and read back the results; see below.                                                        |
 | `./tests/local.sh account-lifecycle-two-node`  | Cross-node grant revocation and access-token expiry on PostgreSQL; run `fresh-group account-lifecycle-two-node`. One-off evidence, not a CI gate; see below                                                                               |
 | `./tests/local.sh incoming-goat-journey`       | Second incoming client after up: the public goat CLI, patched to the Entryway incoming contract, migrates a fresh stock source account; see below                                                                                         |
 | `./tests/local.sh incoming-moover-journey`     | Third incoming client after up: a fork of the PDS MOOver web UI carrying the unmerged Entryway mode, driven in Chromium through the sandbox CORS ingress, migrates a fresh stock source account; see below                                |
@@ -167,6 +170,13 @@ mounted; full public runtime qualification is a separate gate that a passing uni
 suite does not establish.
 
 ### Fresh staged migration
+
+For operators checking staged restart continuity, `./tests/local.sh incoming-before-signed-submit`
+and `./tests/local.sh incoming-after-signed-publication` each use an isolated
+sandbox. They compare the saved owner, booking, destination and digest-only key
+and journal projections around the restart. The latter loses a browser-client
+reply after Entryway has acknowledged publication; it is not an upstream
+uncertain-write drill.
 
 Run `./tests/local.sh incoming-late-cutover` to create and remove a disposable project. Its first managed PDS is built from the pinned #5831 upstream source. The standalone source runs the normal sandbox image. The browser verifies the destination email and uses the public Entryway and PDS endpoints to migrate two new accounts. Both check the source DID and PLC history during import, a source write caught up by revision, the single final migration operation, destination sign-in and write, and source deactivation. One account changes its handle at the source, reapproves the new PLC head, and retires its source keys through Entryway. The other submits through the destination PDS and keeps its original keys. A separate signup checks ordinary registration on the same PDS. Enrollment leaves `pds1` stock; the run then moves it to staged mode with a real successor (`stage-successor`, a PDS restart, `check` and `promote` with `modeDeclared`), so the promotion reports a `mode` change. The phase log is under `tests/artifacts/`.
 
@@ -356,6 +366,56 @@ one node, refresh refusal on the other, a surviving control, and the same
 DPoP-bound access token before and after its actual expiry. It is one-off
 evidence, not a CI gate. The phase log is `account-lifecycle-two-node.log` in
 the report directory; record the revision and result with the change.
+
+### Cross-entry incoming-first check
+
+Run `./tests/local.sh fresh-group cross-entry-incoming-first` in a fresh owned
+project. On the two-node PostgreSQL profile, this creates a pending incoming
+arrival on one node and checks that the authenticated managed console on the
+other refuses it. It checks the incoming claim and saved arrival, PLC audit and
+destination repository status remain unchanged. This one-off check does not
+complete the incoming move or exercise a managed-first race, and is not a CI gate.
+
+These cross-entry checks are policy refusals, not competing successful admissions.
+Managed confirmation calls `createAccountMigration.importAccount`, which requires
+local active or deactivated authority for the DID before confirming the proof and
+committing the shared claim, target reservation (with registry placement), managed
+journal and checkpoint. Incoming preparation requires the DID to be unhosted;
+`createAuthenticatedArrival` also calls `claimArrival` inside the stock handoff
+or staged creation transaction. Even with a previously prepared arrival, that
+write rechecks the local account and binding before claiming the DID, refusing
+409 `IdentityConflict` if either is present. The earlier preparation does not
+waive that check. Two PostgreSQL connections do not make these conditions
+compatible on the same valid account state. The advisory lock order in
+`tests/contracts/active-did-transfer.test.mjs` tests the common store, not these
+admission transactions.
+
+### Managed transfer history and retained-host return
+
+For operators qualifying managed return recovery, run
+`./tests/local.sh managed-return-restart` in a disposable rootless sandbox. This profile
+exercises A→B→C→A and a held successful PLC response, then restarts the same
+SQLite container and uses exact-attempt observe-only recovery. It is not a
+PostgreSQL takeover test. The controller retains sanitized run evidence in the
+project's private artifacts directory; a failed run is not proof of recovery.
+
+Run `./tests/local.sh transfer-history` in a disposable AiaB project. The managed
+PDSes must run the same unchanged image. The existing empty and populated A→B→C
+journeys verify distinct completed operations. A separate account exercises A→B→A:
+A must still have a deactivated repo before the return, and B receives a new
+record and blob after the first move so reactivation alone cannot pass. After
+returning to A, the signed CAR must use A's original repository key and include
+both record CIDs; the exact blob inventory and bytes must match. B must remain
+deactivated. The PLC audit must add exactly one update extending B's head,
+restoring A's endpoint and key without changing rotation keys.
+
+After restarting the same Entryway container, the browser rechecks placement,
+repository state and audit. Read-only checks correlate the two persisted journals
+with the verified prior and retained source commits, canonical PLC operation,
+active account placement, released transfer claim and observed custody event.
+This live control returns to the immediately preceding source; it does not exercise a
+return from a later host or concurrent admission. Offline contracts also cover saved
+retained-host history and independently verified source and retained repository roots.
 
 ### Public incoming journey on two nodes
 
@@ -883,11 +943,16 @@ used by the live phase, its managed I/O helper and the access-projection tests:
 
 ```sh
 npm run test:incoming-helpers
+npm run test:transfer-helpers
 npm run build
 npm run test:unit
 npm run test:incoming-reconciliation
 npm run test:ci-lifecycle
 ```
+
+`test:transfer-helpers` runs the offline managed-return and incoming guard,
+isolation, projection, controller, fault and secret-input tests under
+`tests/support`.
 
 The explicit helper script covers `mailpit.test.mjs`, `stock-plc-mailpit.test.mjs`,
 `incoming-public-io.test.mjs`, `incoming-journey.test.mjs` and
@@ -1052,6 +1117,15 @@ The case is opt-in because ordinary test containers do not contain a browser.
 Operators and contributors can run `SANDBOX_PROJECT=hypercerts-entryway-registry-test ./tests/local.sh registry-bootstrap` after preparing and starting a dedicated sandbox. This exercises two bootstrap nodes through the sandbox's verified TLS gateway, restores the normal ingress and PDS afterward, and uses a new disposable PostgreSQL database. Never point this test at a shared sandbox. The bootstrap fixture reads and writes its own `bootstrap-registry-keyring.json`, `bootstrap-registry-targets.json` and `bootstrap-health-contacts.json`, so the sandbox's main Entryway keeps its enrolled keyring; the run prints `main-keyring=unchanged` (a digest comparison, never the key) or fails.
 
 The stock-PDS sandbox gives each PDS a separate configuration volume containing only its own runtime secrets and a distinct inbound callback token. The Entryway global administrator secret is not mounted into a PDS container. The pinned PDS constructs an Entryway admin client, but the inspected runtime does not establish an initiating admin callback; supplying a token does not demonstrate that it is sent or accepted.
+
+`./tests/local.sh fresh-group cross-entry-managed-first` runs a one-off
+managed-first cross-node admission test on a disposable two-node PostgreSQL
+profile. It recreates the primary with a test-only barrier, so it must run alone;
+the wrapper restores the primary on exit. The signup is on pds2 and the managed
+destination must be pds1, the only origin intercepted by the barrier. After the
+managed freeze, the previously verified owner receives 403 `ArrivalProofRequired`
+on incoming preparation from the replica. The test checks that the pending managed
+owner and surrounding state remain unchanged before release, then checks the winner.
 
 Registry fixture profiles can be exercised in separate disposable projects with
 `./tests/local.sh fresh-group registry-stock-check` (fresh bootstrap authority,

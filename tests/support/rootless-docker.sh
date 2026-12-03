@@ -6,6 +6,9 @@ case "$DOCKER_CONTEXT" in
   rootless|default) ;;
   *) echo 'Unsupported Entryway Docker context; no fallback is permitted.' >&2; return 1 ;;
 esac
+# Resolve once; guards execute this absolute path and never search PATH.
+ENTRYWAY_DOCKER_BIN=$(command -v docker) || return 1
+export ENTRYWAY_DOCKER_BIN
 docker_endpoint=$(docker --context "$DOCKER_CONTEXT" context inspect "$DOCKER_CONTEXT" --format '{{.Endpoints.docker.Host}}') || return 1
 docker_security=$(docker --context "$DOCKER_CONTEXT" info --format '{{json .SecurityOptions}}') || return 1
 if [[ "$DOCKER_CONTEXT" == rootless ]]; then

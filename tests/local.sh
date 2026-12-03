@@ -2,12 +2,37 @@
 # Only this project's sandbox is controlled; application execution stays in containers.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# The managed restart profile owns a fresh project and report directory.
+if [[ ${1:-} == managed-return-restart || ( ${1:-} == fresh-group && ${2:-} == _managed-return-restart-run ) ]]; then
+  [[ "${ENTRYWAY_DOCKER_CONTEXT:-rootless}" == rootless ]] || { echo 'Managed return requires rootless Docker' >&2; exit 2; }
+  unset SANDBOX_CHECKOUT SANDBOX_PROJECT ACCEPTANCE_REPORT_DIR KEEP_FAILED_SANDBOX MANAGED_RETURN_OWNER_MANIFEST MANAGED_RETURN_ALLOCATION_TOKEN DATABASE_URL ENTRYWAY_PROFILE_NODE_COUNT ENTRYWAY_LATE_CUTOVER ENTRYWAY_INCOMING_RESTART NODE_OPTIONS
+fi
+# This dedicated destructive scenario must not even create an inherited checkout
+# or write to an inherited report directory before allocating its own group.
+if [[ ${1:-} == incoming-before-signed-submit || ${1:-} == incoming-after-signed-publication || ${1:-} == incoming-stock || ( ${1:-} == fresh-group && ( ${2:-} == _incoming-before-signed-submit-run || ${2:-} == _incoming-after-signed-publication-run || ${2:-} == _incoming-stock-run ) ) ]]; then
+  unset SANDBOX_CHECKOUT SANDBOX_PROJECT ACCEPTANCE_REPORT_DIR KEEP_FAILED_SANDBOX INCOMING_RESTART_CUTPOINT
+fi
+# Internal execution is permitted only through the private controller manifest.
+if [[ ( ${1:-} == _incoming-before-signed-submit-run || ${1:-} == _incoming-after-signed-publication-run || ${1:-} == _incoming-stock-run ) && -z ${INCOMING_OWNER_MANIFEST:-} ]]; then
+  echo 'Missing incoming controller ownership' >&2; exit 2
+fi
+# The managed-return internal step and its prepare/up children need the exact
+# launcher-created allocation; there is no direct or inherited entry.
+if [[ ${1:-} == _managed-return-restart-run ]] && [[ -z ${MANAGED_RETURN_OWNER_MANIFEST:-} || -z ${MANAGED_RETURN_ALLOCATION_TOKEN:-} ]]; then
+  echo 'Missing managed-return allocation ownership' >&2; exit 2
+fi
+if [[ -n ${MANAGED_RETURN_OWNER_MANIFEST:-} && ( ${1:-} == prepare || ${1:-} == up || ${1:-} == _managed-return-restart-run ) ]]; then
+  node "$root/tests/support/managed-return-owner-guard.mjs" "$MANAGED_RETURN_OWNER_MANIFEST" "${SANDBOX_PROJECT:-}" "${SANDBOX_CHECKOUT:-}" || exit 75
+fi
 sandbox=${SANDBOX_CHECKOUT:-"$root/tests/.runtime/atmosphereinabox"}
 project=${SANDBOX_PROJECT:-hypercerts-entryway}
 artifacts=${ACCEPTANCE_REPORT_DIR:-"$root/tests/artifacts"}
 export SANDBOX_CHECKOUT="$sandbox" SANDBOX_PROJECT="$project" ACCEPTANCE_REPORT_DIR="$artifacts"
 [[ "$project" =~ ^hypercerts-entryway(-[a-z0-9_-]+)?$ ]] || { echo "Invalid Entryway project name" >&2; exit 2; }
 command=${1:-help}
+# Resolve once; the incoming owner guard executes this absolute path and never searches PATH.
+ENTRYWAY_GIT_BIN=$(command -v git || true)
+export ENTRYWAY_GIT_BIN
 # Exit with the conventional status of the signal; the EXIT trap does the cleanup.
 exit_on_signals() {
   trap 'exit 130' INT
@@ -16,6 +41,9 @@ exit_on_signals() {
 # Reject invalid selectors before Docker or sandbox provisioning.
 if [[ ${DATABASE_DOMAIN+x} ]]; then
   node "$root/tests/support/database-domains.mjs" --validate "$DATABASE_DOMAIN"
+fi
+if [[ ${1:-} == _incoming-before-signed-submit-run || ${1:-} == _incoming-after-signed-publication-run || ${1:-} == _incoming-stock-run || ( ${ENTRYWAY_INCOMING_RESTART:-0} == 1 && ( ${1:-} == prepare || ${1:-} == up || ${1:-} == registry-enroll ) ) ]]; then
+  node "$root/tests/support/incoming-owner-guard.mjs" "$root" "${INCOMING_OWNER_MANIFEST:-}" "$project" "$sandbox" "${ENTRYWAY_DOCKER_CONTEXT:-rootless}" || exit 75
 fi
 # Test images `up` builds. Database-only runs use `test`, so they do not depend
 # on the browser image's Ubuntu package mirror.
@@ -31,7 +59,7 @@ export SANDBOX_CHECKOUT="$sandbox"
 mkdir -p "$artifacts"
 # Phase identity comes from the controller, never from a command or request body.
 case "$command" in
-  fresh|fresh-group|prepare|up|registry-enroll|_incoming-late-cutover-run|_incoming-mode-change-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-stock-check|resilience-profiles|database-profile|browser|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help) ;;
+  fresh|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|managed-create-barrier|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change) ;;
   *) echo 'code=UNKNOWN_PHASE'; exit 2 ;;
 esac
 printf 'phase=%s status=started\n' "$command"
@@ -47,6 +75,13 @@ assert_project_empty() {
   leftover=$(docker --context "$DOCKER_CONTEXT" ps --all --quiet --filter "label=com.docker.compose.project=$1") || return 1
   [[ -z "$leftover" ]] || { echo "Containers of project $1 survived teardown" >&2; return 1; }
 }
+guard_incoming_owner() {
+  node "$run_guard_root/tests/support/incoming-owner-guard.mjs" "$run_guard_root" "$INCOMING_OWNER_MANIFEST" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" "$DOCKER_CONTEXT" "${1:-}" || return 75
+}
+guard_incoming_compose() {
+  node "$run_guard_root/tests/support/incoming-compose-guard.mjs" "$DOCKER_CONTEXT" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" "$run_guard_root" || return 75
+}
+run_guard_root="$root"
 guard_project() {
   node --input-type=module - "$sandbox/state/manifest.json" "$project" <<'JS'
 import { readFileSync } from 'node:fs'
@@ -126,7 +161,138 @@ assert_entryway_ready() {
   compose exec -T entryway node -e 'fetch("http://localhost:3000/_readyz",{signal:AbortSignal.timeout(10000)}).then((r)=>{console.log("readyz="+r.status);process.exit(r.status===200?0:1)}).catch(()=>{console.log("readyz=unreachable");process.exit(1)})'
 }
 migration_command() { compose exec -T entryway node tests/support/external-migration.mjs "$@"; }
+# Test operators promote the pinned staged image through the registry successor flow.
+promote_staged_incoming_host() {
+  if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
+    guard_incoming_owner state || return 75
+    guard_incoming_compose || return 75
+  fi
+  registry_admin stage pds1 mode staged
+  if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
+    guard_incoming_owner state || return 75
+    guard_incoming_compose || return 75
+  fi
+  compose restart pds1
+  if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
+    guard_incoming_owner state || return 75
+    guard_incoming_compose || return 75
+  fi
+  compose up -d --wait pds1
+  if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
+    guard_incoming_owner state || return 75
+    guard_incoming_compose || return 75
+  fi
+  registry_admin promote pds1 --mode-declared
+  registry_admin wait-healthy pds1
+  registry_admin show pds1 activeRevision=2 staged=true lifecycle=enabled candidate=none
+}
 case "$command" in
+  transfer-history)
+    export ENTRYWAY_TRANSFER_HISTORY=1
+    exec "$root/tests/local.sh" fresh-group _transfer-history-run
+    ;;
+  managed-return-restart)
+    export ENTRYWAY_TRANSFER_HISTORY=1 DATABASE_BACKEND=sqlite DEPLOYMENT_MODE=single-node
+    exec "$root/tests/local.sh" fresh-group _managed-return-restart-run
+    ;;
+  _managed-return-restart-run)
+    require_state
+    [[ -n "${MANAGED_RETURN_OWNER_MANIFEST:-}" ]] || { echo 'Missing managed-return project ownership' >&2; exit 2; }
+    node "$root/tests/support/managed-return-owner-guard.mjs" "$MANAGED_RETURN_OWNER_MANIFEST" "$project" "$sandbox"
+    bash "$root/tests/support/run-managed-return-restart.sh"
+    ;;
+  _transfer-history-run)
+    require_state
+    run="$(date +%s)-$$"
+    image=$(docker --context "$DOCKER_CONTEXT" inspect "${project}-pds1-1" --format '{{.Image}}')
+    for host in pds2 pds-history-c; do
+      [[ "$(docker --context "$DOCKER_CONTEXT" inspect "${project}-${host}-1" --format '{{.Image}}')" == "$image" ]] || { echo 'Managed PDS image mismatch' >&2; exit 1; }
+    done
+    printf 'managed-pds-image=%s hosts=3\n' "$image"
+    entry_image=$(docker --context "$DOCKER_CONTEXT" inspect "${project}-entryway-1" --format '{{.Image}}')
+    browser_image=$(docker --context "$DOCKER_CONTEXT" image inspect "$project-browser:local" --format '{{.Id}}')
+    for path in tests/browser/transfer-history.spec.mjs tests/playwright.config.mjs; do
+      expected=$(sha256sum "$root/$path" | cut -d' ' -f1)
+      actual=$(docker --context "$DOCKER_CONTEXT" run --rm --entrypoint sha256sum "$project-browser:local" "/app/$path" | cut -d' ' -f1)
+      [[ "$expected" == "$actual" ]] || { echo "Image source mismatch: $path" >&2; exit 1; }
+      printf 'source-image-sha256 path=%s sha256=%s image=%s\n' "$path" "$actual" "$browser_image"
+    done
+    for host in entryway pds1 pds2 pds-history-c; do
+      path=tests/support/configure.mjs
+      expected=$(sha256sum "$root/$path" | cut -d' ' -f1)
+      actual=$(docker --context "$DOCKER_CONTEXT" exec "${project}-${host}-1" sha256sum "/app/$path" | cut -d' ' -f1)
+      [[ "$expected" == "$actual" ]] || { echo "Container source mismatch: $host $path" >&2; exit 1; }
+      printf 'source-container-sha256 host=%s path=%s sha256=%s\n' "$host" "$path" "$actual"
+    done
+    printf 'entryway-image=%s\n' "$entry_image"
+    sha256sum "$root/tests/local.sh" "$root/tests/atmosphere/install.py"
+    compose run --rm --no-deps -e TRANSFER_HISTORY_PHASE=before -e "TRANSFER_HISTORY_RUN=$run" -e TRANSFER_HISTORY=1 browser npx --no-install playwright test --config tests/playwright.config.mjs
+    id=$(compose ps --quiet entryway)
+    [[ -n "$id" && "$id" != *$'\n'* ]] || exit 1
+    before=$(docker --context "$DOCKER_CONTEXT" inspect --format '{{.Image}} {{.State.StartedAt}}' "$id")
+    compose restart entryway
+    [[ "$(compose ps --quiet entryway)" == "$id" ]] || { echo 'code=CONTAINER_RECREATED' >&2; exit 1; }
+    after=$(docker --context "$DOCKER_CONTEXT" inspect --format '{{.Image}} {{.State.StartedAt}}' "$id")
+    [[ "${before%% *}" == "${after%% *}" && "${before#* }" != "${after#* }" ]] || { echo 'code=RESTART_NOT_OBSERVED' >&2; exit 1; }
+    for attempt in {1..60}; do
+      [[ "$(docker --context "$DOCKER_CONTEXT" inspect --format '{{.State.Health.Status}}' "$id")" == healthy ]] && break
+      sleep 2
+    done
+    [[ "$(docker --context "$DOCKER_CONTEXT" inspect --format '{{.State.Health.Status}}' "$id")" == healthy ]] || { echo 'code=RESTART_NOT_READY' >&2; exit 1; }
+    echo 'entryway-restart=same-container-same-image'
+    compose run --rm --no-deps -e TRANSFER_HISTORY_PHASE=after -e "TRANSFER_HISTORY_RUN=$run" -e TRANSFER_HISTORY=1 browser npx --no-install playwright test --config tests/playwright.config.mjs
+    compose exec -T -e "TRANSFER_HISTORY_RUN=$run" entryway node --input-type=module - <<'JS'
+import Database from 'better-sqlite3';
+import { readFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
+const db = new Database('/data/account-authority.sqlite', { readonly: true, fileMustExist: true });
+const get = db.prepare('SELECT value FROM key_value_state WHERE namespace = ? AND key = ?');
+for (const shape of ['empty', 'populated', 'retained-host-return']) {
+  const saved = JSON.parse(readFileSync(`/app/artifacts/transfer-history-${process.env.TRANSFER_HISTORY_RUN}-${shape}.json`, 'utf8'));
+  const histories = saved.operations.map(operation => {
+    const row = get.get('migration:history', operation.id);
+    assert.ok(row);
+    const history = JSON.parse(row.value);
+    for (const field of ['id', 'did', 'phase', 'sourcePdsId', 'targetPdsId']) assert.equal(history[field], operation[field]);
+    assert.equal(history.phase, 'complete');
+    return history;
+  });
+  if (shape === 'retained-host-return') {
+    const [outbound, returned] = histories;
+    const { originalRepo, sourceRepo, audit } = saved.retainedReturn;
+    const head = audit.at(-1);
+    assert.deepEqual(outbound.retainedSource, { activated: false, repoCommit: originalRepo.repoCommit });
+    assert.equal(outbound.sourceSigningKey, originalRepo.signingKey);
+    assert.deepEqual(returned.returnIntent, {
+      priorOperationId: outbound.id,
+      targetPdsId: outbound.sourcePdsId,
+      targetPdsUrl: outbound.sourcePdsUrl,
+      targetPdsDid: outbound.sourcePdsDid,
+      targetPdsRevision: outbound.sourcePdsRevision,
+      ...originalRepo,
+    });
+    assert.deepEqual(returned.retainedSource, { activated: false, repoCommit: sourceRepo.repoCommit });
+    assert.equal(returned.sourceSigningKey, sourceRepo.signingKey);
+    assert.equal(returned.retainedPublicationCid, head.cid);
+    assert.equal(returned.plcOpCid, head.cid);
+    assert.deepEqual(returned.plcOp, head.operation);
+    const placement = db.prepare('SELECT pds_id, status FROM accounts WHERE did = ?').get(saved.did);
+    assert.deepEqual(placement, { pds_id: returned.targetPdsId, status: 'active' });
+    assert.equal(db.prepare('SELECT 1 FROM active_did_transfers WHERE did = ?').get(saved.did), undefined);
+    const { observation } = JSON.parse(db.prepare('SELECT value FROM migration_custody_inventory WHERE did = ?').get(saved.did).value);
+    assert.equal(observation.headCid, head.cid);
+    assert.deepEqual(observation.chain, audit.map(({ cid }) => cid));
+    assert.deepEqual(observation.nullified, []);
+    const events = db.prepare('SELECT operation_id, provenance FROM custody_history WHERE did = ? AND cid = ? AND kind = ? AND supporting_observation_id = ?').all(saved.did, head.cid, 'observed', observation.eventId);
+    assert.ok(returned.authorityOperationId);
+    assert.deepEqual(events, [{ operation_id: returned.authorityOperationId, provenance: 'directory-observed-publication' }]);
+    console.log('transfer-history retained-source-and-return-custody=verified');
+  }
+  console.log(`transfer-history shape=${shape} persisted-history=verified`);
+}
+db.close();
+JS
+    ;;
   fresh)
     # Each group gets its own sandbox, so groups run in parallel without sharing
     # state. Steps inside a group stay sequential because later steps read state
@@ -173,15 +339,25 @@ case "$command" in
     (( $# > 0 )) || { echo 'fresh-group needs at least one step' >&2; exit 2; }
     for step in "$@"; do
       case "$step" in
-        registry-bootstrap|registry-operator|registry-stock-check|registry-enroll|browser|contracts|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience) ;;
+        _incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|_managed-return-restart-run|registry-bootstrap|registry-operator|browser|contracts|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|registry-stock-check|registry-enroll|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change) ;;
         *) echo "Unknown fresh-group step: $step" >&2; exit 2 ;;
       esac
     done
+    if [[ "$*" == _managed-return-restart-run ]]; then
+      export ENTRYWAY_TRANSFER_HISTORY=1 DATABASE_BACKEND=sqlite DEPLOYMENT_MODE=single-node
+      unset DATABASE_URL ENTRYWAY_PROFILE_NODE_COUNT
+    elif [[ " $* " == *" _managed-return-restart-run "* ]]; then
+      echo 'managed-return-restart runs alone in its own fresh group' >&2; exit 2
+    fi
     # The two-node profile is chosen at install time and start-up, so its
     # settings are exported here, before prepare and up, for every child step.
     # It runs alone: the other steps assume one Entryway container.
     for step in "$@"; do
-      if [[ "$step" == incoming-late-cutover ]]; then
+      if [[ "$step" == _incoming-stock-run ]]; then
+        (( $# == 1 )) || { echo 'incoming-stock runs in its own fresh group' >&2; exit 2; }
+        unset ENTRYWAY_LATE_CUTOVER ENTRYWAY_TRANSFER_HISTORY
+      fi
+      if [[ "$step" == incoming-late-cutover || "$step" == _incoming-before-signed-submit-run || "$step" == _incoming-after-signed-publication-run ]]; then
         (( $# == 1 )) || { echo 'incoming-late-cutover runs in its own fresh group' >&2; exit 2; }
         export ENTRYWAY_LATE_CUTOVER=1
       fi
@@ -189,7 +365,7 @@ case "$command" in
         (( $# == 1 )) || { echo 'incoming-mode-change runs in its own fresh group' >&2; exit 2; }
         export ENTRYWAY_LATE_CUTOVER=1
       fi
-      if [[ "$step" == incoming-two-node || "$step" == account-lifecycle-two-node || "$step" == registry-placement-two-node ]]; then
+      if [[ "$step" == incoming-two-node || "$step" == cross-entry-incoming-first || "$step" == cross-entry-managed-first || "$step" == account-lifecycle-two-node || "$step" == registry-placement-two-node ]]; then
         (( $# == 1 )) || { echo 'two-node journey runs alone in its own group' >&2; exit 2; }
         export DATABASE_BACKEND=postgresql DEPLOYMENT_MODE=multi-node ENTRYWAY_PROFILE_NODE_COUNT=2
         export DATABASE_URL=postgresql://authority_owner@entryway-postgres/account_authority
@@ -208,30 +384,157 @@ case "$command" in
       fi
     fi
     mkdir -p "$root/tests/.runtime"
-    temp=$(mktemp -d "$root/tests/.runtime/hypercerts-entryway-e2e.XXXXXX")
+    [[ ! -L "$root/tests/.runtime" && "$(realpath "$root/tests/.runtime")" == "$root/tests/.runtime" ]] || { echo "Invalid runtime directory" >&2; exit 1; }
+    incoming_owned=0
+    managed_owned=0
+    [[ "$*" != _managed-return-restart-run ]] || managed_owned=1
+    if [[ "$*" == _incoming-before-signed-submit-run || "$*" == _incoming-after-signed-publication-run || "$*" == _incoming-stock-run ]]; then
+      incoming_owned=1
+      export ENTRYWAY_INCOMING_RESTART=1 DATABASE_BACKEND=sqlite DEPLOYMENT_MODE=single-node
+      unset DATABASE_URL ENTRYWAY_PROFILE_NODE_COUNT
+      temp=$(mktemp -d "$root/tests/.runtime/incoming-XXXXXXXXXXXXXXXXXXXXXXXX")
+    elif (( managed_owned )); then
+      temp=$(mktemp -d "$root/tests/.runtime/managed-return-XXXXXXXXXXXXXXXXXXXXXXXX")
+    else
+      temp=$(mktemp -d "$root/tests/.runtime/hypercerts-entryway-e2e.XXXXXX")
+    fi
     export SANDBOX_CHECKOUT="$temp/atmosphereinabox"
+    if [[ "$*" == _managed-return-restart-run ]]; then
+      # Same derivation as managed-return-owner-guard.mjs: sha256 of the bare name, no newline.
+      export SANDBOX_PROJECT="hypercerts-entryway-group-$(printf '%s' "$(basename "$temp")" | sha256sum | cut -c1-32)"
+      export ACCEPTANCE_REPORT_DIR="$root/tests/artifacts/$SANDBOX_PROJECT"
+      for resource in container volume network; do
+        args=(); [[ "$resource" != container ]] || args+=(--all)
+        existing=$(docker --context "$DOCKER_CONTEXT" "$resource" ls "${args[@]}" -q --filter "label=com.docker.compose.project=$SANDBOX_PROJECT") || { rm -rf -- "$temp"; exit 1; }
+        [[ -z "$existing" ]] || { echo 'Fresh managed-return project already has resources' >&2; rm -rf -- "$temp"; exit 1; }
+      done
+      for tag in "$SANDBOX_PROJECT:local" "$SANDBOX_PROJECT-late-cutover-pds:local" "$SANDBOX_PROJECT-browser:local" "$SANDBOX_PROJECT-pds-moover:local" "$SANDBOX_PROJECT-entryway-browser-client:latest" "$SANDBOX_PROJECT-entryway-oauth-web-app:latest"; do
+        existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { rm -rf -- "$temp"; exit 1; }
+        [[ -z "$existing" ]] || { echo 'Fresh managed-return image tag already exists' >&2; rm -rf -- "$temp"; exit 1; }
+      done
+      mkdir -p "$ACCEPTANCE_REPORT_DIR"
+      export MANAGED_RETURN_OWNER_MANIFEST="$temp/managed-return-owner.json"
+      export MANAGED_RETURN_ALLOCATION_TOKEN
+      MANAGED_RETURN_ALLOCATION_TOKEN=$(node --input-type=module -e 'import {randomBytes} from "node:crypto"; process.stdout.write(randomBytes(32).toString("hex"))')
+      node --input-type=module - "$MANAGED_RETURN_OWNER_MANIFEST" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" <<'JS'
+import {writeFileSync} from 'node:fs'
+const [path,project,sandbox]=process.argv.slice(2)
+writeFileSync(path,JSON.stringify({project,sandbox,token:process.env.MANAGED_RETURN_ALLOCATION_TOKEN}),{mode:0o600,flag:'wx'})
+JS
+    fi
+    if [[ "$*" == _incoming-before-signed-submit-run || "$*" == _incoming-after-signed-publication-run || "$*" == _incoming-stock-run ]]; then
+      # Derive all destructive targets from an exclusively-created directory,
+      # not from inherited selectors. Refuse even an improbable Docker collision.
+      export SANDBOX_PROJECT="hypercerts-entryway-$(basename "$temp" | sha256sum | cut -c1-32)"
+      export ACCEPTANCE_REPORT_DIR="$root/tests/artifacts/$SANDBOX_PROJECT"
+      unset KEEP_FAILED_SANDBOX
+      for resource in container volume network; do
+        args=(); [[ "$resource" != container ]] || args+=(--all)
+        existing=$(docker --context "$DOCKER_CONTEXT" "$resource" ls "${args[@]}" -q --filter "label=com.docker.compose.project=$SANDBOX_PROJECT") || { rm -rf -- "$temp"; exit 1; }
+        [[ -z "$existing" ]] || { echo 'Fresh project already has resources' >&2; rm -rf -- "$temp"; exit 1; }
+      done
+      for tag in "$SANDBOX_PROJECT:local" "$SANDBOX_PROJECT-late-cutover-pds:local" "$SANDBOX_PROJECT-browser:local" "$SANDBOX_PROJECT-pds-moover:local" "$SANDBOX_PROJECT-entryway-browser-client:latest" "$SANDBOX_PROJECT-entryway-oauth-web-app:latest"; do
+        existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { rm -rf -- "$temp"; exit 1; }
+        [[ -z "$existing" ]] || { echo 'Fresh project already has an image tag' >&2; rm -rf -- "$temp"; exit 1; }
+      done
+      mkdir -p "$ACCEPTANCE_REPORT_DIR"
+      mkdir "$SANDBOX_CHECKOUT"
+      export INCOMING_OWNER_MANIFEST="$temp/owner.json"
+      node --input-type=module - "$INCOMING_OWNER_MANIFEST" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" "$DOCKER_CONTEXT" <<'JS'
+import { writeFileSync } from 'node:fs'
+const [path, project, checkout, context] = process.argv.slice(2)
+writeFileSync(path, JSON.stringify({ project, checkout, context }), { mode: 0o600, flag: 'wx' })
+JS
+      tree=$(git -C "$root" write-tree)
+      mkdir "$temp/source"
+      git -C "$root" archive "$tree" | tar -x -C "$temp/source"
+      git -C "$root" ls-tree -r --name-only "$tree" -- src tests/browser/incoming-late-cutover.spec.mjs tests/browser/incoming-public-journey.spec.mjs tests/support/helpers tests/support/incoming-staged-projection.mjs tests/playwright.config.mjs package.json package-lock.json > "$temp/source-files"
+      printf '%s\n' "$tree" > "$ACCEPTANCE_REPORT_DIR/source-tree.txt"
+      cp "$temp/source-files" "$ACCEPTANCE_REPORT_DIR/source-files.txt"
+      export INCOMING_SOURCE_FILES="$temp/source-files"
+      run_root="$temp/source"
+      run_guard_root="$run_root"
+    else
+      run_root="$root"
+    fi
+    guard_managed_return() {
+      node "$root/tests/support/managed-return-owner-guard.mjs" "$MANAGED_RETURN_OWNER_MANIFEST" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" || return 1
+      if [[ -f "$SANDBOX_CHECKOUT/compose.yaml" && ! -f "$SANDBOX_CHECKOUT/state/manifest.json" ]]; then return 1; fi
+      if [[ -f "$SANDBOX_CHECKOUT/state/manifest.json" ]]; then
+        node --input-type=module - "$SANDBOX_CHECKOUT/state/manifest.json" "$SANDBOX_PROJECT" <<'JS'
+import {readFileSync} from 'node:fs'
+const [path,project]=process.argv.slice(2)
+if(JSON.parse(readFileSync(path,'utf8')).project!==project) throw Error('ManagedReturnStateOwnerMismatch')
+JS
+      fi
+      if [[ -f "$SANDBOX_CHECKOUT/compose.yaml" ]]; then
+        node "$root/tests/support/managed-return-compose-guard.mjs" "$DOCKER_CONTEXT" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" "$root" base || return 1
+        MANAGED_RETURN_FAULT_CONFIG=/app/artifacts/validation/fault-config.json node "$root/tests/support/managed-return-compose-guard.mjs" "$DOCKER_CONTEXT" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" "$root" overlay || return 1
+      fi
+    }
     cleanup() {
       result=$?
+      if (( managed_owned )) && ! guard_managed_return; then
+        echo "Managed-return ownership not established; preserving project $SANDBOX_PROJECT" >&2
+        exit 1
+      fi
+      if (( incoming_owned && result == 75 )); then
+        echo "Guard rejected this run; preserved $temp without teardown" >&2
+        exit 75
+      fi
+      if (( incoming_owned )) && ! { guard_incoming_owner state && guard_incoming_compose; }; then
+        echo "Ownership not established; preserved $temp without teardown" >&2
+        exit 1
+      fi
       if (( result != 0 )) && [[ "${KEEP_FAILED_SANDBOX:-0}" == 1 ]]; then
         echo "Preserved project $SANDBOX_PROJECT at $temp" >&2
       else
         if [[ -f "$SANDBOX_CHECKOUT/compose.yaml" ]] \
-          && ! { docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" -f "$SANDBOX_CHECKOUT/compose.yaml" -f "$root/tests/atmosphere/stacks/incoming-source-mail.yaml" --profile '*' down --volumes --remove-orphans \
+          && ! { docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" -f "$SANDBOX_CHECKOUT/compose.yaml" -f "$run_root/tests/atmosphere/stacks/incoming-source-mail.yaml" --profile '*' down --volumes --remove-orphans \
             && assert_project_empty "$SANDBOX_PROJECT"; }; then
           echo "Scoped cleanup failed; preserved $temp for project $SANDBOX_PROJECT" >&2
           (( result != 0 )) || result=1
           echo "Group exit: $result; reports: $ACCEPTANCE_REPORT_DIR"
           exit "$result"
         fi
+        if [[ "${ENTRYWAY_TRANSFER_HISTORY:-0}" == 1 ]] || (( incoming_owned )); then
+          tags_absent=1
+          for tag in "$SANDBOX_PROJECT:local" "$SANDBOX_PROJECT-late-cutover-pds:local" "$SANDBOX_PROJECT-browser:local" "$SANDBOX_PROJECT-pds-moover:local" "$SANDBOX_PROJECT-entryway-browser-client:latest" "$SANDBOX_PROJECT-entryway-oauth-web-app:latest"; do
+            existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { result=1; tags_absent=0; continue; }
+            if [[ -n "$existing" ]]; then
+              docker --context "$DOCKER_CONTEXT" image rm "$tag" || { result=1; tags_absent=0; }
+            fi
+            existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { result=1; tags_absent=0; continue; }
+            if [[ -n "$existing" ]]; then
+              echo "Image tag survived cleanup: $tag" >&2
+              result=1
+              tags_absent=0
+            else
+              printf 'image-tag-absent=%s\n' "$tag"
+            fi
+          done
+          (( tags_absent == 0 )) || echo 'project-image-tags=absent'
+          for resource in volume network; do
+            leftover=$(docker --context "$DOCKER_CONTEXT" "$resource" ls -q --filter "label=com.docker.compose.project=$SANDBOX_PROJECT") || { result=1; continue; }
+            if [[ -n "$leftover" ]]; then echo "Project $resource survived cleanup" >&2; result=1; else echo "project-$resource=absent"; fi
+          done
+        fi
         rm -rf -- "$temp"
+        if [[ -e "$temp" ]]; then echo 'Checkout survived cleanup' >&2; result=1; else echo 'disposable-checkout=absent'; fi
       fi
       echo "Group exit: $result; reports: $ACCEPTANCE_REPORT_DIR"
       exit "$result"
     }
     trap cleanup EXIT
     exit_on_signals
-    "$root/tests/local.sh" prepare
-    "$root/tests/local.sh" up
+    if [[ "$*" == _managed-return-restart-run ]]; then guard_managed_return || exit 1; fi
+    "$run_root/tests/local.sh" prepare
+    if [[ "$*" == _managed-return-restart-run ]]; then guard_managed_return || exit 1; fi
+    if (( incoming_owned )); then
+      guard_incoming_owner state || exit 75
+      guard_incoming_compose || exit 75
+    fi
+    "$run_root/tests/local.sh" up
     for step in "$@"; do
       echo "== $step"
       if [[ "$step" == incoming-late-cutover ]]; then
@@ -239,7 +542,7 @@ case "$command" in
       elif [[ "$step" == incoming-mode-change ]]; then
         "$root/tests/local.sh" _incoming-mode-change-run
       else
-        "$root/tests/local.sh" "$step"
+        "$run_root/tests/local.sh" "$step"
       fi
     done
     ;;
@@ -257,6 +560,10 @@ case "$command" in
     fi
     ;;
   up)
+    if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
+      guard_incoming_owner state || exit 75
+      guard_incoming_compose || exit 75
+    fi
     require_state
     if [[ "${DATABASE_BACKEND:-sqlite}" == postgresql ]]; then
       compose up -d --wait entryway-postgres
@@ -270,7 +577,17 @@ case "$command" in
     # registry before any journey runs.
     "$root/tests/local.sh" registry-enroll
     ;;
+  managed-create-barrier)
+    require_state
+    shift
+    [[ "${1:-}" == -- ]] && shift
+    bash "$root/tests/support/run-managed-create-barrier.sh" "$root" "$sandbox" "$project" "$@"
+    ;;
   registry-enroll)
+    if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
+      guard_incoming_owner state || exit 75
+      guard_incoming_compose || exit 75
+    fi
     require_state
     registry_gateway=$(node --input-type=module -e 'import {readFileSync} from "node:fs"; const access=JSON.parse(readFileSync(process.argv[1], "utf8")); console.log(access.network.httpsGatewayAddress)' "$sandbox/access.json")
     registry_nodes=(entryway)
@@ -282,6 +599,10 @@ case "$command" in
       # The verifier snapshot is taken at process start; dial-address changes
       # take effect only after a restart of every Entryway node.
       echo 'registry-targets changed; restarting entryway nodes'
+      if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
+        guard_incoming_owner state || exit 75
+        guard_incoming_compose || exit 75
+      fi
       compose restart "${registry_nodes[@]}"
       compose up -d --wait "${registry_nodes[@]}"
     fi
@@ -292,11 +613,57 @@ case "$command" in
     if grep -q 'activated=true' "$registry_associate"; then
       # A node started in the bootstrap phase serves administration only until
       # restarted into the serving phase.
+      if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
+        guard_incoming_owner state || exit 75
+        guard_incoming_compose || exit 75
+      fi
       compose restart "${registry_nodes[@]}"
       compose up -d --wait "${registry_nodes[@]}"
     fi
     rm -f "$registry_associate"
     compose run --rm --no-deps test node tests/support/enroll-registry.mjs enable
+    ;;
+  incoming-before-signed-submit)
+    export ENTRYWAY_INCOMING_RESTART=1
+    exec "$root/tests/local.sh" fresh-group _incoming-before-signed-submit-run
+    ;;
+  incoming-after-signed-publication)
+    exec "$root/tests/local.sh" fresh-group _incoming-after-signed-publication-run
+    ;;
+  incoming-stock)
+    exec "$root/tests/local.sh" fresh-group _incoming-stock-run
+    ;;
+  _incoming-stock-run)
+    guard_incoming_owner state
+    guard_incoming_compose
+    expected=$(mktemp "$sandbox/.stock-expected.XXXXXX")
+    browser_hashes=$(mktemp "$sandbox/.stock-browser.XXXXXX")
+    entryway_hashes=$(mktemp "$sandbox/.stock-entryway.XXXXXX")
+    (cd "$root" && xargs -d '\n' sha256sum < "$INCOMING_SOURCE_FILES") > "$expected"
+    docker --context "$DOCKER_CONTEXT" run --rm -i --entrypoint sh "$project-browser:local" -c 'cd /app && xargs -d "\n" sha256sum' < "$INCOMING_SOURCE_FILES" > "$browser_hashes"
+    docker --context "$DOCKER_CONTEXT" exec -i "${project}-entryway-1" sh -c 'cd /app && xargs -d "\n" sha256sum' < "$INCOMING_SOURCE_FILES" > "$entryway_hashes"
+    cmp "$expected" "$browser_hashes"
+    cmp "$expected" "$entryway_hashes"
+    pds1=$(docker --context "$DOCKER_CONTEXT" inspect "${project}-pds1-1" --format '{{.Image}}')
+    pds2=$(docker --context "$DOCKER_CONTEXT" inspect "${project}-pds2-1" --format '{{.Image}}')
+    pds3=$(docker --context "$DOCKER_CONTEXT" inspect "${project}-pds3-1" --format '{{.Image}}')
+    node --input-type=module - "$ACCEPTANCE_REPORT_DIR/stock-provenance.json" "$project" "$pds1" "$pds2" "$pds3" <<'JS'
+import { writeFileSync } from 'node:fs'
+const [path, project, pds1, pds2, pds3] = process.argv.slice(2)
+writeFileSync(path, JSON.stringify({ project, sourceParity: { browser: true, entryway: true }, runtimePdsImageIds: { pds1, pds2, pds3 } }, null, 2) + '\n')
+JS
+    rm -f "$expected" "$browser_hashes" "$entryway_hashes"
+    exec "$root/tests/local.sh" incoming-public-journey
+    ;;
+  _incoming-before-signed-submit-run|_incoming-after-signed-publication-run)
+    guard_incoming_owner state
+    guard_incoming_compose
+    require_state
+    prepare_incoming_access
+    cutpoint=before
+    [[ "$command" != _incoming-after-signed-publication-run ]] || cutpoint=after
+    promote_staged_incoming_host
+    bash "$root/tests/support/run-incoming-before-signed-submit.sh" "$root" "$sandbox" "$project" "$DOCKER_CONTEXT" "$cutpoint"
     ;;
   incoming-late-cutover)
     exec "$root/tests/local.sh" fresh-group incoming-late-cutover
@@ -306,10 +673,7 @@ case "$command" in
     prepare_incoming_access
     # Enrollment is stock; a real mode change (successor, restart, check,
     # promote with the operator's declaration) makes pds1 stage-capable.
-    compose run --rm --no-deps test node tests/support/registry-admin.mjs stage pds1 mode staged
-    compose restart pds1
-    compose up -d --wait pds1
-    compose run --rm --no-deps test node tests/support/registry-admin.mjs promote pds1 --mode-declared
+    promote_staged_incoming_host
     compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" \
       -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e INCOMING_LATE_CUTOVER=1 \
       browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/incoming-late-cutover.log" | python3 "$root/scripts/ci-summary.py"
@@ -612,6 +976,19 @@ case "$command" in
       || { echo 'account-lifecycle-two-node needs the two-node PostgreSQL profile; run ./tests/local.sh fresh-group account-lifecycle-two-node' >&2; exit 2; }
     compose run --rm --no-deps -e ACCOUNT_LIFECYCLE_TWO_NODE=1 browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/account-lifecycle-two-node.log" | python3 "$root/scripts/ci-summary.py"
     ;;
+  cross-entry-managed-first)
+    require_state
+    prepare_incoming_access
+    bash "$root/tests/support/run-managed-create-barrier.sh" "$root" "$sandbox" "$project" \
+      env CROSS_ENTRY_MANAGED_FIRST=1 INCOMING_ACCESS_PATH=/run/incoming-access.json "INCOMING_PROJECT=$project" \
+      npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/cross-entry-managed-first.log" | python3 "$root/scripts/ci-summary.py"
+    ;;
+  cross-entry-incoming-first)
+    require_state
+    [[ "${DATABASE_BACKEND:-}" == postgresql && "${DEPLOYMENT_MODE:-}" == multi-node && "${ENTRYWAY_PROFILE_NODE_COUNT:-}" == 2 && -n "${DATABASE_URL:-}" ]] || { echo 'cross-entry-incoming-first needs the two-node PostgreSQL profile' >&2; exit 2; }
+    prepare_incoming_access
+    compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e CROSS_ENTRY_INCOMING_FIRST=1 browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/cross-entry-incoming-first.log" | python3 "$root/scripts/ci-summary.py"
+    ;;
   registry-placement-two-node)
     require_state
     # Local acceptance, not a CI gate. Needs the two-node PostgreSQL profile,
@@ -701,11 +1078,15 @@ JS
     compose --profile moover up -d --build --wait --no-deps pds-moover
     compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e "MOOVER_URL=$moover_url" -e INCOMING_MOOVER_JOURNEY=1 browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/incoming-moover-journey.log" | python3 "$root/scripts/ci-summary.py"
     ;;
-  migration)
+  migration|migration-empty)
     require_state
     exec 9> "$artifacts/migration.lock"
     flock -n 9 || { echo 'Another migration flow is running' >&2; exit 2; }
-    migration_command prepare
+    if [[ "$command" == migration-empty ]]; then
+      migration_command prepare --empty
+    else
+      migration_command prepare
+    fi
     compose exec -T entryway node -e "const r=require('/app/artifacts/external-migration.json');if(r.phase!=='prepared'){console.error('This fixture is not fresh; use reverify for completed state or migration-resume for a reviewed interruption.');process.exit(2)}"
     external_browser prepare
     migration_command run --stop-at=authority-handed-off
@@ -735,7 +1116,7 @@ JS
     ;;
   reverify)
     require_state
-    migration_command verify
+    migration_command reverify
     external_browser complete
     ;;
   interop-profile)
@@ -783,7 +1164,7 @@ JS
     deno task sandbox status
     ;;
   *)
-    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|registry-enroll|browser|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
+    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|transfer-history|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|managed-create-barrier -- <browser driver command...>|registry-enroll|browser|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-empty|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
     echo 'all requires a fresh project fixture; down retains state and volumes. No implicit reset.'
     ;;
 esac

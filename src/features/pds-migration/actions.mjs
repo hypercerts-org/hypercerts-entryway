@@ -32,7 +32,8 @@ export function createMigrationActions({ migration, console, accounts }) {
       const continuing =
         saved &&
         saved.targetPdsId === requestedId &&
-        (saved.phase !== "complete" || account.pdsId === requestedId);
+        (!["complete", "refused"].includes(saved.phase) ||
+          (saved.phase === "complete" && account.pdsId === requestedId));
       const choices = await accounts.placement.choices();
       const target = continuing
         ? { id: saved.targetPdsId }
@@ -64,15 +65,31 @@ export function createMigrationActions({ migration, console, accounts }) {
           { layout: "standalone" },
         );
       }
+      const operationId = value("operationId");
       try {
-        await migration.importAccount(principal, {
-          did: account.did,
-          pdsId: target.id,
-          token: `${value("challengeId")}.${token()}`,
-        });
+        if (operationId)
+          await migration.resumeForBrowser(principal, {
+            did: account.did,
+            pdsId: target.id,
+            operationId,
+          });
+        else
+          await migration.importAccount(principal, {
+            did: account.did,
+            pdsId: target.id,
+            token: value("challengeId")
+              ? `${value("challengeId")}.${token()}`
+              : undefined,
+          });
       } catch (failure) {
         const saved = await migration.status(principal, { did: account.did });
-        if (!saved || saved.phase === "complete") throw failure;
+        if (
+          !saved ||
+          ["complete", "refused"].includes(saved.phase) ||
+          (operationId &&
+            (saved.id !== operationId || saved.targetPdsId !== target.id))
+        )
+          throw failure;
         const recovery = await migration.pendingRecovery(account.did);
         const required = recovery?.state === "dispatched";
         return page(
@@ -85,6 +102,7 @@ export function createMigrationActions({ migration, console, accounts }) {
             handle: account.handle,
             target: saved.targetPdsId,
             pdsId: saved.targetPdsId,
+            operationId: saved.id,
             csrf: browser.csrf,
           }).body,
           409,
@@ -101,6 +119,7 @@ export function createMigrationActions({ migration, console, accounts }) {
           handle: account.handle,
           target: target.url ?? target.id,
           pdsId: target.id,
+          operationId: "",
           csrf: browser.csrf,
         }).body,
         200,

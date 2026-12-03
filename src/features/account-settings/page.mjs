@@ -218,7 +218,8 @@ export function mountAccountSettingsPage({
           destinations: migration ? await accounts.placement.choices() : [],
           registry: true,
           migrationRecovery:
-            migrationState && migrationState.phase !== "complete"
+            migrationState &&
+            !["complete", "refused"].includes(migrationState.phase)
               ? await migration.pendingRecovery(a.did)
               : null,
           migration,

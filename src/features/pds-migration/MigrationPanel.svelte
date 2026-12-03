@@ -1,6 +1,7 @@
 <script lang="ts">
   type Server = { id: string; url?: string };
   type Migration = {
+    id: string;
     phase: string;
     targetPdsId: string;
     updatedAt: string | number | Date;
@@ -23,7 +24,9 @@
     registry?: boolean;
   } = $props();
   let destinations = $derived(servers.filter((server) => server.id !== pdsId));
-  let pending = $derived(migrationState && migrationState.phase !== "complete");
+  let pending = $derived(
+    migrationState && !["complete", "refused"].includes(migrationState.phase),
+  );
   // A registry destination is named by its saved ID: the current eligible
   // list may no longer contain it, and its URL belongs to a host revision.
   let target = $derived(
@@ -55,9 +58,9 @@
       {#if pending}Your migration to {target} is unfinished. {recoveryRequired
           ? "Contact the service operator; retrying alone cannot settle the uncertain server request."
           : "Continue the saved migration."} Keep repository writes paused until it
-        completes.{:else}Last migration completed to {target}.{/if} Last updated {stamp(
-        migrationState.updatedAt,
-      )}.
+        completes.{:else if migrationState.phase === "refused"}The migration to {target}
+        was refused.{:else}Last migration completed to {target}.{/if} Last updated
+      {stamp(migrationState.updatedAt)}.
     </p>
   {/if}
   {#if pending && migrationState}
@@ -70,6 +73,10 @@
         type="hidden"
         name="pdsId"
         value={migrationState.targetPdsId}
+      /><input
+        type="hidden"
+        name="operationId"
+        value={migrationState.id}
       /><button type="submit" disabled={recoveryRequired}>
         {recoveryRequired
           ? "Waiting for operator recovery"
