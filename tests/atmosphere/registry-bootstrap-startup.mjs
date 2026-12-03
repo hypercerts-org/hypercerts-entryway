@@ -83,7 +83,7 @@ try {
   const earlyCompletion = childCompletion(early);
   const started = performance.now();
   await assert.rejects(
-    waitForHealthy(earlyCompletion),
+    () => waitForHealthy(earlyCompletion),
     /BootstrapStartupFailed/,
   );
   assert.ok(performance.now() - started < 3000);
