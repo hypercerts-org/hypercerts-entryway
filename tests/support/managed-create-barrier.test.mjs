@@ -58,13 +58,24 @@ test("registry barrier holds only the expected create and forwards its bytes and
     request.end();
   };
   const body = JSON.stringify({ did, handle: "synthetic.test" });
+  for (const [url, requestOptions, requestBody] of [
+    [target.replace(origin, "https://other.example"), options, body],
+    [target, { ...options, method: "GET" }, body],
+    [target, options, JSON.stringify({ did: "did:plc:other" })],
+    [`${origin}/xrpc/com.atproto.server.other`, options, body],
+  ]) {
+    const before = calls.length;
+    send(url, requestOptions, requestBody);
+    for (let attempt = 0; attempt < 50 && calls.length === before; attempt++)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(calls.length, before + 1);
+    await assert.rejects(access(join(barrier.directory, "reached")), {
+      code: "ENOENT",
+    });
+  }
   send(target, options, body);
   await barrier.reached();
-  assert.equal(calls.length, 0);
-  send(target.replace(origin, "https://other.example"), options, body);
-  send(target, { ...options, method: "GET" }, body);
-  send(target, options, JSON.stringify({ did: "did:plc:other" }));
-  send(`${origin}/xrpc/com.atproto.server.other`, options, body);
+  assert.equal(calls.length, 4);
   send(target, options, body);
   await tick();
   assert.equal(calls.length, 5);

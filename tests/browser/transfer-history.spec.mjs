@@ -72,6 +72,7 @@ async function verifyPlacement(page, did, host) {
   ).toBeTruthy();
 }
 async function move(page, email, did, host) {
+  await openAccountView(page, "Account");
   await openAccountSection(page, "Data server");
   await form(page, "migration-request")
     .getByLabel("Destination data server")
@@ -193,6 +194,7 @@ async function verifyInventory(page, did, host, fixtures) {
 }
 
 async function addBlobRecord(page, host, did, handle, bytes) {
+  await openAccountView(page, "Apps");
   await page.getByRole("link", { name: "Create app password" }).click();
   await form(page, "app-password-create")
     .getByLabel("App password name")

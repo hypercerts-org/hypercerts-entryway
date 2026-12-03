@@ -54,6 +54,7 @@ export const databaseDomains = {
     "pds-registry-targets",
   ],
   routes: [
+    "log-redaction",
     "src/features/email-login/routes.test.mjs",
     "src/features/account-settings/operation-recovery-routes.test.mjs",
   ],
