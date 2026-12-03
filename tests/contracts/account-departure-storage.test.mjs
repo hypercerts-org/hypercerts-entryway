@@ -43,23 +43,23 @@ async function fixture(t) {
     db,
     placementClaimVerifier(placement, ownership),
   );
+  const withPlacement = (row, write) =>
+    withPlacedAccountWrite(ports, row, write);
   return {
     db,
     seeded,
     storage,
+    withPlacement,
     insert: (row) =>
-      withPlacedAccountWrite(ports, row, (placed) =>
+      withPlacement(row, (placed) =>
         storage.insertAccount({ ...row, ...placed }),
       ),
     savePlacement: (host) =>
-      withPlacedAccountWrite(
-        ports,
-        { ...account, pdsId: host.id },
-        async (placed) =>
-          storage.saveAccount({
-            ...(await storage.getByDid(account.did)),
-            ...placed,
-          }),
+      withPlacement({ ...account, pdsId: host.id }, async (placed) =>
+        storage.saveAccount({
+          ...(await storage.getByDid(account.did)),
+          ...placed,
+        }),
       ),
     read: async () => (await db.read("accounts"))[0],
     update: (values) =>
@@ -95,6 +95,55 @@ test("generic account writes cannot create or change an indexed departed row", a
   assert.deepEqual(await read(), departed);
   assert.deepEqual(await db.read("account_departures"), []);
 });
+
+for (const method of ["insertAccount", "saveAccount"]) {
+  test(`${method} uses the captured authority while a write is pending`, async (t) => {
+    const { db, storage, withPlacement, insert } = await fixture(t);
+    const saving = method === "saveAccount";
+    const other = {
+      ...account,
+      did: `did:plc:${"b".repeat(24)}`,
+      email: "other@example.test",
+      handle: "other.example.test",
+      pdsId: unrelated.id,
+      pdsUrl: unrelated.url,
+    };
+    if (saving) {
+      await insert(account);
+      await insert(other);
+    }
+    const readDid = async (did) =>
+      (
+        await db.read("accounts", { where: eq(db.tables.accounts.did, did) })
+      )[0];
+    const otherBefore = await readDid(other.did);
+    const intended = { ...account, pdsId: saving ? destination.id : source.id };
+    await withPlacement(intended, async (placed) => {
+      const expected = { ...intended, ...placed };
+      const input = { ...expected };
+      const pending = storage[method](input);
+      // There is no scheduling race: this runs before the write can resume
+      // from its first await, on either database backend.
+      Object.assign(input, other, { status: "departed", pdsRevision: 99 });
+      await pending;
+
+      const stored = await readDid(expected.did);
+      assert.equal(stored.status, expected.status);
+      assert.equal(stored.email, expected.email);
+      assert.equal(stored.handle, expected.handle);
+      assert.equal(stored.pds_id, expected.pdsId);
+      assert.equal(stored.hosting_generation, saving ? 2 : 1);
+      assert.deepEqual(JSON.parse(stored.data), expected);
+      assert.deepEqual(await readDid(other.did), otherBefore);
+      assert.equal(await storage.getHandleClaim(expected.handle), expected.did);
+      assert.deepEqual(await storage.getEmailClaim(expected.email), {
+        did: expected.did,
+        purpose: "primary",
+      });
+      assert.deepEqual(await db.read("account_departures"), []);
+    });
+  });
+}
 
 test("hosting generation is owned by SQL and advances only on a settled host change", async (t) => {
   const { db, seeded, storage, insert, savePlacement, read, update } =

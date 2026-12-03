@@ -349,7 +349,9 @@ export function createAccountStorage(
         "Generic account writes cannot change departed authority",
       );
   };
-  const insertAccount = async (row: AccountRow, ownerUserId?: string) => {
+  const insertAccount = async (input: AccountRow, ownerUserId?: string) => {
+    // Validate and commit the same top-level authority, even while SQL waits.
+    const row = { ...input };
     assertAccountShape(row);
     assertNotDeparted(row.status);
     try {
@@ -374,12 +376,13 @@ export function createAccountStorage(
     }
   };
   const saveAccount = async (
-    row: AccountRow,
+    input: AccountRow,
     ownerUserId?: string,
     {
       allowSameOwnerActiveMigrationReservation = false,
     }: { allowSameOwnerActiveMigrationReservation?: boolean } = {},
   ) => {
+    const row = { ...input };
     assertAccountShape(row);
     assertNotDeparted(row.status);
     try {
