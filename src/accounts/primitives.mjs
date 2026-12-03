@@ -91,7 +91,10 @@ export function createAccountPrimitives({
       registryVerifier,
       1024 * 1024,
     );
-    const authorization = `Basic ${Buffer.from(`admin:${credentials.adminPassword}`).toString("base64")}`;
+    const basicCredentials = Buffer.from(
+      `admin:${credentials.adminPassword}`,
+    ).toString("base64");
+    const authorization = `Basic ${basicCredentials}`;
     return ownership.dispatch(
       {
         step: nsid,

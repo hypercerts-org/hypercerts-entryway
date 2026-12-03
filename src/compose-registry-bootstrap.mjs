@@ -75,7 +75,10 @@ export function createRegistryBootstrap({
     return next(error);
   });
   const admin = async (req) => {
-    const expected = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+    const basicCredentials = Buffer.from(
+      `admin:${config.adminPassword}`,
+    ).toString("base64");
+    const expected = `Basic ${basicCredentials}`;
     if (!equalSecret(canonicalBasic(req.headers.authorization), expected))
       throw new HttpError(
         401,

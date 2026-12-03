@@ -352,12 +352,10 @@ export async function createProtocolRouting({
   };
   const admin = async (req, did) => {
     const supplied = canonicalBasic(req.headers.authorization);
-    if (
-      !equalSecret(
-        supplied,
-        `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`,
-      )
-    )
+    const basicCredentials = Buffer.from(
+      `admin:${config.adminPassword}`,
+    ).toString("base64");
+    if (!equalSecret(supplied, `Basic ${basicCredentials}`))
       throw new HttpError(
         401,
         "AuthRequired",
