@@ -7,7 +7,7 @@ export async function loadPdsRegistryTargets(path) {
   try {
     const input = await readProtectedJson(path, 65_536);
     if (!input || typeof input !== "object" || Array.isArray(input))
-      throw new Error();
+      throw new Error("InvalidPdsRegistryTargets");
     const targets = new Map();
     for (const [origin, addresses] of Object.entries(input)) {
       const url = new URL(origin);
@@ -26,9 +26,10 @@ export async function loadPdsRegistryTargets(path) {
           (address) => typeof address !== "string" || !isIP(address),
         )
       )
-        throw new Error();
+        throw new Error("InvalidPdsRegistryTargets");
       const literal = url.hostname.replace(/^\[|\]$/g, "");
-      if (isIP(literal) && !addresses.includes(literal)) throw new Error();
+      if (isIP(literal) && !addresses.includes(literal))
+        throw new Error("InvalidPdsRegistryTargets");
       targets.set(origin, [...addresses]);
     }
     return targets;
@@ -49,7 +50,8 @@ export async function loadPdsRegistryVerifier(targetsPath, caPath) {
     let ca;
     try {
       const stat = await file.stat();
-      if (!stat.isFile() || stat.size > 1_048_576) throw new Error();
+      if (!stat.isFile() || stat.size > 1_048_576)
+        throw new Error("InvalidPdsRegistryVerifier");
       const buffer = Buffer.alloc(1_048_577);
       let used = 0;
       while (used < buffer.length) {
@@ -62,7 +64,8 @@ export async function loadPdsRegistryVerifier(targetsPath, caPath) {
         if (!bytesRead) break;
         used += bytesRead;
       }
-      if (!used || used > 1_048_576) throw new Error();
+      if (!used || used > 1_048_576)
+        throw new Error("InvalidPdsRegistryVerifier");
       ca = buffer.subarray(0, used);
     } finally {
       await file.close();
@@ -72,7 +75,7 @@ export async function loadPdsRegistryVerifier(targetsPath, caPath) {
         /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
     const certificates = text.match(expression);
     if (!certificates?.length || text.replace(expression, "").trim())
-      throw new Error();
+      throw new Error("InvalidPdsRegistryVerifier");
     for (const certificate of certificates) new X509Certificate(certificate);
     return snapshotPdsRegistryVerifier({ targets, ca });
   } catch {

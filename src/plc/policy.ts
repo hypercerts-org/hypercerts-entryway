@@ -42,7 +42,7 @@ export function registryPlcEndpoint(
       url.search ||
       url.hash
     )
-      throw new Error();
+      throw new Error("InvalidPlcOperation");
     return url.origin;
   } catch {
     throw new PlcError(

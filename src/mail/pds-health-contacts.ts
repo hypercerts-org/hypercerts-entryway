@@ -11,7 +11,7 @@ export async function loadPdsHealthContacts(
   try {
     const raw = await readProtectedJson(path, 65_536);
     if (!raw || typeof raw !== "object" || Array.isArray(raw))
-      throw new Error();
+      throw new Error("InvalidPdsHealthContacts");
     const input = raw as Record<string, unknown>;
     if (
       Object.keys(input).some((key) => !["fleet", "hosts"].includes(key)) ||
@@ -21,7 +21,7 @@ export async function loadPdsHealthContacts(
           typeof input.hosts !== "object" ||
           Array.isArray(input.hosts)))
     )
-      throw new Error();
+      throw new Error("InvalidPdsHealthContacts");
     const hosts: Record<string, string> = Object.create(null);
     for (const [id, value] of Object.entries(
       (input.hosts ?? {}) as Record<string, unknown>,
@@ -30,7 +30,7 @@ export async function loadPdsHealthContacts(
         !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) ||
         typeof value !== "string"
       )
-        throw new Error();
+        throw new Error("InvalidPdsHealthContacts");
       hosts[id] = validateMailAddress(value);
     }
     return {
