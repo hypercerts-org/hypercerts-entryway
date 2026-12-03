@@ -103,7 +103,7 @@ export async function createApp({
   if (testClient) {
     const { mountClient } =
       await import("../tests/fixtures/synthetic-client.mjs");
-    await mountClient({ app: clientRouter, db, config, ...(testClient ?? {}) });
+    await mountClient({ app: clientRouter, db, config, ...testClient });
   }
   app.use((req, res, next) => {
     if (req.hostname === new URL(config.clientUrl).hostname)
