@@ -30,14 +30,29 @@ health() {
   done
   return 1
 }
+# Terminate the live browser then print
+# the bounded log with numeric codes redacted. The log holds no credentials.
+browser_failure_detail() {
+  if [[ -n "$browser_pid" ]] && kill -0 "$browser_pid" 2>/dev/null; then
+    kill -TERM "$browser_pid" 2>/dev/null || true
+    for _ in {1..20}; do kill -0 "$browser_pid" 2>/dev/null || break; sleep 1; done
+  fi
+  echo '--- managed-return browser log (tail) ---' >&2
+  tail -n 80 "$directory/browser.log" 2>/dev/null | sed -E 's/[0-9]{6,}/[digits]/g' | cut -c1-400 >&2 || true
+}
 wait_file() {
   local path=$1
   for _ in {1..170}; do
     [[ -f "$path" && ! -L "$path" ]] && return
-    [[ -z "$browser_pid" ]] || kill -0 "$browser_pid" 2>/dev/null || return 1
+    if [[ -n "$browser_pid" ]] && ! kill -0 "$browser_pid" 2>/dev/null; then
+      echo "Managed return browser exited before checkpoint: $(basename "$path")" >&2
+      browser_failure_detail
+      return 1
+    fi
     sleep 1
   done
   echo "Managed return checkpoint timed out: $(basename "$path")" >&2
+  browser_failure_detail
   return 1
 }
 finish() {

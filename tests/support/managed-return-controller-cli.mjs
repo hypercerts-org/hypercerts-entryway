@@ -182,19 +182,34 @@ if (phase === "arm") {
   let historyIds;
   let custodyCid;
   try {
-    const histories = database
+    // These raw rows store dates through the database boundary as {$date}
+    // wrappers, so Date.parse yields NaN for every completedAt and the former
+    // timestamp sort ordered the chain arbitrarily. Rebuild the A->B->C->A
+    // chain from its endpoints instead.
+    const completeHistories = database
       .prepare("SELECT value FROM key_value_state WHERE namespace = ?")
       .all("migration:history")
       .map(({ value }) => JSON.parse(value))
-      .filter((item) => item.did === ready.did && item.phase === "complete")
-      .sort(
-        (left, right) =>
-          Date.parse(left.completedAt) - Date.parse(right.completedAt),
-      );
-    assert.equal(histories.length, 3);
-    assert.equal(histories[0].sourcePdsId, current.operation.targetPdsId);
-    assert.equal(histories[1].sourcePdsId, histories[0].targetPdsId);
+      .filter((item) => item.did === ready.did && item.phase === "complete");
+    assert.equal(completeHistories.length, 3);
+    const returned = completeHistories.filter(
+      (item) => item.id === completed.operationId,
+    );
+    assert.equal(returned.length, 1);
+    const departures = completeHistories.filter(
+      (item) => item.id !== completed.operationId,
+    );
+    const first = departures.filter(
+      (item) => item.sourcePdsId === current.operation.targetPdsId,
+    );
+    assert.equal(first.length, 1);
+    const second = departures.filter(
+      (item) => item.sourcePdsId === first[0].targetPdsId,
+    );
+    assert.equal(second.length, 1);
+    const histories = [first[0], second[0], returned[0]];
     assert.equal(histories[2].sourcePdsId, histories[1].targetPdsId);
+    assert.equal(histories[2].targetPdsId, histories[0].sourcePdsId);
     assert.equal(histories[2].id, completed.operationId);
     assert.equal(histories[2].returnIntent.priorOperationId, histories[0].id);
     historyIds = histories.map((item) => item.id);

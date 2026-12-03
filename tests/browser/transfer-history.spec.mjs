@@ -132,7 +132,10 @@ async function move(page, email, did, host) {
   expect(operation.id).toBeTruthy();
   return operation;
 }
-async function verifyInventory(page, did, host, fixtures) {
+// `staleBlobs` names blobs of records deleted elsewhere. Stock importRepo
+// deletes such a record but leaves its record_blob row, so a retained host may
+// still list the blob; the repository records stay exact either way.
+async function verifyInventory(page, did, host, fixtures, staleBlobs = []) {
   const exported = await page.request.get(
     `${host.url}/xrpc/com.atproto.sync.getRepo`,
     { params: { did } },
@@ -194,7 +197,9 @@ async function verifyInventory(page, did, host, fixtures) {
       .map(({ uri, cid }) => ({ uri, cid }))
       .sort((a, b) => a.uri.localeCompare(b.uri)),
   );
-  expect(cids.sort()).toEqual(fixtures.map((fixture) => fixture.blob).sort());
+  expect(cids.sort()).toEqual(
+    [...fixtures.map((fixture) => fixture.blob), ...staleBlobs].sort(),
+  );
   for (const fixture of fixtures) {
     const blob = await page.request.get(
       `${host.url}/xrpc/com.atproto.sync.getBlob`,
@@ -206,7 +211,15 @@ async function verifyInventory(page, did, host, fixtures) {
   return { signingKey: key, repoCommit: String(verified.commit.cid) };
 }
 
-async function addBlobRecord(page, host, did, handle, bytes) {
+async function addBlobRecord(
+  page,
+  host,
+  did,
+  handle,
+  bytes,
+  progress = () => {},
+) {
+  progress("blob-apps-view");
   await openAccountView(page, "Apps");
   await page.getByRole("link", { name: "Create app password" }).click();
   await form(page, "app-password-create")
@@ -214,8 +227,10 @@ async function addBlobRecord(page, host, did, handle, bytes) {
     .fill(
       `transfer ${host.id} ${createHash("sha256").update(bytes).digest("hex").slice(0, 12)}`,
     );
+  progress("blob-password-submit");
   await form(page, "app-password-create").getByRole("button").click();
   const password = await page.getByTestId("app-password").textContent();
+  progress("blob-password-shown");
   const session = await page.request.post(
     `${host.url}/xrpc/com.atproto.server.createSession`,
     { data: { identifier: handle, password } },
@@ -227,6 +242,7 @@ async function addBlobRecord(page, host, did, handle, bytes) {
     { headers: { ...auth, "content-type": "text/plain" }, data: bytes },
   );
   expect(uploaded.ok()).toBeTruthy();
+  progress("blob-uploaded");
   const { blob } = await uploaded.json();
   const created = await page.request.post(
     `${host.url}/xrpc/com.atproto.repo.createRecord`,
@@ -246,6 +262,7 @@ async function addBlobRecord(page, host, did, handle, bytes) {
     },
   );
   expect(created.ok()).toBeTruthy();
+  progress("blob-record-created");
   await page.goto(`${config.issuer}/account`);
   const { uri, cid } = await created.json();
   return { uri, cid, blob: blob.ref.$link, bytes };
@@ -395,6 +412,11 @@ for (const shape of ["empty", "populated", "retained-host-return"]) {
   });
 }
 
+// Bound each browser action so a missing control fails with Playwright's own
+// locator detail before the controller's checkpoint expires.
+if (process.env.MANAGED_RETURN_RESTART === "1")
+  test.use({ actionTimeout: 30_000 });
+
 // A controller owns the private directory and supplies the armed/restarted/final
 // evidence; this test never manufactures recovery isolation or drain claims.
 if (process.env.MANAGED_RETURN_RESTART === "1")
@@ -405,6 +427,7 @@ if (process.env.MANAGED_RETURN_RESTART === "1")
     expect(run).toMatch(/^[a-z0-9-]+$/);
     expect(hosts.every(Boolean)).toBeTruthy();
     const [a, b, c] = hosts;
+    const step = (name) => console.log(`managed-return step=${name}`);
     const marker = (name) => join(directory, `${name}.json`);
     const publish = async (name, value) => {
       const temporary = join(directory, `.browser-${randomUUID()}`);
@@ -437,6 +460,7 @@ if (process.env.MANAGED_RETURN_RESTART === "1")
       .slice(0, 10);
     const handle = `move-${label}.entryway.atmosbox.test`;
     await signIn(page, email, true, handle);
+    step("signed-in");
     const did = await page.getByTestId("account-did").textContent();
     const kept = await addBlobRecord(
       page,
@@ -453,8 +477,11 @@ if (process.env.MANAGED_RETURN_RESTART === "1")
       `delete away ${run}`,
     );
     const original = await verifyInventory(page, did, a, [kept, deleted]);
+    step("original-inventory");
     const first = await move(page, email, did, b);
+    step("moved-b");
     const second = await move(page, email, did, c);
+    step("moved-c");
     expect(first.id).not.toBe(second.id);
     await openAccountView(page, "Apps");
     await page.getByRole("link", { name: "Create app password" }).click();
@@ -463,11 +490,16 @@ if (process.env.MANAGED_RETURN_RESTART === "1")
       .fill(`return edits ${run}`);
     await form(page, "app-password-create").getByRole("button").click();
     const password = await page.getByTestId("app-password").textContent();
+    step("app-password");
+    // The one-time result page has no account navigation; return to Home as
+    // addBlobRecord does before the next navigation.
+    await page.goto(`${config.issuer}/account`);
     const session = await page.request.post(
       `${c.url}/xrpc/com.atproto.server.createSession`,
       { data: { identifier: handle, password } },
     );
     expect(session.ok()).toBeTruthy();
+    step("session-c");
     const auth = {
       authorization: `Bearer ${(await session.json()).accessJwt}`,
     };
@@ -484,6 +516,7 @@ if (process.env.MANAGED_RETURN_RESTART === "1")
     );
     expect(get.ok()).toBeTruthy();
     const existing = await get.json();
+    step("got-record");
     const updated = await page.request.post(
       `${c.url}/xrpc/com.atproto.repo.putRecord`,
       {
@@ -499,6 +532,7 @@ if (process.env.MANAGED_RETURN_RESTART === "1")
     );
     expect(updated.ok()).toBeTruthy();
     kept.cid = (await updated.json()).cid;
+    step("put-record");
     const removal = await page.request.post(
       `${c.url}/xrpc/com.atproto.repo.deleteRecord`,
       {
@@ -511,21 +545,26 @@ if (process.env.MANAGED_RETURN_RESTART === "1")
       },
     );
     expect(removal.ok()).toBeTruthy();
+    step("deleted-record");
     const added = await addBlobRecord(
       page,
       c,
       did,
       handle,
       `added on C ${run}`,
+      step,
     );
     const fixtures = [kept, added];
+    step("added-blob");
     const source = await verifyInventory(page, did, c, fixtures);
+    step("source-inventory");
     const beforeAudit = await plcAudit(page, did);
     const previous = beforeAudit.at(-1);
     expect(previous.operation.verificationMethods.atproto).toBe(
       source.signingKey,
     );
     await expectRepoActive(page, did, a, false);
+    step("repo-inactive");
     await publish("ready", {
       did,
       predecessor: previous.cid,
@@ -673,7 +712,9 @@ if (process.env.MANAGED_RETURN_RESTART === "1")
       .poll(() => projection().operation.phase, { timeout: 120000 })
       .toBe("complete");
     await signIn(page, email, false);
-    const returned = await verifyInventory(page, did, a, fixtures);
+    const returned = await verifyInventory(page, did, a, fixtures, [
+      deleted.blob,
+    ]);
     expect(returned.signingKey).toBe(original.signingKey);
     expect(fixtures.some((fixture) => fixture.uri === deleted.uri)).toBe(false);
     await expectRepoActive(page, did, a, true);
