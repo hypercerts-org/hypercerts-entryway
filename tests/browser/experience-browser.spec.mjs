@@ -1,10 +1,17 @@
 import { test, expect } from "@playwright/test";
 import { captureGallery } from "./support/visual-gallery.mjs";
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, readFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
-import { openDatabase } from "../../dist/src/database/connection.js";
+import { placementClaimVerifier } from "../../dist/src/database/drizzle/pds-placement.js";
+import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
+import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
+import {
+  openSandboxDatabase,
+  sandboxRegistry,
+} from "../support/sandbox-registry.mjs";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   countMailpitMessages,
   NoMailpitMessageError,
@@ -13,12 +20,7 @@ import {
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
 
-const config = JSON.parse(
-  readFileSync(
-    process.env.SERVICE_CONFIG_PATH ?? "./.runtime/config.json",
-    "utf8",
-  ),
-);
+const config = await readSandboxConfig();
 const databasePath =
   process.env.TEST_ACCOUNT_DATABASE_PATH ??
   "/entryway-data/account-authority.sqlite";
@@ -338,7 +340,10 @@ test("resend invalidates the previous OTP and email correction binds the same fl
     }));
     expect(widths.page).toBeLessThanOrEqual(widths.viewport + 1);
     await expect(
-      page.getByText(`Your account data is hosted at ${config.pds[0].url}.`),
+      page.getByText(
+        // The registry stores the host URL in canonical form.
+        `Your account data is hosted at ${new URL(config.pds[0].url).href}.`,
+      ),
     ).toBeVisible();
   } finally {
     await context.close();
@@ -511,8 +516,21 @@ test("reserved external migration email remains usable by its verified owner", a
     .slice(0, 24);
   const did = `did:plc:${didSuffix}`;
   const handle = `reserved-${runId}.entryway.atmosbox.test`;
-  const db = await openDatabase({ backend: "sqlite", path: databasePath });
-  const accountStorage = createAccountStorage(db, config.pds);
+  const db = await openSandboxDatabase({
+    backend: "sqlite",
+    path: databasePath,
+  });
+  const { placement } = await sandboxRegistry(db, config);
+  const ownership = createOperationOwnership({
+    store: createOperationOwnershipStore(db),
+  });
+  // The reservation is admitted the way external migration admits it: inside
+  // its own operation, against a placement reservation on the target host.
+  // The fixture hosts are not a host source.
+  const accountStorage = createAccountStorage(
+    db,
+    placementClaimVerifier(placement, ownership),
+  );
   let reservationCreated = false;
   try {
     const ownerContext = await browser.newContext({ ignoreHTTPSErrors: false });
@@ -563,7 +581,7 @@ test("reserved external migration email remains usable by its verified owner", a
         sessionId: session.id,
       }),
     ).toMatchObject({ userId: user.id });
-    await accountStorage.reserveExternalMigration({
+    const reservation = {
       workflowId,
       did,
       handle,
@@ -571,7 +589,31 @@ test("reserved external migration email remains usable by its verified owner", a
       sessionId: session.id,
       targetPdsId: "pds1",
       targetPdsUrl: config.pds.find((pds) => pds.id === "pds1").url,
-    });
+    };
+    if (placement) {
+      const request = { workflowId, targetPdsUrl: reservation.targetPdsUrl };
+      await ownership.run(
+        did,
+        { kind: "external-migration", request, completeOnReturn: true },
+        () =>
+          db.transact(async () => {
+            const placed = await placement.reserve(
+              ownership.currentClaim,
+              "external-migration",
+              createHash("sha256")
+                .update(JSON.stringify(request))
+                .digest("hex"),
+              ["external-target-key"],
+              "pds1",
+            );
+            await accountStorage.reserveExternalMigration({
+              ...reservation,
+              targetPdsUrl: placed.public_target,
+              targetPdsRevision: placed.revision,
+            });
+          }),
+      );
+    } else await accountStorage.reserveExternalMigration(reservation);
     reservationCreated = true;
     await ownerContext.close();
 

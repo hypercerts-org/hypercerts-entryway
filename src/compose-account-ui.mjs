@@ -67,17 +67,19 @@ export function mountAccountUi(context) {
       renderLifecyclePanel({ csrf, did: accountContext.did, status: a.status })
         .body,
     renderMigration: ({
-      config,
       a,
       csrf,
       accountContext,
       migrationState,
       migrationRecovery,
       migration,
+      destinations,
+      registry,
     }) =>
       migration
         ? renderMigrationPanel({
-            servers: config.pds,
+            servers: destinations,
+            registry,
             pdsId: a.pdsId,
             csrf,
             did: accountContext.did,

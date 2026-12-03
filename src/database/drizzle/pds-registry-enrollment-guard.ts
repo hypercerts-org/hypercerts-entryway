@@ -1,0 +1,500 @@
+import { and, eq, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
+import { isValidDid } from "@atproto/syntax";
+import type { DatabaseExecutor, StoredRow, TableName } from "../executor.js";
+import { assertCompletedSignupReferences } from "./pds-signup-reference-proof.js";
+import type {
+  PdsHostConfiguration,
+  PdsHostRevision,
+} from "../pds-registry.port.js";
+
+/**
+ * Credential rows of one host that carry one inbound digest, on any revision.
+ * Inbound token identity and revocation are host-wide: stage, promote and
+ * revoke all select the rows through this one predicate.
+ */
+export function sameHostInboundDigest(
+  db: DatabaseExecutor,
+  hostId: string,
+  inboundDigest: string,
+) {
+  const credentials = db.tables.pds_host_credentials;
+  return and(
+    eq(credentials.host_id, hostId),
+    eq(credentials.inbound_digest, inboundDigest),
+  )!;
+}
+
+// This first-enrollment guard deliberately requires an empty product authority.
+// It does not attempt to interpret or migrate historical workflow journals.
+const productTables: TableName[] = [
+  "user",
+  "session",
+  "account",
+  "verification",
+  "accounts",
+  "handle_claims",
+  "email_claims",
+  "account_bindings",
+  "backup_emails",
+  "migration_reservations",
+  "arrivals",
+  "arrival_code",
+  "arrival_reservations",
+  "arrival_signed_operations",
+  "arrival_replay",
+  "arrival_attempts",
+  "arrival_families",
+  "key_value_state",
+  "migration_workflow",
+  "migration_checkpoint",
+  "migration_snapshot_manifest",
+  "migration_custody_inventory",
+  "custody_operations",
+  "custody_observations",
+  "custody_history",
+  "pds_placement_reservations",
+  "authority_operations",
+  "operation_admissions",
+  "external_operation_attempts",
+];
+
+function canonicalDid(did: string): string {
+  if (!isValidDid(did)) throw new Error("PdsEnrollmentIdentityInvalid");
+  if (did.startsWith("did:plc:")) {
+    const value = did.slice(8);
+    if (!/^[a-z2-7]{24}$/.test(value))
+      throw new Error("PdsEnrollmentIdentityInvalid");
+    return did;
+  }
+  if (!did.startsWith("did:web:"))
+    throw new Error("PdsEnrollmentIdentityInvalid");
+  try {
+    const [authority, ...path] = did.slice(8).split(":");
+    if (!authority || path.some((part) => !part))
+      throw new Error("PdsEnrollmentIdentityInvalid");
+    const decodedAuthority = decodeURIComponent(authority);
+    const url = new URL(`https://${decodedAuthority}/`);
+    if (
+      url.username ||
+      url.password ||
+      url.pathname !== "/" ||
+      url.search ||
+      url.hash
+    )
+      throw new Error("PdsEnrollmentIdentityInvalid");
+    const decodedPath = path.map((part) => decodeURIComponent(part));
+    if (
+      decodedPath.some(
+        (part) => part.includes("/") || part === "." || part === "..",
+      )
+    )
+      throw new Error("PdsEnrollmentIdentityInvalid");
+    return JSON.stringify(["did:web", url.host, ...decodedPath]);
+  } catch {
+    throw new Error("PdsEnrollmentIdentityInvalid");
+  }
+}
+function canonicalEndpoint(value: string): string {
+  try {
+    const url = new URL(value);
+    if (
+      url.protocol !== "https:" ||
+      url.username ||
+      url.password ||
+      url.pathname.includes("%") ||
+      url.search ||
+      url.hash
+    )
+      throw new Error("PdsEnrollmentIdentityInvalid");
+    return url.href;
+  } catch {
+    throw new Error("PdsEnrollmentIdentityInvalid");
+  }
+}
+
+/** Unbound-key operations that never reached a host are not product references. */
+async function assertOnlyUnusedUnboundKeys(db: DatabaseExecutor) {
+  for (const operation of await db.read("authority_operations")) {
+    if (
+      operation.kind !== "unbound-key" ||
+      operation.state !== "complete" ||
+      operation.pending ||
+      operation.phase !== "unbound-key-unused"
+    )
+      throw new Error("PdsEnrollmentReferencesExist");
+    const attempts = await db.read("external_operation_attempts", {
+      where: eq(
+        db.tables.external_operation_attempts.operation_id,
+        operation.id,
+      ),
+      limit: 1,
+    });
+    const placements = await db.read("pds_placement_reservations", {
+      where: eq(
+        db.tables.pds_placement_reservations.operation_id,
+        operation.id,
+      ),
+    });
+    if (
+      attempts.length ||
+      placements.some(
+        (placement) =>
+          placement.purpose !== "unbound-key" || placement.state !== "released",
+      )
+    )
+      throw new Error("PdsEnrollmentReferencesExist");
+  }
+}
+
+async function tableHasReferences(
+  db: DatabaseExecutor,
+  table: TableName,
+  ignoreReleasedPlacements: boolean,
+): Promise<boolean> {
+  const ignoreReleased =
+    table === "pds_placement_reservations" && ignoreReleasedPlacements;
+  const rows = await db.read(
+    table,
+    ignoreReleased
+      ? {
+          where: ne(db.tables.pds_placement_reservations.state, "released"),
+          limit: 1,
+        }
+      : { limit: 1 },
+  );
+  return rows.length > 0;
+}
+
+/** Conservative reference proof for fresh-only lifecycle operations. */
+export async function assertNoPdsAuthorityReferences(
+  db: DatabaseExecutor,
+  ignoreReleasedPlacements = false,
+): Promise<void> {
+  for (const table of productTables) {
+    if (table === "authority_operations" && ignoreReleasedPlacements)
+      await assertOnlyUnusedUnboundKeys(db);
+    else if (await tableHasReferences(db, table, ignoreReleasedPlacements))
+      throw new Error("PdsEnrollmentReferencesExist");
+  }
+  if (
+    (
+      await db.read("mail_outbox", {
+        where: or(
+          ne(db.tables.mail_outbox.purpose, "pds-health"),
+          ne(db.tables.mail_outbox.message_kind, "admin"),
+        ),
+        limit: 1,
+      })
+    ).length
+  )
+    throw new Error("PdsEnrollmentReferencesExist");
+}
+
+/** Must be called within the transaction that records attestation or association. */
+export async function assertFreshPdsEnrollment(
+  db: DatabaseExecutor,
+  candidate: PdsHostRevision,
+): Promise<void> {
+  const phases = await db.read("authority_phase");
+  if (phases.length !== 1 || phases[0]?.id !== 1)
+    throw new Error("PdsEnrollmentModeConflict");
+  if (phases[0].phase === "bootstrap" && phases[0].generation === 1)
+    await assertNoPdsAuthorityReferences(db);
+  else if (phases[0].phase === "registry-serving" && phases[0].generation === 2)
+    await assertNoPdsHostReferences(db, candidate.hostId);
+  else throw new Error("PdsEnrollmentModeConflict");
+  const did = canonicalDid(candidate.serviceDid);
+  const endpoints = new Set([
+    canonicalEndpoint(candidate.publicUrl),
+    canonicalEndpoint(candidate.internalUrl),
+  ]);
+  for (const revision of await db.read("pds_host_revisions")) {
+    if (revision.host_id === candidate.hostId) continue;
+    if (
+      canonicalDid(revision.service_did) === did ||
+      endpoints.has(canonicalEndpoint(revision.public_url)) ||
+      endpoints.has(canonicalEndpoint(revision.internal_url))
+    )
+      throw new Error("PdsEnrollmentAliasConflict");
+  }
+}
+
+/** Serialize staging with association: associated historical aliases remain reserved. */
+export async function assertNoAssociatedPdsAlias(
+  db: DatabaseExecutor,
+  candidate: PdsHostConfiguration,
+): Promise<void> {
+  const did = canonicalDid(candidate.serviceDid);
+  const endpoints = new Set([
+    canonicalEndpoint(candidate.publicUrl),
+    canonicalEndpoint(candidate.internalUrl),
+  ]);
+  const associated = new Set(
+    (await db.read("pds_hosts"))
+      .filter((host) => host.association === "associated")
+      .map((host) => host.id),
+  );
+  if (!associated.size) return;
+  for (const revision of await db.read("pds_host_revisions")) {
+    // A successor repeats its own host's frozen identity; only other hosts alias.
+    if (revision.host_id === candidate.hostId) continue;
+    if (!associated.has(revision.host_id)) continue;
+    if (
+      canonicalDid(revision.service_did) === did ||
+      endpoints.has(canonicalEndpoint(revision.public_url)) ||
+      endpoints.has(canonicalEndpoint(revision.internal_url))
+    )
+      throw new Error("PdsEnrollmentAliasConflict");
+  }
+}
+
+interface AccountHostReference {
+  pdsId: string;
+  pdsUrl: string;
+  pdsRevision: number;
+}
+
+/** The host mapping saved on an account; any other shape is not decoded. */
+function accountHostReference(
+  account: StoredRow<"accounts">,
+): AccountHostReference {
+  let data: unknown;
+  try {
+    data = JSON.parse(account.data);
+  } catch {
+    throw new Error("PdsEnrollmentReferencesUnmapped");
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data))
+    throw new Error("PdsEnrollmentReferencesUnmapped");
+  const record = data as Record<string, unknown>;
+  if (
+    record.pdsId !== account.pds_id ||
+    typeof record.pdsUrl !== "string" ||
+    typeof record.pdsRevision !== "number" ||
+    !Number.isSafeInteger(record.pdsRevision) ||
+    record.pdsRevision < 1
+  )
+    throw new Error("PdsEnrollmentReferencesUnmapped");
+  return {
+    pdsId: account.pds_id,
+    pdsUrl: record.pdsUrl,
+    pdsRevision: record.pdsRevision,
+  };
+}
+
+async function assertAccountHostReference(
+  db: DatabaseExecutor,
+  account: StoredRow<"accounts">,
+  hostId: string,
+  identities: Set<string>,
+  endpoints: Set<string>,
+): Promise<void> {
+  const reference = accountHostReference(account);
+  const url = canonicalEndpoint(reference.pdsUrl);
+  if (
+    account.pds_id === hostId ||
+    endpoints.has(url) ||
+    identities.has(canonicalDid(account.did))
+  )
+    throw new Error("PdsEnrollmentReferencesExist");
+  const [revision] = await db.read("pds_host_revisions", {
+    where: and(
+      eq(db.tables.pds_host_revisions.host_id, account.pds_id),
+      eq(db.tables.pds_host_revisions.revision, reference.pdsRevision),
+    ),
+  });
+  const [host] = await db.read("pds_hosts", {
+    where: eq(db.tables.pds_hosts.id, account.pds_id),
+  });
+  const [association] = await db.read("pds_host_enrollment_events", {
+    where: and(
+      eq(db.tables.pds_host_enrollment_events.host_id, account.pds_id),
+      eq(db.tables.pds_host_enrollment_events.revision, reference.pdsRevision),
+      or(
+        eq(db.tables.pds_host_enrollment_events.kind, "associate"),
+        eq(db.tables.pds_host_enrollment_events.kind, "promote"),
+      ),
+    ),
+  });
+  if (
+    !revision ||
+    host?.association !== "associated" ||
+    !association ||
+    canonicalEndpoint(revision.public_url) !== url
+  )
+    throw new Error("PdsEnrollmentReferencesUnmapped");
+  if (
+    identities.has(canonicalDid(revision.service_did)) ||
+    endpoints.has(canonicalEndpoint(revision.public_url)) ||
+    endpoints.has(canonicalEndpoint(revision.internal_url))
+  )
+    throw new Error("PdsEnrollmentReferencesExist");
+}
+
+// These tables contain identity and authentication state only; the account
+// rows own their DID-to-host mapping. Every other product table remains
+// fail-closed until its retained host references have an explicit decoder.
+const accountOnlyTables = new Set<TableName>([
+  "user",
+  "session",
+  "account",
+  "verification",
+  "accounts",
+  "handle_claims",
+  "email_claims",
+  "account_bindings",
+  "backup_emails",
+  "key_value_state",
+  "pds_placement_reservations",
+  "authority_operations",
+  "operation_admissions",
+  "external_operation_attempts",
+  "custody_operations",
+  "custody_history",
+  "custody_observations",
+  "migration_custody_inventory",
+]);
+
+async function assertNoUndecodedProductRows(db: DatabaseExecutor) {
+  for (const table of productTables) {
+    if (
+      !accountOnlyTables.has(table) &&
+      (await db.read(table, { limit: 1 })).length
+    )
+      throw new Error("PdsEnrollmentReferencesUnmapped");
+  }
+  // Sign-in OTP mail belongs to the browser identity, independently of any
+  // PDS. Unknown mail purposes remain a conservative reference blocker.
+  for (const message of await db.read("mail_outbox")) {
+    if (
+      (message.purpose === "pds-health" && message.message_kind === "admin") ||
+      (message.purpose === "sign-in" && message.message_kind === "otp")
+    )
+      continue;
+    throw new Error("PdsEnrollmentReferencesUnmapped");
+  }
+}
+
+/**
+ * Conservative host proof. A record whose host authority is not yet decoded
+ * blocks the operation; callers must hold the physical authority transaction.
+ */
+export async function assertNoPdsHostReferences(
+  db: DatabaseExecutor,
+  hostId: string,
+): Promise<void> {
+  const revisions = (await db.read("pds_host_revisions")).filter(
+    (revision) => revision.host_id === hostId,
+  );
+  if (!revisions.length) throw new Error("PdsEnrollmentIdentityInvalid");
+  const identities = new Set(
+    revisions.map((revision) => canonicalDid(revision.service_did)),
+  );
+  const endpoints = new Set(
+    revisions.flatMap((revision) => [
+      canonicalEndpoint(revision.public_url),
+      canonicalEndpoint(revision.internal_url),
+    ]),
+  );
+  for (const account of await db.read("accounts"))
+    await assertAccountHostReference(
+      db,
+      account,
+      hostId,
+      identities,
+      endpoints,
+    );
+  await assertCompletedSignupReferences(
+    db,
+    hostId,
+    identities,
+    endpoints,
+    canonicalDid,
+    canonicalEndpoint,
+  );
+  await assertNoUndecodedProductRows(db);
+}
+
+const modeWorkPurposes = [
+  "incoming-arrival",
+  "external-migration",
+  "managed-migration",
+  "registration",
+  "unbound-key",
+] as const;
+export type PdsModeWorkPurpose = (typeof modeWorkPurposes)[number];
+
+export interface PdsUnfinishedModeWork {
+  /** Claimed arrivals that are neither completed nor cancelled. */
+  claimedArrivals: number;
+  /**
+   * Reserved or dispatched destination reservations whose operation is missing
+   * or unfinished, by purpose. This covers incoming arrivals, external imports,
+   * managed moves into the host, signups and standalone signing keys.
+   */
+  reservations: Record<PdsModeWorkPurpose, number>;
+}
+
+/**
+ * Work on this host that a change of staged incoming migration capability
+ * would strand. Reads only; callers must share the authority transaction that
+ * changes the active revision.
+ */
+export async function unfinishedModeWork(
+  db: DatabaseExecutor,
+  hostId: string,
+): Promise<PdsUnfinishedModeWork> {
+  const arrivals = db.tables.arrivals,
+    reservations = db.tables.pds_placement_reservations,
+    operations = db.tables.authority_operations;
+  const claimedArrivals = (
+    await db.read("arrivals", {
+      where: and(
+        eq(arrivals.pds_id, hostId),
+        isNotNull(arrivals.claim_operation_id),
+        isNull(arrivals.completed_at),
+        isNull(arrivals.cancelled_at),
+      )!,
+    })
+  ).length;
+  const counts = Object.fromEntries(
+    modeWorkPurposes.map((purpose) => [purpose, 0]),
+  ) as Record<PdsModeWorkPurpose, number>;
+  const held = await db.read("pds_placement_reservations", {
+    where: and(
+      eq(reservations.host_id, hostId),
+      inArray(reservations.state, ["reserved", "dispatched"]),
+      inArray(reservations.purpose, [...modeWorkPurposes]),
+    )!,
+  });
+  const finished = new Set(
+    held.length
+      ? (
+          await db.read("authority_operations", {
+            where: inArray(
+              operations.id,
+              held.map((reservation) => reservation.operation_id),
+            ),
+          })
+        )
+          .filter(
+            (operation) => !operation.pending && operation.state === "complete",
+          )
+          .map((operation) => operation.id)
+      : [],
+  );
+  for (const reservation of held)
+    if (!finished.has(reservation.operation_id))
+      counts[reservation.purpose as PdsModeWorkPurpose] += 1;
+  return { claimedArrivals, reservations: counts };
+}
+
+/** Refuses a mode change while any work counted by unfinishedModeWork remains. */
+export async function assertNoUnfinishedModeWork(
+  db: DatabaseExecutor,
+  hostId: string,
+): Promise<void> {
+  const work = await unfinishedModeWork(db, hostId);
+  if (work.claimedArrivals || Object.values(work.reservations).some(Boolean))
+    throw new Error("PdsModeChangeBlocked");
+}

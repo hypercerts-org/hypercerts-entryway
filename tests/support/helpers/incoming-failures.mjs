@@ -264,6 +264,26 @@ export async function browserPost(page, config, path, body, { form } = {}) {
 export const incomingPost = (page, config, path, body) =>
   browserPost(page, config, path, body);
 
+/**
+ * Email-code sign-in, a fresh incoming code and the JSON preparation of an
+ * arrival for `did`. Returns the prepared body (`migrationMode`, `operationId`,
+ * `arrivalCode`, `destinationEndpoint` and, only for a stock offer, `handoff`).
+ * The arrival code is for the caller only: it is never logged or displayed.
+ */
+export async function prepareIncoming(page, config, { did, handle, email }) {
+  await signInByEmail(page, config, email);
+  const otp = await freshIncomingCode(page, config, email);
+  const prepared = await incomingPost(page, config, "/incoming/prepare", {
+    did,
+    handle,
+    otp,
+  });
+  expect(prepared.status, prepared.error ?? "prepare").toBe(200);
+  // Booleans only: a failing assertion must never print the code.
+  expect(/^[A-Za-z0-9_-]{32}$/.test(prepared.body.arrivalCode)).toBe(true);
+  return prepared.body;
+}
+
 /** Whether this browser holds a verified session, without following a
  * redirect: /incoming answers 200 with one and 303 to /login without. */
 export async function sessionProbe(page, config) {
@@ -330,12 +350,16 @@ export const arrivalStates = {
 };
 
 /** An ordinary Entryway signup by email code with the given handle, in its
- * own browser. Returns the new account's DID and its PLC head. */
-export async function signUpOrdinary(page, { config, access, email, handle }) {
+ * own browser, on the PDS `pdsId` (the first fixture host by default).
+ * Returns the new account's DID and its PLC head. */
+export async function signUpOrdinary(
+  page,
+  { config, access, email, handle, pdsId = config.pds[0].id },
+) {
   const shown = await signInByEmail(page, config, email);
   await expect(shown.heading).toHaveText("Create your account");
   await page.getByLabel("Handle", { exact: true }).fill(handle);
-  await page.getByLabel("Personal data server").selectOption(config.pds[0].id);
+  await page.getByLabel("Personal data server").selectOption(pdsId);
   await page.getByRole("button", { name: "Create account" }).click();
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
   const did = await page.getByTestId("account-did").textContent();

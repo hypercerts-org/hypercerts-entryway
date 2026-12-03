@@ -5,7 +5,12 @@ import http from "node:http";
 import test from "node:test";
 import { SignJWT, importJWK } from "jose";
 import { Secp256k1Keypair } from "@atproto/crypto";
-import { openTestDatabase } from "../tests/support/database-fixture.mjs";
+import { testDatabaseConfiguration } from "../tests/support/database-fixture.mjs";
+import { openDatabase } from "../dist/src/database/connection.js";
+import { seedRegistry } from "../tests/support/registry-fixture.mjs";
+import { createRegistryBootstrap } from "../dist/src/compose-registry-bootstrap.mjs";
+import { pdsPublicTrust } from "../dist/src/features/pds-registry/trust.mjs";
+import { createLifecycle } from "../dist/src/http/lifecycle.js";
 import { createApp } from "../dist/src/app.mjs";
 import { createMailFeature } from "../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../dist/src/database/drizzle/mail-outbox.js";
@@ -13,7 +18,7 @@ import { createMailOutbox } from "../dist/src/database/drizzle/mail-outbox.js";
 /** The real application assembly (registration order, composition, error
  * handling) over an in-memory authority database. Nothing is stubbed except
  * outbound mail delivery; no request here reaches a PDS or the directory. */
-async function application(t) {
+async function application(t, authorityState, seedOptions = {}) {
   const issuer = "https://entryway.example.test";
   const rotation = await Secp256k1Keypair.create({ exportable: true });
   const offline = await Secp256k1Keypair.create();
@@ -25,11 +30,12 @@ async function application(t) {
   };
   const pds = (id) => ({
     id,
-    url: `https://${id}.example.test`,
-    internalUrl: `http://${id}:3000`,
+    url: `https://${id}.example.test/`,
+    internalUrl: `https://${id}.example.test/`,
     did: `did:web:${id}.example.test`,
     adminPassword: randomBytes(16).toString("hex"),
   });
+  const hosts = [pds("pds1"), pds("pds2")];
   const config = {
     issuer,
     serviceDid: "did:web:entryway.example.test",
@@ -37,21 +43,49 @@ async function application(t) {
     handleDomains: [".example.test"],
     plcUrl: "http://plc.invalid:2582",
     jwtJwk,
+    jwtPublicHex: `04${Buffer.from(jwtJwk.x, "base64url").toString("hex")}${Buffer.from(jwtJwk.y, "base64url").toString("hex")}`,
     plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
     plcRotationKeyDid: rotation.did(),
     plcRecoveryKeyDid: offline.did(),
     dpopSecret: randomBytes(32).toString("hex"),
     betterAuthSecret: randomBytes(32).toString("hex"),
     adminPassword: randomBytes(16).toString("hex"),
-    pds: [pds("pds1"), pds("pds2")],
+    mail: { host: "mail.invalid", port: 25 },
+    pdsHealth: { intervalMs: 30000, timeoutMs: 3000 },
   };
-  const db = await openTestDatabase(":memory:");
+  const db = await openDatabase(await testDatabaseConfiguration());
   t.after(() => db.close());
+  const seeded = await seedRegistry(db, hosts, {
+    trust: pdsPublicTrust(config),
+    ...seedOptions,
+  });
   const mail = createMailFeature({
     outbox: createMailOutbox(db),
     transport: { send: async () => {} },
   });
-  const { app } = await createApp({ config, db, mail });
+  const lifecycle = createLifecycle({
+    probe: async (timeout) =>
+      (!authorityState || authorityState.available) &&
+      (await db.probe(timeout)),
+    configuration: { probeTimeoutMs: 100, shutdownTimeoutMs: 1000 },
+  });
+  lifecycle.initialize();
+  const runtime = createRegistryBootstrap({
+    config,
+    db,
+    lifecycle,
+    registryKeyring: seeded.keyring,
+    registryTargets: seeded.verifier,
+  });
+  const { app } = await createApp({
+    registryKeyring: seeded.keyring,
+    registryTargets: seeded.verifier,
+    registryRuntime: runtime,
+    config,
+    db,
+    mail,
+    ...(lifecycle ? { lifecycle } : {}),
+  });
   const server = app.listen(0, "127.0.0.1");
   t.after(() => new Promise((resolve) => server.close(resolve)));
   await once(server, "listening");
@@ -106,7 +140,7 @@ async function application(t) {
       .setIssuedAt(issuedAt)
       .setExpirationTime(issuedAt + (typ === "at+jwt" ? 300 : 3600))
       .sign(await importJWK(jwtJwk, "ES256K"));
-  return { call, config, sign };
+  return { call, config, hosts, sign, db };
 }
 
 test("through the real application, requests without an incoming selector keep the ordinary routes", async (t) => {
@@ -175,10 +209,10 @@ test("through the real application, the browser surfaces are registered and gate
 });
 
 test("through the real application, a genuine but untracked expired or revoked credential gets the ordinary route's answer", async (t) => {
-  const { call, config, sign } = await application(t);
+  const { call, config, hosts, sign } = await application(t);
   const stale = Math.floor(Date.now() / 1000) - 3600;
   const access = {
-    aud: config.pds[0].did,
+    aud: hosts[0].did,
   };
   const refresh = { aud: config.serviceDid, scope: "com.atproto.refresh" };
   const ordinary = {};
@@ -209,4 +243,88 @@ test("through the real application, a genuine but untracked expired or revoked c
     "expired refresh": [400, "ExpiredToken"],
     "unknown-family refresh": [400, "InvalidToken"],
   });
+});
+
+test("application liveness survives an authority outage while readiness fails", async (t) => {
+  const authorityState = { available: true };
+  const { call, db } = await application(t, authorityState);
+  assert.equal((await call("/_readyz", { method: "GET" })).status, 200);
+  authorityState.available = false;
+  let reads = 0;
+  t.mock.method(db, "read", async () => {
+    reads++;
+    throw new Error("authority unavailable");
+  });
+  const live = await call("/_health", { method: "GET" });
+  assert.equal(live.status, 200);
+  assert.deepEqual(live.body, {
+    status: "ok",
+    role: "entryway",
+  });
+  assert.equal(reads, 0);
+  const ready = await call("/_readyz", { method: "GET" });
+  assert.equal(ready.status, 503);
+  assert.equal(ready.body.status, "unavailable");
+});
+
+test("through the real application, a registry refusal keeps its documented code in the body and the log event", async (t) => {
+  const { call, config } = await application(t);
+  const events = [];
+  t.mock.method(console, "error", (line) => events.push(line));
+  const authorization = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+  const refused = await call("/admin/pds-registry/keyring/rewrap", {
+    headers: { authorization },
+    json: { activeKeyId: "not-this-nodes-active-key" },
+  });
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.error, "PdsRegistryKeyringMismatch");
+  const logged = events.map((line) => JSON.parse(line));
+  assert.deepEqual(
+    logged.map(({ status, code }) => ({ status, code })),
+    [{ status: 409, code: "PdsRegistryKeyringMismatch" }],
+  );
+  // Codes the routes deliberately map to InvalidRequest keep that mapping.
+  const invalid = await call("/admin/pds-registry/hosts/pds1/lifecycle", {
+    headers: { authorization },
+    json: {
+      command: "nonexistent-command",
+      revision: 1,
+      expectedLifecycleVersion: 1,
+      commandKey: "k",
+    },
+  });
+  assert.deepEqual(
+    { status: invalid.status, error: invalid.body.error },
+    { status: 400, error: "InvalidRequest" },
+  );
+});
+
+test("through the real application, an ineligible host's enable is a conflict named OperationConflict", async (t) => {
+  // Seeded without health samples, so the hosts are disabled and cannot be
+  // enabled: the store's PdsLifecycleIneligible is answered as an operation
+  // conflict, not under its own name.
+  const { call, config } = await application(t, undefined, { enable: false });
+  const events = [];
+  t.mock.method(console, "error", (line) => events.push(line));
+  const authorization = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+  const refused = await call("/admin/pds-registry/hosts/pds1/lifecycle", {
+    headers: { authorization },
+    json: {
+      command: "enable",
+      revision: 1,
+      expectedLifecycleVersion: 0,
+      commandKey: "enable-unhealthy",
+    },
+  });
+  assert.deepEqual(
+    { status: refused.status, error: refused.body.error },
+    { status: 409, error: "OperationConflict" },
+  );
+  assert.deepEqual(
+    events.map((line) => {
+      const { status, code } = JSON.parse(line);
+      return { status, code };
+    }),
+    [{ status: 409, code: "OperationConflict" }],
+  );
 });

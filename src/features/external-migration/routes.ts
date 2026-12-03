@@ -194,6 +194,16 @@ export function mountIncomingRoutes({
         incomingLayout,
       );
     }
+    if (
+      request.is("application/json") &&
+      (mapped?.code === "PdsLifecycleIneligible" ||
+        mapped?.code === "ArrivalDestinationChanged")
+    ) {
+      response.set("Cache-Control", "no-store");
+      return response
+        .status(status)
+        .json({ error: mapped.code, message: mapped.message });
+    }
     if (request.is("application/json")) return next(mapped);
     if (!(status >= 400 && status < 500)) return next(mapped);
     const recovery =

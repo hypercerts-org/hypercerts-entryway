@@ -1,14 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { expect } from "@playwright/test";
+import { readSandboxConfig } from "../sandbox-hosts.mjs";
 import { waitForMailpitCode } from "./mailpit.mjs";
 
-export const config = JSON.parse(
-  readFileSync(
-    process.env.SERVICE_CONFIG_PATH ?? "./.runtime/config.json",
-    "utf8",
-  ),
-);
+export const config = await readSandboxConfig();
 export const browserUrl = "https://browser.atmosbox.internal";
 
 // Unlike fill(value), evaluate does not include the OTP in the report step title.

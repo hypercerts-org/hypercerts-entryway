@@ -1,9 +1,13 @@
+import {
+  openSandboxDatabase,
+  sandboxPlacementHosts,
+  sandboxRegistry,
+} from "./sandbox-registry.mjs";
 import { query } from "./database-inspection.mjs";
 // Privileged operator experiment for one synthetic source identity.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
-import { openDatabase } from "../../dist/src/database/connection.js";
 import { loadDatabaseConfiguration } from "../../dist/src/config.mjs";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
 import {
@@ -36,7 +40,6 @@ if (stopAt && !["authority-handed-off", "repo-imported"].includes(stopAt))
 const config = JSON.parse(
   await readFile(process.env.SERVICE_CONFIG_PATH, "utf8"),
 );
-const target = config.pds[0];
 const fixtureToken = (
   await readFile(
     process.env.SOURCE_FIXTURE_TOKEN_FILE ??
@@ -47,8 +50,18 @@ const fixtureToken = (
 const fixtureUrl =
   process.env.SOURCE_FIXTURE_URL ?? "http://source-fixture:3313";
 const reportPath = "/app/artifacts/external-migration.json";
-const db = await openDatabase(loadDatabaseConfiguration(process.env));
-const accounts = await createAccounts({ db, config });
+// Runs in the entryway container: the destination host and its admin
+// password come from the registry the sandbox Entryway serves.
+const db = await openSandboxDatabase(loadDatabaseConfiguration(process.env));
+const { placement, registryVerifier } = await sandboxRegistry(db, config);
+const [target] = await sandboxPlacementHosts(db, config);
+if (!target) throw new Error("ExternalMigrationTargetUnavailable");
+const accounts = await createAccounts({
+  db,
+  config,
+  placement,
+  registryVerifier,
+});
 const workflows = createMigrationWorkflowStorage(db);
 const start = createMigrationStartTransactor(db, accounts.storage);
 const snapshots = createSnapshotManifestStorage(db);
@@ -78,6 +91,7 @@ const audit = ({ workflowId, event, phase }) =>
   console.log(JSON.stringify({ workflowId, event, phase }));
 const service = new ExternalMigrationService({
   ownership: accounts.ownership,
+  placement,
   transact: (operation) => db.transact(operation),
   workflows,
   start,
@@ -142,9 +156,14 @@ async function actorFor(email) {
       return { userId: user.id, sessionId: session.id };
   throw new Error("A recent live verified destination session is required");
 }
+// The registry stores host URLs in canonical form (trailing slash); the
+// source fixture names its target as configured. Compare canonically.
+const canonicalUrl = (value) => new URL(value).href;
+// Reports name the target by origin, as the browser check compares it.
+const targetOrigin = new URL(target.url).origin;
 async function publicEvidence(status, requireUnhosted) {
   assert.equal(status.sourcePdsUrl, "https://pds3.atmosbox.test");
-  assert.equal(status.targetPdsUrl, target.url);
+  assert.equal(canonicalUrl(status.targetPdsUrl), canonicalUrl(target.url));
   assert.equal(status.rotationAuthorityKey, signer.publicKey());
   if (requireUnhosted)
     assert.equal(await accounts.storage.getByDid(status.did), null);
@@ -170,7 +189,7 @@ try {
         sourceHandle: status.sourceHandle,
       },
       source: status.sourcePdsUrl,
-      target: target.url,
+      target: targetOrigin,
       record: status.record,
       blobCid: status.blobCid,
       blobSha256: status.blobSha256,
@@ -212,7 +231,10 @@ try {
       assert.equal(workflow.ownerEmail, status.email);
       assert.equal(workflow.did, status.did);
       assert.equal(workflow.sourcePdsUrl, status.sourcePdsUrl);
-      assert.equal(workflow.targetPdsUrl, status.targetPdsUrl);
+      assert.equal(
+        canonicalUrl(workflow.targetPdsUrl),
+        canonicalUrl(status.targetPdsUrl),
+      );
       assert.equal(workflow.authority.sourcePlcHead, status.sourcePlcHead);
       assert.equal(status.head, workflow.expectedPlcHead);
       assert.equal(
@@ -233,7 +255,7 @@ try {
         status: "paused",
         identity,
         source: status.sourcePdsUrl,
-        target: target.url,
+        target: targetOrigin,
         workflowId: id,
         phase: recovered.phase,
         checks: [
@@ -275,7 +297,7 @@ try {
         status: workflow.phase === "complete" ? "passed" : "paused",
         identity,
         source: status.sourcePdsUrl,
-        target: target.url,
+        target: targetOrigin,
         record: status.record,
         blobCid: status.blobCid,
         blobSha256: status.blobSha256,
@@ -356,7 +378,7 @@ try {
         status: "passed",
         identity,
         source: status.sourcePdsUrl,
-        target: target.url,
+        target: targetOrigin,
         record: status.record,
         blobCid: status.blobCid,
         blobSha256: status.blobSha256,

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
-import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes } from "node:crypto";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   SignJWT,
   importJWK,
@@ -16,7 +16,7 @@ let config, account, pds, privateKey, dpopKey, dpopJwk, jkt;
 const nonces = new Map();
 before(async () => {
   if (!process.env.SERVICE_CONFIG_PATH) return;
-  config = JSON.parse(readFileSync(process.env.SERVICE_CONFIG_PATH, "utf8"));
+  config = await readSandboxConfig();
   const db = new DatabaseSync("/entryway-data/account-authority.sqlite", {
     readOnly: true,
   });

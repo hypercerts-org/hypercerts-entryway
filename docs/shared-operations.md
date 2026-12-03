@@ -4,7 +4,7 @@ Account, registration, security, PLC and both migration orchestrators use shared
 database admissions and fenced execution claims. Mail and supported Better Auth
 OTP operations also coordinate through the [authority database](database.md).
 [Deployment lifecycle](deployment-profiles.md) adds readiness and draining without
-changing the recovery requirements below. Fleet placement remains separate work.
+changing the recovery requirements below. Placement reservations use the same authority transactions ([database](database.md)).
 
 ## Authority claim primitives
 

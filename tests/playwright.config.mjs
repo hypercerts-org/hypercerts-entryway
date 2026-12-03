@@ -13,6 +13,9 @@ const lateCutover = process.env.INCOMING_LATE_CUTOVER === "1";
 // a CI gate.
 const twoNode = process.env.INCOMING_TWO_NODE === "1";
 const lifecycleTwoNode = process.env.ACCOUNT_LIFECYCLE_TWO_NODE === "1";
+// Concurrent placement on the two-node PostgreSQL profile is selected only by
+// `./tests/local.sh registry-placement-two-node`. Local acceptance, not a CI gate.
+const placementTwoNode = process.env.REGISTRY_PLACEMENT_TWO_NODE === "1";
 // The goat journey is selected only by `./tests/local.sh incoming-goat-journey`.
 const goatJourney = process.env.INCOMING_GOAT_JOURNEY === "1";
 const defaultMatch = [
@@ -47,6 +50,44 @@ if (
   !["cases", "before-restart", "after-restart"].includes(failurePhase)
 )
   throw new Error("Unknown incoming failure phase");
+// Node placement is selected only by `./tests/local.sh registry-placement`,
+// which runs each phase separately and changes the hosts between them.
+const placement = process.env.REGISTRY_PLACEMENT === "1";
+const placementPhase = process.env.REGISTRY_PLACEMENT_PHASE ?? "";
+if (
+  placement &&
+  !["accounts", "drained", "unhealthy", "recovered"].includes(placementPhase)
+)
+  throw new Error("Unknown registry placement phase");
+// The mode-change gate is selected only by `./tests/local.sh
+// registry-mode-change`, which runs each phase separately and changes pds1's
+// mode and restarts services between them.
+const modeChange = process.env.REGISTRY_MODE_CHANGE === "1";
+const modeChangePhase = process.env.REGISTRY_MODE_CHANGE_PHASE ?? "";
+// The staged-claim phases need the pinned capability build and run only from
+// `./tests/local.sh incoming-mode-change` (MODE_CHANGE_LIVE=1).
+const modeChangeLive = process.env.MODE_CHANGE_LIVE === "1";
+if (
+  modeChange &&
+  ![
+    "prepare",
+    "finish-claimed",
+    "after-staged",
+    "after-stock",
+    ...(modeChangeLive ? ["unclaimed", "staged-claim", "staged-finish"] : []),
+  ].includes(modeChangePhase)
+)
+  throw new Error("Unknown registry mode-change phase");
+// The credential-rotation gate is selected only by `./tests/local.sh
+// registry-rotation`, which rotates secrets and restarts services between its
+// phases.
+const rotation = process.env.REGISTRY_ROTATION === "1";
+const rotationPhase = process.env.REGISTRY_ROTATION_PHASE ?? "";
+if (
+  rotation &&
+  !["seed", "after-outbound", "after-keyring"].includes(rotationPhase)
+)
+  throw new Error("Unknown registry rotation phase");
 // Every preparation flow displays the one-time arrival code. Do not copy
 // their DOM into failure reports.
 if (
@@ -55,10 +96,27 @@ if (
   twoNode ||
   goatJourney ||
   mooverJourney ||
-  failures
+  failures ||
+  placement ||
+  modeChange
 )
   process.env.PLAYWRIGHT_NO_COPY_PROMPT = "1";
 const selected = [
+  [
+    rotation,
+    `registry-rotation-${rotationPhase}`,
+    "registry-rotation.spec.mjs",
+  ],
+  [
+    modeChange,
+    `registry-mode-change-${modeChangePhase}`,
+    "registry-mode-change.spec.mjs",
+  ],
+  [
+    placement,
+    `registry-placement-${placementPhase}`,
+    "registry-placement.spec.mjs",
+  ],
   [lateCutover, "incoming-late-cutover", "incoming-late-cutover.spec.mjs"],
   [
     failures,
@@ -78,6 +136,11 @@ const selected = [
     "incoming-moover-journey.spec.mjs",
   ],
   [goatJourney, "incoming-goat-journey", "incoming-goat-journey.spec.mjs"],
+  [
+    placementTwoNode,
+    "registry-placement-two-node",
+    "registry-placement-two-node.spec.mjs",
+  ],
   [
     lifecycleTwoNode,
     "account-lifecycle-two-node",

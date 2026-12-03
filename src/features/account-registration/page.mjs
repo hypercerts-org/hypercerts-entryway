@@ -72,6 +72,10 @@ export function createSignupForm({ db, config, accounts }) {
             readonly: Boolean(reservedInvite),
           }
         : null;
+    const choices = retry
+      ? [{ id: pending.pdsId, url: pending.pdsUrl }]
+      : await accounts.placement.choices();
+    const serversUnavailable = !retry && !choices.length;
     const { intro, button } = signupState(recoveryRequired, retry);
     const locked = retry || Boolean(hintedHandle);
     // An editable hosted handle takes only the name; the server appends this
@@ -100,12 +104,14 @@ export function createSignupForm({ db, config, accounts }) {
         hint,
         suggestions: config.publicHandles ? available : null,
       },
-      servers: config.pds.map((p) => ({
+      servers: choices.map((p) => ({
         id: p.id,
         url: p.url,
         selected: retry && p.id === pending.pdsId,
       })),
       serverLocked: retry,
+      chooseServer: !retry && choices.length > 0,
+      serversUnavailable,
       invite,
     }).body;
   };

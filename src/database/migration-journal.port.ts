@@ -21,8 +21,49 @@ import type {
   ArrivalUncertainAttempt,
 } from "../features/external-migration/arrival-types.js";
 import type { AccountTransactor } from "./accounts.port.js";
-import type { OperationClaim } from "./operation-ownership.port.js";
+import type {
+  ExternalAttempt,
+  ExternalAttemptInput,
+  OperationClaim,
+} from "./operation-ownership.port.js";
 import type { ExternalMigrationReservation } from "../accounts/types.js";
+
+/** External imports reserve and first-dispatch under their workflow operation. */
+export interface ExternalMigrationPlacement {
+  reserve(
+    claim: OperationClaim,
+    purpose: string,
+    intent: string,
+    targetSteps: readonly string[],
+    requestedHostId?: string,
+  ): Promise<ExternalMigrationPlacementReservation>;
+  read(
+    claim: OperationClaim,
+  ): Promise<ExternalMigrationPlacementReservation | undefined>;
+  /** The reserved revision's public URL and stage, from which the signed
+   * move derives its PLC endpoint. */
+  resolve(
+    hostId: string,
+    revision: number,
+  ): Promise<{ url: string; stagedIncomingMigration: boolean } | undefined>;
+  beginFirstDispatch(
+    claim: OperationClaim,
+    reservationId: string,
+    input: ExternalAttemptInput,
+  ): Promise<
+    | { kind: "dispatched" | "existing"; attempt: ExternalAttempt }
+    | { kind: "refused" | "prior-dispatch" }
+  >;
+}
+export interface ExternalMigrationPlacementReservation {
+  id: string;
+  host_id: string;
+  public_target: string;
+  revision: number;
+  purpose: string;
+  intent: string;
+  state: string;
+}
 
 export interface MigrationStartTransactor {
   createReservedWorkflow(input: {
@@ -32,6 +73,7 @@ export interface MigrationStartTransactor {
 }
 
 export interface MigrationWorkflowReader {
+  verifyCompletion(workflow: MigrationWorkflow): Promise<boolean>;
   getByDid(did: string): Promise<MigrationWorkflow | null>;
   getById(id: string): Promise<MigrationWorkflow | null>;
 }
@@ -79,7 +121,10 @@ export interface ArrivalTransactor {
       email: string;
       handle: string;
       pdsId: string;
+      pdsRevision: number;
+      stagedIncomingMigration: boolean;
       endpoint: string;
+      plcEndpoint?: string;
       sourcePlcHead: string;
       codeHash: string;
       /** Storage issues the expiry from database time; at most 24 hours. */

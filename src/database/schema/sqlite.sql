@@ -113,7 +113,10 @@ CREATE TABLE `arrivals` (
 	`email` text NOT NULL,
 	`handle` text NOT NULL,
 	`pds_id` text NOT NULL,
+	`pds_revision` integer,
+	`staged_incoming_migration` integer DEFAULT false NOT NULL,
 	`endpoint` text NOT NULL,
+	`plc_endpoint` text,
 	`source_plc_head` text NOT NULL,
 	`source_endpoint` text,
 	`canonical_handoff_cid` text,
@@ -156,6 +159,21 @@ CREATE TABLE `authority_operations` (
 	`last_error_code` text,
 	`created_at` integer NOT NULL,
 	`updated_at` integer NOT NULL
+);
+--> statement-breakpoint
+CREATE TABLE `authority_phase` (
+	`id` integer PRIMARY KEY,
+	`phase` text NOT NULL,
+	`generation` integer NOT NULL
+);
+--> statement-breakpoint
+CREATE TABLE `authority_phase_events` (
+	`command_key` text PRIMARY KEY,
+	`expected_generation` integer NOT NULL,
+	`phase` text NOT NULL,
+	`generation` integer NOT NULL,
+	`principal_class` text NOT NULL,
+	`created_at` integer NOT NULL
 );
 --> statement-breakpoint
 CREATE TABLE `backup_emails` (
@@ -252,7 +270,7 @@ CREATE TABLE `mail_outbox` (
 	`lease_expires_at` integer,
 	`delivery_uncertain` integer DEFAULT false NOT NULL,
 	CONSTRAINT "mail_message_kind" CHECK("message_kind" IN ('otp','proof','admin')),
-	CONSTRAINT "mail_attempts" CHECK("attempt_count" BETWEEN 0 AND 3),
+	CONSTRAINT "mail_attempts" CHECK("attempt_count" >= 0 AND (("purpose" = 'pds-health' AND "message_kind" = 'admin') OR "attempt_count" <= 3)),
 	CONSTRAINT "mail_state" CHECK("state" IN ('queued','sending','delivered','failed','expired')),
 	CONSTRAINT "mail_claim" CHECK(("state"='sending' AND "claim_owner" IS NOT NULL AND "claim_attempt" IS NOT NULL AND "lease_expires_at" IS NOT NULL) OR ("state"!='sending' AND "claim_owner" IS NULL AND "claim_attempt" IS NULL AND "lease_expires_at" IS NULL)),
 	CONSTRAINT "mail_expiry" CHECK("expires_at">"created_at"),
@@ -283,6 +301,7 @@ CREATE TABLE `migration_reservations` (
 	`session_id` text NOT NULL,
 	`target_pds_id` text NOT NULL,
 	`target_pds_url` text NOT NULL,
+	`target_pds_revision` integer,
 	`state` text NOT NULL,
 	`created_at` text NOT NULL,
 	CONSTRAINT "migration_reservation_state" CHECK("state" IN ('reserved','placed','complete'))
@@ -305,6 +324,205 @@ CREATE TABLE `operation_admissions` (
 	`resource` text PRIMARY KEY,
 	`operation_id` text NOT NULL,
 	CONSTRAINT `fk_operation_admissions_operation_id_authority_operations_id_fk` FOREIGN KEY (`operation_id`) REFERENCES `authority_operations`(`id`)
+);
+--> statement-breakpoint
+CREATE TABLE `pds_health_incidents` (
+	`id` text PRIMARY KEY,
+	`host_id` text NOT NULL,
+	`revision` integer NOT NULL,
+	`generation` integer NOT NULL,
+	`cause` text NOT NULL,
+	`opened_at` integer NOT NULL,
+	`closed_at` integer,
+	`state` text NOT NULL,
+	CONSTRAINT `fk_pds_health_incidents_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
+);
+--> statement-breakpoint
+CREATE TABLE `pds_health_notices` (
+	`id` text PRIMARY KEY,
+	`incident_id` text NOT NULL,
+	`phase` text NOT NULL,
+	`role` text NOT NULL,
+	`recipient` text,
+	`outbox_id` text,
+	`created_at` integer NOT NULL,
+	CONSTRAINT `fk_pds_health_notices_incident_id_pds_health_incidents_id_fk` FOREIGN KEY (`incident_id`) REFERENCES `pds_health_incidents`(`id`)
+);
+--> statement-breakpoint
+CREATE TABLE `pds_health_sweep` (
+	`id` integer PRIMARY KEY,
+	`generation` integer NOT NULL,
+	`claim_id` text,
+	`lease_expires_at` integer,
+	`last_clock` integer NOT NULL,
+	`cursor` text NOT NULL
+);
+--> statement-breakpoint
+CREATE TABLE `pds_host_checks` (
+	`host_id` text PRIMARY KEY,
+	`attempt_id` text,
+	`generation` integer NOT NULL,
+	`attempt_revision` integer,
+	`expires_at` integer,
+	`started_at` integer,
+	`last_revision` integer,
+	`last_receipt_id` text,
+	`manifest_fingerprint` text,
+	`verifier_version` integer,
+	`verifier_policy_fingerprint` text,
+	`verifier_policy_generation` integer,
+	`completed_at` integer,
+	`receipt_expires_at` integer,
+	`observed_at` integer,
+	`public_did_ok` integer,
+	`internal_did_ok` integer,
+	`public_metadata_ok` integer,
+	`internal_metadata_ok` integer,
+	`admin_attempted` integer,
+	`admin_ok` integer,
+	`reason` text,
+	CONSTRAINT `fk_pds_host_checks_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
+);
+--> statement-breakpoint
+CREATE TABLE `pds_host_credential_requests` (
+	`host_id` text NOT NULL,
+	`idempotency_key` text NOT NULL,
+	`key_id` text NOT NULL,
+	`digest` text NOT NULL,
+	`revision` integer NOT NULL,
+	CONSTRAINT `pds_host_credential_requests_pk` PRIMARY KEY(`host_id`, `idempotency_key`),
+	CONSTRAINT `fk_pds_host_credential_requests_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
+);
+--> statement-breakpoint
+CREATE TABLE `pds_host_credentials` (
+	`host_id` text NOT NULL,
+	`revision` integer NOT NULL,
+	`key_id` text NOT NULL,
+	`nonce` text NOT NULL,
+	`ciphertext` text NOT NULL,
+	`tag` text NOT NULL,
+	`inbound_digest` text NOT NULL,
+	`inbound_revoked_at` integer,
+	CONSTRAINT `pds_host_credentials_pk` PRIMARY KEY(`host_id`, `revision`),
+	CONSTRAINT `fk_pds_host_credentials_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
+);
+--> statement-breakpoint
+CREATE TABLE `pds_host_enrollment_events` (
+	`id` text PRIMARY KEY,
+	`host_id` text NOT NULL,
+	`revision` integer NOT NULL,
+	`kind` text NOT NULL,
+	`principal_class` text NOT NULL,
+	`idempotency_key` text NOT NULL,
+	`request` text NOT NULL,
+	`receipt_id` text NOT NULL,
+	`attestation_id` text NOT NULL,
+	`generation` integer NOT NULL,
+	`policy_generation` integer NOT NULL,
+	`manifest_fingerprint` text NOT NULL,
+	`receipt_snapshot` text NOT NULL,
+	`expires_at` integer NOT NULL,
+	`created_at` integer NOT NULL,
+	`result` text NOT NULL,
+	CONSTRAINT `fk_pds_host_enrollment_events_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
+);
+--> statement-breakpoint
+CREATE TABLE `pds_host_health` (
+	`host_id` text PRIMARY KEY,
+	`revision` integer NOT NULL,
+	`generation` integer NOT NULL,
+	`claim_id` text,
+	`claim_expires_at` integer,
+	`claim_started_at` integer,
+	`next_sample_at` integer,
+	`policy_generation` integer NOT NULL,
+	`policy_fingerprint` text NOT NULL,
+	`observed_at` integer,
+	`monitor_observed_at` integer,
+	`completed_at` integer,
+	`public_ok` integer,
+	`internal_ok` integer,
+	`failures` integer NOT NULL,
+	`successes` integer NOT NULL,
+	`state` text NOT NULL,
+	CONSTRAINT `fk_pds_host_health_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
+);
+--> statement-breakpoint
+CREATE TABLE `pds_host_lifecycle_events` (
+	`id` text PRIMARY KEY,
+	`host_id` text NOT NULL,
+	`command_key` text NOT NULL,
+	`request` text NOT NULL,
+	`result` text NOT NULL,
+	`created_at` integer NOT NULL,
+	CONSTRAINT `fk_pds_host_lifecycle_events_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
+);
+--> statement-breakpoint
+CREATE TABLE `pds_host_manifests` (
+	`host_id` text NOT NULL,
+	`revision` integer NOT NULL,
+	`manifest` text NOT NULL,
+	`fingerprint` text NOT NULL,
+	CONSTRAINT `pds_host_manifests_pk` PRIMARY KEY(`host_id`, `revision`),
+	CONSTRAINT `fk_pds_host_manifests_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
+);
+--> statement-breakpoint
+CREATE TABLE `pds_host_revisions` (
+	`host_id` text NOT NULL,
+	`revision` integer NOT NULL,
+	`service_did` text NOT NULL,
+	`public_url` text NOT NULL,
+	`internal_url` text NOT NULL,
+	`staged_incoming_migration` integer DEFAULT false NOT NULL,
+	`configured_order` integer NOT NULL,
+	CONSTRAINT `pds_host_revisions_pk` PRIMARY KEY(`host_id`, `revision`),
+	CONSTRAINT `fk_pds_host_revisions_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
+);
+--> statement-breakpoint
+CREATE TABLE `pds_host_stage_requests` (
+	`host_id` text NOT NULL,
+	`idempotency_key` text NOT NULL,
+	`request` text NOT NULL,
+	`revision` integer NOT NULL,
+	CONSTRAINT `pds_host_stage_requests_pk` PRIMARY KEY(`host_id`, `idempotency_key`),
+	CONSTRAINT `fk_pds_host_stage_requests_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
+);
+--> statement-breakpoint
+CREATE TABLE `pds_host_verifier_policies` (
+	`host_id` text PRIMARY KEY,
+	`revision` integer NOT NULL,
+	`generation` integer NOT NULL,
+	`fingerprint` text NOT NULL,
+	CONSTRAINT `fk_pds_host_verifier_policies_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
+);
+--> statement-breakpoint
+CREATE TABLE `pds_hosts` (
+	`id` text PRIMARY KEY,
+	`revision` integer NOT NULL,
+	`configured_order` integer NOT NULL,
+	`association` text NOT NULL,
+	`lifecycle` text NOT NULL,
+	`lifecycle_version` integer DEFAULT 0 NOT NULL,
+	`active_revision` integer,
+	`staged_revision` integer
+);
+--> statement-breakpoint
+CREATE TABLE `pds_placement_reservations` (
+	`id` text PRIMARY KEY,
+	`operation_id` text NOT NULL,
+	`purpose` text NOT NULL,
+	`intent` text NOT NULL,
+	`requested_host_id` text,
+	`host_id` text NOT NULL,
+	`revision` integer NOT NULL,
+	`target` text NOT NULL,
+	`public_target` text NOT NULL,
+	`target_steps` text NOT NULL,
+	`state` text NOT NULL,
+	`dispatch_input` text,
+	`first_attempt_id` text,
+	`created_at` integer NOT NULL,
+	CONSTRAINT `fk_pds_placement_reservations_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
 );
 --> statement-breakpoint
 CREATE TABLE `session` (
@@ -370,6 +588,12 @@ CREATE INDEX `migration_email_ci` ON `migration_reservations` (lower("email"));-
 CREATE INDEX `migration_user_id` ON `migration_reservations` (`user_id`);--> statement-breakpoint
 CREATE UNIQUE INDEX `migration_handle_ci` ON `migration_reservations` (lower("handle"));--> statement-breakpoint
 CREATE INDEX `operation_admission_id` ON `operation_admissions` (`operation_id`);--> statement-breakpoint
+CREATE UNIQUE INDEX `pds_health_incident_generation` ON `pds_health_incidents` (`host_id`,`generation`);--> statement-breakpoint
+CREATE UNIQUE INDEX `pds_health_open_incident` ON `pds_health_incidents` (`host_id`) WHERE "pds_health_incidents"."state" = 'open';--> statement-breakpoint
+CREATE UNIQUE INDEX `pds_health_notice_role` ON `pds_health_notices` (`incident_id`,`phase`,`role`);--> statement-breakpoint
+CREATE UNIQUE INDEX `pds_host_enrollment_idempotency` ON `pds_host_enrollment_events` (`host_id`,`kind`,`idempotency_key`);--> statement-breakpoint
+CREATE UNIQUE INDEX `pds_host_lifecycle_command` ON `pds_host_lifecycle_events` (`host_id`,`command_key`);--> statement-breakpoint
+CREATE UNIQUE INDEX `pds_placement_operation` ON `pds_placement_reservations` (`operation_id`);--> statement-breakpoint
 CREATE INDEX `session_user_id` ON `session` (`userId`);--> statement-breakpoint
 CREATE UNIQUE INDEX `user_email_ci` ON `user` (lower("email"));--> statement-breakpoint
 CREATE INDEX `verification_identifier` ON `verification` (`identifier`);

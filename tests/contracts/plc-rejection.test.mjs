@@ -16,7 +16,7 @@ import {
   createOperationOwnership,
   noExternalResult,
 } from "../../dist/src/accounts/operation-ownership.js";
-import { xrpc } from "../../dist/src/pds/client.mjs";
+import { xrpc } from "../support/plain-xrpc.mjs";
 import { rejectedPlcSubmission } from "../../dist/src/pds/xrpc-response.js";
 
 const method = "com.atproto.identity.submitPlcOperation";

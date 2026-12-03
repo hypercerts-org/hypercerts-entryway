@@ -1,5 +1,6 @@
 import { createProtocolChallenges } from "./accounts/challenges.mjs";
 import { createPdsAccountClient } from "./pds/account-client.mjs";
+import { registryPdsFetch } from "./pds/registry-transport.mjs";
 import { createSignupProof } from "./features/account-registration/signup-proof.mjs";
 import { createPlcOperations } from "./plc/operations.js";
 import { createInvites } from "./features/account-registration/invites.mjs";
@@ -11,6 +12,7 @@ export async function createProtocolOperations({
   config,
   accounts,
   plcMail,
+  registryTransport = registryPdsFetch,
 }) {
   const operations = {};
   Object.assign(
@@ -25,7 +27,13 @@ export async function createProtocolOperations({
   );
   Object.assign(
     operations,
-    await createPdsAccountClient({ db, config, accounts, ...operations }),
+    await createPdsAccountClient({
+      db,
+      config,
+      accounts,
+      registryTransport,
+      ...operations,
+    }),
   );
   Object.assign(
     operations,

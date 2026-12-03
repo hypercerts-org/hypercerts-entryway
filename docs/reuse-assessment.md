@@ -48,7 +48,7 @@ authentication now requires email OTP after seven days and keeps the selected
 account and OAuth `login_hint` binding through flow restart. Configured local
 public and confidential client flows have verified hint, freshness and consent
 behavior. Full ePDS production consent/freshness parity, production email
-delivery across the XRPC surface, fleet placement/drain/retirement, repeatable
+delivery across the XRPC surface, repeatable
 migration history and public-protocol migration still require work. Valid empty repositories and actual create-then-
 deactivate/PLC ordering must be covered by the complete migration contract.
 See [implementation limits](implementation-assessment.md#known-limits) for unresolved
@@ -206,17 +206,34 @@ key provisioning and recovery procedures remain separate delivery work.
 Use the process in the same Rust revision's `docs/deploy-entryway.md` section 4:
 `keys show`, apply the supplied PDS settings and restart, then `pds add` and
 `pds check`. The check verifies the `describeServer` DID, protected-resource
-`authorization_servers` against the Entryway issuer, and authenticated
-`admin.getAccountInfos` callback access. Rust's `registry::add` checks input shape
-and stores the record; the live check is separate. It does not itself enforce our
+`authorization_servers` against the Entryway issuer, and the PDS admin password.
+Its [callback check](https://tangled.org/ngerakines.me/atproto-crates/blob/02421130930198fcc0c2636bcffd531c748ef9cf/crates/atproto-entryway/src/pds/check.rs#L129)
+is an Entryway-to-PDS `GET com.atproto.admin.getAccountInfos` using the PDS's
+admin password. It does not test a PDS-to-Entryway credential. Rust's
+`registry::add` checks input shape and stores the record; the live check is
+separate. It does not itself enforce our
 [configuration-before-association gate](architecture.md#operator-onboarding).
+
+In the pinned stock `@atproto/pds` 0.5.36 package, `dist/context.js` constructs
+`entrywayAdminClient` for `PDS_ENTRYWAY_URL` with Basic `admin` authentication
+from `PDS_ENTRYWAY_ADMIN_TOKEN` (falling back to the PDS admin password), but
+no shipped runtime handler calls that client. The stock `getAccountInfos` reads
+local PDS state. Other Entryway calls use `entrywayClient` with caller
+credentials, per-account service auth, or no credentials; they do not test the
+configured inbound admin token. The normal stock endpoints therefore provide no
+observed inbound proof for the exact host, revision and credential before
+association. TECH-687 accepts the authenticated Entryway-to-stock-PDS read as
+its callback check, bound to the exact host, revision and outbound credential.
+An operator attestation confirms configuration only; neither it nor a direct
+request made by the operator can establish that the deployed PDS sent the inbound
+credential.
 
 Reuse the process, not Rust-only peer-secret files, private adoption APIs or
 session-cutoff extensions unsupported by unchanged reference PDS. In particular,
 the reference's section 9 stages an existing PDS before its configuration switch;
 that does not authorize effective association here. Any preconfiguration staging
-must remain disabled and unassociated. The local operator workflow, registry,
-conversion qualification and runbooks remain unimplemented delivery work.
+must remain disabled and unassociated. The operator workflow, registry
+and runbooks are implemented; conversion qualification remains.
 
 Separate organizations may operate isolated Entryways without shared login,
 custody or an inter-Entryway discovery router. This isolation does not discard

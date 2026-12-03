@@ -14,9 +14,9 @@ import { delimiter, dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { databaseDomains, databaseFiles } from "./database-domains.mjs";
 
-test("database domains partition the complete original contract suite", () => {
-  const original =
-    `custody-history plc-policy plc-signing account-access account-schema account-security account-completion reconciliation-admission oauth-stores database-boundary lifecycle operation-ownership external-operation-ownership repository-verification migration migration-payload mail-ownership shared-authentication synthetic-client legacy service-auth experience entryway-extras plc-rejection xrpc-security external-workflow migration-boundary migration-custody incoming-arrival-storage`
+test("database domains partition the complete database contract suite", () => {
+  const expected =
+    `custody-history plc-policy plc-signing account-access account-schema account-security account-completion reconciliation-admission oauth-stores database-boundary lifecycle operation-ownership external-operation-ownership repository-verification migration migration-payload mail-ownership shared-authentication synthetic-client legacy service-auth experience entryway-extras plc-rejection xrpc-security external-workflow migration-boundary migration-custody incoming-arrival-storage authority-phase pds-registry pds-registry-enrollment pds-health pds-health-incidents pds-health-sweep pds-lifecycle pds-host-successor pds-registry-rotation pds-registry-routes pds-registry-targets`
       .split(" ")
       .map((name) => `tests/contracts/${name}.test.mjs`)
       .concat([
@@ -25,7 +25,7 @@ test("database domains partition the complete original contract suite", () => {
       ]);
   const shards = Object.keys(databaseDomains).flatMap(databaseFiles);
   assert.equal(new Set(shards).size, shards.length);
-  assert.deepEqual([...shards].sort(), original.sort());
+  assert.deepEqual([...shards].sort(), expected.sort());
   assert.deepEqual(databaseFiles(), shards);
   assert.ok(shards.every(existsSync));
   assert.throws(() => databaseFiles("unknown"), /Unknown database domain/);

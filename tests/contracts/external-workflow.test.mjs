@@ -1,6 +1,16 @@
+import { Secp256k1Keypair } from "@atproto/crypto";
+import { openDatabase } from "../../dist/src/database/connection.js";
+import { createAccounts } from "../../dist/src/compose-accounts.mjs";
+import { seedRegistry } from "../support/registry-fixture.mjs";
+import { PdsMigrationClient } from "../../dist/src/pds/migration-client.js";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
-import { query } from "../support/database-fixture.mjs";
+import {
+  query,
+  verifiedUser,
+  browserSession,
+  testDatabaseConfiguration,
+} from "../support/database-fixture.mjs";
 import assert from "node:assert/strict";
 const didKey = (char) => "did:key:zQ3sh" + char.repeat(44);
 const cid = (char) => "bafyreih" + char.repeat(52);
@@ -26,7 +36,6 @@ const signed = (prev) => ({
   },
 });
 import test from "node:test";
-import { openTestDatabase } from "../support/database-fixture.mjs";
 import { createMigrationWorkflowStorage } from "../../dist/src/database/drizzle/migration-workflow.js";
 import { createSnapshotManifestStorage } from "../../dist/src/database/drizzle/migration-snapshot.js";
 import {
@@ -34,8 +43,15 @@ import {
   FixtureCheckpointPause,
 } from "../../dist/src/features/external-migration/import-account.js";
 
-async function fixture() {
-  const sqlite = await openTestDatabase(":memory:");
+async function fixture({ concreteKey = false } = {}) {
+  const sqlite = await openDatabase(await testDatabaseConfiguration());
+  const host = {
+    id: "pds1",
+    did: "did:web:target.test",
+    url: "https://target.test/",
+  };
+  const seeded = await seedRegistry(sqlite, [host]);
+  const placement = seeded?.placement(sqlite);
 
   const ownership = createOperationOwnership({
     store: createOperationOwnershipStore(sqlite),
@@ -51,24 +67,45 @@ async function fixture() {
       lostReply: false,
       frozen: false,
     };
-  const accounts = {
-    async getVerifiedOwner({ userId, sessionId }) {
-      return state.owner && userId === "user-1" && sessionId === "session-1"
-        ? { userId, email: "owner@example.test", authenticatedAt: Date.now() }
-        : null;
+  const rotation = await Secp256k1Keypair.create({ exportable: true });
+  const offline = await Secp256k1Keypair.create();
+  const composed = await createAccounts({
+    db: sqlite,
+    ownership,
+    placement,
+    registryVerifier: seeded.verifier,
+    config: {
+      plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
+      plcRecoveryKeyDid: offline.did(),
+      plcUrl: "https://plc.test",
     },
-    async reserveExternalMigration(input) {
-      assert.equal(input.handle, "moved.entryway.test");
-      calls.push("reserve");
-    },
-    async finalizeImportedAccount() {
-      calls.push("bind");
-    },
-    async activateImportedAccount() {
-      assert.equal(state.active, true);
-      calls.push("local-active");
-    },
-  };
+  });
+  const accounts = composed.storage;
+  await verifiedUser(sqlite, "user-1", "owner@example.test");
+  await browserSession(
+    sqlite,
+    "session-1",
+    "user-1",
+    Date.now(),
+    Date.now() + 600_000,
+  );
+  const originalOwner = accounts.getVerifiedOwner;
+  accounts.getVerifiedOwner = (actor) =>
+    state.owner ? originalOwner(actor) : null;
+  for (const [method, event] of [
+    ["reserveExternalMigration", "reserve"],
+    ["finalizeImportedAccount", "bind"],
+    ["activateImportedAccount", "local-active"],
+  ]) {
+    const perform = accounts[method];
+    accounts[method] = async (...args) => {
+      if (method === "activateImportedAccount")
+        assert.equal(state.active, true);
+      const result = await perform(...args);
+      calls.push(event);
+      return result;
+    };
+  }
   const source = {
     async status() {
       return { did: input.did, head: state.head, frozen: state.frozen };
@@ -105,9 +142,36 @@ async function fixture() {
       calls.push("check-payload");
       if (!state.payload) throw Error("missing payload");
     },
-    async reserveTargetRepositoryKey() {
+    async reserveTargetRepositoryKey(did, authorizeFirst) {
       calls.push("reserve-key");
-      return didKey("c");
+      if (!concreteKey) {
+        // Controlled key response for workflow-only cases; registry admission
+        // and first dispatch still run through the production coordinator.
+        const { signingKeyResult } =
+          await import("../../dist/src/accounts/operation-ownership.js");
+        const result = await ownership.dispatch(
+          {
+            authorizeFirst,
+            step: "external-target-key",
+            target: host.url,
+            method: "com.atproto.server.reserveSigningKey",
+            intent: { did },
+          },
+          {
+            ...signingKeyResult,
+            send: async () => ({ signingKey: didKey("c") }),
+            observe: async () => ({ state: "diverged" }),
+          },
+        );
+        return result.signingKey;
+      }
+      // Exercise the real key-dispatch client, not a storage admission helper.
+      const client = new PdsMigrationClient({
+        ownership,
+        origin: host.url,
+        plcUrl: "https://plc.test",
+      });
+      return client.reserveTargetRepositoryKey(did, authorizeFirst);
     },
     async createInactiveTarget() {
       calls.push("create-target");
@@ -135,10 +199,12 @@ async function fixture() {
       return { operation: signed(heads.initial), cid: heads.handoff };
     },
   };
+  const moveEndpoints = [];
   const signer = {
     keyReference: "test",
-    async signMigrationMove({ handle }, authorize) {
+    async signMigrationMove({ handle, targetPdsUrl }, authorize) {
       assert.equal(handle, "moved.entryway.test");
+      moveEndpoints.push(targetPdsUrl);
       const operation = signed(heads.handoff);
       const { sig: _signature, ...facts } = operation;
       await authorize(operation, facts, heads.moved);
@@ -176,6 +242,7 @@ async function fixture() {
   const make = (stopAt, targetOverride = target) =>
     new ExternalMigrationService({
       ownership,
+      ...(placement ? { placement } : {}),
       transact: (operation) => sqlite.transact(operation),
       workflows,
       snapshots,
@@ -203,7 +270,7 @@ async function fixture() {
     handle: "moved.entryway.test",
     sourcePdsUrl: "https://source.test",
     targetPdsId: "pds1",
-    targetPdsUrl: "https://target.test",
+    targetPdsUrl: host.url,
     authority: {
       sourceRecoveryKey: didKey("a"),
       rotationAuthorityKey: didKey("b"),
@@ -213,7 +280,12 @@ async function fixture() {
   };
   return {
     sqlite,
+    seeded,
+    placement,
+    composed,
+    accounts,
     custodyEvents,
+    moveEndpoints,
     target,
     ownership,
     async recover() {
@@ -510,4 +582,284 @@ test("concrete target status error retains the saved phase for verified recovery
     "complete",
   );
   assert.equal(writes, 1);
+});
+
+test("registry external workflow imports the reserved revision and routes the resulting account", async (t) => {
+  const f = await fixture({ concreteKey: true });
+  t.after(() => f.sqlite.close());
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  let keyRequests = 0;
+  globalThis.fetch = async (url) => {
+    assert.equal(
+      new URL(url).pathname,
+      "/xrpc/com.atproto.server.reserveSigningKey",
+    );
+    const [saved] = await query(
+      f.sqlite,
+      "SELECT * FROM pds_placement_reservations",
+    );
+    assert.equal(saved.state, "dispatched");
+    assert.equal(saved.purpose, "external-migration");
+    keyRequests++;
+    return Response.json({ signingKey: didKey("c") });
+  };
+  const started = await f.make().start(f.input);
+  const activeRevision = (await f.seeded.registry.readHost(f.input.targetPdsId))
+    .activeRevision;
+  assert.equal(started.targetPdsRevision, activeRevision);
+  assert.equal((await f.make().resume(started.id, f.actor)).phase, "complete");
+  // The stored target keeps the registry's canonical URL; the signed move
+  // publishes the stock PLC endpoint, the bare origin.
+  assert.equal(started.targetPdsUrl, "https://target.test/");
+  assert.deepEqual(f.moveEndpoints, ["https://target.test"]);
+  const row = await f.accounts.getByDid(f.input.did);
+  assert.equal(row.pdsRevision, activeRevision);
+  assert.equal(row.status, "active");
+  const resource = await f.composed.resourceFor(row);
+  assert.equal(resource.id, f.input.targetPdsId);
+  assert.equal(resource.url, f.input.targetPdsUrl);
+  assert.equal(resource.revision, activeRevision);
+  assert.equal(keyRequests, 1);
+  const [reservation] = await query(
+    f.sqlite,
+    "SELECT * FROM migration_reservations",
+  );
+  assert.equal(reservation.target_pds_revision, activeRevision);
+  const [operation] = await query(
+    f.sqlite,
+    "SELECT kind FROM authority_operations",
+  );
+  assert.equal(operation.kind, "external-migration");
+});
+
+for (const revision of [undefined, 999]) {
+  test(`registry workflow recovery refuses ${revision === undefined ? "missing" : "wrong"} target revision before dispatch`, async (t) => {
+    const f = await fixture({ concreteKey: true });
+    t.after(() => f.sqlite.close());
+    const started = await f.make().start(f.input);
+    const changed = { ...started, targetPdsRevision: revision };
+    await query(
+      f.sqlite,
+      "UPDATE migration_workflow SET value=? WHERE id=?",
+      [JSON.stringify(changed), started.id],
+      "run",
+    );
+    await assert.rejects(f.make().resume(started.id, f.actor), {
+      code: "InvalidAccount",
+    });
+    assert.equal(f.calls.includes("freeze"), false);
+    assert.equal(
+      (await query(f.sqlite, "SELECT * FROM external_operation_attempts"))
+        .length,
+      0,
+    );
+    assert.equal(await f.accounts.getByDid(f.input.did), null);
+  });
+}
+
+test("registry workflow refuses a drained host before its first target dispatch", async (t) => {
+  const f = await fixture({ concreteKey: true });
+  t.after(() => f.sqlite.close());
+  await f.make().start(f.input);
+  await assert.rejects(
+    f.make("authority-handed-off").resume("workflow-1", f.actor),
+    FixtureCheckpointPause,
+  );
+  const host = await f.seeded.registry.readHost("pds1");
+  await f.seeded.lifecycle.transition(
+    host.hostId,
+    "drain",
+    host.activeRevision,
+    host.lifecycleVersion,
+    "drain-before-key",
+  );
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  globalThis.fetch = () => {
+    throw new Error("Refused placement must not dispatch");
+  };
+  await assert.rejects(f.make().resume("workflow-1", f.actor), {
+    code: "PdsLifecycleIneligible",
+  });
+  const [reservation] = await query(
+    f.sqlite,
+    "SELECT * FROM pds_placement_reservations",
+  );
+  assert.equal(reservation.state, "refused");
+  assert.equal(reservation.first_attempt_id, null);
+  assert.equal(
+    (await f.workflows.getById("workflow-1")).phase,
+    "authority-handed-off",
+  );
+});
+
+test("registry import finalization rejects missing/wrong revisions and keeps the original tuple after uncertain key dispatch", async (t) => {
+  const f = await fixture({ concreteKey: true });
+  t.after(() => f.sqlite.close());
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests++;
+    if (requests === 1) throw Error("lost key reply");
+    return Response.json({ signingKey: didKey("c") });
+  };
+  const started = await f.make().start(f.input);
+  await assert.rejects(f.make().resume(started.id, f.actor), {
+    code: "OperationRecoveryRequired",
+  });
+  assert.equal(
+    (await f.workflows.getById(started.id)).phase,
+    "authority-handed-off",
+  );
+  const pending = await f.ownership.pendingExternal(f.input.did);
+  assert.equal(pending.step, "external-target-key");
+  await assert.rejects(f.make().resume(started.id, f.actor), {
+    code: "OperationRecoveryRequired",
+  });
+  assert.equal(requests, 1);
+  const host = await f.seeded.registry.readHost("pds1");
+  await f.seeded.lifecycle.transition(
+    host.hostId,
+    "drain",
+    host.activeRevision,
+    host.lifecycleVersion,
+    "drain-after-key",
+  );
+  await f.recover();
+  await assert.rejects(
+    f.make("target-ready").resume(started.id, f.actor),
+    FixtureCheckpointPause,
+  );
+  for (const pdsRevision of [undefined, started.targetPdsRevision + 1]) {
+    await f.ownership.run(
+      f.input.did,
+      {
+        kind: "external-migration",
+        request: {
+          workflowId: started.id,
+          targetPdsUrl: started.targetPdsUrl,
+        },
+      },
+      async () => {
+        await assert.rejects(
+          f.accounts.finalizeImportedAccount({
+            workflowId: started.id,
+            did: started.did,
+            userId: started.ownerUserId,
+            email: started.ownerEmail,
+            handle: started.handle,
+            pdsId: started.targetPdsId,
+            pdsUrl: started.targetPdsUrl,
+            pdsRevision,
+          }),
+          { code: "IdentityConflict" },
+        );
+      },
+    );
+    assert.equal(await f.accounts.getByDid(started.did), null);
+  }
+  assert.equal((await f.make().resume(started.id, f.actor)).phase, "complete");
+  const row = await f.accounts.getByDid(started.did);
+  assert.equal(row.pdsRevision, started.targetPdsRevision);
+  assert.equal(
+    (await f.composed.resourceFor(row)).revision,
+    started.targetPdsRevision,
+  );
+  assert.equal(requests, 2);
+  const completed = await f.workflows.getById(started.id);
+  const evidence = async () => ({
+    operations: await query(f.sqlite, "SELECT * FROM authority_operations"),
+    placements: await query(
+      f.sqlite,
+      "SELECT * FROM pds_placement_reservations",
+    ),
+    attempts: await query(
+      f.sqlite,
+      "SELECT * FROM external_operation_attempts",
+    ),
+    accounts: await query(f.sqlite, "SELECT * FROM accounts"),
+    reservations: await query(f.sqlite, "SELECT * FROM migration_reservations"),
+  });
+  const before = await evidence();
+  const callsBefore = [...f.calls];
+  assert.deepEqual(await f.make().resume(started.id, f.actor), completed);
+  assert.deepEqual(await evidence(), before);
+  assert.deepEqual(f.calls, callsBefore);
+  assert.equal(requests, 2);
+  await query(
+    f.sqlite,
+    "UPDATE migration_reservations SET target_pds_revision=? WHERE workflow_id=?",
+    [started.targetPdsRevision + 1, started.id],
+    "run",
+  );
+  const inconsistent = await evidence();
+  await assert.rejects(f.make().resume(started.id, f.actor), {
+    code: "InvalidAccount",
+  });
+  assert.deepEqual(await evidence(), inconsistent);
+  assert.deepEqual(f.calls, callsBefore);
+  assert.equal(requests, 2);
+});
+
+test("registry workflow pending resume cannot replace its saved authority operation", async (t) => {
+  const f = await fixture({ concreteKey: true });
+  t.after(() => f.sqlite.close());
+  const started = await f.make().start(f.input);
+  assert.ok(started.authorityOperationId);
+  const callsBefore = [...f.calls];
+  await query(
+    f.sqlite,
+    "UPDATE migration_workflow SET value=? WHERE id=?",
+    [
+      JSON.stringify({ ...started, authorityOperationId: "missing-operation" }),
+      started.id,
+    ],
+    "run",
+  );
+  await assert.rejects(f.make().resume(started.id, f.actor));
+  assert.deepEqual(f.calls, callsBefore);
+  assert.equal(
+    (await query(f.sqlite, "SELECT * FROM authority_operations")).length,
+    1,
+  );
+  assert.equal(
+    (await query(f.sqlite, "SELECT * FROM pds_placement_reservations")).length,
+    1,
+  );
+});
+
+test("registry import reservation refusal has a stable domain error and rolls back admission", async (t) => {
+  const f = await fixture({ concreteKey: true });
+  t.after(() => f.sqlite.close());
+  const host = await f.seeded.registry.readHost("pds1");
+  await f.seeded.lifecycle.transition(
+    host.hostId,
+    "drain",
+    host.activeRevision,
+    host.lifecycleVersion,
+    "drain-before-import",
+  );
+  const { DomainError } = await import("../../dist/src/accounts/errors.js");
+  await assert.rejects(f.make().start(f.input), (error) => {
+    assert.ok(error instanceof DomainError);
+    assert.equal(error.code, "PdsLifecycleIneligible");
+    assert.equal(error.status, 409);
+    return true;
+  });
+  assert.equal(await f.workflows.getById(f.input.workflowId), null);
+  for (const table of [
+    "pds_placement_reservations",
+    "migration_reservations",
+    "external_operation_attempts",
+  ])
+    assert.equal((await query(f.sqlite, `SELECT * FROM ${table}`)).length, 0);
+  assert.equal(f.calls.length, 0);
 });

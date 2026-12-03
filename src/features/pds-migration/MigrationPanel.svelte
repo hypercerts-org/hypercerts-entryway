@@ -1,5 +1,5 @@
 <script lang="ts">
-  type Server = { id: string; url: string };
+  type Server = { id: string; url?: string };
   type Migration = {
     phase: string;
     targetPdsId: string;
@@ -12,6 +12,7 @@
     did,
     migrationState,
     recoveryRequired,
+    registry = false,
   }: {
     servers: Server[];
     pdsId: string;
@@ -19,13 +20,18 @@
     did: string;
     migrationState: Migration | null;
     recoveryRequired: boolean;
+    registry?: boolean;
   } = $props();
   let destinations = $derived(servers.filter((server) => server.id !== pdsId));
   let pending = $derived(migrationState && migrationState.phase !== "complete");
+  // A registry destination is named by its saved ID: the current eligible
+  // list may no longer contain it, and its URL belongs to a host revision.
   let target = $derived(
     migrationState &&
-      (servers.find((server) => server.id === migrationState?.targetPdsId)
-        ?.url ??
+      ((registry
+        ? undefined
+        : servers.find((server) => server.id === migrationState?.targetPdsId)
+            ?.url) ??
         migrationState.targetPdsId),
   );
   function stamp(value: string | number | Date) {
@@ -78,11 +84,16 @@
         value={did}
       /><label>
         Destination data server<select name="pdsId" required>
+          {#if registry}<option value="" selected disabled>
+              Choose a data server
+            </option>{/if}
           {#each destinations as server (server.id)}<option value={server.id}>
-              {server.id} — {server.url}
+              {server.id}{server.url ? ` — ${server.url}` : ""}
             </option>{/each}
         </select>
       </label><button type="submit">Start data server migration</button>
     </form>
-  {:else}<p>No other data server is enrolled.</p>{/if}
+  {:else}<p>
+      No other data server is currently available. Try again later.
+    </p>{/if}
 </section>

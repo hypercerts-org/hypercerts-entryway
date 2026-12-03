@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   call,
   errorName,
@@ -79,7 +80,7 @@ test.beforeAll(async () => {
   confidential = await import("./support/oauth-client.mjs");
   access = JSON.parse(readFileSync(process.env.INCOMING_ACCESS_PATH, "utf8"));
   assert.equal(access.project, process.env.INCOMING_PROJECT);
-  config = JSON.parse(readFileSync(process.env.SERVICE_CONFIG_PATH, "utf8"));
+  config = await readSandboxConfig();
   const order = test.info().project.metadata.nodes;
   assert.equal(Array.isArray(order), twoNode, "node order only on two nodes");
   nodes = nodeRouting(config.issuer, order);

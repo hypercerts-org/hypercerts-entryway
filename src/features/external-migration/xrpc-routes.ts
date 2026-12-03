@@ -4,6 +4,7 @@ import { z } from "zod";
 import { HttpError } from "../../http/http-error.mjs";
 import { schemeCredential } from "../../http/authorization-scheme.js";
 import type { TrackedArrivalSession } from "./arrival-credentials.js";
+import { arrivalDestinationChangedMessage } from "./submit-handoff.js";
 
 /** Tool-facing surfaces. Authentication here is never a browser cookie. */
 export interface IncomingToolOperations {
@@ -69,6 +70,31 @@ export function mountIncomingXrpc({
         response.set("Cache-Control", "no-store");
         response.json((await work(request)) ?? {});
       } catch (error) {
+        if (
+          error &&
+          typeof error === "object" &&
+          "code" in error &&
+          error.code === "PdsLifecycleIneligible"
+        ) {
+          response.status(409).json({
+            error: "PdsLifecycleIneligible",
+            message:
+              "The saved destination cannot accept this arrival. Keep the original offer and try again later.",
+          });
+          return;
+        }
+        if (
+          error &&
+          typeof error === "object" &&
+          "code" in error &&
+          error.code === "ArrivalDestinationChanged"
+        ) {
+          response.status(409).json({
+            error: "ArrivalDestinationChanged",
+            message: arrivalDestinationChangedMessage,
+          });
+          return;
+        }
         next(error);
       }
     };

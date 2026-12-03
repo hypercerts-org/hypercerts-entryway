@@ -143,6 +143,7 @@ function mountProtectedPages({ console, security, renderAppPasswordForm }) {
 export function mountAccountSettingsPage({
   app,
   config,
+  accounts,
   security,
   legacy,
   migration,
@@ -213,6 +214,9 @@ export function mountAccountSettingsPage({
           csrf,
           accountContext,
           migrationState,
+          // Only the migration panel lists destinations; it requires the registry.
+          destinations: migration ? await accounts.placement.choices() : [],
+          registry: true,
           migrationRecovery:
             migrationState && migrationState.phase !== "complete"
               ? await migration.pendingRecovery(a.did)

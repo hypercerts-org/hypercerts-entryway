@@ -1,3 +1,11 @@
+import {
+  seedRegistry,
+  registryWorkerContext,
+  insertPlacedAccount,
+  placementClaimVerifier,
+} from "../support/registry-fixture.mjs";
+import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
+import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -19,7 +27,23 @@ test(
     const config = await testDatabaseConfiguration(),
       db = await openDatabase(config);
     t.after(() => db.close());
-    const pds = [{ id: "pds", url: "https://pds.example.test" }];
+    const pds = [
+      {
+        id: "pds",
+        url: "https://pds.example.test/",
+        did: "did:web:pds.example.test",
+      },
+    ];
+    const seeded = await seedRegistry(db, pds);
+    const placement = seeded.placement(db);
+    const ownership = createOperationOwnership({
+      store: createOperationOwnershipStore(db),
+    });
+    const storage = createAccountStorage(
+      db,
+      placementClaimVerifier(placement, ownership),
+    );
+    const registry = registryWorkerContext(seeded);
     const account = {
       did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
       email: "owner@example.test",
@@ -28,7 +52,7 @@ test(
       pdsId: "pds",
       pdsUrl: pds[0].url,
     };
-    await createAccountStorage(db, pds).insertAccount(account);
+    await insertPlacedAccount({ db, placement, ownership, storage }, account);
     const first = await ownershipProcess(t, config),
       second = await ownershipProcess(t, config);
     assert.notEqual(first.identity.processId, second.identity.processId);
@@ -36,8 +60,8 @@ test(
     t.diagnostic(
       JSON.stringify({ workers: [first.identity, second.identity] }),
     );
-    await first.command("securityOpen", { pds });
-    await second.command("securityOpen", { pds });
+    await first.command("securityOpen", { registry });
+    await second.command("securityOpen", { registry });
     // Hold the real shared transaction lock until both physical workers have
     // queued rate reservations. This is contention, not promise ordering alone.
     let entered, release;

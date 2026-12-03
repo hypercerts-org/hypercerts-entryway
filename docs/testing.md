@@ -3,7 +3,11 @@
 ## Boundaries and prerequisites
 
 Use Docker Compose v2, Node.js 24, Deno 2.8.3, Python 3, Git, Bash and `flock` on
-the host for live integration tests. Contributors run dependency installs, format,
+the host for live integration tests. The operator CLI unit contract
+(`pds-registry-cli.test.mjs`) also needs `openssl` on `PATH` to make a throwaway loopback
+certificate and skips with that reason when it is absent. The registry transport
+tests (`npm run test:registry-transport`) make the same kind of certificate and
+fail without `openssl`; the hosted CI runner has it. Contributors run dependency installs, format,
 lint, syntax, typecheck, build, unit, schema and architecture checks natively with
 Node 24. Only live integration/E2E requiring PDS, Entryway or other services uses
 AiaB containers, with Playwright 1.58.2. Do not start live application servers on
@@ -16,12 +20,13 @@ pattern. The reference manifest is `tests/sandbox.json`. The runtime is generate
 it is not vendored upstream source and must remain untracked. Consumer stack
 installation and application runtime are separate phases.
 
-`fresh` runs four groups in parallel, each in its own disposable sandbox:
+`fresh` runs five groups in parallel, each in its own disposable sandbox:
 `journeys` (browser, contracts, resilience), `migration` (external migration and
-interop profile), `incoming` (public incoming journey, then its failure and restart cases) and `faults` (PLC recovery, process crash, managed recovery,
+interop profile), `incoming` (public incoming journey, then its failure and restart cases), `registry` (node placement, mode change and credential rotation; see
+[registry gates](#registry-gates)) and `faults` (PLC recovery, process crash, managed recovery,
 authority drills). Steps within a group stay sequential: contracts and resilience
 read accounts and sessions created by the browser suite, and fault steps stop
-shared containers. Expect roughly four sandboxes' worth of CPU and memory.
+shared containers. Expect roughly five sandboxes' worth of CPU and memory.
 
 Each group creates a unique `hypercerts-entryway-<timestamp>-<pid>-<group>` project in a
 temporary checkout, uses `--subnet auto` and validates `sandbox access --json`
@@ -30,43 +35,64 @@ then removes its temporary checkout. It does not change host DNS/trust or stop
 other projects. Failed state is retained when explicitly requested, or when scoped cleanup itself
 fails so the remaining project can be inspected.
 
+Every sandbox bootstraps and enrolls a registry before any journey.
+`./tests/local.sh up` ends with `registry-enroll`: it stages, checks, attests and
+associates both sandbox PDSs through `scripts/pds-registry.mjs`, activates the
+registry and enables both hosts before returning. Start no journey before it.
+Every live CI job (`integration`, `registry`, `incoming`, `database (<domain>)` and
+`profiles (<profile>)`) and every local run uses it; there is no selector. The
+lifecycle test (`npm run test:ci-lifecycle`) pins the order: `prepare` before `up`,
+`up` (which ends with `registry-enroll`) before every other target in the
+`fresh-group` block and in each live CI job, and the delegated prepare, up,
+exercise order of the resilience profile runner.
+Harness code that opens the live authority database goes through
+`tests/support/sandbox-registry.mjs`. The
+sandbox stack sets `ENTRYWAY_TEST_CLIENT=1` so the registry-serving Entryway
+hosts the synthetic OAuth test client for the associated hosts; it is sandbox
+test machinery, never deployment configuration.
+
 ## Commands
 
 Run these from the repository root. `npm run test:e2e:atmosphere` is an optional
 alias for `./tests/local.sh fresh`; this host command only starts shell orchestration
 and requires no host dependency install:
 
-| Command                                       | Purpose and precondition                                                                                                                                                                                   |
-| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `./tests/local.sh fresh`                      | Repeatable full run as four parallel disposable groups; cleanup follows success/failure                                                                                                                    |
-| `./tests/local.sh fresh-group <steps>`        | Run the named steps in order in one disposable project, for example `fresh-group browser contracts`                                                                                                        |
-| `./tests/local.sh prepare`                    | Install sandbox CLI dependencies and create/check project configuration                                                                                                                                    |
-| `./tests/local.sh up`                         | Build/start the sandbox and build test/browser images after prepare; `TEST_IMAGES=test` skips the browser image                                                                                            |
-| `./tests/local.sh status`                     | Inspect this project's services after prepare                                                                                                                                                              |
-| `./tests/local.sh database-contracts`         | Run both database contract dialects, then the separate PostgreSQL login/restart/restore profile; see [database configuration](database.md)                                                                 |
-| `./tests/local.sh database-profile`           | Run the one-node PostgreSQL application profile in its own fresh project                                                                                                                                   |
-| `./tests/local.sh resilience-profiles`        | Run all three fresh deployment profiles and require complete bounded receipts; see [profile contract](deployment-profiles.md)                                                                              |
-| `./tests/local.sh contracts`                  | Run imported contract scenarios in the test container after up                                                                                                                                             |
-| `./tests/local.sh browser`                    | Run browser scenarios after up                                                                                                                                                                             |
-| `./tests/local.sh incoming-public-mechanisms` | Bounded stock public-mechanism contract test after up: standalone signup, Mailpit, PLC signing, inactive destination and reservation; offline checks plus live-gated cases, not a migration qualification  |
-| `./tests/local.sh incoming-public-journey`    | The public incoming journey in one blob-bearing shape after up, with post-move sign-in and OAuth; runs on every PR; see below                                                                              |
-| `./tests/local.sh incoming-public-shapes`     | The same journey for empty, blob-free, blob-bearing and multi-collection repositories after up; run by hand, not in CI; see below                                                                          |
-| `./tests/local.sh incoming-public-failures`   | Public incoming failure cases after up, then a restart of Entryway between two admitted steps of a separate move; see below                                                                                |
-| `./tests/local.sh incoming-two-node`          | The public incoming journey on the two-node PostgreSQL profile, once per node order; run it as `fresh-group incoming-two-node`. One-off evidence, not a CI gate; see below                                 |
-| `./tests/local.sh account-lifecycle-two-node` | Cross-node grant revocation and access-token expiry on PostgreSQL; run `fresh-group account-lifecycle-two-node`. One-off evidence, not a CI gate; see below                                                |
-| `./tests/local.sh incoming-goat-journey`      | Second incoming client after up: the public goat CLI, patched to the Entryway incoming contract, migrates a fresh stock source account; see below                                                          |
-| `./tests/local.sh incoming-moover-journey`    | Third incoming client after up: a fork of the PDS MOOver web UI carrying the unmerged Entryway mode, driven in Chromium through the sandbox CORS ingress, migrates a fresh stock source account; see below |
-| `./tests/local.sh migration`                  | Fresh synthetic external-source migration, including two Entryway restarts                                                                                                                                 |
-| `./tests/local.sh migration-resume`           | Resume a reviewed interrupted fixture; inspect state before using                                                                                                                                          |
-| `./tests/local.sh reverify`                   | Check an already completed migration fixture                                                                                                                                                               |
-| `./tests/local.sh resilience`                 | Disruptive outage/restart checks after other suites finish; run alone                                                                                                                                      |
-| `./tests/local.sh all`                        | Prepare, up, browser, contracts, migration, profile, PLC recovery, crash, managed recovery, authority drills, resilience; requires fresh fixture                                                           |
-| `./tests/local.sh interop-profile`            | Raw product profile; exit 2 retains inherited missing moderation requirement                                                                                                                               |
-| `./tests/local.sh plc-recovery`               | Five named synthetic PLC/cache recovery cases in the selected project                                                                                                                                      |
-| `./tests/local.sh process-crash`              | Two actual SIGKILL boundaries, exit 137 and post-recovery PDS writes; before-pds waits out the default 120 s lease, after-pds uses `OPERATION_LEASE_MS=15000`                                              |
-| `./tests/local.sh managed-recovery`           | Two real managed-migration modes: consumed successful response and rejected request followed by observe-to-retry authorization; pending/reload UI and preserved record/blob/session/PDS-write assertions   |
-| `./tests/local.sh authority-drills`           | Fresh two-PDS identities, bounded backup/restore and issuer/fleet/restored key checks                                                                                                                      |
-| `./tests/local.sh down`                       | Stop this project; retain volumes and state                                                                                                                                                                |
+| Command                                        | Purpose and precondition                                                                                                                                                                                                                  |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `./tests/local.sh fresh`                       | Repeatable full run as five parallel disposable groups; cleanup follows success/failure                                                                                                                                                   |
+| `./tests/local.sh fresh-group <steps>`         | Run the named steps in order in one disposable project, for example `fresh-group browser contracts`                                                                                                                                       |
+| `./tests/local.sh prepare`                     | Install sandbox CLI dependencies and create/check project configuration                                                                                                                                                                   |
+| `./tests/local.sh up`                          | Build/start the sandbox and build test/browser images after prepare; `TEST_IMAGES=test` skips the browser image                                                                                                                           |
+| `./tests/local.sh status`                      | Inspect this project's services after prepare                                                                                                                                                                                             |
+| `./tests/local.sh database-contracts`          | Run both database contract dialects, then the separate PostgreSQL login/restart/restore profile; see [database configuration](database.md)                                                                                                |
+| `./tests/local.sh database-profile`            | Run the one-node PostgreSQL application profile in its own fresh project                                                                                                                                                                  |
+| `./tests/local.sh resilience-profiles`         | Run all three fresh deployment profiles and require complete bounded receipts; see [profile contract](deployment-profiles.md)                                                                                                             |
+| `./tests/local.sh contracts`                   | Run imported contract scenarios in the test container after up                                                                                                                                                                            |
+| `./tests/local.sh browser`                     | Run browser scenarios after up                                                                                                                                                                                                            |
+| `./tests/local.sh incoming-public-mechanisms`  | Bounded stock public-mechanism contract test after up: standalone signup, Mailpit, PLC signing, inactive destination and reservation; offline checks plus live-gated cases, not a migration qualification                                 |
+| `./tests/local.sh incoming-public-journey`     | The public incoming journey in one blob-bearing shape after up, with post-move sign-in and OAuth; runs on every PR; see below                                                                                                             |
+| `./tests/local.sh incoming-public-shapes`      | The same journey for empty, blob-free, blob-bearing and multi-collection repositories after up; run by hand, not in CI; see below                                                                                                         |
+| `./tests/local.sh incoming-public-failures`    | Public incoming failure cases after up, then a restart of Entryway between two admitted steps of a separate move; see below                                                                                                               |
+| `./tests/local.sh incoming-two-node`           | The public incoming journey on the two-node PostgreSQL profile, once per node order; run it as `fresh-group incoming-two-node`. One-off evidence, not a CI gate; see below                                                                |
+| `./tests/local.sh registry-placement`          | Node placement on a registry-enrolled sandbox after up: configured order, drained host, stopped preferred host, ineligible requested host. Per-PR CI job `registry`; see [registry gates](#registry-gates)                                |
+| `./tests/local.sh registry-mode-change`        | A real mode change of `pds1` on stock hosts, stock to staged and back, with the refusal and old-offer cases. Per-PR CI job `registry`; see [registry gates](#registry-gates)                                                              |
+| `./tests/local.sh registry-rotation`           | Outbound, inbound and keyring rotation of an associated host. Last step of CI job `registry`; see [registry gates](#registry-gates)                                                                                                       |
+| `./tests/local.sh registry-placement-two-node` | Concurrent placement and a drain race on the two-node PostgreSQL profile; run `fresh-group registry-placement-two-node`. Local acceptance, not a CI gate; see [registry gates](#registry-gates)                                           |
+| `./tests/local.sh incoming-mode-change`        | A real mode change of `pds1` in both directions with a staged migration claimed under the staged mode, across an Entryway restart, on the pinned capability build. Local acceptance, not a CI gate; see [registry gates](#registry-gates) |
+| `./tests/local.sh account-lifecycle-two-node`  | Cross-node grant revocation and access-token expiry on PostgreSQL; run `fresh-group account-lifecycle-two-node`. One-off evidence, not a CI gate; see below                                                                               |
+| `./tests/local.sh incoming-goat-journey`       | Second incoming client after up: the public goat CLI, patched to the Entryway incoming contract, migrates a fresh stock source account; see below                                                                                         |
+| `./tests/local.sh incoming-moover-journey`     | Third incoming client after up: a fork of the PDS MOOver web UI carrying the unmerged Entryway mode, driven in Chromium through the sandbox CORS ingress, migrates a fresh stock source account; see below                                |
+| `./tests/local.sh migration`                   | Fresh synthetic external-source migration, including two Entryway restarts                                                                                                                                                                |
+| `./tests/local.sh migration-resume`            | Resume a reviewed interrupted fixture; inspect state before using                                                                                                                                                                         |
+| `./tests/local.sh reverify`                    | Check an already completed migration fixture                                                                                                                                                                                              |
+| `./tests/local.sh resilience`                  | Disruptive outage/restart checks after other suites finish; run alone                                                                                                                                                                     |
+| `./tests/local.sh all`                         | Prepare, up, browser, contracts, migration, profile, PLC recovery, crash, managed recovery, authority drills, resilience; requires fresh fixture                                                                                          |
+| `./tests/local.sh interop-profile`             | Raw product profile; exit 2 retains inherited missing moderation requirement                                                                                                                                                              |
+| `./tests/local.sh plc-recovery`                | Five named synthetic PLC/cache recovery cases in the selected project                                                                                                                                                                     |
+| `./tests/local.sh process-crash`               | Two actual SIGKILL boundaries, exit 137 and post-recovery PDS writes; before-pds waits out the default 120 s lease, after-pds uses `OPERATION_LEASE_MS=15000`                                                                             |
+| `./tests/local.sh managed-recovery`            | Two real managed-migration modes: consumed successful response and rejected request followed by observe-to-retry authorization; pending/reload UI and preserved record/blob/session/PDS-write assertions                                  |
+| `./tests/local.sh authority-drills`            | Fresh two-PDS identities, bounded backup/restore and issuer/fleet/restored key checks                                                                                                                                                     |
+| `./tests/local.sh down`                        | Stop this project; retain volumes and state                                                                                                                                                                                               |
 
 For the optional persistent commands, the default generated checkout is
 `tests/.runtime/atmosphereinabox`. `down` retains state; it does not reset fixtures.
@@ -142,7 +168,78 @@ suite does not establish.
 
 ### Fresh staged migration
 
-Run `./tests/local.sh incoming-late-cutover` to create and remove a disposable project. Its first managed PDS is built from the pinned #5831 upstream source. The standalone source runs the normal sandbox image. The browser verifies the destination email and uses the public Entryway and PDS endpoints to migrate two new accounts. Both check the source DID and PLC history during import, a source write caught up by revision, the single final migration operation, destination sign-in and write, and source deactivation. One account changes its handle at the source, reapproves the new PLC head, and retires its source keys through Entryway. The other submits through the destination PDS and keeps its original keys. A separate signup checks ordinary registration on the same PDS. The phase log is under `tests/artifacts/`.
+Run `./tests/local.sh incoming-late-cutover` to create and remove a disposable project. Its first managed PDS is built from the pinned #5831 upstream source. The standalone source runs the normal sandbox image. The browser verifies the destination email and uses the public Entryway and PDS endpoints to migrate two new accounts. Both check the source DID and PLC history during import, a source write caught up by revision, the single final migration operation, destination sign-in and write, and source deactivation. One account changes its handle at the source, reapproves the new PLC head, and retires its source keys through Entryway. The other submits through the destination PDS and keeps its original keys. A separate signup checks ordinary registration on the same PDS. Enrollment leaves `pds1` stock; the run then moves it to staged mode with a real successor (`stage-successor`, a PDS restart, `check` and `promote` with `modeDeclared`), so the promotion reports a `mode` change. The phase log is under `tests/artifacts/`.
+
+### Registry gates
+
+The registry job and the local acceptance runs below exercise the registry on an
+enrolled sandbox: `up` has already staged, checked, attested, associated and
+enabled both hosts. Their audience is a contributor changing placement, mode
+change or credential rotation, who needs to know what each target proves, which
+run on every pull request and which do not.
+
+Per pull request, in CI job `registry` (one sandbox; `prepare`, `up`, then the
+three steps in this order, rotation last because it rewrites sandbox secrets):
+
+- `registry-placement` (step "Placement order, drain, health and requested
+  host"): phases `accounts`, `drained`, `unhealthy` and `recovered`. An implicit
+  XRPC signup (the browser form always sends a host) lands on the first host in
+  configured order; an explicit second-host signup lands there and its console
+  deletion removes the repository. With the first host drained, or stopped and
+  therefore unhealthy, an implicit signup lands on the second host and a request
+  for the ineligible host is refused with `PdsLifecycleIneligible` and no
+  account, never redirected. After the host returns, with no operator command,
+  placement uses it again.
+- `registry-mode-change` (step "Mode change mechanics"): `pds1` moves from stock to
+  staged and back with real successors: stage, restart `pds1`, check, promote
+  with the operator's declaration, restart Entryway. The stage is refused with
+  `PdsModeChangeBlocked` while a claimed stock arrival is unfinished and
+  succeeds once it finishes. After each change the earlier unclaimed offer is
+  refused with `ArrivalDestinationChanged` (a stock offer on a validly signed
+  handoff, a staged offer on a valid `createAccount`), with the PLC head
+  unchanged and no destination repository, and a fresh stock arrival is
+  prepared, claimed and completed. CI uses stock hosts and never runs a staged
+  claim. The reference PDS reads no mode flag, so the mode is Entryway's
+  registry declaration only: the PDS restart applies no setting and the
+  promotion is logged as `fixture-declaration=configurationApplied`.
+- `registry-rotation` (step "Credential rotation"): the outbound admin password
+  and the inbound callback token of `pds2` (each staged, applied on the PDS,
+  restarted, checked and promoted, without re-enrolling it) and Entryway's
+  registry keyring (add the new key, restart Entryway, rewrap, retire the old
+  key, restart again with `/_readyz` checked). The inbound rotation proves
+  Entryway's stored verifier only (the reference PDS never sends the token): the
+  probe covers every revision of the host (staged, promoted and after
+  `revoke-callback`, which revokes the token on every revision), and the log
+  says so. The keyring decrypt check covers `pds1` and `pds2`.
+
+Local acceptance, not CI gates (run one at a time, each alone in its own group,
+with its own `SANDBOX_PROJECT`):
+
+- `./tests/local.sh fresh-group registry-placement-two-node`: on the two-node
+  PostgreSQL profile (exported by `fresh-group`, as for `incoming-two-node`),
+  six verified signups on both nodes at once, mixing implicit and explicit
+  hosts, each yield one account and one dispatched reservation on its host; a
+  drain issued on one node while the other places six signups leaves only
+  consistent outcomes (success on one host, or `PdsLifecycleIneligible` with no
+  repository). Every request is pinned to a node and checked against the
+  ingress receipts. Whether the drain lands before, among or after the
+  signups varies by run, and every outcome is accepted if consistent. Stale
+  health is not a live case: it is the two-connection contract `every node
+refuses a host whose health row is stale`, run with
+  `DATABASE_DOMAIN=registry ./tests/local.sh fresh-group database-contracts`.
+- `./tests/local.sh incoming-mode-change`: on the pinned capability build (as
+  `incoming-late-cutover`), `pds1` moves stock to staged and back as above while
+  a staged migration is claimed under the staged mode. A mode change is refused
+  while it is unfinished, Entryway restarts, and the arrival resumes under its
+  saved staged contract and completes. A stale offer is refused after each
+  change, and a fresh stock arrival and an implicit signup succeed after the
+  change back.
+
+Native checks that belong with these gates: `npm run test:registry-transport`
+runs three registry transport tests that need `openssl` (a pinned TLS target,
+historical routing after a drain and restart, the stock incoming claim over
+TLS); it runs once in the `checks` job after the build. The helper unit test
+`tests/support/registry-admin.test.mjs` runs inside `test:incoming-helpers`.
 
 ### Incoming migration targets
 
@@ -555,7 +652,8 @@ The journey command always removes the `pds-moover` container. Group cleanup and
 when any container of that project survives; `down` keeps volumes.
 
 Contributors qualifying the dormant incoming-arrival composition run
-`./tests/local.sh incoming-arrival-live` after `up`. This creates fresh stock
+`./tests/local.sh incoming-arrival-live` after `up`, which has already enrolled the
+sandbox hosts. This creates fresh stock
 source accounts with different source and destination handles, obtains source
 service credentials and Mailpit-confirmed PLC signatures through public APIs,
 and calls the internal preparation/admission/provisioning composition. Destination
@@ -621,12 +719,14 @@ about the current synthetic suite.
 
 ## Operator onboarding and shared-authority coverage
 
-Future onboarding acceptance must reject effective association before the PDS
-applies the supplied configuration and passes live DID, issuer and authenticated
-callback checks. Incorrect or missing settings must leave it unassociated and
-ineligible for placement. Existing-PDS conversion must honor that order while
-preserving the approved account and custody rules. Current static-host harnesses
-do not establish a supported operator onboarding tool or conversion procedure.
+Every sandbox enrolls its hosts through the operator CLI (`registry-enroll`,
+the end of `up`), so the stage, check, attest, associate and enable sequence
+runs before any journey, and the [registry gates](#registry-gates) cover
+placement, mode change and credential rotation on the enrolled hosts. Existing-PDS
+conversion must still reject effective association before the PDS applies the
+supplied configuration and passes live DID, issuer and authenticated callback
+checks, and preserve the approved account and custody rules; the harnesses do
+not establish a supported conversion procedure.
 
 Distinguish loss of one replica from loss of the whole shared authority. Record
 which login, refresh, signup and delegated operations fail, which already-issued
@@ -634,8 +734,9 @@ token operations remain PDS-local, and the checks/expiry that bound any continue
 access. Existing profile cases do not prove blanket PDS availability. Isolated
 Entryway deployments need no inter-Entryway federation or discovery-router suite;
 standard public protocol discovery and migration acceptance remain required.
-Registry coverage, conversion qualification and operator runbooks remain later
-work, not additional database/deployment-foundation implementation claims.
+Conversion qualification remains later work, not an additional
+database/deployment-foundation implementation claim. Transfer of an account
+between hosts by the registry is likewise not covered by the registry gates.
 
 ## Acceptance groups
 
@@ -671,7 +772,7 @@ Contributors maintain the actual job commands in `.github/workflows/ci.yml`.
 Formatting, lint, syntax, types, architecture, schema, build, unit and lifecycle
 checks each have a visible step. Integration runs browser before contracts,
 then migration, the declared moderation-gap assertion, recovery/crash/authority
-checks and resilience last. The separate `incoming` job runs the public incoming journey, then its failure and restart cases, in its own sandbox on every PR. Database contracts are partitioned by the single inventory in
+checks and resilience last. The separate `incoming` job runs the public incoming journey, then its failure and restart cases, in its own sandbox on every PR. The `registry` job, between `integration` and `incoming`, runs placement, mode change and credential rotation in its own sandbox on every PR, in that order (see [registry gates](#registry-gates)). The `checks` job also runs `test:registry-transport` after the build. Database contracts are partitioned by the single inventory in
 `tests/support/database-domains.mjs`. Assign every database contract file to one
 domain, including co-located feature tests. CI derives its matrix from that
 inventory: each domain runs both SQLite and PostgreSQL in an isolated sandbox;
@@ -709,6 +810,7 @@ npm run schema:check
 npm run build
 npm run test:unit
 npm run test:incoming-reconciliation
+npm run test:registry-transport
 npm run test:ci-lifecycle
 ```
 
@@ -946,3 +1048,15 @@ without former-host authority and checks exact directory CID/keys and source
 signer rejection. It uses neither SQL nor private fixture APIs. This is bounded
 identity qualification, not repository/blob migration or destination activation.
 The case is opt-in because ordinary test containers do not contain a browser.
+
+Operators and contributors can run `SANDBOX_PROJECT=hypercerts-entryway-registry-test ./tests/local.sh registry-bootstrap` after preparing and starting a dedicated sandbox. This exercises two bootstrap nodes through the sandbox's verified TLS gateway, restores the normal ingress and PDS afterward, and uses a new disposable PostgreSQL database. Never point this test at a shared sandbox. The bootstrap fixture reads and writes its own `bootstrap-registry-keyring.json`, `bootstrap-registry-targets.json` and `bootstrap-health-contacts.json`, so the sandbox's main Entryway keeps its enrolled keyring; the run prints `main-keyring=unchanged` (a digest comparison, never the key) or fails.
+
+The stock-PDS sandbox gives each PDS a separate configuration volume containing only its own runtime secrets and a distinct inbound callback token. The Entryway global administrator secret is not mounted into a PDS container. The pinned PDS constructs an Entryway admin client, but the inspected runtime does not establish an initiating admin callback; supplying a token does not demonstrate that it is sent or accepted.
+
+Registry fixture profiles can be exercised in separate disposable projects with
+`./tests/local.sh fresh-group registry-stock-check` (fresh bootstrap authority,
+stock PDS authenticated outbound checks and disabled association of the passing
+revision) and `./tests/local.sh fresh-group registry-operator`
+(full serving transition before operator checks). Both use the
+verified sandbox origin. The
+bootstrap fixture remains available as `fresh-group registry-bootstrap`.

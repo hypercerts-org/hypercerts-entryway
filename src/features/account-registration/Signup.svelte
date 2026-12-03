@@ -8,7 +8,7 @@
 
   interface Server {
     id: string;
-    url: string;
+    url?: string;
     selected: boolean;
   }
   interface Props {
@@ -29,6 +29,8 @@
     };
     servers?: Server[];
     serverLocked?: boolean;
+    chooseServer?: boolean;
+    serversUnavailable?: boolean;
     invite?: { required: boolean; value: string; readonly: boolean } | null;
   }
   let {
@@ -42,6 +44,8 @@
     handle,
     servers = [],
     serverLocked = false,
+    chooseServer = false,
+    serversUnavailable = false,
     invite = null,
   }: Props = $props();
 </script>
@@ -80,13 +84,26 @@
     {/if}
     <small id="handle-help">{handle.hint}</small>
     <label for="pdsId">Personal data server</label>
-    <Select id="pdsId" name="pdsId" disabled={serverLocked}>
+    <Select
+      id="pdsId"
+      name="pdsId"
+      required
+      disabled={serverLocked || serversUnavailable}
+    >
+      {#if chooseServer}
+        <option value="" selected disabled>Choose a data server</option>
+      {/if}
       {#each servers as server (server.id)}
         <option value={server.id} selected={server.selected}>
-          {server.id} — {server.url}
+          {server.id}{server.url ? ` — ${server.url}` : ""}
         </option>
       {/each}
     </Select>
+    {#if serversUnavailable}
+      <p role="status">
+        No data server is currently available. Try again later.
+      </p>
+    {/if}
     {#if invite}
       <label for="inviteCode">
         Invite code{invite.required ? "" : " (optional)"}
@@ -99,6 +116,12 @@
         readonly={invite.readonly}
       />
     {/if}
-    <Button type="submit" class="primary-action" {disabled}>{button}</Button>
+    <Button
+      type="submit"
+      class="primary-action"
+      disabled={disabled || serversUnavailable}
+    >
+      {button}
+    </Button>
   </form>
 {/if}

@@ -200,9 +200,15 @@ export class PdsMigrationClient {
       ...(typeof value.handle === "string" ? { handle: value.handle } : {}),
     };
   }
-  public async reserveTargetRepositoryKey(did: string): Promise<string> {
+  public async reserveTargetRepositoryKey(
+    did: string,
+    authorizeFirst?: Parameters<
+      OperationOwnership["dispatch"]
+    >[0]["authorizeFirst"],
+  ): Promise<string> {
     const result = await this.options.ownership.dispatch(
       {
+        ...(authorizeFirst ? { authorizeFirst } : {}),
         step: "external-target-key",
         target: this.options.origin,
         method: "com.atproto.server.reserveSigningKey",

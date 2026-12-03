@@ -28,15 +28,14 @@ import {
   wellKnownDid,
 } from "../support/helpers/incoming-failures.mjs";
 import { expectSourceCutover } from "../support/helpers/incoming-post-move.mjs";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 
 async function sandbox() {
   const access = JSON.parse(
     await readFile(process.env.INCOMING_ACCESS_PATH, "utf8"),
   );
   expect(access.project).toBe(process.env.INCOMING_PROJECT);
-  const config = JSON.parse(
-    await readFile(process.env.SERVICE_CONFIG_PATH, "utf8"),
-  );
+  const config = await readSandboxConfig();
   return { access, config };
 }
 
@@ -313,6 +312,7 @@ test("ordinary signup on the staged-capable PDS", async ({ page }) => {
     config,
     email: `${label}@example.com`,
     handle: label + config.handleDomains[0],
+    pdsId: "pds1",
   });
   const data = await plcData(access, ordinary.did);
   expect(data.services.atproto_pds.endpoint).toBe(access.destinationUrls[0]);

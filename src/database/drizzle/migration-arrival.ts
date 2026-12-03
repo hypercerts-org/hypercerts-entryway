@@ -39,6 +39,7 @@ import {
   stagedRotationKeys,
   publicRotationKey,
   assertRotationKeysPreserved,
+  registryPlcEndpoint,
 } from "../../plc/policy.js";
 
 type CutoverReceipt = StoredRow<"external_operation_attempts">;
@@ -107,6 +108,17 @@ const recoveryRequired = () =>
     409,
     "The saved arrival allocation is uncertain. Keep the arrival pending for verified recovery.",
   );
+/** Every arrival is pinned to a registry host revision. A saved row without
+ * one is refused for reconciliation, never redirected to another host. */
+const savedRevision = (row: { pds_revision: number | null }): number => {
+  if (row.pds_revision === null)
+    throw new DomainError(
+      "OperationRecoveryRequired",
+      409,
+      "The saved destination revision requires reconciliation",
+    );
+  return row.pds_revision;
+};
 const immutableTuple = () =>
   new DomainError(
     "OperationConflict",
@@ -187,6 +199,7 @@ export interface ArrivalAuthority {
     handle: string;
     pdsId: string;
     pdsUrl: string;
+    pdsRevision: number;
     userId: string;
   }): Promise<void>;
   recordSavedUserBinding(did: string, userId: string): Promise<void>;
@@ -249,7 +262,10 @@ function arrivalRecord(
     email: row.email,
     handle: row.handle,
     pdsId: row.pds_id,
+    pdsRevision: savedRevision(row),
+    stagedIncomingMigration: row.staged_incoming_migration,
     endpoint: row.endpoint,
+    ...(row.plc_endpoint === null ? {} : { plcEndpoint: row.plc_endpoint }),
     sourcePlcHead: row.source_plc_head,
     sourcePredecessor: JSON.parse(row.source_predecessor),
     source: JSON.parse(row.source_facts),
@@ -277,12 +293,16 @@ const familyRecord = (
 
 export function createArrivalStorage(
   db: DatabaseExecutor,
-  configuredPds: readonly {
-    readonly id: string;
-    readonly url: string;
-    readonly stagedIncomingMigration?: boolean;
-  }[],
   authority: ArrivalAuthority,
+  registryOffer: (
+    pdsId: string,
+    revision: number,
+  ) => Promise<{
+    id: string;
+    url: string;
+    revision: number;
+    stagedIncomingMigration: boolean;
+  }>,
 ): ArrivalTransactor {
   const table = db.tables.arrivals;
   const codeTable = db.tables.arrival_code;
@@ -365,11 +385,6 @@ export function createArrivalStorage(
       saved.endpoint !== input.endpoint
     )
       throw immutableTuple();
-  };
-
-  const assertConfiguredHost = (pdsId: string, endpoint: string) => {
-    if (!configuredPds.some((pds) => pds.id === pdsId && pds.url === endpoint))
-      throw new DomainError("InvalidAccount", 400, "Unknown target data host");
   };
 
   /** Expiry is issued from database time, the one authoritative clock. */
@@ -641,12 +656,9 @@ export function createArrivalStorage(
         throw immutableTuple();
       input.approvedRotationKeys.forEach(publicRotationKey);
       if (input.staged) {
-        const host = configuredPds.find(
-          (pds) => pds.id === input.pdsId && pds.url === input.endpoint,
-        );
         if (
           input.staged.creationPlcHead !== undefined ||
-          host?.stagedIncomingMigration !== true ||
+          input.stagedIncomingMigration !== true ||
           canonicalJson(
             stagedRotationKeys(
               normalized.rotationKeys,
@@ -809,8 +821,19 @@ export function createArrivalStorage(
           400,
           "Invalid arrival operation",
         );
-      assertConfiguredHost(input.pdsId, input.endpoint);
+      if (
+        !Number.isSafeInteger(input.pdsRevision) ||
+        !input.pdsRevision ||
+        typeof input.stagedIncomingMigration !== "boolean"
+      )
+        throw immutableTuple();
       assertCodeLifetime(input.codeLifetimeMs);
+      const plcEndpoint = registryPlcEndpoint(
+        input.endpoint,
+        input.stagedIncomingMigration,
+      );
+      if (input.plcEndpoint !== undefined && input.plcEndpoint !== plcEndpoint)
+        throw immutableTuple();
       const saved = await row(input.operationId);
       if (saved) {
         if (
@@ -820,6 +843,9 @@ export function createArrivalStorage(
           saved.handle !== input.handle ||
           saved.pds_id !== input.pdsId ||
           saved.endpoint !== input.endpoint ||
+          (saved.plc_endpoint !== null && saved.plc_endpoint !== plcEndpoint) ||
+          saved.pds_revision !== input.pdsRevision ||
+          saved.staged_incoming_migration !== input.stagedIncomingMigration ||
           saved.source_plc_head !== input.sourcePlcHead ||
           canonicalJson(JSON.parse(saved.source_predecessor)) !==
             canonicalJson(input.sourcePredecessor) ||
@@ -838,6 +864,15 @@ export function createArrivalStorage(
         );
       }
       return db.transact(async () => {
+        const offer = await registryOffer(input.pdsId, input.pdsRevision);
+        if (
+          offer.id !== input.pdsId ||
+          offer.revision !== input.pdsRevision ||
+          offer.url !== input.endpoint ||
+          offer.stagedIncomingMigration !== input.stagedIncomingMigration ||
+          Boolean(input.staged) !== offer.stagedIncomingMigration
+        )
+          throw immutableTuple();
         const user = (
           await db.read("user", {
             where: eq(db.tables.user.id, input.userId),
@@ -890,7 +925,10 @@ export function createArrivalStorage(
             email,
             handle: input.handle,
             pds_id: input.pdsId,
+            pds_revision: input.pdsRevision,
+            staged_incoming_migration: input.stagedIncomingMigration,
             endpoint: input.endpoint,
+            plc_endpoint: plcEndpoint,
             source_plc_head: input.sourcePlcHead,
             source_endpoint: input.source.services.atproto_pds?.endpoint,
             source_predecessor: JSON.stringify(input.sourcePredecessor),
@@ -1385,7 +1423,7 @@ export function createArrivalStorage(
                 operation: signedOperation,
                 predecessor: JSON.parse(saved.source_predecessor),
                 repositoryKey: input.repositoryKey,
-                endpoint: saved.endpoint,
+                endpoint: saved.plc_endpoint ?? saved.endpoint,
                 handle: saved.handle,
                 rotationKeys: destinationRotationKeys({
                   ...custody,
@@ -1417,7 +1455,8 @@ export function createArrivalStorage(
             if (
               move.verificationMethods.atproto !== input.repositoryKey ||
               move.prev !== handoff.cid ||
-              move.services.atproto_pds?.endpoint !== saved.endpoint ||
+              move.services.atproto_pds?.endpoint !==
+                (saved.plc_endpoint ?? saved.endpoint) ||
               move.services.atproto_pds?.type !== "AtprotoPersonalDataServer" ||
               !move.alsoKnownAs.includes(`at://${saved.handle}`) ||
               canonicalJson(move.rotationKeys) !==
@@ -1884,6 +1923,7 @@ export function createArrivalStorage(
             handle: input.handle,
             pdsId: input.pdsId,
             pdsUrl: saved.endpoint,
+            pdsRevision: savedRevision(saved),
             userId: input.userId,
           });
           await authority.reserveEmailClaim(
@@ -2004,6 +2044,7 @@ export function createArrivalStorage(
         did: saved.did,
         userId: saved.user_id,
         pdsId: saved.pds_id,
+        pdsRevision: savedRevision(saved),
         provisioned: saved.provisioned_at !== null,
         deactivationObserved: saved.deactivated_at !== null,
         bound: saved.bound_at !== null,

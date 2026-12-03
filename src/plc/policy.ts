@@ -2,6 +2,7 @@ import { cidForCbor } from "@atproto/common";
 import { parseDidKey } from "@atproto/crypto";
 import { ensureValidHandle } from "@atproto/syntax";
 import * as plc from "@did-plc/lib";
+import { nominatedHostIdentifier } from "../pds/registry-resource.js";
 import { PlcError } from "./errors.js";
 
 const invalid = (): never => {
@@ -21,6 +22,34 @@ export function publicRotationKey(value: unknown): string {
     return invalid();
   }
   return value;
+}
+
+/** Stock reference PDS publishes its origin as the exact DID service endpoint.
+ * A staged host nominated by its origin publishes the same form; one nominated
+ * with a path keeps that exact URL until separately qualified. */
+export function registryPlcEndpoint(
+  publicUrl: string,
+  staged: boolean,
+): string {
+  if (staged) return nominatedHostIdentifier(publicUrl);
+  try {
+    const url = new URL(publicUrl);
+    if (
+      url.protocol !== "https:" ||
+      url.username ||
+      url.password ||
+      url.pathname !== "/" ||
+      url.search ||
+      url.hash
+    )
+      throw new Error("InvalidPlcOperation");
+    return url.origin;
+  } catch {
+    throw new PlcError(
+      "InvalidPlcOperation",
+      "Stock PDS requires an HTTPS origin endpoint",
+    );
+  }
 }
 
 /** Genesis priority is policy, not a normalization rule for existing identities. */

@@ -5,7 +5,7 @@ import {
 import { page } from "../../ui/html.mjs";
 import { HttpError } from "../../http/http-error.mjs";
 
-export function createMigrationActions({ config, migration, console }) {
+export function createMigrationActions({ migration, console, accounts }) {
   const perform =
     (action) =>
     async ({
@@ -24,12 +24,26 @@ export function createMigrationActions({ config, migration, console }) {
           "NotAvailable",
           "Data server migration is not available",
         );
-      const target = config.pds.find((pds) => pds.id === value("pdsId"));
+      const requestedId = value("pdsId");
+      const saved =
+        action === "migration-confirm"
+          ? await migration.status(principal, { did: account.did })
+          : null;
+      const continuing =
+        saved &&
+        saved.targetPdsId === requestedId &&
+        (saved.phase !== "complete" || account.pdsId === requestedId);
+      const choices = await accounts.placement.choices();
+      const target = continuing
+        ? { id: saved.targetPdsId }
+        : choices.find(
+            (pds) => pds.id === requestedId && pds.id !== account.pdsId,
+          );
       if (!target)
         throw new HttpError(
           400,
           "InvalidPds",
-          "Choose an enrolled destination data server",
+          "Choose an available destination data server",
         );
       if (action === "migration-request") {
         const issued = await migration.requestMigrationForBrowser(principal, {
@@ -59,9 +73,6 @@ export function createMigrationActions({ config, migration, console }) {
       } catch (failure) {
         const saved = await migration.status(principal, { did: account.did });
         if (!saved || saved.phase === "complete") throw failure;
-        const savedTarget = config.pds.find(
-          (pds) => pds.id === saved.targetPdsId,
-        );
         const recovery = await migration.pendingRecovery(account.did);
         const required = recovery?.state === "dispatched";
         return page(
@@ -72,7 +83,7 @@ export function createMigrationActions({ config, migration, console }) {
             required,
             did: account.did,
             handle: account.handle,
-            target: savedTarget?.url ?? saved.targetPdsId,
+            target: saved.targetPdsId,
             pdsId: saved.targetPdsId,
             csrf: browser.csrf,
           }).body,
@@ -88,7 +99,7 @@ export function createMigrationActions({ config, migration, console }) {
           required: false,
           did: account.did,
           handle: account.handle,
-          target: target.url,
+          target: target.url ?? target.id,
           pdsId: target.id,
           csrf: browser.csrf,
         }).body,

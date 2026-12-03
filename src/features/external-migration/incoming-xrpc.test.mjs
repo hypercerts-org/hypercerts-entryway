@@ -196,6 +196,44 @@ test("a superseded code fails like an unknown one and the renewed code works", a
   assert.equal(s.f.publicationAttempts.length, 1);
 });
 
+test("submitPlcOperation tells a changed destination from an unavailable one", async (t) => {
+  const s = await begin(t);
+  // Host revisions are immutable; a drifted saved contract is the registry
+  // form of a changed destination.
+  await query(
+    s.f.db,
+    "UPDATE arrivals SET endpoint = 'https://changed.example.test/' WHERE operation_id = ?",
+    [s.prepared.operationId],
+    "run",
+  );
+  const changed = await submit(s);
+  assert.equal(changed.status, 409);
+  assert.deepEqual(changed.json, {
+    error: "ArrivalDestinationChanged",
+    message:
+      "The destination's configuration changed after this arrival was prepared. Prepare the arrival again.",
+  });
+  assert.equal(s.f.publicationAttempts.length, 0);
+});
+
+test("submitPlcOperation keeps the temporary refusal for an unavailable host on the saved revision", async (t) => {
+  const s = await begin(t);
+  const { placement } = s.f;
+  const reserve = placement.reserve.bind(placement);
+  placement.reserve = async () => {
+    throw new Error("PdsLifecycleIneligible");
+  };
+  const refused = await submit(s);
+  placement.reserve = reserve;
+  assert.equal(refused.status, 409);
+  assert.deepEqual(refused.json, {
+    error: "PdsLifecycleIneligible",
+    message:
+      "The saved destination cannot accept this arrival. Keep the original offer and try again later.",
+  });
+  assert.equal(s.f.publicationAttempts.length, 0);
+});
+
 test("an unsigned or wrongly signed handoff is refused before publication", async (t) => {
   const s = await begin(t);
   const stranger = await Secp256k1Keypair.create();
@@ -752,7 +790,7 @@ test("a completed arrival is not reported on a repeat prepare", async (t) => {
 async function ordinaryFamily(f) {
   const minted = await f.legacy.arrivalSessions.prepare({
     did: f.did,
-    pdsId: f.config.pds[0].id,
+    pdsId: f.hosts[0].id,
   });
   await f.legacy.arrivalSessions.persist(minted);
   return minted;
@@ -955,14 +993,14 @@ for (const fault of ["unavailable", "head-race"])
 
 /** A hosted account that appeared after the arrival was prepared. */
 const host = (f, fields) =>
-  f.storage.insertAccount(
+  f.insertPlacedAccount(
     {
       did: `did:plc:${"b".repeat(24)}`,
       email: "someone-else@example.test",
       emailVerified: true,
       handle: "someone.example.test",
       pdsId: "pds1",
-      pdsUrl: "https://destination.example.test",
+      pdsUrl: "https://destination.example.test/",
       status: "active",
       createdAt: new Date().toISOString(),
       ...fields,
@@ -1255,6 +1293,9 @@ test("the password commitment is keyed: the digest depends on the server key and
               handle: saved.handle,
               pdsId: saved.pdsId,
               endpoint: saved.endpoint,
+              ...(saved.plcEndpoint === undefined
+                ? {}
+                : { plcEndpoint: saved.plcEndpoint }),
               sourcePlcHead: saved.sourcePlcHead,
               generation: aggregate.admissions.find(
                 (item) => item.method === incomingCreationMethod,

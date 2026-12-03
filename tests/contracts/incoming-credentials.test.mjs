@@ -129,10 +129,21 @@ test("wrong owner, unknown operation, stale version, repeated issuance and wrong
   assert.equal(wrongOwner.status, unknown.status);
   await assert.rejects(issue(f, op, current + 1), hasCode("OperationConflict"));
   assert.equal((await families(f)).length, 0);
-  // A configured host that no longer matches the saved placement is refused.
-  f.config.pds[0].url = "https://elsewhere.example.test";
+  // A saved arrival whose contract no longer matches the host is refused.
+  // Host revisions are immutable, so the drift is modeled on the saved row.
+  await query(
+    f.db,
+    "UPDATE arrivals SET endpoint = 'https://elsewhere.example.test/'",
+    [],
+    "run",
+  );
   await assert.rejects(issue(f, op, current), hasCode("OperationConflict"));
-  f.config.pds[0].url = "https://destination.example.test";
+  await query(
+    f.db,
+    "UPDATE arrivals SET endpoint = 'https://destination.example.test/'",
+    [],
+    "run",
+  );
   assert.equal((await families(f)).length, 0);
   await issue(f, op, current);
   await assert.rejects(issue(f, op), hasCode("OperationConflict"));
@@ -781,13 +792,15 @@ test("refresh refuses a drifted destination DID without consuming the credential
   const { f, op } = await bound(t);
   const session = await issue(f, op);
   const sid = decodeJwt(session.refreshJwt).sid;
-  const configured = f.config.pds[0].did;
-  f.config.pds[0].did = "did:web:drifted.example.test";
+  // The live host DID comes from the saved registry revision; a family pinned
+  // to another host's DID must never rotate.
+  const configured = (await f.db.get("legacy:sessions", sid)).pdsDid;
+  await retrack(f, sid, { pdsDid: "did:web:drifted.example.test" });
   await assert.rejects(
     f.composed.refreshArrivalSession(session.refreshJwt),
     hasCode("InvalidToken"),
   );
-  f.config.pds[0].did = configured;
+  await retrack(f, sid, { pdsDid: configured });
   const family = await f.db.get("legacy:sessions", sid);
   assert.equal(family.revokedAt, undefined);
   assert.equal(
