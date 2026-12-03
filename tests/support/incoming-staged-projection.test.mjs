@@ -19,7 +19,13 @@ function fixture(t) {
   CREATE TABLE arrival_reservations(operation_id TEXT,signing_key TEXT);
   CREATE TABLE external_operation_attempts(id TEXT,operation_id TEXT,execution_attempt_id TEXT,step TEXT,target TEXT,method TEXT,state TEXT,created_at INTEGER);
   CREATE TABLE arrival_signed_operations(operation_id TEXT,kind TEXT,cid TEXT);
+  CREATE TABLE active_did_transfers(did TEXT,operation_id TEXT,transfer_kind TEXT);
   `);
+  db.prepare("INSERT INTO active_did_transfers VALUES (?,?,?)").run(
+    did,
+    "arrival",
+    "incoming",
+  );
   const custody = {
     version: 1,
     mode: "staged",
@@ -83,6 +89,11 @@ test("owner-scoped staged projection preserves tuple, ordered key digest and saf
   const db = fixture(t);
   const view = readStagedArrivalProjection(db, "arrival", did);
   assert.equal(view.tuple.placementId, "booking");
+  assert.deepEqual(view.tuple.claim, {
+    did,
+    operationId: "arrival",
+    transferKind: "incoming",
+  });
   assert.equal(
     view.tuple.approvedRotationKeysDigest,
     createHash("sha256")
@@ -99,6 +110,40 @@ test("owner-scoped staged projection preserves tuple, ordered key digest and saf
   assert.throws(
     () => readStagedArrivalProjection(db, "arrival", did),
     /StagedArrivalAdmissionMismatch/,
+  );
+});
+
+test("the shared DID claim row stays owned by the incoming arrival", (t) => {
+  const db = fixture(t);
+  const claimIs = (operationId, transferKind) => {
+    db.prepare(
+      "UPDATE active_did_transfers SET operation_id = ?, transfer_kind = ?",
+    ).run(operationId, transferKind);
+  };
+  const before = readStagedArrivalProjection(db, "arrival", did);
+  assert.deepEqual(before.tuple.claim, {
+    did,
+    operationId: "arrival",
+    transferKind: "incoming",
+  });
+  assert.deepEqual(
+    readStagedArrivalProjection(db, "arrival", did).tuple,
+    before.tuple,
+  );
+  claimIs("foreign", "incoming");
+  assert.throws(
+    () => readStagedArrivalProjection(db, "arrival", did),
+    /StagedArrivalClaimMissing/,
+  );
+  claimIs("arrival", "managed");
+  assert.throws(
+    () => readStagedArrivalProjection(db, "arrival", did),
+    /StagedArrivalClaimMissing/,
+  );
+  db.prepare("DELETE FROM active_did_transfers WHERE did = ?").run(did);
+  assert.throws(
+    () => readStagedArrivalProjection(db, "arrival", did),
+    /StagedArrivalClaimMissing/,
   );
 });
 

@@ -1,7 +1,7 @@
 export interface ActiveDidTransfer {
   readonly did: string;
   readonly operationId: string;
-  readonly transferKind: string;
+  readonly transferKind: "managed" | "incoming";
 }
 
 export interface ActiveDidTransferStore {

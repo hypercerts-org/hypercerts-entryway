@@ -51,6 +51,17 @@ export function readStagedArrivalProjection(db, operationId, did) {
       "SELECT signing_key FROM arrival_reservations WHERE operation_id = ?",
     )
     .get(operationId);
+  const claim = db
+    .prepare(
+      "SELECT did, operation_id, transfer_kind FROM active_did_transfers WHERE did = ?",
+    )
+    .get(did);
+  assert.ok(
+    claim &&
+      claim.operation_id === operationId &&
+      claim.transfer_kind === "incoming",
+    "StagedArrivalClaimMissing",
+  );
   assert.ok(
     authority && placement && reservation?.signing_key,
     "StagedArrivalEvidenceMissing",
@@ -88,6 +99,11 @@ export function readStagedArrivalProjection(db, operationId, did) {
     tuple: {
       operationId,
       did,
+      claim: {
+        did: claim.did,
+        operationId: claim.operation_id,
+        transferKind: claim.transfer_kind,
+      },
       authorityOperationId: authority.id,
       placementId: placement.id,
       pdsId: arrival.pds_id,

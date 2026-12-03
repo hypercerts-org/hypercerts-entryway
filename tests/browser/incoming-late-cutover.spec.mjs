@@ -283,6 +283,11 @@ test(cutoverCase, async ({ page }) => {
     expect(saved.tuple).toMatchObject({
       operationId: prepared.operationId,
       did,
+      claim: {
+        did,
+        operationId: prepared.operationId,
+        transferKind: "incoming",
+      },
       staged: true,
       sourcePlcHead: predecessor,
       repositoryKeyDigest: digest(recommended.verificationMethods.atproto),
