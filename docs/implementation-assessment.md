@@ -79,8 +79,8 @@ delivery priorities and approvals belong in the
   [custody and migration](data-custody.md#4-custody-boundaries). Fresh schema
   initialization provides no old-state upgrade path and does not replace these
   product journeys.
-- **Product coverage:** complete ePDS consent/freshness parity, XRPC integration,
-  production email coverage remain separate work. Preserved MJS is outside strict TypeScript coverage.
+- **Product coverage:** complete ePDS consent/freshness parity, XRPC integration
+  and production email coverage remain separate work. Preserved MJS is outside strict TypeScript coverage.
 - **Production operations:** managed local checks do not establish full disaster
   recovery, throughput, zero-downtime key overlap, every deployment's restore/key
   qualification or exhaustive fault/abuse behavior. Operator recovery attestations
