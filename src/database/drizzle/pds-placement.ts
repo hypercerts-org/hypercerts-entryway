@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { registryProtectedResource } from "../../pds/registry-resource.js";
 import { DomainError } from "../../accounts/errors.js";
 import { and, eq, or } from "drizzle-orm";
-import type { DatabaseExecutor } from "../executor.js";
+import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import type { PdsHostRevision } from "../pds-registry.port.js";
 import type { PdsRegistryKeyring } from "../pds-registry-crypto.js";
 import type { PdsRegistryPublicTrust } from "../pds-registry-manifest.js";
@@ -23,6 +23,7 @@ const managedMigrationExact = new Set([
   "import-repository",
   "resign-imported-root",
 ]);
+type Reservation = StoredRow<"pds_placement_reservations">;
 function targetStep(steps: string[], step: string): boolean {
   if (steps.length === 1 && steps[0] === managedMigrationTargetSteps[0])
     return (
@@ -30,6 +31,46 @@ function targetStep(steps: string[], step: string): boolean {
       /^(?:reserve-target-key|create-target|import-blob):[^:]+$/.test(step)
     );
   return steps.includes(step);
+}
+
+/** The saved reservation must be the exact tuple the dispatch names, with a
+ * compatible dispatch input; any other shape is a placement conflict. */
+function firstDispatchRequest(
+  saved: Reservation | undefined,
+  reservationId: string,
+  input: ExternalAttemptInput,
+) {
+  if (
+    saved?.id !== reservationId ||
+    (saved.target !== input.target && saved.public_target !== input.target)
+  )
+    throw new Error("PdsPlacementConflict");
+  if (saved.state === "released")
+    throw new DomainError(
+      "OperationNoLongerPending",
+      409,
+      "The saved destination reservation was released",
+    );
+  const targetSteps: unknown = JSON.parse(saved.target_steps);
+  if (
+    !Array.isArray(targetSteps) ||
+    !targetSteps.every((step) => typeof step === "string") ||
+    !targetStep(targetSteps, input.step)
+  )
+    throw new Error("PdsPlacementConflict");
+  const dispatchInput = JSON.stringify([
+    input.step,
+    input.target,
+    input.method,
+    input.intentDigest,
+  ]);
+  if (
+    saved.state !== "reserved" &&
+    saved.dispatch_input !== null &&
+    saved.dispatch_input !== dispatchInput
+  )
+    throw new Error("PdsPlacementConflict");
+  return { reservation: saved, targetSteps, dispatchInput };
 }
 
 /** Internal placement authority. Every operation below uses the same physical
@@ -97,6 +138,29 @@ export function createPdsPlacement(
       eq(db.tables.authority_operations.id, reservation.operation_id),
     );
   }
+  async function firstAttempt(claim: OperationClaim, reservation: Reservation) {
+    if (!reservation.first_attempt_id) throw new Error("PdsPlacementConflict");
+    const attempt = await ownership.readExternalById(
+      claim,
+      reservation.first_attempt_id,
+    );
+    if (!attempt) throw new Error("PdsPlacementConflict");
+    return attempt;
+  }
+  /** The reserved revision is still the host's eligible active revision. */
+  async function hostAdmissible(reservation: Reservation): Promise<boolean> {
+    try {
+      const host = (await lifecycle.candidates(reservation.host_id))[0];
+      return host?.activeRevision === reservation.revision;
+    } catch (error) {
+      if (
+        !(error instanceof Error) ||
+        error.message !== "PdsLifecycleIneligible"
+      )
+        throw error;
+      return false;
+    }
+  }
   return {
     async select() {
       return (await lifecycle.candidates())[0]?.hostId;
@@ -121,8 +185,7 @@ export function createPdsPlacement(
       return db.transact(async () => {
         const host = (await lifecycle.candidates(hostId))[0];
         if (
-          !host ||
-          host.activeRevision === null ||
+          typeof host?.activeRevision !== "number" ||
           (expectedRevision !== undefined &&
             host.activeRevision !== expectedRevision)
         )
@@ -172,7 +235,7 @@ export function createPdsPlacement(
             ),
           ),
         });
-        if (!host || host.association !== "associated" || !revision || !event)
+        if (host?.association !== "associated" || !revision || !event)
           return undefined;
         return {
           id: revision.hostId,
@@ -200,8 +263,7 @@ export function createPdsPlacement(
       return db.transact(async () => {
         const host = await registry.readHost(hostId);
         if (
-          !host ||
-          host.association !== "associated" ||
+          host?.association !== "associated" ||
           host.lifecycle === "retired" ||
           host.activeRevision === null ||
           !Number.isSafeInteger(savedRevision) ||
@@ -288,14 +350,13 @@ export function createPdsPlacement(
       return db.transact(async () => {
         const host = await registry.readHost(hostId);
         if (
-          !host ||
-          host.association !== "associated" ||
+          host?.association !== "associated" ||
           host.lifecycle === "retired" ||
           host.activeRevision !== version
         )
           return false;
         const saved = await this.resolveLiveAssociated(hostId, version);
-        if (!saved || saved.url !== publicUrl) return false;
+        if (saved?.url !== publicUrl) return false;
         return registry.verifyInbound(hostId, version, token);
       });
     },
@@ -312,8 +373,7 @@ export function createPdsPlacement(
           where: eq(db.tables.pds_host_verifier_policies.host_id, hostId),
         });
         if (
-          !host ||
-          host.association !== "associated" ||
+          host?.association !== "associated" ||
           host.lifecycle === "retired" ||
           !revision ||
           !policy ||
@@ -416,7 +476,7 @@ export function createPdsPlacement(
           return existing;
         }
         const host = (await lifecycle.candidates(requestedHostId))[0];
-        if (!host || host.activeRevision === null)
+        if (typeof host?.activeRevision !== "number")
           throw new Error("PdsLifecycleIneligible");
         const revision = await registry.readHostRevision(
           host.hostId,
@@ -484,7 +544,7 @@ export function createPdsPlacement(
       return db.transact(async () => {
         await db.assertOperationFence(claim);
         const saved = await find(claim.operationId);
-        if (!saved || saved.id !== reservationId)
+        if (saved?.id !== reservationId)
           throw new Error("PdsPlacementConflict");
         if (saved.state === "released") return "already-released" as const;
         if (!["reserved", "refused"].includes(saved.state))
@@ -541,7 +601,7 @@ export function createPdsPlacement(
       return db.transact(async () => {
         await db.assertOperationFence(claim);
         const reservation = await find(claim.operationId);
-        if (!reservation || reservation.id !== reservationId)
+        if (reservation?.id !== reservationId)
           throw new Error("PdsPlacementConflict");
         if (reservation.state === "refused") return "refused" as const;
         if (reservation.state === "released") return "released" as const;
@@ -597,8 +657,7 @@ export function createPdsPlacement(
         await db.assertOperationFence(claim);
         const saved = await find(claim.operationId);
         if (
-          !saved ||
-          saved.id !== reservationId ||
+          saved?.id !== reservationId ||
           saved.purpose !== "incoming-arrival" ||
           input.step !== "incoming-handoff" ||
           input.method !== "com.atproto.identity.submitPlcOperation"
@@ -627,8 +686,7 @@ export function createPdsPlacement(
         await db.assertOperationFence(claim);
         const saved = await find(claim.operationId);
         if (
-          !saved ||
-          saved.id !== reservationId ||
+          saved?.id !== reservationId ||
           saved.purpose !== "managed-migration" ||
           input.step !== "probe-target" ||
           input.method !== "com.atproto.admin.getAccountInfo" ||
@@ -657,67 +715,22 @@ export function createPdsPlacement(
     ) {
       return db.transact(async () => {
         await db.assertOperationFence(claim);
-        const reservation = await find(claim.operationId);
-        if (
-          !reservation ||
-          reservation.id !== reservationId ||
-          (reservation.target !== input.target &&
-            reservation.public_target !== input.target)
-        )
-          throw new Error("PdsPlacementConflict");
-        if (reservation.state === "released")
-          throw new DomainError(
-            "OperationNoLongerPending",
-            409,
-            "The saved destination reservation was released",
-          );
-        const targetSteps: unknown = JSON.parse(reservation.target_steps);
-        if (
-          !Array.isArray(targetSteps) ||
-          !targetSteps.every((step) => typeof step === "string") ||
-          !targetStep(targetSteps, input.step)
-        )
-          throw new Error("PdsPlacementConflict");
-        const dispatchInput = JSON.stringify([
-          input.step,
-          input.target,
-          input.method,
-          input.intentDigest,
-        ]);
-        if (
-          reservation.state !== "reserved" &&
-          reservation.dispatch_input !== null &&
-          reservation.dispatch_input !== dispatchInput
-        )
-          throw new Error("PdsPlacementConflict");
+        const saved = await find(claim.operationId);
+        const { reservation, targetSteps, dispatchInput } =
+          firstDispatchRequest(saved, reservationId, input);
         if (reservation.state === "refused")
           return { kind: "refused" as const };
-        if (reservation.state === "dispatched") {
-          if (!reservation.first_attempt_id)
-            throw new Error("PdsPlacementConflict");
-          const attempt = await ownership.readExternalById(
-            claim,
-            reservation.first_attempt_id,
-          );
-          if (!attempt) throw new Error("PdsPlacementConflict");
-          return { kind: "existing" as const, attempt };
-        }
+        if (reservation.state === "dispatched")
+          return {
+            kind: "existing" as const,
+            attempt: await firstAttempt(claim, reservation),
+          };
         if (reservation.state !== "reserved")
           throw new Error("PdsPlacementConflict");
         if (await hasPriorTarget(reservation, targetSteps))
           return { kind: "prior-dispatch" as const };
 
-        let admissible = false;
-        try {
-          const host = (await lifecycle.candidates(reservation.host_id))[0];
-          admissible = host?.activeRevision === reservation.revision;
-        } catch (error) {
-          if (
-            !(error instanceof Error) ||
-            error.message !== "PdsLifecycleIneligible"
-          )
-            throw error;
-        }
+        const admissible = await hostAdmissible(reservation);
         if (!admissible) {
           await markRefused(reservation, dispatchInput);
           return { kind: "refused" as const };
@@ -752,8 +765,7 @@ export function placementClaimVerifier(
     if (!claim) return false;
     const saved = await placement.read(claim);
     return Boolean(
-      saved &&
-      saved.state === state &&
+      saved?.state === state &&
       saved.host_id === row.pdsId &&
       saved.public_target === row.pdsUrl &&
       saved.revision === row.pdsRevision,
