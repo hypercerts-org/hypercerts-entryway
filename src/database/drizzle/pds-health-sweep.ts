@@ -23,8 +23,7 @@ export function createPdsHealthSweep(
     const [row] = await db.read("pds_health_sweep", { where: eq(sweep.id, 1) });
     const now = Math.max(await db.databaseTime(), row?.last_clock ?? 0);
     if (
-      !row ||
-      row.claim_id !== claim.id ||
+      row?.claim_id !== claim.id ||
       row.generation !== claim.generation ||
       row.lease_expires_at === null ||
       row.lease_expires_at <= now

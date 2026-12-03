@@ -77,10 +77,8 @@ export function createMigrationWorkflowStorage(
           where: eq(t.migration_reservations.workflow_id, workflow.id),
         });
         if (
-          !journal ||
-          journal.value !== JSON.stringify(workflow) ||
-          !operation ||
-          operation.kind !== "external-migration" ||
+          journal?.value !== JSON.stringify(workflow) ||
+          operation?.kind !== "external-migration" ||
           operation.request_digest !==
             requestDigest({
               workflowId: workflow.id,
@@ -88,8 +86,7 @@ export function createMigrationWorkflowStorage(
             }) ||
           operation.phase !== "complete" ||
           operation.pending ||
-          !reservation ||
-          reservation.state !== "complete" ||
+          reservation?.state !== "complete" ||
           reservation.did !== workflow.did ||
           reservation.user_id !== workflow.ownerUserId ||
           reservation.email !== workflow.ownerEmail ||
@@ -105,8 +102,7 @@ export function createMigrationWorkflowStorage(
           where: eq(t.pds_placement_reservations.operation_id, operation.id),
         });
         if (
-          !placement ||
-          placement.state !== "dispatched" ||
+          placement?.state !== "dispatched" ||
           placement.purpose !== "external-migration" ||
           placement.host_id !== workflow.targetPdsId ||
           placement.public_target !== workflow.targetPdsUrl ||

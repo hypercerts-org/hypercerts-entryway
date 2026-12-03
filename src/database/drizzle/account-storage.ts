@@ -315,8 +315,7 @@ export function createAccountStorage(
     if (allowExisting) {
       const previous = await getByDid(row.did);
       if (
-        previous &&
-        previous.pdsId === row.pdsId &&
+        previous?.pdsId === row.pdsId &&
         previous.pdsUrl === row.pdsUrl &&
         previous.pdsRevision === row.pdsRevision
       )
