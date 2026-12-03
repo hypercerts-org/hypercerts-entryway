@@ -87,8 +87,7 @@ export async function hasPdsPolicyEvidence(
   const [event] = evidence;
   if (
     evidence.length !== 1 ||
-    !event ||
-    event.manifest_fingerprint !== manifestFingerprint
+    event?.manifest_fingerprint !== manifestFingerprint
   )
     return false;
   try {
@@ -222,8 +221,7 @@ export function createPdsEnrollment(
     const receipt = (await checks.status(hostId)).last;
     const now = await db.databaseTime();
     if (
-      !receipt ||
-      receipt.direction !== "entryway-to-pds" ||
+      receipt?.direction !== "entryway-to-pds" ||
       receipt.verifierVersion !== 1 ||
       receipt.receiptId !== receiptId ||
       receipt.revision !== revision ||
@@ -244,8 +242,7 @@ export function createPdsEnrollment(
   async function current(hostId: string, revision: number, receiptId: string) {
     const [host] = await db.read("pds_hosts", { where: eq(hosts.id, hostId) });
     if (
-      !host ||
-      host.association !== "unassociated" ||
+      host?.association !== "unassociated" ||
       host.active_revision !== null ||
       host.revision !== revision ||
       host.staged_revision !== revision
@@ -274,18 +271,16 @@ export function createPdsEnrollment(
         const rows = await db.read("pds_host_enrollment_events", {
           where: and(eq(events.host_id, hostId), eq(events.kind, "attest")),
         });
-        const attestation = rows.sort(
-          (left, right) => right.created_at - left.created_at,
-        )[0];
+        rows.sort((left, right) => right.created_at - left.created_at);
+        const attestation = rows[0];
         if (!attestation) return null;
         const receipt = (await checks.status(hostId)).last;
         const now = await db.databaseTime();
         const associations = await db.read("pds_host_enrollment_events", {
           where: and(eq(events.host_id, hostId), eq(events.kind, "associate")),
         });
-        const association = associations.sort(
-          (left, right) => right.created_at - left.created_at,
-        )[0];
+        associations.sort((left, right) => right.created_at - left.created_at);
+        const association = associations[0];
         const [host] = await db.read("pds_hosts", {
           where: eq(hosts.id, hostId),
         });
@@ -425,8 +420,7 @@ export function createPdsEnrollment(
           where: eq(hosts.id, hostId),
         });
         if (
-          !host ||
-          host.association !== "associated" ||
+          host?.association !== "associated" ||
           host.lifecycle === "retired" ||
           host.active_revision !== revision ||
           host.staged_revision !== revision
@@ -521,8 +515,7 @@ export function createPdsEnrollment(
           where: eq(hosts.id, hostId),
         });
         if (
-          !host ||
-          host.association !== "associated" ||
+          host?.association !== "associated" ||
           host.lifecycle === "retired" ||
           host.active_revision === null ||
           host.staged_revision !== revision ||
@@ -648,7 +641,7 @@ export function createPdsEnrollment(
             eq(events.host_id, hostId),
           ),
         });
-        if (!attestation || attestation.revision !== input.revision)
+        if (attestation?.revision !== input.revision)
           throw new Error("PdsEnrollmentConflict");
         const prior = await db.read("pds_host_enrollment_events", {
           where: and(
@@ -744,8 +737,7 @@ export function createPdsEnrollment(
           where: eq(hosts.id, hostId),
         });
         if (
-          !host ||
-          host.association !== "associated" ||
+          host?.association !== "associated" ||
           host.active_revision === null ||
           host.staged_revision !== revision ||
           revision <= host.active_revision
