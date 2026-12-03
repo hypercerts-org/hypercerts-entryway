@@ -420,16 +420,7 @@ export function createRegistration({
         ["reserve-signing-key", "create-account"],
         pdsId,
       );
-      if (
-        reservation.host_id !== pdsId ||
-        reservation.public_target !== pds.url ||
-        reservation.target !== pds.internalUrl
-      )
-        throw new HttpError(
-          409,
-          "PdsLifecycleIneligible",
-          "The saved PDS configuration is unavailable",
-        );
+      assertSavedPlacement(reservation, pdsId, pds);
     };
     if (!ownership.currentClaim!.resumed) {
       const refused = await db.transact(async () => {

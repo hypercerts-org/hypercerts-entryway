@@ -147,17 +147,22 @@ export function createMailFeature({
     entry: MailOutboxEntry,
     now: number,
   ): Promise<boolean> {
-    if (now < entry.expiresAt) return false;
-    await outbox.expire(now);
-    return true;
+    if (now >= entry.expiresAt) {
+      await outbox.expire(now);
+      return true;
+    }
+    return false;
+  }
+  async function deliverHealthNotice(
+    entry: MailOutboxEntry,
+  ): Promise<boolean | null> {
+    const now = await outbox.databaseTime();
+    const claim = await outbox.claimAttempt(entry.id, workerId, leaseMs, now);
+    if (!claim) return null;
+    return (await sendClaim(claim, entry.expiresAt)) === "delivered";
   }
   async function deliverEntry(entry: MailOutboxEntry): Promise<boolean | null> {
-    if (isHealthNotice(entry)) {
-      const now = await outbox.databaseTime();
-      const claim = await outbox.claimAttempt(entry.id, workerId, leaseMs, now);
-      if (!claim) return null;
-      return (await sendClaim(claim, entry.expiresAt)) === "delivered";
-    }
+    if (isHealthNotice(entry)) return deliverHealthNotice(entry);
     for (let attempt = entry.attemptCount; attempt < MAX_ATTEMPTS; attempt++) {
       if (await expireIfDue(entry, currentTime())) return false;
       const delay =
