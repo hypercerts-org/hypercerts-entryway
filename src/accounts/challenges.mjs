@@ -32,6 +32,8 @@ export async function createProtocolChallenges({
   const sendCode = async (purpose, subject, destination, channel, did) => {
     let dispatch;
     await db.transact(async () => {
+      if (did && (await accounts.get(did))?.status === "departed")
+        fail("InvalidToken", "Account authority changed; request a new code");
       const deliveryChannel = channel === undefined ? "email" : channel;
       await rateLimit(`${purpose}:${subject}`);
       const otp = String(randomInt(10_000_000, 100_000_000));
@@ -81,7 +83,7 @@ export async function createProtocolChallenges({
         if (
           !current ||
           current.did !== row.did ||
-          ["deleted", "provisioning"].includes(current.status) ||
+          ["deleted", "provisioning", "departed"].includes(current.status) ||
           row.version !== ((await db.get("security:versions", row.did)) ?? 0)
         )
           return false;

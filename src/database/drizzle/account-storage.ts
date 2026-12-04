@@ -236,6 +236,20 @@ export function createAccountStorage(
     if (arrivals.length > 0)
       throw new DomainError("HandleNotAvailable", 409, "Handle is reserved");
   };
+  // Primary sharing cannot extend a departed reservation to a new DID.
+  const hasForeignDepartedPrimary = async (
+    claims: readonly { did: string; purpose: string }[],
+    did: string,
+  ) => {
+    for (const claim of claims)
+      if (
+        claim.did !== did &&
+        claim.purpose === "primary" &&
+        (await accountByDid(claim.did))?.status === "departed"
+      )
+        return true;
+    return false;
+  };
   const reserveEmail = async (
     email: string,
     did: string,
@@ -245,6 +259,7 @@ export function createAccountStorage(
     db.transact(async () => {
       email = normalizeEmail(email);
       await assertNoActiveArrival(email, did);
+      assertNotDeparted((await accountByDid(did))?.status);
       const [claims, reservations] = await Promise.all([
         db.read("email_claims", {
           where: eq(sql`lower(${t.email_claims.email})`, email),
@@ -274,7 +289,8 @@ export function createAccountStorage(
       if (
         conflictsWithOtherClaim ||
         conflictingReservation ||
-        (own && own.purpose !== purpose)
+        (own && own.purpose !== purpose) ||
+        (!own && (await hasForeignDepartedPrimary(claims, did)))
       )
         throw new DomainError(
           "EmailNotAvailable",
@@ -415,6 +431,10 @@ export function createAccountStorage(
               ? new Set(activeReservations.map(({ did }) => did))
               : new Set<string>();
           if (
+            (!claims.some(
+              ({ did, purpose }) => did === row.did && purpose === "primary",
+            ) &&
+              (await hasForeignDepartedPrimary(claims, row.did))) ||
             claims.some(
               (claim) =>
                 claim.did !== row.did &&
@@ -474,6 +494,7 @@ export function createAccountStorage(
   ): Promise<string> =>
     db.transact(async () => {
       const row = assertBindingMatchesAccount(await getByDid(input.did), input);
+      assertNotDeparted(row.status);
       const user = await one("user", eq(t.user.id, input.userId));
       if (!user || user.email !== row.email || !user.emailVerified)
         throw new DomainError(
@@ -518,6 +539,7 @@ export function createAccountStorage(
   const rebindVerifiedIdentity = async (input: BindVerifiedIdentity) =>
     db.transact(async () => {
       const row = assertBindingMatchesAccount(await getByDid(input.did), input);
+      assertNotDeparted(row.status);
       const user = await one("user", eq(t.user.id, input.userId));
       if (!user?.emailVerified || user.email !== row.email)
         throw new DomainError(
@@ -571,6 +593,7 @@ export function createAccountStorage(
   ): Promise<string> =>
     db.transact(async () => {
       const row = assertBindingMatchesAccount(await getByDid(input.did), input);
+      assertNotDeparted(row.status);
       const userId = await ensureVerifiedEmailUser(row.email);
       return bindVerifiedIdentity({
         did: row.did,
@@ -875,6 +898,7 @@ export function createAccountStorage(
      * nothing); a binding to a different user is a conflict and changes nothing. */
     async bindPlacedAccount(did, userId) {
       await db.transact(async () => {
+        assertNotDeparted((await accountByDid(did))?.status);
         const existing = await one(
           "account_bindings",
           eq(t.account_bindings.did, did),

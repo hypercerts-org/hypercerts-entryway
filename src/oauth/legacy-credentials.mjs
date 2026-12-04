@@ -5,6 +5,13 @@ import {
 } from "../authentication/password-crypto.mjs";
 import { importJWK, jwtVerify, SignJWT } from "jose";
 import { HttpError } from "../http/http-error.mjs";
+import {
+  invalidateLegacyFamily,
+  listLegacyApps,
+  removeLegacyApps,
+  removeLegacyPasswordAuthority,
+  revokeLegacyFamilies,
+} from "../database/drizzle/legacy-authority.js";
 import { schemeCredential } from "../http/authorization-scheme.js";
 
 export const LEGACY_SCOPES = Object.freeze({
@@ -93,31 +100,13 @@ export async function createLegacy({ db, config, accounts }) {
   const audiences = async () => [
     ...new Set((await accounts.associatedPds()).map((pds) => pds.did)),
   ];
-  const appsFor = async (did) =>
-    (await list("apps")).filter(({ value }) => value.did === did);
+  const appsFor = (did) => listLegacyApps(db, did);
   const familyActive = (family) =>
     family && !family.revokedAt && family.expiresAt > now();
-  const invalidateFamily = async (family, reason) => {
-    if (family && !family.revokedAt)
-      await set("sessions", family.id, {
-        ...family,
-        revokedAt: now(),
-        revocationReason: reason,
-      });
-  };
-  const revokeFamilies = async (did, reason, appPasswordId) => {
-    for (const { value } of await list("sessions"))
-      if (
-        value.did === did &&
-        (!appPasswordId || value.appPasswordId === appPasswordId)
-      )
-        await invalidateFamily(value, reason);
-  };
   const revokeAccount = async (did, { credentials = false } = {}) =>
     await transaction(async () => {
-      await revokeFamilies(did, "account-revoked");
-      if (credentials)
-        for (const { key } of await appsFor(did)) await del("apps", key);
+      await revokeLegacyFamilies(db, did, "account-revoked");
+      if (credentials) await removeLegacyApps(db, did);
     });
   const hasPassword = async (did) => Boolean(await get("passwords", did));
   const checkedPassword = (password) => {
@@ -143,7 +132,7 @@ export async function createLegacy({ db, config, accounts }) {
         revision: identifier(),
         updatedAt: new Date(),
       });
-      await revokeFamilies(did, "password-changed");
+      await revokeLegacyFamilies(db, did, "password-changed");
     });
   };
   // The first password of an incoming arrival's own placed account. The credential
@@ -179,11 +168,9 @@ export async function createLegacy({ db, config, accounts }) {
     });
   };
   const removePassword = async (did) =>
-    await transaction(async () => {
-      await del("passwords", did);
-      await revokeFamilies(did, "password-removed");
-      for (const { key } of await appsFor(did)) await del("apps", key);
-    });
+    await transaction(() =>
+      removeLegacyPasswordAuthority(db, did, "password-removed"),
+    );
   const countAttempt = async (key) =>
     await transaction(async () => {
       const timestamp = now();
@@ -449,7 +436,7 @@ export async function createLegacy({ db, config, accounts }) {
       return { error: invalid() };
     if (!familyActive(family)) return { error: revoked() };
     if (token.usedAt || family.currentJti !== payload.jti) {
-      await invalidateFamily(family, "refresh-replayed");
+      await invalidateLegacyFamily(db, family, "refresh-replayed");
       return { error: revoked() };
     }
     return { family };
@@ -510,7 +497,7 @@ export async function createLegacy({ db, config, accounts }) {
       )
         throw invalid();
       // A valid old/expired refresh credential may revoke its family, never another one.
-      await invalidateFamily(family, "logout");
+      await invalidateLegacyFamily(db, family, "logout");
     });
     return {};
   };
@@ -579,6 +566,12 @@ export async function createLegacy({ db, config, accounts }) {
     ).join("");
     const createdAt = new Date().toISOString();
     await transaction(async () => {
+      if ((await accounts.get(did))?.status === "departed")
+        throw new HttpError(
+          403,
+          "AccountUnavailable",
+          "Account is unavailable",
+        );
       const existing = await appsFor(did);
       if (existing.some(({ value }) => value.name === normalizedName))
         throw new HttpError(
@@ -630,7 +623,7 @@ export async function createLegacy({ db, config, accounts }) {
       );
       if (!app) return;
       await del("apps", app.key);
-      await revokeFamilies(did, "app-password-revoked", app.value.id);
+      await revokeLegacyFamilies(db, did, "app-password-revoked", app.value.id);
     });
     return {};
   };
@@ -660,7 +653,7 @@ export async function createLegacy({ db, config, accounts }) {
       const family = await get("sessions", id);
       if (!family || family.did !== did)
         throw new HttpError(404, "SessionNotFound", "Session not found");
-      await invalidateFamily(family, "account-session-revoked");
+      await invalidateLegacyFamily(db, family, "account-session-revoked");
     });
   // Migration-tracked families (incoming arrivals). These helpers never decide
   // whether an arrival may hold credentials and never open their own association:
@@ -696,18 +689,27 @@ export async function createLegacy({ db, config, accounts }) {
       };
     },
     /** Must run inside the caller's authority transaction. */
-    async persist({ family }) {
-      await set("sessions", family.id, family);
-      await set("refresh", family.currentJti, {
-        familyId: family.id,
-        did: family.did,
-        expiresAt: family.expiresAt,
+    async persist(prepared) {
+      const family = { ...prepared.family };
+      await transaction(async () => {
+        if ((await accounts.get(family.did))?.status === "departed")
+          throw new HttpError(
+            403,
+            "AccountUnavailable",
+            "Account is unavailable",
+          );
+        await set("sessions", family.id, family);
+        await set("refresh", family.currentJti, {
+          familyId: family.id,
+          did: family.did,
+          expiresAt: family.expiresAt,
+        });
       });
     },
     /** Must run inside the caller's authority transaction. */
     async revoke(familyIds, reason) {
       for (const id of familyIds)
-        await invalidateFamily(await get("sessions", id), reason);
+        await invalidateLegacyFamily(db, await get("sessions", id), reason);
     },
     /** Signature, type, issuer and audience only, tolerating expiry: names the
      * family a genuine credential claims, so the caller can tell whether it is

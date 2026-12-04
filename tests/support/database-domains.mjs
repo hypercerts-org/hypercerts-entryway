@@ -10,6 +10,7 @@ export const databaseDomains = {
     "account-access",
     "account-schema",
     "account-departure-storage",
+    "account-departure-cutoff",
     "account-security",
     "account-completion",
   ],
