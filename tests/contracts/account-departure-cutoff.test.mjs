@@ -263,6 +263,27 @@ async function seedAuthority(f, row, backupAddress, destination) {
   };
 }
 
+async function bindAuthorizationFlow({ db, stores }, id, selection) {
+  const flow = {
+    id,
+    clientId,
+    deviceId,
+    requestRecordId: `request/${id}`,
+    requestOwner: `owner/${id}`,
+    ...selection,
+  };
+  await db.transact(async () => {
+    await stores.createRequest(flow.requestRecordId, {
+      clientId,
+      entryDevice: deviceId,
+      entryOwner: flow.requestOwner,
+    });
+    await db.set("auth-flows", id, flow);
+    await stores.setAuthorizationFlow(flow);
+  });
+  return flow;
+}
+
 async function assertProofsRefused(f, issued, did) {
   const invalid = { error: "InvalidToken" };
   await assert.rejects(
@@ -334,6 +355,13 @@ test("DID cutoff commits only local selected authority and preserves shared stat
     "sibling-pending@example.test",
   );
   await f.protocol.sendCode("signup", email, email);
+  await bindAuthorizationFlow(f, "remembered", {
+    consentDid: departing.did,
+    accountHint: departing.did,
+  });
+  const siblingConsent = await bindAuthorizationFlow(f, "sibling-consent", {
+    consentDid: sibling.did,
+  });
   // Hints and the shared user are not a selected account.
   await db.set("auth-flows", "unselected", {
     authEmail: email,
@@ -404,7 +432,7 @@ test("DID cutoff commits only local selected authority and preserves shared stat
       case "oauth:tokens":
         return data.data.did === did;
       case "auth-flows":
-        return data.authDid === did;
+        return data.authDid === did || data.consentDid === did;
       case "legacy:sessions":
         return retiredFamilyIds.has(key);
       default:
@@ -456,6 +484,7 @@ test("DID cutoff commits only local selected authority and preserves shared stat
     sibling.did,
   );
   assert.ok(await stores.getDeviceAccount(deviceId, sibling.did));
+  await stores.assertAuthorizationFlow(siblingConsent);
   assert.ok(await stores.readToken(`rotated/${sibling.did}`));
   assert.match(
     (await stores.consumeRequestCode(`code/${sibling.did}`)).requestId,
@@ -475,6 +504,9 @@ test("outer rollback restores the complete local authority after the cutoff save
   const f = await fixture(t);
   const { db, departing } = f;
   const issued = await seedAuthority(f, departing, backup, pendingEmail);
+  const consent = await bindAuthorizationFlow(f, "remembered", {
+    consentDid: departing.did,
+  });
   const before = await snapshot(db);
   const rollback = new Error("fixture abort after cutoff");
   await assert.rejects(
@@ -482,6 +514,7 @@ test("outer rollback restores the complete local authority after the cutoff save
       assert.equal(await f.cutOff(departing.did), 4);
       assert.equal(await f.authority.identity(departing.did), undefined);
       assert.equal(await db.get("legacy:passwords", departing.did), null);
+      assert.equal(await db.get("auth-flows", consent.id), null);
       assert.equal(
         await db.get("oauth:tokens", `rotated/${departing.did}`),
         null,
@@ -495,6 +528,7 @@ test("outer rollback restores the complete local authority after the cutoff save
     (error) => error === rollback,
   );
   assert.deepEqual(await snapshot(db), before);
+  await f.stores.assertAuthorizationFlow(consent);
   assert.equal(
     (await f.legacy.refreshSession(issued.mainSession.refreshJwt)).did,
     departing.did,
@@ -539,8 +573,13 @@ test("normal deactivation is not departure and an existing sibling retains its c
     true,
   );
   assert.ok(await stores.consumeRequestCode(`code/${departing.did}`));
+  const consent = await bindAuthorizationFlow(f, "deactivated-consent", {
+    consentDid: departing.did,
+  });
+  await stores.assertAuthorizationFlow(consent);
   // Ordinary deactivation's existing cleanup is distinct from departure.
   await f.proofs.revokeAccount(departing.did);
+  assert.deepEqual(await db.get("auth-flows", consent.id), consent);
   assert.equal(await authority.identity(departing.did), userId);
   assert.equal((await authority.backupOwner(backup)).did, departing.did);
   assert.equal(await legacy.hasPassword(departing.did), true);
@@ -583,6 +622,58 @@ test("normal deactivation is not departure and an existing sibling retains its c
     did: departing.did,
     purpose: "backup",
   });
+});
+
+test("ordinary local revocation refuses missing targets without mutating authority", async (t) => {
+  const f = await fixture(t);
+  const { db, departing, sibling, authority, stores } = f;
+  for (const { did } of [departing, sibling]) {
+    await stores.upsertDeviceAccount(deviceId, did);
+    await db.set("security:versions", did, 3);
+  }
+  const before = await snapshot(db);
+  for (const did of ["", undefined]) {
+    await assert.rejects(authority.revokeLocal(did), {
+      error: "AccountNotFound",
+    });
+    assert.deepEqual(await snapshot(db), before);
+  }
+  await authority.revokeLocal(departing.did, { preserveBrowserSessions: true });
+  assert.equal(await stores.getDeviceAccount(deviceId, departing.did), null);
+  assert.ok(await stores.getDeviceAccount(deviceId, sibling.did));
+  assert.ok(await stores.readDevice(deviceId));
+  assert.equal(await authority.version(departing.did), 4);
+  assert.equal(await authority.version(sibling.did), 3);
+});
+
+test("late explicit consent bind is refused but hint-only and sibling binds still work", async (t) => {
+  const f = await fixture(t);
+  const { stores, departing, sibling } = f;
+  const hint = await bindAuthorizationFlow(f, "hint-only", {
+    accountHint: departing.did,
+  });
+  await f.cutOff(departing.did);
+  const before = await stores.readRequest(hint.requestRecordId);
+  await assert.rejects(
+    stores.setAuthorizationFlow(
+      { ...hint, id: "late-consent", consentDid: departing.did },
+      hint.id,
+    ),
+    { error: "invalid_request" },
+  );
+  assert.deepEqual(await stores.readRequest(hint.requestRecordId), before);
+  await stores.assertAuthorizationFlow(hint);
+
+  const hintOnly = { ...hint, id: "next-hint" };
+  await stores.setAuthorizationFlow(hintOnly, hint.id);
+  await stores.assertAuthorizationFlow(hintOnly);
+  const siblingConsent = {
+    ...hintOnly,
+    id: "next-sibling-consent",
+    consentDid: sibling.did,
+  };
+  await stores.setAuthorizationFlow(siblingConsent, hintOnly.id);
+  await stores.assertAuthorizationFlow(siblingConsent);
 });
 
 test("persisted departed status fences even intact DID proofs and authority writers", async (t) => {

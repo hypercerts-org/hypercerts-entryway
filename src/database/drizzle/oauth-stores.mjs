@@ -210,7 +210,8 @@ export function createOAuthStores(db, accounts) {
           row.entryDevice !== flow.deviceId ||
           row.clientId !== flow.clientId ||
           (previousId ? row.entryFlowId !== previousId : row.entryFlowId) ||
-          (await isDeparted(flow.authDid))
+          (await isDeparted(flow.authDid)) ||
+          (await isDeparted(flow.consentDid))
         )
           throw new InvalidRequestError(
             "Authorization attempt is no longer active",

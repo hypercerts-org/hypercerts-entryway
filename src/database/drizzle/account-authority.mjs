@@ -11,6 +11,11 @@ const constantTimeEqualHex = (left, right) => {
   return a.length > 0 && a.length === b.length && timingSafeEqual(a, b);
 };
 
+function requireRevocationDid(did) {
+  if (typeof did !== "string" || !did)
+    throw fail(404, "AccountNotFound", "Account not found");
+}
+
 const readProofVersion = async (db, did) =>
   (await db.get("security:versions", did)) ?? 0;
 
@@ -23,9 +28,15 @@ async function releasePending(db, did) {
   await db.delete("security:pending-email", did);
 }
 
-/** Retire selected-DID authority on the caller's transaction. Mailboxes,
+/** Retire selected-DID authority on the caller's transaction. Ordinary local
+ * revocation limits flow cleanup to authenticated selections. Mailboxes,
  * shared sessions and legacy credential policy are owned by the caller. */
-export async function revokeDidAuthority(db, did) {
+export async function revokeDidAuthority(
+  db,
+  did,
+  { authenticatedFlowsOnly = false } = {},
+) {
+  requireRevocationDid(did);
   for (const { key, value } of await db.list("oauth:tokens")) {
     if (value.data.did !== did) continue;
     await db.delete("oauth:tokens", key);
@@ -38,7 +49,11 @@ export async function revokeDidAuthority(db, did) {
   for (const { key, value } of await db.list("oauth:requests"))
     if (value.did === did) await db.delete("oauth:requests", key);
   for (const { key, value } of await db.list("auth-flows"))
-    if (value.authDid === did) await db.delete("auth-flows", key);
+    if (
+      value.authDid === did ||
+      (!authenticatedFlowsOnly && value.consentDid === did)
+    )
+      await db.delete("auth-flows", key);
   await db.delete("oauth:grants", did);
   const proofVersion = (await readProofVersion(db, did)) + 1;
   await db.set("security:versions", did, proofVersion);
@@ -245,13 +260,14 @@ export function createAccountAuthority({ db, accounts }) {
       );
   };
   const revokeLocal = async (did, { preserveBrowserSessions = false } = {}) => {
+    requireRevocationDid(did);
     const row = await accounts.get(did);
     assertNotDeparted(row);
     const userId = await identity(did);
     if (userId && !preserveBrowserSessions)
       await db.remove("session", eq(t.session.userId, userId));
     if (row) await clearEmailProofs(row.email);
-    await revokeDidAuthority(db, did);
+    await revokeDidAuthority(db, did, { authenticatedFlowsOnly: true });
     await db.set("security:revoked-at", did, Date.now());
   };
   const backupCount = async (did) =>
