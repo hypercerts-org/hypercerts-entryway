@@ -151,6 +151,58 @@ function resolveReference(specifier, filename, appRoot, options) {
     : resolved;
 }
 
+const departureEntry = "database/drizzle/account-departure.ts";
+const departureEvidence = "database/drizzle/account-departure-evidence.ts";
+const departureExpectation =
+  "database/drizzle/account-departure-expectation.ts";
+const departurePrivate = new Set([
+  "database/drizzle/account-departure-cutoff.ts",
+  departureEvidence,
+  departureExpectation,
+]);
+
+// Operator scripts can import compiled modules. Resolve those to their real
+// source as well, even when the operator build has not yet been run.
+function departureImportViolation(
+  specifier,
+  filename,
+  appRoot,
+  options,
+  resolved,
+  typeOnly,
+) {
+  const sourceRoot = resolve(appRoot, "src");
+  const compiledRoot = resolve(appRoot, "dist/src");
+  const candidate =
+    resolved ??
+    (specifier.startsWith(".")
+      ? resolve(dirname(filename), specifier)
+      : undefined);
+  if (!candidate) return undefined;
+  const compiled = normalize(relative(compiledRoot, candidate));
+  const source = compiled.startsWith("../")
+    ? resolved
+    : resolveReference(
+        `./${compiled}`,
+        resolve(sourceRoot, "_architecture.ts"),
+        appRoot,
+        options,
+      );
+  if (!source) return undefined;
+  const target = normalize(relative(sourceRoot, source));
+  const owner = normalize(relative(sourceRoot, filename));
+  if (
+    (target === departureEntry &&
+      !(
+        typeOnly && [departureEvidence, departureExpectation].includes(owner)
+      )) ||
+    (departurePrivate.has(target) &&
+      owner !== departureEntry &&
+      !(owner === departureEvidence && target === departureExpectation))
+  )
+    return `${specifier}: account departure settlement is unmounted`;
+}
+
 export function moduleViolations(source, filename, appRoot, options) {
   const owner = normalize(relative(resolve(appRoot, "src"), filename));
   const violations = [];
@@ -224,6 +276,15 @@ export function moduleViolations(source, filename, appRoot, options) {
         `${specifier}: Svelte components cannot use server modules`,
       );
     const resolved = resolveReference(specifier, filename, appRoot, options);
+    const departureIssue = departureImportViolation(
+      specifier,
+      filename,
+      appRoot,
+      options,
+      resolved,
+      typeOnly,
+    );
+    if (departureIssue) violations.push(departureIssue);
     if (!resolved) {
       if (
         specifier.startsWith(".") ||
@@ -361,19 +422,45 @@ export function checkArchitecture(appRoot) {
   const parsed = ts.parseJsonConfigFileContent(loaded.config, ts.sys, appRoot);
   if (parsed.errors.length) throw Error("Invalid TypeScript configuration");
   const files = [];
-  const walk = (dir) => {
+  const walk = (dir, output) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const path = resolve(dir, entry.name);
-      if (entry.isDirectory()) walk(path);
+      if (entry.isDirectory() && entry.name !== "node_modules")
+        walk(path, output);
       else if (
         /\.(?:ts|mjs|svelte)$/.test(entry.name) &&
         !entry.name.endsWith(".test.mjs")
       )
-        files.push(path);
+        output.push(path);
     }
   };
-  walk(resolve(appRoot, "src"));
+  walk(resolve(appRoot, "src"), files);
   const violations = [];
+  const scriptsRoot = resolve(appRoot, "scripts");
+  const scripts = [];
+  if (existsSync(scriptsRoot)) walk(scriptsRoot, scripts);
+  for (const file of scripts)
+    for (const { specifier, typeOnly } of referencesIn(
+      readFileSync(file, "utf8"),
+      file,
+    )) {
+      const resolved = resolveReference(
+        specifier,
+        file,
+        appRoot,
+        parsed.options,
+      );
+      const problem = departureImportViolation(
+        specifier,
+        file,
+        appRoot,
+        parsed.options,
+        resolved,
+        typeOnly,
+      );
+      if (problem)
+        violations.push(`${normalize(relative(appRoot, file))}: ${problem}`);
+    }
   const graph = new Map();
   for (const file of files) {
     const source = readFileSync(file, "utf8");

@@ -621,3 +621,52 @@ test("Svelte components stay display-only and use other features only through co
     [],
   );
 });
+
+test("account departure stays unmounted through resolved imports and re-exports", (t) => {
+  const directory = "src/database/drizzle";
+  const f = fixture(t, {
+    [`${directory}/account-departure.ts`]: "export const settlement = 1;",
+    [`${directory}/account-departure-evidence.ts`]:
+      "export const evidence = 1;",
+    [`${directory}/account-departure-cutoff.ts`]: "export const cutoff = 1;",
+  });
+  for (const [file, source] of [
+    ["src/app.mjs", "export * from './database/drizzle/account-departure.js'"],
+    [
+      "src/worker.ts",
+      "async function mount() { await import('@storage/drizzle/account-departure.js') }",
+    ],
+    [
+      "src/database/compose.mjs",
+      "const evidence = require('./drizzle/account-departure-evidence.js')",
+    ],
+    [
+      "src/compose-accounts.mjs",
+      "import './database/drizzle/account-departure-cutoff.js'",
+    ],
+  ])
+    assert.ok(
+      f
+        .check(file, source)
+        .some((issue) => issue.includes("settlement is unmounted")),
+      file,
+    );
+  assert.deepEqual(
+    f.check(
+      `${directory}/account-departure.ts`,
+      "import './account-departure-evidence.js'",
+    ),
+    [],
+  );
+  f.write(
+    "scripts/operator.mjs",
+    "export * from '../dist/src/database/drizzle/account-departure.js'",
+  );
+  assert.ok(
+    checkArchitecture(f.root).violations.some(
+      (issue) =>
+        issue.startsWith("scripts/operator.mjs:") &&
+        issue.includes("settlement is unmounted"),
+    ),
+  );
+});
