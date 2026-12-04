@@ -280,11 +280,13 @@ export function createAccountDepartureSettlement(
     expected: ReadonlyDepartureExpectation,
   ): Promise<DepartureResult> {
     let open = true;
+    let used = false;
     let admission: Promise<DepartureRecord> | undefined;
     const assertOpen = () => requireQualification(open);
     const admit = (input: DepartureEvidence): Promise<DepartureRecord> => {
-      // Claim the one slot before parsing, including malformed first attempts.
-      if (!open || admission) return Promise.reject(new UnqualifiedDeparture());
+      if (!open || used) return Promise.reject(new UnqualifiedDeparture());
+      // Copying can synchronously evaluate accessors, so reserve before copying.
+      used = true;
       admission = (async () =>
         settle(expected, copyDepartureEvidence(input), assertOpen))();
       // Attach a handler immediately even if the verifier forgets to await.

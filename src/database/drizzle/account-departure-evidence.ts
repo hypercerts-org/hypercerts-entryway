@@ -87,7 +87,7 @@ export function copyDepartureEvidence(input: unknown): DepartureEvidence {
   }
 }
 
-function usableService(operation: unknown) {
+function validateIssuedFacts(operation: unknown) {
   try {
     return validateUnsignedOperation(operation);
   } catch {
@@ -180,7 +180,7 @@ async function checkManagedAnchor(
   );
   const { genesis, cid } = await signedGenesis(reference.signedGenesis, did);
   const { sig: _signature, ...facts } = genesis;
-  const anchor = usableService(facts);
+  const anchor = validateIssuedFacts(facts);
   requireQualification(
     cid === custody.placementAnchorCid &&
       anchor.services.atproto_pds?.endpoint === source.plcEndpoint &&
@@ -250,7 +250,13 @@ async function checkCooperativeMove(
       retained?.did === did &&
       retained.directory === custodyBaseline.directoryUrl,
   );
-  const preSign = parseObservation(JSON.parse(retained.value));
+  let preSignValue: unknown;
+  try {
+    preSignValue = JSON.parse(retained.value);
+  } catch {
+    throw new UnqualifiedDeparture();
+  }
+  const preSign = parseObservation(preSignValue);
   requireQualification(
     preSign.id === retained.id &&
       preSign.did === did &&
@@ -330,30 +336,48 @@ export async function checkDepartureEvidence(
   requireQualification(
     canonicalJson(entries[0]?.operation) === canonicalJson(anchor),
   );
-  const lineage = entries.map(({ operation }) => usableService(operation));
+  // The custody validator already checked observed operation shape. Issuance
+  // policy applies to the exact release, not to alias edits in observed history.
+  const lineage = entries.map(({ operation }) => {
+    requireQualification(operation.type === "plc_operation");
+    return operation;
+  });
   const predecessor = lineage[moveIndex - 1];
-  const move = lineage[moveIndex];
-  requireQualification(predecessor && move);
   const repoKey = anchor.verificationMethods.atproto;
   requireQualification(
-    lineage
-      .slice(0, moveIndex)
-      .every(
-        (op) =>
-          op.services.atproto_pds?.endpoint === source.plcEndpoint &&
-          op.verificationMethods.atproto === repoKey,
-      ),
+    predecessor &&
+      lineage.slice(0, moveIndex).every((op) => {
+        const service = op.services.atproto_pds;
+        return (
+          service?.type === "AtprotoPersonalDataServer" &&
+          service.endpoint === source.plcEndpoint &&
+          op.verificationMethods.atproto === repoKey
+        );
+      }),
   );
+  const move = validateIssuedFacts(lineage[moveIndex]);
   await checkCooperativeMove(db, expected, custody, move);
   const managed = await fleetOrigins(db);
-  const retired = new Set(predecessor.rotationKeys);
+  const retired = new Set([repoKey, ...predecessor.rotationKeys]);
   requireQualification(
     lineage.slice(moveIndex).every((op) => {
-      const endpoint = op.services.atproto_pds?.endpoint;
+      const service = op.services.atproto_pds;
+      const activeRepo = op.verificationMethods.atproto;
+      if (
+        service?.type !== "AtprotoPersonalDataServer" ||
+        !URL.canParse(service.endpoint)
+      )
+        return false;
+      const endpoint = new URL(service.endpoint);
       return (
-        endpoint &&
-        !managed.has(new URL(endpoint).origin) &&
-        op.verificationMethods.atproto !== repoKey &&
+        endpoint.protocol === "https:" &&
+        !endpoint.username &&
+        !endpoint.password &&
+        !endpoint.hash &&
+        !endpoint.search &&
+        !managed.has(endpoint.origin) &&
+        activeRepo &&
+        !retired.has(activeRepo) &&
         new Set(op.rotationKeys).size === op.rotationKeys.length &&
         op.rotationKeys.every((key) => !retired.has(key))
       );

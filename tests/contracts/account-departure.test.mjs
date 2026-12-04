@@ -43,7 +43,11 @@ const { origin: sourceOrigin } = new URL(source.url);
 const { origin: adminOrigin } = new URL(source.internalUrl);
 const facts = ({ sig: _signature, ...unsigned }) => unsigned;
 
-async function fixture(t, status = "active") {
+async function fixture(
+  t,
+  status = "active",
+  { managedEdit, crossRoleAtMove } = {},
+) {
   const configuration = await testDatabaseConfiguration();
   const db = await openDatabase(configuration);
   t.after(() => db.close());
@@ -68,11 +72,6 @@ async function fixture(t, status = "active") {
     pds: sourceOrigin,
     signer: hot,
   });
-  const predecessor = await plc.updateHandleOp(
-    genesis,
-    hot,
-    "updated.example.test",
-  );
   const envelope = async (operation, nullified = false) => ({
     did,
     operation,
@@ -81,14 +80,47 @@ async function fixture(t, status = "active") {
     createdAt: at,
   });
   const anchor = await envelope(genesis);
+  const managedHistory = [anchor];
+  if (managedEdit) {
+    const intermediate = {
+      ...facts(genesis),
+      prev: anchor.cid,
+      ...(managedEdit === "alias-removal" ? { alsoKnownAs: [] } : {}),
+    };
+    if (managedEdit === "repository")
+      intermediate.verificationMethods = { atproto: newRepo.did() };
+    if (managedEdit === "endpoint")
+      intermediate.services = {
+        atproto_pds: {
+          ...intermediate.services.atproto_pds,
+          endpoint: "https://different-source.example.test",
+        },
+      };
+    managedHistory.push(
+      await envelope(await plc.signOperation(intermediate, hot)),
+    );
+  }
+  const predecessor = await plc.signOperation(
+    {
+      ...facts(genesis),
+      prev: managedHistory.at(-1).cid,
+      alsoKnownAs: ["at://updated.example.test"],
+    },
+    hot,
+  );
   const prior = await envelope(predecessor);
+  managedHistory.push(prior);
   const move = await envelope(
     await plc.signOperation(
       {
         ...facts(predecessor),
         prev: prior.cid,
-        rotationKeys: [newRotation.did()],
-        verificationMethods: { atproto: newRepo.did() },
+        rotationKeys: [
+          crossRoleAtMove === "rotation" ? oldRepo.did() : newRotation.did(),
+        ],
+        verificationMethods: {
+          atproto: crossRoleAtMove === "repository" ? hot.did() : newRepo.did(),
+        },
         services: {
           atproto_pds: {
             type: "AtprotoPersonalDataServer",
@@ -195,7 +227,7 @@ async function fixture(t, status = "active") {
         const signingOperationId = ownership.currentClaim.operationId;
         const preSignObservation = await validateAuditObservation(
           did,
-          [anchor, prior],
+          managedHistory,
           signingOperationId,
           directoryUrl,
         );
@@ -240,7 +272,7 @@ async function fixture(t, status = "active") {
   // Synthetic independent observations; the verifier never calls PLC or PDS.
   const completeEvidence = async (
     expected,
-    audit = [anchor, prior, move],
+    audit = [...managedHistory, move],
     clock = db,
   ) => {
     const beforeReadAtMs = await clock.databaseTime();
@@ -351,6 +383,10 @@ async function fixture(t, status = "active") {
           newRotation.did(),
           hot.did(),
         ]),
+      retiredRepoAsRotation: () =>
+        plc.updateRotationKeysOp(move.operation, newRotation, [oldRepo.did()]),
+      retiredRotationAsRepo: () =>
+        plc.updateAtprotoKeyOp(move.operation, newRotation, hot.did()),
       harmless: () =>
         plc.updateHandleOp(move.operation, newRotation, "outside.example.test"),
       tombstone: () => plc.tombstoneOp(move.cid, newRotation),
@@ -529,6 +565,38 @@ test("strict one-use callback declines wrong evidence and changes to captured lo
     unqualified,
   );
   assert.deepEqual(await f.snapshot(), baseline);
+});
+
+test("admission is reserved during input copying, even when the first input is malformed", async (t) => {
+  const f = await fixture(t);
+  const before = await f.snapshot();
+  const transactions = t.mock.method(f.db, "transact");
+  const settlement = f.build(async (expected, admit) => {
+    const valid = await f.completeEvidence(expected);
+    const transactionCount = transactions.mock.callCount();
+    let nested;
+    let nestedInputRead = false;
+    const first = admit({
+      get did() {
+        nested = admit({
+          get did() {
+            nestedInputRead = true;
+            return f.did;
+          },
+        });
+        void nested.catch(() => undefined);
+        return f.did;
+      },
+    });
+    assert.ok(nested, "copy evaluated the first input's accessor");
+    await assert.rejects(first, invalidAdmission);
+    await assert.rejects(nested, invalidAdmission);
+    assert.equal(nestedInputRead, false, "second input was never inspected");
+    await assert.rejects(admit(valid), invalidAdmission);
+    assert.equal(transactions.mock.callCount(), transactionCount);
+  });
+  assert.deepEqual(await settlement.observeAndSettle(f.did), unqualified);
+  assert.deepEqual(await f.snapshot(), before);
 });
 
 test("receipt failure after evidence and cutoff writes rolls back both stores", async (t) => {
@@ -793,6 +861,72 @@ test("requires exact native and cooperative signing provenance, not fixture or m
   });
   assert.equal((await control.observeAndSettle(did)).kind, "applied");
 });
+
+test("malformed retained pre-sign JSON refuses admission without exposing its contents", async (t) => {
+  const f = await fixture(t);
+  const { db, did, preSignObservation } = f;
+  assert.equal(
+    await db.update(
+      "custody_observations",
+      { value: "malformed-private-fixture-marker" },
+      eq(db.tables.custody_observations.id, preSignObservation.id),
+    ),
+    1,
+  );
+  const before = await f.snapshot();
+  const settlement = f.build(async (expected, admit) => {
+    await assert.rejects(admit(await f.completeEvidence(expected)), (error) => {
+      assert.equal(error.code, invalidAdmission.code);
+      assert.equal(error.message, "Departure evidence did not qualify");
+      assert.equal(error.cause, undefined);
+      return true;
+    });
+  });
+  assert.deepEqual(await settlement.observeAndSettle(did), unqualified);
+  assert.deepEqual(await f.snapshot(), before);
+});
+
+for (const managedEdit of ["alias-removal", "repository", "endpoint"]) {
+  test(`managed history: ${managedEdit}`, async (t) => {
+    const f = await fixture(t, "active", { managedEdit });
+    const before = await f.snapshot();
+    const settlement = f.build(async (expected, admit) => {
+      const evidence = await f.completeEvidence(expected);
+      if (managedEdit === "alias-removal") {
+        assert.deepEqual(
+          evidence.custody.observation.entries[1].operation.alsoKnownAs,
+          [],
+        );
+        await admit(evidence);
+      } else {
+        await assert.rejects(admit(evidence), invalidAdmission);
+      }
+    });
+    const result = await settlement.observeAndSettle(f.did);
+    if (managedEdit === "alias-removal") {
+      assert.equal(result.kind, "applied");
+      assert.equal(result.record.move_cid, f.move.cid);
+    } else {
+      assert.deepEqual(result, unqualified);
+      assert.deepEqual(await f.snapshot(), before);
+    }
+  });
+}
+
+for (const crossRoleAtMove of ["rotation", "repository"]) {
+  test(`signed move cannot retain predecessor authority in its ${crossRoleAtMove} role`, async (t) => {
+    const f = await fixture(t, "active", { crossRoleAtMove });
+    const before = await f.snapshot();
+    const settlement = f.build(async (expected, admit) => {
+      await assert.rejects(
+        admit(await f.completeEvidence(expected)),
+        invalidAdmission,
+      );
+    });
+    assert.deepEqual(await settlement.observeAndSettle(f.did), unqualified);
+    assert.deepEqual(await f.snapshot(), before);
+  });
+}
 
 test("a signed suffix may extend but cannot replace the move or restore old authority", async (t) => {
   const f = await fixture(t);
