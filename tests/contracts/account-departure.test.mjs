@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
@@ -8,14 +9,17 @@ import {
   createOperationOwnership,
   requestDigest,
 } from "../../dist/src/accounts/operation-ownership.js";
+import { openDatabase } from "../../dist/src/database/connection.js";
 import { createAccountDepartureSettlement } from "../../dist/src/database/drizzle/account-departure.js";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/migration-custody.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { snapshotPdsRegistryVerifier } from "../../dist/src/pds/registry-targets.mjs";
+import { canonicalJson } from "../../dist/src/plc/canonical.js";
 import { validateAuditObservation } from "../../dist/src/plc/observations.js";
 import {
-  openTestDatabase,
+  query,
+  testDatabaseConfiguration,
   verifiedUser,
 } from "../support/database-fixture.mjs";
 import {
@@ -40,7 +44,8 @@ const { origin: adminOrigin } = new URL(source.internalUrl);
 const facts = ({ sig: _signature, ...unsigned }) => unsigned;
 
 async function fixture(t, status = "active") {
-  const db = await openTestDatabase();
+  const configuration = await testDatabaseConfiguration();
+  const db = await openDatabase(configuration);
   t.after(() => db.close());
   const seeded = await seedRegistry(db, [source]);
   const placement = seeded.placement();
@@ -233,16 +238,20 @@ async function fixture(t, status = "active") {
   });
 
   // Synthetic independent observations; the verifier never calls PLC or PDS.
-  const completeEvidence = async (expected, audit = [anchor, prior, move]) => {
-    const beforeReadAtMs = await db.databaseTime();
+  const completeEvidence = async (
+    expected,
+    audit = [anchor, prior, move],
+    clock = db,
+  ) => {
+    const beforeReadAtMs = await clock.databaseTime();
     const observation = await validateAuditObservation(
       did,
       audit,
       expected.claim.operationId,
       directoryUrl,
     );
-    const inactiveReadAtMs = await db.databaseTime();
-    const afterReadAtMs = await db.databaseTime();
+    const inactiveReadAtMs = await clock.databaseTime();
+    const afterReadAtMs = await clock.databaseTime();
     return {
       did,
       hostingGeneration: expected.hostingGeneration,
@@ -277,11 +286,23 @@ async function fixture(t, status = "active") {
       },
     };
   };
-  const build = (verify) =>
+  const build = (verify, connection = db, coordinator = ownership) =>
     createAccountDepartureSettlement(
-      { db, ownership, directoryUrl, placement, registryVerifier },
+      {
+        db: connection,
+        ownership: coordinator,
+        directoryUrl,
+        placement: seeded.placement(connection),
+        registryVerifier,
+      },
       verify,
     );
+  const openPeer = async () => {
+    assert.equal(configuration.backend, "postgresql");
+    const peer = await openDatabase(configuration);
+    t.after(() => peer.close());
+    return peer;
+  };
   const whereDid = eq(db.tables.accounts.did, did);
   const updateAccount = (values) => db.update("accounts", values, whereDid);
   const snapshot = async () => {
@@ -316,7 +337,26 @@ async function fixture(t, status = "active") {
     prior,
     move,
     preSignObservation,
+    signingEventId,
     build,
+    openPeer,
+    store,
+    envelope,
+    suffix: {
+      fleet: () => plc.updatePdsOp(move.operation, newRotation, sourceOrigin),
+      retiredRepo: () =>
+        plc.updateAtprotoKeyOp(move.operation, newRotation, oldRepo.did()),
+      retiredRotation: () =>
+        plc.updateRotationKeysOp(move.operation, newRotation, [
+          newRotation.did(),
+          hot.did(),
+        ]),
+      harmless: () =>
+        plc.updateHandleOp(move.operation, newRotation, "outside.example.test"),
+      tombstone: () => plc.tombstoneOp(move.cid, newRotation),
+      replacementBranch: () =>
+        plc.updateHandleOp(predecessor, recovery, "recovered.example.test"),
+    },
     completeEvidence,
     updateAccount,
     snapshot,
@@ -413,6 +453,25 @@ test("strict one-use callback declines wrong evidence and changes to captured lo
       "ambiguous status",
       (evidence) => {
         evidence.inactive.takenDown = true;
+      },
+    ],
+    [
+      "invalid backend timestamp",
+      (evidence) => {
+        evidence.inactive.deactivatedAt = "2026-02-31T03:04:05Z";
+      },
+    ],
+    [
+      "unknown audit projection field",
+      (evidence) => {
+        evidence.custody.observation.verified = true;
+      },
+    ],
+    [
+      "wrong directory",
+      (evidence) => {
+        evidence.custody.observation.directory =
+          "https://unrelated.example.test";
       },
     ],
     [
@@ -536,6 +595,14 @@ test("departed without a receipt and live with a same-generation receipt fail cl
   assert.deepEqual(await settlement.readDeparture(f.did, 1), settled.record);
   assert.deepEqual(await f.snapshot(), before);
   assert.equal(verified, 1);
+  await f.updateAccount({ status: "departed", data: live.data });
+  const contradictory = await f.snapshot();
+  await assert.rejects(settlement.observeAndSettle(f.did), {
+    code: "IdentityConflict",
+  });
+  assert.deepEqual(await settlement.readDeparture(f.did, 1), settled.record);
+  assert.deepEqual(await f.snapshot(), contradictory);
+  assert.equal(verified, 1);
 });
 
 test("old evidence and callback cannot touch replacement authority after same-host rollover", async (t) => {
@@ -547,6 +614,11 @@ test("old evidence and callback cannot touch replacement authority after same-ho
     expired = admit;
   });
   assert.deepEqual(await noAdmission.observeAndSettle(f.did), unqualified);
+  const bypass = f.build(async () => {});
+  const beforeBypass = await f.snapshot();
+  // Extra JS arguments are not an admission channel, even with full evidence.
+  assert.deepEqual(await bypass.observeAndSettle(f.did, evidence), unqualified);
+  assert.deepEqual(await f.snapshot(), beforeBypass);
   const staleEvidence = f.build(async (_expected, admit) => {
     await admit(evidence);
   });
@@ -579,6 +651,32 @@ test("old evidence and callback cannot touch replacement authority after same-ho
   assert.deepEqual(await f.snapshot(), replacement);
 });
 
+test("a still-open verifier cannot settle after a same-host generation change", async (t) => {
+  const f = await fixture(t);
+  const [live] = await f.db.read("accounts");
+  let replacement;
+  const settlement = f.build(async (expected, admit) => {
+    assert.equal(expected.hostingGeneration, 1);
+    const evidence = await f.completeEvidence(expected);
+    // Test-only storage fault: replace the incarnation before admission without
+    // ending the current lease. No actual generation-2 producer is in scope.
+    await f.db.transact(async () => {
+      await f.updateAccount({ hosting_generation: 2 });
+      await f.db.set("legacy:passwords", f.did, {
+        revision: "replacement-password",
+      });
+    });
+    replacement = await f.snapshot();
+    assert.equal(replacement.accounts[0].pds_id, live.pds_id);
+    await f.store.assertActive(expected.claim);
+    await assert.rejects(admit(evidence), invalidAdmission);
+  });
+  assert.deepEqual(await settlement.observeAndSettle(f.did), unqualified);
+  assert.deepEqual(await f.snapshot(), replacement);
+  assert.equal(await settlement.readDeparture(f.did, 1), null);
+  assert.equal(await settlement.readDeparture(f.did, 2), null);
+});
+
 test("a verifier that returns with admission in flight cannot leave a settlement behind", async (t) => {
   const f = await fixture(t);
   const before = await f.snapshot();
@@ -589,3 +687,370 @@ test("a verifier that returns with admission in flight cannot leave a settlement
   assert.deepEqual(await settlement.observeAndSettle(f.did), unqualified);
   assert.deepEqual(await f.snapshot(), before);
 });
+
+test("refuses a changed binding, proof generation, or retained custody baseline", async (t) => {
+  const f = await fixture(t);
+  for (const [label, change] of [
+    [
+      "binding",
+      () =>
+        f.db.remove(
+          "account_bindings",
+          eq(f.db.tables.account_bindings.did, f.did),
+        ),
+    ],
+    ["proof", () => f.db.set("security:versions", f.did, 8)],
+    [
+      "custody",
+      (evidence) => f.ledger.recordObservation(evidence.custody.observation),
+    ],
+  ]) {
+    let changed;
+    const settlement = f.build(async (expected, admit) => {
+      const evidence = await f.completeEvidence(expected);
+      await change(evidence);
+      changed = await f.snapshot();
+      await assert.rejects(admit(evidence), invalidAdmission, label);
+    });
+    assert.deepEqual(
+      await settlement.observeAndSettle(f.did),
+      unqualified,
+      label,
+    );
+    assert.deepEqual(await f.snapshot(), changed, label);
+    assert.equal(await settlement.readDeparture(f.did, 1), null);
+  }
+});
+
+test("requires exact native and cooperative signing provenance, not fixture or mismatched facts", async (t) => {
+  const f = await fixture(t);
+  const { db, did, signingEventId } = f;
+  const { custody_history: history, custody_operations: operations } =
+    db.tables;
+  const whereEvent = eq(history.id, signingEventId);
+  const whereMove = eq(operations.cid, f.move.cid);
+  const genesis = await db.get("registration:host-references", did);
+  for (const [label, corrupt, restore] of [
+    [
+      "wrong signing event kind",
+      () => db.update("custody_history", { kind: "submitted" }, whereEvent),
+      () => db.update("custody_history", { kind: "signed" }, whereEvent),
+    ],
+    [
+      "fixture provenance",
+      () => db.update("custody_history", { provenance: "fixture" }, whereEvent),
+      () =>
+        db.update(
+          "custody_history",
+          { provenance: "entryway-authorized" },
+          whereEvent,
+        ),
+    ],
+    [
+      "wrong unsigned operation facts",
+      () =>
+        db.update(
+          "custody_operations",
+          { operation: canonicalJson(facts(f.prior.operation)) },
+          whereMove,
+        ),
+      () =>
+        db.update(
+          "custody_operations",
+          { operation: canonicalJson(facts(f.move.operation)) },
+          whereMove,
+        ),
+    ],
+    [
+      "wrong signed native genesis",
+      () =>
+        db.set("registration:host-references", did, {
+          ...genesis,
+          signedGenesis: f.prior.operation,
+        }),
+      () => db.set("registration:host-references", did, genesis),
+    ],
+  ]) {
+    await corrupt();
+    const before = await f.snapshot();
+    const settlement = f.build(async (expected, admit) => {
+      await assert.rejects(
+        admit(await f.completeEvidence(expected)),
+        invalidAdmission,
+        label,
+      );
+    });
+    assert.deepEqual(
+      await settlement.observeAndSettle(did),
+      unqualified,
+      label,
+    );
+    assert.deepEqual(await f.snapshot(), before, label);
+    await restore();
+  }
+  const control = f.build(async (expected, admit) => {
+    await admit(await f.completeEvidence(expected));
+  });
+  assert.equal((await control.observeAndSettle(did)).kind, "applied");
+});
+
+test("a signed suffix may extend but cannot replace the move or restore old authority", async (t) => {
+  const f = await fixture(t);
+  const before = await f.snapshot();
+  for (const [label, buildSuffix] of Object.entries(f.suffix)) {
+    if (label === "harmless") continue;
+    const branch = label === "replacementBranch";
+    const audit = [
+      f.anchor,
+      f.prior,
+      branch ? { ...f.move, nullified: true } : f.move,
+      await f.envelope(await buildSuffix()),
+    ];
+    const settlement = f.build(async (expected, admit) => {
+      await assert.rejects(
+        admit(await f.completeEvidence(expected, audit)),
+        invalidAdmission,
+        label,
+      );
+    });
+    assert.deepEqual(
+      await settlement.observeAndSettle(f.did),
+      unqualified,
+      label,
+    );
+    assert.deepEqual(await f.snapshot(), before, label);
+  }
+  const head = await f.envelope(await f.suffix.harmless());
+  const control = f.build(async (expected, admit) => {
+    await admit(
+      await f.completeEvidence(expected, [f.anchor, f.prior, f.move, head]),
+    );
+  });
+  const result = await control.observeAndSettle(f.did);
+  assert.equal(result.kind, "applied");
+  assert.equal(result.record.move_cid, f.move.cid);
+  assert.equal(result.record.head_after_cid, head.cid);
+});
+
+test(
+  "renewal does not extend the captured evidence deadline",
+  { timeout: 15_000 },
+  async (t) => {
+    const f = await fixture(t);
+    const ownership = createOperationOwnership({
+      store: f.store,
+      heartbeatMs: 0,
+      leaseMs: 3_000,
+    });
+    const before = await f.snapshot();
+    const settlement = f.build(
+      async (expected, admit) => {
+        const evidence = await f.completeEvidence(expected);
+        const expires = await f.store.renew(expected.claim, 120_000);
+        assert.ok(expires > expected.notAfterMs);
+        await delay(
+          Math.max(0, expected.notAfterMs - (await f.db.databaseTime()) + 20),
+          undefined,
+          { signal: t.signal },
+        );
+        assert.ok((await f.db.databaseTime()) >= expected.notAfterMs);
+        await f.store.assertActive(expected.claim);
+        await assert.rejects(admit(evidence), invalidAdmission);
+      },
+      f.db,
+      ownership,
+    );
+    assert.deepEqual(await settlement.observeAndSettle(f.did), unqualified);
+    assert.deepEqual(await f.snapshot(), before);
+  },
+);
+
+test("cannot inherit or take over pending status work, or settle during a DID transfer", async (t) => {
+  const f = await fixture(t);
+  const ownership = createOperationOwnership({
+    store: f.store,
+    heartbeatMs: 0,
+  });
+  const settlement = f.build(
+    () => assert.fail("conflicting work reached the verifier"),
+    f.db,
+    ownership,
+  );
+  const independent = f.build(() =>
+    assert.fail("pending status reached the verifier"),
+  );
+  const before = await f.snapshot();
+  await f.db.insert("active_did_transfers", {
+    did: f.did,
+    operation_id: "fixture-transfer",
+    transfer_kind: "managed",
+  });
+  assert.deepEqual(await settlement.observeAndSettle(f.did), unqualified);
+  await f.db.remove(
+    "active_did_transfers",
+    eq(f.db.tables.active_did_transfers.did, f.did),
+  );
+  await ownership.run(
+    f.did,
+    { kind: "status", request: { status: "deactivated" } },
+    async () => {
+      const claim = ownership.currentClaim;
+      const attempt = await f.store.beginExternal(claim, {
+        step: "deactivate-account",
+        method: "com.atproto.server.deactivateAccount",
+        target: sourceOrigin,
+        intentDigest: claim.requestDigest,
+      });
+      await f.store.acknowledgeExternal(claim, attempt, null);
+      await assert.rejects(settlement.observeAndSettle(f.did), {
+        code: "OperationScopeMismatch",
+      });
+    },
+  );
+  const admissions = await f.db.read("operation_admissions");
+  assert.equal(admissions.length, 1);
+  assert.equal(admissions[0].resource, f.did);
+  await assert.rejects(independent.observeAndSettle(f.did), {
+    code: "OperationPending",
+  });
+  assert.deepEqual(await f.db.read("operation_admissions"), admissions);
+  assert.deepEqual(await f.snapshot(), before);
+});
+
+test(
+  "PostgreSQL peers fence an expired verifier and recheck a raced receipt after acquisition",
+  {
+    skip: process.env.CONTRACT_DATABASE_BACKEND !== "postgresql",
+    timeout: 20_000,
+  },
+  async (t) => {
+    const f = await fixture(t);
+    const peer = await f.openPeer();
+    const peerStore = createOperationOwnershipStore(peer);
+    const makeOwner = (store, workerId) =>
+      createOperationOwnership({ store, workerId, heartbeatMs: 0 });
+    const backend = (db) =>
+      query(db, "SELECT pg_backend_pid() AS pid", [], "get");
+    assert.notEqual((await backend(f.db)).pid, (await backend(peer)).pid);
+    const before = await f.snapshot();
+    const oldReady = Promise.withResolvers();
+    const oldResume = Promise.withResolvers();
+    const currentReady = Promise.withResolvers();
+    const currentResume = Promise.withResolvers();
+    const rereadReady = Promise.withResolvers();
+    const rereadResume = Promise.withResolvers();
+    const paused = (ready, run) =>
+      Promise.race([
+        ready.promise,
+        run.then(() =>
+          assert.fail("worker exited before reaching its barrier"),
+        ),
+      ]);
+    let staleError;
+    const old = f.build(
+      async (expected, admit) => {
+        const evidence = await f.completeEvidence(expected);
+        oldReady.resolve(expected.claim);
+        await oldResume.promise;
+        try {
+          await admit(evidence);
+        } catch (error) {
+          staleError = error.code;
+          throw error;
+        }
+      },
+      f.db,
+      makeOwner(f.store, "old-settlement-worker"),
+    );
+    let currentCalls = 0;
+    const current = f.build(
+      async (expected, admit) => {
+        currentCalls++;
+        currentReady.resolve(expected.claim);
+        await currentResume.promise;
+        await admit(await f.completeEvidence(expected, undefined, peer));
+      },
+      peer,
+      makeOwner(peerStore, "current-settlement-worker"),
+    );
+    // Pause only the caller's scheduling between the real preflight and the real
+    // SQL acquisition. Neither admission, fencing nor the receipt read is mocked.
+    const rereader = f.build(
+      () => assert.fail("raced receipt reran the verifier"),
+      f.db,
+      makeOwner(
+        {
+          ...f.store,
+          async acquire(request) {
+            rereadReady.resolve();
+            await rereadResume.promise;
+            return f.store.acquire(request);
+          },
+        },
+        "receipt-rereader",
+      ),
+    );
+    const runs = [];
+    const start = (settlement) => {
+      const run = settlement.observeAndSettle(f.did);
+      runs.push(run);
+      void run.catch(() => undefined);
+      return run;
+    };
+    try {
+      const oldRun = start(old);
+      const expired = await paused(oldReady, oldRun);
+      await assert.rejects(current.observeAndSettle(f.did), {
+        code: "OperationPending",
+      });
+      assert.equal(currentCalls, 0);
+      const changed = await peer.update(
+        "authority_operations",
+        { lease_expires_at: 0 },
+        eq(peer.tables.authority_operations.id, expired.operationId),
+      );
+      assert.equal(changed, 1);
+      await assert.rejects(peerStore.assertActive(expired), {
+        code: "OperationLeaseLost",
+      });
+      const receiptRun = start(rereader);
+      await paused(rereadReady, receiptRun);
+      const currentRun = start(current);
+      const live = await paused(currentReady, currentRun);
+      assert.notEqual(live.operationId, expired.operationId);
+      assert.notEqual(live.attemptId, expired.attemptId);
+      assert.equal(live.attempt, 1);
+      assert.equal(live.resumed, false);
+      oldResume.resolve();
+      await assert.rejects(oldRun, { code: "OperationLeaseLost" });
+      assert.equal(staleError, "OperationLeaseLost");
+      await peerStore.assertActive(live);
+      assert.deepEqual(await f.snapshot(), before);
+      currentResume.resolve();
+      const applied = await currentRun;
+      assert.equal(applied.kind, "applied");
+      assert.equal(applied.record.settlement_operation_id, live.operationId);
+      assert.equal(applied.record.settlement_attempt_id, live.attemptId);
+      assert.equal(applied.record.settlement_fence, live.fence);
+      const committed = await f.snapshot();
+      rereadResume.resolve();
+      assert.deepEqual(await receiptRun, {
+        kind: "already-settled",
+        record: applied.record,
+      });
+      assert.deepEqual(await f.snapshot(), committed);
+      assert.deepEqual(committed.account_departures, [applied.record]);
+      assert.equal(
+        committed.custody_observations.length,
+        before.custody_observations.length + 1,
+      );
+      assert.equal(await peer.get("security:versions", f.did), 4);
+      assert.equal(currentCalls, 1);
+    } finally {
+      oldResume.resolve();
+      currentResume.resolve();
+      rereadResume.resolve();
+      await Promise.allSettled(runs);
+    }
+  },
+);
