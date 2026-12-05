@@ -306,7 +306,10 @@ for (const shape of ['empty', 'populated', 'retained-host-return']) {
     const head = audit.at(-1);
     assert.deepEqual(outbound.retainedSource, { activated: false, repoCommit: originalRepo.repoCommit });
     assert.equal(outbound.sourceSigningKey, originalRepo.signingKey);
+    const returnKemKey = head.operation.verificationMethods.atproto_kem;
+    assert.match(returnKemKey, /^did:key:/);
     assert.deepEqual(returned.returnIntent, {
+      kemKey: returnKemKey,
       priorOperationId: outbound.id,
       targetPdsId: outbound.sourcePdsId,
       targetPdsUrl: outbound.sourcePdsUrl,
