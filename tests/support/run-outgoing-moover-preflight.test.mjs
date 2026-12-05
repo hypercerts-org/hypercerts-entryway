@@ -1,0 +1,911 @@
+import assert from "node:assert/strict";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
+import { dirname, join, posix } from "node:path";
+import { test } from "node:test";
+import ts from "typescript6";
+import {
+  assertLocalDepartureEnvironment,
+  departureRunnerLifetimeSeconds,
+  forkRevision,
+  routes as expectedRoutes,
+  sandboxRevision,
+  sha256,
+} from "./outgoing-moover-gate.mjs";
+import {
+  accessTokenLifetimeMs,
+  createPreflightLedger,
+  isStepToken,
+  preflightCountNames,
+  preflightFiles,
+  preflightPatterns,
+  preflightRefreshIdleMs,
+  preflightTestTimeoutMs,
+} from "./outgoing-moover-preflight.mjs";
+import {
+  coveredRuntimePaths,
+  inspectorCoveredPaths,
+  preflightDispatch,
+  readPrivatePreparation,
+} from "./run-outgoing-moover-preflight.mjs";
+
+const project = "hypercerts-entryway-tech690-departure-abcdefghijkl";
+const repoRoot = new URL("../..", import.meta.url).pathname;
+const workingTreeBytes = (path) => readFileSync(join(repoRoot, path));
+const digest = (letter) => letter.repeat(64);
+const candidateRevision = digest("c");
+
+function projectedAccess() {
+  return { schemaVersion: 1, project, ...expectedRoutes };
+}
+
+function snapshotFixture({
+  revision = candidateRevision,
+  startedNow = true,
+} = {}) {
+  const started = startedNow
+    ? new Date().toISOString()
+    : new Date(
+        Date.now() - (departureRunnerLifetimeSeconds * 1000 - 60_000),
+      ).toISOString();
+  return {
+    project,
+    sandbox: `/runtime/${project}`,
+    revision,
+    sandboxRevision,
+    forkRevision,
+    network: digest("f"),
+    containers: [
+      {
+        role: "browser",
+        id: digest("b"),
+        image: `sha256:${digest("a")}`,
+        started,
+        fingerprint: digest("d"),
+      },
+    ],
+    corefile: digest("e"),
+    config: digest("1"),
+  };
+}
+
+function dispatchSeam({ stdout = "", status = 0 } = {}) {
+  const calls = [];
+  const dispatch = (envelope, browserId) => {
+    calls.push({ envelope, browserId });
+    return { stdout, status };
+  };
+  return { calls, dispatch };
+}
+
+function tempSandbox(t) {
+  const dir = mkdtempSync(join(tmpdir(), "preflight-sandbox-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function inspectSeam(snapshot = snapshotFixture()) {
+  const calls = [];
+  const inspect = (sandbox, inspectedProject) => {
+    calls.push({ sandbox, project: inspectedProject });
+    return {
+      snapshot,
+      browser: snapshot.containers.find(({ role }) => role === "browser").id,
+      access: projectedAccess(),
+    };
+  };
+  return { calls, inspect, snapshot };
+}
+
+test("the launcher fails before dispatch on a missing or stale fingerprint", (t) => {
+  const sandbox = tempSandbox(t);
+  const inspect = inspectSeam();
+  const { calls, dispatch } = dispatchSeam();
+  const input = { sandboxPath: sandbox, project };
+  const deps = {
+    inspect: inspect.inspect,
+    readPreparation: () => {
+      throw new Error("ENOENT");
+    },
+    revisionFileBytes: () => Buffer.from("bytes"),
+    containerFileDigest: () => digest("0"),
+    dispatch,
+  };
+  assert.throws(
+    () => preflightDispatch(input, deps),
+    (error) => error.reason === "fingerprint",
+  );
+  assert.equal(calls.length, 0);
+  // Stale fingerprint: present and private, but not the current snapshot.
+  const stale = {
+    ...deps,
+    readPreparation: () => ({ ...inspect.snapshot, config: digest("2") }),
+  };
+  assert.throws(
+    () => preflightDispatch(input, stale),
+    (error) => error.reason === "fingerprint",
+  );
+  assert.equal(calls.length, 0);
+  assert.deepEqual(inspect.calls, [
+    { sandbox, project },
+    { sandbox, project },
+  ]);
+});
+
+test("the private preparation fingerprint must be a same-owner mode 0600 file", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "preflight-fingerprint-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sandbox = join(dir, project);
+  const work = `${sandbox}-preparation`;
+  mkdirSync(work, { recursive: true, mode: 0o700 });
+  const path = join(work, "fingerprint.json");
+  const payload = { project, revision: candidateRevision };
+  writeFileSync(path, JSON.stringify(payload), { mode: 0o600 });
+  assert.deepEqual(readPrivatePreparation(sandbox), payload);
+  // Owner-only but the wrong exact mode, and group-readable, are both
+  // refused: the contract is exactly 0600, same owner, a regular file.
+  chmodSync(path, 0o700);
+  assert.throws(() => readPrivatePreparation(sandbox));
+  chmodSync(path, 0o640);
+  assert.throws(() => readPrivatePreparation(sandbox));
+  chmodSync(path, 0o644);
+  assert.throws(() => readPrivatePreparation(sandbox));
+  rmSync(path);
+  // A final symlink is never followed: the O_NOFOLLOW open fails outright
+  // even though the target itself is a private 0600 regular file.
+  const target = join(work, "fingerprint-target.json");
+  writeFileSync(target, JSON.stringify(payload), { mode: 0o600 });
+  symlinkSync(target, path);
+  assert.throws(() => readPrivatePreparation(sandbox), { code: "ELOOP" });
+  rmSync(path);
+  rmSync(target);
+  assert.throws(() => readPrivatePreparation(sandbox), { code: "ENOENT" });
+});
+
+test("the launcher refuses a same-owner 0700 fingerprint with zero dispatch", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "preflight-fingerprint-dispatch-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sandbox = join(dir, project);
+  mkdirSync(sandbox, { recursive: true, mode: 0o700 });
+  const work = `${sandbox}-preparation`;
+  mkdirSync(work, { recursive: true, mode: 0o700 });
+  // Same owner, owner-only permissions, but the wrong exact mode: 0700 is
+  // not the private 0600 preparation contract.
+  const path = join(work, "fingerprint.json");
+  writeFileSync(path, "{}", { mode: 0o700 });
+  chmodSync(path, 0o700);
+  const { calls, dispatch } = dispatchSeam();
+  assert.throws(
+    () =>
+      preflightDispatch(
+        { sandboxPath: sandbox, project },
+        {
+          // readPreparation is deliberately left at its production default:
+          // the real reader must enforce 0600 before any dispatch happens.
+          inspect: inspectSeam().inspect,
+          dispatch,
+        },
+      ),
+    (error) => error.reason === "fingerprint",
+  );
+  assert.equal(calls.length, 0);
+});
+
+test("the launcher fails before dispatch on stale or missing container files", (t) => {
+  const inspect = inspectSeam();
+  const { calls, dispatch } = dispatchSeam();
+  const input = { sandboxPath: tempSandbox(t), project };
+  const goodBytes = (revision, path) => Buffer.from(`reviewed ${path}`);
+  const base = {
+    inspect: inspect.inspect,
+    readPreparation: () => inspect.snapshot,
+    dispatch,
+  };
+  const stale = {
+    ...base,
+    revisionFileBytes: goodBytes,
+    containerFileDigest: (browserId, path) =>
+      path === preflightFiles[1] ? digest("9") : sha256(goodBytes(null, path)),
+  };
+  assert.throws(
+    () => preflightDispatch(input, stale),
+    (error) => error.reason === "files",
+  );
+  assert.equal(calls.length, 0);
+  // An import outside the reviewed runtime closure is refused even though
+  // every digest matches: the container would run unreviewed helper bytes.
+  const smuggled = {
+    ...base,
+    revisionFileBytes: (revision, path) =>
+      path === preflightFiles[1]
+        ? Buffer.from('import { leak } from "../support/foreign-helper.mjs";\n')
+        : goodBytes(revision, path),
+    containerFileDigest: (browserId, path) => sha256(goodBytes(null, path)),
+  };
+  assert.throws(
+    () => preflightDispatch(input, smuggled),
+    (error) => error.reason === "files",
+  );
+  assert.equal(calls.length, 0);
+});
+
+test("a runtime the exact inspector rejects is BLOCKED, never relaxed", (t) => {
+  const { calls, dispatch } = dispatchSeam();
+  const rejected = () => {
+    throw new Error("fingerprintRuntime refused");
+  };
+  assert.throws(
+    () =>
+      preflightDispatch(
+        { sandboxPath: tempSandbox(t), project },
+        {
+          inspect: rejected,
+          readPreparation: () => ({}),
+          dispatch,
+        },
+      ),
+    (error) => error.reason === "inspection",
+  );
+  assert.equal(calls.length, 0);
+});
+
+test("the launcher refuses hosted or foreign local environments", (t) => {
+  const { calls, dispatch } = dispatchSeam();
+  const restore = { ...process.env };
+  t.after(() => {
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    Object.assign(process.env, restore);
+  });
+  process.env.CI = "1";
+  assert.throws(
+    () =>
+      preflightDispatch(
+        { sandboxPath: tempSandbox(t), project },
+        { inspect: inspectSeam().inspect, dispatch },
+      ),
+    (error) => error.reason === "environment",
+  );
+  delete process.env.CI;
+  assert.throws(() =>
+    assertLocalDepartureEnvironment({ DOCKER_CONTEXT: "default" }),
+  );
+  assert.equal(calls.length, 0);
+});
+
+test("insufficient reviewed runner lifetime refuses before dispatch", (t) => {
+  const inspect = inspectSeam(snapshotFixture({ startedNow: false }));
+  const { calls, dispatch } = dispatchSeam();
+  const now = Date.now();
+  assert.throws(
+    () =>
+      preflightDispatch(
+        { sandboxPath: tempSandbox(t), project, now },
+        {
+          inspect: inspect.inspect,
+          readPreparation: () => inspect.snapshot,
+          revisionFileBytes: () => Buffer.from("bytes"),
+          containerFileDigest: () => sha256(Buffer.from("bytes")),
+          dispatch,
+        },
+      ),
+    (error) => error.reason === "lifetime",
+  );
+  assert.equal(calls.length, 0);
+});
+
+test("a passing review dispatches only the fixed no-move config with the bounded envelope", (t) => {
+  const head = execFileSync("git", ["rev-parse", "HEAD"]).toString().trim();
+  const inspect = inspectSeam(snapshotFixture({ revision: head }));
+  // Success requires the complete terminal receipt set: every required stage
+  // receipt plus one consistent scope receipt, not a single stage line.
+  const ledger = createPreflightLedger();
+  for (const stage of preflightPatterns.main.stages)
+    ledger.mark(stage, "passed");
+  for (const [name, n] of Object.entries(cleanMainCounts))
+    ledger.count(name, n);
+  const { calls, dispatch } = dispatchSeam({
+    stdout: [
+      "noise from the runner must be dropped",
+      ...ledger.receiptLines(),
+    ].join("\n"),
+    status: 0,
+  });
+  const logs = [];
+  t.mock.method(console, "log", (...parts) => logs.push(parts.join(" ")));
+  const { runnerExit, receiptsComplete, verdict } = preflightDispatch(
+    { sandboxPath: tempSandbox(t), project, now: Date.now() },
+    {
+      inspect: inspect.inspect,
+      readPreparation: () => inspect.snapshot,
+      // The candidate is the clean checkout itself: working-tree bytes stand
+      // in for the reviewed revision until this slice freezes a commit.
+      revisionFileBytes: (revision, path) => workingTreeBytes(path),
+      containerFileDigest: (browserId, path) => sha256(workingTreeBytes(path)),
+      dispatch,
+    },
+  );
+  assert.equal(runnerExit, 0);
+  assert.equal(receiptsComplete, true);
+  assert.equal(verdict, "a0-main-pass");
+  assert.equal(calls.length, 1);
+  const { envelope, browserId } = calls[0];
+  assert.equal(browserId, digest("b"));
+  assert.ok(envelope.length < 4096);
+  const plan = JSON.parse(Buffer.from(envelope, "base64url").toString());
+  assert.equal(plan.candidateRevision, head);
+  assert.deepEqual(plan.access, projectedAccess());
+  assert.ok(!("OUTGOING_MOOVER_DISPATCH" in plan));
+  assert.deepEqual(logs, [
+    ...ledger.receiptLines(),
+    "outgoing-preflight receipt-set=complete",
+    "outgoing-preflight runner-exit=0",
+    "outgoing-preflight verdict=a0-main-pass",
+  ]);
+});
+
+test("a failed runner exit propagates and only sanitized receipts survive", (t) => {
+  const inspect = inspectSeam();
+  const { calls, dispatch } = dispatchSeam({
+    stdout: [
+      "outgoing-preflight stage=fork-oauth-signin status=failed",
+      "raw failure detail with did:plc:aaaaaaaaaaaaaaaaaaaaaaaa and tokens",
+    ].join("\n"),
+    status: 1,
+  });
+  const logs = [];
+  t.mock.method(console, "log", (...parts) => logs.push(parts.join(" ")));
+  const { runnerExit, receiptsComplete } = preflightDispatch(
+    { sandboxPath: tempSandbox(t), project, now: Date.now() },
+    {
+      inspect: inspect.inspect,
+      readPreparation: () => inspect.snapshot,
+      revisionFileBytes: () => Buffer.from("bytes"),
+      containerFileDigest: () => sha256(Buffer.from("bytes")),
+      dispatch,
+    },
+  );
+  assert.equal(runnerExit, 1);
+  assert.equal(receiptsComplete, false);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(logs, [
+    "outgoing-preflight stage=fork-oauth-signin status=failed",
+    "outgoing-preflight receipt-set=incomplete",
+    "outgoing-preflight runner-exit=1",
+    "outgoing-preflight verdict=none reason=no-scope-receipt",
+  ]);
+});
+
+test("the launcher relays only canonical receipts and keeps every missing stage", (t) => {
+  const inspect = inspectSeam();
+  const { calls, dispatch } = dispatchSeam({
+    stdout: [
+      "outgoing-preflight stage=fixture-signup status=failed",
+      "outgoing-preflight token=abc123",
+      "outgoing-preflight stage=token-dump status=passed",
+      "outgoing-preflight scope=diagnostic missing=fixture-signup,fork-resume,natural-token-refresh",
+    ].join("\n"),
+    status: 1,
+  });
+  const logs = [];
+  t.mock.method(console, "log", (...parts) => logs.push(parts.join(" ")));
+  const { runnerExit, receiptsComplete } = preflightDispatch(
+    { sandboxPath: tempSandbox(t), project, now: Date.now() },
+    {
+      inspect: inspect.inspect,
+      readPreparation: () => inspect.snapshot,
+      revisionFileBytes: () => Buffer.from("bytes"),
+      containerFileDigest: () => sha256(Buffer.from("bytes")),
+      dispatch,
+    },
+  );
+  assert.equal(runnerExit, 1);
+  assert.equal(receiptsComplete, false);
+  assert.equal(calls.length, 1);
+  // The comma-separated scope line is re-emitted completely, while the
+  // lowercase secret-shaped and unknown-stage lines are dropped. The set is
+  // still incomplete: fork-resume and natural-token-refresh lack receipts.
+  assert.deepEqual(logs, [
+    "outgoing-preflight stage=fixture-signup status=failed",
+    "outgoing-preflight scope=diagnostic missing=fixture-signup,fork-resume,natural-token-refresh",
+    "outgoing-preflight receipt-set=incomplete",
+    "outgoing-preflight runner-exit=1",
+    "outgoing-preflight verdict=none reason=missing-stage-receipt:strict-local-services",
+  ]);
+});
+
+test("empty runner output never reads as success even on a zero exit", (t) => {
+  const inspect = inspectSeam();
+  const { calls, dispatch } = dispatchSeam({ stdout: "", status: 0 });
+  const logs = [];
+  t.mock.method(console, "log", (...parts) => logs.push(parts.join(" ")));
+  const { runnerExit, receiptsComplete } = preflightDispatch(
+    { sandboxPath: tempSandbox(t), project, now: Date.now() },
+    {
+      inspect: inspect.inspect,
+      readPreparation: () => inspect.snapshot,
+      revisionFileBytes: () => Buffer.from("bytes"),
+      containerFileDigest: () => sha256(Buffer.from("bytes")),
+      dispatch,
+    },
+  );
+  assert.equal(runnerExit, 0);
+  assert.equal(receiptsComplete, false);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(logs, [
+    "outgoing-preflight receipt-set=incomplete",
+    "outgoing-preflight runner-exit=0",
+    "outgoing-preflight verdict=none reason=no-scope-receipt",
+  ]);
+});
+
+test("partial runner output on a zero exit fails the receipt-set gate", (t) => {
+  const inspect = inspectSeam();
+  const { calls, dispatch } = dispatchSeam({
+    stdout: "outgoing-preflight stage=strict-local-services status=passed",
+    status: 0,
+  });
+  const logs = [];
+  t.mock.method(console, "log", (...parts) => logs.push(parts.join(" ")));
+  const { runnerExit, receiptsComplete } = preflightDispatch(
+    { sandboxPath: tempSandbox(t), project, now: Date.now() },
+    {
+      inspect: inspect.inspect,
+      readPreparation: () => inspect.snapshot,
+      revisionFileBytes: () => Buffer.from("bytes"),
+      containerFileDigest: () => sha256(Buffer.from("bytes")),
+      dispatch,
+    },
+  );
+  assert.equal(runnerExit, 0);
+  assert.equal(receiptsComplete, false);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(logs, [
+    "outgoing-preflight stage=strict-local-services status=passed",
+    "outgoing-preflight receipt-set=incomplete",
+    "outgoing-preflight runner-exit=0",
+    "outgoing-preflight verdict=none reason=no-scope-receipt",
+  ]);
+});
+
+test("contradictory runner output on a zero exit fails the receipt-set gate", (t) => {
+  const inspect = inspectSeam();
+  const { calls, dispatch } = dispatchSeam({
+    stdout: [
+      "outgoing-preflight stage=fixture-signup status=passed",
+      "outgoing-preflight scope=diagnostic missing=fixture-signup",
+    ].join("\n"),
+    status: 0,
+  });
+  const logs = [];
+  t.mock.method(console, "log", (...parts) => logs.push(parts.join(" ")));
+  const { runnerExit, receiptsComplete } = preflightDispatch(
+    { sandboxPath: tempSandbox(t), project, now: Date.now() },
+    {
+      inspect: inspect.inspect,
+      readPreparation: () => inspect.snapshot,
+      revisionFileBytes: () => Buffer.from("bytes"),
+      containerFileDigest: () => sha256(Buffer.from("bytes")),
+      dispatch,
+    },
+  );
+  assert.equal(runnerExit, 0);
+  assert.equal(receiptsComplete, false);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(logs, [
+    "outgoing-preflight stage=fixture-signup status=passed",
+    "outgoing-preflight scope=diagnostic missing=fixture-signup",
+    "outgoing-preflight receipt-set=incomplete",
+    "outgoing-preflight runner-exit=0",
+    "outgoing-preflight verdict=none reason=missing-stage-receipt:strict-local-services",
+  ]);
+});
+
+test("the launcher relays count receipts through the shared grammar and they never complete a set", (t) => {
+  const inspect = inspectSeam();
+  const logs = [];
+  t.mock.method(console, "log", (...parts) => logs.push(parts.join(" ")));
+  const { calls, dispatch } = dispatchSeam({
+    stdout: [
+      "outgoing-preflight stage=fork-oauth-signin status=failed",
+      "outgoing-preflight failed-step=fork-oauth-signin:await-par-leg",
+      "outgoing-preflight count=par-requests n=2",
+      "outgoing-preflight count=par-responded n=2",
+      "outgoing-preflight count=par-201 n=0",
+      "outgoing-preflight count=par-400 n=2",
+      "outgoing-preflight count=par-requests n=-1",
+      "outgoing-preflight count=token-dump n=1",
+      "outgoing-preflight count=par-400 n=01",
+    ].join("\n"),
+    status: 1,
+  });
+  const { runnerExit, receiptsComplete } = preflightDispatch(
+    { sandboxPath: tempSandbox(t), project, now: Date.now() },
+    {
+      inspect: inspect.inspect,
+      readPreparation: () => inspect.snapshot,
+      revisionFileBytes: () => Buffer.from("bytes"),
+      containerFileDigest: () => sha256(Buffer.from("bytes")),
+      dispatch,
+    },
+  );
+  assert.equal(runnerExit, 1);
+  assert.equal(receiptsComplete, false);
+  assert.equal(calls.length, 1);
+  // The enumerated counts are relayed after the failed step they explain,
+  // while negative, non-canonical and unknown-name counts are dropped like
+  // any other unrecognized runner line.
+  assert.deepEqual(logs, [
+    "outgoing-preflight stage=fork-oauth-signin status=failed",
+    "outgoing-preflight failed-step=fork-oauth-signin:await-par-leg",
+    "outgoing-preflight count=par-requests n=2",
+    "outgoing-preflight count=par-responded n=2",
+    "outgoing-preflight count=par-201 n=0",
+    "outgoing-preflight count=par-400 n=2",
+    "outgoing-preflight receipt-set=incomplete",
+    "outgoing-preflight runner-exit=1",
+    "outgoing-preflight verdict=none reason=no-scope-receipt",
+  ]);
+  // Counts alone on a zero exit are relayed and still never a completed run.
+  logs.length = 0;
+  const onlyCounts = dispatchSeam({
+    stdout: "outgoing-preflight count=par-201 n=1",
+    status: 0,
+  });
+  const countsOnly = preflightDispatch(
+    { sandboxPath: tempSandbox(t), project, now: Date.now() },
+    {
+      inspect: inspect.inspect,
+      readPreparation: () => inspect.snapshot,
+      revisionFileBytes: () => Buffer.from("bytes"),
+      containerFileDigest: () => sha256(Buffer.from("bytes")),
+      dispatch: onlyCounts.dispatch,
+    },
+  );
+  assert.equal(countsOnly.runnerExit, 0);
+  assert.equal(countsOnly.receiptsComplete, false);
+  assert.deepEqual(logs, [
+    "outgoing-preflight count=par-201 n=1",
+    "outgoing-preflight receipt-set=incomplete",
+    "outgoing-preflight runner-exit=0",
+    "outgoing-preflight verdict=none reason=no-scope-receipt",
+  ]);
+});
+
+// The clean count vector of the main pass pattern (plan 012 section 1.1:
+// three document loads with a session).
+const cleanMainCounts = {
+  "par-requests": 2,
+  "par-responded": 2,
+  "par-201": 1,
+  "par-400": 1,
+  "code-grants": 1,
+  "refresh-grants": 1,
+  "token-nonce-challenges": 1,
+  "pds-nonce-challenges": 1,
+  "loads-with-session": 3,
+  "plc-reads": 2,
+  "spaces-managed-posts": 3,
+  "spaces-managed-reads": 3,
+  "spaces-target-posts": 1,
+  "foreign-attempts": 2,
+  "foreign-responded": 0,
+  "move-writes": 0,
+  "unexpected-writes": 0,
+  "plc-other": 0,
+  "xrpc-unlisted": 0,
+};
+
+function runWith(t, stdout, status = 0) {
+  const inspect = inspectSeam();
+  const { dispatch } = dispatchSeam({ stdout, status });
+  const logs = [];
+  t.mock.method(console, "log", (...parts) => logs.push(parts.join(" ")));
+  const result = preflightDispatch(
+    { sandboxPath: tempSandbox(t), project, now: Date.now() },
+    {
+      inspect: inspect.inspect,
+      readPreparation: () => inspect.snapshot,
+      revisionFileBytes: () => Buffer.from("bytes"),
+      containerFileDigest: () => sha256(Buffer.from("bytes")),
+      dispatch,
+    },
+  );
+  return { result, logs };
+}
+
+function cleanMainOutput(adjust = (counts) => counts) {
+  const ledger = createPreflightLedger();
+  for (const stage of preflightPatterns.main.stages)
+    ledger.mark(stage, "passed");
+  for (const [name, n] of Object.entries(adjust({ ...cleanMainCounts })))
+    ledger.count(name, n);
+  return ledger.receiptLines();
+}
+
+test("the launcher prints the verdict token only for a clean main run", (t) => {
+  const { result, logs } = runWith(t, cleanMainOutput().join("\n"));
+  assert.equal(result.verdict, "a0-main-pass");
+  assert.equal(
+    logs.filter((text) => text.includes("verdict=")).join("\n"),
+    "outgoing-preflight verdict=a0-main-pass",
+  );
+});
+
+test("a complete receipt set with a count off the pattern prints no verdict", (t) => {
+  const { result, logs } = runWith(
+    t,
+    cleanMainOutput((counts) => ({ ...counts, "refresh-grants": 0 })).join(
+      "\n",
+    ),
+  );
+  assert.equal(result.receiptsComplete, true);
+  assert.equal(result.verdict, null);
+  assert.equal(
+    logs.at(-1),
+    "outgoing-preflight verdict=none reason=count-mismatch:refresh-grants",
+  );
+});
+
+test("a clean receipt set on a failing runner exit prints no verdict", (t) => {
+  const { result, logs } = runWith(t, cleanMainOutput().join("\n"), 1);
+  assert.equal(result.verdict, null);
+  assert.equal(
+    logs.at(-1),
+    "outgoing-preflight verdict=none reason=runner-exit",
+  );
+});
+
+test("a clean receipt set carrying a failed-step receipt prints no verdict", (t) => {
+  const { result, logs } = runWith(
+    t,
+    [
+      "outgoing-preflight failed-step=fork-resume:await-reload",
+      ...cleanMainOutput(),
+    ].join("\n"),
+  );
+  assert.equal(result.verdict, null);
+  assert.equal(
+    logs.at(-1),
+    "outgoing-preflight verdict=none reason=failed-step-present",
+  );
+});
+
+test("a control receipt set is not a main verdict", (t) => {
+  const ledger = createPreflightLedger({ variant: "control" });
+  for (const stage of preflightPatterns.control.stages)
+    ledger.mark(stage, "passed");
+  const { result } = runWith(t, ledger.receiptLines().join("\n"));
+  assert.equal(result.verdict, null);
+});
+
+// ---- Binding: what the container runs is what the launcher binds ----
+
+const read = (path) => readFileSync(join(repoRoot, path), "utf8");
+const specPath = "tests/browser/outgoing-moover-preflight.spec.mjs";
+
+test("the launcher's covered list equals the departure inspector's launcher files", () => {
+  const source = read("tests/support/run-outgoing-moover.mjs");
+  const listed = source
+    .slice(source.indexOf("const launcherFiles = ["))
+    .match(/const launcherFiles = \[([^\]]*)\]/)[1]
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => JSON.parse(entry));
+  assert.deepEqual(inspectorCoveredPaths, listed);
+});
+
+test("every file the preflight binds exists and is not also inspector-bound", () => {
+  for (const path of preflightFiles) {
+    assert.ok(existsSync(join(repoRoot, path)), path);
+    assert.ok(!inspectorCoveredPaths.includes(path), path);
+  }
+  assert.equal(new Set(preflightFiles).size, preflightFiles.length);
+});
+
+// Relative imports of one file, static and dynamic, resolved to repo paths.
+function relativeImports(path, text) {
+  const found = [];
+  const pattern = /(?:from\s+|import\s*\(\s*)["'](\.[^"']+)["']/g;
+  for (const match of text.matchAll(pattern))
+    found.push(posix.normalize(posix.join(dirname(path), match[1])));
+  return found;
+}
+
+test("the spec's whole import closure is bound by the launcher or the inspector", () => {
+  const seen = new Set();
+  const configPath = "tests/outgoing-moover-preflight.playwright.config.mjs";
+  const queue = [specPath, configPath];
+  while (queue.length) {
+    const path = queue.pop();
+    if (seen.has(path)) continue;
+    seen.add(path);
+    // Inspector-bound files are checked for being bound, then walked too.
+    assert.ok(coveredRuntimePaths.has(path), `unbound runtime file ${path}`);
+    if (path.endsWith(".mjs"))
+      for (const next of relativeImports(path, read(path))) queue.push(next);
+  }
+  // Every module the spec reaches directly is one the launcher binds.
+  for (const path of preflightFiles.filter((file) => file !== configPath))
+    if (!path.includes("run-outgoing")) assert.ok(seen.has(path), path);
+});
+
+test("the config dispatches exactly the preflight spec with the bounded timeout", () => {
+  const config = read("tests/outgoing-moover-preflight.playwright.config.mjs");
+  assert.match(config, /testMatch: "outgoing-moover-preflight\.spec\.mjs"/);
+  assert.match(config, /timeout: preflightTestTimeoutMs/);
+  assert.match(config, /workers: 1/);
+  assert.match(config, /retries: 0/);
+});
+
+// ---- Idle derived from the issuer's token lifetime ----
+
+test("the refresh idle is the issuer's token lifetime plus a margin and fits the test timeout", () => {
+  const provider = read("src/features/oauth-authorization/provider.mjs");
+  assert.match(
+    provider,
+    /tokenMaxAge: config\.accessTokenMaxAge \?\? 5 \* 60_000,/,
+  );
+  assert.equal(accessTokenLifetimeMs, 5 * 60_000);
+  assert.ok(preflightRefreshIdleMs > accessTokenLifetimeMs);
+  assert.ok(preflightRefreshIdleMs < preflightTestTimeoutMs / 2);
+  assert.ok(departureRunnerLifetimeSeconds * 1000 - preflightTestTimeoutMs > 0);
+});
+
+// ---- Static checks on the spec ----
+
+const specSource = read(specPath);
+const specFile = ts.createSourceFile(
+  "outgoing-moover-preflight.spec.mjs",
+  specSource,
+  ts.ScriptTarget.Latest,
+  true,
+);
+
+function walk(node, visit) {
+  visit(node);
+  ts.forEachChild(node, (child) => walk(child, visit));
+}
+
+const isStatementList = (node) =>
+  ts.isBlock(node) || ts.isSourceFile(node) || ts.isCaseClause(node);
+
+function enclosingStatement(node) {
+  let current = node;
+  while (current.parent && !isStatementList(current.parent))
+    current = current.parent;
+  return current;
+}
+
+const isStepCall = (statement) => {
+  if (!ts.isExpressionStatement(statement)) return false;
+  const call = statement.expression;
+  return (
+    ts.isCallExpression(call) &&
+    ts.isIdentifier(call.expression) &&
+    call.expression.text === "step" &&
+    call.arguments.length === 1 &&
+    ts.isStringLiteral(call.arguments[0]) &&
+    isStepToken(call.arguments[0].text)
+  );
+};
+
+const isRunStageCall = (node) =>
+  ts.isCallExpression(node) &&
+  ts.isIdentifier(node.expression) &&
+  node.expression.text === "runStage";
+
+// The stage bodies: the function passed as the last argument of runStage.
+function stageBodies(source) {
+  const bodies = [];
+  walk(source, (node) => {
+    if (isRunStageCall(node)) bodies.push(node.arguments.at(-1));
+  });
+  return bodies;
+}
+
+// Awaits inside `root` whose statement is not directly preceded by
+// `step("<token>")`.
+function unsteppedAwaits(root, source) {
+  const bad = [];
+  walk(root, (node) => {
+    if (!ts.isAwaitExpression(node)) return;
+    const owner = enclosingStatement(node);
+    const siblings = owner.parent.statements;
+    const previous = siblings[siblings.indexOf(owner) - 1];
+    if (previous && isStepCall(previous)) return;
+    bad.push(source.getLineAndCharacterOfPosition(node.getStart()).line + 1);
+  });
+  return bad;
+}
+
+test("every await in a stage body follows a static step token", () => {
+  const bodies = stageBodies(specFile);
+  assert.equal(bodies.length, preflightPatterns.main.stages.length);
+  for (const body of bodies)
+    assert.deepEqual(unsteppedAwaits(body, specFile), []);
+});
+
+test("the await analysis flags an await with no step before it", () => {
+  const analyse = (text) => {
+    const probe = ts.createSourceFile(
+      "probe.mjs",
+      text,
+      ts.ScriptTarget.Latest,
+      true,
+    );
+    return unsteppedAwaits(probe, probe);
+  };
+  assert.deepEqual(analyse('step("await-a"); await a();'), []);
+  assert.deepEqual(analyse("await a();"), [1]);
+  assert.deepEqual(analyse('step("await-a");\nawait a();\nawait b();'), [3]);
+  assert.deepEqual(analyse("step(name);\nawait a();"), [2]);
+});
+
+test("the spec runs the main stages in the order of the pass pattern", () => {
+  const stages = [];
+  walk(specFile, (node) => {
+    if (isRunStageCall(node) && ts.isStringLiteral(node.arguments[1]))
+      stages.push(node.arguments[1].text);
+  });
+  assert.deepEqual(stages, preflightPatterns.main.stages);
+});
+
+test("the spec spells no selector and never names a control that must not be pressed", () => {
+  for (const word of [
+    "locator(",
+    "getByRole",
+    "getByText",
+    "spaces-sign-in-again",
+    "#moover-form",
+    "moveSubmit",
+    ".click(",
+  ])
+    assert.ok(!specSource.includes(word), `spec spells ${word}`);
+  // Spec-only imports of the page are limited to the shared drivers.
+  assert.ok(!/\bpage\.(?:fill|click|goto)\b/.test(specSource));
+});
+
+test("the spec reads no response or body: the recorder and the legs do", () => {
+  for (const word of [".text()", ".json()", "headerValue", "postData"])
+    assert.ok(!specSource.includes(word), `spec reads ${word}`);
+});
+
+test("the destination mark is taken at the driver's own step token", () => {
+  const drivers = read("tests/support/outgoing-moover-drivers.mjs");
+  const [, token] = specSource.match(
+    /const destinationChosenStep = "([a-z-]+)";/,
+  );
+  const filled = drivers.indexOf('step("await-new-pds-filled")');
+  const chosen = drivers.indexOf(`step("${token}")`);
+  assert.ok(filled > 0 && chosen > filled);
+  assert.equal(drivers.split(`step("${token}")`).length, 2);
+});
+
+test("every count the spec can record is a receipt count", () => {
+  const legs = read("tests/support/outgoing-moover-legs.mjs");
+  const names = new Set(
+    [...legs.matchAll(/^\s+"([a-z0-9-]+)": /gm)].map((match) => match[1]),
+  );
+  for (const name of names)
+    if (
+      /^(?:par|code|refresh|token|pds|loads|plc|spaces|foreign|move|unexpected|xrpc|production|sandbox)-/.test(
+        name,
+      )
+    )
+      assert.ok(preflightCountNames.includes(name), name);
+  // Every count the main pattern requires is recorded by one of the legs the
+  // spec judges.
+  for (const { name } of preflightPatterns.main.counts)
+    assert.ok(names.has(name), `no leg records ${name}`);
+});

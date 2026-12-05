@@ -18,11 +18,18 @@ import {
 
 export const preflightSchemaVersion = 1;
 
+// Every file the preflight runs from inside the browser container, other than
+// those the departure inspector already byte-binds. The launcher binds each
+// one to the reviewed snapshot's bytes before dispatching.
 export const preflightFiles = [
   "tests/outgoing-moover-preflight.playwright.config.mjs",
   "tests/browser/outgoing-moover-preflight.spec.mjs",
   "tests/support/outgoing-moover-preflight.mjs",
   "tests/support/run-outgoing-moover-preflight.mjs",
+  "tests/support/outgoing-moover-fork-surface.mjs",
+  "tests/support/outgoing-moover-traffic.mjs",
+  "tests/support/outgoing-moover-legs.mjs",
+  "tests/support/outgoing-moover-drivers.mjs",
 ];
 
 // Reuse the reviewed departure budget so the idle runner lifetime math stays
@@ -30,6 +37,16 @@ export const preflightFiles = [
 // gate keeps its own copy private.
 export const preflightTestTimeoutMs = departureTestTimeoutMs;
 export const preflightRunnerMarginMs = 120_000;
+
+// The natural refresh needs the access token to expire while the fork page is
+// idle. The issuer's token lifetime is `config.accessTokenMaxAge`, which the
+// sandbox config does not set, so it is the default of five minutes
+// (src/features/oauth-authorization/provider.mjs:142). The idle is that
+// lifetime plus a margin; it fits inside the test timeout.
+export const accessTokenLifetimeMs = 5 * 60_000;
+export const refreshIdleMarginMs = 30_000;
+export const preflightRefreshIdleMs =
+  accessTokenLifetimeMs + refreshIdleMarginMs;
 
 // Fixed stage vocabulary: the union of the main run's and the control run's
 // stages, in the order a ledger reports them. Every stage the suite can
