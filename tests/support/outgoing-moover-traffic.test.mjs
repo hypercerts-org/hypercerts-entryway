@@ -5,7 +5,7 @@ import { forkOrigin } from "./outgoing-moover-gate.mjs";
 import { directoryOrigin } from "./outgoing-moover-fork-surface.mjs";
 import {
   classifyRequest,
-  recordTraffic,
+  createTrafficRecorder,
   requestKinds,
 } from "./outgoing-moover-traffic.mjs";
 
@@ -22,16 +22,17 @@ const runtime = {
 const identity = { did, handle: "fixture.pds2.atmosbox.internal" };
 const spaceMethod = "/xrpc/com.atproto.space.authorizeSpaceSync";
 
-// A fake page with fake request and response objects. A response body is
-// readable only while its document is alive, evaluated when the read is
-// CALLED, like the browser.
-function fakePage() {
+// Fake request and response objects fed straight to a recorder's handlers; no
+// browser. A response body is readable only while its document is alive,
+// evaluated when the read is CALLED, like the browser.
+function fakeExchanges() {
   const handlers = {};
   const bodies = [];
-  const page = {
+  const exchanges = {
     lateBodyReads: 0,
-    on(name, handler) {
-      (handlers[name] ??= []).push(handler);
+    connect(recorder) {
+      handlers.request = [recorder.onRequest];
+      handlers.response = [recorder.onResponse];
     },
     emitRequest(
       url,
@@ -65,7 +66,7 @@ function fakePage() {
       bodies.push(state);
       const readBody = () => {
         if (pending) return new Promise(() => {});
-        if (state.navigatedAway) page.lateBodyReads += 1;
+        if (state.navigatedAway) exchanges.lateBodyReads += 1;
         if (unreadable || state.navigatedAway)
           return Promise.reject(
             new Error("No resource with given identifier found"),
@@ -87,7 +88,7 @@ function fakePage() {
       for (const state of bodies) state.navigatedAway = true;
     },
   };
-  return page;
+  return exchanges;
 }
 
 const proof = { dpop: "synthetic-proof" };
@@ -97,7 +98,11 @@ const challenge = {
   headers: { "dpop-nonce": "synthetic-nonce" },
 };
 
-const record = (page, options) => recordTraffic(page, runtime, options);
+const record = (exchanges, options) => {
+  const recorder = createTrafficRecorder(runtime, options);
+  exchanges.connect(recorder);
+  return recorder;
+};
 
 test("every request kind is reachable and classified once from the surface and runtime origins", () => {
   const cases = [
@@ -233,27 +238,40 @@ test("every request kind is reachable and classified once from the surface and r
 });
 
 test("the runtime must name five distinct sandbox origins and a fixture DID", () => {
-  const page = fakePage();
-  assert.throws(() =>
-    recordTraffic(page, { ...runtime, managed: runtime.target }),
+  assert.throws(
+    () => createTrafficRecorder({ ...runtime, managed: runtime.target }),
+    /distinct origins/,
   );
-  assert.throws(() => recordTraffic(page, { ...runtime, did: "did:web:x" }));
-  assert.throws(() =>
-    recordTraffic(page, { ...runtime, plc: `${runtime.plc}/` }),
+  assert.throws(
+    () => createTrafficRecorder({ ...runtime, did: "did:web:x" }),
+    /did not match/,
+  );
+  assert.throws(
+    () => createTrafficRecorder({ ...runtime, plc: `${runtime.plc}/` }),
+    /bare origin/,
   );
 });
 
 test("a rejection is classified on arrival and survives the sign-in navigations", async () => {
-  const page = fakePage();
-  const recorder = record(page);
+  const exchanges = fakeExchanges();
+  const recorder = record(exchanges);
   const par = `${runtime.issuer}/oauth/par`;
-  page.emitResponse(page.emitRequest(par, "POST", "", proof), challenge);
-  page.emitResponse(page.emitRequest(par, "POST", "", proof), { status: 201 });
+  exchanges.emitResponse(
+    exchanges.emitRequest(par, "POST", "", proof),
+    challenge,
+  );
+  exchanges.emitResponse(exchanges.emitRequest(par, "POST", "", proof), {
+    status: 201,
+  });
   // signInRedirect leaves the fork document, then consent redirects back.
-  page.navigate();
-  page.navigate();
+  exchanges.navigate();
+  exchanges.navigate();
   const records = await recorder.snapshot();
-  assert.equal(page.lateBodyReads, 0, "no body was read after its document");
+  assert.equal(
+    exchanges.lateBodyReads,
+    0,
+    "no body was read after its document",
+  );
   assert.deepEqual(records[0].facts, {
     status: 400,
     proof: true,
@@ -273,15 +291,15 @@ test("a rejection is classified on arrival and survives the sign-in navigations"
   });
 });
 
-test("a body read that arrives after the document is gone is unread, and a pending read stays within the budget", async () => {
+test("an unreadable body is unread, and a pending read stays within the budget", async () => {
   const par = `${runtime.issuer}/oauth/par`;
-  const page = fakePage();
-  const recorder = record(page, { rejectionReadBudgetMs: 20 });
-  page.emitResponse(page.emitRequest(par, "POST", "", proof), {
+  const exchanges = fakeExchanges();
+  const recorder = record(exchanges, { rejectionReadBudgetMs: 20 });
+  exchanges.emitResponse(exchanges.emitRequest(par, "POST", "", proof), {
     ...challenge,
     unreadable: true,
   });
-  page.emitResponse(page.emitRequest(par, "POST", "", proof), {
+  exchanges.emitResponse(exchanges.emitRequest(par, "POST", "", proof), {
     ...challenge,
     pending: true,
   });
@@ -310,9 +328,9 @@ test("a body read that arrives after the document is gone is unread, and a pendi
 
 test("rejection facts keep the missing nonce, the challenge header and an unparsable body apart", async () => {
   const sessionUrl = `${runtime.managed}/xrpc/com.atproto.server.getSession`;
-  const page = fakePage();
-  const recorder = record(page);
-  page.emitResponse(page.emitRequest(sessionUrl, "GET", "", proof), {
+  const exchanges = fakeExchanges();
+  const recorder = record(exchanges);
+  exchanges.emitResponse(exchanges.emitRequest(sessionUrl, "GET", "", proof), {
     status: 401,
     unreadable: true,
     headers: {
@@ -320,12 +338,12 @@ test("rejection facts keep the missing nonce, the challenge header and an unpars
       "www-authenticate": 'DPoP error="use_dpop_nonce"',
     },
   });
-  page.emitResponse(page.emitRequest(sessionUrl, "GET", "", proof), {
+  exchanges.emitResponse(exchanges.emitRequest(sessionUrl, "GET", "", proof), {
     status: 401,
     body: "not json",
     headers: { "dpop-nonce": "n" },
   });
-  page.emitResponse(page.emitRequest(sessionUrl, "GET", "", proof), {
+  exchanges.emitResponse(exchanges.emitRequest(sessionUrl, "GET", "", proof), {
     status: 400,
     body: '{"error":"invalid_request"}',
   });
@@ -356,35 +374,40 @@ test("rejection facts keep the missing nonce, the challenge header and an unpars
 test("grant type and subject, and the session identity, are complete although the document is gone", async () => {
   const token = `${runtime.issuer}/oauth/token`;
   const sessionUrl = `${runtime.managed}/xrpc/com.atproto.server.getSession`;
-  const page = fakePage();
-  const recorder = record(page);
-  const code = page.emitRequest(
+  const exchanges = fakeExchanges();
+  const recorder = record(exchanges);
+  const code = exchanges.emitRequest(
     token,
     "POST",
     "grant_type=authorization_code&code=z",
     proof,
   );
-  page.emitResponse(code, {
+  exchanges.emitResponse(code, {
     body: JSON.stringify({ sub: did, access_token: "secret" }),
   });
-  const refresh = page.emitRequest(
+  const refresh = exchanges.emitRequest(
     token,
     "POST",
     "grant_type=refresh_token&refresh_token=z",
     proof,
   );
-  page.emitResponse(refresh, {
+  exchanges.emitResponse(refresh, {
     body: JSON.stringify({ sub: "did:plc:other" }),
   });
-  const bare = page.emitRequest(token, "POST", "grant_type=refresh_token", {});
-  page.emitResponse(bare, { body: "{}" });
-  const session = page.emitRequest(sessionUrl, "GET", "", proof);
-  page.emitResponse(session, { body: JSON.stringify(identity) });
-  const nameless = page.emitRequest(sessionUrl, "GET", "", proof);
-  page.emitResponse(nameless, { body: JSON.stringify({ did }) });
-  page.navigate();
+  const bare = exchanges.emitRequest(
+    token,
+    "POST",
+    "grant_type=refresh_token",
+    {},
+  );
+  exchanges.emitResponse(bare, { body: "{}" });
+  const session = exchanges.emitRequest(sessionUrl, "GET", "", proof);
+  exchanges.emitResponse(session, { body: JSON.stringify(identity) });
+  const nameless = exchanges.emitRequest(sessionUrl, "GET", "", proof);
+  exchanges.emitResponse(nameless, { body: JSON.stringify({ did }) });
+  exchanges.navigate();
   const records = await recorder.snapshot();
-  assert.equal(page.lateBodyReads, 0);
+  assert.equal(exchanges.lateBodyReads, 0);
   assert.deepEqual(
     records.map(({ grantType, facts }) => [
       grantType,
@@ -407,18 +430,18 @@ test("grant type and subject, and the session identity, are complete although th
 
 test("a header read that fails is unread, not absent", async () => {
   const url = `${runtime.target}${spaceMethod}`;
-  const page = fakePage();
-  const recorder = record(page);
-  const absent = page.emitRequest(url, "POST", "{}", {});
-  page.emitResponse(absent, {
+  const exchanges = fakeExchanges();
+  const recorder = record(exchanges);
+  const absent = exchanges.emitRequest(url, "POST", "{}", {});
+  exchanges.emitResponse(absent, {
     status: 400,
     body: '{"error":"InvalidRequest"}',
   });
-  const broken = page.emitRequest(url, "POST", "{}", {});
+  const broken = exchanges.emitRequest(url, "POST", "{}", {});
   broken.headerValue = async () => {
     throw new Error("no raw headers");
   };
-  page.emitResponse(broken, {
+  exchanges.emitResponse(broken, {
     status: 400,
     body: '{"error":"InvalidRequest"}',
   });
@@ -434,34 +457,34 @@ test("a header read that fails is unread, not absent", async () => {
 });
 
 test("Space requests keep exactly the facts the admission legs need", async () => {
-  const page = fakePage();
-  const recorder = record(page);
+  const exchanges = fakeExchanges();
+  const recorder = record(exchanges);
   const post = (origin, body, headers) =>
-    page.emitRequest(`${origin}${spaceMethod}`, "POST", body, headers);
+    exchanges.emitRequest(`${origin}${spaceMethod}`, "POST", body, headers);
   const managedOk = post(runtime.managed, "{}", proof);
-  page.emitResponse(managedOk, {
+  exchanges.emitResponse(managedOk, {
     status: 400,
     body: '{"error":"InvalidRequest"}',
   });
   const read = (query) =>
-    page.emitRequest(
+    exchanges.emitRequest(
       `${runtime.managed}/xrpc/com.atproto.space.listSpaces${query}`,
       "GET",
       "",
       proof,
     );
   const readOk = read("?limit=1");
-  page.emitResponse(readOk, {
+  exchanges.emitResponse(readOk, {
     status: 403,
     body: '{"error":"ScopeMissingError"}',
   });
-  page.emitResponse(read("?limit=0"), { status: 200 });
-  page.emitResponse(read("?limit=1&x=1"), { status: 403 });
-  page.emitResponse(read(""), { status: 403 });
+  exchanges.emitResponse(read("?limit=0"), { status: 200 });
+  exchanges.emitResponse(read("?limit=1&x=1"), { status: 403 });
+  exchanges.emitResponse(read(""), { status: 403 });
   const wrongBody = post(runtime.managed, '{"space":"x"}', proof);
-  page.emitResponse(wrongBody, { status: 400 });
+  exchanges.emitResponse(wrongBody, { status: 400 });
   const targetOk = post(runtime.target, "{}", {});
-  page.emitResponse(targetOk, {
+  exchanges.emitResponse(targetOk, {
     status: 400,
     body: '{"error":"InvalidRequest"}',
   });
@@ -502,10 +525,10 @@ test("Space requests keep exactly the facts the admission legs need", async () =
 });
 
 test("a credentialed Space post is visible as credentialed", async () => {
-  const page = fakePage();
-  const recorder = record(page);
-  page.emitResponse(
-    page.emitRequest(`${runtime.target}${spaceMethod}`, "POST", "{}", {
+  const exchanges = fakeExchanges();
+  const recorder = record(exchanges);
+  exchanges.emitResponse(
+    exchanges.emitRequest(`${runtime.target}${spaceMethod}`, "POST", "{}", {
       authorization: "DPoP t",
       dpop: "p",
     }),
@@ -516,13 +539,13 @@ test("a credentialed Space post is visible as credentialed", async () => {
 });
 
 test("foreign attempts are recorded when issued and keep only a status when answered", async () => {
-  const page = fakePage();
-  const recorder = record(page);
-  page.emitRequest("https://storage.ko-fi.com/cdn/kofi1.png");
-  const answered = page.emitRequest("https://example.com/x", "POST");
-  page.emitResponse(answered, { status: 204 });
-  page.emitRequest("data:text/plain,x");
-  page.emitRequest("blob:https://example.com/id");
+  const exchanges = fakeExchanges();
+  const recorder = record(exchanges);
+  exchanges.emitRequest("https://storage.ko-fi.com/cdn/kofi1.png");
+  const answered = exchanges.emitRequest("https://example.com/x", "POST");
+  exchanges.emitResponse(answered, { status: 204 });
+  exchanges.emitRequest("data:text/plain,x");
+  exchanges.emitRequest("blob:https://example.com/id");
   const records = await recorder.snapshot();
   assert.deepEqual(
     records.map(({ kind, facts }) => [kind, facts]),
@@ -534,17 +557,23 @@ test("foreign attempts are recorded when issued and keep only a status when answ
 });
 
 test("document loads are main-frame navigations to any origin", async () => {
-  const page = fakePage();
-  const recorder = record(page);
-  page.emitRequest(`${forkOrigin}/moover`, "GET", "", {}, { navigation: true });
-  page.emitRequest(
+  const exchanges = fakeExchanges();
+  const recorder = record(exchanges);
+  exchanges.emitRequest(
+    `${forkOrigin}/moover`,
+    "GET",
+    "",
+    {},
+    { navigation: true },
+  );
+  exchanges.emitRequest(
     `${forkOrigin}/frame`,
     "GET",
     "",
     {},
     { navigation: true, subframe: true },
   );
-  page.emitRequest(`${forkOrigin}/asset.js`);
+  exchanges.emitRequest(`${forkOrigin}/asset.js`);
   const records = await recorder.snapshot();
   assert.deepEqual(
     records.map(({ navigation }) => navigation),
@@ -552,10 +581,12 @@ test("document loads are main-frame navigations to any origin", async () => {
   );
 });
 
-test("a snapshot is plain, frozen data and carries no page object", async () => {
-  const page = fakePage();
-  const recorder = record(page);
-  page.emitResponse(page.emitRequest(`${forkOrigin}/moover`), { status: 200 });
+test("a snapshot is plain, frozen data and carries no request or response object", async () => {
+  const exchanges = fakeExchanges();
+  const recorder = record(exchanges);
+  exchanges.emitResponse(exchanges.emitRequest(`${forkOrigin}/moover`), {
+    status: 200,
+  });
   const records = await recorder.snapshot();
   assert.ok(Object.isFrozen(records) && Object.isFrozen(records[0]));
   assert.ok(Object.isFrozen(records[0].facts));

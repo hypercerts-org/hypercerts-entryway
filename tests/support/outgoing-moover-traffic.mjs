@@ -13,7 +13,8 @@ import { forkSurface } from "./outgoing-moover-fork-surface.mjs";
 // is alive, and Playwright asks the browser for the body only when it is
 // read. Every body is therefore read inside `captureArrival`, started
 // synchronously from the response handler, and never again. Only enumerated
-// facts are kept; no body, URL query or header value is retained.
+// facts are kept; no body or URL query is retained, and the only header text
+// kept is the WWW-Authenticate challenge of a rejection.
 //
 // `runtime` names the sandbox origins and the fixture:
 //   issuer   Entryway's origin
@@ -266,7 +267,7 @@ function captureArrival(response, record, budgetMs) {
 }
 // END arrival
 
-// Records every request of `page` from now on. `snapshot()` waits for every
+// A recorder fed by `onRequest` and `onResponse`. `snapshot()` waits for every
 // arrival capture and returns plain, frozen data in issue order:
 //   seq            order of the request event among all events
 //   answeredSeq    order of the response event, or null when response-less
@@ -277,8 +278,7 @@ function captureArrival(response, record, budgetMs) {
 //   bodyMatches    Space posts: the body equals the surface body exactly
 //   queryMatches   Space read: the whole query equals the surface query
 //   facts          null when response-less, otherwise captureArrival's facts
-export function recordTraffic(
-  page,
+export function createTrafficRecorder(
   runtime,
   { rejectionReadBudgetMs = 10_000 } = {},
 ) {
@@ -289,7 +289,7 @@ export function recordTraffic(
   const arrivals = [];
   let seq = 0;
 
-  page.on("request", (request) => {
+  const onRequest = (request) => {
     const { protocol, origin, pathname, search } = new URL(request.url());
     if (protocol === "data:" || protocol === "blob:") return;
     const method = request.method();
@@ -321,9 +321,9 @@ export function recordTraffic(
       record.queryMatches = search === `?${managedRead.query}`;
     records.push(record);
     byRequest.set(request, record);
-  });
+  };
 
-  page.on("response", (response) => {
+  const onResponse = (response) => {
     const { protocol } = new URL(response.url());
     if (protocol === "data:" || protocol === "blob:") return;
     const record = byRequest.get(response.request());
@@ -339,9 +339,11 @@ export function recordTraffic(
         record.facts = facts;
       }),
     );
-  });
+  };
 
   return {
+    onRequest,
+    onResponse,
     async snapshot() {
       await Promise.all(arrivals);
       return Object.freeze(
@@ -351,4 +353,13 @@ export function recordTraffic(
       );
     },
   };
+}
+
+// Records every request of `page` from now on: the recorder's handlers wired
+// to the page's request and response events.
+export function recordTraffic(page, runtime, options) {
+  const recorder = createTrafficRecorder(runtime, options);
+  page.on("request", recorder.onRequest);
+  page.on("response", recorder.onResponse);
+  return recorder;
 }
