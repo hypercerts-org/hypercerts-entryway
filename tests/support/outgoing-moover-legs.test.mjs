@@ -243,6 +243,7 @@ function cleanRun(ex, { skip = [] } = {}) {
     emitSession(ex, { challenge: true });
     emitSession(ex);
   }
+  get(ex, `${runtime.managed}/xrpc/com.atproto.server.describeServer`);
   get(ex, `${runtime.target}/xrpc/com.atproto.server.describeServer`);
 }
 
@@ -982,6 +983,47 @@ session(
   },
   pass,
 );
+const managedDescribeUrl = `${runtime.managed}/xrpc/com.atproto.server.describeServer`;
+for (const [label, emit] of [
+  [
+    "managed describeServer before the session reads",
+    (ex) => {
+      get(ex, managedDescribeUrl);
+      emitSession(ex, { challenge: true });
+      emitSession(ex);
+    },
+  ],
+  [
+    "managed describeServer between the session reads",
+    (ex) => {
+      emitSession(ex, { challenge: true });
+      get(ex, managedDescribeUrl);
+      emitSession(ex);
+    },
+  ],
+  [
+    "managed describeServer after the session reads",
+    (ex) => {
+      emitSession(ex, { challenge: true });
+      emitSession(ex);
+      get(ex, managedDescribeUrl);
+    },
+  ],
+  [
+    "a managed HEAD of the session path",
+    (ex) => {
+      emitSession(ex, { challenge: true });
+      exchange(ex, sessionUrl, "HEAD", {});
+      emitSession(ex);
+    },
+  ],
+])
+  session(
+    `session-reads-only-judged-${label}`,
+    `session leg judges only GET ${"getSession"} reads; ${label}`,
+    emit,
+    pass,
+  );
 for (const [label, emit] of [
   [
     "challenge then two 200s",
