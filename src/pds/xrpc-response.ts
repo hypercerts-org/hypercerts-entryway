@@ -99,7 +99,9 @@ export function reportsNoKemReservation(
  * it holds, or that would remove it, with this stable error code. */
 const incorrectKemKey = "IncorrectKemKey";
 
-/** PDS 0.5.36 validates these invariants before PLC publication. Its PLC client
+/** PDS 0.6.0 validates these invariants before PLC publication
+ * (`submitPlcOperation.ts:20-40, 77-81`); its KEM-key refusals use the separate
+ * `IncorrectKemKey` error, classified below as `incorrect-kem-key`. Its PLC client
  * also returns this exact signature error before the directory transaction.
  * Unknown 4xx/5xx and errors after publication are deliberately not classified. */
 export function rejectedPlcSubmission(

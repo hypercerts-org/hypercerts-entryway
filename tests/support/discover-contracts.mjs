@@ -36,6 +36,9 @@ const unitContracts = new Set([
   "kem-signed-moves.test.mjs",
   "migration.test.mjs",
   "xrpc-security.test.mjs",
+  "pds-release.test.mjs",
+  "pds-release-drift.test.mjs",
+  "dependency-graph.test.mjs",
 ]);
 
 /** One discovery path for local commands and managed JUnit runs. */

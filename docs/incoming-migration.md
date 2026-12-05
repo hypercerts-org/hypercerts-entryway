@@ -1028,7 +1028,7 @@ client-managed responsibility decision on 2026-11-11. Design acceptance does not
 complete credentials, activation, public integration or qualification.
 
 Source and destination versions stay distinct. The upstream facts here are
-inspection of pinned PDS 0.5.36, and the standalone qualification source is the
+inspection of pinned PDS 0.6.0, and the standalone qualification source is the
 separately pinned 0.5.34 image. No contract may treat the two as interchangeable.
 
 ### Owning repository areas
@@ -1369,7 +1369,7 @@ action, the Entryway XRPC route and the stock backend callback. The current Entr
 route at `src/features/account-settings/xrpc-routes.mjs:29-48` calls
 `accounts.setStatus` and does not run arrival readiness.
 
-Stock backend behavior the guard must account for, from the pinned 0.5.36 inspection.
+Stock backend behavior the guard must account for, from the pinned 0.6.0 inspection.
 Package-relative paths below are under
 `node_modules/@atproto/pds/dist/api/com/atproto/`:
 
@@ -1378,7 +1378,7 @@ Package-relative paths below are under
   headers and performs no local activation, so delegation inherits Entryway's
   readiness gate rather than bypassing it.
 - Stock import and blob upload check takedown, not deactivation. The installed
-  `repo/importRepo.js:13-19` uses `checkTakedown: true` with the `ACCESS_FULL` access
+  `repo/importRepo.js:65-67` uses `checkTakedown: true` with the `ACCESS_FULL` access
   scope, and `repo/uploadBlob.js` uses `checkTakedown: true` through
   `authorizationOrUserServiceAuth`. Neither sets `checkDeactivated`, so a deactivated
   destination stays writable to a valid backend bearer, which is intentional for

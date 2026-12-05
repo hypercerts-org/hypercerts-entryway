@@ -2,11 +2,13 @@
 import json
 import os
 import pathlib
+import re
 import shutil
 import sys
 from textwrap import indent
 root, sandbox = map(pathlib.Path, sys.argv[1:])
 source = root / 'tests/atmosphere'
+release_image = json.loads((source / 'pds-release.json').read_text())['image']
 registry_path = sandbox / 'stacks/components.json'
 registry = json.loads(registry_path.read_text())
 for app in ['hypercerts-entryway','entryway-fixtures','entryway-oauth-web-app','entryway-browser-client']:
@@ -31,6 +33,32 @@ for app in ['hypercerts-entryway','entryway-fixtures','entryway-oauth-web-app','
             service = service.replace(command_marker, image)
             service = service.replace(volumes_marker, f'    volumes:\n      - {launcher}:/app/services/pds/start-pds.mjs:ro,z\n')
             text = text[:start] + service + text[end:]
+        if app == 'hypercerts-entryway' and suffix == '.yaml':
+            # Managed PDSes run the image AiaB ships, with the launcher mounted so it
+            # imports that image's own @atproto/pds. The staged late-cutover pds1
+            # above keeps its own image until TECH-993.
+            template = '    <<: *runtime\n    command: node tests/support/start-pds.mjs\n'
+            stock = (
+                f'    image: {release_image}\n'
+                # The image declares no USER and the sandbox configurator writes the
+                # mode-0600 service config as root; root keeps it readable, as in
+                # late-cutover-pds.yaml.
+                '    user: "0:0"\n'
+                '    init: true\n'
+                '    networks: [atmosinabox]\n'
+                '    command: node /app/services/pds/start-pds.mjs\n'
+            )
+            mount = f'    volumes:\n      - {root / "tests/support/start-pds.mjs"}:/app/services/pds/start-pds.mjs:ro,z\n'
+            for host in ['pds1', 'pds2']:
+                start = text.index(f'  {host}:\n')
+                end = re.compile(r'\n  [a-z]').search(text, text.index('    healthcheck:', start)).start() + 1
+                service = text[start:end]
+                if host == 'pds1' and os.environ.get('ENTRYWAY_LATE_CUTOVER') == '1':
+                    continue
+                if service.count(template) != 1 or service.count('    volumes:\n') != 1:
+                    raise SystemExit(f'Unexpected {host} template')
+                service = service.replace(template, stock).replace('    volumes:\n', mount)
+                text = text[:start] + service + text[end:]
         if app == 'hypercerts-entryway' and os.environ.get('ENTRYWAY_TRANSFER_HISTORY') == '1':
             if suffix == '.yaml':
                 start = text.index('\n  pds2:\n') + 1

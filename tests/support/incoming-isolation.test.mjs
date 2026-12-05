@@ -265,7 +265,7 @@ function lifecycle(command, mode) {
     "git",
     `if [[ "$1" == clone ]]; then mkdir -p "\${@: -1}/.git"; exit 0; fi
 if [[ "$*" == *'checkout --quiet --detach'* ]]; then exit 0; fi
-if [[ "$*" == *'rev-parse HEAD'* ]]; then echo 26cf1f60f81b491b065dfc830efd27aba8b89a54; exit 0; fi
+if [[ "$*" == *'rev-parse HEAD'* ]]; then echo 79ece7b6a381195cc9d9db51befae1d98f497531; exit 0; fi
 exec "${realGit}" "$@"`,
   );
   script(
