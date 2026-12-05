@@ -146,7 +146,11 @@ export const forkSurface = deepFreeze({
 
   // Writes to the issuer's own routes that the hosted sign-in issues, and
   // nothing else. A write is admitted by method and path on the issuer
-  // origin only. The fork's own form posts go to /moover on the fork origin.
+  // origin only. The pin sends no POST from the fork origin (the step-3 form
+  // is intercepted: AccountStep.svelte:67-68, +page.svelte:641-642
+  // preventDefault; +page.server.ts has no actions), so none is admitted. A
+  // hosted run that observes one reports a live finding to the supervisors;
+  // an implementer never admits it.
   issuerWrites: [
     {
       method: "POST",
@@ -204,7 +208,6 @@ export const forkSurface = deepFreeze({
       ],
     },
   ],
-  forkFormPostPathPrefix: "/moover",
 
   // Non-XRPC reads on sandbox origins that the sign-in issues. They write
   // nothing and are classified as ordinary reads, not as XRPC reads.
@@ -371,7 +374,14 @@ export const forkSurface = deepFreeze({
         answer: { status: 403 },
         // One 401 `use_dpop_nonce` challenge of the same request may precede
         // the 403; it is the same logical read.
-        mayBePrecededBy: { status: 401, error: "use_dpop_nonce", count: 1 },
+        mayBePrecededBy: {
+          status: 401,
+          error: "use_dpop_nonce",
+          count: 1,
+          provenance: [
+            at("pds", "packages/pds/src/auth-verifier.ts", "628-663"),
+          ],
+        },
         maxLogicalReadsPerLoad: 1,
         provenance: [
           forkAt("packages/moover/lib/spaces.ts", "260-274"),
@@ -404,7 +414,8 @@ export const forkSurface = deepFreeze({
     perLoadPerDestinationUrl: {
       // The wizard's one request to the chosen destination, decided by
       // plan 012 U-1 (supervisors, 2026-12-05): admitted exactly, matched on
-      // status and error name, never on the message.
+      // status and error name, never on the message. Admitted only for the
+      // A0' preflight runs (U-1), never for the departure run (C7).
       targetPost: {
         origin: "target",
         method: "POST",
@@ -482,6 +493,14 @@ export const forkSurface = deepFreeze({
         name: "Send sign-in code",
         provenance: [
           at("entryway", "src/features/email-login/EmailForm.svelte", 24),
+        ],
+      },
+      signInCode: {
+        // The field the shared helper enterSignInCode finds by this label.
+        text: "Sign-in code",
+        provenance: [
+          at("entryway", "src/features/email-login/CodeForm.svelte", 32),
+          at("entryway", "src/features/email-login/CodeForm.svelte", 40),
         ],
       },
       codeForm: {

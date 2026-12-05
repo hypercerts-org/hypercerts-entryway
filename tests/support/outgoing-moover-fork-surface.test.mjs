@@ -64,9 +64,51 @@ function collectRules(node, path, found) {
   return found;
 }
 
+// A rule-bearing primitive (a path, prefix, selector, method, origin, role or
+// text) may only live in an object that carries provenance. A bare string
+// beside the objects, such as a path prefix, would admit a request with none.
+const ruleBearingKey = /path|prefix|selector|method|origin|role|text/i;
+function collectBareRules(node, path, found) {
+  if (Array.isArray(node)) {
+    node.forEach((child, index) =>
+      collectBareRules(child, `${path}[${index}]`, found),
+    );
+    return found;
+  }
+  if (node && typeof node === "object") {
+    const carriesProvenance = Array.isArray(node.provenance);
+    for (const [key, child] of Object.entries(node)) {
+      if (key.toLowerCase().endsWith("provenance")) continue;
+      const primitive = (value) => value === null || typeof value !== "object";
+      const bare =
+        primitive(child) || (Array.isArray(child) && child.every(primitive));
+      if (bare && ruleBearingKey.test(key) && !carriesProvenance)
+        found.push(`${path}.${key}`);
+      collectBareRules(child, `${path}.${key}`, found);
+    }
+  }
+  return found;
+}
+
 test("the surface is bound to the gate's fork revision", () => {
   assert.equal(forkSurface.forkRevision, forkRevision);
   assert.match(forkSurface.forkRevision, /^[a-f0-9]{40}$/);
+});
+
+test("no rule-bearing primitive stands outside an object with provenance", () => {
+  assert.deepEqual(
+    Object.entries(forkSurface)
+      .filter(([, value]) => value === null || typeof value !== "object")
+      .map(([key]) => key),
+    ["forkRevision"],
+    "the only bare top-level value is the revision",
+  );
+  assert.deepEqual(collectBareRules(forkSurface, "forkSurface", []), []);
+  // The walk itself rejects the shape it exists to refuse.
+  assert.deepEqual(
+    collectBareRules({ forkFormPostPathPrefix: "/moover" }, "probe", []),
+    ["probe.forkFormPostPathPrefix"],
+  );
 });
 
 test("every rule, selector and risk carries provenance, and the table is frozen", () => {
@@ -114,11 +156,14 @@ test("§2 Spaces admission is exact data", () => {
   assert.equal(managedRead.query, "limit=1");
   assert.equal(managedRead.after, "managedPost");
   assert.deepEqual(managedRead.answer, { status: 403 });
-  assert.deepEqual(managedRead.mayBePrecededBy, {
+  const { provenance: nonceProvenance, ...nonceChallenge } =
+    managedRead.mayBePrecededBy;
+  assert.deepEqual(nonceChallenge, {
     status: 401,
     error: "use_dpop_nonce",
     count: 1,
   });
+  assertProvenance(nonceProvenance, "mayBePrecededBy");
   assert.equal(managedRead.maxLogicalReadsPerLoad, 1);
 
   // Decision 2026-12-05 (supervisors): status and error name, never the
@@ -225,7 +270,10 @@ test("issuer writes and metadata reads are exact", () => {
       "POST /oauth/revoke",
     ],
   );
-  assert.equal(forkSurface.forkFormPostPathPrefix, "/moover");
+  assert.ok(
+    !("forkFormPostPathPrefix" in forkSurface),
+    "the pin sends no fork-origin POST, so none is admitted",
+  );
   assert.deepEqual(
     forkSurface.metadataReads.map(
       ({ origin, pathname }) => `${origin} ${pathname}`,
