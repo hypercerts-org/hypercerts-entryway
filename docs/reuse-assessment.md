@@ -179,7 +179,7 @@ This decision draws on the reviewed clean upstream revision
 custody-only pin below. In `crates/atproto-entryway`, `lifecycle.rs:204–289` performs
 identity preflight without inventory certification; `ops/migrate_in` provisions a
 deactivated account without PLC publication. Its client changes PLC after transfer.
-That sequencing is **not** adopted: our unchanged reference PDS requires the
+That sequencing is **not** adopted: our reference PDS (used unmodified) requires the
 accepted early cutover, create-active then pause sequence and its recovery guards.
 
 The Rust PDS wizard's approximate count/revision checks and lost-blob acknowledgement
@@ -231,7 +231,7 @@ request made by the operator can establish that the deployed PDS sent the inboun
 credential.
 
 Reuse the process, not Rust-only peer-secret files, private adoption APIs or
-session-cutoff extensions unsupported by unchanged reference PDS. In particular,
+session-cutoff extensions unsupported by the unmodified reference PDS. In particular,
 the reference's section 9 stages an existing PDS before its configuration switch;
 that does not authorize effective association here. Any preconfiguration staging
 must remain disabled and unassociated. The operator workflow, registry
@@ -282,7 +282,11 @@ tooling from its verification snapshot. The spike parent was
 that commit alone is not the complete imported snapshot. The later operational
 snapshot supplied test tooling, not a replacement for the newer hosted-handle
 pre-publication guard. That guard and its account, PDS and service-auth regressions
-were retained. Reference PDS remains pinned to `0.6.0` without an upstream patch.
+were retained. The reference PDS is the unmodified AiaB image recorded in
+`tests/atmosphere/pds-release.json` (`@atproto/pds` 0.6.0), with no fork or
+upstream patch. It changes only when a developer bumps the record; drift
+between the record, the pinned AiaB checkout, `package.json` and the running
+containers fails the test or launcher run (see `docs/testing.md`).
 
 The current source map preserves original/imported locations alongside current
 feature owners. Operational probes have consumer-owned guards, locks and cleanup;
