@@ -308,6 +308,11 @@ for (const shape of ['empty', 'populated', 'retained-host-return']) {
     assert.equal(outbound.sourceSigningKey, originalRepo.signingKey);
     const returnKemKey = head.operation.verificationMethods.atproto_kem;
     assert.match(returnKemKey, /^did:key:/);
+    // D3: the return reserves a fresh destination key; never host B's key
+    // (audit.at(-2) is B's head before the return) and host A's own key
+    // (audit.at(-3), before the outbound move).
+    assert.notEqual(returnKemKey, audit.at(-2).operation.verificationMethods.atproto_kem);
+    assert.equal(returnKemKey, audit.at(-3).operation.verificationMethods.atproto_kem);
     assert.deepEqual(returned.returnIntent, {
       kemKey: returnKemKey,
       priorOperationId: outbound.id,

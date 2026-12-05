@@ -622,6 +622,7 @@ async function lostSubmission(t, { headAfterLoss }) {
     db,
     row,
     first,
+    protocolOperations,
     submit,
     operationCid,
     sends: () => sends,
@@ -638,7 +639,9 @@ test("a landed submission whose response was lost is acknowledged by observation
   await f.submit();
   assert.equal(f.sends(), 1);
   const rows = await f.db.read("external_operation_attempts");
-  assert.ok(rows.every((r) => r.state !== "rejected"));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, f.first.id);
+  assert.equal(rows[0].state, "acknowledged");
   assert.equal(await f.store.pendingExternal(f.row.did), null);
 });
 
@@ -668,6 +671,7 @@ test("an unapplied lost submission is retried once and a stale-predecessor answe
   });
   assert.equal(await f.store.pendingExternal(f.row.did), null);
   assert.equal((await f.db.read("operation_admissions")).length, 0);
+  await f.protocolOperations.requestPlcOperationSignature(f.row);
 });
 
 test("a diverged lost submission is not sent after approval and stays pending", async (t) => {

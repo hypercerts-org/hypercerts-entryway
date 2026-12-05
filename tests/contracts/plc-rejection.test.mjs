@@ -123,7 +123,11 @@ test("audited fully decoded PDS validation and operation-bound signature rejecti
         "error,reason,status",
     ),
   );
-  assert.deepEqual(JSON.parse(attempts.at(-1).result), {
+  const stale = attempts.filter(
+    (a) => JSON.parse(a.result).reason === "stale-predecessor",
+  );
+  assert.equal(stale.length, 1);
+  assert.deepEqual(JSON.parse(stale[0].result), {
     status: 400,
     error: "InvalidRequest",
     reason: "stale-predecessor",
