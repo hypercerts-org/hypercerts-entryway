@@ -18,7 +18,7 @@ import { forkRevision } from "./outgoing-moover-gate.mjs";
 //   oauth-provider  @atproto/oauth-provider@0.22.5, the issuer's provider
 //                   package as this repository resolves it
 //   oauth-scopes    @atproto/oauth-scopes@0.5.10, likewise
-//   entryway        this repository, as of the commit the C2 receipt names
+//   entryway        this repository, line numbers as of 22bc144 (the base of the C2 commit)
 // `line` is a line number or an inclusive range written "start-end".
 // Re-derive the whole table when `forkRevision` changes.
 
