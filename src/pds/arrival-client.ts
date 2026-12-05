@@ -1,6 +1,9 @@
 import { parseDidKey } from "@atproto/crypto";
 import { DomainError } from "../accounts/errors.js";
-import { reportsNoKemReservation } from "./xrpc-response.js";
+import {
+  reportsNoKemReservation,
+  reserveKemKeyMethod,
+} from "./xrpc-response.js";
 
 /** A stock PDS holds the reserved repository private key. This client only ever
  * receives public key material and never persists a returned session. */
@@ -191,7 +194,7 @@ export class ArrivalPdsClient {
     did: string,
     authorization?: string,
   ): Promise<string | undefined> {
-    const method = "com.atproto.server.reserveKemKey";
+    const method = reserveKemKeyMethod;
     const response = await (this.options.fetch ?? fetch)(this.#url(method), {
       method: "POST",
       headers: {
@@ -208,6 +211,7 @@ export class ArrivalPdsClient {
         reportsNoKemReservation(
           response.status,
           isRecord(body) ? body.error : undefined,
+          isRecord(body) ? body.message : undefined,
         )
       )
         return undefined;

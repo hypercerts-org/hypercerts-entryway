@@ -248,10 +248,11 @@ function backendFetch(context) {
           })
         : Response.json(
             {
-              error: "MethodNotImplemented",
-              message: "Method Not Implemented",
+              error: "InvalidRequest",
+              message:
+                "No service configured for com.atproto.server.reserveKemKey",
             },
-            { status: 501 },
+            { status: 400 },
           );
     return reservationResponse(context, url, options);
   };

@@ -1523,6 +1523,16 @@ test("a destination that reserves a KEM key has it persisted with the signing ke
 for (const [name, reply] of [
   ["HTTP 501", { status: 501, body: {} }],
   [
+    "the 0.5.36 catch-all 400 (No service configured)",
+    {
+      status: 400,
+      body: {
+        error: "InvalidRequest",
+        message: "No service configured for com.atproto.server.reserveKemKey",
+      },
+    },
+  ],
+  [
     "XRPC MethodNotImplemented",
     { status: 400, body: { error: "MethodNotImplemented" } },
   ],
@@ -1548,6 +1558,27 @@ for (const [name, reply] of [
     { status: 401, body: { error: "AuthRequired" } },
   ],
   ["a refusal", { status: 400, body: { error: "InvalidRequest" } }],
+  [
+    "the No-service message for a different method",
+    {
+      status: 400,
+      body: {
+        error: "InvalidRequest",
+        message:
+          "No service configured for com.atproto.server.reserveSigningKey",
+      },
+    },
+  ],
+  [
+    "a 400 InvalidRequest with another message",
+    {
+      status: 400,
+      body: {
+        error: "InvalidRequest",
+        message: 'Input must have the property "did"',
+      },
+    },
+  ],
   ["a body with no key", { status: 200, body: {} }],
   ["a null key", { status: 200, body: { kemKey: null } }],
   ["a malformed key", { status: 200, body: { kemKey: "not-a-key" } }],

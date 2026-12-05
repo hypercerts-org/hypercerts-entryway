@@ -19,6 +19,7 @@ import { readCustodyObservation } from "../../plc/observations.js";
 import {
   readXrpcResponse,
   reportsNoKemReservation,
+  reserveKemKeyMethod,
 } from "../../pds/xrpc-response.js";
 import { snapshotPdsRegistryVerifier } from "../../pds/registry-targets.mjs";
 import {
@@ -361,7 +362,7 @@ export async function createAccountMigration({
       {
         step: `reserve-target-kem-key:${head}`,
         target: target.url,
-        method: "com.atproto.server.reserveKemKey",
+        method: reserveKemKeyMethod,
         intent: { did },
         authorizeAttempt: authorizeRegistryAttempt(
           db,
@@ -374,11 +375,7 @@ export async function createAccountMigration({
         ...kemKeyResult,
         send: async () => {
           try {
-            const reply = await pdsXrpc(
-              target,
-              "com.atproto.server.reserveKemKey",
-              { did },
-            );
+            const reply = await pdsXrpc(target, reserveKemKeyMethod, { did });
             // Only a definite not-implemented answer (below) means "no key";
             // a success reply must carry a real did:key.
             if (
@@ -392,7 +389,13 @@ export async function createAccountMigration({
               );
             return reply;
           } catch (error_) {
-            if (reportsNoKemReservation(error_.status, error_.error))
+            if (
+              reportsNoKemReservation(
+                error_.status,
+                error_.error,
+                error_.message,
+              )
+            )
               return { kemKey: null };
             throw error_;
           }
