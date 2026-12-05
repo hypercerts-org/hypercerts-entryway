@@ -1,0 +1,385 @@
+import assert from "node:assert/strict";
+import { cidForCbor } from "@atproto/common";
+import { parseDidKey } from "@atproto/crypto";
+import { getDidKeyFromMultibase } from "@atproto/identity";
+import {
+  def,
+  ensureV3Commit,
+  MemoryBlockstore,
+  readCarWithRoot,
+  verifyCommitSig,
+  verifyRepoCar,
+} from "@atproto/repo";
+import * as plc from "@did-plc/lib";
+import { httpsOrigin } from "../../atmosphere/project-incoming-access.mjs";
+import { call, errorName } from "./incoming-journey.mjs";
+import { repoStatus, responseBody } from "./outgoing-source.mjs";
+
+export async function strictGet(origin, path) {
+  const response = await fetch(new URL(path, origin), {
+    redirect: "error",
+    signal: AbortSignal.timeout(15_000),
+  });
+  assert.equal(response.status, 200);
+  return response.json();
+}
+
+export function plcReader(directory, did) {
+  assert.match(did, /^did:plc:[a-z2-7]{24}$/);
+  return (suffix = "") => strictGet(directory, `/${did}${suffix}`);
+}
+
+const pdsService = (origin) => ({
+  atproto_pds: { type: "AtprotoPersonalDataServer", endpoint: origin },
+});
+
+function key(value) {
+  parseDidKey(value);
+  return value;
+}
+
+export function assertPlcDocument(document, did, expected) {
+  assert.equal(document.id, did);
+  assert.deepEqual(document.alsoKnownAs, expected.alsoKnownAs);
+  const localId = (id) =>
+    id.startsWith(did + "#") ? id.slice(did.length) : id;
+  const services = document.service.filter(
+    ({ id }) => localId(id) === "#atproto_pds",
+  );
+  assert.equal(services.length, 1);
+  assert.equal(services[0].type, "AtprotoPersonalDataServer");
+  assert.equal(
+    httpsOrigin(services[0].serviceEndpoint),
+    httpsOrigin(expected.services.atproto_pds.endpoint),
+  );
+  const signing = document.verificationMethod.filter(
+    ({ id }) => localId(id) === "#atproto",
+  );
+  assert.equal(signing.length, 1);
+  assert.equal(signing[0].controller, did);
+  assert.equal(
+    getDidKeyFromMultibase(signing[0]),
+    expected.verificationMethods.atproto,
+  );
+}
+
+function operationSettings(operation) {
+  const { rotationKeys, services, alsoKnownAs, verificationMethods } =
+    operation;
+  return { rotationKeys, services, alsoKnownAs, verificationMethods };
+}
+
+export async function sourceHead(read, { did, handle, source, config }) {
+  const [document, operation, audit] = await Promise.all([
+    read(),
+    read("/log/last"),
+    read("/log/audit"),
+  ]);
+  assert.equal(operation.type, "plc_operation");
+  assert.equal(operation.prev, null);
+  assert.equal(await plc.didForCreateOp(operation), did);
+  assert.deepEqual(operation.alsoKnownAs, [`at://${handle}`]);
+  assert.deepEqual(operation.services, pdsService(source));
+  const rotationKeys = [
+    key(config.plcRecoveryKeyDid),
+    key(config.plcRotationKeyDid),
+  ];
+  assert.deepEqual(operation.rotationKeys, rotationKeys);
+  assert.equal(
+    new Set([...rotationKeys, key(operation.verificationMethods.atproto)]).size,
+    3,
+  );
+  await plc.assureValidSig(rotationKeys, operation);
+  const cid = String(await cidForCbor(operation));
+  assertDepartureAudit(audit, did, [{ cid, operation }]);
+  assertPlcDocument(document, did, operation);
+  return { cid, operation };
+}
+
+export function assertDepartureAudit(audit, did, history) {
+  assert.deepEqual(
+    audit.map(({ cid, operation, nullified, did: subject }) => ({
+      cid,
+      operation,
+      nullified,
+      subject,
+    })),
+    history.map(({ cid, operation }) => ({
+      cid,
+      operation,
+      nullified: false,
+      subject: did,
+    })),
+  );
+}
+
+export function moveSettings(
+  initial,
+  recommendation,
+  { destination, handle, destinationRotationKey, selected },
+) {
+  const [operatorOffline, formerHot] = initial.operation.rotationKeys;
+  const repoKey = key(recommendation.verificationMethods.atproto);
+  assert.deepEqual(recommendation, {
+    verificationMethods: { atproto: repoKey },
+    rotationKeys: [key(destinationRotationKey)],
+    services: pdsService(destination),
+    alsoKnownAs: [`at://${handle}`],
+  });
+  const rotationKeys = [
+    key(selected[0]),
+    operatorOffline,
+    destinationRotationKey,
+  ];
+  // The fresh generated key leads; the former host operator retains offline
+  // authority. Only its hot key leaves, and neither is a repo signing key.
+  assert.equal(
+    new Set([
+      ...rotationKeys,
+      formerHot,
+      repoKey,
+      initial.operation.verificationMethods.atproto,
+    ]).size,
+    6,
+  );
+  assert.deepEqual(selected, rotationKeys);
+  return { ...recommendation, rotationKeys };
+}
+
+export async function assertSuccessor({
+  initial,
+  expected,
+  operation,
+  audit,
+  did,
+  document,
+}) {
+  assert.deepEqual(Object.keys(operation).sort(), [
+    "alsoKnownAs",
+    "prev",
+    "rotationKeys",
+    "services",
+    "sig",
+    "type",
+    "verificationMethods",
+  ]);
+  assert.equal(operation.type, "plc_operation");
+  assert.equal(operation.prev, initial.cid);
+  assert.deepEqual(operationSettings(operation), expected);
+  // The expected signer is the former host's hot key, not merely any key on
+  // the old head (which also contains the operator-held offline key).
+  await plc.assureValidSig([initial.operation.rotationKeys[1]], operation);
+  const cid = String(await cidForCbor(operation));
+  assertDepartureAudit(audit, did, [initial, { cid, operation }]);
+  assertPlcDocument(document, did, expected);
+}
+
+export async function verifiedRepo(origin, did, inventory, signingKey, token) {
+  const { content, status } = await call(origin, "com.atproto.sync.getRepo", {
+    params: { did },
+    token,
+  });
+  assert.equal(status, 200);
+  const verified = await verifyRepoCar(content, did);
+  assert.deepEqual(
+    verified.creates
+      .map(
+        ({ collection, rkey, cid }) =>
+          `at://${did}/${collection}/${rkey} ${cid}`,
+      )
+      .sort(),
+    inventory.records.map(({ uri, cid }) => `${uri} ${cid}`).sort(),
+  );
+  const car = await readCarWithRoot(content);
+  const commit = ensureV3Commit(
+    await new MemoryBlockstore(car.blocks).readObj(
+      car.root,
+      def.versionedCommit,
+    ),
+  );
+  assert.equal(commit.did, did);
+  assert.ok(await verifyCommitSig(commit, signingKey));
+  return String(car.root);
+}
+
+export async function checkPausedImport(
+  origin,
+  did,
+  inventory,
+  token,
+  initialCommit,
+  sourceKey,
+) {
+  assert.equal(await repoStatus(origin, did), "deactivated");
+  const missing = responseBody(
+    await call(origin, "com.atproto.repo.listMissingBlobs", {
+      token,
+      params: { limit: 100 },
+    }),
+  );
+  const status = responseBody(
+    await call(origin, "com.atproto.server.checkAccountStatus", { token }),
+  );
+  assertPausedInventory({ status, missing, inventory, initialCommit });
+  // The pinned stock import retains the signed source commit. Authenticated
+  // self reads can export both the CAR and the blob while paused.
+  assert.equal(
+    await verifiedRepo(origin, did, inventory, sourceKey, token),
+    initialCommit,
+  );
+  for (const { cid, bytes } of inventory.blobs) {
+    const blob = await call(origin, "com.atproto.sync.getBlob", {
+      token,
+      params: { did, cid },
+    });
+    assert.equal(blob.status, 200);
+    assert.deepEqual(blob.content, bytes);
+  }
+}
+
+export function assertPausedInventory({
+  status,
+  missing,
+  inventory,
+  initialCommit,
+}) {
+  assert.ok(status.activated === false && status.repoCommit === initialCommit);
+  assert.equal(status.indexedRecords, inventory.records.length);
+  assert.equal(status.expectedBlobs, inventory.blobs.length);
+  assert.equal(status.importedBlobs, inventory.blobs.length);
+  assert.deepEqual(missing, { blobs: [] });
+}
+
+export function isAuthRefusal(status, name) {
+  return (
+    [400, 401, 403].includes(status) &&
+    [
+      "AccountDeactivated",
+      "AccountUnavailable",
+      "AuthRequired",
+      "AuthenticationRequired",
+      "ExpiredToken",
+      "Forbidden",
+      "InvalidToken",
+    ].includes(name)
+  );
+}
+
+// Expected outcomes consume the request sequence, not just the set of completed
+// responses. A nonce challenge has no write effect and only qualifies with an
+// observed terminal response at the same method and endpoint.
+export function matchDepartureAttempts(attempts, expected) {
+  let index = 0;
+  const nonceSignal = ({ error, wwwAuthenticate }) =>
+    error === "use_dpop_nonce" ||
+    /\buse_dpop_nonce\b/i.test(wwwAuthenticate ?? "");
+  const dpopNonceHeader = /^DPoP\s+[^\r\n]*\berror="use_dpop_nonce"(?:,|\s*$)/i;
+  const terminal = expected.map(({ origin, pathname, method, outcome }) => {
+    const take = () => {
+      const attempt = attempts[index++];
+      assert.ok(
+        attempt &&
+          attempt.origin === origin &&
+          attempt.pathname === pathname &&
+          attempt.method === method,
+      );
+      assert.ok(Number.isInteger(attempt.result?.status));
+      return attempt;
+    };
+    let attempt = take();
+    if (nonceSignal(attempt.result)) {
+      const { status, nonce, error, wwwAuthenticate } = attempt.result;
+      assert.ok(
+        [400, 401].includes(status) &&
+          nonce &&
+          (error === "use_dpop_nonce" ||
+            dpopNonceHeader.test(wwwAuthenticate ?? "")),
+      );
+      attempt = take();
+      assert.ok(!nonceSignal(attempt.result));
+    }
+    const { status, error, nonce, wwwAuthenticate } = attempt.result;
+    if (outcome === "auth-refusal") {
+      const deactivationScopeRefusal =
+        method === "POST" &&
+        pathname === "/xrpc/com.atproto.server.deactivateAccount" &&
+        status === 403 &&
+        error === "ScopeMissingError";
+      assert.ok(deactivationScopeRefusal || isAuthRefusal(status, error));
+      // A bare nonce and a generic 401 cannot distinguish a terminal refusal
+      // from a challenge whose WWW-Authenticate header was not observed.
+      if (status === 401 && error === "InvalidToken" && nonce)
+        assert.match(
+          wwwAuthenticate ?? "",
+          /^DPoP\s+[^\r\n]*\berror="invalid_token"(?:,|\s*$)/i,
+        );
+    } else assert.equal(status, outcome);
+    return attempt;
+  });
+  assert.equal(index, attempts.length);
+  return terminal;
+}
+
+export function sessionObservation(response, identity, needsCredentials) {
+  if (response.status !== 200) {
+    assert.ok(isAuthRefusal(response.status, errorName(response)));
+    return { state: "denied" };
+  }
+  const session = responseBody(response);
+  assert.equal(session.did, identity.did);
+  assert.equal(session.email, identity.email);
+  assert.equal(session.active, false);
+  assert.ok([undefined, "deactivated"].includes(session.status));
+  if (needsCredentials) {
+    assert.equal(typeof session.accessJwt, "string");
+    assert.equal(typeof session.refreshJwt, "string");
+    assert.ok(session.accessJwt && session.refreshJwt);
+  }
+  return {
+    state: "inactive",
+    ...(needsCredentials ? { access: session.accessJwt } : {}),
+  };
+}
+
+export async function observePartial({
+  read,
+  initial,
+  source,
+  destination,
+  did,
+}) {
+  const [head, document, sourceStatus, destinationStatus] =
+    await Promise.allSettled([
+      (async () => {
+        const op = await read("/log/last");
+        if (String(await cidForCbor(op)) === initial?.cid) return "unchanged";
+        if (!initial) return "baseline-unavailable";
+        if (op.prev !== initial.cid) return "diverged";
+        await plc.assureValidSig(initial.operation.rotationKeys, op);
+        return "signed-successor";
+      })(),
+      (async () => {
+        const doc = await read();
+        if (doc.id !== did) return "unresolved";
+        const services = doc.service.filter(
+          ({ id, type }) =>
+            ["#atproto_pds", `${did}#atproto_pds`].includes(id) &&
+            type === "AtprotoPersonalDataServer",
+        );
+        if (services.length !== 1) return "unresolved";
+        const origin = httpsOrigin(services[0].serviceEndpoint);
+        return origin === source
+          ? "source"
+          : origin === destination
+            ? "destination"
+            : "unresolved";
+      })(),
+      source
+        ? repoStatus(source, did)
+        : Promise.reject(new Error("Source unknown")),
+      repoStatus(destination, did),
+    ]);
+  return [head, document, sourceStatus, destinationStatus].map((item) =>
+    item.status === "fulfilled" ? item.value : "unavailable",
+  );
+}
