@@ -363,7 +363,8 @@ async function createDestination() {
   expect(plain.status).toBeGreaterThanOrEqual(400);
 }
 
-// Observed on the pinned stock destination (@atproto/pds 0.5.36). Each refusal
+// Asserted against the pinned stock destination (the recorded @atproto/pds
+// release, tests/atmosphere/pds-release.json). Each refusal
 // must leave the paused destination's status and its own export byte-identical.
 // The two 500s are not an integrity-specific status: while importRepo reads the
 // body, @atproto/repo's verifyIncomingCarBlocks throws a plain Error ("Not a
