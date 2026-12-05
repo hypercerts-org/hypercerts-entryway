@@ -10,24 +10,25 @@ root = Path(__file__).resolve().parents[1]
 # Every source type that node --test or a suite helper executes.
 test_sources = (".mjs", ".js", ".cjs", ".ts", ".mts", ".cts")
 titles = set()
+test_files = set()
 for directory in (root / "tests", root / "src"):
     for current, directories, files in os.walk(directory):
         directories[:] = [name for name in directories if name not in {".runtime", "artifacts", "node_modules"}]
         for name in files:
             if name.endswith(test_sources):
                 path = Path(current) / name
+                test_files.add(path.relative_to(root).as_posix())
                 titles.update(match[1] for match in re.findall(r'\b(?:test|it|describe)\(\s*(["\'])([^\n]*?)\1', path.read_text()))
 # A failure that matches no declared title is identified by an existing
-# repository test file only, taken from the line or the preceding "test at" line.
+# repository test source collected by the title walk above, taken from the line or the preceding "test at" line.
 file_reference = re.compile(r"(?:^|[\s(])((?:tests|src)/[\w.@+/-]+?)(?::[0-9]+:[0-9]+)?(?=$|[\s):])")
 test_location = re.compile(r"^test at (?:file://)?(.+)$")
 
 
 def repository_file(text):
     for match in file_reference.finditer(text):
-        candidate = (root / match[1]).resolve()
-        if candidate.is_file() and (candidate.is_relative_to(root / "tests") or candidate.is_relative_to(root / "src")):
-            return candidate.relative_to(root).as_posix()
+        if match[1] in test_files:
+            return match[1]
     return None
 
 
