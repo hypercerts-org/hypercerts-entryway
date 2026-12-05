@@ -70,7 +70,10 @@ test("the committed record parses against a compose file naming it", () => {
       "utf8",
     ),
   );
-  assertRecordMatchesCompose(committed, compose(committed.image));
+  assert.equal(typeof committed.image, "string");
+  assert.doesNotThrow(() =>
+    assertRecordMatchesCompose(committed, compose(committed.image)),
+  );
 });
 
 test("the image package.json must pin the recorded library version", () => {
