@@ -549,9 +549,20 @@ export function controlDirectoryLeg(records, production, runtime) {
 // resolved anything would pass the refusal legs vacuously. The wrong origin
 // is not a runtime origin, so the recorder classes these requests foreign;
 // the caller keeps them out of `zeroMoveLeg` and this leg accounts for them.
-export function controlAttemptLeg(records, wrongOrigin, attemptPathname) {
+// Because it is the only accounting those requests get, it admits nothing
+// else: every request at the wrong origin must be a read of the attempt path
+// or of one of `earlierPathnames` (the attempts of earlier stages, which the
+// recorder's snapshot still holds).
+export function controlAttemptLeg(
+  records,
+  wrongOrigin,
+  attemptPathname,
+  earlierPathnames = [],
+) {
   assert.equal(new URL(wrongOrigin).origin, wrongOrigin);
   assert.ok(attemptPathname.startsWith("/"));
+  for (const earlier of earlierPathnames) assert.ok(earlier.startsWith("/"));
+  const expectedPathnames = new Set([attemptPathname, ...earlierPathnames]);
   const atWrongOrigin = records.filter(({ origin }) => origin === wrongOrigin);
   return runLeg({}, (reach) => {
     reach("await-control-attempt-at-wrong-origin");
@@ -566,6 +577,11 @@ export function controlAttemptLeg(records, wrongOrigin, attemptPathname) {
     assert.ok(
       atWrongOrigin.every(({ method }) => method === "GET"),
       "nothing but reads reached the wrong origin",
+    );
+    reach("await-control-wrong-origin-expected-only");
+    assert.ok(
+      atWrongOrigin.every(({ pathname }) => expectedPathnames.has(pathname)),
+      "nothing but the expected attempts reached the wrong origin",
     );
   });
 }

@@ -370,6 +370,10 @@ test("the control sign-in drivers fill, press only the sign-in submit, and check
   assertNeverPressed(page);
 });
 
+test("the refused-sign-in wait is on an enabled submit, so a still-busy attempt blocks it", () => {
+  assert.match(ui.signIn.submit.selector, /:enabled$/);
+});
+
 test("a sign-in that left the fork is not a refused sign-in", async () => {
   for (const url of [
     `${issuer}/oauth/authorize`,

@@ -17,6 +17,7 @@ import {
   controlWrongOrigin,
   forkOrigin,
 } from "../support/outgoing-moover-gate.mjs";
+import { forkSurface } from "../support/outgoing-moover-fork-surface.mjs";
 import {
   awaitSignInRefused,
   openForkSignIn,
@@ -252,16 +253,21 @@ test("pinned fork control refuses a wrong resolver and directory without falling
     });
 
     await runStage(ledger, "control-directory-refused", async (step) => {
+      // The path the fork's DID resolver requests: the reviewed surface's own
+      // encoded form.
+      const didPath = forkSurface.plcDocumentPath.pathOf(identity.did);
       step("await-did-attempt");
       await submitSignInIdentifier(page, { identifier: identity.did, step });
       step("await-wrong-origin-attempt-seen");
-      await attemptSeen(traffic, page, `/${identity.did}`);
+      await attemptSeen(traffic, page, didPath);
       step("await-did-attempt-refused");
       await awaitSignInRefused(page, { step });
       step("await-traffic-snapshot");
       const records = await traffic.snapshot();
       judge(ledger, step, [
-        controlAttemptLeg(records, controlWrongOrigin, `/${identity.did}`),
+        controlAttemptLeg(records, controlWrongOrigin, didPath, [
+          resolveHandlePath,
+        ]),
         controlResolverLeg(records, production, runtime),
         controlDirectoryLeg(records, production, runtime),
         zeroMoveLeg(withoutWrongOrigin(records)),
@@ -269,6 +275,21 @@ test("pinned fork control refuses a wrong resolver and directory without falling
     });
 
     await runStage(ledger, "canonical-head-unchanged", async (step) => {
+      // A fallback that came after the directory stage's snapshot is still in
+      // the recorder, so the control legs run once more over everything.
+      step("await-traffic-snapshot");
+      const records = await traffic.snapshot();
+      judge(ledger, step, [
+        controlAttemptLeg(
+          records,
+          controlWrongOrigin,
+          forkSurface.plcDocumentPath.pathOf(identity.did),
+          [resolveHandlePath],
+        ),
+        controlResolverLeg(records, production, runtime),
+        controlDirectoryLeg(records, production, runtime),
+        zeroMoveLeg(withoutWrongOrigin(records)),
+      ]);
       step("await-managed-repo-status");
       const managedStatus = await repoStatus(managedOrigin, identity.did);
       step("await-move-target-repo-status");

@@ -1279,8 +1279,9 @@ test("the control config dispatches exactly the control spec with the bounded ti
   assert.match(config, /workers: 1/);
   assert.match(config, /retries: 0/);
   // Neither config can match the other's spec.
-  assert.ok(
-    !"outgoing-moover-preflight.spec.mjs".includes("outgoing-moover-control"),
+  assert.match(
+    read("tests/outgoing-moover-preflight.playwright.config.mjs"),
+    /testMatch: "outgoing-moover-preflight\.spec\.mjs"/,
   );
 });
 
@@ -1339,4 +1340,13 @@ test("the control spec's wrong origin is the gate's, and no production origin is
   assert.ok(origins.includes("https://plc.directory"));
   for (const origin of origins)
     assert.ok(!Object.values(expectedRoutes).includes(origin), origin);
+});
+
+test("the control spec takes the DID attempt path from the reviewed surface", () => {
+  assert.match(
+    controlSpecSource,
+    /const didPath = forkSurface\.plcDocumentPath\.pathOf\(identity\.did\);/,
+  );
+  // A literal `/${...did}` would miss the percent-encoded path the fork requests.
+  assert.ok(!/`\/\$\{[^}]*did\}`/.test(controlSpecSource));
 });

@@ -2331,6 +2331,32 @@ test("control attempt leg: a write to the wrong origin fails even beside the exp
   assert.equal(leg.step, "await-control-wrong-origin-reads-only");
 });
 
+test("control attempt leg: an unexpected read at the wrong origin fails beside the expected ones", () => {
+  const records = [
+    wrongRecord("GET", resolveHandlePath),
+    wrongRecord("GET", "/api/v1/messages"),
+  ];
+  const leg = controlAttemptLeg(records, wrongOrigin, resolveHandlePath);
+  assert.equal(leg.ok, false);
+  assert.equal(leg.step, "await-control-wrong-origin-expected-only");
+  const didPath = "/did%3Aplc%3Aabc";
+  const later = controlAttemptLeg(
+    [wrongRecord("GET", resolveHandlePath), wrongRecord("GET", didPath)],
+    wrongOrigin,
+    didPath,
+    [resolveHandlePath],
+  );
+  assert.equal(later.ok, true);
+  assert.equal(
+    controlAttemptLeg(
+      [wrongRecord("GET", resolveHandlePath), wrongRecord("GET", didPath)],
+      wrongOrigin,
+      didPath,
+    ).ok,
+    false,
+  );
+});
+
 test("control attempt leg: a POST is not the attempt even at the expected path", () => {
   const leg = controlAttemptLeg(
     [wrongRecord("POST", resolveHandlePath)],
