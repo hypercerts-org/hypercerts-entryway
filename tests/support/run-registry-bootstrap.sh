@@ -48,7 +48,9 @@ main_keyring_digest=$(main_keyring_hash)
 compose exec -T entryway-postgres createdb -U authority_owner "$REGISTRY_BOOTSTRAP_DATABASE"
 compose run --rm --no-deps --entrypoint node -e "REGISTRY_TEST_GATEWAY_IP=$gateway" configure tests/support/prepare-registry-bootstrap.mjs
 compose up -d --no-deps --wait bootstrap-a bootstrap-b pds1 pds2
-compose exec -T pds1 node tests/support/check-pds-config.mjs
+# The stock PDS runs the AiaB image, which carries none of Entryway's files, so the
+# check runs in the configure container against the pds1 config volume.
+compose run --rm --no-deps --entrypoint node -e SERVICE_CONFIG_PATH=/pds1-config/outbound-pds1.json -e PDS_ID=pds1 configure tests/support/check-pds-config.mjs
 compose up -d --no-deps bootstrap-router
 compose up -d --no-deps --wait entryway-ingress
 compose run --rm --no-deps test node tests/atmosphere/pds-health-network.mjs

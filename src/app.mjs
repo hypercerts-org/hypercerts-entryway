@@ -1,5 +1,6 @@
 import { createActiveDidTransferStore } from "./database/drizzle/active-did-transfer.js";
 import { HttpError } from "./http/http-error.mjs";
+import { mountChangePasswordRoute } from "./features/account-settings/change-password-route.js";
 import { mountOperationRecoveryRoutes } from "./features/account-settings/operation-recovery-routes.js";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import express from "express";
@@ -85,6 +86,7 @@ export async function createApp({
       next(error);
     }
   });
+  mountChangePasswordRoute({ app });
   app.get("/.well-known/did.json", (_req, res) =>
     res.json({
       "@context": ["https://www.w3.org/ns/did/v1"],

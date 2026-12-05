@@ -15,7 +15,7 @@ the host. Native check commands appear in the development section below.
 
 `tests/atmosphere/` owns installation scripts, stack templates, examples and
 provenance. It prepares a disposable Atmosphere in a Box checkout pinned to
-`26cf1f60f81b491b065dfc830efd27aba8b89a54`, following the sibling ePDS harness
+`79ece7b6a381195cc9d9db51befae1d98f497531`, following the sibling ePDS harness
 pattern. The reference manifest is `tests/sandbox.json`. The runtime is generated;
 it is not vendored upstream source and must remain untracked. Consumer stack
 installation and application runtime are separate phases.
@@ -39,6 +39,8 @@ Every sandbox bootstraps and enrolls a registry before any journey.
 `./tests/local.sh up` ends with `registry-enroll`: it stages, checks, attests and
 associates both sandbox PDSs through `scripts/pds-registry.mjs`, activates the
 registry and enables both hosts before returning. Start no journey before it.
+`up` also records the PLC container's resolved image (AiaB runs it unpinned) as a
+`sandbox-plc-image` receipt line and `sandbox-plc-image.txt` under the artifacts directory.
 Every live CI job (`integration`, `registry`, `incoming`, `database (<domain>)` and
 `profiles (<profile>)`) and every local run uses it; there is no selector. The
 lifecycle test (`npm run test:ci-lifecycle`) pins the order: `prepare` before `up`,
@@ -79,9 +81,9 @@ and requires no host dependency install:
 | `./tests/local.sh registry-rotation`           | Outbound, inbound and keyring rotation of an associated host. Last step of CI job `registry`; see [registry gates](#registry-gates)                                                                                                       |
 | `./tests/local.sh registry-placement-two-node` | Concurrent placement and a drain race on the two-node PostgreSQL profile; run `fresh-group registry-placement-two-node`. Local acceptance, not a CI gate; see [registry gates](#registry-gates)                                           |
 | `./tests/local.sh incoming-mode-change`        | A real mode change of `pds1` in both directions with a staged migration claimed under the staged mode, across an Entryway restart, on the pinned capability build. Local acceptance, not a CI gate; see [registry gates](#registry-gates) |
-| `./tests/local.sh cross-entry-incoming-first` | Pending incoming arrival followed by managed console refusal on the other node; run as `fresh-group cross-entry-incoming-first`. One-off evidence, not a CI gate; see below                                |
-| `./tests/local.sh cross-entry-managed-first`  | Held managed migration followed by incoming refusal on the other node; run as `fresh-group cross-entry-managed-first`. One-off evidence, not a CI gate; see below                                             |
-| `./tests/local.sh transfer-history`           | Fresh stock-PDS managed moves A→B→C (empty and populated) and A→B→A (populated retained-host return), then restart and read back the results; see below.                                                        |
+| `./tests/local.sh cross-entry-incoming-first`  | Pending incoming arrival followed by managed console refusal on the other node; run as `fresh-group cross-entry-incoming-first`. One-off evidence, not a CI gate; see below                                                               |
+| `./tests/local.sh cross-entry-managed-first`   | Held managed migration followed by incoming refusal on the other node; run as `fresh-group cross-entry-managed-first`. One-off evidence, not a CI gate; see below                                                                         |
+| `./tests/local.sh transfer-history`            | Fresh stock-PDS managed moves A→B→C (empty and populated) and A→B→A (populated retained-host return), then restart and read back the results; see below.                                                                                  |
 | `./tests/local.sh account-lifecycle-two-node`  | Cross-node grant revocation and access-token expiry on PostgreSQL; run `fresh-group account-lifecycle-two-node`. One-off evidence, not a CI gate; see below                                                                               |
 | `./tests/local.sh incoming-goat-journey`       | Second incoming client after up: the public goat CLI, patched to the Entryway incoming contract, migrates a fresh stock source account; see below                                                                                         |
 | `./tests/local.sh incoming-moover-journey`     | Third incoming client after up: a fork of the PDS MOOver web UI carrying the unmerged Entryway mode, driven in Chromium through the sandbox CORS ingress, migrates a fresh stock source account; see below                                |
@@ -749,6 +751,60 @@ Default fresh-run reports go to `tests/artifacts/<run>/<group>`, with each group
 console output in `tests/artifacts/<run>/<group>.log`. Inspect the reported
 runtime path before resuming or cleaning up retained failed state. Never include
 sandbox state, generated credentials or private CA material in reports.
+
+### Bumping the reference PDS
+
+Every sandbox PDS runs the image the pinned AiaB revision ships, except the
+staged `incoming-late-cutover` profile, which still builds its own PDS (0.5.64
+with the atproto #5831 port) until TECH-993. `pds1` and `pds2` run that image
+itself; `tests/support/start-pds.mjs` is mounted at
+`/app/services/pds/start-pds.mjs`, so it imports the image's own
+`@atproto/pds` from `/app/node_modules`, not Entryway's. They run as user
+`0:0`: the image declares no `USER`, and the sandbox configurator writes the
+mode-0600 service configuration as root (the same reasoning as
+`tests/atmosphere/stacks/late-cutover-pds.yaml`). A developer bumps it when a new AiaB release exists; no scheduled job does this.
+
+Live preparation fails closed on drift (`tests/atmosphere/pds-release.mjs`):
+
+- `tests/atmosphere/prepare.sh` requires the record's image to equal the image
+  in the pinned checkout's `compose/pds.yaml`.
+- `./tests/local.sh prepare` requires the pulled image's `/app/package.json` to
+  pin the record's `@atproto/pds` version.
+- `./tests/local.sh up` requires every PDS container (`pds1`, `pds2`, `pds3`,
+  and `pds-history-c` when present) to run the recorded image, and the
+  `@atproto/pds` version read from each container's `/app/package.json` to be
+  identical and equal to the record. `/xrpc/_health` is not compared: the image
+  reports its wrapper's distribution string (`0.4.x`), not the library version.
+  In the late-cutover profile `pds1` is the staged build and is excluded.
+
+The native tests cover only the pure parts (parsing, comparison, version
+normalisation) in `tests/contracts/pds-release-drift.test.mjs`; the checks
+above need Docker and the pinned checkout and run only in live preparation.
+
+Checklist:
+
+1. Set `tests/atmosphere/PIN` to the release commit and update the revision and
+   version in `tests/atmosphere/PROVENANCE.md`, this guide and the stub SHA in
+   `tests/support/incoming-isolation.test.mjs`.
+2. Update `tests/atmosphere/pds-release.json` from that revision's
+   `compose/pds.yaml` image (exact reference and digest), the `@atproto/pds`
+   version in `/app/package.json` of the image and its `ENV` facts. Live preparation
+   compares the record with the pinned revision's `compose/pds.yaml` and the
+   image; the native test checks the record only against the files committed
+   here.
+3. Set `@atproto/pds` in `package.json` to the recorded version
+   (`tests/contracts/pds-release.test.mjs` checks it).
+   The root also pins `@atproto/jwk-jose` to the version the issuer was resolved
+   with, so the PDS's newer copy stays inside the PDS subtree; re-check or
+   remove that pin when the issuer is upgraded
+   (`tests/contracts/dependency-graph.test.mjs` checks the graph).
+4. Re-apply the [atproto #5831](https://github.com/bluesky-social/atproto/pull/5831)
+   port for the staged profile on the new PDS version.
+5. Re-derive facts that depend on the PDS version (environment defaults,
+   helper names, KEM key behaviour).
+6. From 0.6.2 on, check the PDS `dns.Resolver` handling before relying on it.
+7. Run every live group (`journeys`, `migration`, `incoming`, `registry`,
+   `faults`) and the staged profile.
 
 ## What the migration fixture proves and does not prove
 

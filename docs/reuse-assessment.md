@@ -76,8 +76,10 @@ moderation, credential lifetime and production qualification.
 
 ## Incoming public mechanism provenance
 
-For maintainers evaluating incoming migration, the reference PDS 0.5.36
-implementation exposes unauthenticated DID-keyed repository-key reservation and
+For maintainers evaluating incoming migration, the reference PDS 0.6.0
+implementation exposes DID-keyed repository-key reservation (unauthenticated by
+default; a service-auth bearer is verified when sent, and a call without one is
+refused only when `PDS_ENTRYWAY_REQUIRE_SERVICE_AUTH` is set) and
 forwards activation to Entryway when configured. Its repository export captures a
 root before paging blocks; import applies a verified diff, and missing-blob
 pagination operates on a mutable set. These implementation observations do not
@@ -214,7 +216,7 @@ admin password. It does not test a PDS-to-Entryway credential. Rust's
 separate. It does not itself enforce our
 [configuration-before-association gate](architecture.md#operator-onboarding).
 
-In the pinned stock `@atproto/pds` 0.5.36 package, `dist/context.js` constructs
+In the pinned stock `@atproto/pds` 0.6.0 package, `dist/context.js` constructs
 `entrywayAdminClient` for `PDS_ENTRYWAY_URL` with Basic `admin` authentication
 from `PDS_ENTRYWAY_ADMIN_TOKEN` (falling back to the PDS admin password), but
 no shipped runtime handler calls that client. The stock `getAccountInfos` reads
@@ -280,7 +282,7 @@ tooling from its verification snapshot. The spike parent was
 that commit alone is not the complete imported snapshot. The later operational
 snapshot supplied test tooling, not a replacement for the newer hosted-handle
 pre-publication guard. That guard and its account, PDS and service-auth regressions
-were retained. Reference PDS remains pinned to `0.5.36` without an upstream patch.
+were retained. Reference PDS remains pinned to `0.6.0` without an upstream patch.
 
 The current source map preserves original/imported locations alongside current
 feature owners. Operational probes have consumer-owned guards, locks and cleanup;

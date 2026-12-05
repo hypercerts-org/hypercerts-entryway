@@ -94,6 +94,58 @@ require_state() {
   test -f state/manifest.json && test -f compose.yaml || { echo 'Run ./tests/local.sh prepare first' >&2; exit 2; }
   guard_project
 }
+# Reference PDS drift checks (layers 2 and 3); the pure rules live in
+# tests/atmosphere/pds-release.mjs. Late cutover replaces pds1 with the staged build.
+pds_release_record="$root/tests/atmosphere/pds-release.json"
+pds_release() { node "$root/tests/atmosphere/pds-release.mjs" "$1" "$pds_release_record" "${@:2}"; }
+pds_release_hosts() {
+  local hosts=(pds1 pds2 pds3)
+  [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 ]] && hosts=(pds2 pds3)
+  [[ "${ENTRYWAY_TRANSFER_HISTORY:-0}" == 1 ]] && hosts+=(pds-history-c)
+  printf '%s\n' "${hosts[@]}"
+}
+# The image the sandbox pulls anyway must carry the recorded @atproto/pds.
+verify_pds_release_image() {
+  local image scratch container copied result
+  image=$(node -p 'require(process.argv[1]).image' "$pds_release_record") || return 1
+  docker --context "$DOCKER_CONTEXT" image inspect "$image" > /dev/null 2>&1 || docker --context "$DOCKER_CONTEXT" pull --quiet "$image" > /dev/null || return 1
+  scratch=$(mktemp -d) || return 1
+  container=$(docker --context "$DOCKER_CONTEXT" create "$image" true) || { rm -rf "$scratch"; return 1; }
+  copied=0
+  docker --context "$DOCKER_CONTEXT" cp "$container:/app/package.json" "$scratch/package.json" > /dev/null || copied=1
+  docker --context "$DOCKER_CONTEXT" rm "$container" > /dev/null || copied=1
+  result=1
+  [[ $copied == 0 ]] && { pds_release image-version "$scratch/package.json" && result=0; }
+  rm -rf "$scratch"
+  return $result
+}
+# Every PDS container resolves to the recorded image and reports one library version.
+verify_pds_release_running() {
+  local image image_id host scratch result=0 pairs=()
+  image=$(node -p 'require(process.argv[1]).image' "$pds_release_record") || return 1
+  image_id=$(docker --context "$DOCKER_CONTEXT" image inspect "$image" --format '{{.Id}}') || return 1
+  scratch=$(mktemp -d) || return 1
+  while IFS= read -r host; do
+    pds_release container "$host" "$(docker --context "$DOCKER_CONTEXT" inspect "${project}-${host}-1" --format '{{.Image}}')" "$image_id" || result=1
+    # _health.version is the image wrapper's distribution string, so read the library from each container.
+    docker --context "$DOCKER_CONTEXT" cp "${project}-${host}-1:/app/package.json" "$scratch/$host.json" > /dev/null || result=1
+    pairs+=("$host=$scratch/$host.json")
+  done < <(pds_release_hosts)
+  [[ $result == 0 ]] && { pds_release same-version "${pairs[@]}" || result=1; }
+  rm -rf "$scratch"
+  return $result
+}
+# AiaB runs the PLC image unpinned (:latest), so record what the running container resolved to.
+record_sandbox_plc_image() {
+  local container image_id repo_digest line
+  container="${project}-plc-1"
+  image_id=$(docker --context "$DOCKER_CONTEXT" inspect "$container" --format '{{.Image}}') || return 1
+  [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Unexpected PLC image ID for $container" >&2; return 1; }
+  repo_digest=$(docker --context "$DOCKER_CONTEXT" image inspect "$image_id" --format '{{join .RepoDigests ","}}') || return 1
+  line="sandbox-plc-image project=$project container=$container image-id=$image_id repo-digests=${repo_digest:-none}"
+  mkdir -p "$artifacts"
+  printf '%s\n' "$line" | tee "$artifacts/sandbox-plc-image.txt"
+}
 prepare_incoming_access() {
   local routes temporary
   routes=$(node --input-type=module - "$root/tests/sandbox.json" "$root/tests/atmosphere/stacks/hypercerts-entryway.definition.json" "$root/tests/atmosphere/stacks/entryway-fixtures.definition.json" <<'JS'
@@ -217,10 +269,12 @@ case "$command" in
       [[ "$expected" == "$actual" ]] || { echo "Image source mismatch: $path" >&2; exit 1; }
       printf 'source-image-sha256 path=%s sha256=%s image=%s\n' "$path" "$actual" "$browser_image"
     done
-    for host in entryway pds1 pds2 pds-history-c; do
-      path=tests/support/configure.mjs
+    # Entryway runs the repository image; the managed PDSes run the AiaB image and carry
+    # only the mounted launcher, so each is checked against the file it actually has.
+    for pair in entryway:tests/support/configure.mjs:/app/tests/support/configure.mjs pds1:tests/support/start-pds.mjs:/app/services/pds/start-pds.mjs pds2:tests/support/start-pds.mjs:/app/services/pds/start-pds.mjs pds-history-c:tests/support/start-pds.mjs:/app/services/pds/start-pds.mjs; do
+      IFS=: read -r host path container_path <<< "$pair"
       expected=$(sha256sum "$root/$path" | cut -d' ' -f1)
-      actual=$(docker --context "$DOCKER_CONTEXT" exec "${project}-${host}-1" sha256sum "/app/$path" | cut -d' ' -f1)
+      actual=$(docker --context "$DOCKER_CONTEXT" exec "${project}-${host}-1" sha256sum "$container_path" | cut -d' ' -f1)
       [[ "$expected" == "$actual" ]] || { echo "Container source mismatch: $host $path" >&2; exit 1; }
       printf 'source-container-sha256 host=%s path=%s sha256=%s\n' "$host" "$path" "$actual"
     done
@@ -263,7 +317,17 @@ for (const shape of ['empty', 'populated', 'retained-host-return']) {
     const head = audit.at(-1);
     assert.deepEqual(outbound.retainedSource, { activated: false, repoCommit: originalRepo.repoCommit });
     assert.equal(outbound.sourceSigningKey, originalRepo.signingKey);
+    const returnKemKey = head.operation.verificationMethods.atproto_kem;
+    assert.match(returnKemKey, /^did:key:/);
+    // D3: the return names the destination's (host A's) own key, never host
+    // B's. audit.at(-2) is B's head before the return; B reserved a key for the
+    // outbound move, so the inequality is not vacuous. A's genesis names no
+    // #atproto_kem until Entryway publishes managed KEM keys (TECH-995).
+    const sourceKemKey = audit.at(-2).operation.verificationMethods.atproto_kem;
+    assert.match(sourceKemKey, /^did:key:/);
+    assert.notEqual(returnKemKey, sourceKemKey);
     assert.deepEqual(returned.returnIntent, {
+      kemKey: returnKemKey,
       priorOperationId: outbound.id,
       targetPdsId: outbound.sourcePdsId,
       targetPdsUrl: outbound.sourcePdsUrl,
@@ -558,6 +622,7 @@ JS
       deno task sandbox create --manifest "$root/tests/sandbox.json" --project "$project" --subnet auto
       deno task sandbox check
     fi
+    verify_pds_release_image
     ;;
   up)
     if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
@@ -570,6 +635,8 @@ JS
     fi
     deno task sandbox up --build
     compose up -d --wait --no-deps pds3
+    verify_pds_release_running
+    record_sandbox_plc_image
     compose build "${test_images[@]}"
     deno task sandbox access --json > "$sandbox/access.json"
     node "$root/tests/atmosphere/validate-access.mjs" "$sandbox/access.json" "$project"

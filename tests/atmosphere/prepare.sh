@@ -10,4 +10,6 @@ if ! test -d "$sandbox/.git"; then
 fi
 actual=$(git -C "$sandbox" rev-parse HEAD)
 test "$actual" = "$pin" || { echo 'Pinned AiaB revision mismatch; use a separate clean runtime directory.' >&2; exit 2; }
+# Layer 2 drift check: an AiaB bump without a release-record bump stops here.
+node "$here/pds-release.mjs" record-vs-pin "$here/pds-release.json" "$sandbox/compose/pds.yaml"
 python3 "$here/install.py" "$root" "$sandbox"
