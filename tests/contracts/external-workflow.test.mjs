@@ -1,4 +1,4 @@
-import { Secp256k1Keypair } from "@atproto/crypto";
+import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
 import { seedRegistry } from "../support/registry-fixture.mjs";
@@ -13,6 +13,8 @@ import {
 } from "../support/database-fixture.mjs";
 import assert from "node:assert/strict";
 const didKey = (char) => "did:key:zQ3sh" + char.repeat(44);
+// A reserveKemKey reply must parse as a real key, so the fake answers one.
+const reservedKem = (await P256Keypair.create()).did();
 const cid = (char) => "bafyreih" + char.repeat(52);
 const heads = {
   initial: cid("a"),
@@ -1335,15 +1337,15 @@ const destinationAnswering = (t, kemReply) => {
 test("an external import names the destination's reserved KEM key in the move and journals it", async (t) => {
   const f = await fixture({ concreteKey: true });
   t.after(() => f.sqlite.close());
-  destinationAnswering(t, { body: { kemKey: didKey("e") } });
+  destinationAnswering(t, { body: { kemKey: reservedKem } });
   const started = await f.make().start(f.input);
   assert.equal((await f.make().resume(started.id, f.actor)).phase, "complete");
   assert.deepEqual(f.moveTargets, [
-    { repositoryKey: didKey("c"), kemKey: didKey("e") },
+    { repositoryKey: didKey("c"), kemKey: reservedKem },
   ]);
   assert.equal(
     (await f.workflows.getById(started.id)).targetKemKey,
-    didKey("e"),
+    reservedKem,
   );
   const attempts = await query(
     f.sqlite,
@@ -1421,6 +1423,8 @@ for (const [name, reply] of [
   ["a body with no key", { body: {} }],
   ["a null key", { body: { kemKey: null } }],
   ["a malformed key", { body: { kemKey: "not-a-key" } }],
+  // Matches the did:key shape but is not a key signing can parse.
+  ["an unparseable did:key", { body: { kemKey: didKey("e") } }],
 ])
   test(`an external import fails closed on ${name} from reserveKemKey and signs and creates nothing`, async (t) => {
     const f = await fixture({ concreteKey: true });
@@ -1450,14 +1454,14 @@ for (const [name, reply] of [
 test("a journaled target KEM key cannot be changed and an invalid stored key is refused", async (t) => {
   const f = await fixture({ concreteKey: true });
   t.after(() => f.sqlite.close());
-  destinationAnswering(t, { body: { kemKey: didKey("e") } });
+  destinationAnswering(t, { body: { kemKey: reservedKem } });
   const started = await f.make().start(f.input);
   await assert.rejects(
     f.make("move-journaled").resume(started.id, f.actor),
     FixtureCheckpointPause,
   );
   const journaled = await f.workflows.getById(started.id);
-  assert.equal(journaled.targetKemKey, didKey("e"));
+  assert.equal(journaled.targetKemKey, reservedKem);
   await assert.rejects(
     f.withOwner((owner) =>
       f.workflows.transition(

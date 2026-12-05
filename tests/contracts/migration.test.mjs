@@ -1559,6 +1559,13 @@ for (const [name, reply, status, code] of [
     503,
     "SchemaConflict",
   ],
+  [
+    // Matches the did:key shape but does not parse as a supported key.
+    "an unparseable did:key",
+    { status: 200, body: { kemKey: "did:key:z1" } },
+    503,
+    "SchemaConflict",
+  ],
 ])
   test(`a managed move fails closed on ${name} from reserveKemKey and publishes nothing`, async (t) => {
     const f = await fixture(t);
