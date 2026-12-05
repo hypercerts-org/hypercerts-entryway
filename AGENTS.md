@@ -20,7 +20,7 @@ ownership and deployment lifecycle are implemented. See [database configuration]
 Code refactors require neither backward compatibility nor existing-data upgrades.
 Public account migration and existing ePDS deployment conversion remain in scope.
 Use the existing PDS Entryway hooks and XRPC contracts. Do not fork, patch, or
-replace PDS behaviour to make an Entryway test pass. Independent migration with
+replace PDS behaviour to make an Entryway test pass. The one exception is the staged test profile, which runs the recorded image plus exactly the committed #5831 port (`tests/support/pds-stage`); nothing else patches the PDS. Independent migration with
 existing tools is a release requirement, not an operator-only fallback.
 
 Read [architecture](docs/architecture.md), [custody](docs/data-custody.md),

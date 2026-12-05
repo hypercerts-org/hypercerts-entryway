@@ -58,6 +58,8 @@ jobs:
         run: npm run test:registry-transport
       - name: test:ci-lifecycle
         run: npm run test:ci-lifecycle
+      - name: test:stage-image
+        run: npm run test:stage-image
   integration:
     runs-on: ubuntu-24.04
     timeout-minutes: 120

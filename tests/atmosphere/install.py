@@ -8,7 +8,21 @@ import sys
 from textwrap import indent
 root, sandbox = map(pathlib.Path, sys.argv[1:])
 source = root / 'tests/atmosphere'
-release_image = json.loads((source / 'pds-release.json').read_text())['image']
+release = json.loads((source / 'pds-release.json').read_text())
+release_image = release['image']
+stage = json.loads((root / 'tests/support/pds-stage/stage.json').read_text())
+# Build arguments of tests/support/pds-stage/Dockerfile; the values live only in
+# pds-release.json and stage.json.
+stage_build = '\n'.join([
+    'build:',
+    '  context: ' + json.dumps(str(root / 'tests/support/pds-stage')),
+    '  args:',
+    '    BASE_IMAGE: ' + json.dumps(release_image),
+    '    ATPROTO_REVISION: ' + json.dumps(stage['atprotoRevision']),
+    '    ATPROTO_PDS_VERSION: ' + json.dumps(stage['atprotoPdsVersion']),
+    '    PORT_TREE: ' + json.dumps(stage['port']['tree']),
+    '    PATCH_SHA256: ' + json.dumps(stage['patch']['sha256']),
+])
 registry_path = sandbox / 'stacks/components.json'
 registry = json.loads(registry_path.read_text())
 for app in ['hypercerts-entryway','entryway-fixtures','entryway-oauth-web-app','entryway-browser-client']:
@@ -25,7 +39,11 @@ for app in ['hypercerts-entryway','entryway-fixtures','entryway-oauth-web-app','
             end = text.index('  pds2:\n', start)
             service = text[start:end]
             launcher = root / 'tests/support/start-pds.mjs'
-            image = indent((source / 'stacks/late-cutover-pds.yaml').read_text().rstrip(), '    ')
+            staged = (source / 'stacks/late-cutover-pds.yaml').read_text().rstrip()
+            placeholder = 'build: "@STAGED_BUILD@"'
+            if staged.count(placeholder) != 1:
+                raise SystemExit('Unexpected staged PDS image template')
+            image = indent(staged.replace(placeholder, stage_build), '    ')
             command_marker = '    command: node tests/support/start-pds.mjs'
             volumes_marker = '    volumes:\n'
             if service.count(command_marker) != 1 or service.count(volumes_marker) != 1:
@@ -36,7 +54,7 @@ for app in ['hypercerts-entryway','entryway-fixtures','entryway-oauth-web-app','
         if app == 'hypercerts-entryway' and suffix == '.yaml':
             # Managed PDSes run the image AiaB ships, with the launcher mounted so it
             # imports that image's own @atproto/pds. The staged late-cutover pds1
-            # above keeps its own image until TECH-993.
+            # above runs the staged image built on that same image.
             template = '    <<: *runtime\n    command: node tests/support/start-pds.mjs\n'
             stock = (
                 f'    image: {release_image}\n'

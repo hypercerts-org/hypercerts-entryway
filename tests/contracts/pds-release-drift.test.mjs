@@ -116,6 +116,28 @@ test("a container must resolve to the recorded image", () => {
   );
 });
 
+test("the staged pds1 must run the staged image, not the recorded one", () => {
+  const staged = `sha256:${"e".repeat(64)}`;
+  assertContainerUsesImage(record, {
+    name: "pds1",
+    containerImage: staged,
+    imageId: staged,
+    staged: true,
+  });
+  for (const containerImage of [digest, `sha256:${"c".repeat(64)}`, ""]) {
+    assert.throws(
+      () =>
+        assertContainerUsesImage(record, {
+          name: "pds1",
+          containerImage,
+          imageId: staged,
+          staged: true,
+        }),
+      /pds1 runs image .*not the staged image/,
+    );
+  }
+});
+
 test("every PDS must report the same library version", () => {
   assert.equal(
     assertSameLibraryVersion({ pds1: "0.6.0", pds2: "0.6.0", pds3: "0.6.0" }),
