@@ -111,8 +111,9 @@ verify_pds_release_image() {
   docker --context "$DOCKER_CONTEXT" image inspect "$image" > /dev/null 2>&1 || docker --context "$DOCKER_CONTEXT" pull --quiet "$image" > /dev/null || return 1
   scratch=$(mktemp -d) || return 1
   container=$(docker --context "$DOCKER_CONTEXT" create "$image" true) || { rm -rf "$scratch"; return 1; }
-  docker --context "$DOCKER_CONTEXT" cp "$container:/app/package.json" "$scratch/package.json" > /dev/null; copied=$?
-  docker --context "$DOCKER_CONTEXT" rm "$container" > /dev/null
+  copied=0
+  docker --context "$DOCKER_CONTEXT" cp "$container:/app/package.json" "$scratch/package.json" > /dev/null || copied=1
+  docker --context "$DOCKER_CONTEXT" rm "$container" > /dev/null || copied=1
   result=1
   [[ $copied == 0 ]] && { pds_release image-version "$scratch/package.json" && result=0; }
   rm -rf "$scratch"
@@ -257,10 +258,12 @@ case "$command" in
       [[ "$expected" == "$actual" ]] || { echo "Image source mismatch: $path" >&2; exit 1; }
       printf 'source-image-sha256 path=%s sha256=%s image=%s\n' "$path" "$actual" "$browser_image"
     done
-    for host in entryway pds1 pds2 pds-history-c; do
-      path=tests/support/configure.mjs
+    # Entryway runs the repository image; the managed PDSes run the AiaB image and carry
+    # only the mounted launcher, so each is checked against the file it actually has.
+    for pair in entryway:tests/support/configure.mjs:/app/tests/support/configure.mjs pds1:tests/support/start-pds.mjs:/app/services/pds/start-pds.mjs pds2:tests/support/start-pds.mjs:/app/services/pds/start-pds.mjs pds-history-c:tests/support/start-pds.mjs:/app/services/pds/start-pds.mjs; do
+      IFS=: read -r host path container_path <<< "$pair"
       expected=$(sha256sum "$root/$path" | cut -d' ' -f1)
-      actual=$(docker --context "$DOCKER_CONTEXT" exec "${project}-${host}-1" sha256sum "/app/$path" | cut -d' ' -f1)
+      actual=$(docker --context "$DOCKER_CONTEXT" exec "${project}-${host}-1" sha256sum "$container_path" | cut -d' ' -f1)
       [[ "$expected" == "$actual" ]] || { echo "Container source mismatch: $host $path" >&2; exit 1; }
       printf 'source-container-sha256 host=%s path=%s sha256=%s\n' "$host" "$path" "$actual"
     done

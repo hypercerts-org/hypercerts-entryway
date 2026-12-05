@@ -1,7 +1,8 @@
 // Layer 2 and 3 drift checks for the reference PDS image (see docs/testing.md,
 // "Bumping the reference PDS"). The functions are pure; the CLI at the bottom is
 // what tests/local.sh calls, so Docker access stays in the shell.
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 
 const DIGEST_REFERENCE = /^[^@\s]+@(sha256:[0-9a-f]{64})$/;
 const EXACT_VERSION = /^\d+\.\d+\.\d+$/;
@@ -109,7 +110,12 @@ const readRecord = (path) => JSON.parse(read(path));
 //   image-version <package.json>
 //   container <name> <container-image> <image-id>
 //   same-version <name>=<package.json> ...
-if (import.meta.url === `file://${process.argv[1]}`) {
+// The entry check compares real paths so a symlinked or percent-encoded path
+// cannot skip the checks and exit 0.
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
+) {
   const [command, recordPath, ...rest] = process.argv.slice(2);
   const record = readRecord(recordPath);
   if (command === "record-vs-pin") {
