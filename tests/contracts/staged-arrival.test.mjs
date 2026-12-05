@@ -546,12 +546,14 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
   });
 }
 
-test("a staged submit names the KEM key the destination reports and refuses the source's", async (t) => {
-  const f = await fixture(t, "modern", "distinct-handle", "", {
+test("a staged submit names the KEM key the destination reports and refuses the predecessor's own", async (t) => {
+  const f = await fixture(t, "modern", "previous-kem", "", {
     stagedIncomingMigration: true,
   });
   const destinationKem = (await P256Keypair.create()).did();
-  const sourceKem = (await P256Keypair.create()).did();
+  const sourceKem = f.predecessor.verificationMethods.atproto_kem;
+  assert.ok(sourceKem, "the predecessor document carries its own #atproto_kem");
+  assert.notEqual(sourceKem, destinationKem);
   const savedEndpoint = new URL(endpoint).origin;
   const ordinaryFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
@@ -635,7 +637,8 @@ test("a staged submit names the KEM key the destination reports and refuses the 
   const attempts = async () =>
     (await f.db.read("external_operation_attempts")).length;
   const before = await attempts();
-  // The source's key, and the source's key by omission, are refused before
+  // The predecessor document's own #atproto_kem, and a move that names no
+  // #atproto_kem although the destination reports one, are refused before
   // anything is recorded or dispatched.
   for (const named of [sourceKem, undefined]) {
     await assert.rejects(submit(named), {
