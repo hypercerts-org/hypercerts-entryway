@@ -122,6 +122,8 @@ export function createArrivalActivation({
       OperationOwnership["dispatch"]
     >[0]["authorizeAttempt"];
     checkStagedReadiness(afterCutover: boolean): Promise<void>;
+    /** The destination's own `#atproto_kem` key; undefined when it holds none. */
+    installedKemKey(): Promise<string | undefined>;
   };
   authorizeAccess: (bearer: unknown) => Promise<AuthorizedArrivalAccess>;
   identifyConfirmation: (bearer: unknown) => Promise<AuthorizedArrivalAccess>;
@@ -221,6 +223,7 @@ export function createArrivalActivation({
     claim: OperationClaim,
     saved: ArrivalAggregate["arrival"],
     signingKey: string,
+    kemKey: string | undefined,
   ) => {
     // Standard clients may publish through the PDS. Record only a canonical
     // source-signed operation extending the exact prepared predecessor. Storage
@@ -237,6 +240,7 @@ export function createArrivalActivation({
       operationId: saved.operationId,
       did: saved.did,
       repositoryKey: signingKey,
+      ...(kemKey === undefined ? {} : { kemKey }),
       operation: { ...current.sourcePredecessor },
       cid: current.sourcePlcHead,
     });
@@ -285,7 +289,12 @@ export function createArrivalActivation({
       );
     const target = backend(saved);
     if (saved.staged && !move && saved.signingKey)
-      move = await recordPublishedMove(claim, saved, saved.signingKey);
+      move = await recordPublishedMove(
+        claim,
+        saved,
+        saved.signingKey,
+        await target.installedKemKey(),
+      );
     if (!move)
       throw recoveryRequired("The saved destination move is not durable");
     if (

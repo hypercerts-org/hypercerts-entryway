@@ -28,7 +28,9 @@ function targetStep(steps: string[], step: string): boolean {
   if (steps.length === 1 && steps[0] === managedMigrationTargetSteps[0])
     return (
       managedMigrationExact.has(step) ||
-      /^(?:reserve-target-key|create-target|import-blob):[^:]+$/.test(step)
+      /^(?:reserve-target-key|reserve-target-kem-key|create-target|import-blob):[^:]+$/.test(
+        step,
+      )
     );
   return steps.includes(step);
 }

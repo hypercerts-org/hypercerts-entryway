@@ -4,6 +4,7 @@ import {
   verifyRetainedRepositories,
 } from "../../pds/repository-verification.js";
 import {
+  kemKeyResult,
   noExternalResult,
   requestDigest,
   signingKeyResult,
@@ -15,7 +16,12 @@ import { cidForCbor } from "@atproto/common";
 import { HttpError } from "../../http/http-error.mjs";
 import { registryPlcEndpoint } from "../../plc/policy.js";
 import { readCustodyObservation } from "../../plc/observations.js";
-import { readXrpcResponse } from "../../pds/xrpc-response.js";
+import {
+  isReservedKemKey,
+  readXrpcResponse,
+  reportsNoKemReservation,
+  reserveKemKeyMethod,
+} from "../../pds/xrpc-response.js";
 import { snapshotPdsRegistryVerifier } from "../../pds/registry-targets.mjs";
 import {
   authorizeRegistryAttempt,
@@ -350,6 +356,51 @@ export async function createAccountMigration({
       },
     );
   };
+  // Reserved right after the signing key, under the same claim and placement.
+  // The move names this key; a destination with no such method holds none.
+  const reserveKemKey = (did, target, head) =>
+    ownership.dispatch(
+      {
+        step: `reserve-target-kem-key:${head}`,
+        target: target.url,
+        method: reserveKemKeyMethod,
+        intent: { did },
+        authorizeAttempt: authorizeRegistryAttempt(
+          db,
+          placement,
+          registryVerifier,
+          target,
+        ),
+      },
+      {
+        ...kemKeyResult,
+        send: async () => {
+          try {
+            const reply = await pdsXrpc(target, reserveKemKeyMethod, { did });
+            // Only a definite not-implemented answer (below) means "no key";
+            // a success reply must carry a real did:key.
+            if (!isReservedKemKey(reply?.kemKey))
+              throw error(
+                "SchemaConflict",
+                "The reserved KEM key requires operator inspection",
+                503,
+              );
+            return reply;
+          } catch (error_) {
+            if (
+              reportsNoKemReservation(
+                error_.status,
+                error_.error,
+                error_.message,
+              )
+            )
+              return { kemKey: null };
+            throw error_;
+          }
+        },
+        observe: async () => ({ state: "replay-safe" }),
+      },
+    );
   const request = async (pds, url, init = {}, limit = maxBytes) => {
     const response = await fetchPds(
       pds,
@@ -578,9 +629,20 @@ export async function createAccountMigration({
           (await cidForCbor(current)).toString(),
         )
       ).signingKey;
+    // A return names the retained host's own key, read at intent time.
+    const kemKey = operation.returnIntent
+      ? operation.returnIntent.kemKey
+      : ((
+          await reserveKemKey(
+            operation.did,
+            target,
+            (await cidForCbor(current)).toString(),
+          )
+        ).kemKey ?? undefined);
+    const kemChange = kemKey === undefined ? {} : { kemKey };
     const expected = await accounts.plcSigner.signManagedMove(
       current,
-      reservedKey,
+      { repositoryKey: reservedKey, kemKey },
       operation.targetPlcEndpoint,
       async (candidate, facts) => {
         if (operation.requestedPlcOp) {
@@ -611,6 +673,7 @@ export async function createAccountMigration({
           String(await cidForCbor(signed)),
           {
             signingKey: reservedKey,
+            ...kemChange,
             sourceSigningKey: normalized.verificationMethods.atproto,
           },
           authorize,
@@ -636,6 +699,7 @@ export async function createAccountMigration({
       plcOp: signed,
       plcOpCid: (await cidForCbor(signed)).toString(),
       signingKey: reservedKey,
+      ...kemChange,
       sourceSigningKey: normalized.verificationMethods.atproto,
     };
   };
@@ -709,6 +773,11 @@ export async function createAccountMigration({
       ...(placement ? { targetPdsRevision: target.revision } : {}),
       repoCommit: prior.retainedSource.repoCommit,
       signingKey: prior.sourceSigningKey,
+      // The retained host's own KEM key is named by the return move; absent
+      // when it holds none. Its previous document's key is never reused.
+      ...(credentials.verificationMethods?.atproto_kem === undefined
+        ? {}
+        : { kemKey: credentials.verificationMethods.atproto_kem }),
     };
     if (
       actor?.did !== operation.did ||
@@ -716,6 +785,7 @@ export async function createAccountMigration({
       status.activated !== false ||
       status.repoCommit !== baseline.repoCommit ||
       credentials.verificationMethods?.atproto !== baseline.signingKey ||
+      credentials.verificationMethods?.atproto_kem !== baseline.kemKey ||
       (operation.returnIntent &&
         JSON.stringify(operation.returnIntent) !== JSON.stringify(baseline))
     )
@@ -856,7 +926,9 @@ export async function createAccountMigration({
           status.activated !== false ||
           status.repoCommit !== operation.returnIntent.repoCommit ||
           credentials.verificationMethods?.atproto !==
-            operation.returnIntent.signingKey
+            operation.returnIntent.signingKey ||
+          credentials.verificationMethods?.atproto_kem !==
+            operation.returnIntent.kemKey
         )
           throw error(
             "OperationRecoveryRequired",
@@ -974,7 +1046,9 @@ export async function createAccountMigration({
               actor.handle !== operation.handle ||
               status.activated !== false ||
               credentials.verificationMethods?.atproto !==
-                operation.returnIntent.signingKey
+                operation.returnIntent.signingKey ||
+              credentials.verificationMethods?.atproto_kem !==
+                operation.returnIntent.kemKey
             )
               return { state: "diverged" };
           }
@@ -1338,7 +1412,11 @@ export async function createAccountMigration({
             );
             const repaired = await accounts.plcSigner.signManagedRepair(
               head,
-              reservedKey,
+              {
+                repositoryKey: reservedKey,
+                // Our own signed move names the destination's KEM key.
+                kemKey: operation.plcOp.verificationMethods.atproto_kem,
+              },
               (signed, facts, cid) =>
                 authorizeSigned(operation, signed, facts, cid, {
                   previousPlcOps: [
@@ -1527,6 +1605,7 @@ export async function createAccountMigration({
           actor.handle !== operation.handle ||
           operation.signingKey !== intent.signingKey ||
           credentials.verificationMethods?.atproto !== intent.signingKey ||
+          credentials.verificationMethods?.atproto_kem !== intent.kemKey ||
           sourceStatus.activated !== false ||
           sourceStatus.repoCommit !== operation.snapshot.status.repoCommit
         )

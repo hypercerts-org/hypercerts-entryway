@@ -1,3 +1,4 @@
+import { parseDidKey } from "@atproto/crypto";
 import { HttpError } from "../http/http-error.mjs";
 import type { PlcSubmissionRejection } from "../database/operation-ownership.port.js";
 
@@ -84,6 +85,50 @@ export async function readXrpcResponse(
   throw failure;
 }
 
+export const reserveKemKeyMethod = "com.atproto.server.reserveKemKey";
+
+const didKeyShape = /^did:key:z[1-9A-HJ-NP-Za-km-z]+$/;
+
+/** A `reserveKemKey` 200 reply is accepted only when `kemKey` has the did:key
+ * shape and `parseDidKey` accepts it: the check signing applies later and the
+ * PDS applies to `atproto_kem`. No curve is required. */
+export function isReservedKemKey(value: unknown): value is string {
+  if (typeof value !== "string" || !didKeyShape.test(value)) return false;
+  try {
+    parseDidKey(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A destination that definitively has no `reserveKemKey` method holds no KEM
+ * key to reserve: its move names none. Four answers qualify: HTTP 501, HTTP
+ * 404, the XRPC MethodNotImplemented code, and the reference PDS catch-all's
+ * pre-auth answer for a method it has no route for (0.5.x): HTTP 400 with
+ * error `InvalidRequest` and message exactly `No service configured for
+ * <reserveKemKey>`. The message must come from a completely read JSON object
+ * body. Every other failure, including 401 from a 0.5.x host that has an app
+ * view configured, must stop the move rather than omit the key. */
+export function reportsNoKemReservation(
+  status: unknown,
+  code: unknown,
+  message?: unknown,
+): boolean {
+  return (
+    status === 501 ||
+    status === 404 ||
+    code === "MethodNotImplemented" ||
+    (status === 400 &&
+      code === "InvalidRequest" &&
+      message === `No service configured for ${reserveKemKeyMethod}`)
+  );
+}
+
+/** The 0.6.0 PDS refuses an operation whose `#atproto_kem` key is not the one
+ * it holds, or that would remove it, with this stable error code. */
+const incorrectKemKey = "IncorrectKemKey";
+
 /** PDS 0.5.36 validates these invariants before PLC publication. Its PLC client
  * also returns this exact signature error before the directory transaction.
  * Unknown 4xx/5xx and errors after publication are deliberately not classified. */
@@ -98,10 +143,12 @@ export function rejectedPlcSubmission(
     !receipt ||
     receipt.target !== target ||
     receipt.method !== submission ||
-    receipt.status !== 400 ||
-    receipt.error !== "InvalidRequest"
+    receipt.status !== 400
   )
     return null;
+  if (receipt.error === incorrectKemKey)
+    return { status: 400, error: incorrectKemKey, reason: "incorrect-kem-key" };
+  if (receipt.error !== "InvalidRequest") return null;
   let reason = localRejections.get(receipt.message);
   if (
     !reason &&

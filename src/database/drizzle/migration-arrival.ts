@@ -278,6 +278,7 @@ function arrivalRecord(
     codeExpiresAt: code?.expires_at ?? 0,
     generation: row.generation,
     signingKey: reservation?.signing_key ?? null,
+    ...(reservation?.kem_key ? { kemKey: reservation.kem_key } : {}),
     codeDelivered: code !== undefined,
     cancelledAt: row.cancelled_at,
   };
@@ -1259,6 +1260,7 @@ export function createArrivalStorage(
             await db.insert("arrival_reservations", {
               operation_id: input.operationId,
               signing_key: null,
+              kem_key: null,
               uncertain_reason: null,
               uncertain_at: null,
               recorded_at: now,
@@ -1279,6 +1281,12 @@ export function createArrivalStorage(
           400,
           "A validated public did:key is required",
         );
+      if (input.kemKey !== undefined && !signingKeyPattern.test(input.kemKey))
+        throw new DomainError(
+          "InvalidAccount",
+          400,
+          "A validated public did:key is required",
+        );
       return db.transact(async () => {
         const saved = await current(input.operationId, expectedVersion);
         await assertArrivalOwnership(owner, saved);
@@ -1293,7 +1301,8 @@ export function createArrivalStorage(
           const now = await db.databaseTime();
           if (
             existing.signing_key &&
-            existing.signing_key !== input.signingKey
+            (existing.signing_key !== input.signingKey ||
+              existing.kem_key !== (input.kemKey ?? null))
           ) {
             // A divergent key is recorded, never overwritten or ignored, so
             // every later step refuses with OperationRecoveryRequired.
@@ -1330,6 +1339,7 @@ export function createArrivalStorage(
               "arrival_reservations",
               {
                 signing_key: input.signingKey,
+                kem_key: input.kemKey ?? null,
                 uncertain_reason: null,
                 uncertain_at: null,
                 recorded_at: now,
@@ -1437,6 +1447,7 @@ export function createArrivalStorage(
                 operation: signedOperation,
                 predecessor: JSON.parse(saved.source_predecessor),
                 repositoryKey: input.repositoryKey,
+                kemKey: input.kemKey,
                 endpoint: saved.plc_endpoint ?? saved.endpoint,
                 handle: saved.handle,
                 rotationKeys: destinationRotationKeys({
@@ -1468,6 +1479,9 @@ export function createArrivalStorage(
             const move = plc.def.operation.parse(signedOperation);
             if (
               move.verificationMethods.atproto !== input.repositoryKey ||
+              move.verificationMethods.atproto_kem !==
+                ((await reservation(input.operationId))?.kem_key ??
+                  undefined) ||
               move.prev !== handoff.cid ||
               move.services.atproto_pds?.endpoint !==
                 (saved.plc_endpoint ?? saved.endpoint) ||

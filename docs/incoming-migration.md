@@ -147,8 +147,10 @@ sequenceDiagram
     Tool->>Entryway: 3. Create account with arrival code and admission fields
     Entryway->>Destination: POST reserveSigningKey with claimed DID (no auth)
     Destination-->>Entryway: Public signingKey; private key stays on PDS
-    Entryway->>Entryway: Persist validated key with same arrival, DID and PDS
-    Note over Entryway,Destination: Entryway rotation authority signs move containing PDS public key
+    Entryway->>Destination: POST reserveKemKey with claimed DID (same authorization; not staged)
+    Destination-->>Entryway: Public kemKey, or HTTP 501/404/MethodNotImplemented or the 0.5.x "No service configured" 400 (no KEM key)
+    Entryway->>Entryway: Persist validated keys with same arrival, DID and PDS
+    Note over Entryway,Destination: Entryway rotation authority signs move containing PDS public keys
     Entryway->>Destination: Create with Entryway-signed destination move
     Destination->>PLC: Publish destination move
     Note over Destination,PLC: Identity cutover happens BEFORE data import
@@ -376,9 +378,21 @@ reservation is not source ownership proof. The saved key is used for creation an
 for the readiness check. These interfaces are specified in
 [C2](#c2-persisted-arrival-contract-accepted) and not implemented.
 
+Right after it, a non-staged arrival dispatches `POST
+/xrpc/com.atproto.server.reserveKemKey` with the same body and authorization.
+The response is `{"kemKey":"<public did:key>"}`, persisted in the same reservation
+record; only an XRPC `MethodNotImplemented` code, HTTP 501, HTTP 404, or the
+0.5.x catch-all's HTTP 400 `InvalidRequest` with message exactly `No service
+configured for com.atproto.server.reserveKemKey` means the destination holds no
+KEM key, and every other outcome fails closed with nothing signed or created
+(see C2). A 0.5.x destination with an app view configured answers 401 instead,
+so fresh-create moves to it fail closed.
+
 Entryway journals a destination PLC operation containing
-the reserved public repository key in `verificationMethods.atproto`, the target
-endpoint and approved destination custody. Entryway signs that operation with its
+the reserved public repository key in `verificationMethods.atproto`, the reserved
+public KEM key in `verificationMethods.atproto_kem` when the destination reported
+one (never the previous host's key), the target endpoint and approved destination
+custody. Entryway signs that operation with its
 PLC rotation authority, not the PDS repository private key. The selected PDS consumes
 its local private reservation during stock creation, publishes
 the identity move and creates the account active.
@@ -1227,7 +1241,26 @@ validated result is durable against that same tuple:
 2. The feature dispatches the unauthenticated `reserveSigningKey` request with the
    claimed DID through `ownership.dispatch` (its `observe` is `replay-safe`) and
    validates a public `did:key`.
-3. Persist the validated public key against the same operation, DID and PDS.
+3. For a non-staged arrival, dispatch `reserveKemKey` for the same DID with the
+   same authorization as step 2 (step `incoming-kem-reservation`, `replay-safe`).
+   The destination's reserved public `#atproto_kem` key is a `did:key`.
+   "Reports none" is a definite not-implemented answer only: an XRPC
+   `MethodNotImplemented` code, HTTP 501, HTTP 404 for the unknown method, or
+   HTTP 400 `InvalidRequest` whose message is exactly
+   `No service configured for com.atproto.server.reserveKemKey` (the 0.5.x
+   catch-all's pre-auth answer; a 0.5.x host with an app view answers 401, which
+   fails closed). It
+   persists `kemKey` as absent and the move names no KEM key. Every other outcome,
+   including a 200 reply whose `kemKey` is null, missing or not a `did:key`, fails
+   closed with `AccountUnavailable` (502) before any move is signed or account
+   created. A staged arrival reserves none; its key is read from
+   `getRecommendedDidCredentials` when the staged move is validated.
+4. Persist the validated public keys against the same operation, DID and PDS.
+   `signingKey` and the optional `kemKey` are written by the same conditional
+   update in the existing transaction, so they share one reservation record; a
+   differing saved `kemKey` is recorded as reconciliation-required
+   (`saved-key-differs`), never overwritten. The move names the saved `kemKey`
+   or none and never the previous host's `#atproto_kem` key.
 
 Callables, all owned by `src/database`. Each returns a new version or a stable
 outcome, and none overwrites an already-saved tuple member.
@@ -1235,7 +1268,7 @@ outcome, and none overwrites an already-saved tuple member.
 ```text
 claimArrival(tx, owner, expectedVersion, {operationId, did})
 recordAllocationIntent(tx, owner, expectedVersion, {operationId, did, pdsId, endpoint})
-recordReservationResult(tx, owner, expectedVersion, {operationId, did, pdsId, endpoint, signingKey})
+recordReservationResult(tx, owner, expectedVersion, {operationId, did, pdsId, endpoint, signingKey, kemKey?})
 retainUncertainAttempt(tx, owner, expectedVersion, attemptBinding)
 recordSignedOperation(tx, owner, expectedVersion, {operationId, did, kind, operation, cid})
 ```
