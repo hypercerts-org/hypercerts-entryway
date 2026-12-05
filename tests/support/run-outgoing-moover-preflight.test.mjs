@@ -241,21 +241,40 @@ test("the launcher fails before dispatch on stale or missing container files", (
     (error) => error.reason === "files",
   );
   assert.equal(calls.length, 0);
-  // An import outside the reviewed runtime closure is refused even though
-  // every digest matches: the container would run unreviewed helper bytes.
-  const smuggled = {
-    ...base,
-    revisionFileBytes: (revision, path) =>
+  // An import outside the reviewed runtime closure is refused although every
+  // digest matches (the container digest is of the very bytes the revision
+  // supplies), so only the launcher's own closure check can refuse it.
+  const withImport = (specifier) => {
+    const revisionFileBytes = (revision, path) =>
       path === preflightFiles[1]
-        ? Buffer.from('import { leak } from "../support/foreign-helper.mjs";\n')
-        : goodBytes(revision, path),
-    containerFileDigest: (browserId, path) => sha256(goodBytes(null, path)),
+        ? Buffer.from(`import { leak } from "${specifier}";\n`)
+        : goodBytes(revision, path);
+    return {
+      ...base,
+      revisionFileBytes,
+      containerFileDigest: (browserId, path) =>
+        sha256(revisionFileBytes(null, path)),
+    };
   };
   assert.throws(
-    () => preflightDispatch(input, smuggled),
+    () => preflightDispatch(input, withImport("../support/foreign-helper.mjs")),
     (error) => error.reason === "files",
   );
   assert.equal(calls.length, 0);
+  // Positive control: the same setup importing a covered path is not refused
+  // with reason `files`, so the case above fails for the closure alone.
+  const covered = posix.relative(
+    posix.dirname(preflightFiles[1]),
+    preflightFiles[0],
+  );
+  try {
+    preflightDispatch(
+      input,
+      withImport(covered.startsWith(".") ? covered : `./${covered}`),
+    );
+  } catch (error) {
+    assert.notEqual(error.reason, "files");
+  }
 });
 
 test("a runtime the exact inspector rejects is BLOCKED, never relaxed", (t) => {
