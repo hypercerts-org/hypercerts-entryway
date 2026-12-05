@@ -94,6 +94,7 @@ test("pinned fork preflight maps hosted sign-in, staging, resume and natural ref
       const plan = consumeRunnerPreflight();
       access = plan.access;
       assert.equal(process.env.MAILPIT_URL, access.mailpitUrl);
+      step("await-sandbox-config");
       config = await readSandboxConfig();
       roles = outwardSandbox(access, config, {
         project: access.project,
