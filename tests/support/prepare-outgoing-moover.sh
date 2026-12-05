@@ -9,7 +9,9 @@ set -euo pipefail
 umask 077
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 refuse() { echo "outgoing-moover preparation refused: $1" >&2; exit 2; }
-[[ $# == 2 ]] || refuse 'expected PROJECT ENTRYWAY_SHA'
+variant=main
+if [[ $# == 4 && "$3" == --variant && "$4" == control ]]; then variant=control; fi
+[[ $# == 2 || "$variant" == control ]] || refuse 'expected PROJECT ENTRYWAY_SHA [--variant control]'
 project=$1 revision=$2
 [[ "$revision" =~ ^[a-f0-9]{40}$ ]] || refuse 'use the full reviewed Entryway SHA'
 # The program is passed with -e, not on stdin: the gate's dependencies detect an
@@ -111,13 +113,19 @@ fork_image=$(D image inspect --format '{{.Id}}' "$fork_tag")
 printf '%s\n' "$fork_image" > "$work/fork-image-id.txt"
 cd -- "$sandbox"
 base=(docker --context rootless compose --project-name "$project" -f "$sandbox/compose.yaml" -f "$rig/tests/atmosphere/stacks/incoming-source-mail.yaml")
-fixture=("${base[@]}" -f "$rig/tests/support/outgoing-moover.compose.yaml" --profile moover)
+fixture=("${base[@]}" -f "$rig/tests/support/outgoing-moover.compose.yaml")
+# The no-fallback control layers one more overlay: the fork's two resolution
+# settings point at a wrong in-sandbox origin. Nothing else differs.
+[[ "$variant" != control ]] || fixture+=(-f "$rig/tests/support/outgoing-moover-control.compose.yaml")
+fixture+=(--profile moover)
 phase base-config "${base[@]}" --profile moover config --format json
 phase overlay-config "${fixture[@]}" config --format json
 phase selected-images D image inspect --format '{{.Id}}' "$project:local" "$project-browser:local" "$fork_tag"
 phase_readable fixture-up "${fixture[@]}" up -d --wait --no-deps --no-build --pull never --force-recreate entryway pds-moover
 phase idle-runner "${base[@]}" run --detach --rm --no-deps --name "$project-browser" browser sleep "$runner_lifetime"
-node "$root/tests/support/run-outgoing-moover.mjs" --inspect "$sandbox" "$project" > "$work/fingerprint.json" || refuse 'inspection failed; keep the owned runtime for review'
+inspect_args=(--inspect "$sandbox" "$project")
+[[ "$variant" != control ]] || inspect_args+=(--variant control)
+node "$root/tests/support/run-outgoing-moover.mjs" "${inspect_args[@]}" > "$work/fingerprint.json" || refuse 'inspection failed; keep the owned runtime for review'
 # Re-tighten the private preparation directory: permissive phases may have
 # created receipt files (for example artifacts/docker-context.json) that
 # must stay 0600/0700 like the rest of this directory.

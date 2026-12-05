@@ -87,7 +87,7 @@ function privateReview(path) {
   return JSON.parse(readFileSync(path, "utf8"));
 }
 
-function inspect(sandbox, project) {
+function inspect(sandbox, project, variant = "main") {
   assertLocalDepartureEnvironment();
   assertDepartureProject(project);
   assert.equal(basename(sandbox), project);
@@ -188,6 +188,7 @@ function inspect(sandbox, project) {
     launcherSha256,
     dockerfileSha256,
     forkImageId,
+    variant,
   });
   const byRole = (role) =>
     runtime.containers.find((item) => item.role === role).id;
@@ -305,15 +306,22 @@ export { inspect as inspectOutwardRuntime };
 
 function launch() {
   const [mode, path, project, reviewPath, ...extra] = process.argv.slice(2);
+  // Only an inspection may name the control variant: --inspect PATH PROJECT
+  // [--variant control]. A run-once is always the main variant.
+  const control = mode === "--inspect" && reviewPath === "--variant";
   assert.ok(
-    !extra.length &&
-      ((mode === "--inspect" && !reviewPath) ||
+    (control ? extra.length === 1 && extra[0] === "control" : !extra.length) &&
+      ((mode === "--inspect" && (!reviewPath || control)) ||
         (mode === "--run-once" && reviewPath)),
   );
   const sandbox = realpathSync(path);
   // A missing/insecure review cannot start a check or reserve a run.
   const review = mode === "--run-once" ? privateReview(reviewPath) : null;
-  const { snapshot, browser, access } = inspect(sandbox, project);
+  const { snapshot, browser, access } = inspect(
+    sandbox,
+    project,
+    control ? "control" : "main",
+  );
   if (!review) {
     process.stdout.write(`${JSON.stringify(snapshot, null, 2)}\n`);
     return;

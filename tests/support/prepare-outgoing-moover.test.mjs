@@ -17,6 +17,7 @@ import { test } from "node:test";
 import { parse } from "yaml";
 import { hermeticDockerEnv } from "./helpers/hermetic-docker-env.mjs";
 import {
+  controlWrongOrigin,
   forkRevision,
   sandboxRevision,
   departureRunnerLifetimeSeconds,
@@ -158,6 +159,11 @@ fi
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
+
+const controlOverlay = readFileSync(
+  join(realRoot, "tests/support/outgoing-moover-control.compose.yaml"),
+  "utf8",
+);
 
 const phases = (stdout) =>
   [...stdout.matchAll(/preparation phase=(\S+)/g)].map(([, name]) => name);
@@ -393,4 +399,92 @@ test("the overlay replaces exactly the reviewed Entryway and fork values", () =>
     parsed.services["pds-moover"].image,
     "${SANDBOX_PROJECT:?use a dedicated TECH-690 project}-fork-ui:local",
   );
+});
+
+test("the main variant never layers the control overlay or the variant flag", () => {
+  const run = prepare();
+  const calls = run.calls;
+  run.cleanup();
+  assert.equal(run.status, 0, run.stderr);
+  assert.ok(!calls.includes("outgoing-moover-control.compose.yaml"));
+  assert.ok(!calls.includes("--variant"));
+});
+
+test("--variant control layers the control overlay after the main one and inspects the control variant", (t) => {
+  const run = prepare({ args: [project, revision, "--variant", "control"] });
+  t.after(run.cleanup);
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(phases(run.stdout), [
+    "builder",
+    "prepare",
+    "up",
+    "fork-build",
+    "base-config",
+    "overlay-config",
+    "selected-images",
+    "fixture-up",
+    "idle-runner",
+  ]);
+  const lines = run.calls.split("\n");
+  for (const marker of ["config --format json", "--force-recreate"]) {
+    const [call] = lines.filter(
+      (l) => l.includes(marker) && l.includes("outgoing-moover.compose.yaml"),
+    );
+    assert.ok(call.includes("outgoing-moover-control.compose.yaml"), marker);
+    assert.ok(
+      call.indexOf("outgoing-moover.compose.yaml") <
+        call.indexOf("outgoing-moover-control.compose.yaml"),
+      marker,
+    );
+  }
+  const baseConfig = lines.find(
+    (l) => l.includes("config --format json") && !l.includes("outgoing-moover"),
+  );
+  assert.ok(baseConfig);
+  assert.ok(
+    lines.some((l) => /^inspect .*--inspect .* --variant control$/.test(l)),
+  );
+  // Same local steps, same fork build as the main variant.
+  assert.deepEqual(
+    [...run.calls.matchAll(/^local\.sh (.+)$/gm)].map(([, step]) => step),
+    ["prepare", "up"],
+  );
+});
+
+test("only the exact --variant control form is accepted beyond two arguments", async (t) => {
+  for (const args of [
+    [project, revision, "--variant", "main"],
+    [project, revision, "--variant", "other"],
+    [project, revision, "--variant"],
+    [project, revision, "control"],
+    [project, revision, "--variant", "control", "extra"],
+  ]) {
+    await t.test(args.slice(2).join(" "), (u) => {
+      const run = prepare({ args });
+      u.after(run.cleanup);
+      assert.equal(run.status, 2);
+      assert.match(run.stderr, /expected PROJECT ENTRYWAY_SHA/);
+      assert.ok(!/local\.sh|buildx build/.test(run.calls));
+    });
+  }
+});
+
+test("the control overlay replaces exactly the fork's two resolution settings with the gate's wrong origin", () => {
+  const parsed = parse(controlOverlay);
+  assert.deepEqual(Object.keys(parsed), ["services"]);
+  assert.deepEqual(Object.keys(parsed.services), ["pds-moover"]);
+  assert.deepEqual(Object.keys(parsed.services["pds-moover"]), ["environment"]);
+  assert.deepEqual(parsed.services["pds-moover"].environment, {
+    PUBLIC_HANDLE_RESOLVER_URL: controlWrongOrigin,
+    PUBLIC_PLC_DIRECTORY_URL: controlWrongOrigin,
+  });
+  // Both keys are the ones the main overlay sets, so the control only replaces.
+  const mainOverlay = parse(
+    readFileSync(
+      join(realRoot, "tests/support/outgoing-moover.compose.yaml"),
+      "utf8",
+    ).replace("!reset null", "null"),
+  );
+  for (const key of Object.keys(parsed.services["pds-moover"].environment))
+    assert.ok(key in mainOverlay.services["pds-moover"].environment, key);
 });

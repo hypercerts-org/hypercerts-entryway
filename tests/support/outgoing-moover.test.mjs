@@ -11,6 +11,7 @@ import {
   assertReviewedRuntime,
   assertSandboxRegistry,
   clientMetadata,
+  controlWrongOrigin,
   departureAccess,
   departureRunnerLifetimeSeconds,
   fingerprintRuntime,
@@ -1078,4 +1079,73 @@ test("the launcher resolves the recorded image and launcher bytes and keeps mana
   assert.match(launcher, /tests\/support\/start-pds\.mjs/);
   assert.match(launcher, /assert\.equal\(configDigest\("browser"\), config\)/);
   assert.ok(!/\["pds1", "pds2", "browser"\]/.test(launcher));
+});
+
+// Plan 012 K1a: the no-fallback control runtime differs from the main one in
+// exactly the fork's two resolution settings.
+const withControlOrigins = (rows) => {
+  const { Env } = rows[roleIndex("pds-moover")].Config;
+  for (const name of ["PUBLIC_HANDLE_RESOLVER_URL", "PUBLIC_PLC_DIRECTORY_URL"])
+    Env[Env.findIndex((pair) => pair.startsWith(`${name}=`))] =
+      `${name}=${controlWrongOrigin}`;
+};
+
+test("the control origin is a wrong but valid in-sandbox HTTPS origin and no resolver, directory or production host", () => {
+  const origin = new URL(controlWrongOrigin);
+  assert.equal(origin.protocol, "https:");
+  assert.ok(origin.hostname.endsWith(".atmosbox.test"));
+  assert.ok(
+    ![routes.entrywayUrl, routes.plcUrl, forkOrigin].includes(
+      controlWrongOrigin,
+    ),
+  );
+  assert.equal(controlWrongOrigin, routes.mailpitUrl);
+});
+
+test("control fingerprint differs from the main one only in the fork container, and each launcher refuses the other's runtime", () => {
+  const main = runtimeFixture();
+  const control = runtimeFixture();
+  withControlOrigins(control.rows);
+  const mainOptions = { ...launcherOptions, variant: "main" };
+  const controlOptions = { ...launcherOptions, variant: "control" };
+  // Omitting the variant is the main variant, unchanged.
+  assert.deepEqual(
+    check(main.network, main.rows),
+    check(main.network, main.rows, mainOptions),
+  );
+  const mainPrint = check(main.network, main.rows);
+  const controlPrint = check(control.network, control.rows, controlOptions);
+  assert.equal(mainPrint.network, controlPrint.network);
+  const differing = mainPrint.containers
+    .filter(
+      (item, index) =>
+        item.fingerprint !== controlPrint.containers[index].fingerprint,
+    )
+    .map(({ role }) => role);
+  assert.deepEqual(differing, ["pds-moover"]);
+  // Cross refusal: neither variant accepts the other's environment.
+  assert.throws(() => check(control.network, control.rows));
+  assert.throws(() => check(main.network, main.rows, controlOptions));
+  // A control with only one wrong value, or an unknown variant, is refused.
+  const half = runtimeFixture();
+  withControlOrigins(half.rows);
+  const env = half.rows[roleIndex("pds-moover")].Config.Env;
+  env[env.findIndex((pair) => pair.startsWith("PUBLIC_PLC_DIRECTORY_URL="))] =
+    `PUBLIC_PLC_DIRECTORY_URL=${routes.plcUrl}`;
+  assert.throws(() => check(half.network, half.rows, controlOptions));
+  assert.throws(() =>
+    check(main.network, main.rows, { ...launcherOptions, variant: "other" }),
+  );
+  // A review recorded for one variant does not match the other's runtime.
+  const review = { ...mainPrint, checks: {} };
+  assert.throws(() => assertReviewedRuntime(review, controlPrint));
+});
+
+test("the launcher takes the control variant only for an inspection", () => {
+  const launcher = readFileSync(
+    new URL("run-outgoing-moover.mjs", import.meta.url),
+    "utf8",
+  );
+  assert.match(launcher, /mode === "--inspect" && reviewPath === "--variant"/);
+  assert.match(launcher, /control \? "control" : "main"/);
 });

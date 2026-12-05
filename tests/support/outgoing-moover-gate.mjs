@@ -173,16 +173,29 @@ const requiredRoles = [
   "browser",
 ];
 
-const moverPublicEnv = {
+// The no-fallback control points the fork's two resolution settings at a
+// wrong but valid in-sandbox HTTPS origin that is neither a handle resolver nor
+// a PLC directory (plan 012 K1a). Those two values are the only difference
+// between the variants.
+export const controlWrongOrigin = routes.mailpitUrl;
+export const runtimeVariants = ["main", "control"];
+
+export function assertRuntimeVariant(variant) {
+  assert.ok(runtimeVariants.includes(variant), "unknown runtime variant");
+}
+
+const moverPublicEnvFor = (variant) => ({
   PUBLIC_APP_URL: forkOrigin,
-  PUBLIC_HANDLE_RESOLVER_URL: routes.entrywayUrl,
-  PUBLIC_PLC_DIRECTORY_URL: routes.plcUrl,
+  PUBLIC_HANDLE_RESOLVER_URL:
+    variant === "control" ? controlWrongOrigin : routes.entrywayUrl,
+  PUBLIC_PLC_DIRECTORY_URL:
+    variant === "control" ? controlWrongOrigin : routes.plcUrl,
   PUBLIC_XRPC_BASE: "xrpc.invalid",
   PUBLIC_SENTRY_DSN: "",
   // Base values of the pds-moover service in hypercerts-entryway.yaml.
   PUBLIC_AVATAR_CDN: "https://avatars.invalid",
   PUBLIC_HUBBLE_URL: "https://hubble.invalid",
-};
+});
 
 const hashFile = (path) => sha256(readFileSync(path));
 
@@ -198,7 +211,8 @@ const hashFile = (path) => sha256(readFileSync(path));
 // tests/support/pds-moover/Dockerfile, which fetches and verifies that commit.
 // `dockerfileSha256` is the digest of the snapshot's committed Dockerfile bytes
 // (the build stamps it as a label); `forkImageId` is the image ID the
-// preparation script recorded right after its build.
+// preparation script recorded right after its build. `variant` is "main"
+// unless the no-fallback control runtime is being inspected.
 export function fingerprintRuntime(
   network,
   rows,
@@ -209,9 +223,11 @@ export function fingerprintRuntime(
     dockerfileSha256,
     forkImageId,
     hashMountSource = hashFile,
+    variant = "main",
   },
 ) {
   assertDepartureProject(project);
+  assertRuntimeVariant(variant);
   assert.match(recordedImageId, /^sha256:[a-f0-9]{64}$/);
   assert.match(launcherSha256, hex);
   assert.match(dockerfileSha256, hex);
@@ -336,7 +352,7 @@ export function fingerprintRuntime(
           Object.fromEntries(
             Object.entries(env).filter(([name]) => name.startsWith("PUBLIC_")),
           ),
-          moverPublicEnv,
+          moverPublicEnvFor(variant),
         );
         assert.ok(
           row.Mounts.every(
