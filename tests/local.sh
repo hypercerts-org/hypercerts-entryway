@@ -100,7 +100,6 @@ pds_release_record="$root/tests/atmosphere/pds-release.json"
 pds_release() { node "$root/tests/atmosphere/pds-release.mjs" "$1" "$pds_release_record" "${@:2}"; }
 pds_release_hosts() {
   local hosts=(pds1 pds2 pds3)
-  [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 ]] && hosts=(pds2 pds3)
   [[ "${ENTRYWAY_TRANSFER_HISTORY:-0}" == 1 ]] && hosts+=(pds-history-c)
   printf '%s\n' "${hosts[@]}"
 }
@@ -119,14 +118,50 @@ verify_pds_release_image() {
   rm -rf "$scratch"
   return $result
 }
-# Every PDS container resolves to the recorded image and reports one library version.
+# The late-cutover profile's pds1 image: the recorded image plus the committed
+# #5831 port. Built here, before the sandbox starts, so the check below sees an
+# image no container has run. Containers are created, exported and removed,
+# never started.
+staged_pds_tag() { printf '%s-late-cutover-pds:local' "$project"; }
+verify_staged_pds_image() {
+  local scratch image staged result=1
+  image=$(node -p 'require(process.argv[1]).image' "$pds_release_record") || return 1
+  staged=$(staged_pds_tag)
+  compose build pds1 || return 1
+  scratch=$(mktemp -d) || return 1
+  if docker --context "$DOCKER_CONTEXT" image inspect "$image" --format '{{json .RootFS.Layers}}' > "$scratch/recorded-layers.json" \
+    && docker --context "$DOCKER_CONTEXT" image inspect "$staged" --format '{{json .RootFS.Layers}}' > "$scratch/staged-layers.json" \
+    && docker --context "$DOCKER_CONTEXT" image inspect "$staged" --format '{{json .Config.Labels}}' > "$scratch/labels.json" \
+    && export_image_filesystem "$image" "$scratch/recorded.tar" \
+    && export_image_filesystem "$staged" "$scratch/staged.tar"; then
+    python3 "$root/tests/atmosphere/stage_image.py" "$pds_release_record" "$root/tests/support/pds-stage/stage.json" \
+      "$scratch/recorded.tar" "$scratch/staged.tar" "$scratch/labels.json" "$scratch/recorded-layers.json" "$scratch/staged-layers.json" && result=0
+  fi
+  rm -rf "$scratch"
+  return $result
+}
+export_image_filesystem() {
+  local container status
+  container=$(docker --context "$DOCKER_CONTEXT" create "$1" true) || return 1
+  status=0
+  docker --context "$DOCKER_CONTEXT" export "$container" > "$2" || status=1
+  docker --context "$DOCKER_CONTEXT" rm "$container" > /dev/null || status=1
+  return $status
+}
+# Every PDS container resolves to its expected image (pds1 in the late-cutover
+# profile runs the staged image) and reports the recorded library version.
 verify_pds_release_running() {
-  local image image_id host scratch result=0 pairs=()
+  local image image_id staged_id host expected role scratch result=0 pairs=()
   image=$(node -p 'require(process.argv[1]).image' "$pds_release_record") || return 1
   image_id=$(docker --context "$DOCKER_CONTEXT" image inspect "$image" --format '{{.Id}}') || return 1
+  staged_id=$(docker --context "$DOCKER_CONTEXT" image inspect "$(staged_pds_tag)" --format '{{.Id}}') || return 1
   scratch=$(mktemp -d) || return 1
   while IFS= read -r host; do
-    pds_release container "$host" "$(docker --context "$DOCKER_CONTEXT" inspect "${project}-${host}-1" --format '{{.Image}}')" "$image_id" || result=1
+    expected=$image_id
+    [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 && "$host" == pds1 ]] && expected=$staged_id
+    role=recorded
+    [[ "$expected" == "$staged_id" ]] && role=staged
+    pds_release container "$host" "$(docker --context "$DOCKER_CONTEXT" inspect "${project}-${host}-1" --format '{{.Image}}')" "$expected" "$role" || result=1
     # _health.version is the image wrapper's distribution string, so read the library from each container.
     docker --context "$DOCKER_CONTEXT" cp "${project}-${host}-1:/app/package.json" "$scratch/$host.json" > /dev/null || result=1
     pairs+=("$host=$scratch/$host.json")
@@ -602,6 +637,7 @@ JS
       deno task sandbox check
     fi
     verify_pds_release_image
+    [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 ]] && { verify_staged_pds_image || exit 1; }
     ;;
   up)
     if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then

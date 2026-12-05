@@ -142,6 +142,22 @@ against our contract.
 - Status: reusable as a harness only; stock unmodified goat does not support the
   Entryway surface.
 
+### Staged PDS patch provenance
+
+The staged incoming/return profiles run `pds1` on the recorded reference image
+plus a port of upstream [atproto #5831](https://github.com/bluesky-social/atproto/pull/5831)
+to `@atproto/pds` 0.6.0. It is test-only, not shipped or reused in `src/`.
+
+- Upstream: <https://github.com/bluesky-social/atproto>, tag `@atproto/pds@0.6.0`
+  (commit `fd0f815af7cbbd4db21301449e1036ae70e2c2ce`), licensed MIT or Apache-2.0.
+- Port: <https://github.com/Ashex/atproto>, branch
+  `entryway/stage-incoming-pds-0.6.0`, head `647e03ed1e5cc0339c01d6797b620906742241af`.
+- Handling: `tests/support/pds-stage/Dockerfile` applies the committed
+  `entryway-stage-incoming.patch` to the fetched tag, requires the reviewed tree,
+  and overlays four compiled files on the recorded image. Details, checks and the
+  bump procedure are in [PROVENANCE](../tests/atmosphere/PROVENANCE.md) and
+  [testing](testing.md#bumping-the-reference-pds).
+
 ### PDS MOOver test client provenance
 
 The `incoming-moover-journey` live test builds the PDS MOOver web UI as a test-only
