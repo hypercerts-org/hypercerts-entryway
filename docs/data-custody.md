@@ -486,6 +486,11 @@ Target creation is not atomically inactive. Public identity can change before re
 Investigate client and relay observations, interruption recovery and public-protocol compatibility around the known PDS contract.
 No PDS modification is proposed.
 
+Spaces (permissioned data) is not supported behind Entryway yet. An
+Entryway-run move between hosts copies the repository and blobs only and does
+not carry Spaces data. This is a documented limit, not a refusal: the move
+proceeds. TECH-995 tracks Spaces support.
+
 ## 6. Decisions and corrections required
 
 | Item                                   | Required outcome                                                               |

@@ -339,6 +339,8 @@ case "$*" in
        `*'io.entryway.pds-stage.${label}'*) echo '${value}';;`,
    )
    .join("\n ")}
+ *'inspect'*'-plc-1 --format {{.Image}}'*) echo sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef;;
+ *'image inspect'*'.RepoDigests'*) echo plc@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210;;
  *'image inspect'*) echo pds-image;;
  *'inspect'*'-1 --format {{.Image}}'*) echo pds-image;;
  *'inspect'*'State.Health.Status'*) echo healthy;;

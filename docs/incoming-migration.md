@@ -148,7 +148,7 @@ sequenceDiagram
     Entryway->>Destination: POST reserveSigningKey with claimed DID (no auth)
     Destination-->>Entryway: Public signingKey; private key stays on PDS
     Entryway->>Destination: POST reserveKemKey with claimed DID (same authorization; not staged)
-    Destination-->>Entryway: Public kemKey, or HTTP 501/404/MethodNotImplemented (no KEM key)
+    Destination-->>Entryway: Public kemKey, or HTTP 501/404/MethodNotImplemented or the 0.5.x "No service configured" 400 (no KEM key)
     Entryway->>Entryway: Persist validated keys with same arrival, DID and PDS
     Note over Entryway,Destination: Entryway rotation authority signs move containing PDS public keys
     Entryway->>Destination: Create with Entryway-signed destination move
@@ -381,9 +381,12 @@ for the readiness check. These interfaces are specified in
 Right after it, a non-staged arrival dispatches `POST
 /xrpc/com.atproto.server.reserveKemKey` with the same body and authorization.
 The response is `{"kemKey":"<public did:key>"}`, persisted in the same reservation
-record; only an XRPC `MethodNotImplemented` code, HTTP 501 or HTTP 404 means the
-destination holds no KEM key, and every other outcome fails closed with nothing
-signed or created (see C2).
+record; only an XRPC `MethodNotImplemented` code, HTTP 501, HTTP 404, or the
+0.5.x catch-all's HTTP 400 `InvalidRequest` with message exactly `No service
+configured for com.atproto.server.reserveKemKey` means the destination holds no
+KEM key, and every other outcome fails closed with nothing signed or created
+(see C2). A 0.5.x destination with an app view configured answers 401 instead,
+so fresh-create moves to it fail closed.
 
 Entryway journals a destination PLC operation containing
 the reserved public repository key in `verificationMethods.atproto`, the reserved
@@ -1242,7 +1245,11 @@ validated result is durable against that same tuple:
    same authorization as step 2 (step `incoming-kem-reservation`, `replay-safe`).
    The destination's reserved public `#atproto_kem` key is a `did:key`.
    "Reports none" is a definite not-implemented answer only: an XRPC
-   `MethodNotImplemented` code, HTTP 501, or HTTP 404 for the unknown method. It
+   `MethodNotImplemented` code, HTTP 501, HTTP 404 for the unknown method, or
+   HTTP 400 `InvalidRequest` whose message is exactly
+   `No service configured for com.atproto.server.reserveKemKey` (the 0.5.x
+   catch-all's pre-auth answer; a 0.5.x host with an app view answers 401, which
+   fails closed). It
    persists `kemKey` as absent and the move names no KEM key. Every other outcome,
    including a 200 reply whose `kemKey` is null, missing or not a `did:key`, fails
    closed with `AccountUnavailable` (502) before any move is signed or account

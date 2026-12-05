@@ -5,7 +5,10 @@ import {
   type OperationOwnership,
 } from "../accounts/operation-ownership.js";
 import { verifyRepositorySnapshot } from "./repository-verification.js";
-import { reportsNoKemReservation } from "./xrpc-response.js";
+import {
+  reportsNoKemReservation,
+  reserveKemKeyMethod,
+} from "./xrpc-response.js";
 import { cidForCbor } from "@atproto/common";
 import * as plc from "@did-plc/lib";
 import { MigrationError } from "../features/external-migration/errors.js";
@@ -237,7 +240,7 @@ export class PdsMigrationClient {
    * the move to name. Undefined only when it definitively has no such method;
    * any other failure stops the move rather than omit the key. */
   public async reserveTargetKemKey(did: string): Promise<string | undefined> {
-    const method = "com.atproto.server.reserveKemKey";
+    const method = reserveKemKeyMethod;
     const result = await this.options.ownership.dispatch(
       {
         step: "external-target-kem-key",
@@ -257,6 +260,7 @@ export class PdsMigrationClient {
               reportsNoKemReservation(
                 response.status,
                 isRecord(body) ? body.error : undefined,
+                isRecord(body) ? body.message : undefined,
               )
             )
               return { kemKey: null };

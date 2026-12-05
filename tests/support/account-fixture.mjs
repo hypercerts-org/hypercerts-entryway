@@ -52,15 +52,16 @@ export async function fixture(
       return Response.json({
         signingKey: (await Secp256k1Keypair.create()).did(),
       });
-    // A 0.5.36-like destination has no reserveKemKey method; a 0.6.0-like
+    // A 0.5.36-like destination has no reserveKemKey route and answers with the
+    // catch-all's pre-auth 400; a 0.6.0-like
     // fixture answers through `reply` with its reserved key.
     if (method === "com.atproto.server.reserveKemKey")
       return Response.json(
         {
-          error: "MethodNotImplemented",
-          message: "Method Not Implemented",
+          error: "InvalidRequest",
+          message: "No service configured for com.atproto.server.reserveKemKey",
         },
-        { status: 501 },
+        { status: 400 },
       );
     if (method === "com.atproto.server.createAccount") {
       remote.set(body.did, {
