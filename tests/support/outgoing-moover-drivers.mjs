@@ -190,11 +190,41 @@ export async function resumeThroughFork(page, { identity, step }) {
   await locate(page, ui.wizard.serverHeading).waitFor();
 }
 
+// The account the wizard is staged with when the caller names none: synthetic
+// values that the preflight never submits.
+function syntheticStagingAccount(moveTargetOrigin) {
+  return {
+    email: `pre-destination-${randomUUID()}@example.test`,
+    handle: `pre-${randomUUID().replaceAll("-", "").slice(0, 14)}${new URL(moveTargetOrigin).hostname}`,
+    password: `Outward-staging-${randomUUID()}!`,
+  };
+}
+
+// A caller-named account is used verbatim, so it must be exactly the three
+// non-empty strings the create-account step takes. Whether its handle suits
+// the move target is for the caller to check.
+function assertStagingAccount(account) {
+  const { email, handle, password } = account;
+  assert.equal(Object.keys(account).length, 3);
+  for (const value of [email, handle, password])
+    assert.ok(typeof value === "string" && value.length > 0);
+  return account;
+}
+
 // Stages the wizard up to the review surface and stops: the move button is
 // required to be present and is never clicked. In fork source at the pinned
 // revision the only further step is the signing submit, so this boundary
 // cannot request a PLC signature, publish an operation or deactivate.
-export async function stageWizardToReview(page, { moveTargetOrigin, step }) {
+// `account` is optional ({ email, handle, password }); without it the
+// create-account step is filled with synthetic values.
+export async function stageWizardToReview(
+  page,
+  { moveTargetOrigin, step, account },
+) {
+  const staged =
+    account === undefined
+      ? syntheticStagingAccount(moveTargetOrigin)
+      : assertStagingAccount(account);
   const newPds = page.locator(ui.wizard.newPds.selector);
   step("await-new-pds-filled");
   await newPds.fill(moveTargetOrigin);
@@ -209,23 +239,15 @@ export async function stageWizardToReview(page, { moveTargetOrigin, step }) {
   step("await-create-account-heading-visible");
   await locate(page, ui.wizard.createAccountHeading).waitFor();
   step("await-new-email-filled");
-  await setField(
-    page.locator(ui.wizard.newEmail.selector),
-    `pre-destination-${randomUUID()}@example.test`,
-  );
+  await setField(page.locator(ui.wizard.newEmail.selector), staged.email);
   step("await-new-handle-filled");
-  await page
-    .locator(ui.wizard.newHandle.selector)
-    .fill(
-      `pre-${randomUUID().replaceAll("-", "").slice(0, 14)}${new URL(moveTargetOrigin).hostname}`,
-    );
-  const stagingPassword = `Outward-staging-${randomUUID()}!`;
+  await page.locator(ui.wizard.newHandle.selector).fill(staged.handle);
   step("await-new-password-filled");
-  await setField(page.locator(ui.wizard.newPassword.selector), stagingPassword);
+  await setField(page.locator(ui.wizard.newPassword.selector), staged.password);
   step("await-confirm-password-filled");
   await setField(
     page.locator(ui.wizard.confirmNewPassword.selector),
-    stagingPassword,
+    staged.password,
   );
   step("await-step-three-next-clicked");
   await page.locator(ui.wizard.step3Next.selector).click();

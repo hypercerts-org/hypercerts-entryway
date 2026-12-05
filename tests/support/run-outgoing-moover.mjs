@@ -252,6 +252,11 @@ function inspect(sandbox, project) {
     "tests/atmosphere/pds-release.json",
     "tests/support/sandbox-hosts.mjs",
     "tests/support/helpers/mailpit.mjs",
+    "tests/support/outgoing-moover-preflight.mjs",
+    "tests/support/outgoing-moover-fork-surface.mjs",
+    "tests/support/outgoing-moover-traffic.mjs",
+    "tests/support/outgoing-moover-legs.mjs",
+    "tests/support/outgoing-moover-drivers.mjs",
     "package-lock.json",
   ];
   for (const path of launcherFiles) {

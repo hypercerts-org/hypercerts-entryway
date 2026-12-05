@@ -18,14 +18,20 @@ import {
 
 export const preflightSchemaVersion = 1;
 
-// Every file the preflight runs from inside the browser container, other than
-// those the departure inspector already byte-binds. The launcher binds each
-// one to the reviewed snapshot's bytes before dispatching.
+// Files only the preflight runs from inside the browser container. The
+// launcher binds each one to the reviewed snapshot's bytes before dispatching.
 export const preflightFiles = [
   "tests/outgoing-moover-preflight.playwright.config.mjs",
   "tests/browser/outgoing-moover-preflight.spec.mjs",
-  "tests/support/outgoing-moover-preflight.mjs",
   "tests/support/run-outgoing-moover-preflight.mjs",
+];
+
+// Modules the preflight and the departure spec both run, so the departure
+// inspector byte-binds them (its `launcherFiles`). The preflight launcher
+// still checks each one's digest and import closure itself, so the preflight
+// binds exactly the files it bound before the departure spec shared them.
+export const preflightSharedFiles = [
+  "tests/support/outgoing-moover-preflight.mjs",
   "tests/support/outgoing-moover-fork-surface.mjs",
   "tests/support/outgoing-moover-traffic.mjs",
   "tests/support/outgoing-moover-legs.mjs",

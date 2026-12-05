@@ -245,6 +245,85 @@ test("staging reaches the review step and only waits for the move button", async
   assert.equal(steps.at(-1), "await-review-move-button-visible");
 });
 
+const filledValues = (page, selector) =>
+  page.log
+    .filter(
+      ({ kind, path }) =>
+        ["fill", "evaluate"].includes(kind) && path.includes(selector),
+    )
+    .map(({ args }) => args[0]);
+
+test("staging without an account keeps the synthetic value policy", async () => {
+  const page = fakePage();
+  await stageWizardToReview(page, { moveTargetOrigin, step: () => {} });
+  const [email] = filledValues(page, ui.wizard.newEmail.selector);
+  const [handle] = filledValues(page, ui.wizard.newHandle.selector);
+  const [password] = filledValues(page, ui.wizard.newPassword.selector);
+  const [confirmation] = filledValues(
+    page,
+    ui.wizard.confirmNewPassword.selector,
+  );
+  assert.match(email, /^pre-destination-[0-9a-f-]{36}@example\.test$/);
+  assert.match(handle, /^pre-[0-9a-f]{14}pds3\.atmosbox\.test$/);
+  assert.match(password, /^Outward-staging-[0-9a-f-]{36}!$/);
+  assert.equal(confirmation, password);
+  const again = fakePage();
+  await stageWizardToReview(again, { moveTargetOrigin, step: () => {} });
+  assert.notEqual(filledValues(again, ui.wizard.newEmail.selector)[0], email);
+});
+
+test("staging with an account fills exactly that account", async () => {
+  const account = {
+    email: "named@example.test",
+    handle: "named.pds3.atmosbox.test",
+    password: "Named-password-1!",
+  };
+  const page = fakePage();
+  await stageWizardToReview(page, {
+    moveTargetOrigin,
+    step: () => {},
+    account,
+  });
+  assert.deepEqual(filledValues(page, ui.wizard.newEmail.selector), [
+    account.email,
+  ]);
+  assert.deepEqual(filledValues(page, ui.wizard.newHandle.selector), [
+    account.handle,
+  ]);
+  assert.deepEqual(filledValues(page, ui.wizard.newPassword.selector), [
+    account.password,
+  ]);
+  assert.deepEqual(filledValues(page, ui.wizard.confirmNewPassword.selector), [
+    account.password,
+  ]);
+});
+
+test("staging refuses an account that is not three non-empty strings", async () => {
+  const good = {
+    email: "named@example.test",
+    handle: "named.pds3.atmosbox.test",
+    password: "Named-password-1!",
+  };
+  for (const account of [
+    {},
+    { ...good, email: "" },
+    { ...good, handle: undefined },
+    { ...good, password: 7 },
+    { ...good, extra: "x" },
+    { email: good.email, handle: good.handle },
+  ]) {
+    const page = fakePage();
+    await assert.rejects(
+      stageWizardToReview(page, {
+        moveTargetOrigin,
+        step: () => {},
+        account,
+      }),
+    );
+    assert.deepEqual(page.log, []);
+  }
+});
+
 test("the stage runner binds the step to the stage and marks the result", async () => {
   const ledger = createPreflightLedger();
   const value = await runStage(ledger, "fork-oauth-signin", async (step) => {
@@ -404,6 +483,8 @@ const allowedLiterals = new Set([
   "outgoing-preflight stage=",
   " status=failed no-replay",
   "passed",
+  // The typeof word of the supplied-account check.
+  "string",
 ]);
 
 // Literals other than the argument of a `step(...)` call, which is checked

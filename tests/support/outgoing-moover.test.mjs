@@ -1025,6 +1025,50 @@ test("the launcher hashes every file the browser runner imports", () => {
   assert.ok(inventory.has("tests/support/helpers/outward-sandbox.mjs"));
 });
 
+test("the departure spec signs in and stages through the shared drivers and reads rejections from the recorder", () => {
+  const spec = readFileSync(
+    new URL("../browser/outgoing-moover-journey.spec.mjs", import.meta.url),
+    "utf8",
+  );
+  const inventory = readFileSync(
+    new URL("run-outgoing-moover.mjs", import.meta.url),
+    "utf8",
+  );
+  for (const call of [
+    "signInThroughFork(",
+    "stageWizardToReview(",
+    "terminalOauthLeg(",
+    "sessionsLeg(",
+    "zeroMoveLeg(",
+    "recordTraffic(",
+  ])
+    assert.ok(spec.includes(call), call);
+  // The shared modules the spec reaches are hashed by the departure inspector.
+  for (const path of [
+    "outgoing-moover-drivers",
+    "outgoing-moover-fork-surface",
+    "outgoing-moover-legs",
+    "outgoing-moover-preflight",
+    "outgoing-moover-traffic",
+  ])
+    assert.ok(inventory.includes(`"tests/support/${path}.mjs",`), path);
+  // The sign-in is no longer spelled in the spec, and a rejection's headers
+  // and body are no longer read lazily after the fact.
+  for (const leftover of [
+    "sign-in-handle",
+    "/auth/verify",
+    "/auth/consent",
+    "enterSignInCode",
+    "#new-pds",
+    '.headerValue("www-authenticate")',
+    '.headerValue("dpop-nonce")',
+    ".json().catch(",
+  ])
+    assert.ok(!spec.includes(leftover), leftover);
+  // The staged account is the spec's own destination identity.
+  assert.match(spec, /account: \{\s*email: destIdentity\.email,/);
+});
+
 test("the launcher resolves the recorded image and launcher bytes and keeps managed config separate", () => {
   const launcher = readFileSync(
     new URL("run-outgoing-moover.mjs", import.meta.url),

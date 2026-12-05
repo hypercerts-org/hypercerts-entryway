@@ -28,6 +28,7 @@ import {
   isStepToken,
   preflightCountNames,
   preflightFiles,
+  preflightSharedFiles,
   preflightPatterns,
   preflightRefreshIdleMs,
   preflightTestTimeoutMs,
@@ -751,6 +752,84 @@ test("every file the preflight binds exists and is not also inspector-bound", ()
   assert.equal(new Set(preflightFiles).size, preflightFiles.length);
 });
 
+// The union the launcher covers, as it stood before the departure spec shared
+// the five modules: eight preflight files and sixteen inspector files.
+const coveredBeforeSharing = [
+  "tests/outgoing-moover-preflight.playwright.config.mjs",
+  "tests/browser/outgoing-moover-preflight.spec.mjs",
+  "tests/support/outgoing-moover-preflight.mjs",
+  "tests/support/run-outgoing-moover-preflight.mjs",
+  "tests/support/outgoing-moover-fork-surface.mjs",
+  "tests/support/outgoing-moover-traffic.mjs",
+  "tests/support/outgoing-moover-legs.mjs",
+  "tests/support/outgoing-moover-drivers.mjs",
+  "tests/outgoing-moover.playwright.config.mjs",
+  "tests/browser/outgoing-moover-journey.spec.mjs",
+  "tests/support/outgoing-moover-gate.mjs",
+  "tests/support/run-outgoing-moover.mjs",
+  "tests/support/helpers/outgoing-moover.mjs",
+  "tests/support/helpers/outgoing-source.mjs",
+  "tests/support/helpers/browser-oauth.mjs",
+  "tests/support/browser-trust.sh",
+  "tests/support/helpers/incoming-journey.mjs",
+  "tests/support/helpers/outward-sandbox.mjs",
+  "tests/atmosphere/project-incoming-access.mjs",
+  "tests/atmosphere/pds-release.mjs",
+  "tests/atmosphere/pds-release.json",
+  "tests/support/sandbox-hosts.mjs",
+  "tests/support/helpers/mailpit.mjs",
+  "package-lock.json",
+];
+
+test("sharing five modules with the departure spec leaves the covered set unchanged", () => {
+  assert.deepEqual(
+    [...coveredRuntimePaths].sort(),
+    [...coveredBeforeSharing].sort(),
+  );
+  assert.equal(preflightSharedFiles.length, 5);
+  for (const path of preflightSharedFiles) {
+    assert.ok(inspectorCoveredPaths.includes(path), path);
+    assert.ok(!preflightFiles.includes(path), path);
+  }
+});
+
+test("every shared module is still digest-checked before a preflight dispatch", (t) => {
+  const inspect = inspectSeam();
+  const { calls, dispatch } = dispatchSeam();
+  const input = { sandboxPath: tempSandbox(t), project };
+  const goodBytes = (revision, path) => Buffer.from(`reviewed ${path}`);
+  const checked = [];
+  preflightDispatch(input, {
+    inspect: inspect.inspect,
+    readPreparation: () => inspect.snapshot,
+    revisionFileBytes: goodBytes,
+    containerFileDigest: (browserId, path) => {
+      checked.push(path);
+      return sha256(goodBytes(null, path));
+    },
+    dispatch,
+  });
+  for (const path of [...preflightFiles, ...preflightSharedFiles])
+    assert.ok(checked.includes(path), `${path} was not digest-checked`);
+  // A stale shared module refuses the dispatch like any other bound file.
+  for (const path of preflightSharedFiles) {
+    const before = calls.length;
+    assert.throws(
+      () =>
+        preflightDispatch(input, {
+          inspect: inspect.inspect,
+          readPreparation: () => inspect.snapshot,
+          revisionFileBytes: goodBytes,
+          containerFileDigest: (browserId, file) =>
+            file === path ? digest("9") : sha256(goodBytes(null, file)),
+          dispatch,
+        }),
+      (error) => error.reason === "files",
+    );
+    assert.equal(calls.length, before);
+  }
+});
+
 // Relative imports of one file, static and dynamic, resolved to repo paths.
 function relativeImports(path, text) {
   const found = [];
@@ -774,7 +853,9 @@ test("the spec's whole import closure is bound by the launcher or the inspector"
       for (const next of relativeImports(path, read(path))) queue.push(next);
   }
   // Every module the spec reaches directly is one the launcher binds.
-  for (const path of preflightFiles.filter((file) => file !== configPath))
+  for (const path of [...preflightFiles, ...preflightSharedFiles].filter(
+    (file) => file !== configPath,
+  ))
     if (!path.includes("run-outgoing")) assert.ok(seen.has(path), path);
 });
 

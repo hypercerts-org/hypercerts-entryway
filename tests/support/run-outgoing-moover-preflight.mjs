@@ -23,6 +23,7 @@ import {
   preflightEnvelope,
   preflightFiles,
   preflightRunnerMarginMs,
+  preflightSharedFiles,
   preflightTestTimeoutMs,
   serializePreflightReceipt,
 } from "./outgoing-moover-preflight.mjs";
@@ -70,6 +71,7 @@ export const inspectorCoveredPaths = [
   "tests/atmosphere/pds-release.json",
   "tests/support/sandbox-hosts.mjs",
   "tests/support/helpers/mailpit.mjs",
+  ...preflightSharedFiles,
   "package-lock.json",
 ];
 export const coveredRuntimePaths = new Set([
@@ -208,7 +210,7 @@ export function preflightDispatch(
     refused("fingerprint");
   }
   try {
-    for (const path of preflightFiles) {
+    for (const path of [...preflightFiles, ...preflightSharedFiles]) {
       const bytes = revisionFileBytes(snapshot.revision, path);
       const expected = sha256(Buffer.from(bytes));
       assert.equal(containerFileDigest(browser, path), expected);

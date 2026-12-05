@@ -44,21 +44,44 @@ import {
   forkOrigin,
   routes,
 } from "../support/outgoing-moover-gate.mjs";
+import {
+  signInThroughFork,
+  stageWizardToReview,
+} from "../support/outgoing-moover-drivers.mjs";
+import { forkSurface } from "../support/outgoing-moover-fork-surface.mjs";
+import {
+  sessionsLeg,
+  terminalOauthLeg,
+  zeroMoveLeg,
+} from "../support/outgoing-moover-legs.mjs";
+import { recordTraffic } from "../support/outgoing-moover-traffic.mjs";
 import { consumeRunnerDeparture } from "../support/run-outgoing-moover.mjs";
 
 const xrpc = (name) => `/xrpc/com.atproto.${name}`;
 const note = (message) => console.log(`outgoing-moover ${message}`);
-const heading = (page, name) =>
-  page.getByRole("heading", { name, exact: true });
 const setField = (field, value) =>
   field.evaluate((input, text) => {
     input.value = text;
     input.dispatchEvent(new Event("input", { bubbles: true }));
   }, value);
 
+// The shared drivers take a step reporter; the departure reports stages only.
+const noStep = () => {};
+
 // No routing, no request or browser console dumps. Selected responses are used
 // in memory for origin, principal and stage checks; credentials never leave it.
-function browserTraffic(page, access, source) {
+// The shared recorder reads every response's rejection facts when it arrives;
+// the operation matcher below takes them from there, never from a later read.
+function browserTraffic(page, access, source, did) {
+  const runtime = {
+    issuer: access.entrywayUrl,
+    managed: source,
+    target: access.sourceUrl,
+    plc: access.plcUrl,
+    did,
+  };
+  const recorder = recordTraffic(page, runtime);
+  const ordinals = new Map();
   const allowed = new Set([
     forkOrigin,
     access.entrywayUrl,
@@ -74,7 +97,11 @@ function browserTraffic(page, access, source) {
   page.on("request", (request) => {
     const { origin, pathname } = new URL(request.url());
     const method = request.method();
-    const attempt = { origin, pathname, method };
+    // The n-th request of one method and URL here is the n-th the recorder saw.
+    const key = `${method} ${origin}${pathname}`;
+    const ordinal = ordinals.get(key) ?? 0;
+    ordinals.set(key, ordinal + 1);
+    const attempt = { origin, pathname, method, ordinal };
     attempts.set(request, attempt);
     if (["GET", "HEAD", "OPTIONS"].includes(method)) return;
     // The reviewed UI always attempts a fire-and-forget completion count.
@@ -119,28 +146,31 @@ function browserTraffic(page, access, source) {
         attempt.pathname === pathname &&
         attempt.method === method,
     );
-  const describe = async (attempt) => {
+  const describe = (attempt, records) => {
     const { response } = attempt;
     if (!response) return attempt;
     const status = response.status();
     if (![400, 401, 403].includes(status))
       return { ...attempt, result: { status } };
-    const [nonce, wwwAuthenticate, body] = await Promise.all([
-      response.headerValue("dpop-nonce"),
-      response.headerValue("www-authenticate"),
-      response.json().catch(() => null),
-    ]);
+    const { rejection } = records.filter(
+      (record) =>
+        record.origin === attempt.origin &&
+        record.pathname === attempt.pathname &&
+        record.method === attempt.method,
+    )[attempt.ordinal].facts;
     return {
       ...attempt,
       result: {
         status,
-        nonce: Boolean(nonce),
-        wwwAuthenticate,
-        error: body?.error,
+        nonce: rejection.nonce,
+        wwwAuthenticate: rejection.wwwAuthenticate,
+        error: rejection.error,
       },
     };
   };
   return {
+    runtime,
+    snapshot: () => recorder.snapshot(),
     matching(origin, pathname, method) {
       return matchingAttempts(origin, pathname, method)
         .map(({ response }) => response)
@@ -151,7 +181,10 @@ function browserTraffic(page, access, source) {
     },
     async onlyOperations(expected) {
       const length = operationRequests.length;
-      const observed = await Promise.all(operationRequests.map(describe));
+      const records = await recorder.snapshot();
+      const observed = operationRequests.map((attempt) =>
+        describe(attempt, records),
+      );
       assert.equal(foreignResponse, false);
       assert.equal(operationRequests.length, length);
       matchDepartureAttempts(
@@ -165,8 +198,9 @@ function browserTraffic(page, access, source) {
       );
     },
     async one(origin, pathname, method, outcome = 200) {
-      const observed = await Promise.all(
-        matchingAttempts(origin, pathname, method).map(describe),
+      const records = await recorder.snapshot();
+      const observed = matchingAttempts(origin, pathname, method).map(
+        (attempt) => describe(attempt, records),
       );
       const [terminal] = matchDepartureAttempts(observed, [
         { origin, pathname, method, outcome },
@@ -176,110 +210,47 @@ function browserTraffic(page, access, source) {
   };
 }
 
-async function oauthSignIn(page, traffic, access, source, identity) {
-  const issuer = access.entrywayUrl;
-  const { enterSignInCode } =
-    await import("../support/helpers/browser-oauth.mjs");
-  assert.equal((await page.goto(`${forkOrigin}/moover`)).status(), 200);
-  const submit = page.locator(
-    "main form:has(#sign-in-handle) #sign-in:enabled",
-  );
-  await submit.waitFor({ state: "visible" });
-  await page.locator("#sign-in-handle").fill(identity.handle);
-  const since = Date.now();
-  await submit.click();
-  await page.waitForURL((url) => url.origin === issuer, { timeout: 45_000 });
-  const email = page
-    .locator('form[action="/auth/email"]')
-    .filter({ has: page.locator("input#email") });
-  const otp = page.locator('form[action="/auth/verify"]');
-  await email.or(otp).filter({ visible: true }).waitFor();
-  if (await email.isVisible()) {
-    assert.equal(new URL(page.url()).origin, issuer);
-    await setField(email.getByLabel("Email address"), identity.email);
-    await email
-      .getByRole("button", { name: "Send sign-in code", exact: true })
-      .click();
-  }
-  await otp.waitFor();
-  assert.equal(new URL(page.url()).origin, issuer);
-  const message = await waitForMailpitCode({
+// Signs in through the fork's own UI with the shared driver, then judges the
+// sign-in's traffic with the shared legs (PAR, callback, code exchange,
+// sessions, zero move). Returns the id of the issuer's sign-in mail.
+async function oauthSignIn(page, traffic, access, identity) {
+  const { since } = await signInThroughFork(page, {
+    access,
+    identity,
+    step: noStep,
+  });
+  const records = await traffic.snapshot();
+  for (const leg of [
+    terminalOauthLeg(records, traffic.runtime),
+    sessionsLeg(records, identity),
+    zeroMoveLeg(records),
+  ])
+    assert.ok(leg.ok);
+  const { messageId } = await waitForMailpitCode({
     recipient: identity.email,
     since,
     baseUrl: access.mailpitUrl,
   });
-  await enterSignInCode(page, message.code);
-  await otp.getByRole("button", { name: "Verify code", exact: true }).click();
-  const consent = page.locator('form[action="/auth/consent"]');
-  await consent.waitFor();
-  assert.equal(new URL(page.url()).origin, issuer);
-  assert.equal(
-    await consent.locator('input[name="did"]').inputValue(),
-    identity.did,
-  );
-  await page.getByText("PDS MOOver", { exact: true }).first().waitFor();
-  await consent
-    .getByRole("button", { name: "Allow access", exact: true })
-    .click();
-  await page.waitForURL(
-    (url) => url.origin === forkOrigin && url.pathname === "/moover",
-  );
-  await heading(page, "Choose your new server").waitFor();
-  await page
-    .locator('button[aria-controls="account-menu"]')
-    .getByText(`@${identity.handle}`, { exact: true })
-    .waitFor();
-  const par = await traffic.one(issuer, "/oauth/par", "POST", 201);
-  assert.ok(await par.request().headerValue("dpop"));
-  await traffic.one(issuer, "/auth/verify", "POST");
-  await traffic.one(issuer, "/auth/consent", "POST", 303);
-  const callback = await traffic.one(forkOrigin, "/oauth/callback", "GET");
-  const query = new URL(callback.url()).searchParams;
-  assert.ok(query.get("code") && query.get("state") && !query.has("error"));
-  const token = await traffic.one(issuer, "/oauth/token", "POST");
-  assert.equal(
-    new URLSearchParams(token.request().postData()).get("grant_type"),
-    "authorization_code",
-  );
-  assert.ok(await token.request().headerValue("dpop"));
-  const body = await token.json();
-  assert.equal(body.sub, identity.did);
-  assert.equal(body.token_type?.toLowerCase(), "dpop");
-  const sessions = traffic
-    .matching(source, xrpc("server.getSession"), "GET")
-    .filter((response) => response.ok());
-  assert.ok(sessions.length > 0);
-  for (const response of sessions) {
-    assert.ok(await response.request().headerValue("dpop"));
-    const session = await response.json();
-    assert.equal(session.did, identity.did);
-    assert.equal(session.handle, identity.handle);
-  }
-  await traffic.onlyOperations([]);
-  return message.messageId;
+  return messageId;
 }
 
-async function fillWizard(page, destination, identity) {
-  await page.locator("#new-pds").fill(destination);
-  await page.locator("#step-2-next").click();
-  await page
-    .getByRole("heading", { name: /^Create your new account/ })
-    .waitFor();
-  await setField(page.locator("#new-email"), identity.email);
-  await page.locator("#new-handle").fill(identity.handle);
-  await setField(page.locator("#new-password"), identity.password);
-  await setField(page.locator("#confirm-new-password"), identity.password);
-  await page.locator("#step-3-next").click();
-  const review = page.locator("#moover-form");
-  await review
-    .getByRole("heading", { name: "Sign the papers", exact: true })
-    .waitFor();
-  await review.locator("#confirmation").check();
-  const policies = review.locator("#accept-policies");
-  // The disposable stock profile declares neither terms nor privacy links.
-  assert.equal(await policies.count(), 0);
-  return review.getByRole("button", {
-    name: `MOOve to ${new URL(destination).hostname}`,
+// Stages the wizard to the review step with the destination account through
+// the shared driver, confirms the review, and returns the move control.
+async function fillWizard(page, destination, destIdentity) {
+  const { wizard } = forkSurface.ui;
+  await stageWizardToReview(page, {
+    moveTargetOrigin: destination,
+    step: noStep,
+    account: {
+      email: destIdentity.email,
+      handle: destIdentity.handle,
+      password: destIdentity.password,
+    },
+  });
+  const review = page.locator(wizard.reviewForm.selector);
+  await review.locator(wizard.confirmation.selector).check();
+  return review.getByRole(wizard.moveSubmit.role, {
+    name: `${wizard.moveSubmit.namePrefix}${new URL(destination).hostname}`,
     exact: true,
   });
 }
@@ -422,14 +393,8 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     const page = await browser.newPage({ ignoreHTTPSErrors: false });
     page.setDefaultTimeout(20_000);
     page.setDefaultNavigationTimeout(25_000);
-    const traffic = browserTraffic(page, access, source);
-    const oauthMail = await oauthSignIn(
-      page,
-      traffic,
-      access,
-      source,
-      identity,
-    );
+    const traffic = browserTraffic(page, access, source, did);
+    const oauthMail = await oauthSignIn(page, traffic, access, identity);
     note("stage=fork-otp-consent-callback status=passed");
 
     stage = "normal-fork-data-transfer";
@@ -444,10 +409,11 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
         sourcePassword !== destIdentity.password &&
         handle !== destIdentity.handle,
     );
+    assert.ok(destIdentity.handle.endsWith(described.availableUserDomains[0]));
     const transfer = await fillWizard(page, destination, destIdentity);
     assert.equal(new URL(page.url()).origin, forkOrigin);
     assert.equal(await repoStatus(destination, did), "not-found");
-    await traffic.onlyOperations([]);
+    assert.ok(zeroMoveLeg(await traffic.snapshot()).ok);
     const since = Date.now();
     await transfer.click();
     const signing = page
