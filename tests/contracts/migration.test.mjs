@@ -1535,6 +1535,8 @@ for (const [name, reply] of [
     assert.equal(f.getCurrent().verificationMethods.atproto, f.targetKey.did());
   });
 
+// These rows pin the managed path's pass-through of a destination's completed
+// error (its HTTP status and code), as on main; they do not map it to a new code.
 for (const [name, reply, status, code] of [
   [
     "a 5xx",
