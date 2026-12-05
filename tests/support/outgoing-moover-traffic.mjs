@@ -384,6 +384,7 @@ export const spacesAdmissionRules = Object.freeze([
   "space-before-first-load",
   "space-other-origin",
   "space-other-method",
+  "space-without-session",
   "space-managed-post-body",
   "space-managed-post-answer",
   "space-managed-post-repeated",
@@ -454,16 +455,21 @@ export function evaluateSpacesAdmission(records, destinationMarks = []) {
     const posts = load.entries.filter((e) => e.kind === "space-managed-post");
     const reads = load.entries.filter((e) => e.kind === "space-managed-read");
     const targets = load.entries.filter((e) => e.kind === "space-target-post");
-    if (
-      load.entries.some(
-        (e) =>
-          e.kind === "xrpc-read" &&
-          e.role === "managed" &&
-          e.pathname === "/xrpc/com.atproto.server.getSession" &&
-          e.facts?.session,
-      )
-    )
-      counts.loadsWithSession += 1;
+    const hasSession = load.entries.some(
+      (e) =>
+        e.kind === "xrpc-read" &&
+        e.role === "managed" &&
+        e.pathname === "/xrpc/com.atproto.server.getSession" &&
+        e.facts?.session,
+    );
+    if (hasSession) counts.loadsWithSession += 1;
+    else {
+      // Spaces requests belong to a load that holds a session.
+      const stray = [...posts, ...reads, ...targets].sort(
+        (a, b) => a.seq - b.seq,
+      )[0];
+      if (stray !== undefined) return fail("space-without-session", stray);
+    }
 
     for (const post of posts) {
       if (!post.bodyMatches) return fail("space-managed-post-body", post);

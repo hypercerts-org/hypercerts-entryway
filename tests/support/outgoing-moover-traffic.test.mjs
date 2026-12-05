@@ -681,16 +681,24 @@ async function replay(build) {
       );
     },
     chooseDestination: () => recorder.markDestinationChosen(),
-    targetPost({ headers = {}, status = 400, error = "InvalidRequest" } = {}) {
-      exchanges.emitResponse(
-        exchanges.emitRequest(
-          `${runtime.target}${spaceMethod}`,
-          "POST",
-          "{}",
-          headers,
-        ),
-        { status, body: JSON.stringify({ error }) },
+    targetPost({
+      headers = {},
+      status = 400,
+      error = "InvalidRequest",
+      body = "{}",
+      answered = true,
+    } = {}) {
+      const request = exchanges.emitRequest(
+        `${runtime.target}${spaceMethod}`,
+        "POST",
+        body,
+        headers,
       );
+      if (answered)
+        exchanges.emitResponse(request, {
+          status,
+          body: JSON.stringify({ error }),
+        });
     },
     raw: (url, method = "POST") =>
       exchanges.emitResponse(exchanges.emitRequest(url, method, "{}"), {
@@ -759,6 +767,7 @@ const failing = [
     "space-managed-read-before-post",
     (api) => {
       api.load();
+      api.session();
       api.managedRead();
     },
   ],
@@ -767,6 +776,7 @@ const failing = [
     "space-managed-read-query",
     (api) => {
       api.load();
+      api.session();
       api.managedPost();
       api.managedRead({ query: "?limit=0" });
     },
@@ -776,6 +786,7 @@ const failing = [
     "space-managed-read-answer",
     (api) => {
       api.load();
+      api.session();
       api.managedPost();
       api.managedRead({ status: 200 });
     },
@@ -785,6 +796,7 @@ const failing = [
     "space-managed-read-answer",
     (api) => {
       api.load();
+      api.session();
       api.managedPost();
       api.managedRead({ nonce: true });
     },
@@ -802,6 +814,7 @@ const failing = [
     "space-managed-post-body",
     (api) => {
       api.load();
+      api.session();
       api.managedPost({ body: '{"space":"x"}' });
     },
   ],
@@ -810,16 +823,58 @@ const failing = [
     "space-managed-post-answer",
     (api) => {
       api.load();
+      api.session();
       api.managedPost({ status: 200 });
     },
   ],
   [
-    "a target post with credentials",
+    "a target post with a DPoP proof only",
     "space-target-post-credentials",
     (api) => {
       api.load();
+      api.session();
       api.chooseDestination();
-      api.targetPost({ headers: { authorization: "DPoP t", dpop: "p" } });
+      api.targetPost({ headers: { dpop: "p" } });
+    },
+  ],
+  [
+    "a target post with an Authorization header only",
+    "space-target-post-credentials",
+    (api) => {
+      api.load();
+      api.session();
+      api.chooseDestination();
+      api.targetPost({ headers: { authorization: "DPoP t" } });
+    },
+  ],
+  [
+    "a target post with another body",
+    "space-target-post-body",
+    (api) => {
+      api.load();
+      api.session();
+      api.chooseDestination();
+      api.targetPost({ body: '{"space":"x"}' });
+    },
+  ],
+  [
+    "a target post that gets no response",
+    "space-target-post-answer",
+    (api) => {
+      api.load();
+      api.session();
+      api.chooseDestination();
+      api.targetPost({ answered: false });
+    },
+  ],
+  [
+    "a post and a read in a load with no session",
+    "space-without-session",
+    (api) => {
+      goodLoad(api);
+      api.load();
+      api.managedPost();
+      api.managedRead();
     },
   ],
   [
@@ -827,6 +882,7 @@ const failing = [
     "space-target-post-before-destination",
     (api) => {
       api.load();
+      api.session();
       api.targetPost();
       api.chooseDestination();
     },
@@ -836,8 +892,10 @@ const failing = [
     "space-target-post-before-destination",
     (api) => {
       api.load();
+      api.session();
       api.chooseDestination();
       api.load();
+      api.session();
       api.targetPost();
     },
   ],
@@ -846,6 +904,7 @@ const failing = [
     "space-target-post-repeated",
     (api) => {
       api.load();
+      api.session();
       api.chooseDestination();
       api.targetPost();
       api.targetPost();
@@ -856,6 +915,7 @@ const failing = [
     "space-target-post-answer",
     (api) => {
       api.load();
+      api.session();
       api.chooseDestination();
       api.targetPost({ error: "MethodNotImplemented" });
     },
@@ -865,6 +925,7 @@ const failing = [
     "space-target-post-answer",
     (api) => {
       api.load();
+      api.session();
       api.chooseDestination();
       api.targetPost({ status: 200 });
     },
@@ -930,6 +991,15 @@ test("a response-less Space probe is not admitted", async () => {
     {
       navigation: true,
     },
+  );
+  exchanges.emitResponse(
+    exchanges.emitRequest(
+      `${runtime.managed}/xrpc/com.atproto.server.getSession`,
+      "GET",
+      "",
+      proof,
+    ),
+    { status: 200, body: sessionBody },
   );
   exchanges.emitRequest(
     `${runtime.managed}${spaceMethod}`,
