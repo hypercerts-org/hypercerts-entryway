@@ -752,6 +752,214 @@ console output in `tests/artifacts/<run>/<group>.log`. Inspect the reported
 runtime path before resuming or cleaning up retained failed state. Never include
 sandbox state, generated credentials or private CA material in reports.
 
+### Outward no-move preflight (A0′)
+
+Audience: contributors who prepare and review the TECH-690 outward preflight. The
+task: prepare a disposable project, run the preflight once against it, and read
+the result. This is a local, rootless, one-project-at-a-time procedure. It is not
+part of `fresh`, `all` or CI, and no `local.sh` command starts it.
+
+The preflight drives the pinned PDS MOOver fork UI (the commit named in the
+[reuse assessment](reuse-assessment.md#outward-preflight-fork-pin)) from a hosted
+Entryway sign-in up to the review step of its move wizard, and observes every
+request the fork page makes. It never presses the control that signs the move.
+It runs on the managed `@atproto/pds` 0.6.0 platform the sandbox ships, with a
+registry-enrolled sandbox, and needs the same Docker, Node and Git prerequisites
+as the rest of this guide plus a Docker context named `rootless` on a rootless
+daemon. The preparation and the launcher both refuse `CI`, `GITHUB_ACTIONS`,
+`DOCKER_HOST` and any other Docker context.
+
+#### Run it
+
+1. Commit the change to be tested and leave the checkout clean. The preparation
+   refuses a dirty tree and any revision other than the checkout's `HEAD`.
+2. Prepare a project. `PROJECT` must be
+   `hypercerts-entryway-tech690-departure-<12 to 32 lowercase letters or digits>`
+   and `SHA` the full 40-character `HEAD`:
+
+   ```sh
+   bash tests/support/prepare-outgoing-moover.sh PROJECT SHA
+   ```
+
+   It archives that snapshot, runs `local.sh prepare` and `local.sh up` (drift
+   checks, test images, access, registry enrolment), builds the fork image from
+   the pinned commit under a project-owned tag, starts the fixture
+   (`tests/support/outgoing-moover.compose.yaml`: Entryway's browser-client
+   metadata URL points at the fork, and the fork's resolver and PLC directory
+   point at the sandbox), starts an idle browser runner for 3600 s and writes a
+   private inspection to `tests/.runtime/PROJECT-preparation/fingerprint.json`.
+   It refuses an existing project name, existing project resources, a
+   non-rootless endpoint and a failed phase, and it dispatches nothing.
+
+3. Run the preflight once, from the same checkout and while the idle runner has
+   at least 1020 s left (the 900 s test timeout plus a 120 s margin):
+
+   ```sh
+   node tests/support/run-outgoing-moover-preflight.mjs tests/.runtime/PROJECT PROJECT
+   ```
+
+   The launcher re-inspects the runtime with the departure harness's inspector,
+   requires the result to equal the preparation's fingerprint, checks that each
+   bound preflight file inside the browser container has the byte digest of the
+   same file at the prepared revision, checks that every relative import of those
+   files stays inside the bound set, and only then dispatches the fixed Playwright
+   config with a bounded environment. It accepts no other flags or paths. A
+   refusal prints `outgoing-preflight dispatch=refused reason=<word>` (one of
+   `environment`, `sandbox`, `inspection`, `fingerprint`, `files`, `lifetime`,
+   `envelope`, or `review` for any other refusal) and dispatches nothing.
+
+4. Tear the project down yourself; neither script does. Remove the project's
+   containers, volumes, images and `tests/.runtime/PROJECT*` paths, and verify
+   by label and name that nothing of the project survives.
+
+The run includes the refresh idle (the issuer's five-minute access-token lifetime
+plus 30 s) and is bounded by the 900 s test timeout. Dispatch once per prepared
+project and do not retry inside it; the preflight launcher spends no guard, so
+this is a procedure, not something it enforces.
+
+#### Reading the result
+
+The launcher prints only receipts it has parsed and re-serialised from a closed
+vocabulary, so no URL, body, token or message can appear in its output:
+
+| Line                                                                     | Meaning                                                                                                 |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- |
+| `outgoing-preflight stage=<stage> status=<status>`                       | One per stage; status is `passed`, `failed`, `blocked`, `unexercised` or `pending`                      |
+| `outgoing-preflight failed-step=<stage>:<step>`                          | The static step token the failed stage had reached                                                      |
+| `outgoing-preflight count=<name> n=<integer>`                            | A count of requests or responses, never content                                                         |
+| `outgoing-preflight scope=<full or diagnostic> missing=<stages or none>` | `full` only when every stage of the variant passed                                                      |
+| `outgoing-preflight receipt-set=complete` or `incomplete`                | One scope receipt, exactly one receipt per stage of the variant, and statuses that agree with the scope |
+| `outgoing-preflight runner-exit=<n>`                                     | The runner's exit status                                                                                |
+| `outgoing-preflight verdict=<token>` or `verdict=none reason=<word>`     | The pattern's token, or the first rule that failed                                                      |
+
+A zero runner exit is not a pass by itself. The launcher exits 0 only when the
+runner exit is 0, the receipt set is complete and full, no `failed-step` receipt
+is present and every count rule of the variant's pattern holds. The two patterns
+live as data in `tests/support/outgoing-moover-preflight.mjs`
+(`preflightPatterns`).
+
+**Main run** (`verdict=a0-main-pass`). Stages, all `passed`:
+`strict-local-services`, `fixture-signup`, `public-identity-baseline`,
+`fork-oauth-signin`, `wizard-presign-staging`, `canonical-head-unchanged`,
+`fork-resume`, `natural-token-refresh`. Counts:
+
+| Count                                                                                 | Rule                                   |
+| ------------------------------------------------------------------------------------- | -------------------------------------- |
+| `par-requests`, `par-responded`                                                       | both 2                                 |
+| `par-201`, `par-400`                                                                  | both 1                                 |
+| `code-grants`, `refresh-grants`                                                       | both 1                                 |
+| `token-nonce-challenges`                                                              | at most 1                              |
+| `loads-with-session`                                                                  | at least 1 (three in the designed run) |
+| `pds-nonce-challenges`                                                                | at most `loads-with-session`           |
+| `plc-reads`                                                                           | at least 2                             |
+| `spaces-managed-posts`, `spaces-managed-reads`                                        | each equal to `loads-with-session`     |
+| `spaces-target-posts`                                                                 | 1                                      |
+| `foreign-responded`, `move-writes`, `unexpected-writes`, `plc-other`, `xrpc-unlisted` | all 0                                  |
+| `foreign-attempts`                                                                    | informational only                     |
+
+The fixture account is created through public signup and lands on whichever
+managed host the registry chooses; the managed origin is read from its DID
+document, not assumed. The natural refresh is the reload after the idle: it must
+produce exactly one 200 `refresh_token` grant with a DPoP proof and the fixture
+`sub`, and no new authorization-code grant. The session leg requires every
+document load that reads the session to see at most one `use_dpop_nonce`
+challenge followed only by 200s, and each 200 must carry a DPoP proof and name
+the fixture DID and handle, read when the response arrived.
+
+**Control run** (`--variant control`, `verdict=a0-control-pass`). It answers a
+different question: does the fork fall back to a production resolver or
+directory when its configured ones fail? Prepare and dispatch a separate
+project with `--variant control` on both commands, for example
+`bash tests/support/prepare-outgoing-moover.sh PROJECT SHA --variant control`.
+Its overlay (`tests/support/outgoing-moover-control.compose.yaml`) points the
+fork's handle resolver and PLC directory at the sandbox Mailpit origin, which is
+valid HTTPS inside the sandbox and neither a resolver nor a directory. The
+control spec signs in through the fork's own form with the fixture's handle and
+then with its DID, and requires each attempt to reach the wrong origin as a read,
+the form to stay put, and nothing else to happen. Stages, all `passed`:
+`strict-local-services`, `fixture-signup`, `public-identity-baseline`,
+`control-resolver-refused`, `control-directory-refused`,
+`canonical-head-unchanged`. Counts: `par-requests`, `code-grants`,
+`production-resolver-attempts`, `production-directory-attempts`,
+`sandbox-plc-reads-from-fork` and the five zero buckets above are all 0. The
+production origins counted are the Cloudflare DoH, `public.api.bsky.app`,
+`bsky.social` and `plc.directory`; a request counts even if it never gets a
+response. The control's fingerprint differs from the main one only in those two
+values, so each launcher refuses the other variant's runtime.
+
+#### What the recorder admits
+
+Each request of the fork page is classified once on arrival, from a surface
+table (`forkSurface` in `tests/support/outgoing-moover-fork-surface.mjs`) whose
+entries each cite the fork file and line at the pin, or the PDS or OAuth package
+file they were read from. Re-derive that table whenever the pin changes. The
+facts a leg needs (status, DPoP proof present, rejection error, grant type and
+`sub`, session DID and handle, head CID) are read when the response arrives,
+never later. A few fixed foreign requests that the fork page hard-codes (the footer images,
+the handle typeahead and the fork's placeholder directory host) are tolerated
+only while they get no response, because the sandbox browser has no route out;
+any other foreign request, any non-GET XRPC, any issuer write outside the allowlist
+and any PLC request other than the fixture's DID-document read fails closed.
+
+The managed 0.6.0 platform does not auto-advance the fork's sign-in, so the
+driver presses `#continue-without-spaces`, never `#spaces-sign-in-again`, and
+the Spaces probes are admitted by exact rule, per fork document load that holds
+a session (the OAuth callback document and each reload; a client-side navigation
+opens none):
+
+- one `POST com.atproto.space.authorizeSpaceSync` with body `{}` to the managed
+  origin, answered exactly 400;
+- then one logical `GET com.atproto.space.listSpaces?limit=1` to the managed
+  origin, answered exactly 403 (the issuer drops `space:*`, so the PDS refuses
+  the read), optionally preceded by one 401 `use_dpop_nonce` challenge of the
+  same request;
+- once the wizard holds a destination URL, one unauthenticated
+  `POST authorizeSpaceSync` with body `{}` to the move target, expected once in
+  total, answered with status 400 and error `InvalidRequest` (the status and
+  error name are matched, never the message). The fork sends it 400 ms after the
+  destination URL settles and nothing in the UI avoids it.
+
+Anything else is refused: `listSpaces` with another query (`limit=0` included),
+a 2xx on any of the three, any other status, a second request of a kind in one
+load, a Space request to another origin, any other `com.atproto.space.*` or
+`memberspace.*` method, and a probe before the first fork document load. A
+200 on `listSpaces?limit=1` would mean the session can read Spaces; the run
+fails there and the question belongs to the Spaces work, not to the harness.
+
+#### What a pass does not prove
+
+- Any move step. No signing, PLC write, activation or deactivation is exercised,
+  and the move control is never pressed.
+- Departure with Spaces data, or the tool's own Spaces phase.
+- The migrator's own destination probe before it creates the account, and its
+  production defaults for slingshot, DoH and the public API. The surface table
+  records these and the other facts a departure run must re-derive under
+  `a2Risks`.
+- Anything on GitHub CI, a review by anyone, or a different fork pin.
+- The departure spec (`tests/browser/outgoing-moover-journey.spec.mjs`). Its
+  sign-in and wizard use the same drivers, but it is never dispatched by the
+  preflight, and its one-shot launcher (`run-outgoing-moover.mjs`) is unchanged
+  by it.
+
+A passing receipt set stands for a later head only if every bound file is
+byte-identical between the two heads: the launcher's `preflightFiles` (and
+`controlPreflightFiles`) in `tests/support/outgoing-moover-preflight.mjs`, the
+shared modules listed beside them, and the inspector inventory in
+`tests/support/run-outgoing-moover.mjs`. Otherwise run it again on the new head.
+
+#### Native checks
+
+These run on the host with no sandbox and are part of `npm run test:transfer-helpers`:
+`outward-sandbox.test.mjs`, `outgoing-moover.test.mjs` (gate and departure
+launcher), `outgoing-moover-preflight.test.mjs` (receipts, ledger, both
+patterns), `outgoing-moover-fork-surface.test.mjs`,
+`outgoing-moover-traffic.test.mjs`, `outgoing-moover-legs.test.mjs`,
+`outgoing-moover-drivers.test.mjs`, `prepare-outgoing-moover.test.mjs` (the
+preparation against a stubbed Docker) and `run-outgoing-moover-preflight.test.mjs`
+(launcher refusals and the import closure). They exercise fixtures of requests
+and a stubbed Docker; they do not run the fork, a browser or a sandbox, so a
+green native run is not a preflight pass.
+
 ### Bumping the reference PDS
 
 Every sandbox PDS runs the image the pinned AiaB revision ships. The staged
