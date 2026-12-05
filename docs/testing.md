@@ -178,7 +178,7 @@ and journal projections around the restart. The latter loses a browser-client
 reply after Entryway has acknowledged publication; it is not an upstream
 uncertain-write drill.
 
-Run `./tests/local.sh incoming-late-cutover` to create and remove a disposable project. Its first managed PDS is built from the pinned #5831 upstream source. The standalone source runs the normal sandbox image. The browser verifies the destination email and uses the public Entryway and PDS endpoints to migrate two new accounts. Both check the source DID and PLC history during import, a source write caught up by revision, the single final migration operation, destination sign-in and write, and source deactivation. One account changes its handle at the source, reapproves the new PLC head, and retires its source keys through Entryway. The other submits through the destination PDS and keeps its original keys. A separate signup checks ordinary registration on the same PDS. Enrollment leaves `pds1` stock; the run then moves it to staged mode with a real successor (`stage-successor`, a PDS restart, `check` and `promote` with `modeDeclared`), so the promotion reports a `mode` change. The phase log is under `tests/artifacts/`.
+Run `./tests/local.sh incoming-late-cutover` to create and remove a disposable project. Its first managed PDS is the recorded reference image plus the committed port of #5831 (`tests/support/pds-stage`). The standalone source runs the normal sandbox image. The browser verifies the destination email and uses the public Entryway and PDS endpoints to migrate two new accounts. Both check the source DID and PLC history during import, a source write caught up by revision, the single final migration operation, destination sign-in and write, and source deactivation. One account changes its handle at the source, reapproves the new PLC head, and retires its source keys through Entryway. The other submits through the destination PDS and keeps its original keys. A separate signup checks ordinary registration on the same PDS. Enrollment leaves `pds1` stock; the run then moves it to staged mode with a real successor (`stage-successor`, a PDS restart, `check` and `promote` with `modeDeclared`), so the promotion reports a `mode` change. The phase log is under `tests/artifacts/`.
 
 ### Registry gates
 
@@ -752,10 +752,10 @@ sandbox state, generated credentials or private CA material in reports.
 
 ### Bumping the reference PDS
 
-Every sandbox PDS runs the image the pinned AiaB revision ships, except the
-staged `incoming-late-cutover` profile, which still builds its own PDS (0.5.64
-with the atproto #5831 port) until TECH-993. `pds1` and `pds2` run that image
-itself; `tests/support/start-pds.mjs` is mounted at
+Every sandbox PDS runs the image the pinned AiaB revision ships. The staged
+profiles' `pds1` runs that image plus exactly the committed port of atproto
+#5831 (four compiled files; see
+[PROVENANCE](../tests/atmosphere/PROVENANCE.md)). On every PDS, `tests/support/start-pds.mjs` is mounted at
 `/app/services/pds/start-pds.mjs`, so it imports the image's own
 `@atproto/pds` from `/app/node_modules`, not Entryway's. They run as user
 `0:0`: the image declares no `USER`, and the sandbox configurator writes the
@@ -768,12 +768,20 @@ Live preparation fails closed on drift (`tests/atmosphere/pds-release.mjs`):
   in the pinned checkout's `compose/pds.yaml`.
 - `./tests/local.sh prepare` requires the pulled image's `/app/package.json` to
   pin the record's `@atproto/pds` version.
+- With `ENTRYWAY_LATE_CUTOVER=1`, `./tests/local.sh prepare` also builds the staged
+  image and requires it to differ from the recorded image in exactly the four
+  patched files (`tests/atmosphere/stage_image.py`; containers are created and
+  exported, never started). `npm run test:stage-image` runs that comparison's
+  native Python tests (a separate CI step; the containerised contracts image
+  has no Python).
 - `./tests/local.sh up` requires every PDS container (`pds1`, `pds2`, `pds3`,
-  and `pds-history-c` when present) to run the recorded image, and the
+  and `pds-history-c` when present) to run the recorded image, except that the
+  late-cutover `pds1` must run the staged image, and the
   `@atproto/pds` version read from each container's `/app/package.json` to be
   identical and equal to the record. `/xrpc/_health` is not compared: the image
   reports its wrapper's distribution string (`0.4.x`), not the library version.
-  In the late-cutover profile `pds1` is the staged build and is excluded.
+  The overlay does not touch `/app/package.json`, so the staged `pds1` reports
+  the recorded version too.
 
 The native tests cover only the pure parts (parsing, comparison, version
 normalisation) in `tests/contracts/pds-release-drift.test.mjs`; the checks
@@ -797,7 +805,14 @@ Checklist:
    remove that pin when the issuer is upgraded
    (`tests/contracts/dependency-graph.test.mjs` checks the graph).
 4. Re-apply the [atproto #5831](https://github.com/bluesky-social/atproto/pull/5831)
-   port for the staged profile on the new PDS version.
+   port on the new PDS version: port it to the new `@atproto/pds` tag, replace
+   `tests/support/pds-stage/entryway-stage-incoming.patch`, and update
+   `stage.json` (revision, version, port head and tree, patch hash, overlay
+   hashes) and the PROVENANCE entry. The patch must apply to the tag cleanly: a
+   non-clean `git apply --check` stops the bump until the port is reviewed
+   again. The Dockerfile's self-check (the transpile step must reproduce the
+   new image's own bytes for the unpatched sources) must also pass; if it does
+   not, stop and decide how the files are built.
 5. Re-derive facts that depend on the PDS version (environment defaults,
    helper names, KEM key behaviour).
 6. From 0.6.2 on, check the PDS `dns.Resolver` handling before relying on it.
@@ -926,6 +941,7 @@ npm run test:unit
 npm run test:incoming-reconciliation
 npm run test:registry-transport
 npm run test:ci-lifecycle
+npm run test:stage-image
 ```
 
 Svelte SSR entries are compiled into `dist/ssr` by `npm run build`; the same

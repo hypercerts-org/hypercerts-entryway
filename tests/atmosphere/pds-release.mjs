@@ -70,18 +70,25 @@ export function assertImageVersionMatchesRecord(record, packageText) {
 }
 
 /**
- * Whether a container was created from the recorded image. A daemon reports
- * either the image ID or, with the containerd image store, its digest.
+ * Whether a container was created from its expected image. A daemon reports
+ * either the image ID or, with the containerd image store, its digest. The
+ * recorded image's digest is accepted only for hosts that run the recorded
+ * image; the staged pds1 must run the staged image's own ID, so a container
+ * still on the recorded image cannot pass for it.
  */
 export function assertContainerUsesImage(
   record,
-  { name, containerImage, imageId },
+  { name, containerImage, imageId, staged = false },
 ) {
   const digest = DIGEST_REFERENCE.exec(record.image)?.[1];
-  const accepted = new Set([imageId, digest].filter(Boolean));
+  const accepted = new Set(
+    (staged ? [imageId] : [imageId, digest]).filter(Boolean),
+  );
   if (!containerImage || !accepted.has(containerImage)) {
     throw new Error(
-      `${name} runs image ${containerImage || "(unknown)"}, not the recorded ${record.image}`,
+      staged
+        ? `${name} runs image ${containerImage || "(unknown)"}, not the staged image ${imageId}`
+        : `${name} runs image ${containerImage || "(unknown)"}, not the recorded ${record.image}`,
     );
   }
 }
@@ -108,7 +115,7 @@ const readRecord = (path) => JSON.parse(read(path));
 // Commands (arguments after the record path):
 //   record-vs-pin <compose/pds.yaml>
 //   image-version <package.json>
-//   container <name> <container-image> <image-id>
+//   container <name> <container-image> <image-id> [staged]
 //   same-version <name>=<package.json> ...
 // The entry check compares real paths so a symlinked or percent-encoded path
 // cannot skip the checks and exit 0.
@@ -123,8 +130,13 @@ if (
   } else if (command === "image-version") {
     assertImageVersionMatchesRecord(record, read(rest[0]));
   } else if (command === "container") {
-    const [name, containerImage, imageId] = rest;
-    assertContainerUsesImage(record, { name, containerImage, imageId });
+    const [name, containerImage, imageId, role] = rest;
+    assertContainerUsesImage(record, {
+      name,
+      containerImage,
+      imageId,
+      staged: role === "staged",
+    });
   } else if (command === "same-version") {
     const versions = Object.fromEntries(
       rest.map((pair) => {

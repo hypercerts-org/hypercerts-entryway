@@ -21,6 +21,16 @@ const pdsRelease = JSON.parse(
   readFileSync(join(root, "tests/atmosphere/pds-release.json"), "utf8"),
 );
 const pdsReleaseImage = pdsRelease.image;
+const pdsStage = JSON.parse(
+  readFileSync(join(root, "tests/support/pds-stage/stage.json"), "utf8"),
+);
+// What the launcher expects the staged image's build labels to say.
+const stageLabels = {
+  "base-image": pdsRelease.image,
+  "atproto-revision": pdsStage.atprotoRevision,
+  "port-tree": pdsStage.port.tree,
+  "patch-sha256": pdsStage.patch.sha256,
+};
 
 function run(mode, command = "incoming-before-signed-submit") {
   const dir = mkdtempSync(join(tmpdir(), "incoming-isolation-"));
@@ -283,7 +293,8 @@ exec "${realGit}" "$@"`,
   );
   script(
     "python3",
-    `if [[ "$1" == */tests/atmosphere/install.py ]]; then exit 0; fi
+    `# stage_image.py inspects real image tarballs; these tests only need its pass/fail gate.
+if [[ "$1" == */tests/atmosphere/install.py || "$1" == */tests/atmosphere/stage_image.py ]]; then exit 0; fi
 exec "${realPython}" "$@"`,
   );
   script(
@@ -322,6 +333,12 @@ case "$*" in
    touch "$barrier/ready"; for i in {1..100}; do [[ -f "$barrier/release" ]] && exit 0; sleep .1; done; exit 1;;
  *' create '*) echo pds-container;;
  *' cp '*) printf '{"dependencies":{"@atproto/pds":"${pdsRelease.atprotoPdsVersion}"}}' > "\${@: -1}";;
+ ${Object.entries(stageLabels)
+   .map(
+     ([label, value]) =>
+       `*'io.entryway.pds-stage.${label}'*) echo '${value}';;`,
+   )
+   .join("\n ")}
  *'image inspect'*) echo pds-image;;
  *'inspect'*'-1 --format {{.Image}}'*) echo pds-image;;
  *'inspect'*'State.Health.Status'*) echo healthy;;
