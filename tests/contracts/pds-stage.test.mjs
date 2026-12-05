@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
 
 // The staged incoming/return profile runs the recorded AiaB image plus exactly
 // the committed port of atproto #5831 (tests/support/pds-stage). These checks
@@ -105,16 +104,4 @@ test("provenance names the port and its pins", () => {
   ]) {
     assert.ok(provenance.includes(value), `PROVENANCE.md omits ${value}`);
   }
-});
-
-test("the image comparison and its labels pass their native tests", () => {
-  const result = spawnSync(
-    "python3",
-    ["-B", "tests/atmosphere/stage_image_test.py"],
-    {
-      cwd: new URL("../../", import.meta.url),
-      encoding: "utf8",
-    },
-  );
-  assert.equal(result.status, 0, result.stderr);
 });

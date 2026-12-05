@@ -755,7 +755,7 @@ sandbox state, generated credentials or private CA material in reports.
 Every sandbox PDS runs the image the pinned AiaB revision ships. The staged
 profiles' `pds1` runs that image plus exactly the committed port of atproto
 #5831 (four compiled files; see
-[PROVENANCE](../tests/atmosphere/PROVENANCE.md)). `pds1` and `pds2` run that image; `tests/support/start-pds.mjs` is mounted at
+[PROVENANCE](../tests/atmosphere/PROVENANCE.md)). On every PDS, `tests/support/start-pds.mjs` is mounted at
 `/app/services/pds/start-pds.mjs`, so it imports the image's own
 `@atproto/pds` from `/app/node_modules`, not Entryway's. They run as user
 `0:0`: the image declares no `USER`, and the sandbox configurator writes the
@@ -768,10 +768,12 @@ Live preparation fails closed on drift (`tests/atmosphere/pds-release.mjs`):
   in the pinned checkout's `compose/pds.yaml`.
 - `./tests/local.sh prepare` requires the pulled image's `/app/package.json` to
   pin the record's `@atproto/pds` version.
-- In the late-cutover profile `./tests/local.sh prepare` also builds the staged
+- With `ENTRYWAY_LATE_CUTOVER=1`, `./tests/local.sh prepare` also builds the staged
   image and requires it to differ from the recorded image in exactly the four
   patched files (`tests/atmosphere/stage_image.py`; containers are created and
-  exported, never started).
+  exported, never started). `npm run test:stage-image` runs that comparison's
+  native Python tests (a separate CI step; the containerised contracts image
+  has no Python).
 - `./tests/local.sh up` requires every PDS container (`pds1`, `pds2`, `pds3`,
   and `pds-history-c` when present) to run the recorded image, except that the
   late-cutover `pds1` must run the staged image, and the
@@ -939,6 +941,7 @@ npm run test:unit
 npm run test:incoming-reconciliation
 npm run test:registry-transport
 npm run test:ci-lifecycle
+npm run test:stage-image
 ```
 
 Svelte SSR entries are compiled into `dist/ssr` by `npm run build`; the same

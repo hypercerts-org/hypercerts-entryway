@@ -95,7 +95,7 @@ require_state() {
   guard_project
 }
 # Reference PDS drift checks (layers 2 and 3); the pure rules live in
-# tests/atmosphere/pds-release.mjs. Late cutover replaces pds1 with the staged build.
+# tests/atmosphere/pds-release.mjs. Under ENTRYWAY_LATE_CUTOVER=1 pds1 is checked against the staged build instead.
 pds_release_record="$root/tests/atmosphere/pds-release.json"
 pds_release() { node "$root/tests/atmosphere/pds-release.mjs" "$1" "$pds_release_record" "${@:2}"; }
 pds_release_hosts() {
@@ -151,16 +151,21 @@ export_image_filesystem() {
 # Every PDS container resolves to its expected image (pds1 in the late-cutover
 # profile runs the staged image) and reports the recorded library version.
 verify_pds_release_running() {
-  local image image_id staged_id host expected role scratch result=0 pairs=()
+  local image image_id staged_id='' host expected role scratch result=0 pairs=()
   image=$(node -p 'require(process.argv[1]).image' "$pds_release_record") || return 1
   image_id=$(docker --context "$DOCKER_CONTEXT" image inspect "$image" --format '{{.Id}}') || return 1
-  staged_id=$(docker --context "$DOCKER_CONTEXT" image inspect "$(staged_pds_tag)" --format '{{.Id}}') || return 1
+  # Only the late-cutover profile builds the staged image; other profiles never have it.
+  if [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 ]]; then
+    staged_id=$(docker --context "$DOCKER_CONTEXT" image inspect "$(staged_pds_tag)" --format '{{.Id}}') || return 1
+  fi
   scratch=$(mktemp -d) || return 1
   while IFS= read -r host; do
     expected=$image_id
-    [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 && "$host" == pds1 ]] && expected=$staged_id
     role=recorded
-    [[ "$expected" == "$staged_id" ]] && role=staged
+    if [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 && "$host" == pds1 ]]; then
+      expected=$staged_id
+      role=staged
+    fi
     pds_release container "$host" "$(docker --context "$DOCKER_CONTEXT" inspect "${project}-${host}-1" --format '{{.Image}}')" "$expected" "$role" || result=1
     # _health.version is the image wrapper's distribution string, so read the library from each container.
     docker --context "$DOCKER_CONTEXT" cp "${project}-${host}-1:/app/package.json" "$scratch/$host.json" > /dev/null || result=1
@@ -637,7 +642,9 @@ JS
       deno task sandbox check
     fi
     verify_pds_release_image
-    [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 ]] && { verify_staged_pds_image || exit 1; }
+    if [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 ]]; then
+      verify_staged_pds_image || exit 1
+    fi
     ;;
   up)
     if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
