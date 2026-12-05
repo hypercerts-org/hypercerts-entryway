@@ -6,6 +6,7 @@ import type { OperationClaim } from "../../database/operation-ownership.port.js"
 import { incomingCreationMethod } from "./incoming-authorization.js";
 import {
   requestDigest,
+  kemKeyResult,
   signingKeyResult,
 } from "../../accounts/operation-ownership.js";
 import type { OperationOwnership } from "../../accounts/operation-ownership.js";
@@ -66,6 +67,8 @@ export function createDurableArrivalProvisioning({
     installedSigningKey(): Promise<string>;
     pause(): Promise<void>;
     reserveSigningKey(): Promise<string>;
+    /** The destination's reserved KEM key; undefined when it holds none. */
+    reserveKemKey(): Promise<string | undefined>;
   };
   bindPending: ArrivalTransactor["bindProvisionedArrival"];
   placement: {
@@ -209,6 +212,29 @@ export function createDurableArrivalProvisioning({
           observe: async () => ({ state: "replay-safe" as const }),
         },
       );
+      // A non-staged creation names the reserved KEM key in the saved move. A
+      // staged account is created without a move, so its own key is read later.
+      const reservedKem = saved.staged
+        ? null
+        : await ownership.dispatch(
+            {
+              step: "incoming-kem-reservation",
+              target: saved.endpoint,
+              method: "com.atproto.server.reserveKemKey",
+              intent: { did: saved.did, pdsId: saved.pdsId },
+              ...(target.authorizeAttempt
+                ? { authorizeAttempt: target.authorizeAttempt }
+                : {}),
+            },
+            {
+              send: async () => ({
+                kemKey: (await target.reserveKemKey()) ?? null,
+              }),
+              project: (value) => kemKeyResult.project(value),
+              resume: (value) => kemKeyResult.resume(value),
+              observe: async () => ({ state: "replay-safe" as const }),
+            },
+          );
       const result = await arrivals.recordReservationResult(
         owner,
         (await read()).arrival.version,
@@ -218,6 +244,7 @@ export function createDurableArrivalProvisioning({
           pdsId: saved.pdsId,
           endpoint: saved.endpoint,
           signingKey: reserved.signingKey,
+          ...(reservedKem?.kemKey ? { kemKey: reservedKem.kemKey } : {}),
         },
       );
       if (result.kind === "reconciliation-required")
@@ -390,7 +417,10 @@ export function createDurableArrivalProvisioning({
         await signer.signArrivalMove(
           {
             handoffOperation: handoff.operation,
-            destination: { repositoryKey: saved.signingKey, kemKey: undefined },
+            destination: {
+              repositoryKey: saved.signingKey,
+              kemKey: saved.kemKey,
+            },
             endpoint: saved.plcEndpoint ?? saved.endpoint,
             handle: saved.handle,
             rotationKeys: destinationRotationKeys(saved),
@@ -421,7 +451,7 @@ export function createDurableArrivalProvisioning({
         String(await cidForCbor(move.operation)) !== move.cid ||
         parsedMove.prev !== creationHead ||
         parsedMove.verificationMethods.atproto !== saved.signingKey ||
-        parsedMove.verificationMethods.atproto_kem !== undefined ||
+        parsedMove.verificationMethods.atproto_kem !== saved.kemKey ||
         parsedMove.services.atproto_pds?.endpoint !==
           (saved.plcEndpoint ?? saved.endpoint) ||
         parsedMove.services.atproto_pds?.type !== "AtprotoPersonalDataServer" ||

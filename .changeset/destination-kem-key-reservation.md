@@ -1,0 +1,17 @@
+---
+"hypercerts-entryway": patch
+---
+
+For operators of Entryway-signed moves (incoming arrivals, external imports and
+managed moves): right after `reserveSigningKey`, Entryway now calls the
+destination's `com.atproto.server.reserveKemKey` with the same service
+authorization and names the returned key as `#atproto_kem` in the move it signs.
+
+- A destination that answers HTTP 501, 404 or the XRPC `MethodNotImplemented`
+  code has no such method, so the move names no KEM key. Any other failure
+  (5xx, network, authorization, malformed reply) stops the move with a stable
+  error code instead of omitting a key.
+- The previous host's `#atproto_kem` key is never carried over.
+- Fresh SQLite and PostgreSQL schemas add a nullable `arrival_reservations.kem_key`
+  column, stored in the same record as the reserved signing key. There is no
+  upgrade migration; databases are recreated.

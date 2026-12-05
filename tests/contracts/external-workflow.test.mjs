@@ -222,6 +222,16 @@ async function fixture({ concreteKey = false, historyStorage = false } = {}) {
       });
       return client.reserveTargetRepositoryKey(did, authorizeFirst);
     },
+    async reserveTargetKemKey(did) {
+      calls.push("reserve-kem-key");
+      if (!concreteKey) return undefined;
+      // The real client against a 0.5.36-like destination (see the fetch stub).
+      return new PdsMigrationClient({
+        ownership,
+        origin: host.url,
+        plcUrl: "https://plc.test",
+      }).reserveTargetKemKey(did);
+    },
     async createInactiveTarget() {
       calls.push("create-target");
       state.head = heads.moved;
@@ -1017,6 +1027,9 @@ test("registry external workflow imports the reserved revision and routes the re
   });
   let keyRequests = 0;
   globalThis.fetch = async (url) => {
+    // A 0.5.36-like destination has no reserveKemKey method.
+    if (new URL(url).pathname === "/xrpc/com.atproto.server.reserveKemKey")
+      return Response.json({ error: "MethodNotImplemented" }, { status: 501 });
     assert.equal(
       new URL(url).pathname,
       "/xrpc/com.atproto.server.reserveSigningKey",
@@ -1130,7 +1143,10 @@ test("registry import finalization rejects missing/wrong revisions and keeps the
     globalThis.fetch = originalFetch;
   });
   let requests = 0;
-  globalThis.fetch = async () => {
+  globalThis.fetch = async (url) => {
+    // A 0.5.36-like destination has no reserveKemKey; only key requests count.
+    if (new URL(url).pathname === "/xrpc/com.atproto.server.reserveKemKey")
+      return Response.json({ error: "MethodNotImplemented" }, { status: 501 });
     requests++;
     if (requests === 1) throw Error("lost key reply");
     return Response.json({ signingKey: didKey("c") });

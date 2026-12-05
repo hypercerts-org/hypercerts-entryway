@@ -112,6 +112,7 @@ function assertImmutableKeysUnchanged(
     "moveOperation",
     "moveOperationCid",
     "targetRepositoryKey",
+    "targetKemKey",
     "snapshotDigest",
   ] as const)
     if (saved[key] !== undefined && !isDeepStrictEqual(saved[key], after[key]))

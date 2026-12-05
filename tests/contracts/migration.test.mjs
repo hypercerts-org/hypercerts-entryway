@@ -17,7 +17,7 @@ import test from "node:test";
 import { exportJWK, generateKeyPair, jwtVerify } from "jose";
 import * as plc from "@did-plc/lib";
 import { Secp256k1MigrationPlcSigner } from "../../dist/src/plc/signing.js";
-import { Secp256k1Keypair } from "@atproto/crypto";
+import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import { cidForCbor } from "@atproto/common";
 import { eq } from "drizzle-orm";
 import { CID } from "multiformats/cid";
@@ -335,7 +335,15 @@ async function fixture(
       result = {
         signingKey: pds.id === "pds3" ? thirdKey.did() : targetKey.did(),
       };
-    else if (method === "com.atproto.admin.updateSubjectStatus") {
+    else if (method === "com.atproto.server.reserveKemKey") {
+      // 0.5.36-like hosts have no such method; a test sets `state.kem` for a
+      // 0.6.0-like destination or a failing reply.
+      const reply = state.kem?.[pds.id] ?? {
+        status: 501,
+        body: { error: "MethodNotImplemented" },
+      };
+      return Response.json(reply.body, { status: reply.status ?? 200 });
+    } else if (method === "com.atproto.admin.updateSubjectStatus") {
       assert.equal(
         authorization,
         `Basic ${Buffer.from(`admin:${pds.adminPassword}`).toString("base64")}`,
@@ -1440,6 +1448,72 @@ test("same-entryway migration preserves DID, snapshots before cutover, imports d
   assert.deepEqual(await f.db.read("active_did_transfers"), []);
   assert.ok(!f.state.calls.some((call) => call.includes("deleteAccount")));
 });
+
+test("a managed move names the KEM key the destination reserved", async (t) => {
+  const f = await fixture(t);
+  const kemKey = (await P256Keypair.create()).did();
+  f.state.kem = { pds2: { body: { kemKey } } };
+  await f.migration.importAccount(f.actor, {
+    did: f.row.did,
+    pdsId: "pds2",
+    token: "migration-proof",
+  });
+  assert.equal(f.getCurrent().verificationMethods.atproto_kem, kemKey);
+  assert.equal(f.getCurrent().verificationMethods.atproto, f.targetKey.did());
+  const calls = f.state.calls.filter((call) =>
+    call.startsWith("pds2/com.atproto.server.reserve"),
+  );
+  assert.deepEqual(calls.slice(0, 2), [
+    "pds2/com.atproto.server.reserveSigningKey",
+    "pds2/com.atproto.server.reserveKemKey",
+  ]);
+});
+
+for (const [name, reply] of [
+  ["HTTP 501", { status: 501, body: {} }],
+  [
+    "XRPC MethodNotImplemented",
+    { status: 400, body: { error: "MethodNotImplemented" } },
+  ],
+  ["404 for an unknown method", { status: 404, body: {} }],
+])
+  test(`a managed move to a destination answering ${name} names no KEM key`, async (t) => {
+    const f = await fixture(t);
+    f.state.kem = { pds2: reply };
+    await f.migration.importAccount(f.actor, {
+      did: f.row.did,
+      pdsId: "pds2",
+      token: "migration-proof",
+    });
+    assert.equal(f.getCurrent().verificationMethods.atproto_kem, undefined);
+    assert.equal(f.getCurrent().verificationMethods.atproto, f.targetKey.did());
+  });
+
+for (const [name, reply] of [
+  ["a 5xx", { status: 503, body: { error: "Unavailable" } }],
+  [
+    "an authorization refusal",
+    { status: 401, body: { error: "AuthRequired" } },
+  ],
+  ["a refusal", { status: 400, body: { error: "InvalidRequest" } }],
+  ["a body with no key", { status: 200, body: {} }],
+  ["a malformed key", { status: 200, body: { kemKey: "not-a-key" } }],
+])
+  test(`a managed move fails closed on ${name} from reserveKemKey and publishes nothing`, async (t) => {
+    const f = await fixture(t);
+    f.state.kem = { pds2: reply };
+    const before = f.getCurrent();
+    await assert.rejects(
+      f.migration.importAccount(f.actor, {
+        did: f.row.did,
+        pdsId: "pds2",
+        token: "migration-proof",
+      }),
+    );
+    assert.equal(f.getCurrent(), before);
+    assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds1");
+    assert.ok(!f.state.target.exists);
+  });
 
 for (const registryMode of [true])
   test(`managed retained return publishes and completes with both histories (registry=${registryMode})`, async (t) => {

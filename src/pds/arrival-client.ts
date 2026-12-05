@@ -1,5 +1,6 @@
 import { parseDidKey } from "@atproto/crypto";
 import { DomainError } from "../accounts/errors.js";
+import { reportsNoKemReservation } from "./xrpc-response.js";
 
 /** A stock PDS holds the reserved repository private key. This client only ever
  * receives public key material and never persists a returned session. */
@@ -181,6 +182,45 @@ export class ArrivalPdsClient {
       signal: AbortSignal.timeout(15_000),
     });
     return reservationSigningKey(await readPublicJson(response, method));
+  }
+  /** The destination's reserved `#atproto_kem` key, filed under the DID so
+   * creation with the saved move finds it. Undefined only when the destination
+   * definitively has no such method (it then holds no KEM key); any other
+   * failure propagates so the move never silently omits a key it should name. */
+  public async reserveKemKey(
+    did: string,
+    authorization?: string,
+  ): Promise<string | undefined> {
+    const method = "com.atproto.server.reserveKemKey";
+    const response = await (this.options.fetch ?? fetch)(this.#url(method), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(authorization ? { authorization } : {}),
+      },
+      body: JSON.stringify({ did }),
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) {
+      const body: unknown = await response.json().catch(() => null);
+      if (
+        reportsNoKemReservation(
+          response.status,
+          isRecord(body) ? body.error : undefined,
+        )
+      )
+        return undefined;
+      throw upstreamFailure(method, response.status);
+    }
+    const value = await readPublicJson(response, method);
+    if (
+      !isRecord(value) ||
+      typeof value.kemKey !== "string" ||
+      !/^did:key:z[1-9A-HJ-NP-Za-km-z]+$/.test(value.kemKey)
+    )
+      throw invalidResponse(method);
+    return value.kemKey;
   }
   async #query(
     method: string,

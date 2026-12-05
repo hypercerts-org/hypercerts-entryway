@@ -4,6 +4,7 @@ import {
   verifyRetainedRepositories,
 } from "../../pds/repository-verification.js";
 import {
+  kemKeyResult,
   noExternalResult,
   requestDigest,
   signingKeyResult,
@@ -15,7 +16,10 @@ import { cidForCbor } from "@atproto/common";
 import { HttpError } from "../../http/http-error.mjs";
 import { registryPlcEndpoint } from "../../plc/policy.js";
 import { readCustodyObservation } from "../../plc/observations.js";
-import { readXrpcResponse } from "../../pds/xrpc-response.js";
+import {
+  readXrpcResponse,
+  reportsNoKemReservation,
+} from "../../pds/xrpc-response.js";
 import { snapshotPdsRegistryVerifier } from "../../pds/registry-targets.mjs";
 import {
   authorizeRegistryAttempt,
@@ -350,6 +354,38 @@ export async function createAccountMigration({
       },
     );
   };
+  // Reserved right after the signing key, under the same claim and placement.
+  // The move names this key; a destination with no such method holds none.
+  const reserveKemKey = (did, target, head) =>
+    ownership.dispatch(
+      {
+        step: `reserve-target-kem-key:${head}`,
+        target: target.url,
+        method: "com.atproto.server.reserveKemKey",
+        intent: { did },
+        authorizeAttempt: authorizeRegistryAttempt(
+          db,
+          placement,
+          registryVerifier,
+          target,
+        ),
+      },
+      {
+        ...kemKeyResult,
+        send: async () => {
+          try {
+            return await pdsXrpc(target, "com.atproto.server.reserveKemKey", {
+              did,
+            });
+          } catch (error_) {
+            if (reportsNoKemReservation(error_.status, error_.error))
+              return { kemKey: null };
+            throw error_;
+          }
+        },
+        observe: async () => ({ state: "replay-safe" }),
+      },
+    );
   const request = async (pds, url, init = {}, limit = maxBytes) => {
     const response = await fetchPds(
       pds,
@@ -578,12 +614,20 @@ export async function createAccountMigration({
           (await cidForCbor(current)).toString(),
         )
       ).signingKey;
+    // A return names the retained host's own key, read at intent time.
+    const kemKey = operation.returnIntent
+      ? operation.returnIntent.kemKey
+      : ((
+          await reserveKemKey(
+            operation.did,
+            target,
+            (await cidForCbor(current)).toString(),
+          )
+        ).kemKey ?? undefined);
+    const kemChange = kemKey === undefined ? {} : { kemKey };
     const expected = await accounts.plcSigner.signManagedMove(
       current,
-      {
-        repositoryKey: reservedKey,
-        kemKey: operation.returnIntent?.kemKey,
-      },
+      { repositoryKey: reservedKey, kemKey },
       operation.targetPlcEndpoint,
       async (candidate, facts) => {
         if (operation.requestedPlcOp) {
@@ -614,6 +658,7 @@ export async function createAccountMigration({
           String(await cidForCbor(signed)),
           {
             signingKey: reservedKey,
+            ...kemChange,
             sourceSigningKey: normalized.verificationMethods.atproto,
           },
           authorize,
@@ -639,6 +684,7 @@ export async function createAccountMigration({
       plcOp: signed,
       plcOpCid: (await cidForCbor(signed)).toString(),
       signingKey: reservedKey,
+      ...kemChange,
       sourceSigningKey: normalized.verificationMethods.atproto,
     };
   };

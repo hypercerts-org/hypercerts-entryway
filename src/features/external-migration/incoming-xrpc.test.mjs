@@ -1492,3 +1492,87 @@ test("a late initial-password install is refused on an active account with no pa
   );
   assert.equal(await f.legacy.hasPassword(f.did), false);
 });
+
+const kemInvite = async (s) => ({
+  handle,
+  inviteCode: await invite(s.f),
+});
+const reservedKem = async (f) =>
+  (await rows(f, "arrival_reservations")).map((row) => row.kem_key);
+
+test("a destination that reserves a KEM key has it persisted with the signing key and named by the move", async (t) => {
+  const s = await published(t);
+  const kemKey = (await P256Keypair.create()).did();
+  s.f.backendState.kemReply = { body: { kemKey } };
+  const response = await create(s, await kemInvite(s));
+  assert.equal(response.status, 200, response.text);
+  assert.deepEqual(await reservedKem(s.f), [kemKey]);
+  const move = await savedMove(s.f);
+  assert.equal(move.verificationMethods.atproto_kem, kemKey);
+  assert.equal(
+    move.verificationMethods.atproto,
+    (await rows(s.f, "arrival_reservations"))[0].signing_key,
+  );
+  assert.ok(!JSON.stringify(response.json).includes(kemKey));
+});
+
+for (const [name, reply] of [
+  ["HTTP 501", { status: 501, body: {} }],
+  [
+    "XRPC MethodNotImplemented",
+    { status: 400, body: { error: "MethodNotImplemented" } },
+  ],
+  ["404 for an unknown method", { status: 404, body: {} }],
+]) {
+  test(`a destination answering ${name} holds no KEM key and the move names none`, async (t) => {
+    const s = await published(t);
+    s.f.backendState.kemReply = reply;
+    const response = await create(s, await kemInvite(s));
+    assert.equal(response.status, 200, response.text);
+    assert.deepEqual(await reservedKem(s.f), [null]);
+    assert.equal(
+      (await savedMove(s.f)).verificationMethods.atproto_kem,
+      undefined,
+    );
+  });
+}
+
+for (const [name, reply] of [
+  ["a 5xx", { status: 503, body: { error: "Unavailable" } }],
+  [
+    "an authorization refusal",
+    { status: 401, body: { error: "AuthRequired" } },
+  ],
+  ["a refusal", { status: 400, body: { error: "InvalidRequest" } }],
+  ["a body with no key", { status: 200, body: {} }],
+  ["a malformed key", { status: 200, body: { kemKey: "not-a-key" } }],
+]) {
+  test(`${name} from reserveKemKey fails closed with no move and no account`, async (t) => {
+    const s = await published(t);
+    s.f.backendState.kemReply = reply;
+    const response = await create(s, await kemInvite(s));
+    assert.notEqual(response.status, 200);
+    assert.ok(response.json?.error, response.text);
+    assert.equal(s.f.backendState.creates, 0);
+    assert.equal(
+      (await rows(s.f, "arrival_signed_operations")).filter(
+        (row) => row.kind === "destination-move",
+      ).length,
+      0,
+    );
+    assert.deepEqual(await reservedKem(s.f), [null]);
+  });
+}
+
+test("the previous host's KEM key is never carried into the destination move", async (t) => {
+  const s = await published(t);
+  s.f.backendState.kemReply = { status: 501, body: {} };
+  const response = await create(s, await kemInvite(s));
+  assert.equal(response.status, 200, response.text);
+  const handoff = JSON.stringify(s.prepared.handoff);
+  assert.ok(!handoff.includes("atproto_kem"));
+  assert.equal(
+    (await savedMove(s.f)).verificationMethods.atproto_kem,
+    undefined,
+  );
+});

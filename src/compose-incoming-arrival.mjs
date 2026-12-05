@@ -258,6 +258,8 @@ export async function composeIncomingArrival({
               : authorization,
           ),
         ),
+      reserveKemKey: () =>
+        withClient(({ transport }) => transport.reserveKemKey(saved.did)),
       reserveSigningKey: () =>
         withClient(async ({ transport, serviceAuthorization }) =>
           transport.reserveSigningKey(

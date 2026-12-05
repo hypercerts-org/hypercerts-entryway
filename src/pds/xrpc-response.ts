@@ -84,6 +84,17 @@ export async function readXrpcResponse(
   throw failure;
 }
 
+/** A destination that definitively has no `reserveKemKey` method holds no KEM
+ * key to reserve: its move names none. Only a not-implemented answer (HTTP 501
+ * or 404, or the XRPC MethodNotImplemented code) qualifies; every other
+ * failure must stop the move rather than omit the key. */
+export function reportsNoKemReservation(
+  status: unknown,
+  code: unknown,
+): boolean {
+  return status === 501 || status === 404 || code === "MethodNotImplemented";
+}
+
 /** The 0.6.0 PDS refuses an operation whose `#atproto_kem` key is not the one
  * it holds, or that would remove it, with this stable error code. */
 const incorrectKemKey = "IncorrectKemKey";

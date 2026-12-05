@@ -182,6 +182,11 @@ export function validateMigrationWorkflow(value: unknown): MigrationWorkflow {
       "ManualRecoveryRequired",
       "Stored target repository key is invalid",
     );
+  if (value.targetKemKey !== undefined && !isDidKey(value.targetKemKey))
+    return invalid(
+      "ManualRecoveryRequired",
+      "Stored target KEM key is invalid",
+    );
   if (
     value.handoffOperation !== undefined ||
     value.handoffOperationCid !== undefined

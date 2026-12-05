@@ -206,3 +206,50 @@ test("the 0.6.0 IncorrectKemKey refusal is a stable completed PLC rejection", as
       null,
     );
 });
+
+// reserveKemKey: only a definite not-implemented answer reports "no KEM key".
+const { ArrivalPdsClient } =
+  await import("../../dist/src/pds/arrival-client.js");
+const kemClient = (reply) =>
+  new ArrivalPdsClient({
+    endpoint: pdsUrl,
+    did: "did:plc:abcdefghijklmnopqrstuvwx",
+    fetch: async () => reply(),
+  });
+for (const [name, reply] of [
+  ["HTTP 501", () => Response.json({}, { status: 501 })],
+  ["404", () => new Response("", { status: 404 })],
+  [
+    "MethodNotImplemented",
+    () => Response.json({ error: "MethodNotImplemented" }, { status: 400 }),
+  ],
+])
+  test(`reserveKemKey reports no key for ${name}`, async () => {
+    assert.equal(await kemClient(reply).reserveKemKey("did:plc:x"), undefined);
+  });
+test("reserveKemKey returns the reserved key", async () => {
+  const kemKey = (await P256Keypair.create()).did();
+  assert.equal(
+    await kemClient(() => Response.json({ kemKey })).reserveKemKey("did:plc:x"),
+    kemKey,
+  );
+});
+for (const [name, reply] of [
+  ["a 5xx", () => Response.json({}, { status: 503 })],
+  ["an authorization refusal", () => Response.json({}, { status: 401 })],
+  ["a body with no key", () => Response.json({})],
+  ["a non-key value", () => Response.json({ kemKey: "nope" })],
+])
+  test(`reserveKemKey fails closed with AccountUnavailable on ${name}`, async () => {
+    await assert.rejects(kemClient(reply).reserveKemKey("did:plc:x"), {
+      code: "AccountUnavailable",
+    });
+  });
+test("reserveKemKey does not swallow a network failure", async () => {
+  await assert.rejects(
+    kemClient(() => {
+      throw new TypeError("fetch failed");
+    }).reserveKemKey("did:plc:x"),
+    TypeError,
+  );
+});

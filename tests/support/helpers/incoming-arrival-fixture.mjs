@@ -238,6 +238,20 @@ function backendFetch(context) {
         ? activationResponse(context, options)
         : pauseResponse(context, options);
     }
+    // A 0.5.36-like destination has no reserveKemKey; a test sets
+    // `backendState.kemReply` to model a 0.6.0-like one or a failure.
+    if (route.endsWith("reserveKemKey"))
+      return backendState.kemReply
+        ? Response.json(backendState.kemReply.body, {
+            status: backendState.kemReply.status ?? 200,
+          })
+        : Response.json(
+            {
+              error: "MethodNotImplemented",
+              message: "Method Not Implemented",
+            },
+            { status: 501 },
+          );
     return reservationResponse(context, url, options);
   };
 }
@@ -503,6 +517,7 @@ export async function fixture(
     mode: "normal",
     reservation: mutation,
     exactMove: null,
+    kemReply: null,
     adminExtras: {},
   };
 

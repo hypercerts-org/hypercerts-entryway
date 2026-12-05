@@ -288,6 +288,8 @@ export const arrival_reservations = table(
       .primaryKey()
       .references(() => arrivals.operation_id),
     signing_key: text("signing_key"),
+    // The destination's reserved #atproto_kem key; null when it holds none.
+    kem_key: text("kem_key"),
     uncertain_reason: text("uncertain_reason"),
     uncertain_at: count("uncertain_at"),
     recorded_at: count("recorded_at"),
@@ -300,6 +302,10 @@ export const arrival_reservations = table(
     check(
       "arrival_reservation_key",
       sql`(${t.signing_key} IS NULL) OR ${t.signing_key} LIKE 'did:key:z%'`,
+    ),
+    check(
+      "arrival_reservation_kem_key",
+      sql`(${t.kem_key} IS NULL) OR (${t.signing_key} IS NOT NULL AND ${t.kem_key} LIKE 'did:key:z%')`,
     ),
   ],
 );

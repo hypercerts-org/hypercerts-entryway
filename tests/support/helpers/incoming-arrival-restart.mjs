@@ -257,6 +257,8 @@ globalThis.fetch = async (url, options) => {
     await stop("intent-response-missing");
     return Response.json({ signingKey: load().repository });
   }
+  if (method.endsWith("reserveKemKey"))
+    return Response.json({ error: "MethodNotImplemented" }, { status: 501 });
   if (method.endsWith("getAccountInfo"))
     return load().actor
       ? Response.json(load().actor)
