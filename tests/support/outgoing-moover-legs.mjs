@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
 import { matchDepartureAttempts } from "./helpers/outgoing-moover.mjs";
+import { forkSurface } from "./outgoing-moover-fork-surface.mjs";
 import { isStepToken } from "./outgoing-moover-preflight.mjs";
+import { evaluateSpacesAdmission } from "./outgoing-moover-traffic.mjs";
 
-// The A0' legs, carried part: PAR, callback, code exchange, sessions and the
-// zero-move buckets. A leg is a pure function of the records of
+// The A0' legs: PAR, callback, code exchange, sessions and the zero-move
+// buckets (carried from the old preflight), then the refresh, the resource
+// nonce challenges, the Spaces counts, the unchanged canonical head and the
+// control run's two refusals. A leg is a pure function of the records of
 // `createTrafficRecorder(...).snapshot()` (the facts were captured when each
 // response arrived, so no leg reads a body, a header or a browser) and of the
-// runtime origins and fixture identity the recorder was built from.
+// runtime origins and fixture identity the recorder was built from. The head
+// leg is the exception by design: it judges two independent reads that never
+// pass through the browser.
 //
 // A leg returns frozen plain data and never throws on a failed rule:
 //   { ok: true,  counts }
@@ -18,9 +24,9 @@ import { isStepToken } from "./outgoing-moover-preflight.mjs";
 // rule runs, so a failing leg still reports them. A non-assertion error is a
 // defect in the harness and propagates.
 //
-// The Space requests (kinds space-*) are not judged here: the per-load
-// admission (`evaluateSpacesAdmission`) owns them, and they are not counted in
-// any zero-move bucket.
+// The Space requests (kinds space-*) are not judged by the zero-move leg: the
+// per-load admission (`evaluateSpacesAdmission`) owns them, `spacesLeg` wraps
+// it, and they are not counted in any zero-move bucket.
 
 const rejectionStatuses = [400, 401, 403];
 const getSessionPath = "/xrpc/com.atproto.server.getSession";
@@ -308,5 +314,224 @@ export function zeroMoveLeg(records) {
       0,
       "unexpected XRPC read outside the per-origin readable map",
     );
+  });
+}
+
+const tokenWrite = issuerWrite("/oauth/token");
+const isNonceRejection = (record) =>
+  record.facts?.rejection?.error === "use_dpop_nonce";
+
+// Refresh: the fork's reload after the idle produced exactly one 200
+// refresh_token grant with a DPoP proof and the fixture `sub`, at most one
+// use_dpop_nonce challenge before it and nothing after it, and no
+// authorization_code grant requested from the first refresh request on.
+// `token-nonce-challenges` counts the challenges of the whole token endpoint,
+// whatever the grant, because the pass pattern bounds the endpoint, not the
+// refresh.
+export function refreshLeg(records, runtime) {
+  const tokens = records.filter(tokenWrite);
+  const refreshes = tokens.filter(
+    ({ grantType }) => grantType === "refresh_token",
+  );
+  const granted = refreshes.filter(
+    ({ facts }) =>
+      facts?.status === 200 &&
+      facts.proof === true &&
+      facts.tokenSub === runtime.did,
+  );
+  const counts = {
+    "refresh-grants": granted.length,
+    "token-nonce-challenges": tokens.filter(isNonceRejection).length,
+  };
+  return runLeg(counts, (reach) => {
+    reach("await-refresh-leg");
+    assert.ok(refreshes.length > 0, "no refresh_token request was observed");
+    reach("await-refresh-challenge-shape");
+    const [grant] = matchDepartureAttempts(refreshes.map(attemptOf), [
+      {
+        origin: runtime.issuer,
+        pathname: "/oauth/token",
+        method: "POST",
+        outcome: 200,
+      },
+    ]);
+    reach("await-refresh-dpop-header");
+    assert.ok(grant.record.facts.proof === true);
+    reach("await-refresh-subject");
+    assert.equal(grant.record.facts.tokenSub, runtime.did);
+    reach("await-refresh-no-code-grant");
+    assert.ok(
+      !tokens.some(
+        (record) =>
+          record.grantType === "authorization_code" &&
+          record.seq > refreshes[0].seq,
+      ),
+      "no authorization_code grant follows the refresh",
+    );
+  });
+}
+
+// Resource nonce challenges: a managed-origin 401 use_dpop_nonce challenge
+// is well formed (the DPoP-Nonce header was present and the body was read on
+// arrival), and the challenges are at most one per document load that holds a
+// session (the pass pattern's relation, not a per-load maximum). A load holds
+// a session when it read the session body, as in the Spaces admission.
+export function resourceNonceLeg(records) {
+  const challenges = records.filter(
+    (record) =>
+      record.role === "managed" &&
+      record.facts?.status === 401 &&
+      isNonceRejection(record),
+  );
+  const loadsWithSession = splitLoads(records).filter((load) =>
+    load.some(
+      (record) =>
+        record.kind === "xrpc-read" &&
+        record.role === "managed" &&
+        record.pathname === getSessionPath &&
+        record.facts?.session,
+    ),
+  ).length;
+  const counts = {
+    "pds-nonce-challenges": challenges.length,
+    "loads-with-session": loadsWithSession,
+  };
+  return runLeg(counts, (reach) => {
+    reach("await-resource-nonce-header");
+    assert.ok(
+      challenges.every(({ facts }) => facts.rejection.nonce),
+      "every resource challenge carried a DPoP nonce header",
+    );
+    reach("await-resource-nonce-count");
+    assert.ok(
+      challenges.length <= loadsWithSession,
+      "at most one resource nonce challenge per document load with a session",
+    );
+  });
+}
+
+// Spaces counts: the per-load admission (`evaluateSpacesAdmission`) holds,
+// every document load with a session sent exactly one logical managed read
+// (the admission lets a read follow only its own load's answered post, so one
+// read per load also means one post per load), and the destination probe was
+// sent exactly once. A failed admission names its rule as the step. The counts
+// are taken from the records, with a nonce challenge that precedes a read
+// folded into that read.
+export function spacesLeg(records, destinationMarks) {
+  const ofKind = (kind) => records.filter((record) => record.kind === kind);
+  const { mayBePrecededBy } = forkSurface.spaces.perLoadWithSession.managedRead;
+  const challenge = ({ facts }) =>
+    facts?.status === mayBePrecededBy.status &&
+    facts.rejection?.error === mayBePrecededBy.error;
+  const counts = {
+    "spaces-managed-posts": ofKind("space-managed-post").length,
+    "spaces-managed-reads": ofKind("space-managed-read").filter(
+      (record) => !challenge(record),
+    ).length,
+    "spaces-target-posts": ofKind("space-target-post").length,
+  };
+  return runLeg(counts, (reach) => {
+    const admission = evaluateSpacesAdmission(records, destinationMarks);
+    reach(admission.ok ? "await-spaces-admission" : `await-${admission.rule}`);
+    assert.ok(admission.ok, "the per-load Spaces admission holds");
+    reach("await-spaces-managed-per-load");
+    const { loadsWithSession, managedReads } = admission.counts;
+    assert.ok(loadsWithSession > 0, "a load with a session was observed");
+    assert.equal(managedReads, loadsWithSession);
+    reach("await-spaces-target-post");
+    assert.equal(admission.counts.targetPosts, 1);
+  });
+}
+
+// Head unchanged: the independent reads after the wizard was staged equal the
+// baseline. `baseline` and `observed` are plain
+// `{ managedStatus, targetStatus, head: { cid, operation } }` values read
+// outside the browser: the managed host still reports the account active,
+// the move target still has no repo, and the PLC head is the same operation.
+export function headUnchangedLeg(baseline, observed) {
+  return runLeg({}, (reach) => {
+    reach("await-managed-repo-status");
+    assert.equal(observed.managedStatus, "active");
+    assert.equal(observed.managedStatus, baseline.managedStatus);
+    reach("await-move-target-repo-status");
+    assert.equal(observed.targetStatus, "not-found");
+    assert.equal(observed.targetStatus, baseline.targetStatus);
+    reach("await-canonical-head-read");
+    // A missing head on both sides must not read as an unchanged one.
+    assert.equal(typeof observed.head?.cid, "string");
+    assert.deepEqual(observed.head, baseline.head);
+  });
+}
+
+// The control run's origins of the production services the fork would fall
+// back to if its configured resolver or directory were refused. They are
+// supplied by the caller (the control variant owns the wrong configuration);
+// each must be a bare origin, and none may be a runtime origin.
+function assertProductionOrigins(records, production, runtime) {
+  for (const list of [
+    production.resolverOrigins,
+    production.directoryOrigins,
+  ]) {
+    assert.ok(Array.isArray(list) && list.length > 0);
+    for (const origin of list) {
+      assert.equal(new URL(origin).origin, origin);
+      assert.ok(!Object.values(runtime).includes(origin));
+    }
+  }
+  assert.ok(Array.isArray(records));
+}
+
+const attemptsTo = (records, origins) =>
+  records.filter(({ origin }) => origins.includes(origin));
+const parRequests = (records) =>
+  records.filter(issuerWrite("/oauth/par")).length;
+const codeRequests = (records) =>
+  records.filter(
+    (record) => tokenWrite(record) && record.grantType === "authorization_code",
+  ).length;
+
+// Control, resolver half: with the fork's handle resolver configured wrong,
+// the sign-in never reached the issuer (no PAR, no authorization-code grant
+// requested) and nothing was attempted at a production resolver origin, even
+// a request that never got a response.
+export function controlResolverLeg(records, production, runtime) {
+  assertProductionOrigins(records, production, runtime);
+  const counts = {
+    "par-requests": parRequests(records),
+    "code-grants": codeRequests(records),
+    "production-resolver-attempts": attemptsTo(
+      records,
+      production.resolverOrigins,
+    ).length,
+  };
+  return runLeg(counts, (reach) => {
+    reach("await-control-resolver-production");
+    assert.equal(counts["production-resolver-attempts"], 0);
+    reach("await-control-resolver-par");
+    assert.equal(counts["par-requests"], 0);
+    reach("await-control-resolver-code");
+    assert.equal(counts["code-grants"], 0);
+  });
+}
+
+// Control, directory half: with the fork's PLC directory configured wrong,
+// nothing was attempted at a production directory origin, and the fork never
+// read the sandbox PLC directory (the recorder sees only what the fork's
+// browser requests; the baseline reads are made outside it).
+export function controlDirectoryLeg(records, production, runtime) {
+  assertProductionOrigins(records, production, runtime);
+  const counts = {
+    "production-directory-attempts": attemptsTo(
+      records,
+      production.directoryOrigins,
+    ).length,
+    "sandbox-plc-reads-from-fork": records.filter(({ role }) => role === "plc")
+      .length,
+  };
+  return runLeg(counts, (reach) => {
+    reach("await-control-directory-production");
+    assert.equal(counts["production-directory-attempts"], 0);
+    reach("await-control-directory-plc");
+    assert.equal(counts["sandbox-plc-reads-from-fork"], 0);
   });
 }

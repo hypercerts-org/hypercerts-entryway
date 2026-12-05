@@ -5,13 +5,29 @@ import { forkOrigin } from "./outgoing-moover-gate.mjs";
 import {
   callbackLeg,
   codeExchangeLeg,
+  controlDirectoryLeg,
+  controlResolverLeg,
+  headUnchangedLeg,
   parLeg,
+  refreshLeg,
+  resourceNonceLeg,
   sessionsLeg,
+  spacesLeg,
   terminalOauthLeg,
   zeroMoveLeg,
 } from "./outgoing-moover-legs.mjs";
-import { isStepToken } from "./outgoing-moover-preflight.mjs";
-import { createTrafficRecorder } from "./outgoing-moover-traffic.mjs";
+import {
+  createPreflightLedger,
+  evaluatePreflightReceipts,
+  isStepToken,
+  parsePreflightReceiptLine,
+  preflightCountNames,
+  preflightPatterns,
+} from "./outgoing-moover-preflight.mjs";
+import {
+  createTrafficRecorder,
+  spacesAdmissionRules,
+} from "./outgoing-moover-traffic.mjs";
 
 // Every traffic case of the old preflight test file (97439db) is a row below,
 // with the same step token and outcome, unless a row's `moved` says why not.
@@ -1348,4 +1364,869 @@ test("the legs read the records and nothing else", () => {
     /\bfetch\(/,
   ])
     assert.doesNotMatch(source, forbidden, String(forbidden));
+});
+
+// === C4b: refresh, resource nonce, Spaces counts, head, control ===========
+// Rows below drive the real recorder with fake request and response objects,
+// as the carried rows do, from scenarios that are not the sign-in clean run.
+
+const authorized = { ...proof, authorization: "DPoP synthetic-token" };
+const spaceUrl = (origin, method, query = "") =>
+  `${origin}/xrpc/com.atproto.space.${method}${query}`;
+const rejection = (error) => JSON.stringify({ error, message: "refused" });
+
+// One fork document load that holds a session, then its Spaces requests.
+// Each part can be changed or dropped by name.
+function sessionLoad(
+  ex,
+  recorder,
+  {
+    path = "/moover",
+    challenge = false,
+    post = {},
+    read = {},
+    target = null,
+  } = {},
+) {
+  ex.navigate();
+  openLoad(ex, path);
+  if (challenge) emitSession(ex, { challenge: true });
+  emitSession(ex);
+  if (post !== null) {
+    const { url = spaceUrl(runtime.managed, "authorizeSpaceSync"), ...answer } =
+      post;
+    exchange(ex, url, "POST", {
+      requestBody: "{}",
+      headers: authorized,
+      status: 400,
+      body: rejection("InvalidRequest"),
+      ...answer,
+    });
+  }
+  if (read !== null) {
+    const {
+      url = spaceUrl(runtime.managed, "listSpaces", "?limit=1"),
+      ...answer
+    } = read;
+    exchange(ex, url, "GET", {
+      headers: authorized,
+      status: 403,
+      body: rejection("ScopeMissingError"),
+      ...answer,
+    });
+  }
+  if (target !== null) {
+    recorder.markDestinationChosen();
+    const { url = spaceUrl(runtime.target, "authorizeSpaceSync"), ...answer } =
+      target;
+    exchange(ex, url, "POST", {
+      requestBody: "{}",
+      status: 400,
+      body: rejection("InvalidRequest"),
+      ...answer,
+    });
+  }
+}
+
+function resumeRefresh(ex, { challenge = false, grant = {} } = {}) {
+  if (challenge)
+    issuerPost(ex, "/oauth/token", {
+      requestBody: "grant_type=refresh_token&refresh_token=z",
+      ...nonceChallenge,
+    });
+  emitCodeExchange(ex, { grant: "refresh_token", ...grant });
+}
+
+// The whole main run on managed 0.6.0, in the order of plan 012 section 1.1:
+// the sign-in, the callback load with the destination probe, the resume
+// reload, then the reload after the idle that refreshes the token.
+function mainRun(ex, recorder, { refresh = {}, last = {} } = {}) {
+  cleanRun(ex);
+  // The callback document already holds the session (cleanRun); its Spaces
+  // requests and the destination probe follow.
+  exchange(ex, spaceUrl(runtime.managed, "authorizeSpaceSync"), "POST", {
+    requestBody: "{}",
+    headers: authorized,
+    status: 400,
+    body: rejection("InvalidRequest"),
+  });
+  exchange(ex, spaceUrl(runtime.managed, "listSpaces", "?limit=1"), "GET", {
+    headers: authorized,
+    status: 403,
+    body: rejection("ScopeMissingError"),
+  });
+  recorder.markDestinationChosen();
+  exchange(ex, spaceUrl(runtime.target, "authorizeSpaceSync"), "POST", {
+    requestBody: "{}",
+    status: 400,
+    body: rejection("InvalidRequest"),
+  });
+  sessionLoad(ex, recorder);
+  ex.navigate();
+  openLoad(ex, "/moover");
+  resumeRefresh(ex, { challenge: true, ...refresh });
+  emitSession(ex, { challenge: true });
+  emitSession(ex);
+  exchange(ex, spaceUrl(runtime.managed, "authorizeSpaceSync"), "POST", {
+    requestBody: "{}",
+    headers: authorized,
+    status: 400,
+    body: rejection("InvalidRequest"),
+  });
+  exchange(ex, spaceUrl(runtime.managed, "listSpaces", "?limit=1"), "GET", {
+    headers: authorized,
+    status: 403,
+    body: rejection("ScopeMissingError"),
+  });
+  last.emit?.(ex, recorder);
+}
+
+const production = {
+  resolverOrigins: ["https://resolver.production.invalid"],
+  directoryOrigins: ["https://plc.production.invalid"],
+};
+const baselineHead = {
+  managedStatus: "active",
+  targetStatus: "not-found",
+  head: { cid: "bafyreisynthetic", operation: { type: "plc_operation" } },
+};
+
+const legsC4b = {
+  refresh: (records) => refreshLeg(records, runtime),
+  nonce: (records) => resourceNonceLeg(records),
+  spaces: (records, recorder) =>
+    spacesLeg(records, recorder.destinationMarks()),
+  resolver: (records) => controlResolverLeg(records, production, runtime),
+  directory: (records) => controlDirectoryLeg(records, production, runtime),
+};
+
+async function observe(scenario, recorderOptions) {
+  const ex = fakeExchanges();
+  const recorder = createTrafficRecorder(runtime, recorderOptions);
+  ex.connect(recorder);
+  scenario(ex, recorder);
+  return { records: await recorder.snapshot(), recorder, ex };
+}
+
+const rowsC4b = [];
+const rowC4b = (id, from, leg, scenario, expect, counts) =>
+  rowsC4b.push({ id, from, leg, scenario, expect, counts });
+
+// Refresh. Each of these starts from the sign-in, the idle and the reload.
+const refreshRun = (refresh, extra) => (ex, recorder) => {
+  cleanRun(ex);
+  ex.navigate();
+  openLoad(ex, "/moover");
+  refresh?.(ex);
+  extra?.(ex, recorder);
+};
+const refreshCounts = (grants, challenges) => ({
+  "refresh-grants": grants,
+  "token-nonce-challenges": challenges,
+});
+rowC4b(
+  "refresh-one-grant",
+  "new: exactly one 200 refresh_token grant with DPoP and the fixture sub",
+  "refresh",
+  refreshRun((ex) => resumeRefresh(ex)),
+  pass,
+  refreshCounts(1, 0),
+);
+rowC4b(
+  "refresh-after-one-nonce-challenge",
+  "new: one use_dpop_nonce challenge may precede the grant",
+  "refresh",
+  refreshRun((ex) => resumeRefresh(ex, { challenge: true })),
+  pass,
+  refreshCounts(1, 1),
+);
+rowC4b(
+  "refresh-absent",
+  "new: no refresh_token request at all fails",
+  "refresh",
+  refreshRun(),
+  fail("await-refresh-leg"),
+  refreshCounts(0, 0),
+);
+rowC4b(
+  "refresh-two-challenges",
+  "new: two challenges before the grant fail",
+  "refresh",
+  refreshRun((ex) => {
+    resumeRefresh(ex, { challenge: true });
+    // A second challenge between the first and the grant: re-emit one, then
+    // the grant again is a second 200, which the shape refuses either way.
+    resumeRefresh(ex, { challenge: true });
+  }),
+  fail("await-refresh-challenge-shape"),
+);
+rowC4b(
+  "refresh-two-grants",
+  "new: a second 200 refresh grant fails",
+  "refresh",
+  refreshRun((ex) => {
+    resumeRefresh(ex);
+    resumeRefresh(ex);
+  }),
+  fail("await-refresh-challenge-shape"),
+  refreshCounts(2, 0),
+);
+rowC4b(
+  "refresh-rejected-only",
+  "new: a refresh that was only rejected fails",
+  "refresh",
+  refreshRun((ex) =>
+    emitCodeExchange(ex, { grant: "refresh_token", status: 401, body: "{}" }),
+  ),
+  fail("await-refresh-challenge-shape"),
+  refreshCounts(0, 0),
+);
+rowC4b(
+  "refresh-response-less",
+  "new: a response-less refresh fails",
+  "refresh",
+  refreshRun((ex) =>
+    emitCodeExchange(ex, { grant: "refresh_token", respond: false }),
+  ),
+  fail("await-refresh-challenge-shape"),
+  refreshCounts(0, 0),
+);
+rowC4b(
+  "refresh-without-proof",
+  "new: a 200 refresh grant without a DPoP proof fails",
+  "refresh",
+  refreshRun((ex) =>
+    emitCodeExchange(ex, { grant: "refresh_token", dpop: false }),
+  ),
+  fail("await-refresh-dpop-header"),
+  refreshCounts(0, 0),
+);
+rowC4b(
+  "refresh-for-another-subject",
+  "new: a 200 refresh grant for another sub fails",
+  "refresh",
+  refreshRun((ex) =>
+    emitCodeExchange(ex, {
+      grant: "refresh_token",
+      body: JSON.stringify({ sub: otherDid }),
+    }),
+  ),
+  fail("await-refresh-subject"),
+  refreshCounts(0, 0),
+);
+rowC4b(
+  "refresh-then-new-code-grant",
+  "new: an authorization_code grant after the refresh fails",
+  "refresh",
+  refreshRun((ex) => {
+    resumeRefresh(ex);
+    emitCodeExchange(ex);
+  }),
+  fail("await-refresh-no-code-grant"),
+  refreshCounts(1, 0),
+);
+rowC4b(
+  "refresh-code-grant-before-is-the-sign-in",
+  "new: the sign-in's own code grant precedes the refresh and is not a new one",
+  "refresh",
+  refreshRun((ex) => resumeRefresh(ex)),
+  pass,
+);
+rowC4b(
+  "refresh-token-challenges-count-the-endpoint",
+  "new: the code exchange challenge counts toward token-nonce-challenges",
+  "refresh",
+  refreshRun((ex) => {
+    // A challenge to the sign-in's own code exchange, earlier in the run.
+    issuerPost(ex, "/oauth/token", {
+      requestBody: "grant_type=authorization_code&code=y",
+      ...nonceChallenge,
+    });
+    resumeRefresh(ex, { challenge: true });
+  }),
+  pass,
+  refreshCounts(1, 2),
+);
+
+// Resource nonce challenges.
+rowC4b(
+  "nonce-one-challenge-in-one-load",
+  "new: one challenge in the one load with a session passes",
+  "nonce",
+  (ex, recorder) => sessionLoad(ex, recorder, { challenge: true }),
+  pass,
+  { "pds-nonce-challenges": 1, "loads-with-session": 1 },
+);
+rowC4b(
+  "nonce-two-challenges-in-one-load",
+  "new: two challenges for one load with a session exceed the bound",
+  "nonce",
+  (ex, recorder) => {
+    sessionLoad(ex, recorder, { challenge: true });
+    emitSession(ex, { challenge: true });
+  },
+  fail("await-resource-nonce-count"),
+  { "pds-nonce-challenges": 2, "loads-with-session": 1 },
+);
+rowC4b(
+  "nonce-challenge-without-header",
+  "new: a challenge without its DPoP-Nonce header fails",
+  "nonce",
+  (ex) => {
+    openLoad(ex, "/moover");
+    const request = ex.emitRequest(sessionUrl, "GET", "", proof);
+    ex.emitResponse(request, {
+      status: 401,
+      body: '{"error":"use_dpop_nonce"}',
+    });
+    emitSession(ex);
+  },
+  fail("await-resource-nonce-header"),
+  { "pds-nonce-challenges": 1, "loads-with-session": 1 },
+);
+rowC4b(
+  "nonce-challenge-in-a-load-without-session",
+  "new: a challenge with no load that read a session exceeds the bound",
+  "nonce",
+  (ex) => {
+    openLoad(ex, "/moover");
+    emitSession(ex, { challenge: true });
+  },
+  fail("await-resource-nonce-count"),
+  { "pds-nonce-challenges": 1, "loads-with-session": 0 },
+);
+rowC4b(
+  "nonce-issuer-challenge-is-not-a-resource-challenge",
+  "new: the issuer's token challenge is not a resource nonce challenge",
+  "nonce",
+  (ex, recorder) => {
+    sessionLoad(ex, recorder);
+    issuerPost(ex, "/oauth/token", {
+      requestBody: "grant_type=refresh_token",
+      ...nonceChallenge,
+    });
+  },
+  pass,
+  { "pds-nonce-challenges": 0, "loads-with-session": 1 },
+);
+
+// Spaces counts, one row per rule of the admission and one per count rule.
+const spacesCounts = (posts, reads, targets) => ({
+  "spaces-managed-posts": posts,
+  "spaces-managed-reads": reads,
+  "spaces-target-posts": targets,
+});
+const spacesAdmission = (rule) => fail(`await-${rule}`);
+rowC4b(
+  "spaces-one-load-passes",
+  "new: one load, one post, one read, one destination probe",
+  "spaces",
+  (ex, recorder) => sessionLoad(ex, recorder, { target: {} }),
+  pass,
+  spacesCounts(1, 1, 1),
+);
+rowC4b(
+  "spaces-read-after-nonce-challenge-is-one-read",
+  "new: a nonce challenge before the 403 is the same logical read",
+  "spaces",
+  (ex, recorder) =>
+    sessionLoad(ex, recorder, {
+      target: {},
+      read: { ...sessionChallenge, status: 401, body: sessionChallenge.body },
+    }),
+  spacesAdmission("space-managed-read-answer"),
+);
+const spaceRules = new Map();
+const spaceRule = (rule, scenario, counts) =>
+  spaceRules.set(rule, { scenario, counts });
+spaceRule("space-before-first-load", (ex) =>
+  exchange(ex, spaceUrl(runtime.managed, "authorizeSpaceSync"), "POST", {
+    requestBody: "{}",
+    headers: authorized,
+    status: 400,
+    body: rejection("InvalidRequest"),
+  }),
+);
+spaceRule("space-other-origin", (ex, recorder) => {
+  sessionLoad(ex, recorder, { target: {} });
+  get(ex, spaceUrl("https://elsewhere.invalid", "listSpaces", "?limit=1"));
+});
+spaceRule("space-other-method", (ex, recorder) => {
+  sessionLoad(ex, recorder, { target: {} });
+  post(ex, spaceUrl(runtime.managed, "putSpaceRecord"), { requestBody: "{}" });
+});
+spaceRule("space-without-session", (ex, recorder) => {
+  openLoad(ex, "/moover");
+  exchange(ex, spaceUrl(runtime.managed, "authorizeSpaceSync"), "POST", {
+    requestBody: "{}",
+    headers: authorized,
+    status: 400,
+    body: rejection("InvalidRequest"),
+  });
+  void recorder;
+});
+spaceRule("space-managed-post-body", (ex, recorder) =>
+  sessionLoad(ex, recorder, { post: { requestBody: '{"space":"x"}' } }),
+);
+spaceRule("space-managed-post-answer", (ex, recorder) =>
+  sessionLoad(ex, recorder, { post: { status: 200, body: "{}" } }),
+);
+spaceRule("space-managed-post-repeated", (ex, recorder) => {
+  sessionLoad(ex, recorder, { target: {} });
+  exchange(ex, spaceUrl(runtime.managed, "authorizeSpaceSync"), "POST", {
+    requestBody: "{}",
+    headers: authorized,
+    status: 400,
+    body: rejection("InvalidRequest"),
+  });
+});
+spaceRule("space-managed-read-query", (ex, recorder) =>
+  sessionLoad(ex, recorder, {
+    read: { url: spaceUrl(runtime.managed, "listSpaces", "?limit=0") },
+  }),
+);
+spaceRule("space-managed-read-before-post", (ex, recorder) =>
+  sessionLoad(ex, recorder, { post: null }),
+);
+spaceRule("space-managed-read-answer", (ex, recorder) =>
+  sessionLoad(ex, recorder, { read: { status: 200, body: "{}" } }),
+);
+spaceRule("space-managed-read-repeated", (ex, recorder) => {
+  sessionLoad(ex, recorder, { target: {} });
+  exchange(ex, spaceUrl(runtime.managed, "listSpaces", "?limit=1"), "GET", {
+    headers: authorized,
+    status: 403,
+    body: rejection("ScopeMissingError"),
+  });
+});
+spaceRule("space-target-post-body", (ex, recorder) =>
+  sessionLoad(ex, recorder, { target: { requestBody: '{"a":1}' } }),
+);
+spaceRule("space-target-post-credentials", (ex, recorder) =>
+  sessionLoad(ex, recorder, { target: { headers: authorized } }),
+);
+spaceRule("space-target-post-before-destination", (ex) => {
+  openLoad(ex, "/moover");
+  emitSession(ex);
+  exchange(ex, spaceUrl(runtime.managed, "authorizeSpaceSync"), "POST", {
+    requestBody: "{}",
+    headers: authorized,
+    status: 400,
+    body: rejection("InvalidRequest"),
+  });
+  exchange(ex, spaceUrl(runtime.managed, "listSpaces", "?limit=1"), "GET", {
+    headers: authorized,
+    status: 403,
+    body: rejection("ScopeMissingError"),
+  });
+  exchange(ex, spaceUrl(runtime.target, "authorizeSpaceSync"), "POST", {
+    requestBody: "{}",
+    status: 400,
+    body: rejection("InvalidRequest"),
+  });
+});
+spaceRule("space-target-post-answer", (ex, recorder) =>
+  sessionLoad(ex, recorder, { target: { status: 200, body: "{}" } }),
+);
+spaceRule("space-target-post-repeated", (ex, recorder) => {
+  sessionLoad(ex, recorder, { target: {} });
+  exchange(ex, spaceUrl(runtime.target, "authorizeSpaceSync"), "POST", {
+    requestBody: "{}",
+    status: 400,
+    body: rejection("InvalidRequest"),
+  });
+});
+for (const [rule, { scenario }] of spaceRules)
+  rowC4b(
+    `spaces-${rule}`,
+    `new: the admission rule ${rule} fails the leg at that rule`,
+    "spaces",
+    scenario,
+    spacesAdmission(rule),
+  );
+rowC4b(
+  "spaces-load-without-post",
+  "new: a load with a session that sent no managed post fails the per-load count",
+  "spaces",
+  (ex, recorder) =>
+    sessionLoad(ex, recorder, { post: null, read: null, target: {} }),
+  fail("await-spaces-managed-per-load"),
+  spacesCounts(0, 0, 1),
+);
+rowC4b(
+  "spaces-second-load-without-read",
+  "new: a second load with a post but no read fails the per-load count",
+  "spaces",
+  (ex, recorder) => {
+    sessionLoad(ex, recorder, { target: {} });
+    sessionLoad(ex, recorder, { read: null });
+  },
+  fail("await-spaces-managed-per-load"),
+  spacesCounts(2, 1, 1),
+);
+rowC4b(
+  "spaces-no-destination-probe",
+  "new: a run whose wizard never probed the destination fails",
+  "spaces",
+  (ex, recorder) => sessionLoad(ex, recorder),
+  fail("await-spaces-target-post"),
+  spacesCounts(1, 1, 0),
+);
+rowC4b(
+  "spaces-no-load-with-a-session",
+  "new: no load with a session fails",
+  "spaces",
+  (ex) => openLoad(ex, "/moover"),
+  fail("await-spaces-managed-per-load"),
+  spacesCounts(0, 0, 0),
+);
+
+// Control legs.
+const controlRun = (extra) => (ex, recorder) => {
+  openLoad(ex, "/");
+  get(ex, `${runtime.managed}/xrpc/com.atproto.server.describeServer`);
+  extra?.(ex, recorder);
+};
+rowC4b(
+  "control-resolver-clean",
+  "new: no PAR, no code grant and no production resolver attempt",
+  "resolver",
+  controlRun(),
+  pass,
+  { "par-requests": 0, "code-grants": 0, "production-resolver-attempts": 0 },
+);
+rowC4b(
+  "control-resolver-production-attempt-without-response",
+  "new: a response-less request to a production resolver still fails",
+  "resolver",
+  controlRun((ex) =>
+    get(ex, "https://resolver.production.invalid/xrpc/x", { respond: false }),
+  ),
+  fail("await-control-resolver-production"),
+  { "par-requests": 0, "code-grants": 0, "production-resolver-attempts": 1 },
+);
+rowC4b(
+  "control-resolver-par",
+  "new: a PAR in the control run fails",
+  "resolver",
+  controlRun((ex) => emitPar(ex, { respond: false })),
+  fail("await-control-resolver-par"),
+  { "par-requests": 1, "code-grants": 0, "production-resolver-attempts": 0 },
+);
+rowC4b(
+  "control-resolver-code-request",
+  "new: an authorization_code token request in the control run fails, answered or not",
+  "resolver",
+  controlRun((ex) => emitCodeExchange(ex, { respond: false })),
+  fail("await-control-resolver-code"),
+  { "par-requests": 0, "code-grants": 1, "production-resolver-attempts": 0 },
+);
+rowC4b(
+  "control-directory-clean",
+  "new: no production directory attempt and no sandbox PLC read from the fork",
+  "directory",
+  controlRun(),
+  pass,
+  { "production-directory-attempts": 0, "sandbox-plc-reads-from-fork": 0 },
+);
+rowC4b(
+  "control-directory-production-attempt-without-response",
+  "new: a response-less request to a production directory still fails",
+  "directory",
+  controlRun((ex) =>
+    get(ex, "https://plc.production.invalid/did:plc:x", { respond: false }),
+  ),
+  fail("await-control-directory-production"),
+  { "production-directory-attempts": 1, "sandbox-plc-reads-from-fork": 0 },
+);
+rowC4b(
+  "control-directory-sandbox-plc-read",
+  "new: a read of the sandbox PLC directory from the fork fails",
+  "directory",
+  controlRun((ex) => get(ex, documentUrl)),
+  fail("await-control-directory-plc"),
+  { "production-directory-attempts": 0, "sandbox-plc-reads-from-fork": 1 },
+);
+
+for (const row of rowsC4b)
+  test(`row ${row.id}`, async () => {
+    const { records, recorder } = await observe(row.scenario);
+    const result = legsC4b[row.leg](records, recorder);
+    assert.equal(result.ok, row.expect.ok, JSON.stringify(result));
+    if (!row.expect.ok) {
+      assert.equal(result.step, row.expect.step);
+      assert.ok(isStepToken(result.step));
+    }
+    for (const [name, n] of Object.entries(row.counts ?? {}))
+      assert.equal(result.counts[name], n, `count ${name}`);
+    assert.ok(Object.isFrozen(result) && Object.isFrozen(result.counts));
+  });
+
+test("C4b row ids are unique and none repeats a carried row id", () => {
+  const ids = rowsC4b.map(({ id }) => id);
+  assert.equal(new Set(ids).size, ids.length);
+  const carried = new Set(rows.map(({ id }) => id));
+  assert.ok(ids.every((id) => !carried.has(id)));
+});
+
+test("the C4b rows cover every step token a new leg can fail at", () => {
+  const steps = new Set(
+    rowsC4b.filter((row) => !row.expect.ok).map((row) => row.expect.step),
+  );
+  const expected = [
+    "await-refresh-challenge-shape",
+    "await-refresh-dpop-header",
+    "await-refresh-leg",
+    "await-refresh-no-code-grant",
+    "await-refresh-subject",
+    "await-resource-nonce-count",
+    "await-resource-nonce-header",
+    "await-spaces-managed-per-load",
+    "await-spaces-target-post",
+    ...spacesAdmissionRules.map((rule) => `await-${rule}`),
+    "await-control-directory-plc",
+    "await-control-directory-production",
+    "await-control-resolver-code",
+    "await-control-resolver-par",
+    "await-control-resolver-production",
+  ].sort();
+  assert.deepEqual([...steps].sort(), expected);
+});
+
+test("every admission rule has a row that fails the Spaces leg at it", () => {
+  assert.deepEqual(
+    [...spaceRules.keys()].sort(),
+    [...spacesAdmissionRules].sort(),
+  );
+});
+
+// Head unchanged.
+const headCases = [
+  ["head-unchanged", {}, pass],
+  [
+    "head-managed-account-not-active",
+    { managedStatus: "deactivated" },
+    fail("await-managed-repo-status"),
+  ],
+  [
+    "head-managed-status-differs-from-baseline",
+    { baseline: { managedStatus: "not-active" } },
+    fail("await-managed-repo-status"),
+  ],
+  [
+    "head-both-sides-deactivated-is-not-active",
+    {
+      managedStatus: "deactivated",
+      baseline: { managedStatus: "deactivated" },
+    },
+    fail("await-managed-repo-status"),
+  ],
+  [
+    "head-both-sides-target-has-a-repo",
+    { targetStatus: "active", baseline: { targetStatus: "active" } },
+    fail("await-move-target-repo-status"),
+  ],
+  [
+    "head-move-target-has-a-repo",
+    { targetStatus: "active" },
+    fail("await-move-target-repo-status"),
+  ],
+  [
+    "head-target-status-differs-from-baseline",
+    { baseline: { targetStatus: "deactivated" } },
+    fail("await-move-target-repo-status"),
+  ],
+  [
+    "head-moved-cid",
+    { head: { cid: "bafyreimoved", operation: baselineHead.head.operation } },
+    fail("await-canonical-head-read"),
+  ],
+  [
+    "head-same-cid-other-operation",
+    { head: { cid: baselineHead.head.cid, operation: { type: "other" } } },
+    fail("await-canonical-head-read"),
+  ],
+  [
+    "head-missing-on-both-sides",
+    { head: undefined, baseline: { head: undefined } },
+    fail("await-canonical-head-read"),
+  ],
+];
+for (const [id, change, expect] of headCases)
+  test(`row ${id}`, () => {
+    const { baseline: baselineChange, ...observedChange } = change;
+    const result = headUnchangedLeg(
+      { ...baselineHead, ...baselineChange },
+      { ...baselineHead, ...observedChange },
+    );
+    assert.equal(result.ok, expect.ok, JSON.stringify(result));
+    if (!expect.ok) assert.equal(result.step, expect.step);
+    assert.deepEqual(result.counts, {});
+    assert.ok(Object.isFrozen(result));
+  });
+
+test("a control leg refuses malformed production origins as a harness defect", () => {
+  for (const bad of [
+    { ...production, resolverOrigins: [] },
+    { ...production, directoryOrigins: ["https://plc.production.invalid/x"] },
+    { ...production, resolverOrigins: [runtime.plc] },
+  ]) {
+    assert.throws(() => controlResolverLeg([], bad, runtime));
+    assert.throws(() => controlDirectoryLeg([], bad, runtime));
+  }
+});
+
+// The parity vector: the clean main run reproduces plan 012 section 1.1.
+const legCounts = (results) =>
+  Object.assign({}, ...results.map(({ counts }) => counts));
+
+async function mainVector(options) {
+  const { records, recorder } = await observe((ex, rec) =>
+    mainRun(ex, rec, options),
+  );
+  const results = [
+    terminalOauthLeg(records, runtime),
+    sessionsLeg(records, identity),
+    zeroMoveLeg(records),
+    refreshLeg(records, runtime),
+    resourceNonceLeg(records),
+    spacesLeg(records, recorder.destinationMarks()),
+  ];
+  return { results, counts: legCounts(results) };
+}
+
+test("the clean main run reproduces the section 1.1 vector exactly", async () => {
+  const { results, counts } = await mainVector();
+  assert.deepEqual(
+    results.map(({ ok }) => ok),
+    results.map(() => true),
+  );
+  assert.deepEqual(counts, {
+    "par-requests": 2,
+    "par-responded": 2,
+    "par-201": 1,
+    "par-400": 1,
+    "code-grants": 1,
+    "plc-reads": 2,
+    "foreign-attempts": 2,
+    "foreign-responded": 0,
+    "move-writes": 0,
+    "unexpected-writes": 0,
+    "plc-other": 0,
+    "xrpc-unlisted": 0,
+    "refresh-grants": 1,
+    "token-nonce-challenges": 1,
+    "pds-nonce-challenges": 2,
+    "loads-with-session": 3,
+    "spaces-managed-posts": 3,
+    "spaces-managed-reads": 3,
+    "spaces-target-posts": 1,
+  });
+});
+
+// Every count the main pattern lists, built from the legs and the ledger as
+// the spec will, then judged by the pattern evaluator.
+function verdictFor(counts, { variant = "main", stages } = {}) {
+  const ledger = createPreflightLedger({ variant });
+  for (const stage of stages ?? preflightPatterns[variant].stages)
+    ledger.mark(stage, "passed");
+  for (const name of preflightCountNames)
+    if (Object.hasOwn(counts, name)) ledger.count(name, counts[name]);
+  const receipts = ledger.receiptLines().map(parsePreflightReceiptLine);
+  assert.ok(receipts.every(Boolean));
+  return evaluatePreflightReceipts(receipts, { variant, runnerExit: 0 });
+}
+
+test("the legs' counts earn a0-main-pass and each single deviation is refused", async () => {
+  const { counts } = await mainVector();
+  const names = [
+    ...preflightPatterns.main.counts.map(({ name }) => name),
+    ...preflightPatterns.main.informational,
+  ];
+  assert.deepEqual(
+    names.filter((name) => !Object.hasOwn(counts, name)),
+    [],
+    "every count of the main pattern is emitted by a leg",
+  );
+  assert.equal(verdictFor(counts).verdict, "a0-main-pass");
+  for (const [name, change] of Object.entries({
+    "par-requests": 3,
+    "par-responded": 1,
+    "par-201": 2,
+    "par-400": 0,
+    "code-grants": 2,
+    "refresh-grants": 0,
+    "token-nonce-challenges": 2,
+    "pds-nonce-challenges": 4,
+    "loads-with-session": 2,
+    "plc-reads": 1,
+    "spaces-managed-posts": 2,
+    "spaces-managed-reads": 4,
+    "spaces-target-posts": 2,
+    "foreign-responded": 1,
+    "move-writes": 1,
+    "unexpected-writes": 1,
+    "plc-other": 1,
+    "xrpc-unlisted": 1,
+  })) {
+    const verdict = verdictFor({ ...counts, [name]: change });
+    assert.equal(verdict.verdict, null, name);
+    assert.match(verdict.reason, /^count-mismatch:/, name);
+  }
+});
+
+test("a refresh answered on the first reload still leaves the main vector intact", async () => {
+  // The refresh with no preceding challenge is a legal variation of the run.
+  const { results, counts } = await mainVector({
+    refresh: { challenge: false },
+  });
+  assert.ok(results.every(({ ok }) => ok));
+  assert.equal(counts["token-nonce-challenges"], 0);
+  assert.equal(verdictFor(counts).verdict, "a0-main-pass");
+});
+
+test("the main run's legs are independent of one another", async () => {
+  // A defect in one leg leaves the others' verdicts and counts alone.
+  const { records, recorder } = await observe((ex, rec) =>
+    mainRun(ex, rec, {
+      last: {
+        emit: (e) =>
+          post(e, `${runtime.target}/xrpc/com.atproto.repo.createRecord`),
+      },
+    }),
+  );
+  assert.equal(zeroMoveLeg(records).ok, false);
+  assert.equal(refreshLeg(records, runtime).ok, true);
+  assert.equal(spacesLeg(records, recorder.destinationMarks()).ok, true);
+  assert.equal(resourceNonceLeg(records).ok, true);
+});
+
+test("a control run's counts earn a0-control-pass", async () => {
+  const { records } = await observe(controlRun());
+  const counts = legCounts([
+    controlResolverLeg(records, production, runtime),
+    controlDirectoryLeg(records, production, runtime),
+    zeroMoveLeg(records),
+  ]);
+  // The control pattern lists no plc-reads count (it forbids the fork any PLC
+  // read instead), so the spec reports only the names the pattern lists.
+  const listed = new Set([
+    ...preflightPatterns.control.counts.map(({ name }) => name),
+    ...preflightPatterns.control.informational,
+  ]);
+  assert.ok(Object.hasOwn(counts, "plc-reads"));
+  for (const name of Object.keys(counts))
+    if (!listed.has(name)) delete counts[name];
+  assert.deepEqual(
+    [...listed].filter((name) => !Object.hasOwn(counts, name)),
+    [],
+    "every count of the control pattern is emitted by a leg",
+  );
+  const verdict = verdictFor(counts, { variant: "control" });
+  assert.equal(verdict.verdict, "a0-control-pass", verdict.reason);
+  assert.equal(
+    verdictFor({ ...counts, "par-requests": 1 }, { variant: "control" })
+      .verdict,
+    null,
+  );
 });
