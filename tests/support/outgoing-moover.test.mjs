@@ -43,9 +43,13 @@ const digest = (letter) => letter.repeat(64);
 const image = `sha256:${digest("a")}`;
 const recordedImage = `sha256:${digest("c")}`;
 const launcherSha256 = digest("d");
+const dockerfileSha256 = digest("b");
+const forkImage = `sha256:${digest("9")}`;
 const launcherOptions = {
   recordedImageId: recordedImage,
   launcherSha256,
+  dockerfileSha256,
+  forkImageId: forkImage,
   hashMountSource: () => launcherSha256,
 };
 const check = (network, rows, options = launcherOptions) =>
@@ -108,7 +112,11 @@ function runtimeFixture() {
     network.Containers[Id] = {};
     return {
       Id,
-      Image: ["pds1", "pds2", "pds3"].includes(role) ? recordedImage : image,
+      Image: ["pds1", "pds2", "pds3"].includes(role)
+        ? recordedImage
+        : role === "pds-moover"
+          ? forkImage
+          : image,
       Config: {
         Labels: {
           "com.docker.compose.project": project,
@@ -155,7 +163,7 @@ function runtimeFixture() {
   fork.User = "node";
   fork.Cmd = ["node", "build"];
   fork.Labels["org.opencontainers.image.revision"] = forkRevision;
-  fork.Labels["local.entryway.archive-sha256"] = digest("b");
+  fork.Labels["local.entryway.dockerfile-sha256"] = dockerfileSha256;
   fork.Env = [
     "PORT=3000",
     `ORIGIN=${forkOrigin}`,
@@ -299,8 +307,17 @@ test("runtime fingerprint refuses metadata trust, role, image, launcher and isol
     "wrong fork revision label": (_, r) => {
       r[5].Config.Labels["org.opencontainers.image.revision"] = "old";
     },
-    "fork archive label missing": (_, r) => {
-      delete r[5].Config.Labels["local.entryway.archive-sha256"];
+    "fork revision label missing": (_, r) => {
+      delete r[5].Config.Labels["org.opencontainers.image.revision"];
+    },
+    "fork dockerfile label missing": (_, r) => {
+      delete r[5].Config.Labels["local.entryway.dockerfile-sha256"];
+    },
+    "fork dockerfile label wrong": (_, r) => {
+      r[5].Config.Labels["local.entryway.dockerfile-sha256"] = digest("e");
+    },
+    "fork image id differs from the recorded one": (_, r) => {
+      r[5].Image = `sha256:${digest("8")}`;
     },
     "tls verification disabled": (_, r) => {
       r[5].Config.Env.push("NODE_TLS_REJECT_UNAUTHORIZED=0");
@@ -349,6 +366,22 @@ test("runtime fingerprint refuses metadata trust, role, image, launcher and isol
       recordedImageId: "recorded",
     },
     "launcher digest malformed": { ...launcherOptions, launcherSha256: "x" },
+    "Dockerfile bytes changed after the build": {
+      ...launcherOptions,
+      dockerfileSha256: digest("e"),
+    },
+    "Dockerfile digest malformed": {
+      ...launcherOptions,
+      dockerfileSha256: "x",
+    },
+    "recorded fork image id malformed": {
+      ...launcherOptions,
+      forkImageId: "built",
+    },
+    "recorded fork image id is another image": {
+      ...launcherOptions,
+      forkImageId: image,
+    },
   })) {
     assert.throws(() => check(network, rows, options), undefined, name);
   }
@@ -368,7 +401,7 @@ test("review must bind the exact current runtime rather than a tag or an inspect
   const destinationRotationKey = (await Secp256k1Keypair.create()).did();
   const checks = {
     freshOwnedProject: true,
-    archiveBuiltImages: true,
+    pinnedSourceBuiltImages: true,
     registryEnrolled: true,
     exactLocalTlsRoutesAndNoEgress: true,
     unchangedStockPdsAndNoAppView: true,

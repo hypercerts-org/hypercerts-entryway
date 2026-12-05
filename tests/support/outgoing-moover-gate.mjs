@@ -193,15 +193,29 @@ const hashFile = (path) => sha256(readFileSync(path));
 // by the launcher; `launcherSha256` is the digest of the reviewed snapshot's
 // tests/support/start-pds.mjs. `hashMountSource` reads the bytes behind the
 // launcher bind mount and is injectable for tests.
+//
+// The fork image is built from the pinned commit by the committed
+// tests/support/pds-moover/Dockerfile, which fetches and verifies that commit.
+// `dockerfileSha256` is the digest of the snapshot's committed Dockerfile bytes
+// (the build stamps it as a label); `forkImageId` is the image ID the
+// preparation script recorded right after its build.
 export function fingerprintRuntime(
   network,
   rows,
   project,
-  { recordedImageId, launcherSha256, hashMountSource = hashFile },
+  {
+    recordedImageId,
+    launcherSha256,
+    dockerfileSha256,
+    forkImageId,
+    hashMountSource = hashFile,
+  },
 ) {
   assertDepartureProject(project);
   assert.match(recordedImageId, /^sha256:[a-f0-9]{64}$/);
   assert.match(launcherSha256, hex);
+  assert.match(dockerfileSha256, hex);
+  assert.match(forkImageId, /^sha256:[a-f0-9]{64}$/);
   const recordedImage = (name, row) =>
     assertContainerUsesImage(pdsRelease, {
       name,
@@ -308,7 +322,14 @@ export function fingerprintRuntime(
           config.Labels["org.opencontainers.image.revision"],
           forkRevision,
         );
-        assert.match(config.Labels["local.entryway.archive-sha256"], hex);
+        assert.equal(
+          config.Labels["local.entryway.dockerfile-sha256"],
+          dockerfileSha256,
+          "fork image was not built from the snapshot's Dockerfile",
+        );
+        // A re-tagged or foreign image has another ID than the one recorded
+        // at build time.
+        assert.equal(row.Image, forkImageId, "fork image is not the built one");
         assert.equal(env.ORIGIN, forkOrigin);
         assert.equal(env.PORT, "3000");
         assert.deepEqual(
@@ -384,7 +405,7 @@ export function assertReviewedRuntime(review, actual) {
   assert.deepEqual(snapshot, actual);
   assert.deepEqual(checks, {
     freshOwnedProject: true,
-    archiveBuiltImages: true,
+    pinnedSourceBuiltImages: true,
     registryEnrolled: true,
     exactLocalTlsRoutesAndNoEgress: true,
     unchangedStockPdsAndNoAppView: true,

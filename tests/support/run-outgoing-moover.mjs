@@ -172,9 +172,22 @@ function inspect(sandbox, project) {
       cwd: root,
     }),
   );
+  // The fork image is built from the Dockerfile committed in the snapshot; the
+  // preparation script recorded the built image ID in its private directory.
+  const dockerfileSha256 = sha256(
+    run("git", ["show", `${revision}:tests/support/pds-moover/Dockerfile`], {
+      cwd: root,
+    }),
+  );
+  const forkImageId = readFileSync(
+    join(dirname(sandbox), `${project}-preparation`, "fork-image-id.txt"),
+    "utf8",
+  ).trim();
   const runtime = fingerprintRuntime(network, rows, project, {
     recordedImageId,
     launcherSha256,
+    dockerfileSha256,
+    forkImageId,
   });
   const byRole = (role) =>
     runtime.containers.find((item) => item.role === role).id;
