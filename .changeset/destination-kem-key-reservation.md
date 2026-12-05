@@ -1,5 +1,5 @@
 ---
-"hypercerts-entryway": patch
+"hypercerts-entryway": minor
 ---
 
 For operators of Entryway-signed moves (incoming arrivals, external imports and
@@ -9,7 +9,8 @@ authorization and names the returned key as `#atproto_kem` in the move it signs.
 
 - A destination that answers HTTP 501, 404 or the XRPC `MethodNotImplemented`
   code has no such method, so the move names no KEM key. Any other failure
-  (5xx, network, authorization, malformed reply) stops the move with a stable
+  (5xx, network, authorization, or a 200 reply whose key is null, missing or
+  not a `did:key`) stops the move with a stable
   error code instead of omitting a key.
 - The previous host's `#atproto_kem` key is never carried over.
 - Fresh SQLite and PostgreSQL schemas add a nullable `arrival_reservations.kem_key`

@@ -192,6 +192,7 @@ export function createAuthenticatedArrival({
         owner.requestDigest,
         [
           "incoming-reservation",
+          "incoming-kem-reservation",
           "incoming-creation",
           "incoming-pause",
           "incoming-activation",

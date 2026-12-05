@@ -374,9 +374,23 @@ export async function createAccountMigration({
         ...kemKeyResult,
         send: async () => {
           try {
-            return await pdsXrpc(target, "com.atproto.server.reserveKemKey", {
-              did,
-            });
+            const reply = await pdsXrpc(
+              target,
+              "com.atproto.server.reserveKemKey",
+              { did },
+            );
+            // Only a definite not-implemented answer (below) means "no key";
+            // a success reply must carry a real did:key.
+            if (
+              typeof reply?.kemKey !== "string" ||
+              !/^did:key:z[1-9A-HJ-NP-Za-km-z]+$/.test(reply.kemKey)
+            )
+              throw error(
+                "SchemaConflict",
+                "The reserved KEM key requires operator inspection",
+                503,
+              );
+            return reply;
           } catch (error_) {
             if (reportsNoKemReservation(error_.status, error_.error))
               return { kemKey: null };

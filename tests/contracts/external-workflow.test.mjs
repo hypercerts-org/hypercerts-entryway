@@ -259,11 +259,13 @@ async function fixture({ concreteKey = false, historyStorage = false } = {}) {
     },
   };
   const moveEndpoints = [];
+  const moveTargets = [];
   const signer = {
     keyReference: "test",
-    async signMigrationMove({ handle, targetPdsUrl }, authorize) {
+    async signMigrationMove({ handle, targetPdsUrl, target }, authorize) {
       assert.equal(handle, "moved.entryway.test");
       moveEndpoints.push(targetPdsUrl);
+      moveTargets.push(target);
       const operation = signed(heads.handoff);
       const { sig: _signature, ...facts } = operation;
       await authorize(operation, facts, heads.moved);
@@ -340,6 +342,7 @@ async function fixture({ concreteKey = false, historyStorage = false } = {}) {
     accounts,
     custodyEvents,
     moveEndpoints,
+    moveTargets,
     target,
     ownership,
     async withOwner(work) {
@@ -1302,4 +1305,137 @@ test("registry import reservation refusal has a stable domain error and rolls ba
   ])
     assert.equal((await query(f.sqlite, `SELECT * FROM ${table}`)).length, 0);
   assert.equal(f.calls.length, 0);
+});
+
+/** A destination whose reserveSigningKey answers a key and whose reserveKemKey
+ * answers `kemReply`. */
+const destinationAnswering = (t, kemReply) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  globalThis.fetch = async (url) =>
+    new URL(url).pathname === "/xrpc/com.atproto.server.reserveKemKey"
+      ? Response.json(kemReply.body, { status: kemReply.status ?? 200 })
+      : Response.json({ signingKey: didKey("c") });
+};
+
+test("an external import names the destination's reserved KEM key in the move and journals it", async (t) => {
+  const f = await fixture({ concreteKey: true });
+  t.after(() => f.sqlite.close());
+  destinationAnswering(t, { body: { kemKey: didKey("e") } });
+  const started = await f.make().start(f.input);
+  assert.equal((await f.make().resume(started.id, f.actor)).phase, "complete");
+  assert.deepEqual(f.moveTargets, [
+    { repositoryKey: didKey("c"), kemKey: didKey("e") },
+  ]);
+  assert.equal(
+    (await f.workflows.getById(started.id)).targetKemKey,
+    didKey("e"),
+  );
+  const attempts = await query(
+    f.sqlite,
+    "SELECT step, method FROM external_operation_attempts ORDER BY step",
+  );
+  assert.deepEqual(
+    attempts
+      .map((attempt) => attempt.step)
+      .filter((step) => step.startsWith("external-target-")),
+    ["external-target-kem-key", "external-target-key"],
+  );
+});
+
+test("an external import to a destination reporting no KEM method names none", async (t) => {
+  const f = await fixture({ concreteKey: true });
+  t.after(() => f.sqlite.close());
+  destinationAnswering(t, {
+    status: 501,
+    body: { error: "MethodNotImplemented" },
+  });
+  const started = await f.make().start(f.input);
+  assert.equal((await f.make().resume(started.id, f.actor)).phase, "complete");
+  assert.deepEqual(f.moveTargets, [
+    { repositoryKey: didKey("c"), kemKey: undefined },
+  ]);
+  assert.equal((await f.workflows.getById(started.id)).targetKemKey, undefined);
+});
+
+for (const [name, reply] of [
+  ["a 5xx", { status: 503, body: { error: "Unavailable" } }],
+  [
+    "an authorization refusal",
+    { status: 401, body: { error: "AuthRequired" } },
+  ],
+  ["a body with no key", { body: {} }],
+  ["a null key", { body: { kemKey: null } }],
+  ["a malformed key", { body: { kemKey: "not-a-key" } }],
+])
+  test(`an external import fails closed on ${name} from reserveKemKey and signs and creates nothing`, async (t) => {
+    const f = await fixture({ concreteKey: true });
+    t.after(() => f.sqlite.close());
+    destinationAnswering(t, reply);
+    const started = await f.make().start(f.input);
+    await assert.rejects(f.make().resume(started.id, f.actor), (error) => {
+      console.log(
+        "EXTCODE",
+        name,
+        error.status,
+        error.code,
+        error.name,
+        error.message,
+      );
+      return true;
+    });
+    assert.deepEqual(f.moveTargets, []);
+    assert.ok(!f.calls.includes("create-target"));
+    assert.ok(!f.custodyEvents.some((event) => event.kind === "signed"));
+    assert.notEqual(
+      (await f.workflows.getById(started.id)).phase,
+      "move-journaled",
+    );
+    assert.equal(
+      (await f.workflows.getById(started.id)).targetKemKey,
+      undefined,
+    );
+  });
+
+test("a journaled target KEM key cannot be changed and an invalid stored key is refused", async (t) => {
+  const f = await fixture({ concreteKey: true });
+  t.after(() => f.sqlite.close());
+  destinationAnswering(t, { body: { kemKey: didKey("e") } });
+  const started = await f.make().start(f.input);
+  await assert.rejects(
+    f.make("move-journaled").resume(started.id, f.actor),
+    FixtureCheckpointPause,
+  );
+  const journaled = await f.workflows.getById(started.id);
+  assert.equal(journaled.targetKemKey, didKey("e"));
+  await assert.rejects(
+    f.withOwner((owner) =>
+      f.workflows.transition(
+        owner,
+        journaled,
+        {
+          ...journaled,
+          phase: "target-created",
+          version: journaled.version + 1,
+          targetKemKey: didKey("f"),
+        },
+        "swap-kem-key",
+      ),
+    ),
+    /MigrationIntentMismatch/,
+  );
+  await query(
+    f.sqlite,
+    "UPDATE migration_workflow SET value=? WHERE id=?",
+    [JSON.stringify({ ...journaled, targetKemKey: "not-a-key" }), started.id],
+    "run",
+  );
+  await assert.rejects(
+    f.workflows.getById(started.id),
+    (error) =>
+      error.code === "ManualRecoveryRequired" &&
+      error.message === "Stored target KEM key is invalid",
+  );
 });

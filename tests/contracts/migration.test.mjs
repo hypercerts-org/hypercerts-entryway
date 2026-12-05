@@ -1489,15 +1489,38 @@ for (const [name, reply] of [
     assert.equal(f.getCurrent().verificationMethods.atproto, f.targetKey.did());
   });
 
-for (const [name, reply] of [
-  ["a 5xx", { status: 503, body: { error: "Unavailable" } }],
+for (const [name, reply, status, code] of [
+  [
+    "a 5xx",
+    { status: 503, body: { error: "Unavailable" } },
+    503,
+    "Unavailable",
+  ],
   [
     "an authorization refusal",
     { status: 401, body: { error: "AuthRequired" } },
+    401,
+    "AuthRequired",
   ],
-  ["a refusal", { status: 400, body: { error: "InvalidRequest" } }],
-  ["a body with no key", { status: 200, body: {} }],
-  ["a malformed key", { status: 200, body: { kemKey: "not-a-key" } }],
+  [
+    "a refusal",
+    { status: 400, body: { error: "InvalidRequest" } },
+    400,
+    "InvalidRequest",
+  ],
+  ["a body with no key", { status: 200, body: {} }, 503, "SchemaConflict"],
+  [
+    "a null key",
+    { status: 200, body: { kemKey: null } },
+    503,
+    "SchemaConflict",
+  ],
+  [
+    "a malformed key",
+    { status: 200, body: { kemKey: "not-a-key" } },
+    503,
+    "SchemaConflict",
+  ],
 ])
   test(`a managed move fails closed on ${name} from reserveKemKey and publishes nothing`, async (t) => {
     const f = await fixture(t);
@@ -1509,6 +1532,7 @@ for (const [name, reply] of [
         pdsId: "pds2",
         token: "migration-proof",
       }),
+      (error) => error.status === status && error.error === code,
     );
     assert.equal(f.getCurrent(), before);
     assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds1");

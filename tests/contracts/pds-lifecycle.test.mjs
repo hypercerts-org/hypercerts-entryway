@@ -1247,7 +1247,7 @@ test("managed move target classification is anchored and excludes source steps",
   const { createOperationOwnershipStore } =
     await import("../../dist/src/database/drizzle/operation-ownership.js");
   const { db, first, trust } = await fixture(t);
-  for (const host of ["one", "two"]) {
+  for (const host of ["one", "two", "three"]) {
     await onboard(first, host);
     await sample(first, host, true);
     await sample(first, host, true);
@@ -1262,6 +1262,7 @@ test("managed move target classification is anchored and excludes source steps",
   for (const [host, priorStep, expected] of [
     ["one", "source-reserve-target-key:cid", "refused"],
     ["two", "reserve-target-key:cid", "prior-dispatch"],
+    ["three", "reserve-target-kem-key:cid", "prior-dispatch"],
   ]) {
     const claim = await ownership.acquire({
       resource: `did:${host}`,

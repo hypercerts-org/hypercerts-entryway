@@ -14,7 +14,7 @@ import {
   verifiedUser,
   query,
 } from "../database-fixture.mjs";
-import { Secp256k1Keypair } from "@atproto/crypto";
+import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import { cidForCbor } from "@atproto/common";
 import * as plc from "@did-plc/lib";
 import { createLegacy } from "../../../dist/src/oauth/legacy-credentials.mjs";
@@ -56,16 +56,17 @@ async function signPredecessor(mode, mutation, { source, recovery }) {
   const extraKeys = { full: 3, "near-full": 2 }[mutation] ?? 0;
   for (let index = 0; index < extraKeys; index++)
     keys.push((await Secp256k1Keypair.create()).did());
-  return plc.signOperation(
-    plc.formatAtprotoOp({
-      signingKey: source.did(),
-      handle: mutation === "distinct-handle" ? "source.example.test" : handle,
-      pds: sourceEndpoint,
-      rotationKeys: keys,
-      prev: null,
-    }),
-    recovery,
-  );
+  const facts = plc.formatAtprotoOp({
+    signingKey: source.did(),
+    handle: mutation === "distinct-handle" ? "source.example.test" : handle,
+    pds: sourceEndpoint,
+    rotationKeys: keys,
+    prev: null,
+  });
+  // The previous host's own `#atproto_kem` key, which a move must never carry.
+  if (mutation === "previous-kem")
+    facts.verificationMethods.atproto_kem = (await P256Keypair.create()).did();
+  return plc.signOperation(facts, recovery);
 }
 
 /** The directory's audit log for the predecessor, damaged as `mutation` asks. */
