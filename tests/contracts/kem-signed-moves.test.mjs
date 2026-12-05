@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { cidForCbor } from "@atproto/common";
 import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
+import { base58btc } from "multiformats/bases/base58";
 import * as plc from "@did-plc/lib";
 import { Secp256k1MigrationPlcSigner } from "../../dist/src/plc/signing.js";
 import { validateStagedMove } from "../../dist/src/plc/policy.js";
@@ -242,8 +243,28 @@ test("reserveKemKey returns the reserved key", async () => {
     kemKey,
   );
 });
+test("reserveKemKey accepts a secp256k1 did:key", async () => {
+  const kemKey = (await Secp256k1Keypair.create()).did();
+  assert.equal(
+    await kemClient(() => Response.json({ kemKey })).reserveKemKey("did:plc:x"),
+    kemKey,
+  );
+});
+// A well-formed Ed25519 did:key (multicodec 0xed01) matches the did:key shape
+// but is not a key type signing supports.
+const ed25519DidKey = `did:key:z${base58btc
+  .encode(Uint8Array.from([0xed, 0x01, ...new Uint8Array(32).fill(7)]))
+  .slice(1)}`;
 for (const [name, reply] of [
   ["a 5xx", () => Response.json({}, { status: 503 })],
+  [
+    "a did:key that does not parse",
+    () => Response.json({ kemKey: "did:key:z1" }),
+  ],
+  [
+    "a well-formed Ed25519 did:key",
+    () => Response.json({ kemKey: ed25519DidKey }),
+  ],
   [
     "the same message for a different method",
     () =>
@@ -348,3 +369,40 @@ test("reserveKemKey does not swallow a network failure", async () => {
     TypeError,
   );
 });
+
+// installedKemKey: a 200 without `atproto_kem` means the destination holds
+// none (a 0.5.x staged host); it is not the reserveKemKey rule and must not
+// fail closed.
+const credentialsClient = (verificationMethods) =>
+  kemClient(() => Response.json({ verificationMethods }));
+test("installedKemKey reports none when the credentials name no KEM key", async () => {
+  assert.equal(
+    await credentialsClient({
+      atproto: (await Secp256k1Keypair.create()).did(),
+    }).installedKemKey("Bearer x"),
+    undefined,
+  );
+});
+test("installedKemKey returns the key the credentials name", async () => {
+  const atproto = (await Secp256k1Keypair.create()).did();
+  const atproto_kem = (await P256Keypair.create()).did();
+  assert.equal(
+    await credentialsClient({ atproto, atproto_kem }).installedKemKey(
+      "Bearer x",
+    ),
+    atproto_kem,
+  );
+});
+for (const [name, atproto_kem] of [
+  ["null", null],
+  ["a number", 7],
+])
+  test(`installedKemKey fails closed with AccountUnavailable on ${name}`, async () => {
+    await assert.rejects(
+      credentialsClient({
+        atproto: (await Secp256k1Keypair.create()).did(),
+        atproto_kem,
+      }).installedKemKey("Bearer x"),
+      { code: "AccountUnavailable" },
+    );
+  });

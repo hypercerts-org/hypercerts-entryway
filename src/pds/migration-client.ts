@@ -6,6 +6,7 @@ import {
 } from "../accounts/operation-ownership.js";
 import { verifyRepositorySnapshot } from "./repository-verification.js";
 import {
+  isReservedKemKey,
   reportsNoKemReservation,
   reserveKemKeyMethod,
 } from "./xrpc-response.js";
@@ -266,7 +267,8 @@ export class PdsMigrationClient {
               return { kemKey: null };
           }
           const value = await this.parseResponse(response, method);
-          if (!isRecord(value) || !isDidKey(value.kemKey)) return invalid();
+          if (!isRecord(value) || !isReservedKemKey(value.kemKey))
+            return invalid();
           return { kemKey: value.kemKey };
         },
         observe: async () => ({ state: "replay-safe" }),
