@@ -1553,12 +1553,30 @@ rowC4b(
   "new: two challenges before the grant fail",
   "refresh",
   refreshRun((ex) => {
-    resumeRefresh(ex, { challenge: true });
-    // A second challenge between the first and the grant: re-emit one, then
-    // the grant again is a second 200, which the shape refuses either way.
-    resumeRefresh(ex, { challenge: true });
+    for (let challenges = 0; challenges < 2; challenges += 1)
+      issuerPost(ex, "/oauth/token", {
+        requestBody: "grant_type=refresh_token&refresh_token=z",
+        ...nonceChallenge,
+      });
+    emitCodeExchange(ex, { grant: "refresh_token" });
   }),
   fail("await-refresh-challenge-shape"),
+  refreshCounts(1, 2),
+);
+rowC4b(
+  "refresh-after-a-401-nonce-challenge",
+  "new: a 401 use_dpop_nonce before the grant is not the admitted 400",
+  "refresh",
+  refreshRun((ex) => {
+    issuerPost(ex, "/oauth/token", {
+      requestBody: "grant_type=refresh_token&refresh_token=z",
+      ...nonceChallenge,
+      status: 401,
+    });
+    emitCodeExchange(ex, { grant: "refresh_token" });
+  }),
+  fail("await-refresh-challenge-shape"),
+  refreshCounts(1, 1),
 );
 rowC4b(
   "refresh-two-grants",
@@ -1726,15 +1744,47 @@ rowC4b(
   spacesCounts(1, 1, 1),
 );
 rowC4b(
-  "spaces-read-after-nonce-challenge-is-one-read",
-  "new: a nonce challenge before the 403 is the same logical read",
+  "spaces-lone-read-challenge",
+  "new: a nonce challenge with no 403 after it is no answered read",
   "spaces",
   (ex, recorder) =>
     sessionLoad(ex, recorder, {
       target: {},
-      read: { ...sessionChallenge, status: 401, body: sessionChallenge.body },
+      read: {
+        status: 401,
+        body: sessionChallenge.body,
+        responseHeaders: sessionChallenge.headers,
+      },
     }),
   spacesAdmission("space-managed-read-answer"),
+);
+rowC4b(
+  "spaces-read-after-nonce-challenge-is-one-read",
+  "new: a nonce challenge before the 403 is the same logical read",
+  "spaces",
+  (ex, recorder) => {
+    sessionLoad(ex, recorder, { read: null });
+    const listUrl = spaceUrl(runtime.managed, "listSpaces", "?limit=1");
+    get(ex, listUrl, {
+      headers: authorized,
+      status: 401,
+      body: sessionChallenge.body,
+      responseHeaders: sessionChallenge.headers,
+    });
+    get(ex, listUrl, {
+      headers: authorized,
+      status: 403,
+      body: rejection("ScopeMissingError"),
+    });
+    recorder.markDestinationChosen();
+    post(ex, spaceUrl(runtime.target, "authorizeSpaceSync"), {
+      requestBody: "{}",
+      status: 400,
+      body: rejection("InvalidRequest"),
+    });
+  },
+  pass,
+  spacesCounts(1, 1, 1),
 );
 const spaceRules = new Map();
 const spaceRule = (rule, scenario, counts) =>
@@ -1755,7 +1805,7 @@ spaceRule("space-other-method", (ex, recorder) => {
   sessionLoad(ex, recorder, { target: {} });
   post(ex, spaceUrl(runtime.managed, "putSpaceRecord"), { requestBody: "{}" });
 });
-spaceRule("space-without-session", (ex, recorder) => {
+spaceRule("space-without-session", (ex) => {
   openLoad(ex, "/moover");
   exchange(ex, spaceUrl(runtime.managed, "authorizeSpaceSync"), "POST", {
     requestBody: "{}",
@@ -1763,7 +1813,6 @@ spaceRule("space-without-session", (ex, recorder) => {
     status: 400,
     body: rejection("InvalidRequest"),
   });
-  void recorder;
 });
 spaceRule("space-managed-post-body", (ex, recorder) =>
   sessionLoad(ex, recorder, { post: { requestBody: '{"space":"x"}' } }),

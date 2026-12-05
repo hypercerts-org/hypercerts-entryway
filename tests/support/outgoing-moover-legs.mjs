@@ -355,6 +355,12 @@ export function refreshLeg(records, runtime) {
         outcome: 200,
       },
     ]);
+    assert.ok(
+      refreshes
+        .slice(0, refreshes.indexOf(grant.record))
+        .every(({ facts }) => facts?.status === 400),
+      "only a 400 use_dpop_nonce may precede the refresh grant",
+    );
     reach("await-refresh-dpop-header");
     assert.ok(grant.record.facts.proof === true);
     reach("await-refresh-subject");
