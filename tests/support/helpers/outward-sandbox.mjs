@@ -3,6 +3,12 @@ import { httpsOrigin } from "../../atmosphere/project-incoming-access.mjs";
 const serviceDid = (origin) =>
   `did:web:${new URL(origin).host.replaceAll(":", "%3A")}`;
 
+// `config` is the sandbox fixture view from readSandboxConfig(): the Entryway
+// public config merged with { pds: hosts } from /fixture/hosts.json, which
+// tests/support/configure.mjs writes as [{ id, url, internalUrl, did, ... }]
+// for pds1 and pds2 with url = PDS1_URL/PDS2_URL, the cluster1/cluster2 route
+// URLs of the stack definition, and did = did:web of that origin. The raw
+// /config/config.json has no `pds` key and is rejected here.
 export function outwardSandbox(access, config, { project, mailpitUrl }) {
   if (
     !/^hypercerts-entryway-[a-z0-9_-]+$/.test(project ?? "") ||
@@ -12,7 +18,8 @@ export function outwardSandbox(access, config, { project, mailpitUrl }) {
     access.plcUrl !== httpsOrigin(config.plcUrl) ||
     access.mailpitUrl !== httpsOrigin(mailpitUrl) ||
     access.destinationUrls?.length !== 2 ||
-    config.pds?.length !== 2
+    !Array.isArray(config.pds) ||
+    config.pds.length !== 2
   )
     throw new Error("Expected the owned sandbox access projection and config");
   // The projection is named for the incoming flow. Its standalone pds3 is

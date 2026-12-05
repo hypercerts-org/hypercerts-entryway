@@ -1,7 +1,7 @@
 import { test } from "@playwright/test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { chromium } from "playwright";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   managedSourceForDid,
   outwardSandbox,
@@ -94,9 +94,7 @@ test("pinned fork preflight maps hosted sign-in, staging, resume and natural ref
       const plan = consumeRunnerPreflight();
       access = plan.access;
       assert.equal(process.env.MAILPIT_URL, access.mailpitUrl);
-      config = JSON.parse(
-        readFileSync(process.env.SERVICE_CONFIG_PATH, "utf8"),
-      );
+      config = await readSandboxConfig();
       roles = outwardSandbox(access, config, {
         project: access.project,
         mailpitUrl: process.env.MAILPIT_URL,

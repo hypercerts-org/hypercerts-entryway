@@ -1,8 +1,8 @@
 import { test } from "@playwright/test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { chromium } from "playwright";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   call,
   errorName,
@@ -347,9 +347,7 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
   let initial;
   try {
     const { access, destinationRotationKey } = consumeRunnerDeparture();
-    const config = JSON.parse(
-      readFileSync(process.env.SERVICE_CONFIG_PATH, "utf8"),
-    );
+    const config = await readSandboxConfig();
     const roles = outwardSandbox(access, config, {
       project: access.project,
       mailpitUrl: process.env.MAILPIT_URL,
