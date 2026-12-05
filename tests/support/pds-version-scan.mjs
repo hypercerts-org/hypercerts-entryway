@@ -95,7 +95,7 @@ export function scannedFiles(root) {
     }
   };
   walk(root);
-  return files.sort();
+  return files.sort((a, b) => Number(a > b) - Number(a < b));
 }
 
 export function repositoryMentions(root, accepted, exempt) {
