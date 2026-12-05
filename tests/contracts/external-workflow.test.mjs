@@ -1375,15 +1375,11 @@ for (const [name, reply] of [
     t.after(() => f.sqlite.close());
     destinationAnswering(t, reply);
     const started = await f.make().start(f.input);
+    const { DomainError } = await import("../../dist/src/accounts/errors.js");
     await assert.rejects(f.make().resume(started.id, f.actor), (error) => {
-      console.log(
-        "EXTCODE",
-        name,
-        error.status,
-        error.code,
-        error.name,
-        error.message,
-      );
+      assert.ok(error instanceof DomainError);
+      assert.equal(error.code, "OperationRecoveryRequired");
+      assert.equal(error.status, 409);
       return true;
     });
     assert.deepEqual(f.moveTargets, []);
