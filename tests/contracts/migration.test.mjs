@@ -486,6 +486,10 @@ async function fixture(
               : pds.id === "pds2"
                 ? targetKey.did()
                 : thirdKey.did(),
+          // A host whose account holds a KEM key names it, as a 0.6.0 PDS does.
+          ...(state.credentialsKem?.[pds.id]
+            ? { atproto_kem: state.credentialsKem[pds.id] }
+            : {}),
         },
       };
     } else if (method === "com.atproto.sync.getRepo") {
@@ -1472,6 +1476,35 @@ test("a managed move names the KEM key the destination reserved", async (t) => {
   ]);
 });
 
+test("a retained return names the KEM key the retained host reports, not the destination's", async (t) => {
+  const f = await fixture(t);
+  const destinationKem = (await P256Keypair.create()).did();
+  const retainedKem = (await P256Keypair.create()).did();
+  f.state.kem = { pds2: { body: { kemKey: destinationKem } } };
+  f.state.credentialsKem = { pds1: retainedKem, pds2: destinationKem };
+  await f.migration.importAccount(f.actor, {
+    did: f.row.did,
+    pdsId: "pds2",
+    token: "migration-proof",
+  });
+  assert.equal(f.getCurrent().verificationMethods.atproto_kem, destinationKem);
+  f.newProof("pds1");
+  const result = await f.migration.importAccount(f.actor, {
+    did: f.row.did,
+    pdsId: "pds1",
+    token: "migration-proof",
+  });
+  assert.equal(result.status, "complete");
+  const operation = await f.db.get(
+    "migration:operations",
+    `migrate:${f.row.did}`,
+  );
+  assert.equal(operation.returnIntent.kemKey, retainedKem);
+  assert.equal(f.getCurrent().verificationMethods.atproto, f.sourceKey.did());
+  assert.equal(f.getCurrent().verificationMethods.atproto_kem, retainedKem);
+  assert.equal(String(await cidForCbor(f.getCurrent())), operation.plcOpCid);
+});
+
 for (const [name, reply] of [
   ["HTTP 501", { status: 501, body: {} }],
   [
@@ -1571,6 +1604,14 @@ for (const [name, reply, status, code] of [
     const f = await fixture(t);
     f.state.kem = { pds2: reply };
     const before = f.getCurrent();
+    let signings = 0;
+    const sign = f.accounts.plcSigner.signManagedMove.bind(
+      f.accounts.plcSigner,
+    );
+    f.accounts.plcSigner.signManagedMove = (...args) => {
+      signings++;
+      return sign(...args);
+    };
     await assert.rejects(
       f.migration.importAccount(f.actor, {
         did: f.row.did,
@@ -1582,6 +1623,25 @@ for (const [name, reply, status, code] of [
     assert.equal(f.getCurrent(), before);
     assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds1");
     assert.ok(!f.state.target.exists);
+    // Nothing was signed, and no signed operation or PLC intent was journaled.
+    assert.equal(signings, 0);
+    for (const namespace of ["migration:operations", "migration:history"])
+      for (const { value } of await f.db.list(namespace)) {
+        assert.equal(value.plcOp, undefined, namespace);
+        assert.equal(value.plcOpCid, undefined, namespace);
+        assert.equal(value.requestedPlcOp, undefined, namespace);
+      }
+    // Only the pre-signing probe and reservations were ever dispatched.
+    assert.deepEqual(
+      (await f.db.read("external_operation_attempts"))
+        .map((attempt) => attempt.method)
+        .sort(),
+      [
+        "com.atproto.admin.getAccountInfo",
+        "com.atproto.server.reserveKemKey",
+        "com.atproto.server.reserveSigningKey",
+      ],
+    );
   });
 
 for (const registryMode of [true])

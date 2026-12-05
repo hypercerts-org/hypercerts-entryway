@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import test from "node:test";
 import { eq } from "drizzle-orm";
 import { cidForCbor } from "@atproto/common";
-import { Secp256k1Keypair } from "@atproto/crypto";
+import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
 import { Secp256k1MigrationPlcSigner } from "../../dist/src/plc/signing.js";
 import { importJWK, jwtVerify } from "jose";
@@ -545,6 +545,116 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
     assert.equal(f.backendState.activations, 1);
   });
 }
+
+test("a staged submit names the KEM key the destination reports and refuses the source's", async (t) => {
+  const f = await fixture(t, "modern", "distinct-handle", "", {
+    stagedIncomingMigration: true,
+  });
+  const destinationKem = (await P256Keypair.create()).did();
+  const sourceKem = (await P256Keypair.create()).did();
+  const savedEndpoint = new URL(endpoint).origin;
+  const ordinaryFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const method = new URL(url).pathname.split("/").at(-1);
+    if (method === "com.atproto.server.reserveSigningKey")
+      return Response.json({ signingKey: f.repository.did() });
+    if (method === create) {
+      f.backendState.exists = true;
+      f.backendState.deactivated = true;
+      return Response.json({
+        did: f.did,
+        handle,
+        accessJwt: "discarded",
+        refreshJwt: "discarded",
+      });
+    }
+    if (method === "com.atproto.repo.listMissingBlobs")
+      return Response.json({ blobs: [] });
+    if (method === "com.atproto.server.checkAccountStatus")
+      return Response.json({
+        activated: !f.backendState.deactivated,
+        validDid: false,
+      });
+    if (method === "com.atproto.identity.getRecommendedDidCredentials")
+      return Response.json({
+        verificationMethods: {
+          atproto: f.repository.did(),
+          atproto_kem: destinationKem,
+        },
+      });
+    return ordinaryFetch(url, options);
+  };
+  const userKey = (await Secp256k1Keypair.create()).did();
+  const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
+    did: f.did,
+    handle,
+    retireRotationKeys: f.predecessor.rotationKeys,
+  });
+  const { code } = await (
+    await createInvites({
+      db: f.db,
+      config: f.config,
+      accounts: { get: async () => null },
+    })
+  ).createInviteCode({ useCount: 1 });
+  await f.composed.createIncomingAccount({
+    arrivalCode: prepared.arrivalCode,
+    presentation: await f.credential(create),
+    body: { did: f.did, handle, inviteCode: code, recoveryKey: userKey },
+  });
+  const move = (kemKey) =>
+    plc.signOperation(
+      {
+        ...plc.formatAtprotoOp({
+          signingKey: f.repository.did(),
+          handle,
+          pds: savedEndpoint,
+          rotationKeys: [userKey, ...prepared.approvedRotationKeys],
+          prev: f.head,
+        }),
+        verificationMethods: {
+          atproto: f.repository.did(),
+          ...(kemKey ? { atproto_kem: kemKey } : {}),
+        },
+      },
+      f.source,
+    );
+  const submit = async (kemKey) =>
+    f.composed.submitIncomingHandoff({
+      arrivalCode: prepared.arrivalCode,
+      presentation: await f.credential(),
+      body: { operation: await move(kemKey) },
+    });
+  const signedMoves = async () =>
+    (
+      await f.arrivals.readArrivalAggregate(
+        prepared.operationId,
+        f.principal.userId,
+      )
+    ).signedOperations.filter((item) => item.kind === "destination-move");
+  const attempts = async () =>
+    (await f.db.read("external_operation_attempts")).length;
+  const before = await attempts();
+  // The source's key, and the source's key by omission, are refused before
+  // anything is recorded or dispatched.
+  for (const named of [sourceKem, undefined]) {
+    await assert.rejects(submit(named), {
+      status: 400,
+      error: "InvalidPlcOperation",
+    });
+    assert.deepEqual(await signedMoves(), []);
+    assert.equal(f.publicationAttempts.length, 0);
+    assert.equal(await attempts(), before);
+  }
+  // The destination's own key is accepted, recorded and dispatched.
+  await submit(destinationKem);
+  const [recorded] = await signedMoves();
+  assert.equal(
+    recorded.operation.verificationMethods.atproto_kem,
+    destinationKem,
+  );
+  assert.equal(f.publicationAttempts.length, 1);
+});
 
 test("a staged arrival offered before a credential-only promotion is refused as a changed destination", async (t) => {
   let seeded;

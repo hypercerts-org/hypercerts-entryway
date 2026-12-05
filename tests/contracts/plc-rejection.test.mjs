@@ -131,6 +131,34 @@ test("audited fully decoded PDS validation and operation-bound signature rejecti
   assert.equal((await f.db.read("operation_admissions")).length, 0);
 });
 
+test("an IncorrectKemKey refusal settles the durable dispatch and survives reopen", async (t) => {
+  const f = await setup(t);
+  const did = "did:plc:incorrect-kem";
+  globalThis.fetch = async () =>
+    rejected({ error: "IncorrectKemKey", message: "Incorrect KEM key" });
+  await assert.rejects(
+    f.submit(did),
+    (e) => e.status === 400 && e.error === "IncorrectKemKey",
+  );
+  assert.equal(await f.store.pendingExternal(did), null);
+  assert.equal((await f.db.read("operation_admissions")).length, 0);
+  const check = async () => {
+    const attempts = await f.db.read("external_operation_attempts");
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].state, "rejected");
+    assert.deepEqual(JSON.parse(attempts[0].result), {
+      status: 400,
+      error: "IncorrectKemKey",
+      reason: "incorrect-kem-key",
+    });
+    assert.equal((await f.db.read("operation_admissions")).length, 0);
+  };
+  await check();
+  await f.reopen();
+  await check();
+  assert.equal(await f.store.pendingExternal(did), null);
+});
+
 test("unknown status, malformed or unfinished bodies and a forged HttpError never settle a PLC dispatch", async (t) => {
   const f = await setup(t);
   const cases = [
