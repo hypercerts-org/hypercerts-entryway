@@ -1,10 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   findVersionMentions,
   repositoryMentions,
+  scannedFiles,
 } from "../support/pds-version-scan.mjs";
 
 // A statement about the pinned, managed or reference PDS must name the recorded
@@ -195,4 +204,27 @@ test("the scanner ignores the recorded release and versions that are not about a
   assert.deepEqual(scan("tag v0.2.9 of the other tool"), []);
   assert.deepEqual(scan("a PDS\n\nplans 0.2.9"), []);
   assert.deepEqual(scan("a PDS\nplans 0.2.9"), ["0.2.9"]);
+});
+
+test("the walk skips root-only ignored directories at the root but scans them deeper", () => {
+  const tree = mkdtempSync(join(tmpdir(), "pds-scan-"));
+  try {
+    const stale = "The pinned PDS is 0.5.36.\n";
+    for (const dir of ["plans", "tests/plans", "matrices", "tests/matrices"]) {
+      mkdirSync(join(tree, dir), { recursive: true });
+      writeFileSync(join(tree, dir, "note.md"), stale);
+    }
+    mkdirSync(join(tree, "docs/node_modules"), { recursive: true });
+    writeFileSync(join(tree, "docs/node_modules/note.md"), stale);
+    assert.deepEqual(scannedFiles(tree), [
+      "tests/matrices/note.md",
+      "tests/plans/note.md",
+    ]);
+    assert.deepEqual(
+      repositoryMentions(tree, [recorded], []).map((m) => m.file),
+      ["tests/matrices/note.md", "tests/plans/note.md"],
+    );
+  } finally {
+    rmSync(tree, { recursive: true, force: true });
+  }
 });

@@ -39,8 +39,9 @@ export function findVersionMentions(text, accepted) {
 }
 
 // Directories and files that never reach the container's `COPY .` (listed in
-// .dockerignore) or are local-only checkout state (listed in .gitignore). The
-// walk skips both kinds wherever they sit, so the result is the same in a
+// .dockerignore) or are local-only checkout state (listed in .gitignore); those
+// two files are the source of truth. Names unanchored there (`node_modules/`,
+// `**/dist`, ...) are skipped at any depth, so the result is the same in a
 // developer checkout, CI and the container.
 const SKIPPED_DIRECTORIES = new Set([
   ".git",
@@ -53,14 +54,15 @@ const SKIPPED_DIRECTORIES = new Set([
   "blob-report",
   "reports",
   "coverage",
-  "matrices",
   ".runtime",
   ".state",
   "state",
   ".worktrees",
   ".browser-profile",
-  "plans",
 ]);
+// Anchored at the repository root: .gitignore `/plans/` and .dockerignore
+// `matrices/`. A tracked tests/plans/ or tests/matrices/ is scanned.
+const ROOT_ONLY_DIRECTORIES = new Set(["plans", "matrices"]);
 const SKIPPED_NAMES =
   /^(\.sandbox.*|\.env(\..*)?|.*-(token|secret)\.txt|package-lock\.json|pnpm-lock\.yaml|CHANGELOG\.md)$/;
 const SKIPPED_PATHS =
@@ -76,6 +78,7 @@ export function scannedFiles(root) {
       if (entry.isDirectory()) {
         if (
           !SKIPPED_DIRECTORIES.has(entry.name) &&
+          !(directory === root && ROOT_ONLY_DIRECTORIES.has(entry.name)) &&
           !SKIPPED_NAMES.test(entry.name)
         )
           walk(path);
