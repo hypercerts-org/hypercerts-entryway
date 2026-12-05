@@ -228,6 +228,12 @@ test(cutoverCase, async ({ page }) => {
   const primaryHandle = sourceIdentity.alsoKnownAs.findIndex((alias) =>
     alias.startsWith("at://"),
   );
+  // The staged move names the destination's reserved KEM key, never the source's.
+  const { atproto_kem: sourceKemKey, ...retainedMethods } =
+    sourceIdentity.verificationMethods;
+  const destinationKemKey = recommended.verificationMethods.atproto_kem;
+  expect(destinationKemKey).toMatch(/^did:key:/);
+  expect(destinationKemKey).not.toBe(sourceKemKey);
   const identityFields = {
     ...recommended,
     alsoKnownAs: [
@@ -237,8 +243,9 @@ test(cutoverCase, async ({ page }) => {
       ),
     ],
     verificationMethods: {
-      ...sourceIdentity.verificationMethods,
+      ...retainedMethods,
       atproto: recommended.verificationMethods.atproto,
+      atproto_kem: destinationKemKey,
     },
     services: { ...sourceIdentity.services, ...recommended.services },
   };
@@ -477,6 +484,7 @@ test(cutoverCase, async ({ page }) => {
   expect(moved.verificationMethods.atproto).toBe(
     recommended.verificationMethods.atproto,
   );
+  expect(moved.verificationMethods.atproto_kem).toBe(destinationKemKey);
   expect(await status()).toMatchObject({
     activated: false,
     repoCommit: last.cid,

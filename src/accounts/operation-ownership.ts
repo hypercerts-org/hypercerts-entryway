@@ -555,6 +555,30 @@ export const noExternalResult = {
     return undefined;
   },
 };
+/** The only retained reserveKemKey result: the destination's reserved public
+ * `#atproto_kem` key, or null when the destination definitively has no such
+ * method and so holds no reservable KEM key. */
+export const kemKeyResult = {
+  project(value: unknown): { kemKey: string | null } {
+    if (
+      !value ||
+      typeof value !== "object" ||
+      !("kemKey" in value) ||
+      (value.kemKey !== null &&
+        (typeof value.kemKey !== "string" ||
+          !/^did:key:z[1-9A-HJ-NP-Za-km-z]+$/.test(value.kemKey)))
+    )
+      throw new DomainError(
+        "SchemaConflict",
+        503,
+        "The reserved KEM key requires operator inspection",
+      );
+    return { kemKey: value.kemKey };
+  },
+  resume(value: unknown): { kemKey: string | null } {
+    return this.project(value);
+  },
+};
 /** The repository public key is the only retained reserveSigningKey result. */
 export const signingKeyResult = {
   project(value: unknown): { signingKey: string } {

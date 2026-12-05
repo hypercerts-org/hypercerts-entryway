@@ -72,11 +72,16 @@ misrepresented as proof that the earlier allocation was unapplied.
 
 The one-shot hosted `submitPlcOperation` path also recognizes a narrow completed
 rejection: the response body must be fully consumed and strictly decoded, with
-HTTP 400 `InvalidRequest` and an audited pre-publication PDS invariant message or
-the exact signature-error message bound to the submitted public operation. The
+HTTP 400 `InvalidRequest` and an audited pre-publication PDS invariant message,
+the exact signature-error message bound to the submitted public operation, or the
+exact directory message `If-Match does not match the most recent operation` for a
+submitted operation with a non-empty `prev` (reason `stale-predecessor`). The
 pinned PDS checks operation shape, rotation key, service type/endpoint, signing
 key and handle before publication; the directory rejects that invalid signature
-before its transaction. A generic 400 does not establish either condition.
+before its transaction. The `If-Match` refusal is raised before validation and
+before the transaction, so it shows that this request wrote nothing; it does not
+show the operation is absent from the directory, since a duplicate is the head.
+A generic 400 does not establish any of these conditions.
 
 This path records `rejected` with only a stable reason, status and error code,
 completes the exact one-shot operation and releases its admission in one fenced

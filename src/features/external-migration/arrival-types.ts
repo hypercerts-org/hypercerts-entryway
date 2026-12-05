@@ -76,6 +76,8 @@ export interface ArrivalRecord extends ArrivalPreparationAuthority {
   readonly codeExpiresAt: number;
   readonly generation: number;
   readonly signingKey: string | null;
+  /** The reserved destination KEM key a non-staged move names; absent when none. */
+  readonly kemKey?: string;
   /** Optional public did:key from the creation admission; null until admitted. */
   readonly recoveryKey: string | null;
   readonly codeDelivered: boolean;
@@ -105,6 +107,8 @@ export interface ArrivalAllocationIntent {
 
 export interface ArrivalReservationResult extends ArrivalAllocationIntent {
   readonly signingKey: string;
+  /** The destination's reserved `#atproto_kem` key; absent when it holds none. */
+  readonly kemKey?: string;
 }
 
 export interface ArrivalUncertainAttempt extends ArrivalAllocationIntent {
@@ -166,6 +170,8 @@ export interface ArrivalDestinationMoveRecord extends ArrivalSignedOperation {
   readonly operationId: string;
   readonly did: string;
   readonly repositoryKey: string;
+  /** The destination's own `#atproto_kem` key the move names; absent when none. */
+  readonly kemKey?: string;
 }
 
 export type ArrivalSignedOperationRecord =

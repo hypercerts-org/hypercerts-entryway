@@ -514,6 +514,7 @@ export class ExternalMigrationService {
         return this.d.placement.beginFirstDispatch(claim, saved.id, descriptor);
       },
     );
+    const kemKey = await this.d.target.reserveTargetKemKey(w.did);
     // A registry destination publishes the PLC form of its reserved
     // revision (the bare origin for a stock host), as registration,
     // arrivals and managed moves do; the stored URL stays canonical.
@@ -537,7 +538,7 @@ export class ExternalMigrationService {
           revision.url,
           revision.stagedIncomingMigration,
         ),
-        targetRepositoryKey: k,
+        target: { repositoryKey: k, kemKey },
         handle: w.handle,
       },
       async (operation, facts, cid) => {
@@ -557,6 +558,7 @@ export class ExternalMigrationService {
             moveOperation: operation,
             moveOperationCid: cid,
             targetRepositoryKey: k,
+            ...(kemKey === undefined ? {} : { targetKemKey: kemKey }),
           });
           await this.d.workflows.transition(
             this.owner(),
@@ -575,6 +577,7 @@ export class ExternalMigrationService {
       n?.phase !== "move-journaled" ||
       n.moveOperationCid !== s.cid ||
       n.targetRepositoryKey !== k ||
+      n.targetKemKey !== kemKey ||
       !isDeepStrictEqual(n.moveOperation, s.operation)
     )
       throw new MigrationError(

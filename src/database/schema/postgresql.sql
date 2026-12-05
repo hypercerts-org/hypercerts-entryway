@@ -80,11 +80,13 @@ CREATE TABLE "arrival_replay" (
 CREATE TABLE "arrival_reservations" (
 	"operation_id" text PRIMARY KEY,
 	"signing_key" text,
+	"kem_key" text,
 	"uncertain_reason" text,
 	"uncertain_at" bigint,
 	"recorded_at" bigint,
 	CONSTRAINT "arrival_reservation_evidence" CHECK (("uncertain_reason" IS NULL AND "uncertain_at" IS NULL) OR ("uncertain_reason" IS NOT NULL AND "uncertain_at" IS NOT NULL)),
-	CONSTRAINT "arrival_reservation_key" CHECK (("signing_key" IS NULL) OR "signing_key" LIKE 'did:key:z%')
+	CONSTRAINT "arrival_reservation_key" CHECK (("signing_key" IS NULL) OR "signing_key" LIKE 'did:key:z%'),
+	CONSTRAINT "arrival_reservation_kem_key" CHECK (("kem_key" IS NULL) OR ("signing_key" IS NOT NULL AND "kem_key" LIKE 'did:key:z%'))
 );
 --> statement-breakpoint
 CREATE TABLE "arrival_signed_operations" (
