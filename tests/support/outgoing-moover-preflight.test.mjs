@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { routes as expectedRoutes } from "./outgoing-moover-gate.mjs";
+import {
+  forkRevision,
+  routes as expectedRoutes,
+  sandboxRevision,
+} from "./outgoing-moover-gate.mjs";
 import { consumeRunnerDeparture } from "./run-outgoing-moover.mjs";
 import {
   consumeRunnerPreflight,
@@ -22,7 +26,7 @@ import {
 
 const project = "hypercerts-entryway-tech690-departure-abcdefghijkl";
 const digest = (letter) => letter.repeat(64);
-const candidateRevision = digest("c");
+const candidateRevision = "c".repeat(40);
 const line = (text) => `outgoing-preflight ${text}`;
 
 function projectedAccess() {
@@ -112,35 +116,84 @@ test("preflight envelope is bounded, key-fixed and never the departure envelope"
   assert.equal(plan.access.project, project);
   assert.ok(!JSON.stringify(plan).includes("rotationKey"));
   assert.ok(!JSON.stringify(plan).includes("jwt"));
-  assert.throws(() => consumeRunnerPreflight());
-  assert.throws(() =>
-    consumeRunnerPreflight({
-      OUTGOING_MOOVER_PREFLIGHT: encoded,
-      OUTGOING_MOOVER_DISPATCH: Buffer.from("{}").toString("base64url"),
-    }),
+  // Every case names the check that must refuse it. An unmutated envelope
+  // gets past each of these checks and fails only at the host identity check,
+  // so a matcher that names another check cannot be satisfied by that failure.
+  assert.throws(
+    () => consumeRunnerPreflight({}),
+    /encoded && encoded\.length < 4096/,
   );
-  for (const mutate of [
-    (candidate) => {
-      candidate.destinationRotationKey = digest("9");
-    },
-    (candidate) => {
-      candidate.access.entrywayUrl = "https://elsewhere.example";
-    },
-    (candidate) => {
-      candidate.schemaVersion = 2;
-    },
-    (candidate) => {
-      candidate.candidateRevision = "short";
-    },
-    (candidate) => {
-      candidate.browserId = "not-hex";
-    },
-    (candidate) => {
-      candidate.forkRevision = "old-fork";
-    },
-    (candidate) => {
-      candidate.sandboxRevision = "old-aiab";
-    },
+  assert.throws(
+    () =>
+      consumeRunnerPreflight({
+        OUTGOING_MOOVER_PREFLIGHT: encoded,
+        OUTGOING_MOOVER_DISPATCH: Buffer.from("{}").toString("base64url"),
+      }),
+    /departure envelope must not be present/,
+  );
+  assert.throws(
+    () => consumeRunnerPreflight({ OUTGOING_MOOVER_PREFLIGHT: encoded }),
+    (error) =>
+      error.operator === "strictEqual" &&
+      error.expected === digest("b").slice(0, 12),
+    "an unmutated envelope must reach the host identity check",
+  );
+  const refusedBy = (actual, expected) => (error) =>
+    error.operator === "strictEqual" &&
+    error.actual === actual &&
+    error.expected === expected;
+  for (const [name, mutate, matcher] of [
+    [
+      "extra key",
+      (candidate) => {
+        candidate.destinationRotationKey = digest("9");
+      },
+      /key set is fixed/,
+    ],
+    [
+      "access routes",
+      (candidate) => {
+        candidate.access.entrywayUrl = "https://elsewhere.example";
+      },
+      (error) =>
+        error.operator === "deepStrictEqual" &&
+        error.actual.entrywayUrl === "https://elsewhere.example",
+    ],
+    [
+      "schema version",
+      (candidate) => {
+        candidate.schemaVersion = 2;
+      },
+      refusedBy(2, 1),
+    ],
+    [
+      "candidate revision",
+      (candidate) => {
+        candidate.candidateRevision = "short";
+      },
+      (error) => error.operator === "match" && error.actual === "short",
+    ],
+    [
+      "browser id",
+      (candidate) => {
+        candidate.browserId = "not-hex";
+      },
+      (error) => error.operator === "match" && error.actual === "not-hex",
+    ],
+    [
+      "fork revision",
+      (candidate) => {
+        candidate.forkRevision = "old-fork";
+      },
+      refusedBy("old-fork", forkRevision),
+    ],
+    [
+      "sandbox revision",
+      (candidate) => {
+        candidate.sandboxRevision = "old-aiab";
+      },
+      refusedBy("old-aiab", sandboxRevision),
+    ],
   ]) {
     const candidate = JSON.parse(Buffer.from(encoded, "base64url").toString());
     mutate(candidate);
@@ -149,13 +202,13 @@ test("preflight envelope is bounded, key-fixed and never the departure envelope"
     );
     assert.throws(
       () => consumeRunnerPreflight({ OUTGOING_MOOVER_PREFLIGHT: reencoded }),
-      undefined,
-      `envelope mutation must be refused: ${reencoded}`,
+      matcher,
+      `envelope mutation must be refused by its own check: ${name}`,
     );
   }
 });
 
-test("the preflight launcher refuses the departure runner identity on the host", () => {
+test("the departure consumer still requires its own envelope on the host", () => {
   // The departure consumer still requires its own envelope; the preflight
   // consumer rejects its presence outright (covered above). This keeps the
   // old launcher contract unchanged while the seam imports stay separate.
