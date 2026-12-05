@@ -216,12 +216,20 @@ const kemClient = (reply) =>
     did: "did:plc:abcdefghijklmnopqrstuvwx",
     fetch: async () => reply(),
   });
+const noServiceAnswer = {
+  error: "InvalidRequest",
+  message: "No service configured for com.atproto.server.reserveKemKey",
+};
 for (const [name, reply] of [
   ["HTTP 501", () => Response.json({}, { status: 501 })],
   ["404", () => new Response("", { status: 404 })],
   [
     "MethodNotImplemented",
     () => Response.json({ error: "MethodNotImplemented" }, { status: 400 }),
+  ],
+  [
+    "the literal 0.5.36 catch-all answer",
+    () => Response.json(noServiceAnswer, { status: 400 }),
   ],
 ])
   test(`reserveKemKey reports no key for ${name}`, async () => {
@@ -236,6 +244,93 @@ test("reserveKemKey returns the reserved key", async () => {
 });
 for (const [name, reply] of [
   ["a 5xx", () => Response.json({}, { status: 503 })],
+  [
+    "the same message for a different method",
+    () =>
+      Response.json(
+        {
+          ...noServiceAnswer,
+          message:
+            "No service configured for com.atproto.server.reserveSigningKey",
+        },
+        { status: 400 },
+      ),
+  ],
+  [
+    "400 InvalidRequest with another message",
+    () =>
+      Response.json(
+        {
+          error: "InvalidRequest",
+          message: 'Input must have the property "did"',
+        },
+        { status: 400 },
+      ),
+  ],
+  [
+    "400 InvalidRequest with no message",
+    () => Response.json({ error: "InvalidRequest" }, { status: 400 }),
+  ],
+  [
+    "the right message with another code",
+    () =>
+      Response.json(
+        { ...noServiceAnswer, error: "InvalidToken" },
+        { status: 400 },
+      ),
+  ],
+  ...[401, 403, 500, 502].map((status) => [
+    `the right message with status ${status}`,
+    () => Response.json(noServiceAnswer, { status }),
+  ]),
+  [
+    "the message as a prefix of a longer string",
+    () =>
+      Response.json(
+        {
+          ...noServiceAnswer,
+          message: `${noServiceAnswer.message} (app view)`,
+        },
+        { status: 400 },
+      ),
+  ],
+  [
+    "the message as a suffix of a longer string",
+    () =>
+      Response.json(
+        { ...noServiceAnswer, message: `Error: ${noServiceAnswer.message}` },
+        { status: 400 },
+      ),
+  ],
+  [
+    "the message in different case",
+    () =>
+      Response.json(
+        { ...noServiceAnswer, message: noServiceAnswer.message.toLowerCase() },
+        { status: 400 },
+      ),
+  ],
+  [
+    "401 AuthMissing",
+    () =>
+      Response.json(
+        { error: "AuthMissing", message: "Missing auth" },
+        { status: 401 },
+      ),
+  ],
+  [
+    "400 InvalidToken Bad token method",
+    () =>
+      Response.json(
+        { error: "InvalidToken", message: "Bad token method" },
+        { status: 400 },
+      ),
+  ],
+  ["a non-JSON 400 body", () => new Response("No service", { status: 400 })],
+  [
+    "an array 400 body",
+    () => Response.json([noServiceAnswer], { status: 400 }),
+  ],
   ["an authorization refusal", () => Response.json({}, { status: 401 })],
   ["a body with no key", () => Response.json({})],
   ["a non-key value", () => Response.json({ kemKey: "nope" })],
