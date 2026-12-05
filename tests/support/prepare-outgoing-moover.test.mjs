@@ -52,6 +52,7 @@ function prepare({
   preexisting = null,
   recordedImage = forkImageId,
   archiveDockerfile = dockerfileBytes,
+  extraEnv = {},
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "prepare-moover-"));
   const root = join(dir, "root");
@@ -130,6 +131,9 @@ fi
     {
       encoding: "utf8",
       env: hermeticDockerEnv({
+        // The gate refuses CI runners; the stub test must not inherit them.
+        CI: "",
+        GITHUB_ACTIONS: "",
         PATH: `${bin}:${process.env.PATH}`,
         CALL_LOG: log,
         ENDPOINT: endpoint,
@@ -142,6 +146,7 @@ fi
         UP_FAILS: upFails ? "1" : "0",
         ARCHIVE_TAR: join(dir, "archive.tar"),
         DOCKERFILE_BYTES: dockerfileBytes,
+        ...extraEnv,
       }),
     },
   );
@@ -218,6 +223,18 @@ test("preparation refuses before any phase when its preconditions fail", async (
     ],
     "not a departure project": [
       { args: ["hypercerts-entryway", revision] },
+      /not a local rootless departure project/,
+    ],
+    "CI environment": [
+      { extraEnv: { CI: "1" } },
+      /not a local rootless departure project/,
+    ],
+    "GitHub Actions environment": [
+      { extraEnv: { GITHUB_ACTIONS: "true" } },
+      /not a local rootless departure project/,
+    ],
+    "DOCKER_HOST set": [
+      { extraEnv: { DOCKER_HOST: "tcp://127.0.0.1:2375" } },
       /not a local rootless departure project/,
     ],
     "wrong HEAD": [{ head: "2".repeat(40) }, /not the reviewed clean snapshot/],
