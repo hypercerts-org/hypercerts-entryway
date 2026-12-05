@@ -1102,7 +1102,7 @@ test("the control origin is a wrong but valid in-sandbox HTTPS origin and no res
   assert.equal(controlWrongOrigin, routes.mailpitUrl);
 });
 
-test("control fingerprint differs from the main one only in the fork container, and each launcher refuses the other's runtime", () => {
+test("control fingerprint differs from the main one only in the fork container, and each launcher refuses the other's runtime", async () => {
   const main = runtimeFixture();
   const control = runtimeFixture();
   withControlOrigins(control.rows);
@@ -1137,8 +1137,27 @@ test("control fingerprint differs from the main one only in the fork container, 
     check(main.network, main.rows, { ...launcherOptions, variant: "other" }),
   );
   // A review recorded for one variant does not match the other's runtime.
-  const review = { ...mainPrint, checks: {} };
-  assert.throws(() => assertReviewedRuntime(review, controlPrint));
+  const checks = {
+    freshOwnedProject: true,
+    pinnedSourceBuiltImages: true,
+    registryEnrolled: true,
+    exactLocalTlsRoutesAndNoEgress: true,
+    unchangedStockPdsAndNoAppView: true,
+    exactMetadataReplacementNoTrustChange: true,
+  };
+  const destinationRotationKey = (await Secp256k1Keypair.create()).did();
+  const mainReview = { ...mainPrint, destinationRotationKey, checks };
+  const controlReview = { ...controlPrint, destinationRotationKey, checks };
+  assert.equal(
+    assertReviewedRuntime(mainReview, mainPrint),
+    destinationRotationKey,
+  );
+  assert.equal(
+    assertReviewedRuntime(controlReview, controlPrint),
+    destinationRotationKey,
+  );
+  assert.throws(() => assertReviewedRuntime(mainReview, controlPrint));
+  assert.throws(() => assertReviewedRuntime(controlReview, mainPrint));
 });
 
 test("the launcher takes the control variant only for an inspection", () => {
