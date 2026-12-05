@@ -202,14 +202,33 @@ export class ArrivalPdsClient {
   }
 
   public async installedSigningKey(authorization: string): Promise<string> {
+    return (await this.installedKeys(authorization)).signingKey;
+  }
+
+  /** The destination's reserved `#atproto_kem` key; undefined when its
+   * recommended credentials name none. Any other failure propagates. */
+  public async installedKemKey(
+    authorization: string,
+  ): Promise<string | undefined> {
+    return (await this.installedKeys(authorization)).kemKey;
+  }
+
+  async installedKeys(
+    authorization: string,
+  ): Promise<{ signingKey: string; kemKey: string | undefined }> {
     const method = "com.atproto.identity.getRecommendedDidCredentials";
     const { verificationMethods } = await this.#query(method, authorization);
     if (
       !isRecord(verificationMethods) ||
-      typeof verificationMethods.atproto !== "string"
+      typeof verificationMethods.atproto !== "string" ||
+      (verificationMethods.atproto_kem !== undefined &&
+        typeof verificationMethods.atproto_kem !== "string")
     )
       throw invalidResponse(method);
-    return verificationMethods.atproto;
+    return {
+      signingKey: verificationMethods.atproto,
+      kemKey: verificationMethods.atproto_kem,
+    };
   }
 
   /** The destination checks its own repository and PLC resolution. The client

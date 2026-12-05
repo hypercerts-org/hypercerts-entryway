@@ -537,7 +537,7 @@ export class ExternalMigrationService {
           revision.url,
           revision.stagedIncomingMigration,
         ),
-        targetRepositoryKey: k,
+        target: { repositoryKey: k, kemKey: undefined },
         handle: w.handle,
       },
       async (operation, facts, cid) => {

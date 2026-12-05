@@ -166,6 +166,8 @@ export interface ArrivalDestinationMoveRecord extends ArrivalSignedOperation {
   readonly operationId: string;
   readonly did: string;
   readonly repositoryKey: string;
+  /** The destination's own `#atproto_kem` key the move names; absent when none. */
+  readonly kemKey?: string;
 }
 
 export type ArrivalSignedOperationRecord =

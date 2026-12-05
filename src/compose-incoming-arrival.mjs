@@ -214,6 +214,10 @@ export async function composeIncomingArrival({
         withClient(async ({ transport, bearer }) =>
           transport.installedSigningKey(await bearer()),
         ),
+      installedKemKey: () =>
+        withClient(async ({ transport, bearer }) =>
+          transport.installedKemKey(await bearer()),
+        ),
       checkStagedReadiness: (afterCutover) =>
         withClient(async ({ transport, bearer }) =>
           transport.checkStagedReadiness(
@@ -301,6 +305,7 @@ export async function composeIncomingArrival({
       arrivalBackend(saved).assertStagingEnabled(),
     checkStagedReadiness: (saved) =>
       arrivalBackend(saved).checkStagedReadiness(false),
+    installedKemKey: (saved) => arrivalBackend(saved).installedKemKey(),
     provision: createDurableArrivalProvisioning({
       arrivals,
       ownership: accounts.ownership,

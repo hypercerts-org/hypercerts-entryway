@@ -33,6 +33,7 @@ const unitContracts = new Set([
   "reconciliation-admission.test.mjs",
   "entryway-extras.test.mjs",
   "plc-rejection.test.mjs",
+  "kem-signed-moves.test.mjs",
   "migration.test.mjs",
   "xrpc-security.test.mjs",
 ]);

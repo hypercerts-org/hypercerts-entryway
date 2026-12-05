@@ -390,7 +390,7 @@ export function createDurableArrivalProvisioning({
         await signer.signArrivalMove(
           {
             handoffOperation: handoff.operation,
-            repositoryKey: saved.signingKey,
+            destination: { repositoryKey: saved.signingKey, kemKey: undefined },
             endpoint: saved.plcEndpoint ?? saved.endpoint,
             handle: saved.handle,
             rotationKeys: destinationRotationKeys(saved),
@@ -421,6 +421,7 @@ export function createDurableArrivalProvisioning({
         String(await cidForCbor(move.operation)) !== move.cid ||
         parsedMove.prev !== creationHead ||
         parsedMove.verificationMethods.atproto !== saved.signingKey ||
+        parsedMove.verificationMethods.atproto_kem !== undefined ||
         parsedMove.services.atproto_pds?.endpoint !==
           (saved.plcEndpoint ?? saved.endpoint) ||
         parsedMove.services.atproto_pds?.type !== "AtprotoPersonalDataServer" ||

@@ -84,6 +84,10 @@ export async function readXrpcResponse(
   throw failure;
 }
 
+/** The 0.6.0 PDS refuses an operation whose `#atproto_kem` key is not the one
+ * it holds, or that would remove it, with this stable error code. */
+const incorrectKemKey = "IncorrectKemKey";
+
 /** PDS 0.5.36 validates these invariants before PLC publication. Its PLC client
  * also returns this exact signature error before the directory transaction.
  * Unknown 4xx/5xx and errors after publication are deliberately not classified. */
@@ -98,10 +102,12 @@ export function rejectedPlcSubmission(
     !receipt ||
     receipt.target !== target ||
     receipt.method !== submission ||
-    receipt.status !== 400 ||
-    receipt.error !== "InvalidRequest"
+    receipt.status !== 400
   )
     return null;
+  if (receipt.error === incorrectKemKey)
+    return { status: 400, error: incorrectKemKey, reason: "incorrect-kem-key" };
+  if (receipt.error !== "InvalidRequest") return null;
   let reason = localRejections.get(receipt.message);
   if (
     !reason &&

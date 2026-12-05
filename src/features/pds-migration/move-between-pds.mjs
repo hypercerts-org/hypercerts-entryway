@@ -580,7 +580,10 @@ export async function createAccountMigration({
       ).signingKey;
     const expected = await accounts.plcSigner.signManagedMove(
       current,
-      reservedKey,
+      {
+        repositoryKey: reservedKey,
+        kemKey: operation.returnIntent?.kemKey,
+      },
       operation.targetPlcEndpoint,
       async (candidate, facts) => {
         if (operation.requestedPlcOp) {
@@ -709,6 +712,11 @@ export async function createAccountMigration({
       ...(placement ? { targetPdsRevision: target.revision } : {}),
       repoCommit: prior.retainedSource.repoCommit,
       signingKey: prior.sourceSigningKey,
+      // The retained host's own KEM key is named by the return move; absent
+      // when it holds none. Its previous document's key is never reused.
+      ...(credentials.verificationMethods?.atproto_kem === undefined
+        ? {}
+        : { kemKey: credentials.verificationMethods.atproto_kem }),
     };
     if (
       actor?.did !== operation.did ||
@@ -716,6 +724,7 @@ export async function createAccountMigration({
       status.activated !== false ||
       status.repoCommit !== baseline.repoCommit ||
       credentials.verificationMethods?.atproto !== baseline.signingKey ||
+      credentials.verificationMethods?.atproto_kem !== baseline.kemKey ||
       (operation.returnIntent &&
         JSON.stringify(operation.returnIntent) !== JSON.stringify(baseline))
     )
@@ -856,7 +865,9 @@ export async function createAccountMigration({
           status.activated !== false ||
           status.repoCommit !== operation.returnIntent.repoCommit ||
           credentials.verificationMethods?.atproto !==
-            operation.returnIntent.signingKey
+            operation.returnIntent.signingKey ||
+          credentials.verificationMethods?.atproto_kem !==
+            operation.returnIntent.kemKey
         )
           throw error(
             "OperationRecoveryRequired",
@@ -974,7 +985,9 @@ export async function createAccountMigration({
               actor.handle !== operation.handle ||
               status.activated !== false ||
               credentials.verificationMethods?.atproto !==
-                operation.returnIntent.signingKey
+                operation.returnIntent.signingKey ||
+              credentials.verificationMethods?.atproto_kem !==
+                operation.returnIntent.kemKey
             )
               return { state: "diverged" };
           }
@@ -1338,7 +1351,11 @@ export async function createAccountMigration({
             );
             const repaired = await accounts.plcSigner.signManagedRepair(
               head,
-              reservedKey,
+              {
+                repositoryKey: reservedKey,
+                // Our own signed move names the destination's KEM key.
+                kemKey: operation.plcOp.verificationMethods.atproto_kem,
+              },
               (signed, facts, cid) =>
                 authorizeSigned(operation, signed, facts, cid, {
                   previousPlcOps: [
@@ -1527,6 +1544,7 @@ export async function createAccountMigration({
           actor.handle !== operation.handle ||
           operation.signingKey !== intent.signingKey ||
           credentials.verificationMethods?.atproto !== intent.signingKey ||
+          credentials.verificationMethods?.atproto_kem !== intent.kemKey ||
           sourceStatus.activated !== false ||
           sourceStatus.repoCommit !== operation.snapshot.status.repoCommit
         )

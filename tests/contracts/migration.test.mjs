@@ -353,7 +353,7 @@ async function fixture(
         if (state.failures.get("plc-changed-after-verification"))
           currentOp = await accounts.plcSigner.signManagedMove(
             currentOp,
-            sourceKey.did(),
+            { repositoryKey: sourceKey.did(), kemKey: undefined },
             hosts[0].url,
             async () => {},
           );
@@ -414,7 +414,7 @@ async function fixture(
         state.failures.delete("foreign-plc-before-activation");
         currentOp = await accounts.plcSigner.signManagedMove(
           currentOp,
-          targetKey.did(),
+          { repositoryKey: targetKey.did(), kemKey: undefined },
           hosts[1].url,
           async () => {},
         );
@@ -953,7 +953,7 @@ for (const outcome of ["success", "lost-response", "foreign-head"]) {
     let saved;
     const signed = await f.accounts.plcSigner.signManagedMove(
       previous,
-      f.targetKey.did(),
+      { repositoryKey: f.targetKey.did(), kemKey: undefined },
       f.hosts[1].url,
       async (operation, _facts, cid) => {
         saved = {
@@ -1011,7 +1011,7 @@ for (const outcome of ["success", "lost-response", "foreign-head"]) {
       if (outcome === "foreign-head") {
         const foreign = await f.accounts.plcSigner.signManagedMove(
           signed,
-          f.sourceKey.did(),
+          { repositoryKey: f.sourceKey.did(), kemKey: undefined },
           f.hosts[0].url,
           async () => {},
         );
@@ -1037,7 +1037,7 @@ for (const boundary of ["send", "recovery", "final-head"]) {
       replaceAt = Infinity;
     await f.accounts.plcSigner.signManagedMove(
       f.getCurrent(),
-      f.targetKey.did(),
+      { repositoryKey: f.targetKey.did(), kemKey: undefined },
       f.hosts[1].url,
       async (op, _facts, cid) => {
         saved = {
@@ -1140,7 +1140,7 @@ for (const fault of [
     let saved;
     await f.accounts.plcSigner.signManagedMove(
       previous,
-      f.targetKey.did(),
+      { repositoryKey: f.targetKey.did(), kemKey: undefined },
       f.hosts[1].url,
       async (op, _facts, cid) => {
         saved = {
@@ -1255,7 +1255,7 @@ test("retained return refuses a successor claim even with an earlier uncertain a
     reads = 0;
   await f.accounts.plcSigner.signManagedMove(
     f.getCurrent(),
-    f.targetKey.did(),
+    { repositoryKey: f.targetKey.did(), kemKey: undefined },
     f.hosts[1].url,
     async (op, _facts, cid) => {
       saved = {

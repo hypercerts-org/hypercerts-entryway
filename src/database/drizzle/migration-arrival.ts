@@ -1437,6 +1437,7 @@ export function createArrivalStorage(
                 operation: signedOperation,
                 predecessor: JSON.parse(saved.source_predecessor),
                 repositoryKey: input.repositoryKey,
+                kemKey: input.kemKey,
                 endpoint: saved.plc_endpoint ?? saved.endpoint,
                 handle: saved.handle,
                 rotationKeys: destinationRotationKeys({
@@ -1468,6 +1469,7 @@ export function createArrivalStorage(
             const move = plc.def.operation.parse(signedOperation);
             if (
               move.verificationMethods.atproto !== input.repositoryKey ||
+              move.verificationMethods.atproto_kem !== undefined ||
               move.prev !== handoff.cid ||
               move.services.atproto_pds?.endpoint !==
                 (saved.plc_endpoint ?? saved.endpoint) ||

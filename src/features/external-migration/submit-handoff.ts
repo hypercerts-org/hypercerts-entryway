@@ -100,6 +100,7 @@ export function createAuthenticatedArrival({
   client,
   admitCreation,
   checkStagedReadiness,
+  installedKemKey,
   assertStagingEnabled,
   provision,
   digestKey,
@@ -165,6 +166,8 @@ export function createAuthenticatedArrival({
   client: plc.Client;
   assertStagingEnabled: (saved: ArrivalRecord) => void;
   checkStagedReadiness: (saved: ArrivalRecord) => Promise<void>;
+  /** The staged destination's own `#atproto_kem` key; undefined when none. */
+  installedKemKey: (saved: ArrivalRecord) => Promise<string | undefined>;
   provision?: (
     owner: OperationClaim,
     aggregate: ArrivalAggregate,
@@ -634,12 +637,14 @@ export function createAuthenticatedArrival({
                 409,
                 "A bound, staged destination is required",
               );
+            const kemKey = await installedKemKey(locked.arrival);
             const signed = await validateStagedMove({
               predecessor: saved.sourcePredecessor,
               operation: parsed.operation,
               endpoint: saved.plcEndpoint ?? saved.endpoint,
               handle: saved.handle,
               repositoryKey: locked.arrival.signingKey,
+              kemKey,
               rotationKeys: destinationRotationKeys(locked.arrival),
             });
             if (
@@ -668,6 +673,7 @@ export function createAuthenticatedArrival({
                   operationId: saved.operationId,
                   did: saved.did,
                   repositoryKey,
+                  ...(kemKey === undefined ? {} : { kemKey }),
                   operation: { ...signed },
                   cid: String(await cidForCbor(signed)),
                 },

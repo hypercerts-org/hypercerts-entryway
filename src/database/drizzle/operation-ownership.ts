@@ -3,6 +3,7 @@ import { and, eq, desc, ne } from "drizzle-orm";
 import { DomainError } from "../../accounts/errors.js";
 import {
   observedAcknowledgedSteps,
+  plcSubmissionRejectionErrors,
   plcSubmissionRejectionReasons,
 } from "../operation-ownership.port.js";
 import type { DatabaseExecutor } from "../executor.js";
@@ -194,7 +195,7 @@ export function createOperationOwnershipStore(
       !("status" in value) ||
       value.status !== 400 ||
       !("error" in value) ||
-      value.error !== "InvalidRequest" ||
+      typeof value.error !== "string" ||
       !("reason" in value) ||
       typeof value.reason !== "string" ||
       Object.keys(value).some(
@@ -206,7 +207,11 @@ export function createOperationOwnershipStore(
       (item) => item === value.reason,
     );
     if (!reason) throw corrupt();
-    return { status: 400, error: "InvalidRequest", reason };
+    const error = plcSubmissionRejectionErrors.find(
+      (item) => item === value.error,
+    );
+    if (!error) throw corrupt();
+    return { status: 400, error, reason };
   };
   const externalState = (state: string): ExternalAttempt["state"] => {
     switch (state) {
