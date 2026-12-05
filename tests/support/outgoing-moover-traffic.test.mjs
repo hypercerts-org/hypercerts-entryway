@@ -6,7 +6,9 @@ import { directoryOrigin } from "./outgoing-moover-fork-surface.mjs";
 import {
   classifyRequest,
   createTrafficRecorder,
+  evaluateSpacesAdmission,
   requestKinds,
+  spacesAdmissionRules,
 } from "./outgoing-moover-traffic.mjs";
 
 const did = "did:plc:abcdefghijklmnopqrstuvwx";
@@ -617,4 +619,330 @@ test("bodies and headers are read only inside the arrival handler, and nothing e
     assert.ok(!outside.includes(read), `${read} is read outside arrival`);
   const inside = source.slice(begin, end);
   assert.ok(inside.includes("response.text()"));
+});
+
+// Spaces admission. A scenario is a list of steps replayed through a recorder
+// as one fork document load after another.
+const listSpaces = "/xrpc/com.atproto.space.listSpaces";
+const sessionBody = JSON.stringify(identity);
+
+async function replay(build) {
+  const exchanges = fakeExchanges();
+  const recorder = record(exchanges);
+  const api = {
+    load() {
+      exchanges.emitRequest(
+        `${forkOrigin}/moover`,
+        "GET",
+        "",
+        {},
+        {
+          navigation: true,
+        },
+      );
+    },
+    session() {
+      exchanges.emitResponse(
+        exchanges.emitRequest(
+          `${runtime.managed}/xrpc/com.atproto.server.getSession`,
+          "GET",
+          "",
+          proof,
+        ),
+        { status: 200, body: sessionBody },
+      );
+    },
+    managedPost(options = {}) {
+      exchanges.emitResponse(
+        exchanges.emitRequest(
+          `${runtime.managed}${spaceMethod}`,
+          "POST",
+          options.body ?? "{}",
+          proof,
+        ),
+        { status: options.status ?? 400, body: '{"error":"InvalidRequest"}' },
+      );
+    },
+    managedRead({ query = "?limit=1", status = 403, nonce = false } = {}) {
+      exchanges.emitResponse(
+        exchanges.emitRequest(
+          `${runtime.managed}${listSpaces}${query}`,
+          "GET",
+          "",
+          proof,
+        ),
+        nonce
+          ? {
+              status: 401,
+              body: '{"error":"use_dpop_nonce"}',
+              headers: { "dpop-nonce": "n" },
+            }
+          : { status, body: '{"error":"ScopeMissingError"}' },
+      );
+    },
+    chooseDestination: () => recorder.markDestinationChosen(),
+    targetPost({ headers = {}, status = 400, error = "InvalidRequest" } = {}) {
+      exchanges.emitResponse(
+        exchanges.emitRequest(
+          `${runtime.target}${spaceMethod}`,
+          "POST",
+          "{}",
+          headers,
+        ),
+        { status, body: JSON.stringify({ error }) },
+      );
+    },
+    raw: (url, method = "POST") =>
+      exchanges.emitResponse(exchanges.emitRequest(url, method, "{}"), {
+        status: 400,
+      }),
+  };
+  build(api);
+  return evaluateSpacesAdmission(
+    await recorder.snapshot(),
+    recorder.destinationMarks(),
+  );
+}
+
+// One conforming load: session, probe, read.
+const goodLoad = (api) => {
+  api.load();
+  api.session();
+  api.managedPost();
+  api.managedRead();
+};
+
+test("three loads with a session pass with counts 3/3/1", async () => {
+  const verdict = await replay((api) => {
+    goodLoad(api);
+    api.load();
+    api.session();
+    api.chooseDestination();
+    api.targetPost();
+    api.managedPost();
+    api.managedRead({ nonce: true });
+    api.managedRead();
+    goodLoad(api);
+  });
+  assert.deepEqual(verdict, {
+    ok: true,
+    counts: {
+      loadsWithSession: 3,
+      managedPosts: 3,
+      managedReads: 3,
+      targetPosts: 1,
+    },
+  });
+});
+
+const failing = [
+  [
+    "two posts in one load",
+    "space-managed-post-repeated",
+    (api) => {
+      goodLoad(api);
+      api.managedPost();
+    },
+  ],
+  [
+    "a read before its post",
+    "space-managed-read-before-post",
+    (api) => {
+      api.load();
+      api.session();
+      api.managedRead();
+      api.managedPost();
+    },
+  ],
+  [
+    "a read with no post in its load",
+    "space-managed-read-before-post",
+    (api) => {
+      api.load();
+      api.managedRead();
+    },
+  ],
+  [
+    "limit=0",
+    "space-managed-read-query",
+    (api) => {
+      api.load();
+      api.managedPost();
+      api.managedRead({ query: "?limit=0" });
+    },
+  ],
+  [
+    "a 200 read",
+    "space-managed-read-answer",
+    (api) => {
+      api.load();
+      api.managedPost();
+      api.managedRead({ status: 200 });
+    },
+  ],
+  [
+    "a lone nonce challenge",
+    "space-managed-read-answer",
+    (api) => {
+      api.load();
+      api.managedPost();
+      api.managedRead({ nonce: true });
+    },
+  ],
+  [
+    "two logical reads in one load",
+    "space-managed-read-repeated",
+    (api) => {
+      goodLoad(api);
+      api.managedRead();
+    },
+  ],
+  [
+    "a managed post with another body",
+    "space-managed-post-body",
+    (api) => {
+      api.load();
+      api.managedPost({ body: '{"space":"x"}' });
+    },
+  ],
+  [
+    "a managed post answered 200",
+    "space-managed-post-answer",
+    (api) => {
+      api.load();
+      api.managedPost({ status: 200 });
+    },
+  ],
+  [
+    "a target post with credentials",
+    "space-target-post-credentials",
+    (api) => {
+      api.load();
+      api.chooseDestination();
+      api.targetPost({ headers: { authorization: "DPoP t", dpop: "p" } });
+    },
+  ],
+  [
+    "a target post before a destination is chosen",
+    "space-target-post-before-destination",
+    (api) => {
+      api.load();
+      api.targetPost();
+      api.chooseDestination();
+    },
+  ],
+  [
+    "a destination chosen in an earlier load",
+    "space-target-post-before-destination",
+    (api) => {
+      api.load();
+      api.chooseDestination();
+      api.load();
+      api.targetPost();
+    },
+  ],
+  [
+    "a second target post",
+    "space-target-post-repeated",
+    (api) => {
+      api.load();
+      api.chooseDestination();
+      api.targetPost();
+      api.targetPost();
+    },
+  ],
+  [
+    "a target post answered with another error",
+    "space-target-post-answer",
+    (api) => {
+      api.load();
+      api.chooseDestination();
+      api.targetPost({ error: "MethodNotImplemented" });
+    },
+  ],
+  [
+    "a target post answered 200",
+    "space-target-post-answer",
+    (api) => {
+      api.load();
+      api.chooseDestination();
+      api.targetPost({ status: 200 });
+    },
+  ],
+  [
+    "a probe before the first fork load",
+    "space-before-first-load",
+    (api) => {
+      api.managedPost();
+      api.load();
+    },
+  ],
+  [
+    "a Space request on a fourth origin",
+    "space-other-origin",
+    (api) => {
+      api.load();
+      api.raw(`https://example.com${spaceMethod}`);
+    },
+  ],
+  [
+    "a Space request on the issuer origin",
+    "space-other-origin",
+    (api) => {
+      api.load();
+      api.raw(`${runtime.issuer}${spaceMethod}`);
+    },
+  ],
+  [
+    "another Space method on the managed origin",
+    "space-other-method",
+    (api) => {
+      api.load();
+      api.raw(`${runtime.managed}/xrpc/com.atproto.space.getSpace`, "GET");
+    },
+  ],
+  [
+    "a memberspace method on the target origin",
+    "space-other-method",
+    (api) => {
+      api.load();
+      api.raw(`${runtime.target}/xrpc/app.bsky.memberspace.list`);
+    },
+  ],
+];
+
+for (const [name, rule, build] of failing)
+  test(`Spaces admission fails: ${name}`, async () => {
+    const verdict = await replay(build);
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.rule, rule);
+    assert.ok(spacesAdmissionRules.includes(verdict.rule));
+  });
+
+test("a response-less Space probe is not admitted", async () => {
+  const exchanges = fakeExchanges();
+  const recorder = record(exchanges);
+  exchanges.emitRequest(
+    `${forkOrigin}/moover`,
+    "GET",
+    "",
+    {},
+    {
+      navigation: true,
+    },
+  );
+  exchanges.emitRequest(
+    `${runtime.managed}${spaceMethod}`,
+    "POST",
+    "{}",
+    proof,
+  );
+  const verdict = evaluateSpacesAdmission(
+    await recorder.snapshot(),
+    recorder.destinationMarks(),
+  );
+  assert.deepEqual(
+    [verdict.ok, verdict.rule],
+    [false, "space-managed-post-answer"],
+  );
 });

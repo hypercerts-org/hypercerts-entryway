@@ -287,6 +287,7 @@ export function createTrafficRecorder(
   const records = [];
   const byRequest = new Map();
   const arrivals = [];
+  const destinationMarks = [];
   let seq = 0;
 
   const onRequest = (request) => {
@@ -344,6 +345,15 @@ export function createTrafficRecorder(
   return {
     onRequest,
     onResponse,
+    // The driver calls this when the wizard holds a destination URL. The mark
+    // takes its place in the same event order as the requests; the Space
+    // admission accepts the destination probe only after a mark of its load.
+    markDestinationChosen() {
+      destinationMarks.push(seq++);
+    },
+    destinationMarks() {
+      return Object.freeze([...destinationMarks]);
+    },
     async snapshot() {
       await Promise.all(arrivals);
       return Object.freeze(
@@ -362,4 +372,159 @@ export function recordTraffic(page, runtime, options) {
   page.on("request", recorder.onRequest);
   page.on("response", recorder.onResponse);
   return recorder;
+}
+
+// Per-load Spaces admission (surface.spaces, plan 012 §2 and U-1). A load is
+// a main-frame navigation to the fork origin; the requests that follow it,
+// up to the next such navigation, belong to it. Pure: it reads the records of
+// `snapshot()` and the marks of `destinationMarks()` and judges nothing else.
+// Returns `{ ok: true, counts }` or `{ ok: false, rule, seq }` for the first
+// request that breaks a rule, `rule` being a name of `spacesAdmissionRules`.
+export const spacesAdmissionRules = Object.freeze([
+  "space-before-first-load",
+  "space-other-origin",
+  "space-other-method",
+  "space-managed-post-body",
+  "space-managed-post-answer",
+  "space-managed-post-repeated",
+  "space-managed-read-query",
+  "space-managed-read-before-post",
+  "space-managed-read-answer",
+  "space-managed-read-repeated",
+  "space-target-post-body",
+  "space-target-post-credentials",
+  "space-target-post-before-destination",
+  "space-target-post-answer",
+  "space-target-post-repeated",
+]);
+
+const spaceMethodPath = /^\/xrpc\/(?:[^/]*\.)?(?:space|memberspace)\./;
+const spaceKinds = [
+  "space-managed-post",
+  "space-managed-read",
+  "space-target-post",
+];
+const { mayBePrecededBy } = managedRead;
+
+const isNonceChallenge = (entry) =>
+  entry.facts?.status === mayBePrecededBy.status &&
+  entry.facts.rejection?.error === mayBePrecededBy.error;
+
+export function evaluateSpacesAdmission(records, destinationMarks = []) {
+  const forkLoad = (entry) => entry.navigation && entry.role === "fork";
+  const counts = {
+    loadsWithSession: 0,
+    managedPosts: 0,
+    managedReads: 0,
+    targetPosts: 0,
+  };
+  const fail = (rule, entry) => ({ ok: false, rule, seq: entry.seq });
+
+  // Requests that are Space requests by method, whatever their origin.
+  for (const entry of records) {
+    if (!spaceMethodPath.test(entry.pathname)) continue;
+    if (!spaceKinds.includes(entry.kind))
+      return fail(
+        entry.role === "managed" || entry.role === "target"
+          ? "space-other-method"
+          : "space-other-origin",
+        entry,
+      );
+  }
+
+  const firstLoad = records.find(forkLoad);
+  const early = records.find(
+    (entry) =>
+      spaceKinds.includes(entry.kind) &&
+      (firstLoad === undefined || entry.seq < firstLoad.seq),
+  );
+  if (early) return fail("space-before-first-load", early);
+
+  const loads = [];
+  for (const entry of records) {
+    if (forkLoad(entry)) loads.push({ start: entry.seq, entries: [] });
+    else loads.at(-1)?.entries.push(entry);
+  }
+
+  for (const [index, load] of loads.entries()) {
+    const end = loads[index + 1]?.start ?? Infinity;
+    const marks = destinationMarks.filter(
+      (mark) => mark > load.start && mark < end,
+    );
+    const posts = load.entries.filter((e) => e.kind === "space-managed-post");
+    const reads = load.entries.filter((e) => e.kind === "space-managed-read");
+    const targets = load.entries.filter((e) => e.kind === "space-target-post");
+    if (
+      load.entries.some(
+        (e) =>
+          e.kind === "xrpc-read" &&
+          e.role === "managed" &&
+          e.pathname === "/xrpc/com.atproto.server.getSession" &&
+          e.facts?.session,
+      )
+    )
+      counts.loadsWithSession += 1;
+
+    for (const post of posts) {
+      if (!post.bodyMatches) return fail("space-managed-post-body", post);
+      if (post.facts?.status !== managedPost.answer.status)
+        return fail("space-managed-post-answer", post);
+    }
+    if (posts.length > managedPost.maxPerLoad)
+      return fail("space-managed-post-repeated", posts[managedPost.maxPerLoad]);
+    counts.managedPosts += posts.length;
+
+    // Logical reads: one nonce challenge may precede the 403 it belongs to.
+    const logical = [];
+    for (let at = 0; at < reads.length; at += 1) {
+      const read = reads[at];
+      if (!read.queryMatches) return fail("space-managed-read-query", read);
+      const answeredPost = posts[0];
+      if (
+        answeredPost === undefined ||
+        answeredPost.answeredSeq === null ||
+        read.seq < answeredPost.answeredSeq
+      )
+        return fail("space-managed-read-before-post", read);
+      let final = read;
+      if (isNonceChallenge(read)) {
+        final = reads[at + 1];
+        if (final === undefined || !final.queryMatches)
+          return fail("space-managed-read-answer", read);
+        at += 1;
+      }
+      if (final.facts?.status !== managedRead.answer.status)
+        return fail("space-managed-read-answer", final);
+      logical.push(final);
+    }
+    if (logical.length > managedRead.maxLogicalReadsPerLoad)
+      return fail(
+        "space-managed-read-repeated",
+        logical[managedRead.maxLogicalReadsPerLoad],
+      );
+    counts.managedReads += logical.length;
+
+    for (const target of targets) {
+      if (!target.bodyMatches) return fail("space-target-post-body", target);
+      if (!marks.some((mark) => mark < target.seq))
+        return fail("space-target-post-before-destination", target);
+      // A response-less probe has no facts: it is not an admitted answer.
+      if (target.facts === null)
+        return fail("space-target-post-answer", target);
+      if (target.facts.proof !== false || target.facts.authorization !== false)
+        return fail("space-target-post-credentials", target);
+      if (
+        target.facts.status !== targetPost.answer.status ||
+        target.facts.rejection?.error !== targetPost.answer.error
+      )
+        return fail("space-target-post-answer", target);
+    }
+    if (targets.length > targetPost.maxPerDestinationUrl)
+      return fail(
+        "space-target-post-repeated",
+        targets[targetPost.maxPerDestinationUrl],
+      );
+    counts.targetPosts += targets.length;
+  }
+  return { ok: true, counts: Object.freeze(counts) };
 }
