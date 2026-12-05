@@ -72,9 +72,11 @@ const emitted = transpileSources(
   resolve(packageRoot),
   resolve(sourceDir),
 );
-const overlayPaths = stage.overlay.map((entry) => entry.path).sort();
+const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const overlayPaths = stage.overlay.map((entry) => entry.path).sort(byCodeUnit);
 if (
-  JSON.stringify([...emitted.keys()].sort()) !== JSON.stringify(overlayPaths)
+  JSON.stringify([...emitted.keys()].sort(byCodeUnit)) !==
+  JSON.stringify(overlayPaths)
 ) {
   throw new Error("Emitted files differ from the overlay paths in stage.json");
 }
