@@ -15,7 +15,7 @@ the host. Native check commands appear in the development section below.
 
 `tests/atmosphere/` owns installation scripts, stack templates, examples and
 provenance. It prepares a disposable Atmosphere in a Box checkout pinned to
-`26cf1f60f81b491b065dfc830efd27aba8b89a54`, following the sibling ePDS harness
+`79ece7b6a381195cc9d9db51befae1d98f497531`, following the sibling ePDS harness
 pattern. The reference manifest is `tests/sandbox.json`. The runtime is generated;
 it is not vendored upstream source and must remain untracked. Consumer stack
 installation and application runtime are separate phases.
@@ -79,9 +79,9 @@ and requires no host dependency install:
 | `./tests/local.sh registry-rotation`           | Outbound, inbound and keyring rotation of an associated host. Last step of CI job `registry`; see [registry gates](#registry-gates)                                                                                                       |
 | `./tests/local.sh registry-placement-two-node` | Concurrent placement and a drain race on the two-node PostgreSQL profile; run `fresh-group registry-placement-two-node`. Local acceptance, not a CI gate; see [registry gates](#registry-gates)                                           |
 | `./tests/local.sh incoming-mode-change`        | A real mode change of `pds1` in both directions with a staged migration claimed under the staged mode, across an Entryway restart, on the pinned capability build. Local acceptance, not a CI gate; see [registry gates](#registry-gates) |
-| `./tests/local.sh cross-entry-incoming-first` | Pending incoming arrival followed by managed console refusal on the other node; run as `fresh-group cross-entry-incoming-first`. One-off evidence, not a CI gate; see below                                |
-| `./tests/local.sh cross-entry-managed-first`  | Held managed migration followed by incoming refusal on the other node; run as `fresh-group cross-entry-managed-first`. One-off evidence, not a CI gate; see below                                             |
-| `./tests/local.sh transfer-history`           | Fresh stock-PDS managed moves A→B→C (empty and populated) and A→B→A (populated retained-host return), then restart and read back the results; see below.                                                        |
+| `./tests/local.sh cross-entry-incoming-first`  | Pending incoming arrival followed by managed console refusal on the other node; run as `fresh-group cross-entry-incoming-first`. One-off evidence, not a CI gate; see below                                                               |
+| `./tests/local.sh cross-entry-managed-first`   | Held managed migration followed by incoming refusal on the other node; run as `fresh-group cross-entry-managed-first`. One-off evidence, not a CI gate; see below                                                                         |
+| `./tests/local.sh transfer-history`            | Fresh stock-PDS managed moves A→B→C (empty and populated) and A→B→A (populated retained-host return), then restart and read back the results; see below.                                                                                  |
 | `./tests/local.sh account-lifecycle-two-node`  | Cross-node grant revocation and access-token expiry on PostgreSQL; run `fresh-group account-lifecycle-two-node`. One-off evidence, not a CI gate; see below                                                                               |
 | `./tests/local.sh incoming-goat-journey`       | Second incoming client after up: the public goat CLI, patched to the Entryway incoming contract, migrates a fresh stock source account; see below                                                                                         |
 | `./tests/local.sh incoming-moover-journey`     | Third incoming client after up: a fork of the PDS MOOver web UI carrying the unmerged Entryway mode, driven in Chromium through the sandbox CORS ingress, migrates a fresh stock source account; see below                                |
@@ -749,6 +749,29 @@ Default fresh-run reports go to `tests/artifacts/<run>/<group>`, with each group
 console output in `tests/artifacts/<run>/<group>.log`. Inspect the reported
 runtime path before resuming or cleaning up retained failed state. Never include
 sandbox state, generated credentials or private CA material in reports.
+
+### Bumping the reference PDS
+
+Every sandbox PDS runs the image the pinned AiaB revision ships. A developer
+bumps it when a new AiaB release exists; no scheduled job does this. Checklist:
+
+1. Set `tests/atmosphere/PIN` to the release commit and update the revision and
+   version in `tests/atmosphere/PROVENANCE.md`, this guide and the stub SHA in
+   `tests/support/incoming-isolation.test.mjs`.
+2. Update `tests/atmosphere/pds-release.json` from that revision's
+   `compose/pds.yaml` image (exact reference and digest), the `@atproto/pds`
+   version in `/app/package.json` of the image and its `ENV` facts. The record
+   is compared with the AiaB checkout during live preparation, not by the native
+   suite.
+3. Set `@atproto/pds` in `package.json` to the recorded version
+   (`tests/contracts/pds-release.test.mjs` checks it).
+4. Re-apply the [atproto #5831](https://github.com/bluesky-social/atproto/pull/5831)
+   port for the staged profile on the new PDS version.
+5. Re-derive facts that depend on the PDS version (environment defaults,
+   helper names, KEM key behaviour).
+6. From 0.6.2 on, check the PDS `dns.Resolver` handling before relying on it.
+7. Run every live group (`journeys`, `migration`, `incoming`, `registry`,
+   `faults`) and the staged profile.
 
 ## What the migration fixture proves and does not prove
 

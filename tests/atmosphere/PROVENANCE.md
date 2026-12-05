@@ -1,7 +1,7 @@
 # Atmosphere in a Box consumer
 
 Upstream: https://tangled.org/kandake.africa/atmosphereinabox
-Pinned revision: `26cf1f60f81b491b065dfc830efd27aba8b89a54` (0.7.0).
+Pinned revision: `79ece7b6a381195cc9d9db51befae1d98f497531` (v0.8).
 
 Uses the pinned-clone, repository-owned managed stack and validated access
 projection pattern from `hypercerts/ePDS/e2e/atmosphere`. Entryway-specific
