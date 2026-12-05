@@ -1,0 +1,1309 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { forkOrigin } from "./outgoing-moover-gate.mjs";
+import {
+  callbackLeg,
+  codeExchangeLeg,
+  parLeg,
+  sessionsLeg,
+  terminalOauthLeg,
+  zeroMoveLeg,
+} from "./outgoing-moover-legs.mjs";
+import { isStepToken } from "./outgoing-moover-preflight.mjs";
+import { createTrafficRecorder } from "./outgoing-moover-traffic.mjs";
+
+// Every traffic case of the old preflight test file (97439db) is a row below,
+// with the same step token and outcome, unless a row's `moved` says why not.
+// The rows drive the real recorder with fake request and response objects (no
+// browser, no fake page) and judge its snapshot with a leg.
+
+const did = "did:plc:abcdefghijklmnopqrstuvwx";
+const otherDid = "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz";
+const runtime = {
+  issuer: "https://entryway.atmosbox.internal",
+  // Not the first destination: the managed origin comes from the DID
+  // document, so no row may assume a fixed one.
+  managed: "https://pds2.atmosbox.internal",
+  target: "https://pds3.atmosbox.internal",
+  plc: "https://plc.atmosbox.internal",
+  did,
+};
+const identity = { did, handle: "fixture.pds2.atmosbox.internal" };
+const sessionUrl = `${runtime.managed}/xrpc/com.atproto.server.getSession`;
+const documentUrl = `${runtime.plc}/${encodeURIComponent(did)}`;
+const footerImageUrl = "https://storage.ko-fi.com/cdn/kofi1.png?v=6";
+const footerSponsorUrl = "https://github.com/sponsors/fatfingers23/button";
+const typeaheadUrl =
+  "https://typeahead.waow.tech/xrpc/app.bsky.actor.searchActorsTypeahead?q=fixture.bsky.social&limit=5";
+
+function fakeExchanges() {
+  const handlers = {};
+  const bodies = [];
+  const exchanges = {
+    lateBodyReads: 0,
+    connect(recorder) {
+      handlers.request = [recorder.onRequest];
+      handlers.response = [recorder.onResponse];
+    },
+    emitRequest(
+      url,
+      method = "GET",
+      postData = "",
+      headers = {},
+      { navigation = false } = {},
+    ) {
+      const request = {
+        url: () => url,
+        method: () => method,
+        postData: () => postData || null,
+        isNavigationRequest: () => navigation,
+        frame: () => ({ parentFrame: () => null }),
+        headerValue: async (name) => headers[name.toLowerCase()] ?? null,
+      };
+      for (const handler of handlers.request ?? []) handler(request);
+      return request;
+    },
+    emitResponse(
+      request,
+      {
+        status = 200,
+        body = "",
+        headers = {},
+        unreadable = false,
+        pending = false,
+      } = {},
+    ) {
+      const state = { navigatedAway: false };
+      bodies.push(state);
+      // Evaluated when the read is CALLED, like the browser: a body is
+      // readable only while its document is alive.
+      const readBody = () => {
+        if (pending) return new Promise(() => {});
+        if (state.navigatedAway) exchanges.lateBodyReads += 1;
+        if (unreadable || state.navigatedAway)
+          return Promise.reject(
+            new Error("No resource with given identifier found"),
+          );
+        return Promise.resolve(body);
+      };
+      for (const handler of handlers.response ?? [])
+        handler({
+          url: () => request.url(),
+          request: () => request,
+          status: () => status,
+          headerValue: async (name) => headers[name.toLowerCase()] ?? null,
+          text: () => readBody(),
+        });
+    },
+    // A cross-document navigation drops the bodies of every response the
+    // previous document received. Headers stay.
+    navigate() {
+      for (const state of bodies) state.navigatedAway = true;
+    },
+  };
+  return exchanges;
+}
+
+const proof = { dpop: "synthetic-proof" };
+// The issuer's answer to a fresh context's first proof, in `exchange` terms.
+const nonceChallenge = {
+  status: 400,
+  body: '{"error":"use_dpop_nonce","error_description":"nonce required"}',
+  responseHeaders: { "dpop-nonce": "synthetic-nonce" },
+};
+const sessionChallenge = {
+  status: 401,
+  body: '{"error":"use_dpop_nonce","message":"nonce required"}',
+  headers: {
+    "dpop-nonce": "synthetic-nonce",
+    "www-authenticate":
+      'DPoP algs="ES256", error="use_dpop_nonce", error_description="nonce required"',
+  },
+};
+
+// Plain request and answer helpers.
+function exchange(
+  ex,
+  url,
+  method,
+  {
+    requestBody = "",
+    headers,
+    responseHeaders,
+    respond = true,
+    ...answer
+  } = {},
+) {
+  const request = ex.emitRequest(url, method, requestBody, headers);
+  if (respond)
+    ex.emitResponse(request, { ...answer, headers: responseHeaders });
+  return request;
+}
+const get = (ex, url, answer) => exchange(ex, url, "GET", answer);
+const post = (ex, url, answer) => exchange(ex, url, "POST", answer);
+const issuerPost = (ex, path, answer) =>
+  post(ex, `${runtime.issuer}${path}`, { headers: proof, ...answer });
+
+function emitPar(
+  ex,
+  { status = 201, dpop = true, respond = true, challenge = false } = {},
+) {
+  return issuerPost(ex, "/oauth/par", {
+    headers: dpop ? proof : {},
+    respond,
+    ...(challenge ? nonceChallenge : { status }),
+  });
+}
+
+const fixtureToken = JSON.stringify({ sub: did, token_type: "DPoP" });
+function emitCodeExchange(
+  ex,
+  {
+    status = 200,
+    body = fixtureToken,
+    dpop = true,
+    respond = true,
+    grant = "authorization_code",
+  } = {},
+) {
+  return issuerPost(ex, "/oauth/token", {
+    requestBody: `grant_type=${grant}&code=z`,
+    headers: dpop ? proof : {},
+    respond,
+    status,
+    body,
+  });
+}
+
+function emitSession(
+  ex,
+  {
+    status = 200,
+    body = identity,
+    dpop = true,
+    respond = true,
+    challenge = false,
+    unreadable = false,
+  } = {},
+) {
+  const request = ex.emitRequest(sessionUrl, "GET", "", dpop ? proof : {});
+  if (respond)
+    ex.emitResponse(request, {
+      ...(challenge
+        ? sessionChallenge
+        : { status, body: JSON.stringify(body) }),
+      unreadable,
+    });
+  return request;
+}
+
+// A main-frame navigation to the fork opens a document load.
+function openLoad(ex, path, status = 200) {
+  const request = ex.emitRequest(
+    `${forkOrigin}${path}`,
+    "GET",
+    "",
+    {},
+    {
+      navigation: true,
+    },
+  );
+  ex.emitResponse(request, { status });
+}
+
+// The sign-in shape on managed 0.6.0: the fork page load issues its footer
+// requests, which the sandbox never answers; the fork SDK reads the fixture's
+// DID document twice; the issuer email form, PAR after one DPoP nonce
+// challenge, code verification, consent, the callback document load, the code
+// exchange, the session read after one nonce challenge, then the target's
+// describeServer. The fork posts no form. `skip` removes exactly one leg.
+function cleanRun(ex, { skip = [] } = {}) {
+  const off = (name) => skip.includes(name);
+  if (!off("footer")) {
+    ex.emitRequest(footerImageUrl);
+    ex.emitRequest(footerSponsorUrl);
+  }
+  if (!off("plc-document"))
+    for (let read = 0; read < 2; read += 1) get(ex, documentUrl);
+  issuerPost(ex, "/auth/email", { requestBody: "email=fixture@example.test" });
+  if (!off("par")) {
+    emitPar(ex, { challenge: true });
+    emitPar(ex);
+  }
+  // signInRedirect leaves the fork document for the issuer.
+  ex.navigate();
+  issuerPost(ex, "/auth/verify", { requestBody: "otp=12345678" });
+  issuerPost(ex, "/auth/consent");
+  ex.navigate();
+  if (!off("callback")) openLoad(ex, "/oauth/callback?code=z", 302);
+  else openLoad(ex, "/moover");
+  if (!off("token")) emitCodeExchange(ex);
+  if (!off("session")) {
+    emitSession(ex, { challenge: true });
+    emitSession(ex);
+  }
+  get(ex, `${runtime.target}/xrpc/com.atproto.server.describeServer`);
+}
+
+const legsByName = {
+  par: (records) => parLeg(records, runtime),
+  callback: (records) => callbackLeg(records),
+  code: (records) => codeExchangeLeg(records, runtime),
+  oauth: (records) => terminalOauthLeg(records, runtime),
+  sessions: (records) => sessionsLeg(records, identity),
+  zero: (records) => zeroMoveLeg(records),
+};
+
+async function judge({ leg, skip, emit, recorder: options }) {
+  const ex = fakeExchanges();
+  const recorder = createTrafficRecorder(runtime, options);
+  ex.connect(recorder);
+  cleanRun(ex, { skip });
+  emit?.(ex);
+  const result = legsByName[leg](await recorder.snapshot());
+  return { result, ex };
+}
+
+const pass = { ok: true };
+const fail = (step) => ({ ok: false, step });
+const parCounts = (requests, responded, c201, c400) => ({
+  "par-requests": requests,
+  "par-responded": responded,
+  "par-201": c201,
+  "par-400": c400,
+});
+const zeroCounts = {
+  "plc-reads": 2,
+  "foreign-attempts": 2,
+  "foreign-responded": 0,
+  "move-writes": 0,
+  "unexpected-writes": 0,
+  "plc-other": 0,
+  "xrpc-unlisted": 0,
+};
+const bucket = (name, n) => ({ ...zeroCounts, [name]: n });
+
+// --- rows ----------------------------------------------------------------
+// `from` names the old test (97439db) and case the row stands for.
+
+const zeroRows = [];
+const zero = (id, from, emit, expect, extra = {}) =>
+  zeroRows.push({ id, from, leg: "zero", emit, expect, ...extra });
+
+zero(
+  "clean-sign-in-passes",
+  "zero-write accounting passes a sign-in-shaped clean run",
+  undefined,
+  pass,
+  { counts: zeroCounts },
+);
+for (const [origin, method] of [
+  [runtime.target, "com.atproto.server.createAccount"],
+  [runtime.target, "com.atproto.repo.importRepo"],
+  [runtime.target, "com.atproto.repo.uploadBlob"],
+  [runtime.target, "com.atproto.identity.submitPlcOperation"],
+  [runtime.target, "com.atproto.server.activateAccount"],
+  [runtime.managed, "com.atproto.identity.requestPlcOperationSignature"],
+  [runtime.managed, "com.atproto.identity.signPlcOperation"],
+  [runtime.managed, "com.atproto.server.deactivateAccount"],
+])
+  zero(
+    `move-write-${method}`,
+    `zero-write accounting: move write ${method}`,
+    (ex) => post(ex, `${origin}/xrpc/${method}`),
+    fail("await-zero-move-writes"),
+    { counts: bucket("move-writes", 1) },
+  );
+zero(
+  "foreign-write-answered",
+  "zero-write accounting: foreign putRecord",
+  (ex) => post(ex, "https://public.example/xrpc/com.atproto.repo.putRecord"),
+  fail("await-zero-move-foreign"),
+);
+zero(
+  "other-did-on-plc",
+  "zero-write accounting: another DID's document on the PLC origin",
+  (ex) => get(ex, `${runtime.plc}/${otherDid}`),
+  fail("await-zero-move-plc"),
+);
+zero(
+  "stray-issuer-write",
+  "zero-write accounting: unexpected issuer write",
+  (ex) => post(ex, `${runtime.issuer}/other-endpoint`),
+  fail("await-zero-move-unexpected"),
+);
+zero(
+  "unlisted-target-read",
+  "zero-write accounting: unlisted read on the target",
+  (ex) => get(ex, `${runtime.target}/xrpc/com.atproto.sync.getRepo?did=x`),
+  fail("await-zero-move-xrpc"),
+);
+
+zero(
+  "revoke-on-issuer-allowed",
+  "only the issuer POST to /oauth/revoke is allowed: issuer POST",
+  (ex) => ex.emitRequest(`${runtime.issuer}/oauth/revoke`, "POST"),
+  pass,
+);
+zero(
+  "revoke-on-target-refused",
+  "only the issuer POST to /oauth/revoke is allowed: target POST",
+  (ex) => ex.emitRequest(`${runtime.target}/oauth/revoke`, "POST"),
+  fail("await-zero-move-unexpected"),
+);
+zero(
+  "revoke-wrong-method-refused",
+  "only the issuer POST to /oauth/revoke is allowed: PUT",
+  (ex) => ex.emitRequest(`${runtime.issuer}/oauth/revoke`, "PUT"),
+  fail("await-zero-move-unexpected"),
+);
+zero(
+  "fork-origin-post-refused",
+  "the old clean run admitted the fork's /moover form post; C2 repair 3 stopped admitting fork-origin writes (outcome changed)",
+  (ex) => post(ex, `${forkOrigin}/moover`),
+  fail("await-zero-move-unexpected"),
+);
+
+zero(
+  "plc-document-read-counted",
+  "the fixture's own DID-document read is tolerated: answered and response-less reads",
+  (ex) => {
+    get(ex, documentUrl, { body: "[]" });
+    ex.emitRequest(documentUrl);
+  },
+  pass,
+  { skip: ["plc-document"], counts: { "plc-reads": 2, "plc-other": 0 } },
+);
+for (const [label, url, method] of [
+  ["unencoded-did", `${runtime.plc}/${did}`, "GET"],
+  ["audit-path", `${documentUrl}/log/audit`, "GET"],
+  ["other-did", `${runtime.plc}/${encodeURIComponent(otherDid)}`, "GET"],
+  ["post-on-document", documentUrl, "POST"],
+  ["head-on-document", documentUrl, "HEAD"],
+])
+  zero(
+    `plc-${label}`,
+    `the fixture's own DID-document read is the one PLC request tolerated: ${method} ${label}`,
+    (ex) => exchange(ex, url, method),
+    fail("await-zero-move-plc"),
+    { skip: ["plc-document"], counts: { "plc-reads": 0, "plc-other": 1 } },
+  );
+
+zero(
+  "issuer-email-wrong-method",
+  "the issuer email-form branch is the exact POST rule: PUT /auth/email",
+  (ex) =>
+    exchange(ex, `${runtime.issuer}/auth/email`, "PUT", {
+      requestBody: "email=fixture@example.test",
+    }),
+  fail("await-zero-move-unexpected"),
+);
+zero(
+  "foreign-email-path",
+  "foreign attempts fail without responses: foreign POST /auth/email",
+  (ex) =>
+    ex.emitRequest(
+      "https://public.example/auth/email",
+      "POST",
+      "email=fixture@example.test",
+    ),
+  fail("await-zero-move-foreign"),
+);
+zero(
+  "foreign-get-without-response",
+  "foreign attempts fail without responses: foreign non-XRPC GET",
+  (ex) => ex.emitRequest("https://public.example/health"),
+  fail("await-zero-move-foreign"),
+  { counts: bucket("foreign-attempts", 3) },
+);
+
+zero(
+  "lone-footer",
+  "the hosted-shaped clean run: one response-less footer request",
+  (ex) => ex.emitRequest(footerImageUrl),
+  pass,
+  {
+    skip: ["footer"],
+    counts: { "foreign-attempts": 1, "foreign-responded": 0 },
+  },
+);
+zero(
+  "typeahead-and-reload-footer",
+  "the hosted-shaped clean run: typeahead query and a reload repeating the footer",
+  (ex) => {
+    ex.emitRequest(typeaheadUrl);
+    ex.emitRequest(footerImageUrl);
+    ex.emitRequest(footerSponsorUrl);
+  },
+  pass,
+  { counts: { "foreign-attempts": 5, "foreign-responded": 0 } },
+);
+for (const [label, url] of [
+  ["footer-image", footerImageUrl],
+  ["footer-sponsor", footerSponsorUrl],
+  ["typeahead", typeaheadUrl],
+])
+  zero(
+    `tolerated-foreign-answered-${label}`,
+    `a foreign request fails unless it stays response-less: answered ${label}`,
+    (ex) => get(ex, url),
+    fail("await-zero-move-foreign"),
+    { counts: { "foreign-responded": 1 } },
+  );
+for (const [url, method] of [
+  ["https://public.example/health", "GET"],
+  ["https://cdn.bsky.app/img/avatar/plain/x", "GET"],
+  ["https://avatars.invalid/x", "GET"],
+  ["https://storage.ko-fi.com/cdn/kofi2.png", "GET"],
+  ["https://github.com/sponsors/someone-else/button", "GET"],
+  ["https://storage.ko-fi.com/cdn/kofi1.png", "HEAD"],
+  ["https://typeahead.waow.tech/xrpc/app.bsky.actor.searchActors?q=x", "GET"],
+  ["https://xrpc.invalid/xrpc/com.pdsmoover.backup.describeServer", "GET"],
+  ["https://xrpc.invalid/health", "GET"],
+])
+  zero(
+    `unlisted-foreign-${method}-${url}`,
+    `a foreign request fails unless it stays response-less: unlisted ${method} ${url}`,
+    (ex) => ex.emitRequest(url, method),
+    fail("await-zero-move-foreign"),
+    { counts: { "foreign-responded": 0 } },
+  );
+for (const url of [
+  "https://public.example/xrpc/com.atproto.repo.putRecord",
+  footerImageUrl,
+  "https://typeahead.waow.tech/xrpc/app.bsky.actor.searchActorsTypeahead",
+  "https://xrpc.invalid/xrpc/com.pdsmoover.pds.getPds",
+  "https://xrpc.invalid/xrpc/com.pdsmoover.backup.recordMigration",
+])
+  zero(
+    `foreign-write-${url}`,
+    `a foreign request fails unless it stays response-less: foreign write ${url}`,
+    (ex) => ex.emitRequest(url, "POST"),
+    fail("await-zero-move-foreign"),
+  );
+
+const directoryMethods = [
+  "com.pdsmoover.pds.getPds",
+  "com.pdsmoover.pds.listPds",
+  "com.pdsmoover.pds.searchPds",
+];
+zero(
+  "directory-reads-admitted",
+  "the directory reads are admitted at the configured directory origin",
+  (ex) => {
+    for (const method of directoryMethods)
+      ex.emitRequest(`https://xrpc.invalid/xrpc/${method}?q=x`);
+  },
+  pass,
+  {
+    counts: {
+      "foreign-attempts": 2 + directoryMethods.length,
+      "foreign-responded": 0,
+      "xrpc-unlisted": 0,
+    },
+  },
+);
+zero(
+  "directory-read-answered",
+  "the directory reads: an answered directory read is a foreign response",
+  (ex) => get(ex, "https://xrpc.invalid/xrpc/com.pdsmoover.pds.listPds"),
+  fail("await-zero-move-foreign"),
+);
+for (const method of directoryMethods)
+  zero(
+    `directory-method-at-fork-origin-${method}`,
+    `the directory reads are never admitted at the fork origin: ${method}`,
+    (ex) => get(ex, `${forkOrigin}/xrpc/${method}`),
+    fail("await-zero-move-xrpc"),
+    { counts: { "xrpc-unlisted": 1 } },
+  );
+
+// The old Spaces-probe-pair rows (a probe's status set, body, repetition and
+// listSpaces query) moved to evaluateSpacesAdmission, whose rows live in
+// outgoing-moover-traffic.test.mjs. What stays here: a Space request on any
+// other origin or method, and that the zero-move buckets leave the three
+// admitted Space kinds to that admission.
+const spacePost = "/xrpc/com.atproto.space.authorizeSpaceSync";
+for (const origin of [runtime.issuer])
+  zero(
+    `space-post-on-${origin}`,
+    "a Spaces probe that is not exactly the admitted pair: another sandbox origin is a move write",
+    (ex) =>
+      post(ex, `${origin}${spacePost}`, { requestBody: "{}", status: 401 }),
+    fail("await-zero-move-writes"),
+    { counts: { "move-writes": 1 } },
+  );
+zero(
+  "space-post-foreign",
+  "a Spaces probe that is not exactly the admitted pair: a foreign origin fails as foreign",
+  (ex) =>
+    post(ex, `https://public.example${spacePost}`, {
+      requestBody: "{}",
+      status: 401,
+    }),
+  fail("await-zero-move-foreign"),
+);
+for (const origin of [runtime.target, runtime.issuer])
+  zero(
+    `list-spaces-on-${origin}`,
+    "a Spaces probe that is not exactly the admitted pair: listSpaces on another sandbox origin is an unlisted read",
+    (ex) => get(ex, `${origin}/xrpc/com.atproto.space.listSpaces?limit=1`),
+    fail("await-zero-move-xrpc"),
+    { counts: { "xrpc-unlisted": 1 } },
+  );
+zero(
+  "other-space-read",
+  "a Spaces probe that is not exactly the admitted pair: another Spaces method (GET)",
+  (ex) =>
+    get(
+      ex,
+      `${runtime.managed}/xrpc/com.atproto.space.exportSpaceMeta?limit=0`,
+    ),
+  fail("await-zero-move-xrpc"),
+);
+zero(
+  "other-space-write",
+  "a Spaces probe that is not exactly the admitted pair: another Spaces method (POST)",
+  (ex) =>
+    post(ex, `${runtime.managed}/xrpc/com.atproto.space.importSpaceMeta`, {
+      requestBody: "{}",
+    }),
+  fail("await-zero-move-writes"),
+);
+zero(
+  "admitted-space-kinds-are-not-bucketed",
+  "moved: the three admitted Space kinds are judged by evaluateSpacesAdmission, not counted in a zero-move bucket",
+  (ex) => {
+    post(ex, `${runtime.managed}${spacePost}`, {
+      requestBody: "{}",
+      status: 200,
+    });
+    get(ex, `${runtime.managed}/xrpc/com.atproto.space.listSpaces?limit=0`, {
+      status: 200,
+    });
+    post(ex, `${runtime.target}${spacePost}`, { requestBody: "", status: 400 });
+  },
+  pass,
+  { counts: zeroCounts },
+);
+
+for (const [step, name, emit] of [
+  [
+    "await-zero-move-foreign",
+    "foreign-attempts",
+    (ex) => ex.emitRequest("https://public.example/health"),
+  ],
+  [
+    "await-zero-move-foreign",
+    "foreign-responded",
+    (ex) => get(ex, footerImageUrl),
+  ],
+  [
+    "await-zero-move-writes",
+    "move-writes",
+    (ex) => post(ex, `${runtime.target}/xrpc/com.atproto.server.createAccount`),
+  ],
+  [
+    "await-zero-move-unexpected",
+    "unexpected-writes",
+    (ex) => post(ex, `${runtime.issuer}/other-endpoint`),
+  ],
+  [
+    "await-zero-move-plc",
+    "plc-other",
+    (ex) => get(ex, `${runtime.plc}/${otherDid}`),
+  ],
+  [
+    "await-zero-move-xrpc",
+    "xrpc-unlisted",
+    (ex) => get(ex, `${runtime.target}/xrpc/com.atproto.sync.getRepo?did=x`),
+  ],
+])
+  zero(
+    `bucket-${name}`,
+    `each zero-move assertion reports its own step token and every bucket count: ${name}`,
+    emit,
+    fail(step),
+    { counts: { [name]: zeroCounts[name] + 1 } },
+  );
+
+zero(
+  "late-session-read-clean",
+  "the final accounting still classifies late traffic: an allowed late read",
+  (ex) => get(ex, sessionUrl),
+  pass,
+);
+zero(
+  "late-foreign-attempt",
+  "the final accounting still classifies late traffic: a response-less foreign attempt",
+  (ex) => ex.emitRequest("https://public.example/favicon.ico"),
+  fail("await-zero-move-foreign"),
+);
+zero(
+  "late-unexpected-write",
+  "the final accounting still classifies late traffic: a responding unexpected write",
+  (ex) => post(ex, `${runtime.issuer}/auth/resend`),
+  fail("await-zero-move-unexpected"),
+);
+
+const oauthRows = [];
+const oauth = (id, from, leg, emit, expect, extra = {}) =>
+  oauthRows.push({ id, from, leg, emit, expect, ...extra });
+
+oauth(
+  "oauth-clean",
+  "terminal OAuth evidence on the clean run",
+  "oauth",
+  undefined,
+  pass,
+  {
+    counts: { ...parCounts(2, 2, 1, 1), "code-grants": 1 },
+  },
+);
+oauth(
+  "code-exchange-after-nonce-challenge",
+  "terminal OAuth evidence returns the completed code exchange after a DPoP nonce challenge",
+  "oauth",
+  (ex) => {
+    emitCodeExchange(ex, { status: 400, body: '{"error":"use_dpop_nonce"}' });
+    emitCodeExchange(ex);
+  },
+  pass,
+  { skip: ["token"] },
+);
+oauth(
+  "par-answered-200",
+  "terminal OAuth evidence requires each leg: PAR answered, but not 201",
+  "oauth",
+  (ex) => emitPar(ex, { status: 200 }),
+  fail("await-par-challenge-shape"),
+  { skip: ["par"] },
+);
+oauth(
+  "par-response-less",
+  "terminal OAuth evidence requires each leg: PAR issued but response-less",
+  "oauth",
+  (ex) => emitPar(ex, { respond: false }),
+  fail("await-par-leg"),
+  { skip: ["par"] },
+);
+oauth(
+  "callback-missing",
+  "terminal OAuth evidence requires each leg: callback missing",
+  "oauth",
+  undefined,
+  fail("await-callback-leg"),
+  { skip: ["callback"] },
+);
+oauth(
+  "callback-500",
+  "terminal OAuth evidence requires each leg: callback answered 500",
+  "oauth",
+  undefined,
+  fail("await-callback-leg"),
+  {
+    skip: ["callback"],
+    afterClean: (ex) => openLoad(ex, "/oauth/callback?code=z", 500),
+  },
+);
+oauth(
+  "callback-on-another-origin",
+  "new: a callback path answered by another origin is not the fork's callback",
+  "oauth",
+  undefined,
+  fail("await-callback-leg"),
+  {
+    skip: ["callback"],
+    afterClean: (ex) => get(ex, `${runtime.issuer}/oauth/callback?code=z`),
+  },
+);
+oauth(
+  "callback-by-post",
+  "new: a POST to the fork's callback path is not the callback GET",
+  "oauth",
+  undefined,
+  fail("await-callback-leg"),
+  {
+    skip: ["callback"],
+    afterClean: (ex) => post(ex, `${forkOrigin}/oauth/callback?code=z`),
+  },
+);
+oauth(
+  "callback-response-less",
+  "terminal OAuth evidence requires each leg: callback issued but never answered",
+  "oauth",
+  undefined,
+  fail("await-callback-leg"),
+  {
+    skip: ["callback"],
+    afterClean: (ex) =>
+      ex.emitRequest(`${forkOrigin}/oauth/callback?code=z`, "GET"),
+  },
+);
+for (const [id, label, emit] of [
+  [
+    "refresh-grant-is-not-a-code-exchange",
+    "a refresh_token grant is not the authorization_code exchange",
+    (ex) => emitCodeExchange(ex, { grant: "refresh_token" }),
+  ],
+  [
+    "only-nonce-challenge",
+    "only a nonce challenge",
+    (ex) =>
+      emitCodeExchange(ex, { status: 400, body: '{"error":"use_dpop_nonce"}' }),
+  ],
+  [
+    "invalid-grant",
+    "400 invalid_grant",
+    (ex) =>
+      emitCodeExchange(ex, {
+        status: 400,
+        body: '{"error":"invalid_grant"}',
+      }),
+  ],
+  [
+    "wrong-subject",
+    "a challenge, then a token naming another DID",
+    (ex) => {
+      emitCodeExchange(ex, { status: 400, body: '{"error":"use_dpop_nonce"}' });
+      emitCodeExchange(ex, {
+        body: JSON.stringify({ sub: otherDid, token_type: "DPoP" }),
+      });
+    },
+  ],
+  [
+    "no-proof",
+    "an exchange without a DPoP proof",
+    (ex) => emitCodeExchange(ex, { dpop: false }),
+  ],
+  [
+    "response-less",
+    "a response-less exchange",
+    (ex) => emitCodeExchange(ex, { respond: false }),
+  ],
+])
+  oauth(
+    `code-${id}`,
+    `terminal OAuth evidence requires each leg: ${label}`,
+    "oauth",
+    emit,
+    fail("await-code-exchange-leg"),
+    { skip: ["token"] },
+  );
+
+const par = (id, from, emit, expect, extra = {}) =>
+  oauthRows.push({
+    id,
+    from,
+    leg: "par",
+    emit,
+    expect,
+    skip: ["par"],
+    ...extra,
+  });
+par(
+  "par-hosted-shape",
+  "the PAR leg: the hosted shape, one challenge then 201",
+  (ex) => {
+    emitPar(ex, { challenge: true });
+    emitPar(ex);
+  },
+  pass,
+  { counts: parCounts(2, 2, 1, 1) },
+);
+par(
+  "par-unchallenged",
+  "the PAR leg: an unchallenged 201 alone",
+  (ex) => emitPar(ex),
+  pass,
+);
+par(
+  "par-two-challenges",
+  "the PAR leg: two challenges before the 201",
+  (ex) => {
+    emitPar(ex, { challenge: true });
+    emitPar(ex, { challenge: true });
+    emitPar(ex);
+  },
+  fail("await-par-challenge-shape"),
+  { counts: parCounts(3, 3, 1, 2) },
+);
+for (const [label, token, emit] of [
+  [
+    "503 then 201",
+    "await-par-challenge-shape",
+    (ex) => {
+      emitPar(ex, { status: 503 });
+      emitPar(ex);
+    },
+  ],
+  [
+    "bare 400 without nonce then 201",
+    "await-par-challenge-nonce",
+    (ex) => {
+      emitPar(ex, { status: 400 });
+      emitPar(ex);
+    },
+  ],
+  [
+    "201 then 401",
+    "await-par-challenge-nonce",
+    (ex) => {
+      emitPar(ex);
+      emitPar(ex, { status: 401 });
+    },
+  ],
+  [
+    "201 then 201",
+    "await-par-challenge-shape",
+    (ex) => {
+      emitPar(ex);
+      emitPar(ex);
+    },
+  ],
+  [
+    "only challenges",
+    "await-par-challenge-shape",
+    (ex) => {
+      emitPar(ex, { challenge: true });
+      emitPar(ex, { challenge: true });
+    },
+  ],
+  [
+    "response-less attempt then 201",
+    "await-par-challenge-shape",
+    (ex) => {
+      emitPar(ex, { respond: false });
+      emitPar(ex);
+    },
+  ],
+  [
+    "response-less only",
+    "await-par-leg",
+    (ex) => emitPar(ex, { respond: false }),
+  ],
+  [
+    "proof-less challenge",
+    "await-par-leg",
+    (ex) => {
+      emitPar(ex, { challenge: true, dpop: false });
+      emitPar(ex);
+    },
+  ],
+  [
+    "proof-less retry",
+    "await-par-leg",
+    (ex) => {
+      emitPar(ex, { challenge: true });
+      emitPar(ex, { dpop: false });
+    },
+  ],
+])
+  par(`par-${label}`, `the PAR leg: ${label}`, emit, fail(token));
+par(
+  "par-unpaired-counts",
+  "the PAR leg: the counts still show an unpaired attempt",
+  (ex) => {
+    emitPar(ex, { respond: false });
+    emitPar(ex);
+  },
+  fail("await-par-challenge-shape"),
+  { counts: parCounts(2, 1, 1, 0) },
+);
+par(
+  "par-challenge-unreadable",
+  "a PAR rejection that cannot be classified: the body was already gone",
+  (ex) => {
+    issuerPost(ex, "/oauth/par", { ...nonceChallenge, unreadable: true });
+    emitPar(ex);
+  },
+  fail("await-par-challenge-read"),
+  { counts: parCounts(2, 2, 1, 1) },
+);
+par(
+  "par-challenge-pending",
+  "a PAR rejection that cannot be classified: the body read never settles, within the budget",
+  (ex) => {
+    issuerPost(ex, "/oauth/par", { ...nonceChallenge, pending: true });
+    emitPar(ex);
+  },
+  fail("await-par-challenge-read"),
+  { recorder: { rejectionReadBudgetMs: 20 } },
+);
+par(
+  "par-challenge-without-nonce-header",
+  "a PAR rejection that cannot be classified: the right body without a nonce header",
+  (ex) => {
+    issuerPost(ex, "/oauth/par", { ...nonceChallenge, responseHeaders: {} });
+    emitPar(ex);
+  },
+  fail("await-par-challenge-nonce"),
+);
+for (const body of ['{"error":"invalid_request"}', "not json", ""])
+  par(
+    `par-nonce-header-alone-${JSON.stringify(body)}`,
+    `a PAR rejection that cannot be classified: a nonce header alone is not a challenge (${JSON.stringify(body)})`,
+    (ex) => {
+      issuerPost(ex, "/oauth/par", { ...nonceChallenge, body });
+      emitPar(ex);
+    },
+    fail("await-par-challenge-shape"),
+    { counts: parCounts(2, 2, 1, 1) },
+  );
+par(
+  "par-survives-navigations",
+  "the PAR challenge is classified on arrival and survives the sign-in navigations: both PARs, then a navigation, then the code exchange",
+  (ex) => {
+    emitPar(ex, { challenge: true });
+    emitPar(ex);
+    ex.navigate();
+  },
+  pass,
+);
+
+const sessionRows = [];
+const session = (id, from, emit, expect, extra = {}) =>
+  sessionRows.push({
+    id,
+    from,
+    leg: "sessions",
+    emit,
+    expect,
+    skip: ["session"],
+    ...extra,
+  });
+session(
+  "session-hosted-shape",
+  "session evidence: one nonce challenge before the accepted 200 (the clean run)",
+  (ex) => {
+    emitSession(ex, { challenge: true });
+    emitSession(ex);
+  },
+  pass,
+);
+for (const [label, emit] of [
+  [
+    "challenge then two 200s",
+    (ex) => {
+      emitSession(ex, { challenge: true });
+      emitSession(ex);
+      emitSession(ex);
+      ex.navigate();
+    },
+  ],
+  [
+    "challenge then one 200",
+    (ex) => {
+      emitSession(ex, { challenge: true });
+      emitSession(ex);
+    },
+  ],
+  [
+    "two 200s alone",
+    (ex) => {
+      emitSession(ex);
+      emitSession(ex);
+    },
+  ],
+  ["one 200 alone", (ex) => emitSession(ex)],
+])
+  session(
+    `session-ok-${label}`,
+    `session evidence tolerates: ${label}`,
+    emit,
+    pass,
+  );
+for (const [label, emit] of [
+  [
+    "two 401 challenges then 200",
+    (ex) => {
+      emitSession(ex, { challenge: true });
+      emitSession(ex, { challenge: true });
+      emitSession(ex);
+    },
+  ],
+  [
+    "200 then 401",
+    (ex) => {
+      emitSession(ex);
+      emitSession(ex, { challenge: true });
+    },
+  ],
+  [
+    "bare 401 without nonce then 200",
+    (ex) => {
+      emitSession(ex, { status: 401, body: { error: "use_dpop_nonce" } });
+      emitSession(ex);
+    },
+  ],
+  [
+    "challenge, 200, then a second challenge",
+    (ex) => {
+      emitSession(ex, { challenge: true });
+      emitSession(ex);
+      emitSession(ex, { challenge: true });
+    },
+  ],
+  [
+    "challenge, 200, then a 500",
+    (ex) => {
+      emitSession(ex, { challenge: true });
+      emitSession(ex);
+      emitSession(ex, { status: 500, body: { error: "InternalServerError" } });
+    },
+  ],
+  [
+    "challenge, 200, then a response-less read",
+    (ex) => {
+      emitSession(ex, { challenge: true });
+      emitSession(ex);
+      emitSession(ex, { respond: false });
+    },
+  ],
+  [
+    "500 then 200",
+    (ex) => {
+      emitSession(ex, { status: 500, body: { error: "InternalServerError" } });
+      emitSession(ex);
+    },
+  ],
+  [
+    "403 then 200",
+    (ex) => {
+      emitSession(ex, { status: 403, body: { error: "Forbidden" } });
+      emitSession(ex);
+    },
+  ],
+  [
+    "non-nonce 401 then 200",
+    (ex) => {
+      emitSession(ex, { status: 401, body: { error: "InvalidToken" } });
+      emitSession(ex);
+    },
+  ],
+  ["only a challenge", (ex) => emitSession(ex, { challenge: true })],
+  ["only a 500", (ex) => emitSession(ex, { status: 500 })],
+  ["response-less read", (ex) => emitSession(ex, { respond: false })],
+])
+  session(
+    `session-refused-${label}`,
+    `session evidence fails at the accepted-read step: ${label}`,
+    emit,
+    fail("await-session-accepted"),
+  );
+session(
+  "session-challenge-by-header-alone",
+  "the session challenge is classified on arrival and its header alone identifies it: unreadable body, header present",
+  (ex) => {
+    emitSession(ex, { challenge: true, unreadable: true });
+    emitSession(ex);
+  },
+  pass,
+);
+session(
+  "session-challenge-without-header-or-body",
+  "the session challenge's header alone identifies it: no header and no readable body",
+  (ex) => {
+    const request = ex.emitRequest(sessionUrl, "GET", "", proof);
+    ex.emitResponse(request, {
+      status: 401,
+      headers: { "dpop-nonce": "synthetic-nonce" },
+      unreadable: true,
+    });
+    emitSession(ex);
+  },
+  fail("await-session-accepted"),
+);
+session(
+  "session-no-proof",
+  "session evidence: a proof-less accepted read fails at the header",
+  (ex) => emitSession(ex, { dpop: false }),
+  fail("await-session-dpop-header"),
+);
+for (const override of [{ did: otherDid }, { handle: "other.bsky.social" }]) {
+  const label = Object.keys(override)[0];
+  session(
+    `session-foreign-${label}`,
+    `session evidence: a 200 naming another ${label} fails at the body read`,
+    (ex) => emitSession(ex, { body: { ...identity, ...override } }),
+    fail("await-session-body-read"),
+  );
+  session(
+    `session-later-foreign-${label}`,
+    `session evidence: a later 200 naming another ${label} after a challenge and a good 200`,
+    (ex) => {
+      emitSession(ex, { challenge: true });
+      emitSession(ex);
+      emitSession(ex, { body: { ...identity, ...override } });
+    },
+    fail("await-session-body-read"),
+  );
+}
+session(
+  "session-body-survives-navigation",
+  "session evidence: the bodies are read when they arrive, so a navigation after the reads does not lose them",
+  (ex) => {
+    emitSession(ex);
+    ex.navigate();
+  },
+  pass,
+);
+// New with managed 0.6.0: the first-challenge-then-200s rule holds per document
+// load, because every reload is a fresh load of the fork.
+session(
+  "session-second-load-challenged-once",
+  "new (plan 012 §1.1): the rule holds per document load: a reload is challenged once, then 200s",
+  (ex) => {
+    emitSession(ex);
+    openLoad(ex, "/moover");
+    emitSession(ex, { challenge: true });
+    emitSession(ex);
+  },
+  pass,
+);
+session(
+  "session-second-load-two-challenges",
+  "new: a reload challenged twice fails",
+  (ex) => {
+    emitSession(ex);
+    openLoad(ex, "/moover");
+    emitSession(ex, { challenge: true });
+    emitSession(ex, { challenge: true });
+    emitSession(ex);
+  },
+  fail("await-session-accepted"),
+);
+session(
+  "session-second-load-no-success",
+  "new: a reload whose only read is a rejection fails",
+  (ex) => {
+    emitSession(ex);
+    openLoad(ex, "/moover");
+    emitSession(ex, { status: 403, body: { error: "Forbidden" } });
+  },
+  fail("await-session-accepted"),
+);
+session(
+  "session-second-load-foreign-identity",
+  "new: a reload's 200 naming another DID fails at the body read",
+  (ex) => {
+    emitSession(ex);
+    openLoad(ex, "/moover");
+    emitSession(ex, { body: { ...identity, did: otherDid } });
+  },
+  fail("await-session-body-read"),
+);
+session(
+  "session-body-gone-when-read",
+  "session evidence: a 200 whose body was already gone fails at the body read",
+  (ex) => emitSession(ex, { unreadable: true }),
+  fail("await-session-body-read"),
+);
+session(
+  "session-body-without-identity",
+  "session evidence: a 200 whose body names no identity fails at the body read",
+  (ex) => emitSession(ex, { body: "not an identity" }),
+  fail("await-session-body-read"),
+);
+session(
+  "session-read-on-the-target-origin",
+  "new: a getSession answered by the move target is not the managed session",
+  (ex) =>
+    get(ex, `${runtime.target}/xrpc/com.atproto.server.getSession`, {
+      body: JSON.stringify(identity),
+    }),
+  fail("await-session-accepted"),
+);
+session(
+  "session-read-by-head",
+  "new: a HEAD of getSession is not a session read",
+  (ex) => exchange(ex, sessionUrl, "HEAD", { headers: proof }),
+  fail("await-session-accepted"),
+);
+session(
+  "session-no-read-at-all",
+  "new: a run with no session read fails",
+  undefined,
+  fail("await-session-accepted"),
+);
+
+const rows = [...zeroRows, ...oauthRows, ...sessionRows];
+
+for (const row of rows)
+  test(`row ${row.id}`, async () => {
+    const ex = fakeExchanges();
+    const recorder = createTrafficRecorder(runtime, row.recorder);
+    ex.connect(recorder);
+    cleanRun(ex, { skip: row.skip });
+    row.afterClean?.(ex);
+    row.emit?.(ex);
+    const result = legsByName[row.leg](await recorder.snapshot());
+    assert.equal(result.ok, row.expect.ok, JSON.stringify(result));
+    if (!row.expect.ok) {
+      assert.equal(result.step, row.expect.step);
+      assert.ok(isStepToken(result.step));
+    }
+    for (const [name, n] of Object.entries(row.counts ?? {}))
+      assert.equal(result.counts[name], n, `count ${name}`);
+    assert.ok(Object.isFrozen(result) && Object.isFrozen(result.counts));
+  });
+
+test("a clean sign-in passes every leg and reads nothing from a document that was already gone", async () => {
+  for (const leg of ["oauth", "sessions", "zero"]) {
+    const { result, ex } = await judge({ leg });
+    assert.equal(result.ok, true, leg);
+    assert.equal(ex.lateBodyReads, 0, leg);
+  }
+});
+
+test("the rows cover every step token a leg can fail at", () => {
+  const steps = new Set(
+    rows.filter((row) => !row.expect.ok).map((row) => row.expect.step),
+  );
+  assert.deepEqual([...steps].sort(), [
+    "await-callback-leg",
+    "await-code-exchange-leg",
+    "await-par-challenge-nonce",
+    "await-par-challenge-read",
+    "await-par-challenge-shape",
+    "await-par-leg",
+    "await-session-accepted",
+    "await-session-body-read",
+    "await-session-dpop-header",
+    "await-zero-move-foreign",
+    "await-zero-move-plc",
+    "await-zero-move-unexpected",
+    "await-zero-move-writes",
+    "await-zero-move-xrpc",
+  ]);
+});
+
+test("row ids are unique", () => {
+  const ids = rows.map(({ id }) => id);
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+test("a result without a failed rule has no step, and a harness defect is not a failed rule", () => {
+  const clean = zeroMoveLeg([]);
+  assert.deepEqual(Object.keys(clean), ["ok", "counts"]);
+  assert.throws(() => zeroMoveLeg(null), TypeError);
+});
+
+test("the legs read the records and nothing else", () => {
+  const source = readFileSync(
+    new URL("./outgoing-moover-legs.mjs", import.meta.url),
+    "utf8",
+  );
+  for (const forbidden of [
+    /\.text\(/,
+    /\.json\(/,
+    /\.headerValue\(/,
+    /\.postData\(/,
+    /\bpage\b/,
+    /\bawait\s/,
+    /\basync\b/,
+    /\bfetch\(/,
+  ])
+    assert.doesNotMatch(source, forbidden, String(forbidden));
+});
