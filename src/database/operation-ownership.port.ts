@@ -38,6 +38,7 @@ export const plcSubmissionRejectionReasons = [
   "incorrect-signing-key",
   "incorrect-handle",
   "invalid-signature",
+  "stale-predecessor",
   "incorrect-kem-key",
 ] as const;
 export const plcSubmissionRejectionErrors = [

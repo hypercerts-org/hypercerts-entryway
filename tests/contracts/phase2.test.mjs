@@ -456,10 +456,9 @@ integration(
     );
     assert.equal(duplicate.error, "InvalidRequest");
     assert.equal(
-      duplicate.message ===
-        `Invalid signature on op: ${JSON.stringify(operation)}`,
-      true,
-      "Duplicate must preserve the exact unchanged PLC rejection",
+      duplicate.message,
+      "If-Match does not match the most recent operation",
+      "Duplicate must be refused by the directory's stale-predecessor check",
     );
     const secondSince = Date.now();
     await call("identity.requestPlcOperationSignature", {}, bearer(identity));

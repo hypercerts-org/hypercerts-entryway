@@ -24,6 +24,7 @@ const target = "https://pds.example.test";
 const operation = { prev: "public-predecessor", sig: "public-signature" };
 const intent = { operation };
 const request = { kind: "plc-submit", request: intent, completeOnReturn: true };
+const staleHead = "If-Match does not match the most recent operation";
 const message = "Incorrect endpoint on atproto_pds service";
 const outcome = {
   status: 400,
@@ -94,6 +95,7 @@ test("audited fully decoded PDS validation and operation-bound signature rejecti
     "Incorrect signing key",
     "Incorrect handle in alsoKnownAs",
     `Invalid signature on op: ${JSON.stringify(operation)}`,
+    "If-Match does not match the most recent operation",
   ].entries()) {
     globalThis.fetch = async () =>
       rejected({ error: "InvalidRequest", message: text });
@@ -112,7 +114,7 @@ test("audited fully decoded PDS validation and operation-bound signature rejecti
     );
   }
   const attempts = await f.db.read("external_operation_attempts");
-  assert.equal(attempts.length, 7);
+  assert.equal(attempts.length, 8);
   assert.ok(attempts.every((a) => a.state === "rejected"));
   assert.ok(
     attempts.every(
@@ -121,6 +123,11 @@ test("audited fully decoded PDS validation and operation-bound signature rejecti
         "error,reason,status",
     ),
   );
+  assert.deepEqual(JSON.parse(attempts.at(-1).result), {
+    status: 400,
+    error: "InvalidRequest",
+    reason: "stale-predecessor",
+  });
   assert.ok(attempts.every((a) => !a.result.includes("public-signature")));
   await f.reopen();
   assert.ok(
@@ -146,6 +153,16 @@ test("unknown status, malformed or unfinished bodies and a forged HttpError neve
         error: "InvalidRequest",
         message: `Invalid signature on op: ${JSON.stringify({ sig: "different" })}`,
       }),
+    ...[
+      `${staleHead}.`,
+      staleHead.toUpperCase(),
+      ` ${staleHead}`,
+      `${staleHead}: extra`,
+      "Proposed prev does not match the most recent operation: abc",
+      "DID not registered",
+    ].map((text) => () => rejected({ error: "InvalidRequest", message: text })),
+    () => rejected({ error: "OtherError", message: staleHead }),
+    () => rejected({ error: "InvalidRequest", message: staleHead }, 412),
     () => new Response('{"error":"InvalidRequest",', { status: 400 }),
     () => new Response('{"partial":', { status: 200 }),
     () =>
@@ -759,4 +776,34 @@ test("an in-flight heartbeat and final cleanup cannot mutate a later owner after
   );
   assert.equal(await f.db.get("contract", "new-owner-survived"), true);
   await f.store.release(next);
+});
+
+test("the stale-head message settles only for an operation with a non-empty string prev", () => {
+  const receipt = async (body) => {
+    globalThis.fetch = async () => rejected(body);
+    return xrpc(target, method, intent).catch((error) => error);
+  };
+  const original = globalThis.fetch;
+  return (async () => {
+    try {
+      const error = await receipt({
+        error: "InvalidRequest",
+        message: staleHead,
+      });
+      for (const prev of [null, "", undefined, 1])
+        assert.equal(
+          rejectedPlcSubmission(error, target, { ...operation, prev }),
+          null,
+        );
+      assert.equal(rejectedPlcSubmission(error, target, null), null);
+      assert.equal(rejectedPlcSubmission(error, target, [operation]), null);
+      assert.deepEqual(rejectedPlcSubmission(error, target, operation), {
+        status: 400,
+        error: "InvalidRequest",
+        reason: "stale-predecessor",
+      });
+    } finally {
+      globalThis.fetch = original;
+    }
+  })();
 });

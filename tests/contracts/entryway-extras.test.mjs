@@ -577,6 +577,108 @@ test("account inspection and PLC submission use short target-PDS tokens and prop
   }
 });
 
+const staleHead = "If-Match does not match the most recent operation";
+async function lostSubmission(t, { headAfterLoss }) {
+  const { protocolOperations, row, accounts, db, op } = await fixture(t);
+  const original = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+  });
+  const prev = (await cidForLex(op)).toString();
+  const operation = { ...op, prev, sig: "retried-signature" };
+  const operationCid = (await cidForLex(operation)).toString();
+  const third = { ...op, prev, sig: "third-signature" };
+  let sends = 0;
+  let respond = () => {
+    throw new DOMException("Controlled timeout", "TimeoutError");
+  };
+  globalThis.fetch = async (url) => {
+    if (!String(url).endsWith("com.atproto.identity.submitPlcOperation"))
+      return Response.json({});
+    sends++;
+    return respond();
+  };
+  const store = createOperationOwnershipStore(db);
+  const submit = () =>
+    protocolOperations.submitPlcOperation(row, { operation });
+  const head = headAfterLoss({ op, operation, third });
+  accounts.plcClient.getLastOp = async () => head.current;
+  await assert.rejects(submit());
+  const first = await store.pendingExternal(row.did);
+  assert.equal(first.state, "dispatched");
+  await assert.rejects(submit(), { code: "OperationRecoveryRequired" });
+  assert.equal(sends, 1);
+  await store.approveRecovery({
+    operationId: first.operationId,
+    externalAttemptId: first.id,
+    executionAttemptId: first.executionAttemptId,
+    target: first.target,
+    dispatcherIsolationReference: "fixture:old-continuation-completed",
+    upstreamDrainReference: "fixture:remote-completion-barrier",
+    action: "retry-if-safe",
+  });
+  return {
+    store,
+    db,
+    row,
+    first,
+    submit,
+    operationCid,
+    sends: () => sends,
+    respond: (next) => {
+      respond = next;
+    },
+  };
+}
+
+test("a landed submission whose response was lost is acknowledged by observation and never re-sent or rejected", async (t) => {
+  const f = await lostSubmission(t, {
+    headAfterLoss: ({ operation }) => ({ current: operation }),
+  });
+  await f.submit();
+  assert.equal(f.sends(), 1);
+  const rows = await f.db.read("external_operation_attempts");
+  assert.ok(rows.every((r) => r.state !== "rejected"));
+  assert.equal(await f.store.pendingExternal(f.row.did), null);
+});
+
+test("an unapplied lost submission is retried once and a stale-predecessor answer settles that retry", async (t) => {
+  const f = await lostSubmission(t, {
+    headAfterLoss: ({ op }) => ({ current: op }),
+  });
+  f.respond(() =>
+    Response.json(
+      { error: "InvalidRequest", message: staleHead },
+      { status: 400 },
+    ),
+  );
+  await assert.rejects(f.submit(), { error: "InvalidRequest" });
+  assert.equal(f.sends(), 2);
+  const rows = await f.db.read("external_operation_attempts");
+  assert.equal(rows.length, 2);
+  const retry = rows.find((r) => r.id !== f.first.id);
+  assert.equal(retry.state, "rejected");
+  assert.deepEqual(JSON.parse(retry.result), {
+    status: 400,
+    error: "InvalidRequest",
+    reason: "stale-predecessor",
+  });
+  assert.deepEqual(JSON.parse(rows.find((r) => r.id === f.first.id).result), {
+    recovery: "unapplied",
+  });
+  assert.equal(await f.store.pendingExternal(f.row.did), null);
+  assert.equal((await f.db.read("operation_admissions")).length, 0);
+});
+
+test("a diverged lost submission is not sent after approval and stays pending", async (t) => {
+  const f = await lostSubmission(t, {
+    headAfterLoss: ({ third }) => ({ current: third }),
+  });
+  await assert.rejects(f.submit(), { code: "OperationRecoveryRequired" });
+  assert.equal(f.sends(), 1);
+  assert.equal((await f.store.pendingExternal(f.row.did)).id, f.first.id);
+});
+
 test("parallel protocol attempt reservations preserve the configured limit", async (t) => {
   const { protocolOperations, db } = await fixture(t);
   const attempts = await Promise.allSettled(

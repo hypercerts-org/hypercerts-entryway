@@ -99,11 +99,20 @@ export function reportsNoKemReservation(
  * it holds, or that would remove it, with this stable error code. */
 const incorrectKemKey = "IncorrectKemKey";
 
+/** The directory's refusal of a request whose `If-Match` header is not the head
+ * CID, relayed unchanged by a 0.6.0 PDS. It is raised before validation and
+ * before the write transaction, so it proves the request wrote nothing. It does
+ * not prove the operation is absent from the directory: for a duplicate the
+ * operation is the head. */
+const staleHeadMessage = "If-Match does not match the most recent operation";
+
 /** PDS 0.6.0 validates these invariants before PLC publication
  * (`submitPlcOperation.ts:20-40, 77-81`); its KEM-key refusals use the separate
- * `IncorrectKemKey` error, classified below as `incorrect-kem-key`. Its PLC client
- * also returns this exact signature error before the directory transaction.
- * Unknown 4xx/5xx and errors after publication are deliberately not classified. */
+ * `IncorrectKemKey` error, classified below as `incorrect-kem-key`. On 0.6.0 a
+ * stale or duplicate operation is refused by the directory's `If-Match` check
+ * (`stale-predecessor`); the exact signature error remains for directories and
+ * PDS releases without it. Unknown 4xx/5xx and errors after publication are
+ * deliberately not classified. */
 export function rejectedPlcSubmission(
   error: unknown,
   target: string,
@@ -130,5 +139,15 @@ export function rejectedPlcSubmission(
     receipt.message === `Invalid signature on op: ${JSON.stringify(operation)}`
   )
     reason = "invalid-signature";
+  if (
+    !reason &&
+    receipt.message === staleHeadMessage &&
+    operation &&
+    typeof operation === "object" &&
+    !Array.isArray(operation) &&
+    typeof (operation as { prev?: unknown }).prev === "string" &&
+    (operation as { prev: string }).prev !== ""
+  )
+    reason = "stale-predecessor";
   return reason ? { status: 400, error: "InvalidRequest", reason } : null;
 }
