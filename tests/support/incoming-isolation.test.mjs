@@ -413,12 +413,18 @@ test("a missing or mismatched AiaB compose/pds.yaml fails preparation closed", (
 test("a drifted PDS image version or running image fails preparation or start closed", () => {
   const expectations = {
     // Preparation stops after the sandbox exists, before anything is started.
-    "image-version-drift": /sandbox create/,
+    "image-version-drift": [/sandbox create/, /carries @atproto\/pds 0\.0\.0/],
     // A running host is only compared once the sandbox has been started.
-    "running-version-drift": /compose .* up -d --wait --no-deps pds3/,
-    "running-image-drift": /compose .* up -d --wait --no-deps pds3/,
+    "running-version-drift": [
+      /compose .* up -d --wait --no-deps pds3/,
+      /PDSes disagree on @atproto\/pds/,
+    ],
+    "running-image-drift": [
+      /compose .* up -d --wait --no-deps pds3/,
+      /runs image drifted-image, not the recorded/,
+    ],
   };
-  for (const [mode, started] of Object.entries(expectations)) {
+  for (const [mode, [started, refusal]] of Object.entries(expectations)) {
     const { result, calls } = lifecycle("incoming-before-signed-submit", mode);
     assert.notEqual(result.status, 0, mode);
     assert.notEqual(
@@ -427,6 +433,7 @@ test("a drifted PDS image version or running image fails preparation or start cl
       `${mode}: ownership must not be reached`,
     );
     assert.match(calls, started, mode);
+    assert.match(result.stderr + result.stdout, refusal, mode);
     // Nothing after the drift check (test image builds, access, journeys) may run.
     assert.doesNotMatch(calls, /compose .* build|access --json/, mode);
     if (mode === "image-version-drift")

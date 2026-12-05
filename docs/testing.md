@@ -805,6 +805,8 @@ Checklist:
 6. From 0.6.2 on, check the PDS `dns.Resolver` handling before relying on it.
 7. Run every live group (`journeys`, `migration`, `incoming`, `registry`,
    `faults`) and the staged profile.
+8. Keep `tests/contracts/pds-version-mentions.test.mjs` green: update or remove
+   the allow-list entries whose version or mention the bump changes.
 
 ## What the migration fixture proves and does not prove
 

@@ -38,6 +38,7 @@ const unitContracts = new Set([
   "xrpc-security.test.mjs",
   "pds-release.test.mjs",
   "pds-release-drift.test.mjs",
+  "pds-version-mentions.test.mjs",
   "dependency-graph.test.mjs",
 ]);
 

@@ -1,27 +1,37 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  findVersionMentions,
+  repositoryMentions,
+} from "../support/pds-version-scan.mjs";
 
 // A statement about the pinned, managed or reference PDS must name the recorded
 // @atproto/pds release (tests/atmosphere/pds-release.json) or none. This scans
-// tracked text for another 0.x.y version on a line that mentions a PDS (or the
-// line after one), so a bump of the record cannot leave prose, comments or flows
-// describing the old release. A mention of another version is only legitimate
-// when it is about something else (an older host, a staged build, a separately
-// pinned image); each such mention is listed below with its reason. A new
-// unlisted mention fails, and so does a listed one that no longer exists.
-const root = new URL("../../", import.meta.url);
+// the repository's text files for another 0.x.y version that is about a PDS (see
+// tests/support/pds-version-scan.mjs), so a bump of the record cannot leave
+// prose, comments or flows describing the old release. A mention of another
+// version is only legitimate when it is about something else (an older host, a
+// staged build, a separately pinned image, a fixture); each such mention is
+// listed below with its reason. A new unlisted mention fails, and so does a
+// listed one that no longer exists. The scan walks the files on disk with a
+// fixed skip list, so it runs unchanged in the container, which has no git.
+const root = fileURLToPath(new URL("../../", import.meta.url));
 const record = JSON.parse(
-  readFileSync(new URL("tests/atmosphere/pds-release.json", root), "utf8"),
+  readFileSync(`${root}tests/atmosphere/pds-release.json`, "utf8"),
 );
 const recorded = record.atprotoPdsVersion;
 const imageTag = record.image.match(/pds:([^@]+)@/)[1];
+const accepted = [recorded, imageTag];
 
 // `file` is a repository path; `line` is a substring of the mentioning line (or
 // omitted to cover every mention of `version` in the file); `reason` is why the
 // mention is not a claim about the recorded release.
-export const allowed = [
+const KEM_FAKE =
+  "the 0.5.x reserveKemKey fakes model a 0.5.x host's catch-all answer (decision 2026-12-05-tech992-reserve-kem-unsupported); 0.5.36 names the host they imitate, not the recorded release";
+
+const allowed = [
   {
     file: "tests/contracts/pds-release-drift.test.mjs",
     version: "0.5.36",
@@ -72,52 +82,61 @@ export const allowed = [
     reason: "the separately pinned standalone qualification image",
   },
   {
+    file: "src/features/external-migration/incoming-xrpc.test.mjs",
+    version: "0.5.36",
+    reason: KEM_FAKE,
+  },
+  {
+    file: "tests/contracts/external-workflow.test.mjs",
+    version: "0.5.36",
+    reason: KEM_FAKE,
+  },
+  {
+    file: "tests/contracts/kem-signed-moves.test.mjs",
+    version: "0.5.36",
+    reason: KEM_FAKE,
+  },
+  {
+    file: "tests/contracts/migration.test.mjs",
+    version: "0.5.36",
+    reason: KEM_FAKE,
+  },
+  {
+    file: "tests/support/account-fixture.mjs",
+    version: "0.5.36",
+    reason: KEM_FAKE,
+  },
+  {
+    file: "tests/support/helpers/incoming-arrival-fixture.mjs",
+    version: "0.5.36",
+    reason: KEM_FAKE,
+  },
+  {
     file: ".changeset/oauth-account-refusals.md",
     version: "0.5.36",
     reason:
-      "released-note history: refusals compared with a stock 0.5.36 PDS when written",
+      "pending note describing behaviour compared with stock 0.5.36 when written; not re-observed on the recorded release",
   },
   {
     file: ".changeset/case-insensitive-authorization-scheme.md",
     version: "0.5.36",
     reason:
-      "released-note history: scheme matching compared with a stock 0.5.36 PDS when written",
+      "pending note describing behaviour compared with stock 0.5.36 when written; not re-observed on the recorded release",
+  },
+  {
+    file: "tests/atmosphere/PROVENANCE.md",
+    version: "0.5.64",
+    reason:
+      "provenance of the staged late-cutover build, which is not the recorded image",
   },
 ];
 
-const skipped =
-  /(^|\/)(package-lock\.json|pnpm-lock\.yaml|CHANGELOG\.md|node_modules)(\/|$)|^tests\/(artifacts|atmosphere\/examples)\//;
-const textFile = /\.(md|mjs|js|ts|svelte|py|sh|ya?ml|json|txt)$/;
-
-function mentions() {
-  const files = execFileSync("git", ["ls-files", "-z"], {
-    cwd: root,
-    encoding: "utf8",
-  })
-    .split("\0")
-    .filter((file) => file && textFile.test(file) && !skipped.test(file));
-  const found = [];
-  for (const file of files) {
-    // package.json lists other packages' versions; this file holds the allow-list.
-    if (
-      file === "package.json" ||
-      file === "tests/contracts/pds-version-mentions.test.mjs"
-    )
-      continue;
-    const lines = readFileSync(new URL(file, root), "utf8").split("\n");
-    lines.forEach((text, index) => {
-      const about = /pds/i.test(text) || /pds/i.test(lines[index - 1] ?? "");
-      if (!about) return;
-      for (const [version] of text.matchAll(
-        /(?<![\w.@/-])0\.\d+\.\d+(?![\w.])/g,
-      )) {
-        if (version === recorded || version === imageTag) continue;
-        found.push({ file, version, text, number: index + 1 });
-      }
-    });
-  }
-  return found;
-}
+const exempt = [
+  // package.json lists other packages' versions; this file holds the allow-list.
+  "package.json",
+  "tests/contracts/pds-version-mentions.test.mjs",
+];
+const mentions = () => repositoryMentions(root, accepted, exempt);
 
 const covers = (entry, mention) =>
   entry.file === mention.file &&
@@ -151,4 +170,29 @@ test("every allow-listed PDS version mention still exists and has a reason", () 
     [],
     "these entries match no mention any more; remove them",
   );
+});
+
+test("the scanner reads a version at a sentence end, with a v prefix and as pds@version", () => {
+  const scan = (text) =>
+    findVersionMentions(text, [recorded]).map((m) => m.version);
+  assert.deepEqual(scan("The pinned PDS is 0.5.36."), ["0.5.36"]);
+  assert.deepEqual(scan("The pinned PDS is 0.5.36. Next sentence."), [
+    "0.5.36",
+  ]);
+  assert.deepEqual(scan("the pinned pds is v0.5.36"), ["0.5.36"]);
+  assert.deepEqual(scan("installed pds@0.5.36 here"), ["0.5.36"]);
+  assert.deepEqual(scan("`@atproto/pds@0.5.36`"), ["0.5.36"]);
+  assert.deepEqual(scan("A 0.5.36-like destination answers 400"), ["0.5.36"]);
+  assert.deepEqual(scan("the 0.5.36 catch-all 400"), ["0.5.36"]);
+});
+
+test("the scanner ignores the recorded release and versions that are not about a PDS", () => {
+  const scan = (text) =>
+    findVersionMentions(text, [recorded]).map((m) => m.version);
+  assert.deepEqual(scan(`The PDS is ${recorded}.`), []);
+  assert.deepEqual(scan("The pinned PDS is 0.5.36.1"), []);
+  assert.deepEqual(scan("The pinned PDS is 10.5.36"), []);
+  assert.deepEqual(scan("tag v0.2.9 of the other tool"), []);
+  assert.deepEqual(scan("a PDS\n\nplans 0.2.9"), []);
+  assert.deepEqual(scan("a PDS\nplans 0.2.9"), ["0.2.9"]);
 });
