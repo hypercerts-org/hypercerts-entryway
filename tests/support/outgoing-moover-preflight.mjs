@@ -26,6 +26,16 @@ export const preflightFiles = [
   "tests/support/run-outgoing-moover-preflight.mjs",
 ];
 
+// Files only the no-fallback control run executes from inside the browser
+// container (plan 012 K1b), bound by the launcher exactly like `preflightFiles`
+// when it is dispatched with `--variant control`. The control run shares the
+// preflightSharedFiles below and the launcher with the main run.
+export const controlPreflightFiles = [
+  "tests/outgoing-moover-control.playwright.config.mjs",
+  "tests/browser/outgoing-moover-control.spec.mjs",
+  "tests/support/run-outgoing-moover-preflight.mjs",
+];
+
 // Modules the preflight and the departure spec both run, so the departure
 // inspector byte-binds them (its `launcherFiles`). The preflight launcher
 // still checks each one's digest and import closure itself, so the preflight

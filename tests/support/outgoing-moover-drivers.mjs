@@ -190,6 +190,35 @@ export async function resumeThroughFork(page, { identity, step }) {
   await locate(page, ui.wizard.serverHeading).waitFor();
 }
 
+// The control run's sign-in attempts. The control runtime configures the
+// fork's handle resolver and PLC directory wrong, so a sign-in must come back
+// to the form instead of reaching the issuer. Three drivers, because the
+// spec waits for the fork's own attempt through the recorder between the
+// submit and the return to the form (a driver asserts nothing about traffic).
+export async function openForkSignIn(page, { step }) {
+  step("await-fork-page-load");
+  const landing = await page.goto(forkWizardUrl());
+  assert.equal(landing.status(), 200);
+  step("await-sign-in-form-visible");
+  await page.locator(ui.signIn.submit.selector).waitFor({ state: "visible" });
+}
+
+export async function submitSignInIdentifier(page, { identifier, step }) {
+  step("await-identifier-filled");
+  await page.locator(ui.signIn.handleField.selector).fill(identifier);
+  step("await-sign-in-submitted");
+  await page.locator(ui.signIn.submit.selector).click();
+}
+
+// The form is enabled again (the attempt ended) and the page never left the
+// fork: no navigation to the issuer.
+export async function awaitSignInRefused(page, { step }) {
+  step("await-sign-in-form-restored");
+  await page.locator(ui.signIn.submit.selector).waitFor({ state: "visible" });
+  assert.equal(new URL(page.url()).origin, forkOrigin);
+  assert.equal(new URL(page.url()).pathname, new URL(forkWizardUrl()).pathname);
+}
+
 // The account the wizard is staged with when the caller names none: synthetic
 // values that the preflight never submits.
 function syntheticStagingAccount(moveTargetOrigin) {

@@ -541,3 +541,31 @@ export function controlDirectoryLeg(records, production, runtime) {
     assert.equal(counts["sandbox-plc-reads-from-fork"], 0);
   });
 }
+
+// Control, positive evidence: the fork's own attempt went to the origin the
+// control runtime configured wrong (for the handle attempt its handle
+// resolver's resolveHandle read, for the DID attempt its PLC directory's
+// document read), and only ever as reads. Without this a sign-in that never
+// resolved anything would pass the refusal legs vacuously. The wrong origin
+// is not a runtime origin, so the recorder classes these requests foreign;
+// the caller keeps them out of `zeroMoveLeg` and this leg accounts for them.
+export function controlAttemptLeg(records, wrongOrigin, attemptPathname) {
+  assert.equal(new URL(wrongOrigin).origin, wrongOrigin);
+  assert.ok(attemptPathname.startsWith("/"));
+  const atWrongOrigin = records.filter(({ origin }) => origin === wrongOrigin);
+  return runLeg({}, (reach) => {
+    reach("await-control-attempt-at-wrong-origin");
+    assert.ok(
+      atWrongOrigin.some(
+        ({ method, pathname }) =>
+          method === "GET" && pathname === attemptPathname,
+      ),
+      "the fork attempted the configured wrong origin",
+    );
+    reach("await-control-wrong-origin-reads-only");
+    assert.ok(
+      atWrongOrigin.every(({ method }) => method === "GET"),
+      "nothing but reads reached the wrong origin",
+    );
+  });
+}

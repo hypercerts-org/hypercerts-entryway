@@ -5,6 +5,7 @@ import { forkOrigin } from "./outgoing-moover-gate.mjs";
 import {
   callbackLeg,
   codeExchangeLeg,
+  controlAttemptLeg,
   controlDirectoryLeg,
   controlResolverLeg,
   headUnchangedLeg,
@@ -2278,4 +2279,82 @@ test("a control run's counts earn a0-control-pass", async () => {
       .verdict,
     null,
   );
+});
+
+// ---- Control: positive evidence of the fork's attempt at the wrong origin ----
+
+const wrongOrigin = "https://mailpit.atmosbox.internal";
+const wrongRecord = (method, pathname, answered = true) => ({
+  origin: wrongOrigin,
+  method,
+  pathname,
+  role: "foreign",
+  kind: "foreign-unlisted",
+  facts: answered ? { status: 404 } : null,
+});
+const resolveHandlePath = "/xrpc/com.atproto.identity.resolveHandle";
+
+test("control attempt leg: a read of the expected path at the wrong origin holds, answered or not", () => {
+  for (const answered of [true, false]) {
+    const leg = controlAttemptLeg(
+      [wrongRecord("GET", resolveHandlePath, answered)],
+      wrongOrigin,
+      resolveHandlePath,
+    );
+    assert.equal(leg.ok, true);
+    assert.deepEqual(leg.counts, {});
+  }
+});
+
+test("control attempt leg: no attempt at the wrong origin fails with its step", () => {
+  for (const records of [
+    [],
+    [wrongRecord("GET", "/other")],
+    [{ ...wrongRecord("GET", resolveHandlePath), origin: "https://x.test" }],
+  ]) {
+    const leg = controlAttemptLeg(records, wrongOrigin, resolveHandlePath);
+    assert.equal(leg.ok, false);
+    assert.equal(leg.step, "await-control-attempt-at-wrong-origin");
+  }
+});
+
+test("control attempt leg: a write to the wrong origin fails even beside the expected read", () => {
+  const leg = controlAttemptLeg(
+    [
+      wrongRecord("GET", resolveHandlePath),
+      wrongRecord("POST", "/oauth/par", false),
+    ],
+    wrongOrigin,
+    resolveHandlePath,
+  );
+  assert.equal(leg.ok, false);
+  assert.equal(leg.step, "await-control-wrong-origin-reads-only");
+});
+
+test("control attempt leg: a POST is not the attempt even at the expected path", () => {
+  const leg = controlAttemptLeg(
+    [wrongRecord("POST", resolveHandlePath)],
+    wrongOrigin,
+    resolveHandlePath,
+  );
+  assert.equal(leg.ok, false);
+  assert.equal(leg.step, "await-control-attempt-at-wrong-origin");
+});
+
+test("control attempt leg: a non-origin or a relative path is a harness defect", () => {
+  assert.throws(() =>
+    controlAttemptLeg([], `${wrongOrigin}/path`, resolveHandlePath),
+  );
+  assert.throws(() => controlAttemptLeg([], wrongOrigin, "xrpc/x"));
+});
+
+test("the wrong origin's answered read is a zero-move foreign response unless the caller keeps it out", () => {
+  const records = [wrongRecord("GET", resolveHandlePath)];
+  const unfiltered = zeroMoveLeg(records);
+  assert.equal(unfiltered.ok, false);
+  assert.equal(unfiltered.counts["foreign-responded"], 1);
+  const filtered = zeroMoveLeg(
+    records.filter(({ origin }) => origin !== wrongOrigin),
+  );
+  assert.equal(filtered.ok, true);
 });

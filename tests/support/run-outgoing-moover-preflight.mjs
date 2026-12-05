@@ -18,6 +18,7 @@ import {
   sha256,
 } from "./outgoing-moover-gate.mjs";
 import {
+  controlPreflightFiles,
   evaluatePreflightReceipts,
   parsePreflightReceiptLine,
   preflightEnvelope,
@@ -25,18 +26,33 @@ import {
   preflightRunnerMarginMs,
   preflightSharedFiles,
   preflightTestTimeoutMs,
+  preflightVariants,
   serializePreflightReceipt,
 } from "./outgoing-moover-preflight.mjs";
 
-// Separate no-move preflight launcher for the TECH-690 A0' runtime (main
-// run). It reuses the departure harness's exact inspector unchanged, binds
+// Separate no-move preflight launcher for the TECH-690 A0' runtime (main run,
+// or the no-fallback control run with `--variant control`). It reuses the departure harness's exact inspector unchanged, binds
 // every preflight runtime file to the reviewed HEAD bytes inside the
 // inspected browser container, and dispatches only the fixed no-move
 // Playwright config with a bounded envelope. It never consumes the departure
 // envelope, never spends a departure guard and accepts no flags or arbitrary
-// paths. After the run it judges the relayed receipts against the main
+// paths. After the run it judges the relayed receipts against the variant's
 // pass pattern and prints the pattern's verdict token, or none.
-const variant = "main";
+//
+// What each variant binds and dispatches. The control runtime is a different
+// prepared project (its preparation fingerprint differs), so a variant is
+// refused against the other's runtime by the fingerprint comparison.
+const variantRuns = {
+  main: {
+    files: preflightFiles,
+    config: "tests/outgoing-moover-preflight.playwright.config.mjs",
+  },
+  control: {
+    files: controlPreflightFiles,
+    config: "tests/outgoing-moover-control.playwright.config.mjs",
+  },
+};
+assert.deepEqual(Object.keys(variantRuns), preflightVariants);
 
 const root = realpathSync(fileURLToPath(new URL("../..", import.meta.url)));
 const run = (command, args, options = {}) =>
@@ -76,6 +92,7 @@ export const inspectorCoveredPaths = [
 ];
 export const coveredRuntimePaths = new Set([
   ...preflightFiles,
+  ...controlPreflightFiles,
   ...inspectorCoveredPaths,
 ]);
 
@@ -122,7 +139,7 @@ function defaultContainerFileDigest(browserId, path) {
 
 // Fixed invocation: the exact no-move config, no extra Playwright flags, no
 // second envelope, bounded output and a bounded wall clock.
-function defaultDispatch(envelope, browserId) {
+function defaultDispatch(envelope, browserId, config) {
   return spawnSync(
     "docker",
     [
@@ -138,7 +155,7 @@ function defaultDispatch(envelope, browserId) {
       "node_modules/@playwright/test/cli.js",
       "test",
       "--config",
-      "tests/outgoing-moover-preflight.playwright.config.mjs",
+      config,
     ],
     {
       stdio: ["ignore", "pipe", "pipe"],
@@ -175,9 +192,13 @@ export function preflightDispatch(
   const inputKeys = Object.keys(input);
   assert.ok(inputKeys.includes("project") && inputKeys.includes("sandboxPath"));
   assert.ok(
-    inputKeys.every((key) => ["now", "project", "sandboxPath"].includes(key)),
+    inputKeys.every((key) =>
+      ["now", "project", "sandboxPath", "variant"].includes(key),
+    ),
   );
-  const { sandboxPath, project, now = Date.now() } = input;
+  const { sandboxPath, project, now = Date.now(), variant = "main" } = input;
+  assert.ok(Object.hasOwn(variantRuns, variant));
+  const { files, config } = variantRuns[variant];
   try {
     assertLocalDepartureEnvironment();
   } catch {
@@ -191,7 +212,7 @@ export function preflightDispatch(
   }
   let inspected;
   try {
-    inspected = inspect(sandbox, project);
+    inspected = inspect(sandbox, project, variant);
   } catch {
     // A runtime the exact inspector rejects stays rejected: BLOCKED, never
     // relaxed into a weaker preflight-specific inspection.
@@ -210,7 +231,7 @@ export function preflightDispatch(
     refused("fingerprint");
   }
   try {
-    for (const path of [...preflightFiles, ...preflightSharedFiles]) {
+    for (const path of [...files, ...preflightSharedFiles]) {
       const bytes = revisionFileBytes(snapshot.revision, path);
       const expected = sha256(Buffer.from(bytes));
       assert.equal(containerFileDigest(browser, path), expected);
@@ -239,7 +260,7 @@ export function preflightDispatch(
   } catch {
     refused("envelope");
   }
-  const result = dispatch(envelope, browser);
+  const result = dispatch(envelope, browser, config);
   // Only parsed receipts are re-emitted, rebuilt from the enumerated fields
   // so runner stdout is never relayed verbatim.
   const receipts = [];
@@ -288,10 +309,14 @@ if (
 ) {
   const [path, project, ...extra] = process.argv.slice(2);
   try {
-    assert.ok(path && project && extra.length === 0);
+    // Exactly `PATH PROJECT` or `PATH PROJECT --variant control`.
+    const control =
+      extra.length === 2 && extra[0] === "--variant" && extra[1] === "control";
+    assert.ok(path && project && (extra.length === 0 || control));
     const { runnerExit, receiptsComplete, verdict } = preflightDispatch({
       sandboxPath: path,
       project,
+      variant: control ? "control" : "main",
     });
     if (runnerExit !== 0 || receiptsComplete !== true || !verdict)
       process.exitCode = 1;

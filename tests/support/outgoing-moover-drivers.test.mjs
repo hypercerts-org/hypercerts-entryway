@@ -5,10 +5,13 @@ import ts from "typescript6";
 import { forkOrigin } from "./outgoing-moover-gate.mjs";
 import { forkSurface } from "./outgoing-moover-fork-surface.mjs";
 import {
+  awaitSignInRefused,
+  openForkSignIn,
   resumeThroughFork,
   runStage,
   signInThroughFork,
   stageWizardToReview,
+  submitSignInIdentifier,
 } from "./outgoing-moover-drivers.mjs";
 import {
   createPreflightLedger,
@@ -321,6 +324,60 @@ test("staging refuses an account that is not three non-empty strings", async () 
       }),
     );
     assert.deepEqual(page.log, []);
+  }
+});
+
+test("the control sign-in drivers fill, press only the sign-in submit, and check the page stayed on the fork", async () => {
+  const page = fakePage();
+  page.url = () => `${forkOrigin}/moover`;
+  const { steps, step } = recordSteps();
+  await openForkSignIn(page, { step });
+  await submitSignInIdentifier(page, { identifier: identity.handle, step });
+  await awaitSignInRefused(page, { step });
+  assert.deepEqual(
+    page.log.map(({ kind, path, args }) => [kind, path, args]),
+    [
+      ["goto", "page", [`${forkOrigin}/moover`]],
+      [
+        "waitFor",
+        `page > locator(${JSON.stringify(ui.signIn.submit.selector)})`,
+        [{ state: "visible" }],
+      ],
+      [
+        "fill",
+        `page > locator(${JSON.stringify(ui.signIn.handleField.selector)})`,
+        [identity.handle],
+      ],
+      [
+        "click",
+        `page > locator(${JSON.stringify(ui.signIn.submit.selector)})`,
+        [],
+      ],
+      [
+        "waitFor",
+        `page > locator(${JSON.stringify(ui.signIn.submit.selector)})`,
+        [{ state: "visible" }],
+      ],
+    ],
+  );
+  assert.deepEqual(steps, [
+    "await-fork-page-load",
+    "await-sign-in-form-visible",
+    "await-identifier-filled",
+    "await-sign-in-submitted",
+    "await-sign-in-form-restored",
+  ]);
+  assertNeverPressed(page);
+});
+
+test("a sign-in that left the fork is not a refused sign-in", async () => {
+  for (const url of [
+    `${issuer}/oauth/authorize`,
+    `${forkOrigin}/oauth/callback`,
+  ]) {
+    const page = fakePage();
+    page.url = () => url;
+    await assert.rejects(awaitSignInRefused(page, { step: () => {} }));
   }
 });
 

@@ -24,6 +24,7 @@ import {
 } from "./outgoing-moover-gate.mjs";
 import {
   accessTokenLifetimeMs,
+  controlPreflightFiles,
   createPreflightLedger,
   isStepToken,
   preflightCountNames,
@@ -782,9 +783,14 @@ const coveredBeforeSharing = [
 ];
 
 test("sharing five modules with the departure spec leaves the covered set unchanged", () => {
+  // The control run adds exactly its own config and spec to the covered set.
   assert.deepEqual(
     [...coveredRuntimePaths].sort(),
-    [...coveredBeforeSharing].sort(),
+    [
+      ...coveredBeforeSharing,
+      "tests/outgoing-moover-control.playwright.config.mjs",
+      "tests/browser/outgoing-moover-control.spec.mjs",
+    ].sort(),
   );
   assert.equal(preflightSharedFiles.length, 5);
   for (const path of preflightSharedFiles) {
@@ -1053,4 +1059,284 @@ test("each hosted-environment marker still refuses before any dispatch", (t) => 
     }
     assert.equal(calls.length, 0);
   }
+});
+
+// ---- The no-fallback control variant (plan 012 K1b) ----
+
+const controlSpecPath = "tests/browser/outgoing-moover-control.spec.mjs";
+const controlConfigPath = "tests/outgoing-moover-control.playwright.config.mjs";
+
+function variantSeams(t, { stdout = "", status = 0, bytes } = {}) {
+  const variants = [];
+  const dispatched = [];
+  const digested = [];
+  const snapshot = snapshotFixture();
+  const inspect = (sandbox, inspectedProject, variant) => {
+    variants.push(variant);
+    return {
+      snapshot,
+      browser: snapshot.containers.find(({ role }) => role === "browser").id,
+      access: projectedAccess(),
+    };
+  };
+  const revisionFileBytes = bytes ?? (() => Buffer.from("bytes"));
+  const run = (variant) =>
+    preflightDispatch(
+      { sandboxPath: tempSandbox(t), project, now: Date.now(), variant },
+      {
+        inspect,
+        readPreparation: () => snapshot,
+        revisionFileBytes,
+        containerFileDigest: (browserId, path) => {
+          digested.push(path);
+          return sha256(revisionFileBytes(null, path));
+        },
+        dispatch: (envelope, browserId, config) => {
+          dispatched.push(config);
+          return { stdout, status };
+        },
+      },
+    );
+  return { run, variants, dispatched, digested, snapshot };
+}
+
+function cleanControlOutput(adjust = (counts) => counts) {
+  const ledger = createPreflightLedger({ variant: "control" });
+  for (const stage of preflightPatterns.control.stages)
+    ledger.mark(stage, "passed");
+  const counts = {
+    "par-requests": 0,
+    "code-grants": 0,
+    "production-resolver-attempts": 0,
+    "production-directory-attempts": 0,
+    "sandbox-plc-reads-from-fork": 0,
+    "foreign-responded": 0,
+    "move-writes": 0,
+    "unexpected-writes": 0,
+    "plc-other": 0,
+    "xrpc-unlisted": 0,
+    "foreign-attempts": 2,
+  };
+  for (const [name, n] of Object.entries(adjust(counts))) ledger.count(name, n);
+  return ledger.receiptLines();
+}
+
+test("the control variant inspects as control, binds its own files and dispatches its own config", (t) => {
+  const logs = [];
+  t.mock.method(console, "log", (...parts) => logs.push(parts.join(" ")));
+  const seams = variantSeams(t, {
+    stdout: cleanControlOutput().join("\n"),
+  });
+  const result = seams.run("control");
+  assert.deepEqual(seams.variants, ["control"]);
+  assert.deepEqual(seams.dispatched, [controlConfigPath]);
+  assert.equal(result.verdict, "a0-control-pass");
+  assert.equal(
+    logs.filter((text) => text.includes("verdict=")).join("\n"),
+    "outgoing-preflight verdict=a0-control-pass",
+  );
+  for (const path of [...controlPreflightFiles, ...preflightSharedFiles])
+    assert.ok(seams.digested.includes(path), `${path} was not digest-checked`);
+  // The main spec and config are not what the control run runs.
+  assert.ok(!seams.digested.includes(preflightFiles[0]));
+  assert.ok(!seams.digested.includes(preflightFiles[1]));
+});
+
+test("the main variant is the default, binds the main files and dispatches the main config", (t) => {
+  t.mock.method(console, "log", () => {});
+  const seams = variantSeams(t, { stdout: cleanMainOutput().join("\n") });
+  const result = seams.run(undefined);
+  assert.deepEqual(seams.variants, ["main"]);
+  assert.deepEqual(seams.dispatched, [preflightFiles[0]]);
+  assert.equal(result.verdict, "a0-main-pass");
+  for (const path of controlPreflightFiles.slice(0, 2))
+    assert.ok(!seams.digested.includes(path), path);
+});
+
+test("a control receipt set is not a main verdict and a main set is not a control verdict", (t) => {
+  t.mock.method(console, "log", () => {});
+  const controlOnMain = variantSeams(t, {
+    stdout: cleanControlOutput().join("\n"),
+  }).run("main");
+  assert.equal(controlOnMain.verdict, null);
+  const mainOnControl = variantSeams(t, {
+    stdout: cleanMainOutput().join("\n"),
+  }).run("control");
+  assert.equal(mainOnControl.verdict, null);
+});
+
+test("each single-count deviation of the control pattern prints no verdict", (t) => {
+  t.mock.method(console, "log", () => {});
+  for (const { name } of preflightPatterns.control.counts) {
+    const output = cleanControlOutput((counts) => ({ ...counts, [name]: 1 }));
+    const { verdict } = variantSeams(t, { stdout: output.join("\n") }).run(
+      "control",
+    );
+    assert.equal(verdict, null, name);
+  }
+});
+
+test("a stale control spec refuses the control dispatch before any dispatch", (t) => {
+  const seams = variantSeams(t, {
+    bytes: (revision, path) => Buffer.from(`reviewed ${path}`),
+  });
+  const input = { sandboxPath: tempSandbox(t), project, variant: "control" };
+  const snapshot = seams.snapshot;
+  const dispatched = [];
+  for (const stale of controlPreflightFiles)
+    assert.throws(
+      () =>
+        preflightDispatch(input, {
+          inspect: () => ({
+            snapshot,
+            browser: snapshot.containers[0].id,
+            access: projectedAccess(),
+          }),
+          readPreparation: () => snapshot,
+          revisionFileBytes: (revision, path) =>
+            Buffer.from(`reviewed ${path}`),
+          containerFileDigest: (browserId, path) =>
+            path === stale
+              ? digest("9")
+              : sha256(Buffer.from(`reviewed ${path}`)),
+          dispatch: () => dispatched.push(stale),
+        }),
+      (error) => error.reason === "files",
+      stale,
+    );
+  assert.equal(dispatched.length, 0);
+});
+
+test("an unknown variant is refused before any inspection", (t) => {
+  const seams = variantSeams(t);
+  assert.throws(() => seams.run("other"));
+  assert.deepEqual(seams.variants, []);
+  assert.deepEqual(seams.dispatched, []);
+});
+
+test("the launcher entry point refuses any argument form but the two exact ones", () => {
+  const launcher = join(
+    repoRoot,
+    "tests/support/run-outgoing-moover-preflight.mjs",
+  );
+  for (const extra of [
+    ["--variant"],
+    ["--variant", "main"],
+    ["--variant", "control", "extra"],
+    ["control"],
+  ]) {
+    let output = "";
+    try {
+      output = execFileSync(
+        "node",
+        [launcher, "/nonexistent", project, ...extra],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+      );
+    } catch (error) {
+      output = String(error.stdout);
+    }
+    assert.match(output, /dispatch=refused reason=review/, extra.join(" "));
+  }
+});
+
+test("every file the control run binds exists and is not inspector-bound", () => {
+  for (const path of controlPreflightFiles) {
+    assert.ok(existsSync(join(repoRoot, path)), path);
+    assert.ok(coveredRuntimePaths.has(path), path);
+  }
+  for (const path of controlPreflightFiles.filter(
+    (file) => !file.includes("run-outgoing-moover-preflight"),
+  ))
+    assert.ok(!inspectorCoveredPaths.includes(path), path);
+  assert.equal(
+    new Set(controlPreflightFiles).size,
+    controlPreflightFiles.length,
+  );
+  // The launcher is the one file both variants bind.
+  assert.deepEqual(
+    controlPreflightFiles.filter((file) => preflightFiles.includes(file)),
+    ["tests/support/run-outgoing-moover-preflight.mjs"],
+  );
+});
+
+test("the control spec's whole import closure is bound by the launcher or the inspector", () => {
+  const seen = new Set();
+  const queue = [controlSpecPath, controlConfigPath];
+  while (queue.length) {
+    const path = queue.pop();
+    if (seen.has(path)) continue;
+    seen.add(path);
+    assert.ok(coveredRuntimePaths.has(path), `unbound runtime file ${path}`);
+    if (path.endsWith(".mjs"))
+      for (const next of relativeImports(path, read(path))) queue.push(next);
+  }
+});
+
+test("the control config dispatches exactly the control spec with the bounded timeout", () => {
+  const config = read(controlConfigPath);
+  assert.match(config, /testMatch: "outgoing-moover-control\.spec\.mjs"/);
+  assert.match(config, /timeout: preflightTestTimeoutMs/);
+  assert.match(config, /workers: 1/);
+  assert.match(config, /retries: 0/);
+  // Neither config can match the other's spec.
+  assert.ok(
+    !"outgoing-moover-preflight.spec.mjs".includes("outgoing-moover-control"),
+  );
+});
+
+const controlSpecSource = read(controlSpecPath);
+const controlSpecFile = ts.createSourceFile(
+  "outgoing-moover-control.spec.mjs",
+  controlSpecSource,
+  ts.ScriptTarget.Latest,
+  true,
+);
+
+test("every await in a control stage body follows a static step token", () => {
+  const bodies = stageBodies(controlSpecFile);
+  assert.equal(bodies.length, preflightPatterns.control.stages.length);
+  for (const body of bodies)
+    assert.deepEqual(unsteppedAwaits(body, controlSpecFile), []);
+});
+
+test("the control spec runs the control stages in the order of the pass pattern", () => {
+  const stages = [];
+  walk(controlSpecFile, (node) => {
+    if (isRunStageCall(node) && ts.isStringLiteral(node.arguments[1]))
+      stages.push(node.arguments[1].text);
+  });
+  assert.deepEqual(stages, preflightPatterns.control.stages);
+  assert.match(
+    controlSpecSource,
+    /createPreflightLedger\(\{ variant: "control" \}\)/,
+  );
+});
+
+test("the control spec spells no selector, presses nothing itself and reads no body", () => {
+  for (const word of [
+    "locator(",
+    "getByRole",
+    "getByText",
+    "spaces-sign-in-again",
+    "moveSubmit",
+    ".click(",
+    ".text()",
+    ".json()",
+    "headerValue",
+    "postData",
+    "page.route",
+  ])
+    assert.ok(!controlSpecSource.includes(word), `control spec spells ${word}`);
+  assert.ok(!/\bpage\.(?:fill|click|goto)\b/.test(controlSpecSource));
+});
+
+test("the control spec's wrong origin is the gate's, and no production origin is a runtime origin", () => {
+  assert.match(controlSpecSource, /controlWrongOrigin,\n\s+forkOrigin,/);
+  const origins = [
+    ...controlSpecSource.matchAll(/"(https:\/\/[a-z.-]+)"/g),
+  ].map((match) => match[1]);
+  assert.ok(origins.includes("https://cloudflare-dns.com"));
+  assert.ok(origins.includes("https://plc.directory"));
+  for (const origin of origins)
+    assert.ok(!Object.values(expectedRoutes).includes(origin), origin);
 });
