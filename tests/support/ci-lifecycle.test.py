@@ -675,6 +675,47 @@ test('fresh batch', async () => {
         self.assertNotIn("secret-token", result.stdout)
         self.assertNotIn("123456", result.stdout)
 
+    def summarize(self, files, report):
+        """Run a copy of the summary script over a throwaway tests/ and src/ tree."""
+        source = Path(__file__).resolve().parents[2]
+        shutil.copy(source / "scripts/ci-summary.py", self.root / "scripts/ci-summary.py")
+        for name, content in files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        return subprocess.run(["python3", str(self.root / "scripts/ci-summary.py")], input=report,
+                              capture_output=True, text=True, check=True).stdout
+
+    def test_summary_names_typescript_declared_failure(self):
+        out = self.summarize({"tests/fixtures/typed.ts": 'test("typed failure title", () => {});\n'},
+                             "✖ typed failure title (3ms)\n✔ typed failure title (3ms)\n")
+        self.assertEqual(out, "test=typed failure title status=failed\ntest=typed failure title status=passed\n")
+
+    def test_summary_names_failed_test_file_by_path(self):
+        out = self.summarize({"src/broken/load.test.mjs": "import './missing.mjs';\n"},
+                             "✖ src/broken/load.test.mjs (4ms)\n")
+        self.assertEqual(out, "test=src/broken/load.test.mjs status=failed\n")
+
+    def test_summary_names_template_title_failure_by_location_file(self):
+        out = self.summarize({"tests/contracts/dynamic.test.mjs": "test(`case ${1}`, () => {});\n"},
+                             "✖ failing tests:\n\ntest at tests/contracts/dynamic.test.mjs:47:1\n"
+                             "✖ case 1 (2ms)\n  Error: token=sk-live-123456\n")
+        self.assertEqual(out, "test=tests/contracts/dynamic.test.mjs status=failed\n")
+
+    def test_summary_never_echoes_unrecognised_failure_text(self):
+        out = self.summarize({"tests/a.test.mjs": "test('known', () => {});\n"},
+                             "✖ password=hunter2 access_token=sk-live-123456 (1ms)\n"
+                             "test at ../../etc/passwd:1:1\n✖ token=sk-live-9 (1ms)\n"
+                             "test at tests/missing.test.mjs:1:1\n✖ other=secret (1ms)\n")
+        self.assertEqual(out, "status=failed identity=unlisted\n" * 3)
+        for secret in ["hunter2", "sk-live", "passwd", "missing"]:
+            self.assertNotIn(secret, out)
+
+    def test_summary_keeps_mjs_titles_and_passing_output(self):
+        out = self.summarize({"tests/a.test.mjs": "test('known title', () => {});\n"},
+                             "✔ known title (1ms)\n✔ undeclared passing test (1ms)\n✖ known title (1ms)\n")
+        self.assertEqual(out, "test=known title status=passed\ntest=known title status=failed\n")
+
     def test_restart_commands_use_explicit_readiness(self):
         source = Path(__file__).resolve().parents[2]
         text = (source / "tests/support/run-resilience-profile.sh").read_text()
