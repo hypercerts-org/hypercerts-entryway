@@ -17,6 +17,20 @@ import { hermeticDockerEnv } from "./helpers/hermetic-docker-env.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
+const pdsRelease = JSON.parse(
+  readFileSync(join(root, "tests/atmosphere/pds-release.json"), "utf8"),
+);
+const pdsReleaseImage = pdsRelease.image;
+const pdsStage = JSON.parse(
+  readFileSync(join(root, "tests/support/pds-stage/stage.json"), "utf8"),
+);
+// What the launcher expects the staged image's build labels to say.
+const stageLabels = {
+  "base-image": pdsRelease.image,
+  "atproto-revision": pdsStage.atprotoRevision,
+  "port-tree": pdsStage.port.tree,
+  "patch-sha256": pdsStage.patch.sha256,
+};
 
 function run(mode, command = "incoming-before-signed-submit") {
   const dir = mkdtempSync(join(tmpdir(), "incoming-isolation-"));
@@ -263,14 +277,24 @@ function lifecycle(command, mode) {
     });
   script(
     "git",
-    `if [[ "$1" == clone ]]; then mkdir -p "\${@: -1}/.git"; exit 0; fi
+    `if [[ "$1" == clone ]]; then
+  mkdir -p "\${@: -1}/.git" "\${@: -1}/compose"
+  # The launcher's layer-2 drift check reads the pinned checkout's compose/pds.yaml.
+  case "$MODE" in
+    pds-compose-missing) ;;
+    pds-compose-mismatch) printf 'services:\\n  pds:\\n    image: ghcr.io/bluesky-social/pds:0.0.0@sha256:%064d\\n' 0 > "\${@: -1}/compose/pds.yaml" ;;
+    *) printf 'services:\\n  pds:\\n    image: ${pdsReleaseImage}\\n' > "\${@: -1}/compose/pds.yaml" ;;
+  esac
+  exit 0
+fi
 if [[ "$*" == *'checkout --quiet --detach'* ]]; then exit 0; fi
 if [[ "$*" == *'rev-parse HEAD'* ]]; then echo 79ece7b6a381195cc9d9db51befae1d98f497531; exit 0; fi
 exec "${realGit}" "$@"`,
   );
   script(
     "python3",
-    `if [[ "$1" == */tests/atmosphere/install.py ]]; then exit 0; fi
+    `# stage_image.py inspects real image tarballs; these tests only need its pass/fail gate.
+if [[ "$1" == */tests/atmosphere/install.py || "$1" == */tests/atmosphere/stage_image.py ]]; then exit 0; fi
 exec "${realPython}" "$@"`,
   );
   script(
@@ -307,8 +331,16 @@ case "$*" in
    barrier=$(printf '%s\\n' "$@" | grep '^.*/.incoming-barrier.*:/run/incoming-' | cut -d: -f1)
    if [[ "$MODE" == restart-owner-fail ]]; then rm "$SANDBOX_CHECKOUT/compose.yaml"; ln -s compose.real "$SANDBOX_CHECKOUT/compose.yaml"; fi
    touch "$barrier/ready"; for i in {1..100}; do [[ -f "$barrier/release" ]] && exit 0; sleep .1; done; exit 1;;
+ *' create '*) echo pds-container;;
+ *' cp '*) printf '{"dependencies":{"@atproto/pds":"${pdsRelease.atprotoPdsVersion}"}}' > "\${@: -1}";;
+ ${Object.entries(stageLabels)
+   .map(
+     ([label, value]) =>
+       `*'io.entryway.pds-stage.${label}'*) echo '${value}';;`,
+   )
+   .join("\n ")}
  *'image inspect'*) echo pds-image;;
- *'inspect'*'pds1-1'*) echo pds-image;;
+ *'inspect'*'-1 --format {{.Image}}'*) echo pds-image;;
  *'inspect'*'State.Health.Status'*) echo healthy;;
  *'inspect'*'State.StartedAt'*) if [[ -f "$MOCK_DIR/restarted" ]]; then echo 'image after'; else echo 'image before'; fi;;
  *'run --rm -i --entrypoint sh'*|*'exec -i '*' sh -c '*) (cd "$(dirname "$INCOMING_SOURCE_FILES")/source" && xargs -d '\\n' sha256sum);;
@@ -371,6 +403,19 @@ test("owned launchers reject owner and Compose failures before lifecycle actions
         /(?:sandbox up|compose .* (?:up|restart|down))[^\n]*postgresql:\/\/foreign/,
       );
     }
+  }
+});
+
+test("a missing or mismatched AiaB compose/pds.yaml fails preparation closed", () => {
+  for (const mode of ["pds-compose-missing", "pds-compose-mismatch"]) {
+    const { result, calls } = lifecycle("incoming-before-signed-submit", mode);
+    assert.notEqual(result.status, 0, mode);
+    assert.notEqual(
+      result.status,
+      75,
+      `${mode}: ownership must not be reached`,
+    );
+    assert.doesNotMatch(calls, /sandbox (?:create|up)|compose /, mode);
   }
 });
 
