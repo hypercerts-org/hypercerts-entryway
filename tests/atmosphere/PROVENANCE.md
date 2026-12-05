@@ -42,6 +42,6 @@ unit/lifecycle checks run natively on Node 24, without AiaB. Only live integrati
 and E2E needing PDS, Entryway or other services uses managed AiaB environments.
 Entryway owns the lifecycle manifest, child registration, context checks and
 container-run failure fixtures. Local Docker remains rootless; hosted CI selects
-the standard daemon explicitly. No upstream tests or PDS behavior are modified.
+the standard daemon explicitly. No upstream tests are modified; PDS behavior changes only in the staged test profile described above.
 See [local CI commands](../../docs/testing.md#development-automated-ci-checks)
 for reproduction, cleanup semantics and evidence limits.

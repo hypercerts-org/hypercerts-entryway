@@ -452,7 +452,12 @@ test("a drifted PDS image version or running image fails preparation or start cl
     assert.match(calls, started, mode);
     assert.match(result.stderr + result.stdout, refusal, mode);
     // Nothing after the drift check (test image builds, access, journeys) may run.
-    assert.doesNotMatch(calls, /compose .* build|access --json/, mode);
+    // Preparation already built the staged image (`compose build pds1`), which is not one of them.
+    assert.doesNotMatch(
+      calls,
+      /compose .* build (?!pds1 )|access --json/,
+      mode,
+    );
     if (mode === "image-version-drift")
       assert.doesNotMatch(calls, /sandbox up/, mode);
   }

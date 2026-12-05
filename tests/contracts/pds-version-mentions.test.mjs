@@ -64,18 +64,6 @@ const allowed = [
   },
   {
     file: "docs/testing.md",
-    version: "0.5.64",
-    line: "staged `incoming-late-cutover` profile",
-    reason:
-      "provenance of the staged late-cutover build, which is not the recorded image",
-  },
-  {
-    file: "tests/atmosphere/stacks/late-cutover-pds.yaml",
-    version: "0.5.64",
-    reason: "provenance of the staged late-cutover build",
-  },
-  {
-    file: "docs/testing.md",
     version: "0.6.2",
     line: "From 0.6.2 on",
     reason: "bump checklist: a future release to inspect, not the recorded one",
@@ -131,12 +119,6 @@ const allowed = [
     version: "0.5.36",
     reason:
       "pending note describing behaviour compared with stock 0.5.36 when written; not re-observed on the recorded release",
-  },
-  {
-    file: "tests/atmosphere/PROVENANCE.md",
-    version: "0.5.64",
-    reason:
-      "provenance of the staged late-cutover build, which is not the recorded image",
   },
 ];
 
