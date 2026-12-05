@@ -898,7 +898,8 @@ facts a leg needs (status, DPoP proof present, rejection error, grant type and
 never later. A few fixed foreign requests that the fork page hard-codes (the footer images,
 the handle typeahead and the fork's placeholder directory host) are tolerated
 only while they get no response, because the sandbox browser has no route out;
-any other foreign request, any non-GET XRPC, any issuer write outside the allowlist
+any other foreign request, any other non-GET XRPC (the Spaces probes below are
+judged only by their admission rules), any issuer write outside the allowlist
 and any PLC request other than the fixture's DID-document read fails closed.
 
 The managed 0.6.0 platform does not auto-advance the fork's sign-in, so the
