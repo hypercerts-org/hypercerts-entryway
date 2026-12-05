@@ -1582,6 +1582,8 @@ for (const [name, reply] of [
   ["a body with no key", { status: 200, body: {} }],
   ["a null key", { status: 200, body: { kemKey: null } }],
   ["a malformed key", { status: 200, body: { kemKey: "not-a-key" } }],
+  // Matches the did:key shape but does not parse as a supported key.
+  ["an unparseable did:key", { status: 200, body: { kemKey: "did:key:z1" } }],
 ]) {
   test(`${name} from reserveKemKey fails closed with no move and no account`, async (t) => {
     const s = await published(t);

@@ -17,6 +17,7 @@ import { HttpError } from "../../http/http-error.mjs";
 import { registryPlcEndpoint } from "../../plc/policy.js";
 import { readCustodyObservation } from "../../plc/observations.js";
 import {
+  isReservedKemKey,
   readXrpcResponse,
   reportsNoKemReservation,
   reserveKemKeyMethod,
@@ -378,10 +379,7 @@ export async function createAccountMigration({
             const reply = await pdsXrpc(target, reserveKemKeyMethod, { did });
             // Only a definite not-implemented answer (below) means "no key";
             // a success reply must carry a real did:key.
-            if (
-              typeof reply?.kemKey !== "string" ||
-              !/^did:key:z[1-9A-HJ-NP-Za-km-z]+$/.test(reply.kemKey)
-            )
+            if (!isReservedKemKey(reply?.kemKey))
               throw error(
                 "SchemaConflict",
                 "The reserved KEM key requires operator inspection",
