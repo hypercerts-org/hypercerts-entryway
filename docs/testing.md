@@ -39,6 +39,8 @@ Every sandbox bootstraps and enrolls a registry before any journey.
 `./tests/local.sh up` ends with `registry-enroll`: it stages, checks, attests and
 associates both sandbox PDSs through `scripts/pds-registry.mjs`, activates the
 registry and enables both hosts before returning. Start no journey before it.
+`up` also records the PLC container's resolved image (AiaB runs it unpinned) as a
+`sandbox-plc-image` receipt line and `sandbox-plc-image.txt` under the artifacts directory.
 Every live CI job (`integration`, `registry`, `incoming`, `database (<domain>)` and
 `profiles (<profile>)`) and every local run uses it; there is no selector. The
 lifecycle test (`npm run test:ci-lifecycle`) pins the order: `prepare` before `up`,

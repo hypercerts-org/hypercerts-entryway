@@ -322,6 +322,8 @@ case "$*" in
    touch "$barrier/ready"; for i in {1..100}; do [[ -f "$barrier/release" ]] && exit 0; sleep .1; done; exit 1;;
  *' create '*) echo pds-container;;
  *' cp '*) printf '{"dependencies":{"@atproto/pds":"${pdsRelease.atprotoPdsVersion}"}}' > "\${@: -1}";;
+ *'inspect'*'-plc-1 --format {{.Image}}'*) echo sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef;;
+ *'image inspect'*'.RepoDigests'*) echo plc@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210;;
  *'image inspect'*) echo pds-image;;
  *'inspect'*'-1 --format {{.Image}}'*) echo pds-image;;
  *'inspect'*'State.Health.Status'*) echo healthy;;
