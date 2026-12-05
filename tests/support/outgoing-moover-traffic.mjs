@@ -1,0 +1,354 @@
+import assert from "node:assert/strict";
+import { forkOrigin } from "./outgoing-moover-gate.mjs";
+import { forkSurface } from "./outgoing-moover-fork-surface.mjs";
+
+// The A0' traffic recorder, core. It classifies every request the preflight
+// browser page issues exactly once, from the fork surface and the runtime
+// origins, and captures on arrival every fact a leg needs. It judges nothing:
+// the legs (and the per-load Spaces admission) read the plain records it
+// returns. A request outside the surface is recorded under a failing kind,
+// never admitted here.
+//
+// The browser keeps a response body only while the document that received it
+// is alive, and Playwright asks the browser for the body only when it is
+// read. Every body is therefore read inside `captureArrival`, started
+// synchronously from the response handler, and never again. Only enumerated
+// facts are kept; no body, URL query or header value is retained.
+//
+// `runtime` names the sandbox origins and the fixture:
+//   issuer   Entryway's origin
+//   managed  the fixture's managed PDS origin, taken from its DID document
+//            (managedSourceForDid), never a constant
+//   target   the move target (stock pds3) origin
+//   plc      the sandbox PLC directory origin
+//   did      the fixture DID
+// The fork origin is the gate's `forkOrigin`.
+
+export const requestKinds = Object.freeze([
+  // Third-party and non-sandbox origins. Tolerated only when exactly listed
+  // and only while response-less; the legs judge that.
+  "foreign-tolerated",
+  "foreign-unlisted",
+  // The sandbox PLC directory.
+  "plc-document-read",
+  "plc-other",
+  // The Space requests of surface.spaces, by origin role, method and path.
+  // Query, body, credentials, count and order are judged by the admission
+  // legs from the facts below.
+  "space-managed-post",
+  "space-managed-read",
+  "space-target-post",
+  // Other XRPC.
+  "xrpc-read",
+  "xrpc-unlisted",
+  "move-write-candidate",
+  // Non-XRPC writes.
+  "issuer-write",
+  "write-unexpected",
+  // Non-XRPC reads on sandbox origins.
+  "metadata-read",
+  "read",
+]);
+
+const readMethods = ["GET", "HEAD", "OPTIONS"];
+const rejectionStatuses = [400, 401, 403];
+const xrpcPrefix = "/xrpc/";
+
+const { managedPost, managedRead } = forkSurface.spaces.perLoadWithSession;
+const { targetPost } = forkSurface.spaces.perLoadPerDestinationUrl;
+
+function originRoles(runtime) {
+  const roles = new Map([
+    [forkOrigin, "fork"],
+    [runtime.issuer, "issuer"],
+    [runtime.managed, "managed"],
+    [runtime.target, "target"],
+    [runtime.plc, "plc"],
+  ]);
+  // Two roles on one origin would make every role-based rule ambiguous.
+  assert.equal(roles.size, 5, "the runtime origins are five distinct origins");
+  return roles;
+}
+
+function assertRuntime(runtime) {
+  assert.match(runtime.did, /^did:plc:[a-z2-7]{24}$/);
+  for (const role of ["issuer", "managed", "target", "plc"])
+    assert.equal(
+      new URL(runtime[role]).origin,
+      runtime[role],
+      `runtime.${role} is a bare origin`,
+    );
+}
+
+function toleratedForeign({ method, origin, pathname }) {
+  const listed = forkSurface.toleratedForeign.some(
+    (entry) =>
+      entry.method === method &&
+      entry.origin === origin &&
+      entry.pathname === pathname,
+  );
+  const { directory } = forkSurface;
+  const directoryRead =
+    origin === directory.origin &&
+    method === directory.method &&
+    pathname.startsWith(xrpcPrefix) &&
+    directory.methods.includes(pathname.slice(xrpcPrefix.length));
+  return listed || directoryRead;
+}
+
+const sameShape = (entry, role, method, pathname) =>
+  entry.origin === role &&
+  entry.method === method &&
+  entry.pathname === pathname;
+
+// Pure classification of one request. Returns `{ role, kind }` where `role` is
+// an origin role or "foreign". `url` is the absolute request URL.
+export function classifyRequest({ method, url }, runtime) {
+  const { origin, pathname } = new URL(url);
+  const role = originRoles(runtime).get(origin);
+  if (role === undefined)
+    return {
+      role: "foreign",
+      kind: toleratedForeign({ method, origin, pathname })
+        ? "foreign-tolerated"
+        : "foreign-unlisted",
+    };
+  if (role === "plc") {
+    const documentRead =
+      method === forkSurface.plcDocumentPath.method &&
+      pathname === forkSurface.plcDocumentPath.pathOf(runtime.did);
+    return { role, kind: documentRead ? "plc-document-read" : "plc-other" };
+  }
+  if (sameShape(managedPost, role, method, pathname))
+    return { role, kind: "space-managed-post" };
+  if (sameShape(managedRead, role, method, pathname))
+    return { role, kind: "space-managed-read" };
+  if (sameShape(targetPost, role, method, pathname))
+    return { role, kind: "space-target-post" };
+  if (!readMethods.includes(method)) {
+    if (pathname.startsWith(xrpcPrefix))
+      return { role, kind: "move-write-candidate" };
+    const issuerWrite =
+      role === "issuer" &&
+      forkSurface.issuerWrites.some(
+        (entry) => entry.method === method && entry.pathname === pathname,
+      );
+    return { role, kind: issuerWrite ? "issuer-write" : "write-unexpected" };
+  }
+  if (pathname.startsWith(xrpcPrefix)) {
+    const listed = forkSurface.readableXrpc[role]?.some(
+      (entry) => entry.method === pathname.slice(xrpcPrefix.length),
+    );
+    return { role, kind: listed ? "xrpc-read" : "xrpc-unlisted" };
+  }
+  const metadata = forkSurface.metadataReads.some((entry) =>
+    sameShape(entry, role, method, pathname),
+  );
+  return { role, kind: metadata ? "metadata-read" : "read" };
+}
+
+// Starts a read now and never rejects. A read that fails, or cannot even
+// start, is `{ ok: false }`, which is not the same as an absent header
+// (`{ ok: true, value: null }`).
+function begin(start) {
+  const failed = { ok: false, value: null };
+  try {
+    return Promise.resolve(start()).then(
+      (value) => ({ ok: true, value: value ?? null }),
+      () => failed,
+    );
+  } catch {
+    return Promise.resolve(failed);
+  }
+}
+
+const present = (read) => (read.ok ? Boolean(read.value) : null);
+
+function parsed(read) {
+  if (!read.ok || typeof read.value !== "string") return null;
+  try {
+    return JSON.parse(read.value);
+  } catch {
+    // A readable body that is not JSON names nothing.
+    return null;
+  }
+}
+
+function deepFreeze(value) {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) deepFreeze(child);
+  }
+  return value;
+}
+
+// BEGIN arrival: the only place a response body or a header is read.
+// Started synchronously from the response handler, before any navigation can
+// unload the document that received the response. Resolves to the facts of
+// the response and never rejects; a read that does not finish within the
+// budget leaves its facts unread, which fails the leg that needs them.
+function captureArrival(response, record, budgetMs) {
+  const request = response.request();
+  const status = response.status();
+  const rejected = rejectionStatuses.includes(status);
+  const tokenGrant =
+    record.kind === "issuer-write" &&
+    record.pathname === "/oauth/token" &&
+    status === 200;
+  const sessionRead =
+    record.kind === "xrpc-read" &&
+    record.role === "managed" &&
+    record.pathname === `${xrpcPrefix}com.atproto.server.getSession` &&
+    status === 200;
+  const reads = {
+    proof: begin(() => request.headerValue("dpop")),
+    authorization: begin(() => request.headerValue("authorization")),
+    nonce: rejected ? begin(() => response.headerValue("dpop-nonce")) : null,
+    challenge: rejected
+      ? begin(() => response.headerValue("www-authenticate"))
+      : null,
+    body:
+      rejected || tokenGrant || sessionRead
+        ? begin(() => response.text())
+        : null,
+  };
+  const unreadFacts = {
+    status,
+    proof: null,
+    authorization: null,
+    ...(rejected && {
+      rejection: {
+        status,
+        nonce: false,
+        wwwAuthenticate: null,
+        error: undefined,
+        bodyRead: false,
+      },
+    }),
+    ...(tokenGrant && { tokenSub: null }),
+    ...(sessionRead && { session: null }),
+  };
+  const names = Object.keys(reads);
+  const classified = Promise.all(names.map((name) => reads[name])).then(
+    (values) => {
+      const read = Object.fromEntries(
+        names.map((name, index) => [name, values[index]]),
+      );
+      const body = parsed(read.body ?? { ok: false });
+      const facts = {
+        status,
+        proof: present(read.proof),
+        authorization: present(read.authorization),
+      };
+      if (rejected)
+        facts.rejection = {
+          status,
+          nonce: Boolean(read.nonce.value),
+          wwwAuthenticate: read.challenge.value ?? null,
+          error: typeof body?.error === "string" ? body.error : undefined,
+          bodyRead: read.body.ok && typeof read.body.value === "string",
+        };
+      if (tokenGrant)
+        facts.tokenSub = typeof body?.sub === "string" ? body.sub : null;
+      if (sessionRead)
+        facts.session =
+          typeof body?.did === "string" && typeof body?.handle === "string"
+            ? { did: body.did, handle: body.handle }
+            : null;
+      return facts;
+    },
+  );
+  let timer;
+  const budget = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(unreadFacts), budgetMs);
+  });
+  return Promise.race([classified, budget]).finally(() => clearTimeout(timer));
+}
+// END arrival
+
+// Records every request of `page` from now on. `snapshot()` waits for every
+// arrival capture and returns plain, frozen data in issue order:
+//   seq            order of the request event among all events
+//   answeredSeq    order of the response event, or null when response-less
+//   method, origin, pathname
+//   role, kind     from classifyRequest
+//   navigation     a main-frame navigation request (a document load)
+//   grantType      the token request's grant_type (issuer token endpoint)
+//   bodyMatches    Space posts: the body equals the surface body exactly
+//   queryMatches   Space read: the whole query equals the surface query
+//   facts          null when response-less, otherwise captureArrival's facts
+export function recordTraffic(
+  page,
+  runtime,
+  { rejectionReadBudgetMs = 10_000 } = {},
+) {
+  assertRuntime(runtime);
+  originRoles(runtime);
+  const records = [];
+  const byRequest = new Map();
+  const arrivals = [];
+  let seq = 0;
+
+  page.on("request", (request) => {
+    const { protocol, origin, pathname, search } = new URL(request.url());
+    if (protocol === "data:" || protocol === "blob:") return;
+    const method = request.method();
+    const { role, kind } = classifyRequest(
+      { method, url: request.url() },
+      runtime,
+    );
+    const record = {
+      seq: seq++,
+      answeredSeq: null,
+      method,
+      origin,
+      pathname,
+      role,
+      kind,
+      navigation:
+        request.isNavigationRequest() && request.frame().parentFrame() === null,
+      facts: null,
+    };
+    if (kind === "issuer-write" && pathname === "/oauth/token")
+      record.grantType =
+        new URLSearchParams(request.postData() ?? "").get("grant_type") ?? null;
+    // Read at request time, like every other fact kept.
+    if (kind === "space-managed-post" || kind === "space-target-post")
+      record.bodyMatches =
+        request.postData() ===
+        (kind === "space-managed-post" ? managedPost.body : targetPost.body);
+    if (kind === "space-managed-read")
+      record.queryMatches = search === `?${managedRead.query}`;
+    records.push(record);
+    byRequest.set(request, record);
+  });
+
+  page.on("response", (response) => {
+    const { protocol } = new URL(response.url());
+    if (protocol === "data:" || protocol === "blob:") return;
+    const record = byRequest.get(response.request());
+    if (!record) return;
+    record.answeredSeq = seq++;
+    // A foreign answer is a fact on its own: the status is all it keeps.
+    if (record.role === "foreign") {
+      record.facts = { status: response.status() };
+      return;
+    }
+    arrivals.push(
+      captureArrival(response, record, rejectionReadBudgetMs).then((facts) => {
+        record.facts = facts;
+      }),
+    );
+  });
+
+  return {
+    async snapshot() {
+      await Promise.all(arrivals);
+      return Object.freeze(
+        records.map((record) =>
+          deepFreeze({ ...record, facts: structuredClone(record.facts) }),
+        ),
+      );
+    },
+  };
+}
