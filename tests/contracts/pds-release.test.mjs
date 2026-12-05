@@ -35,4 +35,9 @@ test("release record image is a digest-pinned reference", () => {
 test("package.json @atproto/pds matches the release record", () => {
   const pkg = JSON.parse(read("package.json"));
   assert.equal(pkg.dependencies["@atproto/pds"], record.atprotoPdsVersion);
+  const lock = JSON.parse(read("package-lock.json"));
+  assert.equal(
+    lock.packages["node_modules/@atproto/pds"].version,
+    record.atprotoPdsVersion,
+  );
 });

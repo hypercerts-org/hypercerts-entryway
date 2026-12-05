@@ -41,6 +41,7 @@
     "@atproto/common": "0.8.1",
     "@atproto/crypto": "0.5.4",
     "@atproto/identity": "0.5.10",
+    "@atproto/jwk-jose": "0.2.4",
     "@atproto/lex-cbor": "0.1.6",
     "@atproto/oauth-client-node": "0.5.4",
     "@atproto/oauth-provider": "0.22.5",

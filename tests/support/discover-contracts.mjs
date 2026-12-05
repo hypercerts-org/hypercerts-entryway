@@ -36,6 +36,7 @@ const unitContracts = new Set([
   "migration.test.mjs",
   "xrpc-security.test.mjs",
   "pds-release.test.mjs",
+  "dependency-graph.test.mjs",
 ]);
 
 /** One discovery path for local commands and managed JUnit runs. */
