@@ -72,7 +72,7 @@ const emitted = transpileSources(
   resolve(packageRoot),
   resolve(sourceDir),
 );
-const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const byCodeUnit = (a, b) => Number(a > b) - Number(a < b);
 const overlayPaths = stage.overlay.map((entry) => entry.path).sort(byCodeUnit);
 if (
   JSON.stringify([...emitted.keys()].sort(byCodeUnit)) !==
