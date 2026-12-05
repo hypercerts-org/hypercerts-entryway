@@ -45,7 +45,7 @@
     "@atproto/oauth-client-node": "0.5.4",
     "@atproto/oauth-provider": "0.22.5",
     "@atproto/oauth-scopes": "0.5.10",
-    "@atproto/pds": "0.5.36",
+    "@atproto/pds": "0.6.0",
     "@atproto/repo": "0.10.12",
     "@atproto/syntax": "0.7.5",
     "@atproto/xrpc-server": "0.12.7",

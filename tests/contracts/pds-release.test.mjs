@@ -32,11 +32,7 @@ test("release record image is a digest-pinned reference", () => {
   assert.equal(record.imageEnv.PDS_SPACES_MIGRATION_JITTER_WINDOW_MS, "0");
 });
 
-test(
-  "package.json @atproto/pds matches the release record",
-  { todo: "npm bump lands in TECH-994b" },
-  () => {
-    const pkg = JSON.parse(read("package.json"));
-    assert.equal(pkg.dependencies["@atproto/pds"], record.atprotoPdsVersion);
-  },
-);
+test("package.json @atproto/pds matches the release record", () => {
+  const pkg = JSON.parse(read("package.json"));
+  assert.equal(pkg.dependencies["@atproto/pds"], record.atprotoPdsVersion);
+});

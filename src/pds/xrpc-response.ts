@@ -84,7 +84,9 @@ export async function readXrpcResponse(
   throw failure;
 }
 
-/** PDS 0.5.36 validates these invariants before PLC publication. Its PLC client
+/** PDS 0.6.0 validates these invariants before PLC publication
+ * (`submitPlcOperation.ts:20-40, 77-81`; its KEM-key refusals use the separate
+ * `IncorrectKemKey` error and stay unclassified). Its PLC client
  * also returns this exact signature error before the directory transaction.
  * Unknown 4xx/5xx and errors after publication are deliberately not classified. */
 export function rejectedPlcSubmission(
