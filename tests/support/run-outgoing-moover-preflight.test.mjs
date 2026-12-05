@@ -12,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { dirname, join, posix } from "node:path";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 import ts from "typescript6";
 import {
   assertLocalDepartureEnvironment,
@@ -38,6 +38,23 @@ import {
   preflightDispatch,
   readPrivatePreparation,
 } from "./run-outgoing-moover-preflight.mjs";
+
+// The launcher refuses a hosted or foreign environment (it is exercised in
+// the hosted-refusal test below), so every other case here runs in a local
+// one, whether or not this suite itself runs under CI.
+const hostedKeys = ["CI", "GITHUB_ACTIONS", "DOCKER_HOST"];
+const savedEnvironment = new Map();
+before(() => {
+  for (const key of hostedKeys) {
+    savedEnvironment.set(key, process.env[key]);
+    delete process.env[key];
+  }
+});
+after(() => {
+  for (const [key, value] of savedEnvironment)
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+});
 
 const project = "hypercerts-entryway-tech690-departure-abcdefghijkl";
 const repoRoot = new URL("../..", import.meta.url).pathname;
@@ -908,4 +925,25 @@ test("every count the spec can record is a receipt count", () => {
   // spec judges.
   for (const { name } of preflightPatterns.main.counts)
     assert.ok(names.has(name), `no leg records ${name}`);
+});
+
+test("each hosted-environment marker still refuses before any dispatch", (t) => {
+  for (const key of hostedKeys) {
+    const { calls, dispatch } = dispatchSeam();
+    process.env[key] = key === "DOCKER_HOST" ? "tcp://hosted.invalid" : "1";
+    try {
+      assert.throws(
+        () =>
+          preflightDispatch(
+            { sandboxPath: tempSandbox(t), project },
+            { inspect: inspectSeam().inspect, dispatch },
+          ),
+        (error) => error.reason === "environment",
+        key,
+      );
+    } finally {
+      delete process.env[key];
+    }
+    assert.equal(calls.length, 0);
+  }
 });
