@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Secp256k1Keypair } from "@atproto/crypto";
+import * as plc from "@did-plc/lib";
 import {
   assertLocalDepartureEnvironment,
   assertNoCorefileEgress,
@@ -24,6 +25,17 @@ import {
   spendHostDepartureGuard,
   trustedClients,
 } from "./outgoing-moover-gate.mjs";
+import {
+  assertDepartureAudit,
+  assertPausedInventory,
+  assertPlcDocument,
+  assertSuccessor,
+  matchDepartureAttempts,
+  moveSettings,
+  observePartial,
+  sessionObservation,
+} from "./helpers/outgoing-moover.mjs";
+import { consumeRunnerDeparture } from "./run-outgoing-moover.mjs";
 
 const project = "hypercerts-entryway-tech690-departure-abcdefghijkl";
 const networkName = `${project}_atmosinabox`;
@@ -547,4 +559,446 @@ test("Corefile egress check accepts only the pinned stack's inert zone import", 
       ]),
     /host bind/,
   );
+});
+
+test("moveSettings permits only destination host replacement with separate ordered public key roles", async () => {
+  const [offline, hot, generated, stockKey, repoKey, priorRepoKey, other] =
+    await Promise.all(
+      Array.from({ length: 7 }, async () =>
+        (await Secp256k1Keypair.create()).did(),
+      ),
+    );
+  const initial = {
+    cid: "source-head",
+    operation: {
+      rotationKeys: [offline, hot],
+      verificationMethods: { atproto: priorRepoKey },
+    },
+  };
+  const destination = routes.sourceUrl;
+  const handle = "out-short.pds3.atmosbox.test";
+  const recommendation = {
+    verificationMethods: { atproto: repoKey },
+    rotationKeys: [stockKey],
+    services: {
+      atproto_pds: { type: "AtprotoPersonalDataServer", endpoint: destination },
+    },
+    alsoKnownAs: [`at://${handle}`],
+  };
+  const plan = {
+    destination,
+    handle,
+    destinationRotationKey: stockKey,
+    selected: [generated, offline, stockKey],
+  };
+  const expected = moveSettings(initial, recommendation, plan);
+  assert.deepEqual(expected.rotationKeys, plan.selected);
+  for (const selected of [
+    [generated, stockKey, offline],
+    [generated, hot, stockKey],
+    [repoKey, offline, stockKey],
+    [generated, stockKey],
+    [generated, offline, stockKey, hot],
+  ]) {
+    assert.throws(() =>
+      moveSettings(initial, recommendation, { ...plan, selected }),
+    );
+  }
+  assert.throws(() =>
+    moveSettings(initial, recommendation, {
+      ...plan,
+      destination: routes.destinationUrls[0],
+    }),
+  );
+  assert.throws(() =>
+    moveSettings(initial, recommendation, {
+      ...plan,
+      destinationRotationKey: other,
+    }),
+  );
+  assert.throws(() =>
+    moveSettings(initial, recommendation, {
+      ...plan,
+      handle: "another.pds3.atmosbox.test",
+    }),
+  );
+  const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+  const doc = plc.formatDidDoc({ did, ...expected });
+  assertPlcDocument(doc, did, expected);
+  assert.throws(() =>
+    assertPlcDocument(doc, "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb", expected),
+  );
+  assert.throws(() =>
+    assertPlcDocument(
+      plc.formatDidDoc({
+        did,
+        ...expected,
+        verificationMethods: { atproto: hot },
+      }),
+      did,
+      expected,
+    ),
+  );
+  await assert.rejects(
+    assertSuccessor({
+      initial,
+      expected,
+      did,
+      document: doc,
+      operation: {
+        ...expected,
+        type: "plc_operation",
+        prev: "unexpected-head",
+        sig: "forged",
+      },
+      audit: [],
+    }),
+  );
+  await assert.rejects(
+    assertSuccessor({
+      initial,
+      expected,
+      did,
+      document: doc,
+      operation: {
+        ...expected,
+        type: "plc_operation",
+        prev: initial.cid,
+        sig: "forged",
+      },
+      audit: [],
+    }),
+  );
+});
+
+test("paused import requires actual commit, all records and no missing blob or hidden page", () => {
+  const status = {
+    activated: false,
+    repoCommit: "signed-source-car-root",
+    indexedRecords: 2,
+    expectedBlobs: 1,
+    importedBlobs: 1,
+  };
+  const report = {
+    status,
+    missing: { blobs: [] },
+    inventory: { records: [{}, {}], blobs: [{}] },
+    initialCommit: "signed-source-car-root",
+  };
+  assertPausedInventory(report);
+  assert.throws(() =>
+    assertPausedInventory({
+      ...report,
+      missing: { blobs: [], cursor: "other-page" },
+    }),
+  );
+  assert.throws(() =>
+    assertPausedInventory({
+      ...report,
+      missing: { blobs: [{ cid: "missing" }] },
+    }),
+  );
+  for (const delta of [
+    { repoCommit: "empty" },
+    { activated: true },
+    { indexedRecords: 1 },
+    { importedBlobs: 0 },
+    { expectedBlobs: 0, importedBlobs: 0 },
+  ]) {
+    assert.throws(() =>
+      assertPausedInventory({ ...report, status: { ...status, ...delta } }),
+    );
+  }
+});
+
+test("old-source access distinguishes inactive identity, known refusal and unrelated errors", () => {
+  const identity = {
+    did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+    email: "synthetic@example.test",
+  };
+  const response = (status, body) => ({
+    status,
+    content: Buffer.from(JSON.stringify(body)),
+  });
+  assert.deepEqual(
+    sessionObservation(response(400, { error: "InvalidToken" }), identity),
+    { state: "denied" },
+  );
+  assert.deepEqual(
+    sessionObservation(response(200, { ...identity, active: false }), identity),
+    { state: "inactive" },
+  );
+  assert.throws(() =>
+    sessionObservation(
+      response(200, { ...identity, active: false }),
+      identity,
+      true,
+    ),
+  );
+  assert.throws(() =>
+    sessionObservation(response(200, { ...identity, active: true }), identity),
+  );
+  assert.throws(() =>
+    sessionObservation(
+      response(200, { ...identity, did: "other", active: false }),
+      identity,
+    ),
+  );
+  assert.throws(() =>
+    sessionObservation(response(503, { error: "InvalidToken" }), identity),
+  );
+});
+
+test("partial observation is read-only and does not confuse unavailable, diverged or active with success", async (t) => {
+  const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+  const source = routes.destinationUrls[0];
+  const destination = routes.sourceUrl;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    calls.push([url.origin, url.pathname, options.method]);
+    if (url.origin === source) throw new Error("unavailable");
+    assert.equal(url.origin, destination);
+    return Response.json({ did, active: true });
+  });
+  const read = async (suffix) =>
+    suffix
+      ? { prev: "foreign" }
+      : {
+          id: did,
+          service: [
+            {
+              id: "#atproto_pds",
+              type: "AtprotoPersonalDataServer",
+              serviceEndpoint: destination,
+            },
+          ],
+        };
+  assert.deepEqual(
+    await observePartial({
+      read,
+      initial: { cid: "saved" },
+      source,
+      destination,
+      did,
+    }),
+    ["diverged", "destination", "unavailable", "active"],
+  );
+  assert.deepEqual(
+    calls,
+    [source, destination].map((origin) => [
+      origin,
+      "/xrpc/com.atproto.sync.getRepoStatus",
+      "GET",
+    ]),
+  );
+});
+
+test("exact audit excludes added, duplicated and nullified history", () => {
+  const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+  const history = [
+    { cid: "genesis", operation: { prev: null } },
+    { cid: "successor", operation: { prev: "genesis" } },
+  ];
+  const audit = history.map((entry) => ({ ...entry, did, nullified: false }));
+  assertDepartureAudit(audit, did, history);
+  assert.throws(() =>
+    assertDepartureAudit([audit[0], audit[0], audit[1]], did, history),
+  );
+  assert.throws(() =>
+    assertDepartureAudit(
+      [audit[0], { ...audit[1], nullified: true }],
+      did,
+      history,
+    ),
+  );
+  assert.throws(() =>
+    assertDepartureAudit(
+      [audit[0], { ...audit[1], did: "different" }],
+      did,
+      history,
+    ),
+  );
+  assert.throws(() => assertDepartureAudit(audit.slice(1), did, history));
+});
+
+const writeEndpoint = {
+  origin: routes.destinationUrls[0],
+  pathname: "/xrpc/com.atproto.server.deactivateAccount",
+  method: "POST",
+};
+const attempt = (result) => ({ ...writeEndpoint, result });
+const validNonceChallenge = {
+  status: 401,
+  nonce: true,
+  error: "InvalidToken",
+  wwwAuthenticate: 'DPoP error="use_dpop_nonce"',
+};
+const accepted = { ...writeEndpoint, outcome: 200 };
+const refused = { ...writeEndpoint, outcome: "auth-refusal" };
+
+test("one verified DPoP challenge followed by success is one accepted write", () => {
+  const success = attempt({ status: 200 });
+  assert.deepEqual(
+    matchDepartureAttempts([attempt(validNonceChallenge), success], [accepted]),
+    [success],
+  );
+  const bodyChallenge = attempt({
+    status: 400,
+    nonce: true,
+    error: "use_dpop_nonce",
+  });
+  assert.deepEqual(
+    matchDepartureAttempts([bodyChallenge, success], [accepted]),
+    [success],
+  );
+  assert.throws(() =>
+    matchDepartureAttempts(
+      [attempt(validNonceChallenge), { ...success, origin: routes.sourceUrl }],
+      [accepted],
+    ),
+  );
+});
+
+test("a lone or malformed DPoP challenge cannot authorize password fallback", () => {
+  for (const challenge of [
+    validNonceChallenge,
+    { ...validNonceChallenge, nonce: false },
+    { ...validNonceChallenge, wwwAuthenticate: undefined },
+    {
+      ...validNonceChallenge,
+      wwwAuthenticate: 'Bearer error="use_dpop_nonce"',
+    },
+  ]) {
+    assert.throws(() =>
+      matchDepartureAttempts([attempt(challenge)], [refused]),
+    );
+  }
+});
+
+test("a definite terminal deactivation refusal is distinct from the password write", () => {
+  const refusal = attempt({
+    status: 401,
+    nonce: true,
+    error: "InvalidToken",
+    wwwAuthenticate: 'DPoP error="invalid_token"',
+  });
+  assert.deepEqual(matchDepartureAttempts([refusal], [refused]), [refusal]);
+  const success = attempt({ status: 200 });
+  assert.deepEqual(
+    matchDepartureAttempts(
+      [attempt(validNonceChallenge), refusal, success],
+      [refused, accepted],
+    ),
+    [refusal, success],
+  );
+});
+
+test("403 ScopeMissingError permits only the deactivation fallback followed by one success", () => {
+  const scope = attempt({
+    status: 403,
+    nonce: true,
+    error: "ScopeMissingError",
+  });
+  const success = attempt({ status: 200 });
+  assert.deepEqual(
+    matchDepartureAttempts([scope, success], [refused, accepted]),
+    [scope, success],
+  );
+  assert.throws(() =>
+    matchDepartureAttempts(
+      [attempt({ ...scope.result, status: 401 })],
+      [refused],
+    ),
+  );
+  for (const other of [
+    { method: "GET" },
+    { pathname: "/xrpc/com.atproto.server.activateAccount" },
+  ])
+    assert.throws(() =>
+      matchDepartureAttempts(
+        [{ ...scope, ...other }],
+        [{ ...refused, ...other }],
+      ),
+    );
+  assert.throws(() =>
+    sessionObservation(
+      { status: 403, content: Buffer.from('{"error":"ScopeMissingError"}') },
+      {},
+    ),
+  );
+});
+
+test("duplicate success cannot qualify as one accepted write", () => {
+  const success = attempt({ status: 200 });
+  assert.throws(() => matchDepartureAttempts([success, success], [accepted]));
+  assert.throws(() =>
+    matchDepartureAttempts(
+      [attempt(validNonceChallenge), success, success],
+      [accepted],
+    ),
+  );
+});
+
+test("a request missing its response is ambiguous even when another request succeeded", () => {
+  const success = attempt({ status: 200 });
+  for (const attempts of [
+    [attempt(), success],
+    [success, attempt()],
+    [attempt(validNonceChallenge), attempt()],
+    [attempt()],
+  ]) {
+    assert.throws(() => matchDepartureAttempts(attempts, [accepted]));
+    assert.throws(() => matchDepartureAttempts(attempts, [refused]));
+  }
+});
+
+test("selection alone does not authorize the runner", () => {
+  assert.throws(() => consumeRunnerDeparture());
+});
+
+test("the launcher hashes every file the browser runner imports", () => {
+  const testsRoot = new URL("../", import.meta.url);
+  const launcher = readFileSync(
+    new URL("run-outgoing-moover.mjs", import.meta.url),
+    "utf8",
+  );
+  const inventory = new Set(
+    [...launcher.matchAll(/^ {4}"(tests\/[^"]+|package-lock\.json)",$/gm)].map(
+      ([, path]) => path,
+    ),
+  );
+  const closure = new Set();
+  const visit = (relative) => {
+    if (closure.has(relative)) return;
+    closure.add(relative);
+    const source = readFileSync(
+      new URL(relative, new URL("../", testsRoot)),
+      "utf8",
+    );
+    for (const [, specifier] of source.matchAll(
+      /(?:from|import\()\s*"(\.{1,2}\/[^"]+\.mjs)"/g,
+    )) {
+      visit(join(relative, "..", specifier).replaceAll("\\", "/"));
+    }
+  };
+  visit("tests/outgoing-moover.playwright.config.mjs");
+  visit("tests/browser/outgoing-moover-journey.spec.mjs");
+  for (const path of closure) {
+    assert.ok(inventory.has(path), `launcher does not hash ${path}`);
+  }
+  // pds-release.mjs reads the release record; the record is bound too.
+  assert.ok(inventory.has("tests/atmosphere/pds-release.json"));
+  assert.ok(!inventory.has("tests/support/helpers/outgoing-goat.mjs"));
+  assert.ok(inventory.has("tests/support/helpers/outward-sandbox.mjs"));
+});
+
+test("the launcher resolves the recorded image and launcher bytes and keeps managed config separate", () => {
+  const launcher = readFileSync(
+    new URL("run-outgoing-moover.mjs", import.meta.url),
+    "utf8",
+  );
+  assert.match(launcher, /recordedImageId/);
+  assert.match(launcher, /tests\/support\/start-pds\.mjs/);
+  assert.match(launcher, /assert\.equal\(configDigest\("browser"\), config\)/);
+  assert.ok(!/\["pds1", "pds2", "browser"\]/.test(launcher));
 });
