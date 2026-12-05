@@ -1,3 +1,4 @@
+import { parseDidKey } from "@atproto/crypto";
 import { HttpError } from "../http/http-error.mjs";
 import type { PlcSubmissionRejection } from "../database/operation-ownership.port.js";
 
@@ -85,6 +86,21 @@ export async function readXrpcResponse(
 }
 
 export const reserveKemKeyMethod = "com.atproto.server.reserveKemKey";
+
+const didKeyShape = /^did:key:z[1-9A-HJ-NP-Za-km-z]+$/;
+
+/** A `reserveKemKey` 200 reply is accepted only when `kemKey` has the did:key
+ * shape and `parseDidKey` accepts it: the check signing applies later and the
+ * PDS applies to `atproto_kem`. No curve is required. */
+export function isReservedKemKey(value: unknown): value is string {
+  if (typeof value !== "string" || !didKeyShape.test(value)) return false;
+  try {
+    parseDidKey(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** A destination that definitively has no `reserveKemKey` method holds no KEM
  * key to reserve: its move names none. Four answers qualify: HTTP 501, HTTP

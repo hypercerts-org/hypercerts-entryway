@@ -1,6 +1,7 @@
 import { parseDidKey } from "@atproto/crypto";
 import { DomainError } from "../accounts/errors.js";
 import {
+  isReservedKemKey,
   reportsNoKemReservation,
   reserveKemKeyMethod,
 } from "./xrpc-response.js";
@@ -218,11 +219,7 @@ export class ArrivalPdsClient {
       throw upstreamFailure(method, response.status);
     }
     const value = await readPublicJson(response, method);
-    if (
-      !isRecord(value) ||
-      typeof value.kemKey !== "string" ||
-      !/^did:key:z[1-9A-HJ-NP-Za-km-z]+$/.test(value.kemKey)
-    )
+    if (!isRecord(value) || !isReservedKemKey(value.kemKey))
       throw invalidResponse(method);
     return value.kemKey;
   }
@@ -250,7 +247,10 @@ export class ArrivalPdsClient {
   }
 
   /** The destination's reserved `#atproto_kem` key; undefined when its
-   * recommended credentials name none. Any other failure propagates. */
+   * recommended credentials name none. Any other failure propagates. The
+   * reference handler names the key only when the account holds one and a
+   * 0.5.x staged host holds none, so this is deliberately not the
+   * `reserveKemKey` rule: a missing key is "none", not a failure. */
   public async installedKemKey(
     authorization: string,
   ): Promise<string | undefined> {
