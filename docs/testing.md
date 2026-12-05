@@ -79,9 +79,9 @@ and requires no host dependency install:
 | `./tests/local.sh registry-rotation`           | Outbound, inbound and keyring rotation of an associated host. Last step of CI job `registry`; see [registry gates](#registry-gates)                                                                                                       |
 | `./tests/local.sh registry-placement-two-node` | Concurrent placement and a drain race on the two-node PostgreSQL profile; run `fresh-group registry-placement-two-node`. Local acceptance, not a CI gate; see [registry gates](#registry-gates)                                           |
 | `./tests/local.sh incoming-mode-change`        | A real mode change of `pds1` in both directions with a staged migration claimed under the staged mode, across an Entryway restart, on the pinned capability build. Local acceptance, not a CI gate; see [registry gates](#registry-gates) |
-| `./tests/local.sh cross-entry-incoming-first`  | Pending incoming arrival followed by managed console refusal on the other node; run as `fresh-group cross-entry-incoming-first`. One-off evidence, not a CI gate; see below                                                               |
-| `./tests/local.sh cross-entry-managed-first`   | Held managed migration followed by incoming refusal on the other node; run as `fresh-group cross-entry-managed-first`. One-off evidence, not a CI gate; see below                                                                         |
-| `./tests/local.sh transfer-history`            | Fresh stock-PDS managed moves A→B→C (empty and populated) and A→B→A (populated retained-host return), then restart and read back the results; see below.                                                                                  |
+| `./tests/local.sh cross-entry-incoming-first` | Pending incoming arrival followed by managed console refusal on the other node; run as `fresh-group cross-entry-incoming-first`. One-off evidence, not a CI gate; see below                                |
+| `./tests/local.sh cross-entry-managed-first`  | Held managed migration followed by incoming refusal on the other node; run as `fresh-group cross-entry-managed-first`. One-off evidence, not a CI gate; see below                                             |
+| `./tests/local.sh transfer-history`           | Fresh stock-PDS managed moves A→B→C (empty and populated) and A→B→A (populated retained-host return), then restart and read back the results; see below.                                                        |
 | `./tests/local.sh account-lifecycle-two-node`  | Cross-node grant revocation and access-token expiry on PostgreSQL; run `fresh-group account-lifecycle-two-node`. One-off evidence, not a CI gate; see below                                                                               |
 | `./tests/local.sh incoming-goat-journey`       | Second incoming client after up: the public goat CLI, patched to the Entryway incoming contract, migrates a fresh stock source account; see below                                                                                         |
 | `./tests/local.sh incoming-moover-journey`     | Third incoming client after up: a fork of the PDS MOOver web UI carrying the unmerged Entryway mode, driven in Chromium through the sandbox CORS ingress, migrates a fresh stock source account; see below                                |
@@ -752,17 +752,19 @@ sandbox state, generated credentials or private CA material in reports.
 
 ### Bumping the reference PDS
 
-Every sandbox PDS runs the image the pinned AiaB revision ships. A developer
-bumps it when a new AiaB release exists; no scheduled job does this. Checklist:
+Every sandbox PDS runs the image the pinned AiaB revision ships, except the
+staged `incoming-late-cutover` profile, which still builds its own PDS (0.5.64
+with the atproto #5831 port) until TECH-993. A developer bumps it when a new AiaB release exists; no scheduled job does this. Checklist:
 
 1. Set `tests/atmosphere/PIN` to the release commit and update the revision and
    version in `tests/atmosphere/PROVENANCE.md`, this guide and the stub SHA in
    `tests/support/incoming-isolation.test.mjs`.
 2. Update `tests/atmosphere/pds-release.json` from that revision's
    `compose/pds.yaml` image (exact reference and digest), the `@atproto/pds`
-   version in `/app/package.json` of the image and its `ENV` facts. The record
-   is compared with the AiaB checkout during live preparation, not by the native
-   suite.
+   version in `/app/package.json` of the image and its `ENV` facts. Comparing the
+   record with the pinned revision's `compose/pds.yaml` is manual today; TECH-994d
+   (pending) adds it to live preparation. The native test checks the record only
+   against the files committed here.
 3. Set `@atproto/pds` in `package.json` to the recorded version
    (`tests/contracts/pds-release.test.mjs` checks it).
 4. Re-apply the [atproto #5831](https://github.com/bluesky-social/atproto/pull/5831)
