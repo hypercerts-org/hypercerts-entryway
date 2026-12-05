@@ -43,9 +43,11 @@ import {
 // the hosted-refusal test below), so every other case here runs in a local
 // one, whether or not this suite itself runs under CI.
 const hostedKeys = ["CI", "GITHUB_ACTIONS", "DOCKER_HOST"];
+const foreignContextKeys = ["DOCKER_CONTEXT", "ENTRYWAY_DOCKER_CONTEXT"];
+const clearedKeys = [...hostedKeys, ...foreignContextKeys];
 const savedEnvironment = new Map();
 before(() => {
-  for (const key of hostedKeys) {
+  for (const key of clearedKeys) {
     savedEnvironment.set(key, process.env[key]);
     delete process.env[key];
   }
@@ -928,9 +930,14 @@ test("every count the spec can record is a receipt count", () => {
 });
 
 test("each hosted-environment marker still refuses before any dispatch", (t) => {
-  for (const key of hostedKeys) {
+  for (const key of clearedKeys) {
     const { calls, dispatch } = dispatchSeam();
-    process.env[key] = key === "DOCKER_HOST" ? "tcp://hosted.invalid" : "1";
+    process.env[key] =
+      key === "DOCKER_HOST"
+        ? "tcp://hosted.invalid"
+        : foreignContextKeys.includes(key)
+          ? "default"
+          : "1";
     try {
       assert.throws(
         () =>
