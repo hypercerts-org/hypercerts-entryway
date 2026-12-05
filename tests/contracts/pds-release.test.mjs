@@ -7,10 +7,9 @@ const read = (path) =>
 const record = JSON.parse(read("tests/atmosphere/pds-release.json"));
 const pin = read("tests/atmosphere/PIN").trim();
 
-// The record is validated against data committed here. The repository is
-// self-contained, so comparing the record with the pinned revision's
-// compose/pds.yaml is manual today; TECH-994d (pending) adds it to live
-// preparation (see docs/testing.md).
+// The record is validated here against data committed in this repository. Live
+// preparation compares it with the pinned revision's compose/pds.yaml and the
+// image (tests/atmosphere/pds-release.mjs; see docs/testing.md).
 test("release record names the pinned AiaB revision", () => {
   assert.match(pin, /^[0-9a-f]{40}$/);
   assert.equal(record.aiabRevision, pin);

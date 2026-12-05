@@ -94,6 +94,46 @@ require_state() {
   test -f state/manifest.json && test -f compose.yaml || { echo 'Run ./tests/local.sh prepare first' >&2; exit 2; }
   guard_project
 }
+# Reference PDS drift checks (layers 2 and 3); the pure rules live in
+# tests/atmosphere/pds-release.mjs. Late cutover replaces pds1 with the staged build.
+pds_release_record="$root/tests/atmosphere/pds-release.json"
+pds_release() { node "$root/tests/atmosphere/pds-release.mjs" "$1" "$pds_release_record" "${@:2}"; }
+pds_release_hosts() {
+  local hosts=(pds1 pds2 pds3)
+  [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 ]] && hosts=(pds2 pds3)
+  [[ "${ENTRYWAY_TRANSFER_HISTORY:-0}" == 1 ]] && hosts+=(pds-history-c)
+  printf '%s\n' "${hosts[@]}"
+}
+# The image the sandbox pulls anyway must carry the recorded @atproto/pds.
+verify_pds_release_image() {
+  local image scratch container copied result
+  image=$(node -p 'require(process.argv[1]).image' "$pds_release_record") || return 1
+  docker --context "$DOCKER_CONTEXT" image inspect "$image" > /dev/null 2>&1 || docker --context "$DOCKER_CONTEXT" pull --quiet "$image" > /dev/null || return 1
+  scratch=$(mktemp -d) || return 1
+  container=$(docker --context "$DOCKER_CONTEXT" create "$image" true) || { rm -rf "$scratch"; return 1; }
+  docker --context "$DOCKER_CONTEXT" cp "$container:/app/package.json" "$scratch/package.json" > /dev/null; copied=$?
+  docker --context "$DOCKER_CONTEXT" rm "$container" > /dev/null
+  result=1
+  [[ $copied == 0 ]] && { pds_release image-version "$scratch/package.json" && result=0; }
+  rm -rf "$scratch"
+  return $result
+}
+# Every PDS container resolves to the recorded image and reports one library version.
+verify_pds_release_running() {
+  local image image_id host scratch result=0 pairs=()
+  image=$(node -p 'require(process.argv[1]).image' "$pds_release_record") || return 1
+  image_id=$(docker --context "$DOCKER_CONTEXT" image inspect "$image" --format '{{.Id}}') || return 1
+  scratch=$(mktemp -d) || return 1
+  while IFS= read -r host; do
+    pds_release container "$host" "$(docker --context "$DOCKER_CONTEXT" inspect "${project}-${host}-1" --format '{{.Image}}')" "$image_id" || result=1
+    # _health.version is the image wrapper's distribution string, so read the library from each container.
+    docker --context "$DOCKER_CONTEXT" cp "${project}-${host}-1:/app/package.json" "$scratch/$host.json" > /dev/null || result=1
+    pairs+=("$host=$scratch/$host.json")
+  done < <(pds_release_hosts)
+  [[ $result == 0 ]] && { pds_release same-version "${pairs[@]}" || result=1; }
+  rm -rf "$scratch"
+  return $result
+}
 prepare_incoming_access() {
   local routes temporary
   routes=$(node --input-type=module - "$root/tests/sandbox.json" "$root/tests/atmosphere/stacks/hypercerts-entryway.definition.json" "$root/tests/atmosphere/stacks/entryway-fixtures.definition.json" <<'JS'
@@ -558,6 +598,7 @@ JS
       deno task sandbox create --manifest "$root/tests/sandbox.json" --project "$project" --subnet auto
       deno task sandbox check
     fi
+    verify_pds_release_image
     ;;
   up)
     if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
@@ -570,6 +611,7 @@ JS
     fi
     deno task sandbox up --build
     compose up -d --wait --no-deps pds3
+    verify_pds_release_running
     compose build "${test_images[@]}"
     deno task sandbox access --json > "$sandbox/access.json"
     node "$root/tests/atmosphere/validate-access.mjs" "$sandbox/access.json" "$project"

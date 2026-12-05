@@ -754,17 +754,42 @@ sandbox state, generated credentials or private CA material in reports.
 
 Every sandbox PDS runs the image the pinned AiaB revision ships, except the
 staged `incoming-late-cutover` profile, which still builds its own PDS (0.5.64
-with the atproto #5831 port) until TECH-993. A developer bumps it when a new AiaB release exists; no scheduled job does this. Checklist:
+with the atproto #5831 port) until TECH-993. `pds1` and `pds2` run that image
+itself; `tests/support/start-pds.mjs` is mounted at
+`/app/services/pds/start-pds.mjs`, so it imports the image's own
+`@atproto/pds` from `/app/node_modules`, not Entryway's. They run as user
+`0:0`: the image declares no `USER`, and the sandbox configurator writes the
+mode-0600 service configuration as root (the same reasoning as
+`tests/atmosphere/stacks/late-cutover-pds.yaml`). A developer bumps it when a new AiaB release exists; no scheduled job does this.
+
+Live preparation fails closed on drift (`tests/atmosphere/pds-release.mjs`):
+
+- `tests/atmosphere/prepare.sh` requires the record's image to equal the image
+  in the pinned checkout's `compose/pds.yaml`.
+- `./tests/local.sh prepare` requires the pulled image's `/app/package.json` to
+  pin the record's `@atproto/pds` version.
+- `./tests/local.sh up` requires every PDS container (`pds1`, `pds2`, `pds3`,
+  and `pds-history-c` when present) to run the recorded image, and the
+  `@atproto/pds` version read from each container's `/app/package.json` to be
+  identical and equal to the record. `/xrpc/_health` is not compared: the image
+  reports its wrapper's distribution string (`0.4.x`), not the library version.
+  In the late-cutover profile `pds1` is the staged build and is excluded.
+
+The native tests cover only the pure parts (parsing, comparison, version
+normalisation) in `tests/contracts/pds-release-drift.test.mjs`; the checks
+above need Docker and the pinned checkout and run only in live preparation.
+
+Checklist:
 
 1. Set `tests/atmosphere/PIN` to the release commit and update the revision and
    version in `tests/atmosphere/PROVENANCE.md`, this guide and the stub SHA in
    `tests/support/incoming-isolation.test.mjs`.
 2. Update `tests/atmosphere/pds-release.json` from that revision's
    `compose/pds.yaml` image (exact reference and digest), the `@atproto/pds`
-   version in `/app/package.json` of the image and its `ENV` facts. Comparing the
-   record with the pinned revision's `compose/pds.yaml` is manual today; TECH-994d
-   (pending) adds it to live preparation. The native test checks the record only
-   against the files committed here.
+   version in `/app/package.json` of the image and its `ENV` facts. Live preparation
+   compares the record with the pinned revision's `compose/pds.yaml` and the
+   image; the native test checks the record only against the files committed
+   here.
 3. Set `@atproto/pds` in `package.json` to the recorded version
    (`tests/contracts/pds-release.test.mjs` checks it).
    The root also pins `@atproto/jwk-jose` to the version the issuer was resolved
