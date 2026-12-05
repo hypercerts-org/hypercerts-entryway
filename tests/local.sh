@@ -175,6 +175,17 @@ verify_pds_release_running() {
   rm -rf "$scratch"
   return $result
 }
+# AiaB runs the PLC image unpinned (:latest), so record what the running container resolved to.
+record_sandbox_plc_image() {
+  local container image_id repo_digest line
+  container="${project}-plc-1"
+  image_id=$(docker --context "$DOCKER_CONTEXT" inspect "$container" --format '{{.Image}}') || return 1
+  [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Unexpected PLC image ID for $container" >&2; return 1; }
+  repo_digest=$(docker --context "$DOCKER_CONTEXT" image inspect "$image_id" --format '{{join .RepoDigests ","}}') || return 1
+  line="sandbox-plc-image project=$project container=$container image-id=$image_id repo-digests=${repo_digest:-none}"
+  mkdir -p "$artifacts"
+  printf '%s\n' "$line" | tee "$artifacts/sandbox-plc-image.txt"
+}
 prepare_incoming_access() {
   local routes temporary
   routes=$(node --input-type=module - "$root/tests/sandbox.json" "$root/tests/atmosphere/stacks/hypercerts-entryway.definition.json" "$root/tests/atmosphere/stacks/entryway-fixtures.definition.json" <<'JS'
@@ -668,6 +679,7 @@ JS
     deno task sandbox up --build
     compose up -d --wait --no-deps pds3
     verify_pds_release_running
+    record_sandbox_plc_image
     compose build "${test_images[@]}"
     deno task sandbox access --json > "$sandbox/access.json"
     node "$root/tests/atmosphere/validate-access.mjs" "$sandbox/access.json" "$project"

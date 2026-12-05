@@ -1032,7 +1032,13 @@ test("registry external workflow imports the reserved revision and routes the re
   globalThis.fetch = async (url) => {
     // A 0.5.36-like destination has no reserveKemKey method.
     if (new URL(url).pathname === "/xrpc/com.atproto.server.reserveKemKey")
-      return Response.json({ error: "MethodNotImplemented" }, { status: 501 });
+      return Response.json(
+        {
+          error: "InvalidRequest",
+          message: "No service configured for com.atproto.server.reserveKemKey",
+        },
+        { status: 400 },
+      );
     assert.equal(
       new URL(url).pathname,
       "/xrpc/com.atproto.server.reserveSigningKey",
@@ -1149,7 +1155,13 @@ test("registry import finalization rejects missing/wrong revisions and keeps the
   globalThis.fetch = async (url) => {
     // A 0.5.36-like destination has no reserveKemKey; only key requests count.
     if (new URL(url).pathname === "/xrpc/com.atproto.server.reserveKemKey")
-      return Response.json({ error: "MethodNotImplemented" }, { status: 501 });
+      return Response.json(
+        {
+          error: "InvalidRequest",
+          message: "No service configured for com.atproto.server.reserveKemKey",
+        },
+        { status: 400 },
+      );
     requests++;
     if (requests === 1) throw Error("lost key reply");
     return Response.json({ signingKey: didKey("c") });
@@ -1345,26 +1357,66 @@ test("an external import names the destination's reserved KEM key in the move an
   );
 });
 
-test("an external import to a destination reporting no KEM method names none", async (t) => {
-  const f = await fixture({ concreteKey: true });
-  t.after(() => f.sqlite.close());
-  destinationAnswering(t, {
-    status: 501,
-    body: { error: "MethodNotImplemented" },
+for (const [name, reply] of [
+  [
+    "HTTP 501 MethodNotImplemented",
+    { status: 501, body: { error: "MethodNotImplemented" } },
+  ],
+  [
+    "the 0.5.36 catch-all 400 (No service configured)",
+    {
+      status: 400,
+      body: {
+        error: "InvalidRequest",
+        message: "No service configured for com.atproto.server.reserveKemKey",
+      },
+    },
+  ],
+])
+  test(`an external import to a destination answering ${name} names no KEM key`, async (t) => {
+    const f = await fixture({ concreteKey: true });
+    t.after(() => f.sqlite.close());
+    destinationAnswering(t, reply);
+    const started = await f.make().start(f.input);
+    assert.equal(
+      (await f.make().resume(started.id, f.actor)).phase,
+      "complete",
+    );
+    assert.deepEqual(f.moveTargets, [
+      { repositoryKey: didKey("c"), kemKey: undefined },
+    ]);
+    assert.equal(
+      (await f.workflows.getById(started.id)).targetKemKey,
+      undefined,
+    );
   });
-  const started = await f.make().start(f.input);
-  assert.equal((await f.make().resume(started.id, f.actor)).phase, "complete");
-  assert.deepEqual(f.moveTargets, [
-    { repositoryKey: didKey("c"), kemKey: undefined },
-  ]);
-  assert.equal((await f.workflows.getById(started.id)).targetKemKey, undefined);
-});
 
 for (const [name, reply] of [
   ["a 5xx", { status: 503, body: { error: "Unavailable" } }],
   [
     "an authorization refusal",
     { status: 401, body: { error: "AuthRequired" } },
+  ],
+  [
+    "the No-service message for a different method",
+    {
+      status: 400,
+      body: {
+        error: "InvalidRequest",
+        message:
+          "No service configured for com.atproto.server.reserveSigningKey",
+      },
+    },
+  ],
+  [
+    "a 400 InvalidRequest with another message",
+    {
+      status: 400,
+      body: {
+        error: "InvalidRequest",
+        message: 'Input must have the property "did"',
+      },
+    },
   ],
   ["a body with no key", { body: {} }],
   ["a null key", { body: { kemKey: null } }],

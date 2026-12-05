@@ -258,7 +258,13 @@ globalThis.fetch = async (url, options) => {
     return Response.json({ signingKey: load().repository });
   }
   if (method.endsWith("reserveKemKey"))
-    return Response.json({ error: "MethodNotImplemented" }, { status: 501 });
+    return Response.json(
+      {
+        error: "InvalidRequest",
+        message: "No service configured for com.atproto.server.reserveKemKey",
+      },
+      { status: 400 },
+    );
   if (method.endsWith("getAccountInfo"))
     return load().actor
       ? Response.json(load().actor)

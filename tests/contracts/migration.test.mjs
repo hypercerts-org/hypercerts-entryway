@@ -339,8 +339,11 @@ async function fixture(
       // 0.5.36-like hosts have no such method; a test sets `state.kem` for a
       // 0.6.0-like destination or a failing reply.
       const reply = state.kem?.[pds.id] ?? {
-        status: 501,
-        body: { error: "MethodNotImplemented" },
+        status: 400,
+        body: {
+          error: "InvalidRequest",
+          message: "No service configured for com.atproto.server.reserveKemKey",
+        },
       };
       return Response.json(reply.body, { status: reply.status ?? 200 });
     } else if (method === "com.atproto.admin.updateSubjectStatus") {
@@ -1472,6 +1475,16 @@ test("a managed move names the KEM key the destination reserved", async (t) => {
 for (const [name, reply] of [
   ["HTTP 501", { status: 501, body: {} }],
   [
+    "the 0.5.36 catch-all 400 (No service configured)",
+    {
+      status: 400,
+      body: {
+        error: "InvalidRequest",
+        message: "No service configured for com.atproto.server.reserveKemKey",
+      },
+    },
+  ],
+  [
     "XRPC MethodNotImplemented",
     { status: 400, body: { error: "MethodNotImplemented" } },
   ],
@@ -1505,6 +1518,31 @@ for (const [name, reply, status, code] of [
   [
     "a refusal",
     { status: 400, body: { error: "InvalidRequest" } },
+    400,
+    "InvalidRequest",
+  ],
+  [
+    "the No-service message for a different method",
+    {
+      status: 400,
+      body: {
+        error: "InvalidRequest",
+        message:
+          "No service configured for com.atproto.server.reserveSigningKey",
+      },
+    },
+    400,
+    "InvalidRequest",
+  ],
+  [
+    "a 400 InvalidRequest with another message",
+    {
+      status: 400,
+      body: {
+        error: "InvalidRequest",
+        message: 'Input must have the property "did"',
+      },
+    },
     400,
     "InvalidRequest",
   ],

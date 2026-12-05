@@ -49,9 +49,11 @@ case "$*" in
   *'image inspect '*"$STAGED_TAG"*)
     [[ "$STAGED" == 1 ]] || exit 1
     [[ "$*" == *'{{.Id}}'* ]] && echo sha256:staged || echo '[]' ;;
+  *'image inspect '*'.RepoDigests'*) echo plc@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 ;;
   *'image inspect '*) [[ "$*" == *'{{.Id}}'* ]] && echo sha256:recorded || echo '[]' ;;
   *' create '*) echo stub-container ;;
   *' cp '*) printf '{"dependencies":{"@atproto/pds":"0.6.0"}}' > "\${@: -1}" ;;
+  *' inspect '*'-plc-1 '*) echo sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ;;
   *' inspect '*'-pds1-1 '*) echo "$PDS1_IMAGE" ;;
   *' inspect '*) echo sha256:recorded ;;
 esac

@@ -84,15 +84,29 @@ export async function readXrpcResponse(
   throw failure;
 }
 
+export const reserveKemKeyMethod = "com.atproto.server.reserveKemKey";
+
 /** A destination that definitively has no `reserveKemKey` method holds no KEM
- * key to reserve: its move names none. Only a not-implemented answer (HTTP 501
- * or 404, or the XRPC MethodNotImplemented code) qualifies; every other
- * failure must stop the move rather than omit the key. */
+ * key to reserve: its move names none. Four answers qualify: HTTP 501, HTTP
+ * 404, the XRPC MethodNotImplemented code, and the reference PDS catch-all's
+ * pre-auth answer for a method it has no route for (0.5.x): HTTP 400 with
+ * error `InvalidRequest` and message exactly `No service configured for
+ * <reserveKemKey>`. The message must come from a completely read JSON object
+ * body. Every other failure, including 401 from a 0.5.x host that has an app
+ * view configured, must stop the move rather than omit the key. */
 export function reportsNoKemReservation(
   status: unknown,
   code: unknown,
+  message?: unknown,
 ): boolean {
-  return status === 501 || status === 404 || code === "MethodNotImplemented";
+  return (
+    status === 501 ||
+    status === 404 ||
+    code === "MethodNotImplemented" ||
+    (status === 400 &&
+      code === "InvalidRequest" &&
+      message === `No service configured for ${reserveKemKeyMethod}`)
+  );
 }
 
 /** The 0.6.0 PDS refuses an operation whose `#atproto_kem` key is not the one
