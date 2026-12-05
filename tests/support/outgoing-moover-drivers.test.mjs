@@ -209,6 +209,11 @@ test("resume reloads, checks no sign-in form, and continues without Spaces", asy
     "await-current-account-heading-visible",
   ]);
   assert.equal(steps.at(-1), "await-server-heading-visible");
+  assert.ok(
+    clicked(page).some((path) =>
+      path.includes(ui.wizard.continueWithoutSpaces.selector),
+    ),
+  );
   assertNeverPressed(page);
 });
 
@@ -386,6 +391,7 @@ test("the await analysis flags an await with no step before it", () => {
 const allowedLiterals = new Set([
   "visible",
   "detached",
+  "input",
   "/moover",
   "pre-destination-",
   "@example.test",
@@ -425,15 +431,18 @@ function stringLiterals(source) {
   return found;
 }
 
+// The one predicate for the driver source and for its negative probes.
+const literalOffenders = (parsed, imports = new Set()) =>
+  stringLiterals(parsed).filter(
+    (text) => !imports.has(text) && !allowedLiterals.has(text),
+  );
+
 test("no selector, role, name or text literal is spelled outside the surface", () => {
   const imports = new Set();
   walk(sourceFile, (node) => {
     if (ts.isImportDeclaration(node)) imports.add(node.moduleSpecifier.text);
   });
-  const offenders = stringLiterals(sourceFile).filter(
-    (text) =>
-      !imports.has(text) && !isStepToken(text) && !allowedLiterals.has(text),
-  );
+  const offenders = literalOffenders(sourceFile, imports);
   assert.deepEqual(offenders, []);
   // The surface value of every selector a driver reaches for is not
   // reproduced verbatim in the driver source.
@@ -457,9 +466,9 @@ test("no selector, role, name or text literal is spelled outside the surface", (
 
 test("the literal check rejects a selector that is not in the allowlist", () => {
   const offenders = (text) =>
-    stringLiterals(
+    literalOffenders(
       ts.createSourceFile("probe.mjs", text, ts.ScriptTarget.Latest, true),
-    ).filter((literal) => !allowedLiterals.has(literal));
+    );
   assert.deepEqual(offenders('page.locator("#new-pds");'), ["#new-pds"]);
   assert.deepEqual(offenders("page.locator(`#new-pds`);"), ["#new-pds"]);
   assert.deepEqual(offenders('getByRole("button");'), ["button"]);
