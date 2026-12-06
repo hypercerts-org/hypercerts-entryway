@@ -260,7 +260,7 @@ test("the sidecar alone holds the passwords, app passwords and grants, at mode 0
   }
 });
 
-test("a departure that fails is a finding: the banked build rows stay, nothing else is written", async () => {
+test("a departure that fails is a finding: the banked rows, the sidecar and the observed facts are written", async () => {
   const world = await buildWorld({ submitRefused: ["B"] });
   try {
     assert.ok(world.error instanceof BuildDepartureFailedError);
@@ -274,7 +274,12 @@ test("a departure that fails is a finding: the banked build rows stay, nothing e
       "build",
       world.read("rows-build.json", world.receiptsDir).rows,
     );
-    assert.equal(existsSync(join(world.bundleDir, "facts.json")), false);
+    // The files a leg loads are written too (U2b-S1), with observed stages.
+    assert.ok(existsSync(join(world.bundleDir, "sidecar.json")));
+    const facts = world.read("facts.json");
+    assert.equal(facts.accountStages.A, "departed");
+    assert.equal(facts.accountStages.B, "destination-prepared");
+    assert.equal(world.read("sidecar.json").version, 1);
     assert.equal(world.sandbox.accounts.A.plcEndpoint, ORIGINS.pds3);
     assert.equal(world.sandbox.accounts.B.plcEndpoint, ORIGINS.pds1);
   } finally {

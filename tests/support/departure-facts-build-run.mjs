@@ -275,7 +275,49 @@ export async function runBuild({
   writeJson(join(bundleDir, "pre-departure.json"), preDeparture);
 
   const summaryBase = { departed: [], spacesEmpty: built.spacesEmpty };
-  const fail = (account) => {
+  const destinations = {};
+  const counts = {};
+  // The files a leg loads: the sidecar (the only file that holds passwords, app
+  // passwords and grants, each grant with the refresh token the server holds
+  // now) and facts.json. A failed departure writes them too, so the bundle can
+  // be captured, restored and loaded by leg X (plan 013a §4.2).
+  const writeBundleFiles = (facts) => {
+    const sidecar = {
+      version: 1,
+      accounts: Object.fromEntries(
+        ACCOUNTS.map((account) => [
+          account,
+          {
+            did: identities[account].did,
+            email: identities[account].email,
+            handle: identities[account].handle,
+            password: identities[account].password,
+            ...(appPasswords[account]
+              ? { appPassword: appPasswords[account] }
+              : {}),
+            destination: destinations[account] ?? null,
+            grants: Object.fromEntries(
+              Object.keys(identities[account].grants ?? {}).map((label) => [
+                label,
+                holders.has(`${account}|${label}`)
+                  ? holders.get(`${account}|${label}`).exportGrant()
+                  : identities[account].grants[label],
+              ]),
+            ),
+          },
+        ]),
+      ),
+    };
+    writeJson(join(bundleDir, "sidecar.json"), sidecar);
+    writeJson(join(bundleDir, "facts.json"), facts, 0o600);
+  };
+  // A failed departure is a finding. The stages observed now are kept; if they
+  // cannot be observed either, nothing more is written and the build fails.
+  const fail = async (account, observed) => {
+    const facts =
+      observed ??
+      (await observeAccounts({ transport, accounts: identities, log }));
+    writeBundleFiles(facts);
     writeJson(join(bundleDir, "build-summary.json"), {
       ...summaryBase,
       departure: "failed",
@@ -286,9 +328,7 @@ export async function runBuild({
   };
 
   // Destination preparation for the five, then the cutover of A and B only.
-  const destinations = {};
   const sessions = {};
-  const counts = {};
   for (const account of PREPARED) {
     const local = identities[account].email.split("@")[0];
     const destination = {
@@ -307,7 +347,7 @@ export async function runBuild({
       destinations[account] = { ...destination, handle: prepared.handle };
       counts[account] = prepared.summary;
     } catch (error) {
-      if (error instanceof StageFailedError) fail(account);
+      if (error instanceof StageFailedError) await fail(account);
       throw error;
     }
   }
@@ -328,7 +368,7 @@ export async function runBuild({
     } catch (error) {
       if (error instanceof StageFailedError) {
         summaryBase.departed = departed;
-        fail(account);
+        await fail(account);
       }
       throw error;
     }
@@ -344,38 +384,9 @@ export async function runBuild({
   });
   for (const account of ACCOUNTS)
     if (facts.accountStages[account] !== ACCOUNT_STAGES[account].stage)
-      fail(account);
+      await fail(account, facts);
 
-  // The sidecar is the only file that holds passwords, app passwords and grants,
-  // each grant with the refresh token the server holds now.
-  const sidecar = {
-    version: 1,
-    accounts: Object.fromEntries(
-      ACCOUNTS.map((account) => [
-        account,
-        {
-          did: identities[account].did,
-          email: identities[account].email,
-          handle: identities[account].handle,
-          password: identities[account].password,
-          ...(appPasswords[account]
-            ? { appPassword: appPasswords[account] }
-            : {}),
-          destination: destinations[account] ?? null,
-          grants: Object.fromEntries(
-            Object.keys(identities[account].grants ?? {}).map((label) => [
-              label,
-              holders.has(`${account}|${label}`)
-                ? holders.get(`${account}|${label}`).exportGrant()
-                : identities[account].grants[label],
-            ]),
-          ),
-        },
-      ]),
-    ),
-  };
-  writeJson(join(bundleDir, "sidecar.json"), sidecar);
-  writeJson(join(bundleDir, "facts.json"), facts, 0o600);
+  writeBundleFiles(facts);
   writeJson(join(bundleDir, "build-summary.json"), {
     ...summaryBase,
     departure: "ok",

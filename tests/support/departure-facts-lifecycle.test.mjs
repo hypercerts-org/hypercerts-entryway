@@ -645,6 +645,29 @@ test("DID facts or account stages that differ from the manifest fail the gate", 
   }
 });
 
+test("a failed departure is still captured, restored and gated; only leg X runs and the exit is non-zero", () => {
+  const ctx = run("success", {
+    env: { DEPARTURE_FACTS_STUB_DEPARTURE: "failed" },
+  });
+  try {
+    const { result, state, harness } = ctx;
+    assert.notEqual(result.status, 0);
+    assert.match(state.out, /departure-facts departure=failed/);
+    assert.match(state.out, /departure-facts captured volumes=/);
+    assert.match(state.out, /restore-gate result=passed/);
+    assert.match(state.out);
+    assert.match(state.out, /departure-facts leg=X exit=0/);
+    assert.doesNotMatch(state.out, /departure-facts leg=[AB] /);
+    assert.ok(existsSync(join(harness.marks, "done-X")));
+    assert.equal(existsSync(join(harness.marks, "started-A")), false);
+    assert.equal(existsSync(join(harness.marks, "started-B")), false);
+    assert.match(state.out, /departure-facts phase=receipts status=started/);
+    assert.match(state.out, /departure-facts phase=teardown status=started/);
+  } finally {
+    finish(ctx);
+  }
+});
+
 test("a failed leg does not stop the others and the exit is non-zero", () => {
   const ctx = run("success", { env: { DEPARTURE_FACTS_STUB_LEG_FAIL: "B" } });
   try {

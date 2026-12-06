@@ -74,6 +74,7 @@ const files = {
   facts: join(bundle, "facts.json"),
   observed: join(bundle, "observed.json"),
   sidecar: join(bundle, "sidecar.json"),
+  summary: join(bundle, "build-summary.json"),
   gate: join(bundle, "gate.json"),
 };
 const projectFilter = `label=com.docker.compose.project=${project}`;
@@ -358,6 +359,14 @@ function checkSidecar() {
     fail("SIDECAR");
 }
 
+// The build marks a failed departure in build-summary.json (a fixed token).
+function buildDepartureFailed() {
+  return (
+    existsSync(files.summary) &&
+    readJson(files.summary, "SUMMARY").departure === "failed"
+  );
+}
+
 function loadManifest() {
   const manifest = readJson(files.manifest, "MANIFEST");
   try {
@@ -389,6 +398,7 @@ function capture() {
   const volumes = projectVolumes();
   checkSidecar();
   const facts = readJson(files.facts, "FACTS");
+  const departureFailed = buildDepartureFailed();
   const images = [...collectImages().values()].sort((a, b) =>
     a.name.localeCompare(b.name),
   );
@@ -422,6 +432,7 @@ function capture() {
     volumes: entries,
     accountStages: facts?.accountStages,
     dids: facts?.dids,
+    ...(departureFailed ? { departure: "failed" } : {}),
   };
   try {
     assertBundleManifest(manifest);
@@ -539,9 +550,10 @@ function gate() {
   const sameStages =
     JSON.stringify(sortedDeep(observed.accountStages)) ===
       JSON.stringify(sortedDeep(manifest.accountStages)) &&
-    Object.entries(manifest.accountStages).every(
-      ([account, stage]) => ACCOUNT_STAGES[account]?.stage === stage,
-    );
+    (manifest.departure === "failed" ||
+      Object.entries(manifest.accountStages).every(
+        ([account, stage]) => ACCOUNT_STAGES[account]?.stage === stage,
+      ));
   report.stages = sameStages ? "equal" : "different";
   say(`stages=${report.stages}`, sameStages);
   const age = Date.now() - Date.parse(manifest.capturedAt);
@@ -586,6 +598,7 @@ function identity(outputPath) {
       (image) =>
         `restore-gate image name=${image.name} class=${image.class} result=${image.result}`,
     ),
+    ...(manifest.departure === "failed" ? ["bundle-departure=failed"] : []),
     `restore-gate head=${report.head} tree=${report.tree} dids=${report.dids} stages=${report.stages} clock=${report.clock}`,
     "",
   ].join("\n");

@@ -18,7 +18,10 @@ import {
   MIGRATION_SCOPE,
   O_PLUS_SCOPE,
 } from "../support/helpers/departure-facts-steps.mjs";
-import { runBuild } from "../support/departure-facts-build-run.mjs";
+import {
+  BuildDepartureFailedError,
+  runBuild,
+} from "../support/departure-facts-build-run.mjs";
 import { authorizeGrant } from "../support/departure-facts-oauth.mjs";
 import { createMailboxReader } from "../support/departure-facts-departure.mjs";
 import {
@@ -132,6 +135,8 @@ test("departure facts build: sign-ups, grants, seeding, build cells and the depa
 
   const clock = createRealClock();
   const transport = createTransport({ access, clock, phase: "build" });
+  // A failed departure is a finding, not a crash: the build wrote the bundle
+  // and its marker, and the launcher carries on to capture and leg X.
   await runBuild({
     transport,
     identities,
@@ -144,5 +149,8 @@ test("departure facts build: sign-ups, grants, seeding, build cells and the depa
     bundleDir,
     receiptsDir,
     log: (line) => console.log(line),
+  }).catch((error) => {
+    if (!(error instanceof BuildDepartureFailedError)) throw error;
+    console.log(error.message);
   });
 });

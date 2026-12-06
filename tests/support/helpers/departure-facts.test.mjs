@@ -896,6 +896,27 @@ const goodManifest = () => ({
   ),
 });
 
+test("a manifest marked departure=failed accepts observed stages and nothing else", () => {
+  const failed = goodManifest();
+  failed.departure = "failed";
+  failed.accountStages.B = "destination-prepared";
+  assert.deepEqual(bundleManifestViolations(failed), []);
+  failed.accountStages.B = "somewhere";
+  assert.deepEqual(bundleManifestViolations(failed), [
+    "accountStages.B: invalid",
+  ]);
+  const unmarked = goodManifest();
+  unmarked.accountStages.B = "destination-prepared";
+  assert.deepEqual(bundleManifestViolations(unmarked), [
+    "accountStages.B: invalid",
+  ]);
+  const odd = goodManifest();
+  odd.departure = "ok";
+  assert.deepEqual(bundleManifestViolations(odd), [
+    "manifest.departure: invalid",
+  ]);
+});
+
 test("a complete bundle manifest of fixed tokens is accepted", () => {
   assert.deepEqual(bundleManifestViolations(goodManifest()), []);
   assertBundleManifest(goodManifest());

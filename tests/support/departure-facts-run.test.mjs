@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  NOT_PROBED,
   PROBE_MATRIX,
   RECEIPT_STATEMENTS,
   groupCells,
@@ -234,6 +235,62 @@ async function produceAllReceipts(ws) {
     assert.equal(result.code, 0, result.err.join("\n"));
   }
 }
+
+test("a failed build departure goes through leg X: F4 (i) and F6 on C are probed, every other cell is not probed", async () => {
+  const ws = workspace();
+  try {
+    const buildClock = createFakeClock();
+    const buildSandbox = createFreshSandbox({
+      clock: buildClock,
+      options: { submitRefused: ["B"] },
+    });
+    await assert.rejects(
+      runBuild({
+        transport: createTransport({
+          fetchImpl: buildSandbox.fetch,
+          access: ACCESS,
+          clock: buildClock,
+          phase: "build",
+        }),
+        identities: identitiesFor(buildSandbox),
+        clock: buildClock,
+        readPlcToken: readPlcTokenFake,
+        randomSecret: () => "generated-secret",
+        bundleDir: ws.bundle,
+        receiptsDir: ws.receipts,
+        log: () => {},
+      }),
+      { name: "BuildDepartureFailedError" },
+    );
+    const result = await runVerb(ws, "X", {
+      make: ({ clock: c, options }) =>
+        createRestoredSandbox({ clock: c, options }),
+    });
+    // A failed departure is a finding: the run exits non-zero.
+    assert.equal(result.code, 1, result.err.join("\n"));
+    const rows = ["X", "A", "B"].flatMap(
+      (group) =>
+        JSON.parse(
+          readFileSync(join(ws.receipts, `rows-${group}.json`), "utf8"),
+        ).rows,
+    );
+    const probed = rows.filter((row) => row.outcome !== NOT_PROBED);
+    assert.ok(probed.length > 0);
+    for (const row of probed)
+      assert.ok(
+        (row.fact === "F4-i" && row.account === "F4i") ||
+          (row.fact === "F6" && row.account === "C"),
+        `${row.fact} ${row.account}`,
+      );
+    assert.ok(probed.some((row) => row.fact === "F4-i"));
+    assert.ok(probed.some((row) => row.fact === "F6" && row.account === "C"));
+    // Nothing is omitted: the merge (with the banked build rows) covers the matrix.
+    const merged = mergeReceipts({ receiptsDir: ws.receipts });
+    assert.equal(merged.rows.length, PROBE_MATRIX.length);
+  } finally {
+    rmSync(ws.dir, { recursive: true, force: true });
+  }
+});
 
 test("the merge covers the matrix exactly once and writes the receipt with the step and differences tables", async () => {
   const ws = workspace();

@@ -92,6 +92,8 @@ if (verb === "build") {
   }
   // The container wrote the sidecar; the host makes sure only its owner can read it.
   chmodSync(join(bundle, "sidecar.json"), 0o600);
+  // A failed departure still leaves the bundle (build-summary.json marks it);
+  // the runner reads the mark and carries on to leg X.
   console.log("departure-facts build-slot=written");
 } else if (!existsSync(join(bundle, "observed.json"))) {
   console.error("code=DEPARTURE_FACTS_OBSERVE");

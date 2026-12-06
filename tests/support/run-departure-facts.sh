@@ -40,6 +40,14 @@ trap 'stop_legs; exit 143' TERM
 phase build
 node "$build_slot" build "$bundle" || refuse build
 finished build
+# A failed departure is a finding: the bundle is still captured and restored,
+# only leg X runs (its control cells), and the run exits non-zero.
+departure_failed=0
+if grep -q '"departure": "failed"' "$bundle/build-summary.json" 2>/dev/null; then
+  departure_failed=1
+  legs=(X)
+  echo 'departure-facts departure=failed: only leg X runs'
+fi
 
 phase capture
 snapshot stop || refuse capture
@@ -89,6 +97,7 @@ for index in "${!pids[@]}"; do
   (( status == 0 )) || result=1
 done
 pids=()
+(( departure_failed == 0 )) || result=1
 (( result == 0 )) && finished legs || printf 'departure-facts phase=legs status=failed\n'
 
 phase receipts

@@ -114,20 +114,36 @@ export async function main(argv, deps = {}) {
     }
   }
 
-  let result;
-  try {
-    result = await runLeg({
-      group: verb,
-      bundle,
-      transport,
-      clock,
-      readPlcToken,
-      log: stdout,
-    });
-  } catch {
-    stderr("code=DEPARTURE_FACTS_LEG");
-    return 1;
+  // After a failed departure only leg X runs (its control cells). The cells of
+  // A and B are written as not-probed rows here, with no request sent, so the
+  // merge still covers the matrix exactly once (plan 013a §4.2).
+  const groups =
+    verb === "X" && bundle.summary.departure === "failed"
+      ? ["X", "A", "B"]
+      : [verb];
+  let failed = false;
+  for (const group of groups) {
+    let result;
+    try {
+      result = await runLeg({
+        group,
+        bundle,
+        transport,
+        clock,
+        readPlcToken,
+        log: stdout,
+      });
+    } catch {
+      stderr("code=DEPARTURE_FACTS_LEG");
+      return 1;
+    }
+    writeGroupOutputs(group, result, receiptsDir, stdout);
+    failed ||= result.failed;
   }
+  return failed ? 1 : 0;
+}
+
+function writeGroupOutputs(verb, result, receiptsDir, stdout) {
   const notProbed = result.rows.filter(
     (row) => row.outcome === NOT_PROBED,
   ).length;
@@ -149,7 +165,6 @@ export async function main(argv, deps = {}) {
   stdout(
     `departure-facts leg=${verb} status=${result.failed ? "failed" : "passed"} rows=${result.rows.length} not-probed=${notProbed}`,
   );
-  return result.failed ? 1 : 0;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)

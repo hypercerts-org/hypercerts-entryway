@@ -1053,7 +1053,22 @@ export function bundleManifestViolations(manifest) {
     accountStages: () => true,
     dids: () => true,
   };
-  if (!checkRecord("manifest", manifest, rootShape, problems)) return problems;
+  // `departure` is present only as "failed": the build's departure failed, the
+  // bundle was still captured, and the stages are what was observed (013a §4.2).
+  const failedDeparture = isRecord(manifest) && manifest.departure === "failed";
+  const { departure, ...checked } = isRecord(manifest) ? manifest : {};
+  if (isRecord(manifest) && Object.hasOwn(manifest, "departure")) {
+    if (departure !== "failed") problems.push("manifest.departure: invalid");
+  }
+  if (
+    !checkRecord(
+      "manifest",
+      isRecord(manifest) ? checked : manifest,
+      rootShape,
+      problems,
+    )
+  )
+    return problems;
 
   checkList(
     "images",
@@ -1093,7 +1108,11 @@ export function bundleManifestViolations(manifest) {
     for (const account of ACCOUNTS)
       if (!Object.hasOwn(stages, account))
         problems.push(`accountStages.${account}: missing`);
-      else if (stages[account] !== ACCOUNT_STAGES[account].stage)
+      else if (
+        failedDeparture
+          ? ![...STAGES, "unknown"].includes(stages[account])
+          : stages[account] !== ACCOUNT_STAGES[account].stage
+      )
         problems.push(`accountStages.${account}: invalid`);
     const extra = Object.keys(stages).filter((k) => !ACCOUNTS.includes(k));
     if (extra.length > 0)

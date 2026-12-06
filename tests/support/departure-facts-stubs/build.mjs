@@ -20,9 +20,15 @@ if (process.env.DEPARTURE_FACTS_SLOT_STUB !== "1") {
   process.exit(3);
 }
 const [verb, bundle] = process.argv.slice(2);
+const departureFailed = process.env.DEPARTURE_FACTS_STUB_DEPARTURE === "failed";
 const fixedFacts = (drift) => ({
   accountStages: Object.fromEntries(
-    ACCOUNTS.map((account) => [account, ACCOUNT_STAGES[account].stage]),
+    ACCOUNTS.map((account) => [
+      account,
+      departureFailed && ["A", "B"].includes(account)
+        ? "destination-prepared"
+        : ACCOUNT_STAGES[account].stage,
+    ]),
   ),
   dids: Object.fromEntries(
     ACCOUNTS.map((account, index) => [
@@ -55,6 +61,12 @@ if (verb === "build") {
     sidecar,
     parseInt(process.env.DEPARTURE_FACTS_STUB_SIDECAR_MODE ?? "600", 8),
   );
+  if (departureFailed)
+    writeFileSync(
+      join(bundle, "build-summary.json"),
+      JSON.stringify({ departed: [], departure: "failed" }, null, 2),
+      { mode: 0o600 },
+    );
   console.log("departure-facts build-slot stub=written");
 } else if (verb === "observe") {
   writeFileSync(
