@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { generateKeyPairSync } from "node:crypto";
 import https from "node:https";
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
@@ -12,6 +13,13 @@ import { Secp256k1Keypair } from "@atproto/crypto";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { assertNoPdsHostReferences } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
 import { assertCompletedSignupReferences } from "../../dist/src/database/drizzle/pds-signup-reference-proof.js";
+import { hostFreeState } from "../../dist/src/database/drizzle/pds-reference-proof.js";
+import { approvalVersion } from "../../dist/src/database/oauth-approval.mjs";
+import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
+import { createLegacy } from "../../dist/src/oauth/legacy-credentials.mjs";
+import { createInvites } from "../../dist/src/features/account-registration/invites.mjs";
+import { createMailFeature } from "../../dist/src/mail/create-mail.js";
+import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 import { seedRegistry } from "../support/registry-fixture.mjs";
@@ -127,7 +135,17 @@ async function world(t) {
     );
   };
   const run = (statement) => db.execute(statement, "run");
-  return { db, signups, guard, proof, rolledBack, run };
+  /** Run `change` in a transaction that is always rolled back; the guard must pass. */
+  const accepted = (change, host = "three") =>
+    assert.rejects(
+      db.transact(async () => {
+        await change();
+        await assertNoPdsHostReferences(db, host);
+        throw new Error("rollback-reference-proof");
+      }),
+      /rollback-reference-proof/,
+    );
+  return { db, accounts, signups, guard, proof, rolledBack, accepted, run };
 }
 
 test("a host holding no signup passes and each signup host is refused", async (t) => {
@@ -504,4 +522,239 @@ test("a candidate sharing only a service identity or only an endpoint is refused
     ["did:web:other.example"],
     ["https://other.example"],
   );
+});
+
+/**
+ * Ordinary state of a deployment that has served for a while, written through
+ * the product code that owns it where the fixture can reach it. Every row
+ * belongs to the account of host `one`; host `three` has nothing.
+ */
+async function ordinaryState({ db, accounts, signups }) {
+  const { did } = signups.one;
+  const written = new Set();
+  const client = "https://client.example/metadata.json";
+  const oauth = createOAuthStores(db, accounts);
+  await oauth.createDevice("device-1", {
+    sessionId: "session-1",
+    ipAddress: "127.0.0.1",
+    userAgent: "fixture",
+    lastSeenAt: new Date(),
+  });
+  await oauth.upsertDeviceAccount("device-1", did);
+  await oauth.setAuthorizedClient(did, client, {
+    authorizedScopes: ["atproto"],
+  });
+  const request = async (id, extra) =>
+    oauth.createRequest(id, {
+      clientId: client,
+      deviceId: "device-1",
+      parameters: {
+        scope: "atproto",
+        redirect_uri: "https://client.example/cb",
+      },
+      expiresAt: new Date(Date.now() + 60_000),
+      ...extra,
+    });
+  await oauth.runExchange(async () => {
+    await request("request-used", {
+      did,
+      code: "code-1",
+      approvalVersion: await approvalVersion(db, did, client),
+    });
+    await oauth.consumeRequestCode("code-1");
+    await oauth.createToken(
+      "token-1",
+      {
+        did,
+        clientId: client,
+        code: "code-1",
+        scope: "atproto",
+        deviceId: "device-1",
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+      "refresh-1",
+    );
+  });
+  await request("request-open", {});
+  for (const namespace of [
+    "devices",
+    "device-accounts",
+    "grants",
+    "requests",
+    "tokens",
+  ])
+    written.add(`oauth:${namespace}`);
+
+  // A legacy password session whose family names the account's own host.
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
+  accounts.plcClient.getDocument = async () => ({});
+  const legacy = await createLegacy({
+    db,
+    accounts,
+    config: {
+      jwtJwk: { ...privateKey.export({ format: "jwk" }), alg: "ES256K" },
+      issuer: "https://entryway.example",
+      serviceDid: "did:web:entryway.example",
+    },
+  });
+  await legacy.setPassword(did, "a long enough password");
+  await legacy.createAccountSession(did);
+  const [family] = await db.list("legacy:sessions");
+  assert.equal(family.value.pdsDid, "did:web:one.example");
+  for (const namespace of ["passwords", "sessions", "refresh"])
+    written.add(`legacy:${namespace}`);
+
+  // A migration proof, already consumed, that names a destination host.
+  await db.set("security:challenges", "challenge-1", {
+    id: "challenge-1",
+    purpose: "account-migrate",
+    did,
+    email: "one@example.test",
+    hash: "00",
+    expiresAt: Date.now() + 60_000,
+    attempts: 1,
+    version: 1,
+    consumedAt: Date.now(),
+    data: { pdsId: "three", operationId: "operation-1" },
+  });
+  await db.set("security:versions", did, 1);
+  await db.set("security:limits", "request/one@example.test/1", 1);
+  for (const namespace of ["challenges", "versions", "limits"])
+    written.add(`security:${namespace}`);
+
+  const invites = await createInvites({
+    db,
+    accounts,
+    config: { inviteCodeRequired: true },
+  });
+  const { code } = await invites.createInviteCode({ useCount: 2 });
+  await invites.reserveInvite(code, "invitee@example.test");
+  written.add("entryway:invites").add("entryway:invite-reservations");
+
+  const mail = createMailFeature({
+    outbox: createMailOutbox(db),
+    transport: { deliver: async () => assert.fail("nothing is delivered") },
+  });
+  await mail.queueProof({
+    email: "one@example.test",
+    token: "challenge-selector-0001.12345678",
+    purpose: "account-migrate",
+  });
+  const [queued] = await db.read("mail_outbox");
+  assert.notEqual(queued.purpose, "sign-in");
+  return written;
+}
+
+test("ordinary sign-in, OAuth, session, security, invite and mail state does not block an unrelated host", async (t) => {
+  const f = await world(t);
+  const written = await ordinaryState(f);
+  // The rows exist, so the test cannot pass by having written nothing.
+  const present = new Set(
+    (await f.db.read("key_value_state")).map(({ namespace }) => namespace),
+  );
+  for (const namespace of written) assert.ok(present.has(namespace), namespace);
+  assert.equal((await f.db.read("mail_outbox")).length, 1);
+  await f.guard("three");
+  // The account's own host is still refused as referenced, not as unmapped.
+  await assert.rejects(f.guard("one"), EXISTS);
+  await assert.rejects(f.guard("two"), EXISTS);
+});
+
+test("every host-free namespace is skipped without being read", async (t) => {
+  const { db, accepted, run } = await world(t);
+  const names = [
+    ...Object.keys(hostFreeState.exact),
+    ...Object.keys(hostFreeState.prefixes).map((prefix) => `${prefix}sample`),
+  ];
+  for (const name of names) {
+    await t.test(name, async () => {
+      await accepted(async () => {
+        await db.set(name, "arbitrary", {
+          nested: [1, { pdsId: "three", url: "https://three.example" }],
+          opaque: true,
+        });
+        // Not even JSON: a skipped row is never parsed.
+        await run(
+          sql`INSERT INTO key_value_state (namespace, key, value) VALUES (${name}, 'broken', '{')`,
+        );
+      });
+    });
+  }
+});
+
+test("state outside the host-free list stays unmapped", async (t) => {
+  const { db, rolledBack, run } = await world(t);
+  const verdict = (name, change) =>
+    t.test(name, () => rolledBack(change, UNMAPPED));
+  await verdict("a row in a namespace that is on no list", () =>
+    db.set("unclassified-workflow", "entry", { opaque: true }),
+  );
+  // Near misses of the exact names and the two prefixes; `constructor` is an
+  // inherited object property, not a listed name.
+  for (const namespace of [
+    "constructor",
+    "oauth",
+    "legacy",
+    "oauthx:tokens",
+    "legacy-x:sessions",
+    "security:unknown-member",
+    "browsers",
+  ])
+    await verdict(`the near miss ${namespace}`, () =>
+      db.set(namespace, "entry", {}),
+    );
+  await verdict("a signup intent", () =>
+    db.set("registration:intents", "someone@example.test", { pdsId: "one" }),
+  );
+  for (const namespace of [
+    "migration:history",
+    "migration:operations",
+    "migration:snapshots",
+  ])
+    await verdict(`a row of ${namespace}`, () =>
+      db.set(namespace, "entry", { phase: "complete" }),
+    );
+  await verdict("a pending deletion", () =>
+    db.set(
+      "security:deletion-authorizations",
+      "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+      {
+        operationId: "operation-1",
+      },
+    ),
+  );
+  await verdict("a row of an undecoded product table", () =>
+    db.insert("active_did_transfers", {
+      did: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+      operation_id: "operation-1",
+      transfer_kind: "arrival",
+    }),
+  );
+  await verdict("an operation of an unknown kind", () =>
+    run(sql`UPDATE authority_operations SET kind = 'no-such-kind'`),
+  );
+  for (const namespace of [
+    "operations",
+    "registration:host-references",
+    "custody:refresh-pending",
+  ])
+    await verdict(`a ${namespace} row that names no operation`, () =>
+      db.set(namespace, "entry", { id: "entry" }),
+    );
+});
+
+test("a legacy session family that names the candidate's service DID is not a reference", async (t) => {
+  const f = await world(t);
+  await ordinaryState(f);
+  const [family] = await f.db.list("legacy:sessions");
+  // A copied value only: no account is placed on host `three`.
+  await f.db.set("legacy:sessions", family.key, {
+    ...family.value,
+    pdsDid: "did:web:three.example",
+  });
+  await f.guard("three");
+  // The same row says nothing about the host that really serves the account.
+  await assert.rejects(f.guard("one"), EXISTS);
 });
