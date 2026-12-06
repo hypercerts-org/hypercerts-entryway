@@ -1,3 +1,4 @@
+import type { PdsModeWorkPurpose } from "./drizzle/pds-registry-enrollment-guard.js";
 import type { pdsRegistryManifest } from "./pds-registry-manifest.js";
 export interface PdsHostConfiguration {
   hostId: string;
@@ -36,6 +37,33 @@ export interface PdsRegistryStore {
     hostId: string,
     revision: number,
   ): Promise<PdsHostRevision | undefined>;
+}
+
+/** What stands in the way of retiring one host: accounts still placed there,
+ * work still open on it, retained copies and keys, and whether the reference
+ * proof can read the authority. Counts and DIDs only. */
+export interface PdsRetirementBlockers {
+  placements: { active: number; deactivated: number; provisioning: number };
+  deletedAccounts: number;
+  operations: {
+    claimedArrivals: number;
+    reservations: Record<PdsModeWorkPurpose, number>;
+    /** Managed moves out of the host that are neither complete nor refused. A
+     * journal record that names the host as source but cannot be read as a
+     * move counts here too. */
+    outboundMoves: number;
+    /** Dispatched or recovery-approved attempts aimed at any URL of the host. */
+    uncertainAttempts: number;
+    drain: "none" | "active";
+  };
+  retention: { retainedSources: number; reservedKeys: number };
+  references: "mapped" | "unmapped";
+  /** At most 20 DIDs each, ordered, so an operator can act. */
+  samples: {
+    placements: string[];
+    outboundMoves: string[];
+    retainedSources: string[];
+  };
 }
 
 export interface PdsCredentialRegistryStore {
