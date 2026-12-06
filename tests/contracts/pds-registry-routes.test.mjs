@@ -830,7 +830,15 @@ const get = (server, path, authorization) =>
     request.on("error", reject);
   });
 
-test("`show` gives an administrator the retirement report in the serving app, null before activation, and nothing without credentials", async (t) => {
+const didFor = (name) => `did:plc:${name.padEnd(24, "a").slice(0, 24)}`;
+
+/** A seeded registry with two associated, enabled, healthy hosts, `host` and
+ * `other`; the bootstrap app listening on it; and, unless `activated` is
+ * false, the authority activated and the serving app of `createApp` listening
+ * too. `activate()` serves the serving app, once, for a test that reads the
+ * bootstrap app first. `place` puts an account on a host through the real
+ * placement authority, so the host must be enabled, and answers its DID. */
+async function servingApp(t, { activated = true } = {}) {
   const rotation = await Secp256k1Keypair.create({ exportable: true });
   const jwtJwk = {
     ...generateKeyPairSync("ec", { namedCurve: "secp256k1" }).privateKey.export(
@@ -901,56 +909,75 @@ test("`show` gives an administrator the retirement report in the serving app, nu
       await new Promise((resolve) => server.close(resolve));
     await db.close();
   });
-  const basic = (password) =>
-    `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`;
-  const admin = basic(config.adminPassword);
-  const path = "/admin/pds-registry/hosts/host";
-
-  const bootstrap = await serve(runtime.app);
-  const before = await get(bootstrap, path, admin);
-  assert.equal(before.status, 200);
-  assert.equal(JSON.parse(before.text).retirement, null);
-
-  await runtime.phase.activate(1, "activate");
-  const { app } = await createApp({
-    config,
-    db,
-    mail: createMailFeature({
-      outbox: createMailOutbox(db),
-      transport: { send: async () => {} },
-    }),
-    lifecycle,
-    registryKeyring: keyring,
-    registryTargets: verifier,
-    registryRuntime: runtime,
-  });
-  const serving = await serve(app);
-  const did = `did:plc:${"a".repeat(24)}`;
+  let serving = null;
+  const activate = async () => {
+    if (!serving) {
+      await runtime.phase.activate(1, "activate");
+      const { app } = await createApp({
+        config,
+        db,
+        mail: createMailFeature({
+          outbox: createMailOutbox(db),
+          transport: { send: async () => {} },
+        }),
+        lifecycle,
+        registryKeyring: keyring,
+        registryTargets: verifier,
+        registryRuntime: runtime,
+      });
+      serving = await serve(app);
+    }
+    return serving;
+  };
+  if (activated) await activate();
   const placement = runtime.placement;
   const ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),
     workerId: "routes-fixture",
   });
-  await insertPlacedAccount(
-    {
-      db,
-      placement,
-      ownership,
-      storage: createAccountStorage(
-        db,
-        placementClaimVerifier(placement, ownership),
-      ),
-    },
-    {
-      did,
-      email: "alice@example.test",
-      handle: "alice.example.test",
-      pdsId: "host",
-      pdsUrl: "https://host.example",
-      status: "active",
-      createdAt: new Date().toISOString(),
-    },
+  const storage = createAccountStorage(
+    db,
+    placementClaimVerifier(placement, ownership),
   );
+  const basic = (password) =>
+    `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`;
+  return {
+    db,
+    config,
+    seeded,
+    runtime,
+    basic,
+    bootstrap: await serve(runtime.app),
+    serving,
+    activate,
+    place: (hostId, name, status = "active") =>
+      insertPlacedAccount(
+        { db, placement, ownership, storage },
+        {
+          did: didFor(name),
+          email: `${name}@example.test`,
+          handle: `${name}.example.test`,
+          pdsId: hostId,
+          pdsUrl: `https://${hostId}.example`,
+          status,
+          createdAt: new Date().toISOString(),
+        },
+      ).then(() => didFor(name)),
+  };
+}
+
+test("`show` gives an administrator the retirement report in the serving app, null before activation, and nothing without credentials", async (t) => {
+  const { db, config, seeded, basic, bootstrap, activate, place } =
+    await servingApp(t, { activated: false });
+  const admin = basic(config.adminPassword);
+  const path = "/admin/pds-registry/hosts/host";
+
+  const before = await get(bootstrap, path, admin);
+  assert.equal(before.status, 200);
+  assert.equal(JSON.parse(before.text).retirement, null);
+
+  const serving = await activate();
+  const did = await place("host", "alice");
 
   const shown = await get(serving, path, admin);
   assert.equal(shown.status, 200);
