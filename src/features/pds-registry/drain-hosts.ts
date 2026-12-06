@@ -14,11 +14,12 @@ interface DrainMoveInput {
   drainId: string;
 }
 
-/** What the worker asks about a move: its saved phase and the code of its last
- * failure. */
+/** What the worker asks about a move: its saved phase, the code of its last
+ * failure, and whether it was given up. */
 interface DrainMoveStatus {
   phase: string;
   lastError: string | null;
+  abandoned: boolean;
 }
 
 export interface HostDrainerDeps {
@@ -28,6 +29,9 @@ export interface HostDrainerDeps {
   drains: PdsDrainStore;
   move(input: DrainMoveInput): Promise<unknown>;
   transferStatus(transferId: string): Promise<DrainMoveStatus | null>;
+  /** Gives up the move under that id when it has not started. Called for a
+   * cancelled run only; what it answers is not read. */
+  abandon(transferId: string): Promise<unknown>;
   /** Whether a move may read from this host now. */
   sourceReadable(hostId: string): Promise<boolean>;
   /** Whether a move may be placed on this host now. */
@@ -79,9 +83,11 @@ function collect(failures: unknown[], error: unknown): void {
  * no move exists under the id, so a move that exists is left to
  * reconciliation.
  *
- * A cancelled run is only settled. The items whose move had started end
- * `complete` or `cancelled` with that move; nothing is added, started or
- * ended for the run.
+ * A cancelled run gives up the moves that have not started and is otherwise
+ * only settled. An item whose move had started ends `complete` or `cancelled`
+ * with that move; nothing is added or started for the run.
+ * Every cancelled run of a host is settled this way on each pass, also one a
+ * new run has pushed out of the host's current run.
  */
 export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
   const { drains } = deps;
@@ -108,6 +114,15 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
       return "complete";
     }
     if (status?.phase === "refused") {
+      if (status.abandoned) {
+        // Given up by a cancel. The move ended cleanly, so the item carries
+        // no error.
+        await drains.recordOutcome(run.id, item.did, transferId, {
+          state: "abandoned",
+          errorCode: null,
+        });
+        return "complete";
+      }
       // The id is spent. The item takes a new one when it is started again.
       await drains.recordOutcome(run.id, item.did, transferId, {
         state: "pending",
@@ -273,20 +288,52 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
       await drains.complete(run.id, run.version);
   }
 
-  /** One pass over one host's cancelled run. The moves its items started are
-   * left to reconciliation: the worker only reads each move's saved state and
-   * records how the item ended with it. Nothing else is added, started or
-   * ended. */
+  /** Asks the move to give up each admitted item whose move exists and is
+   * unfinished. What the move answers is not read: the item is settled from
+   * the move's saved state afterwards, as every item is. A move that cannot
+   * be given up is left as it is. */
+  async function abandonUnstarted(
+    items: PdsDrainOpenItem[],
+    failures: unknown[],
+  ): Promise<void> {
+    for (const { transferId } of items) {
+      if (transferId === null) continue;
+      try {
+        const status = await deps.transferStatus(transferId);
+        // A move is unfinished while it has ended neither `complete` nor
+        // `refused`.
+        if (status !== null && !["complete", "refused"].includes(status.phase))
+          await deps.abandon(transferId);
+      } catch (error) {
+        collect(failures, error);
+      }
+    }
+  }
+
+  /** One pass over one host's cancelled run. A move that has not started is
+   * given up first. Every other move its items started is left to
+   * reconciliation: the worker only reads each move's saved state and records
+   * how the item ended with it. Nothing else is added, started or ended. */
   async function settleCancelled(
     failures: unknown[],
     run: PdsDrain,
   ): Promise<void> {
-    const open = await drains.listOpen(run.id, window);
-    await settleOpen(
-      run,
-      open.filter((item) => item.state === "admitted"),
-      failures,
+    const admitted = (await drains.listOpen(run.id, window)).filter(
+      (item) => item.state === "admitted",
     );
+    await abandonUnstarted(admitted, failures);
+    await settleOpen(run, admitted, failures);
+  }
+
+  /** One pass over one host: the pass of its active run if it has one, then
+   * the settling of each of its cancelled runs that still holds an `admitted`
+   * item. The run the host made last and older ones are settled alike, so a
+   * new run never leaves an older run's moves behind. */
+  async function workHost(failures: unknown[], hostId: string): Promise<void> {
+    const run = await drains.read(hostId);
+    if (run?.state === "active") await drain(failures, hostId, run);
+    for (const cancelled of await drains.cancelledWithAdmitted(hostId))
+      await settleCancelled(failures, cancelled);
   }
 
   return async function drainHosts(): Promise<void> {
@@ -297,10 +344,7 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     );
     for (const { hostId } of hosts) {
       try {
-        const run = await drains.read(hostId);
-        if (run?.state === "active") await drain(failures, hostId, run);
-        else if (run?.state === "cancelled")
-          await settleCancelled(failures, run);
+        await workHost(failures, hostId);
       } catch (error) {
         collect(failures, error);
       }
