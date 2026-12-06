@@ -2787,6 +2787,12 @@ function moveAlterations(f, { did, history, operationId }, to) {
     "the reservation is on a revision that was never stored": reservation({
       revision: 2,
     }),
+    "the reservation is on a staged revision": () =>
+      db.update(
+        "pds_host_revisions",
+        { staged_incoming_migration: true },
+        sql`host_id = ${to}`,
+      ),
     "the reservation is not for a move": reservation({
       purpose: "registration",
     }),
