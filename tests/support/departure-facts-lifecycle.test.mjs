@@ -1302,6 +1302,7 @@ test("B2 every inadmissible spare is refused with its fixed code, before spare.j
       "admittedAt",
       "allocationHead",
       "changed",
+      "mode",
       "rootCause",
       "sealDigest",
       "spareHead",

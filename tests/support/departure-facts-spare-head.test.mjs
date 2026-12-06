@@ -398,6 +398,7 @@ function guardWorld() {
         rootCause: "2026-12-07-b0-spare-rca",
         admittedAt: "2026-12-07T00:00:00.000Z",
         changed: ["tests/support/departure-facts-run.mjs"],
+        mode: "restore",
         sealDigest,
         ...overrides,
       }),
