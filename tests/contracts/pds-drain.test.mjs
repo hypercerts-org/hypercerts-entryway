@@ -941,3 +941,358 @@ test("releaseDeparted changes nothing and returns false while the move journal h
     "cancelled",
   );
 });
+
+// Cancelling a run.
+/** Item counts of a run: pending, admitted, complete and cancelled, in that
+ * order. Nothing is `abandoned` in this file. */
+const tally = (pending, admitted, complete, cancelled) => ({
+  pending,
+  admitted,
+  complete,
+  cancelled,
+  abandoned: 0,
+});
+/** Every row a move out of the host could have left, and the accounts
+ * themselves: what a cancel must leave as it was. */
+const untouched = async (db) => ({
+  accounts: await db.read("accounts"),
+  journal: await db.read("key_value_state"),
+  reservations: await db.read("pds_placement_reservations"),
+  transfers: await db.read("active_did_transfers"),
+  attempts: await db.read("external_operation_attempts"),
+});
+/** The move journal's row for a transfer id: what makes a move exist under
+ * that id. Its content is nothing the drain store reads. */
+const startedMove = (db, transferId) =>
+  db.insert("key_value_state", {
+    namespace: "migration:history",
+    key: transferId,
+    value: "opaque: the drain store does not read the journal",
+  });
+/** State, transfer id and error code of one stored item. */
+const itemState = (db) => async (did) => {
+  const { state, transfer_id, last_error_code } = (
+    await db.read("pds_host_drain_items")
+  ).find((item) => item.did === did);
+  return [state, transfer_id, last_error_code];
+};
+
+test("cancelling a run cancels every pending item, ends the run one version on, and leaves the host draining without a move, a reservation or an attempt", async (t) => {
+  const { db, drains, place, host } = await fixture(t);
+  for (const name of ["alice", "bob", "carol"]) await place("source", name);
+  const run = await drains.start("source", start());
+  assert.equal(run.finishing, 0);
+  const before = await untouched(db);
+  const cancelled = await drains.cancel("source", run.version);
+  assert.equal(cancelled.state, "cancelled");
+  assert.equal(cancelled.version, run.version + 1);
+  assert.ok(cancelled.endedAt !== null);
+  assert.equal(cancelled.finishing, 0);
+  assert.deepEqual(cancelled.counts, tally(0, 0, 0, 3));
+  assert.deepEqual(await drains.read("source"), { ...cancelled, errors: [] });
+  assert.deepEqual(await drains.listOpen(run.id, 10), []);
+  assert.ok(
+    (await db.read("pds_host_drain_items")).every(
+      (item) =>
+        item.state === "cancelled" &&
+        item.last_error_code === null &&
+        item.transfer_id === null,
+    ),
+  );
+  // The run's end leaves the lifecycle to the operator.
+  const source = await host("source");
+  assert.equal(source.lifecycle, "draining");
+  assert.equal(source.lifecycleVersion, 2);
+  assert.deepEqual(await untouched(db), before);
+});
+
+test("cancelling ends only the items whose move has not started: an admitted item with a journal row stays admitted, keeps its code and counts as finishing", async (t) => {
+  const { db, drains, place } = await fixture(t);
+  const { eq } = await import("drizzle-orm");
+  const [alice, bob, carol, dora, erin] = [
+    await place("source", "alice"),
+    await place("source", "bob"),
+    await place("source", "carol"),
+    await place("source", "dora"),
+    await place("source", "erin"),
+  ];
+  const run = await drains.start("source", start());
+  const admit = async (did, transferId) => {
+    await drains.recordAdmitted(run.id, did, transferId);
+    await startedMove(db, transferId);
+  };
+  // A move that started and is unfinished: the item shows its error.
+  await admit(alice, "transfer-alice");
+  await drains.recordOutcome(run.id, alice, "transfer-alice", {
+    state: "admitted",
+    errorCode: "OperationRecoveryRequired",
+  });
+  // A move that completed: the account is on the destination.
+  await admit(bob, "transfer-bob");
+  await drains.recordOutcome(run.id, bob, "transfer-bob", {
+    state: "complete",
+    errorCode: null,
+  });
+  await db.update(
+    "accounts",
+    { pds_id: "target" },
+    eq(db.tables.accounts.did, bob),
+  );
+  // A move refused at admission: the item waits again under its spent id.
+  await drains.recordAdmitted(run.id, carol, "transfer-carol");
+  await drains.recordOutcome(run.id, carol, "transfer-carol", {
+    state: "pending",
+    errorCode: "PdsLifecycleIneligible",
+  });
+  // An item whose move left nothing, blocked with a code.
+  await drains.recordAdmitted(run.id, dora, "transfer-dora");
+  await drains.recordOutcome(run.id, dora, "transfer-dora", {
+    state: "admitted",
+    errorCode: "DrainAccountIneligible",
+  });
+  const accounts = await db.read("accounts");
+  const cancelled = await drains.cancel("source", run.version);
+  assert.deepEqual(cancelled.counts, tally(0, 1, 1, 3));
+  assert.equal(cancelled.finishing, 1);
+  assert.deepEqual(await drains.read("source"), {
+    ...cancelled,
+    errors: [{ did: alice, errorCode: "OperationRecoveryRequired" }],
+  });
+  const stored = itemState(db);
+  assert.deepEqual(await stored(alice), [
+    "admitted",
+    "transfer-alice",
+    "OperationRecoveryRequired",
+  ]);
+  assert.deepEqual(await stored(bob), ["complete", "transfer-bob", null]);
+  // The error codes of cancelled items go with them.
+  assert.deepEqual(await stored(carol), ["cancelled", "transfer-carol", null]);
+  assert.deepEqual(await stored(dora), ["cancelled", "transfer-dora", null]);
+  assert.deepEqual(await stored(erin), ["cancelled", null, null]);
+  assert.deepEqual(await db.read("accounts"), accounts);
+});
+
+test("the same cancel answers the same run; another version, a run that is over and a host without a run are refused and change nothing", async (t) => {
+  const { drains, place, snapshot } = await fixture(t);
+  const alice = await place("source", "alice");
+  const run = await drains.start("source", start());
+  const cancelled = await drains.cancel("source", run.version);
+  const before = await snapshot();
+  assert.deepEqual(await drains.cancel("source", run.version), cancelled);
+  // A cancelled run is final: it is not cancelled again, completed or added to.
+  for (const version of [run.version + 1, run.version + 2])
+    await assert.rejects(drains.cancel("source", version), /PdsDrainConflict/);
+  await assert.rejects(
+    drains.complete(run.id, run.version + 1),
+    /PdsDrainConflict/,
+  );
+  await assert.rejects(drains.topUp(run.id), /PdsDrainConflict/);
+  // A host without a run.
+  for (const hostId of ["target", "missing"])
+    await assert.rejects(drains.cancel(hostId, 1), /PdsDrainConflict/, hostId);
+  for (const version of [0, 1.5, "1", null, undefined])
+    await assert.rejects(
+      drains.cancel("source", version),
+      /InvalidPdsDrainRequest/,
+    );
+  assert.deepEqual(await snapshot(), before);
+  // A run that completed is not cancelled either.
+  const second = await drains.start(
+    "source",
+    start(2, { commandKey: "drain-2" }),
+  );
+  await drains.recordAdmitted(second.id, alice, "transfer-2");
+  await drains.recordOutcome(second.id, alice, "transfer-2", {
+    state: "complete",
+    errorCode: null,
+  });
+  assert.equal((await drains.complete(second.id, 1)).state, "complete");
+  const finished = await snapshot();
+  for (const version of [1, 2, 3])
+    await assert.rejects(drains.cancel("source", version), /PdsDrainConflict/);
+  assert.deepEqual(await snapshot(), finished);
+});
+
+test("cancelling one host's run changes no row of another host's run, items or lifecycle", async (t) => {
+  const { db, drains, place, host } = await fixture(t);
+  const bob = await place("other", "bob");
+  const run = await drains.start("source", start());
+  const theirs = await drains.start("other", start());
+  await drains.recordAdmitted(theirs.id, bob, "transfer-bob");
+  const theirItems = (await db.read("pds_host_drain_items")).filter(
+    (item) => item.drain_id === theirs.id,
+  );
+  assert.equal(theirItems.length, 1);
+  const otherRun = await drains.read("other");
+  const otherBefore = await host("other");
+  const targetBefore = await host("target");
+  const sourceBefore = await host("source");
+  await drains.cancel("source", run.version);
+  assert.deepEqual(await host("other"), otherBefore);
+  assert.deepEqual(await host("target"), targetBefore);
+  assert.deepEqual(await host("source"), sourceBefore);
+  assert.deepEqual(await drains.read("other"), otherRun);
+  assert.equal(otherRun.state, "active", "the other run is still active");
+  assert.deepEqual(
+    (await db.read("pds_host_drain_items")).filter(
+      (item) => item.drain_id === theirs.id,
+    ),
+    theirItems,
+  );
+  // The other run is still active, and is cancelled on its own.
+  const otherCancel = await drains.cancel("other", theirs.version);
+  assert.equal(otherCancel.id, theirs.id);
+  assert.equal(otherCancel.state, "cancelled");
+});
+
+test("assertAdmitted passes only for an item that an active run holds admitted under that id", async (t) => {
+  const { db, drains, place } = await fixture(t);
+  const [alice, bob] = [
+    await place("source", "alice"),
+    await place("source", "bob"),
+  ];
+  const run = await drains.start("source", start());
+  // A pending item has no move to admit.
+  await assert.rejects(
+    drains.assertAdmitted(run.id, alice, "transfer-a"),
+    /PdsDrainConflict/,
+  );
+  await drains.recordAdmitted(run.id, alice, "transfer-a");
+  await drains.assertAdmitted(run.id, alice, "transfer-a");
+  // Another id, another item's id, and a run that does not exist.
+  for (const [drainId, did, transferId] of [
+    [run.id, alice, "transfer-other"],
+    [run.id, bob, "transfer-a"],
+    ["missing", alice, "transfer-a"],
+  ])
+    await assert.rejects(
+      drains.assertAdmitted(drainId, did, transferId),
+      /PdsDrainConflict/,
+    );
+  // bob's move has started, so the cancel leaves the item admitted. alice's
+  // did not, so hers is cancelled.
+  await drains.recordAdmitted(run.id, bob, "transfer-b");
+  await startedMove(db, "transfer-b");
+  assert.equal((await drains.cancel("source", run.version)).finishing, 1);
+  await assert.rejects(
+    drains.assertAdmitted(run.id, alice, "transfer-a"),
+    /PdsDrainConflict/,
+    "a cancelled item",
+  );
+  await assert.rejects(
+    drains.assertAdmitted(run.id, bob, "transfer-b"),
+    /PdsDrainConflict/,
+    "a cancelled run",
+  );
+  for (const [did, transferId] of [
+    ["not-a-did", "transfer-a"],
+    [alice, ""],
+    [alice, 7],
+  ])
+    await assert.rejects(
+      drains.assertAdmitted(run.id, did, transferId),
+      /InvalidPdsDrainRequest/,
+    );
+});
+
+test("on a cancelled run an outcome is stored as given unless it is pending, which ends the item cancelled; the transfer fence holds and the run is never reopened", async (t) => {
+  const { db, drains, place } = await fixture(t);
+  const [alice, bob, carol, dora, erin] = [
+    await place("source", "alice"),
+    await place("source", "bob"),
+    await place("source", "carol"),
+    await place("source", "dora"),
+    await place("source", "erin"),
+  ];
+  const run = await drains.start("source", start());
+  for (const [did, transferId] of [
+    [alice, "transfer-a"],
+    [bob, "transfer-b"],
+    [carol, "transfer-c"],
+    [dora, "transfer-d"],
+    [erin, "transfer-e"],
+  ])
+    await drains.recordAdmitted(run.id, did, transferId);
+  // Three moves have started; two items' moves have not.
+  for (const transferId of ["transfer-a", "transfer-b", "transfer-c"])
+    await startedMove(db, transferId);
+  assert.equal((await drains.cancel("source", run.version)).finishing, 3);
+  const stored = itemState(db);
+  // complete and admitted are stored as given.
+  await drains.recordOutcome(run.id, alice, "transfer-a", {
+    state: "complete",
+    errorCode: null,
+  });
+  assert.deepEqual(await stored(alice), ["complete", "transfer-a", null]);
+  await drains.recordOutcome(run.id, bob, "transfer-b", {
+    state: "admitted",
+    errorCode: "IdentityChanged",
+  });
+  assert.deepEqual(await stored(bob), [
+    "admitted",
+    "transfer-b",
+    "IdentityChanged",
+  ]);
+  // pending ends the item cancelled, with the move's code.
+  await drains.recordOutcome(run.id, carol, "transfer-c", {
+    state: "pending",
+    errorCode: "PdsLifecycleIneligible",
+  });
+  assert.deepEqual(await stored(carol), [
+    "cancelled",
+    "transfer-c",
+    "PdsLifecycleIneligible",
+  ]);
+  assert.equal((await drains.read("source")).finishing, 1);
+  // The fence: an item the cancel closed is not reopened, under its own id
+  // or a superseded one.
+  for (const [did, transferId, outcome] of [
+    [dora, "transfer-d", { state: "admitted", errorCode: null }],
+    [dora, "transfer-d", { state: "complete", errorCode: null }],
+    [erin, "transfer-old", { state: "complete", errorCode: null }],
+    [alice, "transfer-old", { state: "complete", errorCode: null }],
+  ])
+    await assert.rejects(
+      drains.recordOutcome(run.id, did, transferId, outcome),
+      /PdsDrainConflict/,
+    );
+  assert.deepEqual(await stored(dora), ["cancelled", "transfer-d", null]);
+  assert.deepEqual(await stored(erin), ["cancelled", "transfer-e", null]);
+  const after = await drains.read("source");
+  assert.equal(after.state, "cancelled");
+  assert.equal(after.version, run.version + 1);
+  assert.deepEqual(after.counts, tally(0, 1, 1, 3));
+});
+
+test("after a cancel a start with a new command key makes a new run with its own items, and leaves the cancelled run and the lifecycle as they were", async (t) => {
+  const { db, drains, place, host } = await fixture(t);
+  await place("source", "alice");
+  const first = await drains.start("source", start());
+  await drains.cancel("source", first.version);
+  const cancelledItems = await db.read("pds_host_drain_items");
+  const draining = await host("source");
+  // The host is still draining, so the start names the version the first
+  // start left it at.
+  const second = await drains.start(
+    "source",
+    start(draining.lifecycleVersion, { commandKey: "drain-2" }),
+  );
+  assert.notEqual(second.id, first.id);
+  assert.equal(second.state, "active");
+  assert.equal(second.version, 1);
+  assert.equal(second.finishing, 0);
+  assert.deepEqual(second.counts, tally(1, 0, 0, 0));
+  assert.deepEqual(await drains.read("source"), { ...second, errors: [] });
+  assert.deepEqual(
+    (await db.read("pds_host_drain_items")).filter(
+      (item) => item.drain_id !== second.id,
+    ),
+    cancelledItems,
+  );
+  assert.equal(
+    (await db.read("pds_host_drains")).find((item) => item.id === first.id)
+      .state,
+    "cancelled",
+  );
+  assert.deepEqual(await host("source"), draining);
+});

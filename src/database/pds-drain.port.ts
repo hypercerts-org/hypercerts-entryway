@@ -27,6 +27,9 @@ export interface PdsDrain {
   endedAt: number | null;
   /** Number of items in every state, including states with none. */
   counts: Record<PdsDrainItemState, number>;
+  /** Admitted items of a cancelled run: moves that started and have not
+   * finished. 0 for a run in any other state. */
+  finishing: number;
 }
 
 export interface PdsDrainItem {
@@ -72,6 +75,8 @@ export interface PdsDrainStore {
    * the transfer that holds the item may record its outcome, so a delayed
    * outcome from a superseded transfer is `PdsDrainConflict`. Replaying an
    * outcome the item already has is a no-op.
+   * On a run that is no longer active nothing is started again: a `pending`
+   * outcome is stored as `cancelled`.
    */
   recordOutcome(
     drainId: string,
@@ -96,4 +101,25 @@ export interface PdsDrainStore {
     transferId: string,
   ): Promise<boolean>;
   complete(drainId: string, expectedVersion: number): Promise<PdsDrain>;
+  /**
+   * The one authorization of a new drain move. Called inside the transaction
+   * that first writes that move's journal row, so that a cancel is either
+   * before it and refuses the move, or after it and leaves the move to finish.
+   * Throws `PdsDrainConflict` unless the run is `active` and the item is
+   * `admitted` under `transferId`.
+   */
+  assertAdmitted(
+    drainId: string,
+    did: string,
+    transferId: string,
+  ): Promise<void>;
+  /**
+   * Ends the host's latest run, which must be `active` at `expectedVersion`:
+   * the run becomes `cancelled` one version on, every `pending` item becomes
+   * `cancelled` with no error code, and so does every `admitted` item whose
+   * move has not started, read as `releaseDeparted` reads it. An `admitted`
+   * item whose move exists is left to finish. The same cancel sent again
+   * answers the cancelled run. Anything else is `PdsDrainConflict`.
+   */
+  cancel(hostId: string, expectedVersion: number): Promise<PdsDrain>;
 }
