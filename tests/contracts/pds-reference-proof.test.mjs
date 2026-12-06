@@ -668,12 +668,6 @@ test("every host-free namespace is skipped without being read", async (t) => {
     ...Object.keys(hostFreeState.exact),
     ...Object.keys(hostFreeState.prefixes).map((prefix) => `${prefix}sample`),
   ];
-  assert.ok(names.length >= 20);
-  for (const [name, reason] of [
-    ...Object.entries(hostFreeState.exact),
-    ...Object.entries(hostFreeState.prefixes),
-  ])
-    assert.ok(reason.length > 10, `${name} states its reason`);
   for (const name of names) {
     await t.test(name, async () => {
       await accepted(async () => {

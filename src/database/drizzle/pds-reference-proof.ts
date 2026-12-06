@@ -361,8 +361,7 @@ function assertInventoryPairs(group: OperationGroup): void {
  * current placement or the registry before acting. Rows of these namespaces are
  * neither parsed nor shape-checked by the reference proof. Any namespace that
  * is not here, and is not one of the operation namespaces in `operationState`,
- * is unmapped. The criterion is in
- * `decisions/2026-12-06-tech689-u09-host-free-criterion.md`.
+ * is unmapped.
  */
 export const hostFreeState = {
   exact: {
@@ -373,7 +372,7 @@ export const hostFreeState = {
     events: "Audit record of an OAuth authorization: type, DID, client, time.",
     "sms-outbox": "Queued SMS code: phone number, code, purpose, time.",
     "service-replay":
-      "Replay guard for service credentials; key is DID and jti, value an expiry.",
+      "Replay guard for service credentials; the key holds the caller's service DID, which may be a managed host's, but nothing acts on it as a host.",
     "entryway:challenges":
       "Extra-code challenge: digest, attempts, expiry, DID and security version.",
     "entryway:invites":
