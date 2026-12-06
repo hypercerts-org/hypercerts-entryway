@@ -969,10 +969,6 @@ const startedMove = (db, transferId) =>
     key: transferId,
     value: "opaque: the drain store does not read the journal",
   });
-/** Lets the database clock move on before another run is started on the same
- * host. A run's `created_at` counts milliseconds, and two runs of a host made
- * in the same one are told apart by their random ids. */
-const clockTick = () => new Promise((resolve) => setTimeout(resolve, 5));
 /** State, transfer id and error code of one stored item. */
 const itemState = (db) => async (did) => {
   const { state, transfer_id, last_error_code } = (
@@ -1101,7 +1097,6 @@ test("the same cancel answers the same run; another version, a run that is over 
     );
   assert.deepEqual(await snapshot(), before);
   // A run that completed is not cancelled either.
-  await clockTick();
   const second = await drains.start(
     "source",
     start(2, { commandKey: "drain-2" }),
@@ -1113,7 +1108,9 @@ test("the same cancel answers the same run; another version, a run that is over 
   });
   assert.equal((await drains.complete(second.id, 1)).state, "complete");
   const finished = await snapshot();
-  for (const version of [1, 2, 3])
+  // A run that completed is not cancelled either. Version 1 is left out: it
+  // is the first run's retry, and both runs can share a millisecond.
+  for (const version of [2, 3])
     await assert.rejects(drains.cancel("source", version), /PdsDrainConflict/);
   assert.deepEqual(await snapshot(), finished);
 });
@@ -1278,7 +1275,6 @@ test("after a cancel a start with a new command key makes a new run with its own
   const draining = await host("source");
   // The host is still draining, so the start names the version the first
   // start left it at.
-  await clockTick();
   const second = await drains.start(
     "source",
     start(draining.lifecycleVersion, { commandKey: "drain-2" }),
@@ -1312,7 +1308,6 @@ test("cancelling a new run leaves an earlier run's item for the same account as 
   await startedMove(db, "transfer-1");
   await drains.cancel("source", first.version);
   // A new run makes its own item for the account. Its move has not started.
-  await clockTick();
   const second = await drains.start(
     "source",
     start(2, { commandKey: "drain-2" }),
@@ -1337,4 +1332,41 @@ test("cancelling a new run leaves an earlier run's item for the same account as 
     errorCode: null,
   });
   assert.deepEqual(await byRun(first.id), [["complete", "transfer-1", null]]);
+});
+
+test("of two ended runs made in one millisecond the host's run is the one that ended later, and a cancel's retry follows it", async (t) => {
+  const { db, drains } = await fixture(t);
+  const { eq } = await import("drizzle-orm");
+  const first = await drains.start("source", start());
+  await drains.cancel("source", first.version);
+  const second = await drains.start(
+    "source",
+    start(2, { commandKey: "drain-2" }),
+  );
+  const secondCancelled = await drains.cancel("source", second.version);
+  // The earlier run is stamped as made in the same millisecond and ended
+  // just before, and is given the greater id, which alone would answer it.
+  // No item refers to either run: the host has no accounts.
+  await db.update(
+    "pds_host_drains",
+    {
+      id: "ffffffff-ffff-4fff-bfff-ffffffffffff",
+      created_at: second.createdAt,
+      ended_at: secondCancelled.endedAt - 1,
+      updated_at: secondCancelled.endedAt - 1,
+    },
+    eq(db.tables.pds_host_drains.id, first.id),
+  );
+  const current = await drains.read("source");
+  assert.equal(current.id, second.id);
+  assert.deepEqual(current, { ...secondCancelled, errors: [] });
+  // The retry of the second cancel is answered; another version is not.
+  assert.deepEqual(
+    await drains.cancel("source", second.version),
+    secondCancelled,
+  );
+  await assert.rejects(
+    drains.cancel("source", second.version + 1),
+    /PdsDrainConflict/,
+  );
 });

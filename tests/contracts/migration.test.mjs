@@ -4278,18 +4278,14 @@ async function drainStoreFixture(t) {
     asked.push(input);
     return drains.assertAdmitted(input.drainId, input.did, input.transferId);
   };
-  const startDrain = async (commandKey) => {
-    // A run's `created_at` counts milliseconds: let the clock move on, so
-    // that this run is later than one started just before it.
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    return drains.start("pds1", {
+  const startDrain = async (commandKey) =>
+    drains.start("pds1", {
       revision: 1,
       expectedLifecycleVersion: (await f.registryClient.readHost("pds1"))
         .lifecycleVersion,
       targetHostId: "pds2",
       commandKey,
     });
-  };
   return { f, drains, asked, startDrain };
 }
 

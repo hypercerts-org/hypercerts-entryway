@@ -91,14 +91,28 @@ export function createPdsDrainStore(
     if (run?.state !== "active") throw new Error("PdsDrainConflict");
     return run;
   }
-  /** The host's latest run: the one every command on the host is about. */
-  async function latestRun(hostId: string) {
-    const [run] = await db.read("pds_host_drains", {
-      where: eq(drains.host_id, hostId),
-      orderBy: [desc(drains.created_at), desc(drains.id)],
+  /** The host's current run: what every question about "the host's run" asks,
+   * as the status read and the cancel do. It is the host's active run if it
+   * has one, whatever the clock says of an earlier run; otherwise the run
+   * created last, and of two made in one millisecond the one that ended
+   * last. */
+  async function currentRun(hostId: string) {
+    const ofHost = eq(drains.host_id, hostId);
+    const [running] = await db.read("pds_host_drains", {
+      where: and(ofHost, eq(drains.state, "active")),
       limit: 1,
     });
-    return run;
+    if (running) return running;
+    const [last] = await db.read("pds_host_drains", {
+      where: ofHost,
+      orderBy: [
+        desc(drains.created_at),
+        desc(drains.ended_at),
+        desc(drains.id),
+      ],
+      limit: 1,
+    });
+    return last;
   }
   /** Pending item for every live account on the host that has none. The count
    * is exact: callers run inside a serialized top-level transaction, so no
@@ -275,7 +289,7 @@ export function createPdsDrainStore(
     },
     async read(hostId) {
       return db.transact(async () => {
-        const run = await latestRun(hostId);
+        const run = await currentRun(hostId);
         if (!run) return null;
         const rows = await db.read("pds_host_drain_items", {
           where: eq(items.drain_id, run.id),
@@ -504,7 +518,7 @@ export function createPdsDrainStore(
       if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)
         throw new Error("InvalidPdsDrainRequest");
       return db.transact(async () => {
-        const run = await latestRun(hostId);
+        const run = await currentRun(hostId);
         // The same cancel again finds the run it ended and answers it.
         if (run?.state === "cancelled" && run.version === expectedVersion + 1)
           return summarize(run);

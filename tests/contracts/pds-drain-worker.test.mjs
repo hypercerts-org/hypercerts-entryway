@@ -1046,3 +1046,62 @@ test(
     assert.deepEqual(gate.asked, ["source:source", "destination:target"]);
   },
 );
+
+test("the host's run is its active run, whatever the clock says of an earlier one: it is read, worked by a pass and cancelled", async (t) => {
+  const f = await fixture(t);
+  const alice = await f.place("source", "alice");
+  const first = await f.drains.start("source", start());
+  await f.drains.cancel("source", first.version);
+  const second = await f.drains.start(
+    "source",
+    // The host is draining since the first start moved its lifecycle version on.
+    { ...start(), expectedLifecycleVersion: 2, commandKey: "drain-2" },
+  );
+  const stampEarlier = (values) =>
+    f.db.update(
+      "pds_host_drains",
+      values,
+      eq(f.db.tables.pds_host_drains.id, first.id),
+    );
+  // Both runs made in one millisecond.
+  await stampEarlier({ created_at: second.createdAt });
+  let run = await f.drains.read("source");
+  assert.equal(run.id, second.id);
+  assert.equal(run.state, "active");
+  // And also when the clock calls the earlier run the later one.
+  await stampEarlier({ created_at: second.createdAt + 1 });
+  run = await f.drains.read("source");
+  assert.equal(run.id, second.id);
+  // A pass works that run: alice's move starts under its id and is left
+  // unfinished.
+  const m = moves({ db: f.db });
+  m.behave(async () => ({
+    phase: "source-frozen",
+    lastError: "OperationRecoveryRequired",
+    error: new HttpError(409, "OperationRecoveryRequired", "Paused"),
+  }));
+  await worker(f, m).drainHosts();
+  assert.deepEqual(moved(m), [alice]);
+  assert.equal(m.calls[0].drainId, second.id);
+  assert.deepEqual(
+    (await f.db.read("pds_host_drain_items"))
+      .filter((item) => item.drain_id === second.id)
+      .map(({ state, transfer_id, last_error_code }) => [
+        state,
+        transfer_id,
+        last_error_code,
+      ]),
+    [["admitted", m.calls[0].transferId, "OperationRecoveryRequired"]],
+  );
+  // The operator's cancel ends that run. The earlier one stays as it was.
+  const cancelled = await f.drains.cancel("source", second.version);
+  assert.equal(cancelled.id, second.id);
+  assert.equal(cancelled.state, "cancelled");
+  assert.equal(cancelled.version, second.version + 1);
+  assert.equal(cancelled.finishing, 1);
+  assert.equal(
+    (await f.db.read("pds_host_drains")).find((run) => run.id === first.id)
+      .version,
+    first.version + 1,
+  );
+});

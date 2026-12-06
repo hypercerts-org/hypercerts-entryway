@@ -60,7 +60,7 @@ export interface PdsDrainStore {
   start(hostId: string, request: PdsDrainStartRequest): Promise<PdsDrain>;
   /** Adds a pending item for each account now on the host that has none. Returns how many. */
   topUp(drainId: string): Promise<number>;
-  /** The latest run of the host, or null. */
+  /** The host's current run, or null: its active run, else the latest one. */
   read(hostId: string): Promise<PdsDrainReport | null>;
   listPending(drainId: string, limit: number): Promise<PdsDrainItem[]>;
   /** Open items, least recently updated first: a just-tried item comes last. */
@@ -114,7 +114,7 @@ export interface PdsDrainStore {
     transferId: string,
   ): Promise<void>;
   /**
-   * Ends the host's latest run, which must be `active` at `expectedVersion`:
+   * Ends the host's current run, which must be `active` at `expectedVersion`:
    * the run becomes `cancelled` one version on, every `pending` item becomes
    * `cancelled` with no error code, and so does every `admitted` item whose
    * move has not started, read as `releaseDeparted` reads it. An `admitted`
