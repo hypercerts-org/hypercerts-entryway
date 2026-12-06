@@ -332,7 +332,13 @@ case "$*" in
    if [[ "$MODE" == restart-owner-fail ]]; then rm "$SANDBOX_CHECKOUT/compose.yaml"; ln -s compose.real "$SANDBOX_CHECKOUT/compose.yaml"; fi
    touch "$barrier/ready"; for i in {1..100}; do [[ -f "$barrier/release" ]] && exit 0; sleep .1; done; exit 1;;
  *' create '*) echo pds-container;;
- *' cp '*) printf '{"dependencies":{"@atproto/pds":"${pdsRelease.atprotoPdsVersion}"}}' > "\${@: -1}";;
+ *' cp '*)
+   version="${pdsRelease.atprotoPdsVersion}"
+   # The scratch container of the preparation check is created first; a running host is read as pds*-1.
+   case "$MODE:$*" in
+     image-version-drift:*pds-container:*|running-version-drift:*-pds3-1:*) version=0.0.0;;
+   esac
+   printf '{"dependencies":{"@atproto/pds":"%s"}}' "$version" > "\${@: -1}";;
  ${Object.entries(stageLabels)
    .map(
      ([label, value]) =>
@@ -342,7 +348,7 @@ case "$*" in
  *'inspect'*'-plc-1 --format {{.Image}}'*) echo sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef;;
  *'image inspect'*'.RepoDigests'*) echo plc@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210;;
  *'image inspect'*) echo pds-image;;
- *'inspect'*'-1 --format {{.Image}}'*) echo pds-image;;
+ *'inspect'*'-1 --format {{.Image}}'*) if [[ "$MODE" == running-image-drift ]]; then echo drifted-image; else echo pds-image; fi;;
  *'inspect'*'State.Health.Status'*) echo healthy;;
  *'inspect'*'State.StartedAt'*) if [[ -f "$MOCK_DIR/restarted" ]]; then echo 'image after'; else echo 'image before'; fi;;
  *'run --rm -i --entrypoint sh'*|*'exec -i '*' sh -c '*) (cd "$(dirname "$INCOMING_SOURCE_FILES")/source" && xargs -d '\\n' sha256sum);;
@@ -418,6 +424,42 @@ test("a missing or mismatched AiaB compose/pds.yaml fails preparation closed", (
       `${mode}: ownership must not be reached`,
     );
     assert.doesNotMatch(calls, /sandbox (?:create|up)|compose /, mode);
+  }
+});
+
+test("a drifted PDS image version or running image fails preparation or start closed", () => {
+  const expectations = {
+    // Preparation stops after the sandbox exists, before anything is started.
+    "image-version-drift": [/sandbox create/, /carries @atproto\/pds 0\.0\.0/],
+    // A running host is only compared once the sandbox has been started.
+    "running-version-drift": [
+      /compose .* up -d --wait --no-deps pds3/,
+      /PDSes disagree on @atproto\/pds/,
+    ],
+    "running-image-drift": [
+      /compose .* up -d --wait --no-deps pds3/,
+      /runs image drifted-image, not the recorded/,
+    ],
+  };
+  for (const [mode, [started, refusal]] of Object.entries(expectations)) {
+    const { result, calls } = lifecycle("incoming-before-signed-submit", mode);
+    assert.notEqual(result.status, 0, mode);
+    assert.notEqual(
+      result.status,
+      75,
+      `${mode}: ownership must not be reached`,
+    );
+    assert.match(calls, started, mode);
+    assert.match(result.stderr + result.stdout, refusal, mode);
+    // Nothing after the drift check (test image builds, access, journeys) may run.
+    // Preparation already built the staged image (`compose build pds1`), which is not one of them.
+    assert.doesNotMatch(
+      calls,
+      /compose .* build (?!pds1 )|access --json/,
+      mode,
+    );
+    if (mode === "image-version-drift")
+      assert.doesNotMatch(calls, /sandbox up/, mode);
   }
 });
 

@@ -39,6 +39,7 @@ const unitContracts = new Set([
   "pds-release.test.mjs",
   "pds-release-drift.test.mjs",
   "pds-stage.test.mjs",
+  "pds-version-mentions.test.mjs",
   "dependency-graph.test.mjs",
 ]);
 

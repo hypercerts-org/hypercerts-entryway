@@ -8,7 +8,12 @@ in repository-owned documents rather than pointing readers at local spike paths.
 Project-specific acceptance matrices belong in the linked Linear document; keep
 a reference in the repository instead of a duplicate ticket-linked matrix.
 
-Build a small Entryway for multiple unchanged Bluesky reference PDS instances.
+Build a small Entryway for multiple Bluesky reference PDS instances. Every
+sandbox PDS runs the AiaB image recorded in `tests/atmosphere/pds-release.json`
+(unmodified; no fork or patch; the one exception is the staged test profile,
+which runs the recorded image plus exactly the committed #5831 port), checked for drift in three layers described
+in [testing](docs/testing.md). A developer bumps the record when a new release
+exists; no job tracks upstream releases.
 Email OTP and ePDS login behaviour are in scope. Google/GitHub OIDC is roadmap
 work excluded from initial delivery. Scaling, balancing and failover are in scope
 for resilience. The database target is SQLite and PostgreSQL through Drizzle ORM

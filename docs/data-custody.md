@@ -264,6 +264,25 @@ its existing PLC rotation authority subject to valid PLC rules and limits; do no
 replace it mechanically with the genesis arrangement or assume that its repository
 signing key is a recovery key.
 
+Every Entryway-signed move names the destination's own reserved `#atproto_kem`
+key and never the previous host's: a current PDS refuses a document that names a
+KEM key it does not hold. A fresh-create move (incoming arrival, external import
+or managed move) reads the key from `reserveKemKey` right after
+`reserveSigningKey`; a move to an account that already exists (a staged arrival
+or a retained return) reads it from the destination's
+`getRecommendedDidCredentials`. The move omits `#atproto_kem` only when the
+destination reports none: HTTP 501, HTTP 404, the XRPC `MethodNotImplemented`
+code, the 0.5.x catch-all's HTTP 400 `InvalidRequest` whose message is exactly
+`No service configured for com.atproto.server.reserveKemKey`, or, for an
+existing account, credentials that name no `atproto_kem`. Every other outcome
+(5xx, network failure, authorization refusal, a 200 reply whose key is null,
+missing or not a parseable `did:key`) fails closed with nothing signed, created
+or published. A 0.5.x destination with an app view configured answers 401, so
+fresh-create moves to it fail closed. A client-supplied staged move that names
+any other `#atproto_kem` is refused before it is recorded or published. See
+[public incoming migration](incoming-migration.md) for the persisted arrival
+contract.
+
 New registration now requires the public-only `plcRecoveryKeyDid` operator recovery
 reference. Its ordered genesis list is selected before PDS key allocation and
 retained in the pending intent; changing deployment defaults does not rewrite that
