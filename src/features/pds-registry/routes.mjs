@@ -386,12 +386,20 @@ export function mountPdsRegistryRoutes({
       guarded(async (req, res) => {
         const body = req.body;
         if (
-          !record(body, ["expectedVersion"]) ||
+          !record(body, ["drainId", "expectedVersion"]) ||
+          typeof body.drainId !== "string" ||
+          !body.drainId ||
           !Number.isSafeInteger(body.expectedVersion) ||
           body.expectedVersion < 1
         )
           throw invalid();
-        res.json(await drain.cancel(req.params.hostId, body.expectedVersion));
+        res.json(
+          await drain.cancel(
+            req.params.hostId,
+            body.drainId,
+            body.expectedVersion,
+          ),
+        );
       }),
     );
   }

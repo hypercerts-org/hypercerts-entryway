@@ -920,7 +920,7 @@ test("a cancelled run is only settled: nothing is started, added or ended, and e
   const f = await fixture(t);
   const [alice, bob, carol] = await placeThree(f);
   const dave = await f.place("source", "dave");
-  await f.drains.start("source", start());
+  const run = await f.drains.start("source", start());
   const m = moves({ db: f.db });
   // After the first account moved, every move stops unfinished.
   const unfinished = {
@@ -938,7 +938,7 @@ test("a cancelled run is only settled: nothing is started, added or ended, and e
     (item) => item.transfer_id,
   );
   // The operator cancels. The two unfinished moves are left to finish.
-  const cancelled = await f.drains.cancel("source", 1);
+  const cancelled = await f.drains.cancel("source", run.id, run.version);
   assert.deepEqual(cancelled.counts, { ...tally(0, 2, 1), cancelled: 1 });
   assert.equal(cancelled.finishing, 2);
   const called = m.calls.length;
@@ -1023,7 +1023,7 @@ test(
     assert.deepEqual(await f.stored(alice), ["admitted", id, null]);
     // The operator cancels now. Nothing of the move exists yet, so its item
     // is cancelled with the rest.
-    const cancelled = await f.drains.cancel("source", run.version);
+    const cancelled = await f.drains.cancel("source", run.id, run.version);
     assert.deepEqual(cancelled.counts, { ...tally(0, 0, 0), cancelled: 2 });
     assert.equal(cancelled.finishing, 0);
     admit();
@@ -1051,7 +1051,7 @@ test("the host's run is its active run, whatever the clock says of an earlier on
   const f = await fixture(t);
   const alice = await f.place("source", "alice");
   const first = await f.drains.start("source", start());
-  await f.drains.cancel("source", first.version);
+  await f.drains.cancel("source", first.id, first.version);
   const second = await f.drains.start(
     "source",
     // The host is draining since the first start moved its lifecycle version on.
@@ -1094,7 +1094,7 @@ test("the host's run is its active run, whatever the clock says of an earlier on
     [["admitted", m.calls[0].transferId, "OperationRecoveryRequired"]],
   );
   // The operator's cancel ends that run. The earlier one stays as it was.
-  const cancelled = await f.drains.cancel("source", second.version);
+  const cancelled = await f.drains.cancel("source", second.id, second.version);
   assert.equal(cancelled.id, second.id);
   assert.equal(cancelled.state, "cancelled");
   assert.equal(cancelled.version, second.version + 1);

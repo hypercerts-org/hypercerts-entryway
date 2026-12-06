@@ -451,6 +451,8 @@ test(
 
 const drainCancel = ["drain-cancel", "--host", "host"];
 const cancelledRun = { ...drainRun, state: "cancelled", version: 2 };
+// A cancel's request file names the run and its version.
+const cancelRequest = { drainId: drainRun.id, expectedVersion: 1 };
 
 test(
   "drain-cancel needs its request file, posts it to the cancel route and prints the selected fields only",
@@ -477,9 +479,7 @@ test(
       createdAt: 1,
       secret: "must-not-print",
     });
-    const cancelled = await cli.run([...drainCancel, ...file], {
-      expectedVersion: 1,
-    });
+    const cancelled = await cli.run([...drainCancel, ...file], cancelRequest);
     assert.equal(cancelled.code, 0);
     assert.deepEqual(JSON.parse(cancelled.stdout), {
       ...cancelledRun,
@@ -489,7 +489,7 @@ test(
     assert.deepEqual(cli.requests.at(-1), {
       method: "POST",
       path: "/admin/pds-registry/hosts/host/drain/cancel",
-      body: { expectedVersion: 1 },
+      body: cancelRequest,
     });
     // A cancel the server refuses prints the status and the stable code only.
     cli.respond(409, {
@@ -497,6 +497,7 @@ test(
       message: "operator-secret leaked here",
     });
     const stale = await cli.run([...drainCancel, ...file], {
+      ...cancelRequest,
       expectedVersion: 2,
     });
     assert.equal(stale.code, 1);
@@ -519,9 +520,7 @@ test(
           ? { ...body, note: "must-not-print" }
           : body,
       );
-      const wrong = await cli.run([...drainCancel, ...file], {
-        expectedVersion: 1,
-      });
+      const wrong = await cli.run([...drainCancel, ...file], cancelRequest);
       assert.equal(wrong.code, 1, JSON.stringify(body));
       assert.equal(wrong.stderr, `${generic}\n`);
       assert.equal(wrong.stdout, "");

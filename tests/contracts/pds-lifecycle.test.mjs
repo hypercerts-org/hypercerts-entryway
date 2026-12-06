@@ -2750,7 +2750,10 @@ test("enable is refused while a drain run is active, and after a cancel brings p
   });
   assert.equal((await registry.readHost("source")).lifecycle, "draining");
   assert.deepEqual(await candidates(), ["target"]);
-  assert.equal((await drains.cancel("source", run.version)).finishing, 1);
+  assert.equal(
+    (await drains.cancel("source", run.id, run.version)).finishing,
+    1,
+  );
   // The move is still finishing: that alone does not hold placement back.
   const enabled = await enable("enable-after-cancel");
   assert.equal(enabled.lifecycle, "enabled");

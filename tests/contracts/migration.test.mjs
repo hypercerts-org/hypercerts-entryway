@@ -4297,7 +4297,7 @@ test("with the real drain store a new move is refused once its run is cancelled,
   // Admitted, then cancelled before the move wrote anything.
   const first = await startDrain("drain-pds1");
   await drains.recordAdmitted(first.id, did, "transfer-1");
-  await drains.cancel("pds1", first.version);
+  await drains.cancel("pds1", first.id, first.version);
   const refused = await effects(f);
   await assert.rejects(
     f.migration.moveForDrain(drainMove(f, { drainId: first.id })),
@@ -4338,7 +4338,7 @@ test("with the real drain store a new move is refused once its run is cancelled,
     "authorized",
   );
   // The cancel leaves that item to finish.
-  const cancelled = await drains.cancel("pds1", second.version);
+  const cancelled = await drains.cancel("pds1", second.id, second.version);
   assert.equal(cancelled.finishing, 1);
   // The store would refuse the move now. The move that exists is not asked.
   f.authorizeDrainMove = async () => {

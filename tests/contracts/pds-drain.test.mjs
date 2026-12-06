@@ -983,7 +983,7 @@ test("cancelling a run cancels every pending item, ends the run one version on, 
   const run = await drains.start("source", start());
   assert.equal(run.finishing, 0);
   const before = await untouched(db);
-  const cancelled = await drains.cancel("source", run.version);
+  const cancelled = await drains.cancel("source", run.id, run.version);
   assert.equal(cancelled.state, "cancelled");
   assert.equal(cancelled.version, run.version + 1);
   assert.ok(cancelled.endedAt !== null);
@@ -1051,7 +1051,7 @@ test("cancelling ends only the items whose move has not started: an admitted ite
     errorCode: "DrainAccountIneligible",
   });
   const accounts = await db.read("accounts");
-  const cancelled = await drains.cancel("source", run.version);
+  const cancelled = await drains.cancel("source", run.id, run.version);
   assert.deepEqual(cancelled.counts, tally(0, 1, 1, 3));
   assert.equal(cancelled.finishing, 1);
   assert.deepEqual(await drains.read("source"), {
@@ -1072,31 +1072,51 @@ test("cancelling ends only the items whose move has not started: an admitted ite
   assert.deepEqual(await db.read("accounts"), accounts);
 });
 
-test("the same cancel answers the same run; another version, a run that is over and a host without a run are refused and change nothing", async (t) => {
+test("the same cancel answers the same run; another version, a run that is over, another host's run and a missing run are refused and change nothing", async (t) => {
   const { drains, place, snapshot } = await fixture(t);
   const alice = await place("source", "alice");
   const run = await drains.start("source", start());
-  const cancelled = await drains.cancel("source", run.version);
+  const cancelled = await drains.cancel("source", run.id, run.version);
   const before = await snapshot();
-  assert.deepEqual(await drains.cancel("source", run.version), cancelled);
+  assert.deepEqual(
+    await drains.cancel("source", run.id, run.version),
+    cancelled,
+  );
   // A cancelled run is final: it is not cancelled again, completed or added to.
   for (const version of [run.version + 1, run.version + 2])
-    await assert.rejects(drains.cancel("source", version), /PdsDrainConflict/);
+    await assert.rejects(
+      drains.cancel("source", run.id, version),
+      /PdsDrainConflict/,
+    );
   await assert.rejects(
     drains.complete(run.id, run.version + 1),
     /PdsDrainConflict/,
   );
   await assert.rejects(drains.topUp(run.id), /PdsDrainConflict/);
-  // A host without a run.
-  for (const hostId of ["target", "missing"])
-    await assert.rejects(drains.cancel(hostId, 1), /PdsDrainConflict/, hostId);
+  // The run named must be the path's host's: another host asked for this
+  // run, a host with no run, and a run that does not exist.
+  for (const [hostId, drainId] of [
+    ["target", run.id],
+    ["missing", run.id],
+    ["source", "missing"],
+  ])
+    await assert.rejects(
+      drains.cancel(hostId, drainId, run.version),
+      /PdsDrainConflict/,
+      `${hostId} ${drainId}`,
+    );
   for (const version of [0, 1.5, "1", null, undefined])
     await assert.rejects(
-      drains.cancel("source", version),
+      drains.cancel("source", run.id, version),
+      /InvalidPdsDrainRequest/,
+    );
+  for (const drainId of ["", 7, null, undefined, "d".repeat(129)])
+    await assert.rejects(
+      drains.cancel("source", drainId, run.version),
       /InvalidPdsDrainRequest/,
     );
   assert.deepEqual(await snapshot(), before);
-  // A run that completed is not cancelled either.
+  // A run that completed is not cancelled either, under any version.
   const second = await drains.start(
     "source",
     start(2, { commandKey: "drain-2" }),
@@ -1108,10 +1128,11 @@ test("the same cancel answers the same run; another version, a run that is over 
   });
   assert.equal((await drains.complete(second.id, 1)).state, "complete");
   const finished = await snapshot();
-  // A run that completed is not cancelled either. Version 1 is left out: it
-  // is the first run's retry, and both runs can share a millisecond.
-  for (const version of [2, 3])
-    await assert.rejects(drains.cancel("source", version), /PdsDrainConflict/);
+  for (const version of [1, 2, 3])
+    await assert.rejects(
+      drains.cancel("source", second.id, version),
+      /PdsDrainConflict/,
+    );
   assert.deepEqual(await snapshot(), finished);
 });
 
@@ -1129,7 +1150,7 @@ test("cancelling one host's run changes no row of another host's run, items or l
   const otherBefore = await host("other");
   const targetBefore = await host("target");
   const sourceBefore = await host("source");
-  await drains.cancel("source", run.version);
+  await drains.cancel("source", run.id, run.version);
   assert.deepEqual(await host("other"), otherBefore);
   assert.deepEqual(await host("target"), targetBefore);
   assert.deepEqual(await host("source"), sourceBefore);
@@ -1142,7 +1163,7 @@ test("cancelling one host's run changes no row of another host's run, items or l
     theirItems,
   );
   // The other run is still active, and is cancelled on its own.
-  const otherCancel = await drains.cancel("other", theirs.version);
+  const otherCancel = await drains.cancel("other", theirs.id, theirs.version);
   assert.equal(otherCancel.id, theirs.id);
   assert.equal(otherCancel.state, "cancelled");
 });
@@ -1175,7 +1196,10 @@ test("assertAdmitted passes only for an item that an active run holds admitted u
   // did not, so hers is cancelled.
   await drains.recordAdmitted(run.id, bob, "transfer-b");
   await startedMove(db, "transfer-b");
-  assert.equal((await drains.cancel("source", run.version)).finishing, 1);
+  assert.equal(
+    (await drains.cancel("source", run.id, run.version)).finishing,
+    1,
+  );
   await assert.rejects(
     drains.assertAdmitted(run.id, alice, "transfer-a"),
     /PdsDrainConflict/,
@@ -1218,7 +1242,10 @@ test("on a cancelled run an outcome is stored as given unless it is pending, whi
   // Three moves have started; two items' moves have not.
   for (const transferId of ["transfer-a", "transfer-b", "transfer-c"])
     await startedMove(db, transferId);
-  assert.equal((await drains.cancel("source", run.version)).finishing, 3);
+  assert.equal(
+    (await drains.cancel("source", run.id, run.version)).finishing,
+    3,
+  );
   const stored = itemState(db);
   // complete and admitted are stored as given.
   await drains.recordOutcome(run.id, alice, "transfer-a", {
@@ -1270,7 +1297,7 @@ test("after a cancel a start with a new command key makes a new run with its own
   const { db, drains, place, host } = await fixture(t);
   await place("source", "alice");
   const first = await drains.start("source", start());
-  await drains.cancel("source", first.version);
+  await drains.cancel("source", first.id, first.version);
   const cancelledItems = await db.read("pds_host_drain_items");
   const draining = await host("source");
   // The host is still draining, so the start names the version the first
@@ -1306,14 +1333,14 @@ test("cancelling a new run leaves an earlier run's item for the same account as 
   const first = await drains.start("source", start());
   await drains.recordAdmitted(first.id, alice, "transfer-1");
   await startedMove(db, "transfer-1");
-  await drains.cancel("source", first.version);
+  await drains.cancel("source", first.id, first.version);
   // A new run makes its own item for the account. Its move has not started.
   const second = await drains.start(
     "source",
     start(2, { commandKey: "drain-2" }),
   );
   await drains.recordAdmitted(second.id, alice, "transfer-2");
-  const cancelled = await drains.cancel("source", second.version);
+  const cancelled = await drains.cancel("source", second.id, second.version);
   assert.deepEqual(cancelled.counts, tally(0, 0, 0, 1));
   assert.equal(cancelled.finishing, 0);
   const byRun = async (drainId) =>
@@ -1334,16 +1361,20 @@ test("cancelling a new run leaves an earlier run's item for the same account as 
   assert.deepEqual(await byRun(first.id), [["complete", "transfer-1", null]]);
 });
 
-test("of two ended runs made in one millisecond the host's run is the one that ended later, and a cancel's retry follows it", async (t) => {
+test("of two ended runs made in one millisecond the host's run is the one that ended later", async (t) => {
   const { db, drains } = await fixture(t);
   const { eq } = await import("drizzle-orm");
   const first = await drains.start("source", start());
-  await drains.cancel("source", first.version);
+  await drains.cancel("source", first.id, first.version);
   const second = await drains.start(
     "source",
     start(2, { commandKey: "drain-2" }),
   );
-  const secondCancelled = await drains.cancel("source", second.version);
+  const secondCancelled = await drains.cancel(
+    "source",
+    second.id,
+    second.version,
+  );
   // The earlier run is stamped as made in the same millisecond and ended
   // just before, and is given the greater id, which alone would answer it.
   // No item refers to either run: the host has no accounts.
@@ -1360,13 +1391,36 @@ test("of two ended runs made in one millisecond the host's run is the one that e
   const current = await drains.read("source");
   assert.equal(current.id, second.id);
   assert.deepEqual(current, { ...secondCancelled, errors: [] });
-  // The retry of the second cancel is answered; another version is not.
+});
+
+test("a cancel sent again after a new run started answers the run it names and leaves the new run active", async (t) => {
+  const { drains, place } = await fixture(t);
+  await place("source", "alice");
+  const first = await drains.start("source", start());
+  const cancelled = await drains.cancel("source", first.id, first.version);
+  const second = await drains.start(
+    "source",
+    start(2, { commandKey: "drain-2" }),
+  );
+  const before = await drains.read("source");
+  assert.equal(before.id, second.id);
+  assert.equal(before.state, "active");
+  // The first cancel's request, sent again: the same answer as before.
   assert.deepEqual(
-    await drains.cancel("source", second.version),
-    secondCancelled,
+    await drains.cancel("source", first.id, first.version),
+    cancelled,
   );
-  await assert.rejects(
-    drains.cancel("source", second.version + 1),
-    /PdsDrainConflict/,
-  );
+  assert.deepEqual(await drains.read("source"), before);
+  // Nothing else the first run's request could say reaches the new run.
+  for (const version of [first.version + 1, second.version + 1])
+    await assert.rejects(
+      drains.cancel("source", first.id, version),
+      /PdsDrainConflict/,
+    );
+  assert.deepEqual(await drains.read("source"), before);
+  // The new run ends only by a request that names it.
+  const ended = await drains.cancel("source", second.id, second.version);
+  assert.equal(ended.id, second.id);
+  assert.equal(ended.state, "cancelled");
+  assert.equal(ended.version, second.version + 1);
 });

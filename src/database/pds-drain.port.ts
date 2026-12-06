@@ -27,8 +27,8 @@ export interface PdsDrain {
   endedAt: number | null;
   /** Number of items in every state, including states with none. */
   counts: Record<PdsDrainItemState, number>;
-  /** Admitted items of a cancelled run: moves that started and have not
-   * finished. 0 for a run in any other state. */
+  /** 0 unless the run is cancelled: then its admitted items, the moves that
+   * started and have not finished. Every run answer carries it. */
   finishing: number;
 }
 
@@ -114,12 +114,17 @@ export interface PdsDrainStore {
     transferId: string,
   ): Promise<void>;
   /**
-   * Ends the host's current run, which must be `active` at `expectedVersion`:
-   * the run becomes `cancelled` one version on, every `pending` item becomes
-   * `cancelled` with no error code, and so does every `admitted` item whose
-   * move has not started, read as `releaseDeparted` reads it. An `admitted`
-   * item whose move exists is left to finish. The same cancel sent again
-   * answers the cancelled run. Anything else is `PdsDrainConflict`.
+   * Cancels the run `drainId` names, which must belong to `hostId` and be
+   * `active` at `expectedVersion`: the run becomes `cancelled` one version
+   * on, every `pending` item becomes `cancelled` with no error code, and so
+   * does every `admitted` item whose move has not started, read as
+   * `releaseDeparted` reads it. An `admitted` item whose move exists is left
+   * to finish. The same cancel sent again answers the cancelled run, and can
+   * never reach another run. Anything else is `PdsDrainConflict`.
    */
-  cancel(hostId: string, expectedVersion: number): Promise<PdsDrain>;
+  cancel(
+    hostId: string,
+    drainId: string,
+    expectedVersion: number,
+  ): Promise<PdsDrain>;
 }

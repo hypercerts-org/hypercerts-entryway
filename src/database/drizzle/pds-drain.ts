@@ -92,7 +92,7 @@ export function createPdsDrainStore(
     return run;
   }
   /** The host's current run: what every question about "the host's run" asks,
-   * as the status read and the cancel do. It is the host's active run if it
+   * as the status read and the worker do. It is the host's active run if it
    * has one, whatever the clock says of an earlier run; otherwise the run
    * created last, and of two made in one millisecond the one that ended
    * last. */
@@ -514,15 +514,21 @@ export function createPdsDrainStore(
       if (item?.state !== "admitted" || item.transfer_id !== transferId)
         throw new Error("PdsDrainConflict");
     },
-    async cancel(hostId, expectedVersion) {
-      if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)
+    async cancel(hostId, drainId, expectedVersion) {
+      if (
+        !validText(drainId) ||
+        !Number.isSafeInteger(expectedVersion) ||
+        expectedVersion < 1
+      )
         throw new Error("InvalidPdsDrainRequest");
       return db.transact(async () => {
-        const run = await currentRun(hostId);
+        // The request names its run, so a retry can never reach another one.
+        const run = await readRun(drainId);
+        if (run?.host_id !== hostId) throw new Error("PdsDrainConflict");
         // The same cancel again finds the run it ended and answers it.
-        if (run?.state === "cancelled" && run.version === expectedVersion + 1)
+        if (run.state === "cancelled" && run.version === expectedVersion + 1)
           return summarize(run);
-        if (run?.state !== "active" || run.version !== expectedVersion)
+        if (run.state !== "active" || run.version !== expectedVersion)
           throw new Error("PdsDrainConflict");
         const now = await db.databaseTime();
         // The run ends first, fenced by its version: nothing is admitted for

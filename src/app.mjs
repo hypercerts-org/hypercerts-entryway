@@ -303,8 +303,8 @@ export async function createApp({
     drain: {
       start: (hostId, request) => drains.start(hostId, request),
       status: drainStatus,
-      cancel: (hostId, expectedVersion) =>
-        drains.cancel(hostId, expectedVersion),
+      cancel: (hostId, drainId, expectedVersion) =>
+        drains.cancel(hostId, drainId, expectedVersion),
     },
     phase: registryRuntime.phase,
     keyStatus: () => pdsRegistryKeyStatus(db, registryKeyring),
