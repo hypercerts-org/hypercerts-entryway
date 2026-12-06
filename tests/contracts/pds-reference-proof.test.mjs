@@ -28,10 +28,7 @@ import {
   assertOperationsDecoded,
   hostFreeState,
 } from "../../dist/src/database/drizzle/pds-reference-proof.js";
-import {
-  moveDecoder,
-  refusedMove,
-} from "../../dist/src/database/drizzle/pds-move-reference-proof.js";
+import * as moveProof from "../../dist/src/database/drizzle/pds-move-reference-proof.js";
 import {
   assertAccountPlaced,
   custodyOperationDecoders,
@@ -50,6 +47,10 @@ import { createAccountMigration } from "../../dist/src/features/pds-migration/mo
 import { createActiveDidTransferStore } from "../../dist/src/database/drizzle/active-did-transfer.js";
 import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.js";
 import { createHostDrainer } from "../../dist/src/features/pds-registry/drain-hosts.js";
+
+// Read through the namespace: a build without the decoder of a move refused at
+// admission still loads this file, and its tests then fail one by one.
+const { moveDecoder, refusedMove } = moveProof;
 
 const UNMAPPED = /PdsEnrollmentReferencesUnmapped/;
 const EXISTS = /PdsEnrollmentReferencesExist/;
