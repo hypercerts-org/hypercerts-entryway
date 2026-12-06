@@ -20,6 +20,10 @@ const lifecycleTwoNode = process.env.ACCOUNT_LIFECYCLE_TWO_NODE === "1";
 const placementTwoNode = process.env.REGISTRY_PLACEMENT_TWO_NODE === "1";
 // The goat journey is selected only by `./tests/local.sh incoming-goat-journey`.
 const goatJourney = process.env.INCOMING_GOAT_JOURNEY === "1";
+// The departure-facts build (TECH-690 B0) is selected only by
+// `./tests/local.sh departure-facts`, which runs it in the browser image of its
+// own project; the legs and the observation run in the test image, not here.
+const departureFacts = process.env.DEPARTURE_FACTS === "1";
 const defaultMatch = [
   "browser.spec.mjs",
   "account-console.spec.mjs",
@@ -102,7 +106,8 @@ if (
   mooverJourney ||
   failures ||
   placement ||
-  modeChange
+  modeChange ||
+  departureFacts
 )
   process.env.PLAYWRIGHT_NO_COPY_PROMPT = "1";
 const selected = [
@@ -172,6 +177,8 @@ const selected = [
     "incoming-public-journey.spec.mjs",
   ],
   [publicRun, "public-browser", "public-browser.spec.mjs"],
+  // Last: every explicit selector above wins, so one suite runs at a time.
+  [departureFacts, "departure-facts", "departure-facts.spec.mjs"],
 ].find(([active]) => active);
 const artifactPrefix = selected?.[1] ?? "browser";
 const transferPhase = process.env.TRANSFER_HISTORY_PHASE;
@@ -217,10 +224,12 @@ export default defineConfig({
   workers: 1,
   retries: 0,
   timeout:
-    process.env.INCOMING_BEFORE_SIGNED_SUBMIT === "1" ||
-    process.env.INCOMING_AFTER_SIGNED_PUBLICATION === "1"
-      ? 420_000
-      : 90_000,
+    artifactPrefix === "departure-facts"
+      ? 1_800_000
+      : process.env.INCOMING_BEFORE_SIGNED_SUBMIT === "1" ||
+          process.env.INCOMING_AFTER_SIGNED_PUBLICATION === "1"
+        ? 420_000
+        : 90_000,
   expect: { timeout: 20_000 },
   reporter: [
     ["list"],

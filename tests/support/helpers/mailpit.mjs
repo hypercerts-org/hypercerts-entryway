@@ -30,11 +30,13 @@ async function readJson(url, signal) {
 export async function countMailpitMessages({
   recipient,
   since,
+  excludeIds = [],
   baseUrl = process.env.MAILPIT_URL,
 }) {
   if (typeof recipient !== "string" || !recipient.includes("@"))
     throw new TypeError("Mailpit lookup requires a recipient address");
   const receivedAfter = timestamp(since);
+  const excluded = new Set(excludeIds);
   const origin = new URL(baseUrl);
   if (origin.protocol !== "https:" || origin.username || origin.password)
     throw new Error("MAILPIT_URL must use managed HTTPS without credentials");
@@ -44,6 +46,7 @@ export async function countMailpitMessages({
   const result = await readJson(endpoint, AbortSignal.timeout(5_000));
   return (result.messages ?? []).filter(
     (message) =>
+      !excluded.has(message.ID) &&
       includesRecipient(message, recipient) &&
       Date.parse(message.Created) >= receivedAfter,
   ).length;
