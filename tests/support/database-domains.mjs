@@ -44,6 +44,7 @@ export const databaseDomains = {
     "authority-phase",
     "pds-registry",
     "pds-registry-enrollment",
+    "pds-reference-proof",
     "pds-health",
     "pds-health-incidents",
     "pds-health-sweep",
