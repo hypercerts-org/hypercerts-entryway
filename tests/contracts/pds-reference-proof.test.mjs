@@ -3090,7 +3090,7 @@ test("a move without a KEM key is altered in the pieces that a KEM key would hav
     await t.test(name, () => refusedThen(f, f.proof, later[name], UNMAPPED));
 });
 
-test("a move's own fields that no row reads are accepted, and so is a rejected probe", async (t) => {
+test("a move's own fields that no row reads are accepted, and so are a rejected probe, a recovery and the operation's phase", async (t) => {
   const f = await moved(t, "one", "two");
   const bookkeeping = async () => {
     for (const [namespace, key] of [
@@ -3113,6 +3113,24 @@ test("a move's own fields that no row reads are accepted, and so is a rejected p
         "external_operation_attempts",
         { state: "rejected" },
         sql`operation_id = ${f.operationId} AND step = 'probe-target'`,
+      ),
+    ),
+  );
+  await t.test("an attempt that holds an operator's recovery", () =>
+    f.accepted(() =>
+      f.db.update(
+        "external_operation_attempts",
+        { recovery: JSON.stringify({ action: "retry-if-safe" }) },
+        sql`operation_id = ${f.operationId} AND step LIKE 'create-target:%'`,
+      ),
+    ),
+  );
+  await t.test("an operation row in another phase", () =>
+    f.accepted(() =>
+      f.db.update(
+        "authority_operations",
+        { phase: "migration-complete" },
+        sql`id = ${f.operationId}`,
       ),
     ),
   );

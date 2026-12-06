@@ -83,8 +83,10 @@ export type ReservedGroup = OperationGroup & { reservation: Reservation };
 
 /**
  * A host that one operation's evidence names. A `placement` is where the
- * operation put an account or a key, or reserved the host for one. A `history`
- * is a host the operation dealt with and left nothing on.
+ * operation put an account or a key, or reserved the host for one. A
+ * `retention` is a host that keeps the inactive copy of an account that is
+ * placed elsewhere. A `history` is a host the operation dealt with and left
+ * nothing on.
  */
 export type HostReference = {
   kind: "placement" | "retention" | "history";
