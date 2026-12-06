@@ -1,0 +1,623 @@
+commit 9950f36bc40db43294930e09b6c13f6083ea61d5
+Author:     Evelyn Osman <ashex@chipnick.com>
+AuthorDate: Sun Dec 6 13:43:32 2026 +0100
+Commit:     Evelyn Osman <ashex@chipnick.com>
+CommitDate: Sun Dec 6 13:43:32 2026 +0100
+
+    test(tech-690): drop a stray assertion from the failed-departure lifecycle test
+    
+    This work was assisted by a machine
+---
+ tests/support/departure-facts-lifecycle.test.mjs | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/tests/support/departure-facts-lifecycle.test.mjs b/tests/support/departure-facts-lifecycle.test.mjs
+index fd33204..86c0c5e 100644
+--- a/tests/support/departure-facts-lifecycle.test.mjs
++++ b/tests/support/departure-facts-lifecycle.test.mjs
+@@ -655,7 +655,6 @@ test("a failed departure is still captured, restored and gated; only leg X runs
+     assert.match(state.out, /departure-facts departure=failed/);
+     assert.match(state.out, /departure-facts captured volumes=/);
+     assert.match(state.out, /restore-gate result=passed/);
+-    assert.match(state.out);
+     assert.match(state.out, /departure-facts leg=X exit=0/);
+     assert.doesNotMatch(state.out, /departure-facts leg=[AB] /);
+     assert.ok(existsSync(join(harness.marks, "done-X")));
+
+commit e4fb8292530c80acd094eb34078bbec7f9ebf814
+Author:     Evelyn Osman <ashex@chipnick.com>
+AuthorDate: Sun Dec 6 13:36:01 2026 +0100
+Commit:     Evelyn Osman <ashex@chipnick.com>
+CommitDate: Sun Dec 6 13:36:01 2026 +0100
+
+    test(tech-690): a failed departure still yields a bundle and leg X's control cells (B0-U2b round 2)
+    
+    A failed build departure writes sidecar.json and facts.json with the observed
+    stages and marks build-summary.json departure=failed. The manifest, capture
+    and restore gate accept that mark; the runner runs only leg X (F4 (i), F6 on C),
+    writes every other cell as not-probed, and exits non-zero.
+    
+    This work was assisted by a machine
+---
+ tests/browser/departure-facts.spec.mjs           | 10 ++-
+ tests/support/departure-facts-build-run.mjs      | 83 ++++++++++++++----------
+ tests/support/departure-facts-build-run.test.mjs |  9 ++-
+ tests/support/departure-facts-build.mjs          |  2 +
+ tests/support/departure-facts-lifecycle.test.mjs | 23 +++++++
+ tests/support/departure-facts-run.mjs            | 43 ++++++++----
+ tests/support/departure-facts-run.test.mjs       | 57 ++++++++++++++++
+ tests/support/departure-facts-snapshot.mjs       | 19 +++++-
+ tests/support/departure-facts-stubs/build.mjs    | 14 +++-
+ tests/support/helpers/departure-facts.mjs        | 23 ++++++-
+ tests/support/helpers/departure-facts.test.mjs   | 21 ++++++
+ tests/support/run-departure-facts.sh             |  9 +++
+ 12 files changed, 254 insertions(+), 59 deletions(-)
+
+diff --git a/tests/browser/departure-facts.spec.mjs b/tests/browser/departure-facts.spec.mjs
+index d74310b..d5130ae 100644
+--- a/tests/browser/departure-facts.spec.mjs
++++ b/tests/browser/departure-facts.spec.mjs
+@@ -18,7 +18,10 @@ import {
+   MIGRATION_SCOPE,
+   O_PLUS_SCOPE,
+ } from "../support/helpers/departure-facts-steps.mjs";
+-import { runBuild } from "../support/departure-facts-build-run.mjs";
++import {
++  BuildDepartureFailedError,
++  runBuild,
++} from "../support/departure-facts-build-run.mjs";
+ import { authorizeGrant } from "../support/departure-facts-oauth.mjs";
+ import { createMailboxReader } from "../support/departure-facts-departure.mjs";
+ import {
+@@ -132,6 +135,8 @@ test("departure facts build: sign-ups, grants, seeding, build cells and the depa
+ 
+   const clock = createRealClock();
+   const transport = createTransport({ access, clock, phase: "build" });
++  // A failed departure is a finding, not a crash: the build wrote the bundle
++  // and its marker, and the launcher carries on to capture and leg X.
+   await runBuild({
+     transport,
+     identities,
+@@ -144,5 +149,8 @@ test("departure facts build: sign-ups, grants, seeding, build cells and the depa
+     bundleDir,
+     receiptsDir,
+     log: (line) => console.log(line),
++  }).catch((error) => {
++    if (!(error instanceof BuildDepartureFailedError)) throw error;
++    console.log(error.message);
+   });
+ });
+diff --git a/tests/support/departure-facts-build-run.mjs b/tests/support/departure-facts-build-run.mjs
+index 0a08d9a..f28b9d0 100644
+--- a/tests/support/departure-facts-build-run.mjs
++++ b/tests/support/departure-facts-build-run.mjs
+@@ -275,7 +275,49 @@ export async function runBuild({
+   writeJson(join(bundleDir, "pre-departure.json"), preDeparture);
+ 
+   const summaryBase = { departed: [], spacesEmpty: built.spacesEmpty };
+-  const fail = (account) => {
++  const destinations = {};
++  const counts = {};
++  // The files a leg loads: the sidecar (the only file that holds passwords, app
++  // passwords and grants, each grant with the refresh token the server holds
++  // now) and facts.json. A failed departure writes them too, so the bundle can
++  // be captured, restored and loaded by leg X (plan 013a §4.2).
++  const writeBundleFiles = (facts) => {
++    const sidecar = {
++      version: 1,
++      accounts: Object.fromEntries(
++        ACCOUNTS.map((account) => [
++          account,
++          {
++            did: identities[account].did,
++            email: identities[account].email,
++            handle: identities[account].handle,
++            password: identities[account].password,
++            ...(appPasswords[account]
++              ? { appPassword: appPasswords[account] }
++              : {}),
++            destination: destinations[account] ?? null,
++            grants: Object.fromEntries(
++              Object.keys(identities[account].grants ?? {}).map((label) => [
++                label,
++                holders.has(`${account}|${label}`)
++                  ? holders.get(`${account}|${label}`).exportGrant()
++                  : identities[account].grants[label],
++              ]),
++            ),
++          },
++        ]),
++      ),
++    };
++    writeJson(join(bundleDir, "sidecar.json"), sidecar);
++    writeJson(join(bundleDir, "facts.json"), facts, 0o600);
++  };
++  // A failed departure is a finding. The stages observed now are kept; if they
++  // cannot be observed either, nothing more is written and the build fails.
++  const fail = async (account, observed) => {
++    const facts =
++      observed ??
++      (await observeAccounts({ transport, accounts: identities, log }));
++    writeBundleFiles(facts);
+     writeJson(join(bundleDir, "build-summary.json"), {
+       ...summaryBase,
+       departure: "failed",
+@@ -286,9 +328,7 @@ export async function runBuild({
+   };
+ 
+   // Destination preparation for the five, then the cutover of A and B only.
+-  const destinations = {};
+   const sessions = {};
+-  const counts = {};
+   for (const account of PREPARED) {
+     const local = identities[account].email.split("@")[0];
+     const destination = {
+@@ -307,7 +347,7 @@ export async function runBuild({
+       destinations[account] = { ...destination, handle: prepared.handle };
+       counts[account] = prepared.summary;
+     } catch (error) {
+-      if (error instanceof StageFailedError) fail(account);
++      if (error instanceof StageFailedError) await fail(account);
+       throw error;
+     }
+   }
+@@ -328,7 +368,7 @@ export async function runBuild({
+     } catch (error) {
+       if (error instanceof StageFailedError) {
+         summaryBase.departed = departed;
+-        fail(account);
++        await fail(account);
+       }
+       throw error;
+     }
+@@ -344,38 +384,9 @@ export async function runBuild({
+   });
+   for (const account of ACCOUNTS)
+     if (facts.accountStages[account] !== ACCOUNT_STAGES[account].stage)
+-      fail(account);
++      await fail(account, facts);
+ 
+-  // The sidecar is the only file that holds passwords, app passwords and grants,
+-  // each grant with the refresh token the server holds now.
+-  const sidecar = {
+-    version: 1,
+-    accounts: Object.fromEntries(
+-      ACCOUNTS.map((account) => [
+-        account,
+-        {
+-          did: identities[account].did,
+-          email: identities[account].email,
+-          handle: identities[account].handle,
+-          password: identities[account].password,
+-          ...(appPasswords[account]
+-            ? { appPassword: appPasswords[account] }
+-            : {}),
+-          destination: destinations[account] ?? null,
+-          grants: Object.fromEntries(
+-            Object.keys(identities[account].grants ?? {}).map((label) => [
+-              label,
+-              holders.has(`${account}|${label}`)
+-                ? holders.get(`${account}|${label}`).exportGrant()
+-                : identities[account].grants[label],
+-            ]),
+-          ),
+-        },
+-      ]),
+-    ),
+-  };
+-  writeJson(join(bundleDir, "sidecar.json"), sidecar);
+-  writeJson(join(bundleDir, "facts.json"), facts, 0o600);
++  writeBundleFiles(facts);
+   writeJson(join(bundleDir, "build-summary.json"), {
+     ...summaryBase,
+     departure: "ok",
+diff --git a/tests/support/departure-facts-build-run.test.mjs b/tests/support/departure-facts-build-run.test.mjs
+index 041ad33..e0b5875 100644
+--- a/tests/support/departure-facts-build-run.test.mjs
++++ b/tests/support/departure-facts-build-run.test.mjs
+@@ -260,7 +260,7 @@ test("the sidecar alone holds the passwords, app passwords and grants, at mode 0
+   }
+ });
+ 
+-test("a departure that fails is a finding: the banked build rows stay, nothing else is written", async () => {
++test("a departure that fails is a finding: the banked rows, the sidecar and the observed facts are written", async () => {
+   const world = await buildWorld({ submitRefused: ["B"] });
+   try {
+     assert.ok(world.error instanceof BuildDepartureFailedError);
+@@ -274,7 +274,12 @@ test("a departure that fails is a finding: the banked build rows stay, nothing e
+       "build",
+       world.read("rows-build.json", world.receiptsDir).rows,
+     );
+-    assert.equal(existsSync(join(world.bundleDir, "facts.json")), false);
++    // The files a leg loads are written too (U2b-S1), with observed stages.
++    assert.ok(existsSync(join(world.bundleDir, "sidecar.json")));
++    const facts = world.read("facts.json");
++    assert.equal(facts.accountStages.A, "departed");
++    assert.equal(facts.accountStages.B, "destination-prepared");
++    assert.equal(world.read("sidecar.json").version, 1);
+     assert.equal(world.sandbox.accounts.A.plcEndpoint, ORIGINS.pds3);
+     assert.equal(world.sandbox.accounts.B.plcEndpoint, ORIGINS.pds1);
+   } finally {
+diff --git a/tests/support/departure-facts-build.mjs b/tests/support/departure-facts-build.mjs
+index d444915..6a4836c 100644
+--- a/tests/support/departure-facts-build.mjs
++++ b/tests/support/departure-facts-build.mjs
+@@ -92,6 +92,8 @@ if (verb === "build") {
+   }
+   // The container wrote the sidecar; the host makes sure only its owner can read it.
+   chmodSync(join(bundle, "sidecar.json"), 0o600);
++  // A failed departure still leaves the bundle (build-summary.json marks it);
++  // the runner reads the mark and carries on to leg X.
+   console.log("departure-facts build-slot=written");
+ } else if (!existsSync(join(bundle, "observed.json"))) {
+   console.error("code=DEPARTURE_FACTS_OBSERVE");
+diff --git a/tests/support/departure-facts-lifecycle.test.mjs b/tests/support/departure-facts-lifecycle.test.mjs
+index edd9dd2..fd33204 100644
+--- a/tests/support/departure-facts-lifecycle.test.mjs
++++ b/tests/support/departure-facts-lifecycle.test.mjs
+@@ -645,6 +645,29 @@ test("DID facts or account stages that differ from the manifest fail the gate",
+   }
+ });
+ 
++test("a failed departure is still captured, restored and gated; only leg X runs and the exit is non-zero", () => {
++  const ctx = run("success", {
++    env: { DEPARTURE_FACTS_STUB_DEPARTURE: "failed" },
++  });
++  try {
++    const { result, state, harness } = ctx;
++    assert.notEqual(result.status, 0);
++    assert.match(state.out, /departure-facts departure=failed/);
++    assert.match(state.out, /departure-facts captured volumes=/);
++    assert.match(state.out, /restore-gate result=passed/);
++    assert.match(state.out);
++    assert.match(state.out, /departure-facts leg=X exit=0/);
++    assert.doesNotMatch(state.out, /departure-facts leg=[AB] /);
++    assert.ok(existsSync(join(harness.marks, "done-X")));
++    assert.equal(existsSync(join(harness.marks, "started-A")), false);
++    assert.equal(existsSync(join(harness.marks, "started-B")), false);
++    assert.match(state.out, /departure-facts phase=receipts status=started/);
++    assert.match(state.out, /departure-facts phase=teardown status=started/);
++  } finally {
++    finish(ctx);
++  }
++});
++
+ test("a failed leg does not stop the others and the exit is non-zero", () => {
+   const ctx = run("success", { env: { DEPARTURE_FACTS_STUB_LEG_FAIL: "B" } });
+   try {
+diff --git a/tests/support/departure-facts-run.mjs b/tests/support/departure-facts-run.mjs
+index 6d198cb..1c0c714 100644
+--- a/tests/support/departure-facts-run.mjs
++++ b/tests/support/departure-facts-run.mjs
+@@ -114,20 +114,36 @@ export async function main(argv, deps = {}) {
+     }
+   }
+ 
+-  let result;
+-  try {
+-    result = await runLeg({
+-      group: verb,
+-      bundle,
+-      transport,
+-      clock,
+-      readPlcToken,
+-      log: stdout,
+-    });
+-  } catch {
+-    stderr("code=DEPARTURE_FACTS_LEG");
+-    return 1;
++  // After a failed departure only leg X runs (its control cells). The cells of
++  // A and B are written as not-probed rows here, with no request sent, so the
++  // merge still covers the matrix exactly once (plan 013a §4.2).
++  const groups =
++    verb === "X" && bundle.summary.departure === "failed"
++      ? ["X", "A", "B"]
++      : [verb];
++  let failed = false;
++  for (const group of groups) {
++    let result;
++    try {
++      result = await runLeg({
++        group,
++        bundle,
++        transport,
++        clock,
++        readPlcToken,
++        log: stdout,
++      });
++    } catch {
++      stderr("code=DEPARTURE_FACTS_LEG");
++      return 1;
++    }
++    writeGroupOutputs(group, result, receiptsDir, stdout);
++    failed ||= result.failed;
+   }
++  return failed ? 1 : 0;
++}
++
++function writeGroupOutputs(verb, result, receiptsDir, stdout) {
+   const notProbed = result.rows.filter(
+     (row) => row.outcome === NOT_PROBED,
+   ).length;
+@@ -149,7 +165,6 @@ export async function main(argv, deps = {}) {
+   stdout(
+     `departure-facts leg=${verb} status=${result.failed ? "failed" : "passed"} rows=${result.rows.length} not-probed=${notProbed}`,
+   );
+-  return result.failed ? 1 : 0;
+ }
+ 
+ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+diff --git a/tests/support/departure-facts-run.test.mjs b/tests/support/departure-facts-run.test.mjs
+index 6019e82..ec2a32e 100644
+--- a/tests/support/departure-facts-run.test.mjs
++++ b/tests/support/departure-facts-run.test.mjs
+@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+ import test from "node:test";
+ import {
++  NOT_PROBED,
+   PROBE_MATRIX,
+   RECEIPT_STATEMENTS,
+   groupCells,
+@@ -235,6 +236,62 @@ async function produceAllReceipts(ws) {
+   }
+ }
+ 
++test("a failed build departure goes through leg X: F4 (i) and F6 on C are probed, every other cell is not probed", async () => {
++  const ws = workspace();
++  try {
++    const buildClock = createFakeClock();
++    const buildSandbox = createFreshSandbox({
++      clock: buildClock,
++      options: { submitRefused: ["B"] },
++    });
++    await assert.rejects(
++      runBuild({
++        transport: createTransport({
++          fetchImpl: buildSandbox.fetch,
++          access: ACCESS,
++          clock: buildClock,
++          phase: "build",
++        }),
++        identities: identitiesFor(buildSandbox),
++        clock: buildClock,
++        readPlcToken: readPlcTokenFake,
++        randomSecret: () => "generated-secret",
++        bundleDir: ws.bundle,
++        receiptsDir: ws.receipts,
++        log: () => {},
++      }),
++      { name: "BuildDepartureFailedError" },
++    );
++    const result = await runVerb(ws, "X", {
++      make: ({ clock: c, options }) =>
++        createRestoredSandbox({ clock: c, options }),
++    });
++    // A failed departure is a finding: the run exits non-zero.
++    assert.equal(result.code, 1, result.err.join("\n"));
++    const rows = ["X", "A", "B"].flatMap(
++      (group) =>
++        JSON.parse(
++          readFileSync(join(ws.receipts, `rows-${group}.json`), "utf8"),
++        ).rows,
++    );
++    const probed = rows.filter((row) => row.outcome !== NOT_PROBED);
++    assert.ok(probed.length > 0);
++    for (const row of probed)
++      assert.ok(
++        (row.fact === "F4-i" && row.account === "F4i") ||
++          (row.fact === "F6" && row.account === "C"),
++        `${row.fact} ${row.account}`,
++      );
++    assert.ok(probed.some((row) => row.fact === "F4-i"));
++    assert.ok(probed.some((row) => row.fact === "F6" && row.account === "C"));
++    // Nothing is omitted: the merge (with the banked build rows) covers the matrix.
++    const merged = mergeReceipts({ receiptsDir: ws.receipts });
++    assert.equal(merged.rows.length, PROBE_MATRIX.length);
++  } finally {
++    rmSync(ws.dir, { recursive: true, force: true });
++  }
++});
++
+ test("the merge covers the matrix exactly once and writes the receipt with the step and differences tables", async () => {
+   const ws = workspace();
+   try {
+diff --git a/tests/support/departure-facts-snapshot.mjs b/tests/support/departure-facts-snapshot.mjs
+index ac24b45..333a51d 100644
+--- a/tests/support/departure-facts-snapshot.mjs
++++ b/tests/support/departure-facts-snapshot.mjs
+@@ -74,6 +74,7 @@ const files = {
+   facts: join(bundle, "facts.json"),
+   observed: join(bundle, "observed.json"),
+   sidecar: join(bundle, "sidecar.json"),
++  summary: join(bundle, "build-summary.json"),
+   gate: join(bundle, "gate.json"),
+ };
+ const projectFilter = `label=com.docker.compose.project=${project}`;
+@@ -358,6 +359,14 @@ function checkSidecar() {
+     fail("SIDECAR");
+ }
+ 
++// The build marks a failed departure in build-summary.json (a fixed token).
++function buildDepartureFailed() {
++  return (
++    existsSync(files.summary) &&
++    readJson(files.summary, "SUMMARY").departure === "failed"
++  );
++}
++
+ function loadManifest() {
+   const manifest = readJson(files.manifest, "MANIFEST");
+   try {
+@@ -389,6 +398,7 @@ function capture() {
+   const volumes = projectVolumes();
+   checkSidecar();
+   const facts = readJson(files.facts, "FACTS");
++  const departureFailed = buildDepartureFailed();
+   const images = [...collectImages().values()].sort((a, b) =>
+     a.name.localeCompare(b.name),
+   );
+@@ -422,6 +432,7 @@ function capture() {
+     volumes: entries,
+     accountStages: facts?.accountStages,
+     dids: facts?.dids,
++    ...(departureFailed ? { departure: "failed" } : {}),
+   };
+   try {
+     assertBundleManifest(manifest);
+@@ -539,9 +550,10 @@ function gate() {
+   const sameStages =
+     JSON.stringify(sortedDeep(observed.accountStages)) ===
+       JSON.stringify(sortedDeep(manifest.accountStages)) &&
+-    Object.entries(manifest.accountStages).every(
+-      ([account, stage]) => ACCOUNT_STAGES[account]?.stage === stage,
+-    );
++    (manifest.departure === "failed" ||
++      Object.entries(manifest.accountStages).every(
++        ([account, stage]) => ACCOUNT_STAGES[account]?.stage === stage,
++      ));
+   report.stages = sameStages ? "equal" : "different";
+   say(`stages=${report.stages}`, sameStages);
+   const age = Date.now() - Date.parse(manifest.capturedAt);
+@@ -586,6 +598,7 @@ function identity(outputPath) {
+       (image) =>
+         `restore-gate image name=${image.name} class=${image.class} result=${image.result}`,
+     ),
++    ...(manifest.departure === "failed" ? ["bundle-departure=failed"] : []),
+     `restore-gate head=${report.head} tree=${report.tree} dids=${report.dids} stages=${report.stages} clock=${report.clock}`,
+     "",
+   ].join("\n");
+diff --git a/tests/support/departure-facts-stubs/build.mjs b/tests/support/departure-facts-stubs/build.mjs
+index 5cba504..13a0ee2 100644
+--- a/tests/support/departure-facts-stubs/build.mjs
++++ b/tests/support/departure-facts-stubs/build.mjs
+@@ -20,9 +20,15 @@ if (process.env.DEPARTURE_FACTS_SLOT_STUB !== "1") {
+   process.exit(3);
+ }
+ const [verb, bundle] = process.argv.slice(2);
++const departureFailed = process.env.DEPARTURE_FACTS_STUB_DEPARTURE === "failed";
+ const fixedFacts = (drift) => ({
+   accountStages: Object.fromEntries(
+-    ACCOUNTS.map((account) => [account, ACCOUNT_STAGES[account].stage]),
++    ACCOUNTS.map((account) => [
++      account,
++      departureFailed && ["A", "B"].includes(account)
++        ? "destination-prepared"
++        : ACCOUNT_STAGES[account].stage,
++    ]),
+   ),
+   dids: Object.fromEntries(
+     ACCOUNTS.map((account, index) => [
+@@ -55,6 +61,12 @@ if (verb === "build") {
+     sidecar,
+     parseInt(process.env.DEPARTURE_FACTS_STUB_SIDECAR_MODE ?? "600", 8),
+   );
++  if (departureFailed)
++    writeFileSync(
++      join(bundle, "build-summary.json"),
++      JSON.stringify({ departed: [], departure: "failed" }, null, 2),
++      { mode: 0o600 },
++    );
+   console.log("departure-facts build-slot stub=written");
+ } else if (verb === "observe") {
+   writeFileSync(
+diff --git a/tests/support/helpers/departure-facts.mjs b/tests/support/helpers/departure-facts.mjs
+index bbe8733..8578467 100644
+--- a/tests/support/helpers/departure-facts.mjs
++++ b/tests/support/helpers/departure-facts.mjs
+@@ -1053,7 +1053,22 @@ export function bundleManifestViolations(manifest) {
+     accountStages: () => true,
+     dids: () => true,
+   };
+-  if (!checkRecord("manifest", manifest, rootShape, problems)) return problems;
++  // `departure` is present only as "failed": the build's departure failed, the
++  // bundle was still captured, and the stages are what was observed (013a §4.2).
++  const failedDeparture = isRecord(manifest) && manifest.departure === "failed";
++  const { departure, ...checked } = isRecord(manifest) ? manifest : {};
++  if (isRecord(manifest) && Object.hasOwn(manifest, "departure")) {
++    if (departure !== "failed") problems.push("manifest.departure: invalid");
++  }
++  if (
++    !checkRecord(
++      "manifest",
++      isRecord(manifest) ? checked : manifest,
++      rootShape,
++      problems,
++    )
++  )
++    return problems;
+ 
+   checkList(
+     "images",
+@@ -1093,7 +1108,11 @@ export function bundleManifestViolations(manifest) {
+     for (const account of ACCOUNTS)
+       if (!Object.hasOwn(stages, account))
+         problems.push(`accountStages.${account}: missing`);
+-      else if (stages[account] !== ACCOUNT_STAGES[account].stage)
++      else if (
++        failedDeparture
++          ? ![...STAGES, "unknown"].includes(stages[account])
++          : stages[account] !== ACCOUNT_STAGES[account].stage
++      )
+         problems.push(`accountStages.${account}: invalid`);
+     const extra = Object.keys(stages).filter((k) => !ACCOUNTS.includes(k));
+     if (extra.length > 0)
+diff --git a/tests/support/helpers/departure-facts.test.mjs b/tests/support/helpers/departure-facts.test.mjs
+index 6368fb0..9604edf 100644
+--- a/tests/support/helpers/departure-facts.test.mjs
++++ b/tests/support/helpers/departure-facts.test.mjs
+@@ -896,6 +896,27 @@ const goodManifest = () => ({
+   ),
+ });
+ 
++test("a manifest marked departure=failed accepts observed stages and nothing else", () => {
++  const failed = goodManifest();
++  failed.departure = "failed";
++  failed.accountStages.B = "destination-prepared";
++  assert.deepEqual(bundleManifestViolations(failed), []);
++  failed.accountStages.B = "somewhere";
++  assert.deepEqual(bundleManifestViolations(failed), [
++    "accountStages.B: invalid",
++  ]);
++  const unmarked = goodManifest();
++  unmarked.accountStages.B = "destination-prepared";
++  assert.deepEqual(bundleManifestViolations(unmarked), [
++    "accountStages.B: invalid",
++  ]);
++  const odd = goodManifest();
++  odd.departure = "ok";
++  assert.deepEqual(bundleManifestViolations(odd), [
++    "manifest.departure: invalid",
++  ]);
++});
++
+ test("a complete bundle manifest of fixed tokens is accepted", () => {
+   assert.deepEqual(bundleManifestViolations(goodManifest()), []);
+   assertBundleManifest(goodManifest());
+diff --git a/tests/support/run-departure-facts.sh b/tests/support/run-departure-facts.sh
+index 8752bfa..dcd26d8 100644
+--- a/tests/support/run-departure-facts.sh
++++ b/tests/support/run-departure-facts.sh
+@@ -40,6 +40,14 @@ trap 'stop_legs; exit 143' TERM
+ phase build
+ node "$build_slot" build "$bundle" || refuse build
+ finished build
++# A failed departure is a finding: the bundle is still captured and restored,
++# only leg X runs (its control cells), and the run exits non-zero.
++departure_failed=0
++if grep -q '"departure": "failed"' "$bundle/build-summary.json" 2>/dev/null; then
++  departure_failed=1
++  legs=(X)
++  echo 'departure-facts departure=failed: only leg X runs'
++fi
+ 
+ phase capture
+ snapshot stop || refuse capture
+@@ -89,6 +97,7 @@ for index in "${!pids[@]}"; do
+   (( status == 0 )) || result=1
+ done
+ pids=()
++(( departure_failed == 0 )) || result=1
+ (( result == 0 )) && finished legs || printf 'departure-facts phase=legs status=failed\n'
+ 
+ phase receipts
