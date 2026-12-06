@@ -28,6 +28,7 @@ import { RECEIPT_STATEMENTS } from "./helpers/departure-facts.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
+const realTar = spawnSync("which", ["tar"], { encoding: "utf8" }).stdout.trim();
 const realPython = spawnSync("which", ["python3"], {
   encoding: "utf8",
 }).stdout.trim();
@@ -1913,7 +1914,7 @@ const anchorOf = (owner) => join(owner, "pre-capture.json");
 const readAnchor = (owner) => JSON.parse(readFileSync(anchorOf(owner), "utf8"));
 
 // Runs the snapshot script's own `stop` verb against a held run.
-function directStop(held, owner, verb = "stop") {
+function directStop(held, owner, verb = "stop", extraEnv = {}) {
   const project = `hypercerts-entryway-${createHash("sha256")
     .update(`${basename(owner)}\n`)
     .digest("hex")
@@ -1937,6 +1938,8 @@ function directStop(held, owner, verb = "stop") {
         DOCKER_CONTEXT: "rootless",
         ENTRYWAY_DOCKER_BIN: join(held.harness.dir, "bin/docker"),
         ENTRYWAY_GIT_BIN: join(held.harness.dir, "bin/git"),
+        ENTRYWAY_TAR_BIN: realTar,
+        ...extraEnv,
       },
     },
   );
@@ -3309,4 +3312,99 @@ test("C7 the spare's operator comments name both modes and match the code", () =
     "utf8",
   );
   assert.match(module.split("\n").slice(0, 8).join("\n"), /admit-capture-late/);
+});
+
+// --- the tar binary (S4036) ---------------------------------------------------
+
+// A directory holding every executable on the current PATH except `tar`, so a
+// run that looks for tar finds none while node, bash and the rest still resolve.
+function pathWithoutTar(directory) {
+  const farm = join(directory, "no-tar");
+  mkdirSync(farm);
+  const linked = new Set(["tar"]);
+  for (const entry of (process.env.PATH ?? "").split(":")) {
+    if (!entry || !existsSync(entry)) continue;
+    for (const name of readdirSync(entry)) {
+      if (linked.has(name)) continue;
+      linked.add(name);
+      symlinkSync(join(entry, name), join(farm, name));
+    }
+  }
+  return farm;
+}
+
+test("S4036 the capture archives host state with ENTRYWAY_TAR_BIN, never with a tar found on PATH", () => {
+  const { held, owner } = heldBundle();
+  try {
+    const bundle = join(owner, "bundle");
+    for (const path of [
+      join(owner, "seal.json"),
+      join(bundle, "archives"),
+      join(bundle, "gate.json"),
+      join(bundle, "observed.json"),
+      join(bundle, "manifest.json"),
+      join(held.harness.dir, "running"),
+    ])
+      rmSync(path, { recursive: true, force: true });
+    const poisoned = join(held.harness.dir, "poisoned");
+    mkdirSync(poisoned);
+    writeFileSync(
+      join(poisoned, "tar"),
+      `#!/bin/bash\ntouch "${held.harness.marks}/poisoned-tar"\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    const captured = directStop(held, owner, "capture", {
+      PATH: `${poisoned}:${held.harness.env.PATH}`,
+    });
+    assert.equal(captured.result.status, 0, captured.out);
+    assert.match(captured.out, /captured volumes=4 /);
+    assert.equal(existsSync(join(held.harness.marks, "poisoned-tar")), false);
+    assert.ok(existsSync(join(bundle, "archives/host-state.tar")));
+  } finally {
+    finish(held);
+  }
+});
+
+test("S4036 a missing tar stops the main run before the build phase with the fixed code", () => {
+  const harness = newHarness("success");
+  const result = spawnSync(
+    "bash",
+    [join(root, "tests/local.sh"), "departure-facts"],
+    {
+      encoding: "utf8",
+      timeout: 120000,
+      env: {
+        ...harness.env,
+        PATH: `${join(harness.dir, "bin")}:${pathWithoutTar(harness.dir)}`,
+      },
+    },
+  );
+  const state = settle(harness, result);
+  try {
+    assert.equal(result.status, 2, state.out);
+    assert.match(state.out, /code=DEPARTURE_FACTS_TOOLS/);
+    assert.doesNotMatch(
+      state.out,
+      /departure-facts phase=(build|capture|restore|gate|legs|receipts) /,
+    );
+    assert.deepEqual(readdirSync(harness.marks), []);
+  } finally {
+    dispose(harness, state);
+  }
+});
+
+test("S4036 a missing tar stops the spare before spare.json and before any state-changing call", () => {
+  const { held, owner } = heldBundle();
+  try {
+    const attempt = spare(held, owner, {
+      env: {
+        PATH: `${join(held.harness.dir, "bin")}:${pathWithoutTar(held.harness.dir)}`,
+      },
+    });
+    assert.equal(attempt.result.status, 2, attempt.out);
+    refusedCleanly(attempt, owner, "TOOLS");
+    assert.doesNotMatch(attempt.out, /spare-admission/);
+  } finally {
+    finish(held);
+  }
 });

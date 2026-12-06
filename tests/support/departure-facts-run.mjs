@@ -171,4 +171,12 @@ function writeGroupOutputs(verb, result, receiptsDir, stdout) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
-  main(process.argv.slice(2)).then((code) => process.exit(code));
+  main(process.argv.slice(2)).then(
+    (code) => process.exit(code),
+    () => {
+      // Fixed code only: an error message or stack could carry a path or a
+      // response fragment.
+      console.error("code=DEPARTURE_FACTS_RUN");
+      process.exit(1);
+    },
+  );

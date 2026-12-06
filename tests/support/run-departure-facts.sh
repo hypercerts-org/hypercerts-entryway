@@ -28,6 +28,13 @@ phase() { guard; printf 'departure-facts phase=%s status=started\n' "$1"; }
 finished() { printf 'departure-facts phase=%s status=finished\n' "$1"; }
 refuse() { printf 'departure-facts phase=%s status=failed\n' "$1"; exit "${2:-1}"; }
 
+# The capture archives host state with tar. The launcher resolves it once, as
+# tests/local.sh does for git, and the snapshot script takes only that path. A
+# missing tar is found before anything is spent.
+ENTRYWAY_TAR_BIN=$(command -v tar || true)
+export ENTRYWAY_TAR_BIN
+[[ -n "$ENTRYWAY_TAR_BIN" ]] || { echo 'code=DEPARTURE_FACTS_TOOLS' >&2; exit 2; }
+
 pids=()
 stop_legs() {
   local pid

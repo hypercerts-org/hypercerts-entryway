@@ -94,7 +94,7 @@ function grantNotes(identities) {
       .filter(Boolean);
   const all = (label, test) => {
     const list = grants(label);
-    return list.length > 0 && list.every(test);
+    return list.length > 0 && list.every((grant) => test(grant));
   };
   return {
     O: {

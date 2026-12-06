@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
@@ -9,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import {
   NOT_PROBED,
@@ -401,6 +402,138 @@ test("B6 the spare's merge refuses unless the build rows match the seal, and the
         mergeReceipts({ receiptsDir: ws.receipts, sealPath: seal(rowsDigest) }),
       /group A missing/,
     );
+  } finally {
+    rmSync(ws.dir, { recursive: true, force: true });
+  }
+});
+
+const repositoryRoot = resolve(import.meta.dirname, "../..");
+
+test("S9383: a runner failure after the leg ran prints one fixed code and no stack", () => {
+  const ws = workspace();
+  try {
+    // The child process runs the real entry point against the in-memory sandbox
+    // (a preload installs it as `fetch`) and with a clock that jumps forward on
+    // every read, so the leg finishes at once. The receipts path is a file, so
+    // writing the rows throws after the leg ran: `main` rejects.
+    const fakes = join(import.meta.dirname, "departure-facts-fakes.mjs");
+    const preload = join(ws.dir, "preload.mjs");
+    writeFileSync(
+      preload,
+      [
+        `import { writeFileSync } from "node:fs";`,
+        `import { join } from "node:path";`,
+        `import { createFakeClock, createRestoredSandbox, makeBundle } from ${JSON.stringify(fakes)};`,
+        `const sandbox = createRestoredSandbox({ clock: createFakeClock() });`,
+        `const bundle = makeBundle(sandbox);`,
+        `const files = { sidecar: bundle.sidecar, facts: bundle.facts, "pre-departure": bundle.preDeparture, "build-summary": bundle.summary };`,
+        `for (const [name, value] of Object.entries(files)) writeFileSync(join(process.env.BUNDLE, name + ".json"), JSON.stringify(value));`,
+        `globalThis.fetch = sandbox.fetch;`,
+        `const realNow = Date.now; let reads = 0;`,
+        `Date.now = () => realNow() + reads++ * 600000;`,
+      ].join("\n"),
+    );
+    const notDirectory = join(ws.dir, "not-a-directory");
+    writeFileSync(notDirectory, "");
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        preload,
+        join(import.meta.dirname, "departure-facts-run.mjs"),
+        "A",
+        ws.bundle,
+        join(notDirectory, "receipts"),
+      ],
+      {
+        encoding: "utf8",
+        timeout: 60000,
+        env: {
+          PATH: process.env.PATH,
+          BUNDLE: ws.bundle,
+          INCOMING_ACCESS_PATH: ws.accessPath,
+        },
+      },
+    );
+    assert.equal(child.status, 1, child.stderr);
+    assert.equal(child.stderr, "code=DEPARTURE_FACTS_RUN\n");
+    assert.doesNotMatch(child.stderr, /\n\s+at /);
+  } finally {
+    rmSync(ws.dir, { recursive: true, force: true });
+  }
+});
+
+// S8707: the merge entry point accepts only the paths the launcher builds.
+const MERGE_CLI = join(import.meta.dirname, "departure-facts-merge.mjs");
+const mergeCli = (...args) =>
+  spawnSync(process.execPath, [MERGE_CLI, ...args], {
+    encoding: "utf8",
+    timeout: 60000,
+    env: { PATH: process.env.PATH },
+  });
+
+function admittedReceipts(run) {
+  const unique = `merge-cli-${randomBytes(8).toString("hex")}`;
+  const top = join(repositoryRoot, "tests/artifacts", unique);
+  const receipts = join(top, "receipts");
+  mkdirSync(receipts, { recursive: true });
+  try {
+    run({ top, receipts });
+  } finally {
+    rmSync(top, { recursive: true, force: true });
+  }
+}
+
+test("S8707: the merge entry point refuses a receipts directory outside tests/artifacts, a dotted one or a wrong name, and writes nothing", () => {
+  const ws = workspace();
+  try {
+    const outside = mergeCli(ws.receipts);
+    assert.equal(outside.status, 1);
+    assert.equal(outside.stderr, "code=DEPARTURE_FACTS_RECEIPT_PATH\n");
+    assert.equal(readdirSync(ws.receipts).includes("receipt.md"), false);
+    admittedReceipts(({ top, receipts }) => {
+      mkdirSync(join(top, "elsewhere"));
+      const dotted = mergeCli(`${top}/elsewhere/../receipts`);
+      assert.equal(dotted.stderr, "code=DEPARTURE_FACTS_RECEIPT_PATH\n");
+      const renamed = join(top, "rows");
+      mkdirSync(renamed);
+      const wrongName = mergeCli(renamed);
+      assert.equal(wrongName.stderr, "code=DEPARTURE_FACTS_RECEIPT_PATH\n");
+      const relative = mergeCli(
+        join("tests/artifacts", top.split("/").pop(), "receipts"),
+      );
+      assert.equal(relative.stderr, "code=DEPARTURE_FACTS_RECEIPT_PATH\n");
+      for (const result of [dotted, wrongName, relative])
+        assert.equal(result.status, 1);
+      assert.equal(readdirSync(receipts).includes("receipt.md"), false);
+    });
+  } finally {
+    rmSync(ws.dir, { recursive: true, force: true });
+  }
+});
+
+test("S8707: the merge entry point refuses a seal outside tests/.runtime/departure-facts-<suffix>/ and admits an allowed receipts directory", () => {
+  const ws = workspace();
+  try {
+    const seal = join(ws.dir, "seal.json");
+    writeFileSync(seal, JSON.stringify({ rowsBuild: "absent" }));
+    admittedReceipts(({ receipts }) => {
+      const elsewhere = mergeCli(receipts, seal);
+      assert.equal(elsewhere.status, 1);
+      assert.equal(elsewhere.stderr, "code=DEPARTURE_FACTS_RECEIPT_PATH\n");
+      const lookalike = mergeCli(
+        receipts,
+        join(repositoryRoot, "tests/.runtime/other/seal.json"),
+      );
+      assert.equal(lookalike.stderr, "code=DEPARTURE_FACTS_RECEIPT_PATH\n");
+      assert.equal(readdirSync(receipts).includes("receipt.md"), false);
+      // An admitted directory reaches the merge, which then refuses the
+      // missing group rows with its own message, not the path code.
+      const admitted = mergeCli(receipts);
+      assert.equal(admitted.status, 1);
+      assert.doesNotMatch(admitted.stderr, /RECEIPT_PATH/);
+      assert.match(admitted.stderr, /\S/);
+    });
   } finally {
     rmSync(ws.dir, { recursive: true, force: true });
   }

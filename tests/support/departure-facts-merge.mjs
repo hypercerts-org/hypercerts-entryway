@@ -4,8 +4,8 @@
 // module, the banked notes from the build.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   GROUPS,
   PROBE_MATRIX,
@@ -170,6 +170,44 @@ export function mergeReceipts({ receiptsDir, sealPath }) {
   return { rows, text };
 }
 
+class ReceiptPathError extends Error {
+  constructor() {
+    super("code=DEPARTURE_FACTS_RECEIPT_PATH");
+    this.name = "ReceiptPathError";
+  }
+}
+
+const REPOSITORY_ROOT = resolve(fileURLToPath(import.meta.url), "../../..");
+const RECEIPTS_UNDER = join(REPOSITORY_ROOT, "tests/artifacts");
+const SEAL_PATTERN = /^departure-facts-[A-Za-z0-9]+$/;
+
+const isNormalAbsolute = (path) =>
+  typeof path === "string" && isAbsolute(path) && resolve(path) === path;
+
+// The command line takes only the paths the launcher builds: the receipts
+// directory `<repository>/tests/artifacts/<project>[/spare]/receipts` and, for
+// the spare, `<repository>/tests/.runtime/departure-facts-<suffix>/seal.json`.
+// Anything else is refused before a file is read or written.
+function launcherPaths(receiptsDir, sealPath) {
+  const inArtifacts =
+    isNormalAbsolute(receiptsDir) &&
+    receiptsDir.startsWith(`${RECEIPTS_UNDER}/`) &&
+    receiptsDir.endsWith("/receipts");
+  const sealDirectory =
+    sealPath === undefined || !isNormalAbsolute(sealPath)
+      ? undefined
+      : resolve(sealPath, "..");
+  const sealAllowed =
+    sealPath === undefined ||
+    (sealDirectory !== undefined &&
+      resolve(sealDirectory, "..") ===
+        join(REPOSITORY_ROOT, "tests/.runtime") &&
+      SEAL_PATTERN.test(sealDirectory.split("/").pop()) &&
+      sealPath === join(sealDirectory, "seal.json"));
+  if (!inArtifacts || !sealAllowed) throw new ReceiptPathError();
+  return { receiptsDir, sealPath };
+}
+
 // `node departure-facts-merge.mjs <receipts-directory> [<seal.json>]`: the receipts
 // phase of the runner; the spare passes the seal, which the banked build rows must
 // match. A refusal prints the merge error (counts only) and exits non-zero.
@@ -178,15 +216,18 @@ if (
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   try {
-    const { rows } = mergeReceipts({
-      receiptsDir: process.argv[2],
-      sealPath: process.argv[3],
-    });
+    const { receiptsDir, sealPath } = launcherPaths(
+      process.argv[2],
+      process.argv[3],
+    );
+    const { rows } = mergeReceipts({ receiptsDir, sealPath });
     console.log(`departure-facts receipt=written rows=${rows.length}`);
   } catch (error) {
     console.error(
       error instanceof Error &&
-        ["ReceiptMergeError", "ReceiptSealError"].includes(error.name)
+        ["ReceiptMergeError", "ReceiptSealError", "ReceiptPathError"].includes(
+          error.name,
+        )
         ? error.message
         : "code=DEPARTURE_FACTS_RECEIPT",
     );

@@ -31,6 +31,13 @@ snapshot() { node "$root/tests/support/departure-facts-snapshot.mjs" "$@"; }
 phase() { guard; printf 'departure-facts spare phase=%s status=started\n' "$1"; }
 finished() { printf 'departure-facts spare phase=%s status=finished\n' "$1"; }
 
+# The capture archives host state with tar. The launcher resolves it once, as
+# tests/local.sh does for git, and the snapshot script takes only that path. A
+# missing tar is found before anything is spent.
+ENTRYWAY_TAR_BIN=$(command -v tar || true)
+export ENTRYWAY_TAR_BIN
+[[ -n "$ENTRYWAY_TAR_BIN" ]] || { echo 'code=DEPARTURE_FACTS_TOOLS' >&2; exit 2; }
+
 # Admission: read-only; a refusal here leaves no spare.json and consumes nothing.
 guard admission
 node "$root/tests/support/departure-facts-spare.mjs" admit || exit 1

@@ -589,7 +589,13 @@ function capture(bySpare = false) {
     );
   }
   const stateTar = join(archives, "host-state.tar");
-  execFileSync("tar", ["-C", checkout, "-cpf", stateTar, "state"]);
+  execFileSync(requireExecutable(process.env.ENTRYWAY_TAR_BIN), [
+    "-C",
+    checkout,
+    "-cpf",
+    stateTar,
+    "state",
+  ]);
   chmodSync(stateTar, 0o600);
   index.stateTar = fileDigest(stateTar);
   copyFileSync(composePath, join(archives, "host-compose.yaml"));
