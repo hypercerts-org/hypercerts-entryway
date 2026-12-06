@@ -90,6 +90,42 @@ async function assertBrandAndCsp(page, response, background, focus) {
 
 test.describe.configure({ mode: "serial" });
 
+test("issuer landing page offers only user destinations", async ({ page }) => {
+  const landingUrl = new URL("/", config.issuer).href;
+  const loginUrl = new URL("/login", config.issuer).href;
+  const accountUrl = new URL("/account", config.issuer).href;
+  const response = await page.goto(landingUrl);
+  expect(response?.status()).toBe(200);
+  await expect(page).toHaveURL(landingUrl);
+  const policy = response?.headers()["content-security-policy"];
+  expect(policy?.split(";").map((directive) => directive.trim())).toEqual(
+    expect.arrayContaining([
+      "default-src 'none'",
+      "form-action 'self'",
+      "frame-ancestors 'none'",
+      "base-uri 'none'",
+    ]),
+  );
+
+  const signIn = page.getByRole("link", { name: "Sign in", exact: true });
+  await expect(signIn).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Account settings", exact: true }),
+  ).toBeVisible();
+  const destinations = await page
+    .locator("a[href]")
+    .evaluateAll((links) => links.map((link) => link.href));
+  expect(destinations.sort()).toEqual([accountUrl, loginUrl]);
+  await expect(page.locator("body")).not.toContainText(
+    /test account|test application|test mailbox/i,
+  );
+
+  await signIn.click();
+  await expect(page).toHaveURL(loginUrl);
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+  await expect(page.getByLabel("Email address")).toBeVisible();
+});
+
 test("trusted client branding falls back to Entryway for standalone sign-in", async ({
   browser,
 }) => {
