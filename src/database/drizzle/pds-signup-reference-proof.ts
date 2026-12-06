@@ -30,7 +30,7 @@ const attemptMethods = new Map([
 
 /** The reservation's host revision is an associated, non-staged stock revision. */
 function associatedRevision(context: ProofContext, reservation: Reservation) {
-  const { canonicalEndpoint } = context.candidate;
+  const { canonicalEndpoint } = context;
   const key = revisionKey(reservation.host_id, reservation.revision);
   const revision = context.revisionsByKey.get(key);
   if (

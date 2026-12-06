@@ -2,7 +2,6 @@ import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import { validateCustodyObservation } from "../../plc/custody-observation.js";
 import { validateCustodyInventory } from "../../plc/custody.js";
 import { canonicalJson } from "../../plc/canonical.js";
-import type { CustodyInventory, CustodyObservation } from "../../plc/types.js";
 
 type Rows<K extends Parameters<DatabaseExecutor["read"]>[0]> = StoredRow<K>[];
 export type Reservation = StoredRow<"pds_placement_reservations">;
@@ -35,7 +34,11 @@ type Indexes = {
   accountsByDid: Map<string, StoredRow<"accounts">>;
   custodyByKey: Map<string, StoredRow<"custody_operations">>;
 };
-export type ProofContext = Evidence & Indexes & { candidate: Candidate };
+/** What a decoder may use: the evidence and how to compare endpoints. */
+export type ProofContext = Evidence &
+  Indexes & { canonicalEndpoint: (value: string) => string };
+type CustodyObservation = ReturnType<typeof validateCustodyObservation>;
+type CustodyInventory = ReturnType<typeof validateCustodyInventory>;
 
 /** A decoded state row: its stored row and the JSON object it holds. */
 export type StateEntry = { row: StateRow; value: Record<string, unknown> };
@@ -433,7 +436,11 @@ export async function assertOperationsDecoded(
 ): Promise<void> {
   const evidence = await readEvidence(db);
   const indexes = indexEvidence(evidence);
-  const context: ProofContext = { ...evidence, ...indexes, candidate };
+  const context: ProofContext = {
+    ...evidence,
+    ...indexes,
+    canonicalEndpoint: candidate.canonicalEndpoint,
+  };
   const { groups, otherState, stray } = partitionEvidence(evidence, indexes);
   const all = [...groups.values()];
   const withoutReservation = all.filter((group) => !group.reservation);

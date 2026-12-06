@@ -231,6 +231,7 @@ test("one signup missing or altered in any piece stays unmapped beside a valid o
   const { db, signups, guard, rolledBack, run } = await world(t);
   await guard("three");
   const { did, operationId } = signups.one;
+  const other = signups.two;
   const signed = async () =>
     (await db.read("custody_history")).find(
       (row) => row.operation_id === operationId && row.kind === "signed",
@@ -322,6 +323,28 @@ test("one signup missing or altered in any piece stays unmapped beside a valid o
       db.set("custody:refresh-pending", did, {
         error: "SomethingElse",
         operationId,
+      }),
+    "signed event is re-pointed to the other signup": () =>
+      run(
+        sql`UPDATE custody_history SET operation_id = ${other.operationId} WHERE operation_id = ${operationId} AND kind = 'signed'`,
+      ),
+    "observed event is re-pointed to the other signup": () =>
+      run(
+        sql`UPDATE custody_history SET operation_id = ${other.operationId} WHERE operation_id = ${operationId} AND kind = 'observed'`,
+      ),
+    "attempt is re-pointed to the other signup": () =>
+      run(
+        sql`UPDATE external_operation_attempts SET operation_id = ${other.operationId} WHERE operation_id = ${operationId} AND step = 'create-account'`,
+      ),
+    "journal is re-pointed to the other signup": async () =>
+      db.set("operations", `create:${did}`, {
+        ...(await db.get("operations", `create:${did}`)),
+        authorityOperationId: other.operationId,
+      }),
+    "host reference is re-pointed to the other signup": async () =>
+      db.set("registration:host-references", did, {
+        ...(await db.get("registration:host-references", did)),
+        operationId: other.operationId,
       }),
     "observed event is removed": () =>
       run(
@@ -452,6 +475,105 @@ test("a host reference is refused before later evidence is read", async (t) => {
       }),
       /rollback-reference-proof/,
     ),
+  );
+});
+
+test("refusals made after the reservation loop never replace a host reference", async (t) => {
+  const { db, signups, proof, run } = await world(t);
+  const { operationId } = signups.one;
+  const refused = (name, change, verdict) =>
+    t.test(name, () =>
+      assert.rejects(
+        db.transact(async () => {
+          await change();
+          await assert.rejects(proof("one"), verdict);
+          throw new Error("rollback-reference-proof");
+        }),
+        /rollback-reference-proof/,
+      ),
+    );
+  const signedEvent = async () =>
+    (await db.read("custody_history")).find(
+      (row) => row.operation_id === operationId && row.kind === "signed",
+    );
+  // Answered after every reservation passed: the host reference still wins.
+  await refused(
+    "a history event that belongs to no operation",
+    async () =>
+      db.insert("custody_history", {
+        ...(await signedEvent()),
+        id: "unowned-event",
+        operation_id: null,
+      }),
+    EXISTS,
+  );
+  await refused(
+    "a journal row that is not JSON",
+    () =>
+      run(
+        sql`INSERT INTO key_value_state (namespace, key, value) VALUES ('operations', 'broken', '{')`,
+      ),
+    EXISTS,
+  );
+  await refused(
+    "a custody record no signed event claims",
+    () =>
+      db.insert("custody_operations", {
+        did: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+        cid: "bafyreiextra",
+        operation: "{}",
+      }),
+    EXISTS,
+  );
+  await refused(
+    "an operation admission",
+    () =>
+      db.insert("operation_admissions", {
+        resource: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+        operation_id: operationId,
+      }),
+    EXISTS,
+  );
+  await refused(
+    "a row in an unknown state namespace",
+    () => db.set("unclassified-workflow", "entry", { opaque: true }),
+    EXISTS,
+  );
+  await refused(
+    "target steps of the reservation are wrong",
+    () =>
+      run(
+        sql`UPDATE pds_placement_reservations SET target_steps = '[]' WHERE operation_id = ${operationId}`,
+      ),
+    EXISTS,
+  );
+  // Answered before the host reference is compared: these win.
+  await refused(
+    "an operation with no reservation",
+    async () =>
+      db.insert("authority_operations", {
+        ...(await db.read("authority_operations")).find(
+          (row) => row.id === operationId,
+        ),
+        id: "unreserved-operation",
+      }),
+    UNMAPPED,
+  );
+  await refused(
+    "a reservation that is not dispatched",
+    () =>
+      run(
+        sql`UPDATE pds_placement_reservations SET state = 'refused' WHERE operation_id = ${operationId}`,
+      ),
+    UNMAPPED,
+  );
+  await refused(
+    "a reservation on a revision that was never associated",
+    () =>
+      run(
+        sql`UPDATE pds_placement_reservations SET revision = 2 WHERE operation_id = ${operationId}`,
+      ),
+    UNMAPPED,
   );
 });
 
