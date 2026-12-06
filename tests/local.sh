@@ -351,7 +351,7 @@ case "$command" in
     guard_departure_owner state || exit 75
     # The build and the legs mount the access projection. The spare reuses this
     # allocation's checkout, so the file written here is the one it finds.
-    prepare_incoming_access || exit 1
+    prepare_incoming_access
     # exec: a signal sent to this step's process group reaches the runner itself,
     # which stops its legs before this step ends.
     exec bash "$root/tests/support/run-departure-facts.sh"

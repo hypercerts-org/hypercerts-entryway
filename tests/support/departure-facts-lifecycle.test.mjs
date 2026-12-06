@@ -81,7 +81,8 @@ exec "${realPython}" "$@"`,
   );
   script(
     "node",
-    `case "$1" in */tests/atmosphere/validate-access.mjs) exit 0;; */tests/atmosphere/project-incoming-access.mjs) echo '{}'; exit 0;; esac
+    `case "$1" in */tests/atmosphere/validate-access.mjs) # access-invalid: the launcher's own call (the second) fails; the group's "up" call passes
+      echo x >> "$MOCK_DIR/validate-calls"; [[ "$MODE" != access-invalid || $(wc -l < "$MOCK_DIR/validate-calls") -lt 2 ]]; exit;; */tests/atmosphere/project-incoming-access.mjs) echo '{}'; exit 0;; esac
 exec "${process.execPath}" "$@"`,
   );
   script(
@@ -3075,6 +3076,20 @@ test("CR-2 the real build slot finds the access projection the launcher wrote", 
     assert.match(
       state.calls,
       /compose .* run .*incoming-access\.json:\/run\/incoming-access\.json:ro/,
+    );
+  } finally {
+    finish(ctx);
+  }
+});
+
+test("CRC-S1 a failed access preparation stops the launcher before the build starts", () => {
+  const ctx = run("access-invalid");
+  try {
+    const { result, state } = ctx;
+    assert.notEqual(result.status, 0);
+    assert.doesNotMatch(
+      state.out,
+      /departure-facts phase=build status=started/,
     );
   } finally {
     finish(ctx);
