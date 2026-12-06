@@ -342,6 +342,13 @@ const mailpitMessage = (id, createdMs, recipient, code, purpose) => {
   };
 };
 
+// Two mails to one recipient inside the window: Entryway's PLC code and a
+// newer sign-in code. They share a subject, and no wording tells them apart.
+const ambiguousMailbox = (at, recipient) => [
+  mailpitMessage("sign-in", at + 900, recipient, "11111111", "sign-in"),
+  mailpitMessage("plc", at + 500, recipient, "22222222", "plc-operation"),
+];
+
 test("CR-6: the reader returns the code of the message Entryway mails for a PLC signature, not an earlier sign-in code", async () => {
   const requestedAt = Date.parse("2026-12-07T10:00:00.000Z");
   const recipient = "b@example.test";
@@ -385,14 +392,8 @@ test("CR-6: the reader returns the code of the message Entryway mails for a PLC 
 test("CR-6: a message the reader already returned is not returned again for the same recipient", async () => {
   const requestedAt = Date.parse("2026-12-07T10:00:00.000Z");
   const recipient = "a@example.test";
-  const { fetchImpl } = mailpitFake([
-    mailpitMessage(
-      "second",
-      requestedAt + 900,
-      recipient,
-      "44444444",
-      "plc-operation",
-    ),
+  // The mailbox gains a second mail only after the first one is returned.
+  const messages = [
     mailpitMessage(
       "first",
       requestedAt + 100,
@@ -400,18 +401,89 @@ test("CR-6: a message the reader already returned is not returned again for the 
       "55555555",
       "plc-operation",
     ),
-  ]);
+  ];
+  const { fetchImpl } = mailpitFake(messages);
   const realFetch = globalThis.fetch;
   globalThis.fetch = fetchImpl;
   try {
     const { transport } = world();
     const read = createMailboxReader({ transport });
     const since = requestedAt - 2000;
-    assert.equal(await read({ recipient, since }), "44444444");
-    assert.equal(await read({ recipient, since }), "55555555");
+    const first = await read({ recipient, since });
+    assert.equal(first, "55555555");
+    messages.push(
+      mailpitMessage(
+        "second",
+        requestedAt + 900,
+        recipient,
+        "44444444",
+        "plc-operation",
+      ),
+    );
+    const second = await read({ recipient, since });
+    assert.notEqual(second, first);
+    assert.equal(second, "44444444");
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+// --- The PLC mail is bound to its request by uniqueness, not by wording --------
+
+test("the reader refuses two mails to the recipient inside the window as ambiguous and returns no code", async (t) => {
+  const requestedAt = Date.parse("2026-12-07T10:00:00.000Z");
+  const recipient = "b@example.test";
+  t.mock.method(
+    globalThis,
+    "fetch",
+    mailpitFake(ambiguousMailbox(requestedAt, recipient)).fetchImpl,
+  );
+  const { transport } = world();
+  const read = createMailboxReader({ transport });
+  await assert.rejects(read({ recipient, since: requestedAt - 2000 }), {
+    message: "plc-mail-ambiguous",
+  });
+});
+
+test("a cutover with two mails to the recipient inside the window fails at plc-token and never asks for the PLC operation to be signed", async (t) => {
+  const { sandbox, clock, transport, holder, identity } = world();
+  const account = "A";
+  const o = holder(account);
+  const { session } = await prepareDestination({
+    transport,
+    account,
+    identity: identity(account),
+    o,
+  });
+  // The cutover takes `since` from this clock, so both mails are in its window.
+  t.mock.method(
+    globalThis,
+    "fetch",
+    mailpitFake(ambiguousMailbox(clock.now(), sandbox.accounts[account].email))
+      .fetchImpl,
+  );
+  await assert.rejects(
+    cutover({
+      transport,
+      account,
+      identity: identity(account),
+      o,
+      session,
+      clock,
+      readPlcToken: createMailboxReader({ transport }),
+    }),
+    (error) =>
+      error instanceof StageFailedError &&
+      error.message === "departure-facts stage=plc-token status=failed",
+  );
+  assert.equal(
+    sandbox.requests.some(
+      (request) =>
+        nsidOf(request.url) === "com.atproto.identity.signPlcOperation",
+    ),
+    false,
+  );
+  assert.equal(sandbox.accounts[account].destinationActive, false);
 });
 
 // --- CR-7: only RepoNotFound is evidence that an account is not there yet -----
