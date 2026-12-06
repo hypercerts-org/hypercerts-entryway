@@ -153,8 +153,13 @@ test("pinned fork control refuses a wrong resolver and directory without falling
     });
 
     await runStage(ledger, "canonical-head-unchanged", async (step) => {
-      // A fallback that came after the directory stage's snapshot is still in
-      // the recorder, so the control legs run once more over everything.
+      // The public-state reads come first: the browser is still open while
+      // they run, and a fallback the fork sends during them must be in the
+      // one snapshot that every control leg judges.
+      const { managedStatus, targetStatus, head } = await readPublicState(
+        world,
+        step,
+      );
       step("await-traffic-snapshot");
       const records = await traffic.snapshot();
       judge(ledger, step, [
@@ -168,12 +173,6 @@ test("pinned fork control refuses a wrong resolver and directory without falling
         controlResolverLeg(records, production, runtime),
         controlDirectoryLeg(records, production, runtime),
         zeroMoveLeg(withoutWrongOrigin(records)),
-      ]);
-      const { managedStatus, targetStatus, head } = await readPublicState(
-        world,
-        step,
-      );
-      judge(ledger, step, [
         headUnchangedLeg(baseline, { managedStatus, targetStatus, head }),
       ]);
     });

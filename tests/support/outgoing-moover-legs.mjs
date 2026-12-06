@@ -338,14 +338,19 @@ const isNonceHeaderChallenge = (record) =>
 const isNonceRejection = (record) =>
   record.facts?.rejection?.error === "use_dpop_nonce";
 
-// Refresh: the fork's reload after the idle (every refresh_token request
-// follows `resumeSeq`, the recorder position taken just before that reload)
-// produced exactly one 200 refresh_token grant with a DPoP proof and the fixture `sub`, at most one
+// Refresh: the fork's reload after the idle produced exactly one 200
+// refresh_token grant with a DPoP proof and the fixture `sub`, at most one
 // use_dpop_nonce challenge before it and nothing after it, and no
-// authorization_code grant requested from the first refresh request on.
-// `token-nonce-challenges` counts the challenges of the whole token endpoint,
-// whatever the grant, because the pass pattern bounds the endpoint, not the
-// refresh.
+// authorization_code grant requested from the first refresh request on. The
+// reload is the first fork main-frame navigation recorded after `resumeSeq`
+// (the recorder position taken just before it); it must exist and every
+// refresh_token request must follow it. Every token-endpoint rejection was
+// classified on arrival (its body read finished), and a challenge before the
+// grant was answered before the grant request was sent.
+// `token-nonce-challenges` counts the responses of the whole token endpoint
+// that carry a nonce challenge in the JSON error or the WWW-Authenticate
+// header, whatever the grant, because the pass pattern bounds the endpoint,
+// not the refresh.
 export function refreshLeg(records, runtime, resumeSeq) {
   assert.ok(
     Number.isInteger(resumeSeq),
@@ -363,15 +368,29 @@ export function refreshLeg(records, runtime, resumeSeq) {
   );
   const counts = {
     "refresh-grants": granted.length,
-    "token-nonce-challenges": tokens.filter(isNonceRejection).length,
+    "token-nonce-challenges": tokens.filter(
+      (record) => isNonceRejection(record) || isNonceHeaderChallenge(record),
+    ).length,
   };
   return runLeg(counts, (reach) => {
     reach("await-refresh-leg");
     assert.ok(refreshes.length > 0, "no refresh_token request was observed");
     reach("await-refresh-after-idle");
+    const reload = records.find(
+      ({ navigation, role, seq }) =>
+        navigation === true && role === "fork" && seq > resumeSeq,
+    );
+    assert.ok(reload, "the reload after the idle was recorded");
     assert.ok(
-      refreshes.every(({ seq }) => seq > resumeSeq),
+      refreshes.every(({ seq }) => seq > reload.seq),
       "every refresh_token request follows the reload after the idle",
+    );
+    reach("await-token-challenge-read");
+    assert.ok(
+      tokens
+        .filter(({ facts }) => facts?.rejection)
+        .every(({ facts }) => facts.rejection.bodyRead === true),
+      "every token endpoint rejection was classified when it arrived",
     );
     reach("await-refresh-challenge-shape");
     const [grant] = matchDepartureAttempts(refreshes.map(attemptOf), [
@@ -387,6 +406,15 @@ export function refreshLeg(records, runtime, resumeSeq) {
         .slice(0, refreshes.indexOf(grant.record))
         .every(({ facts }) => facts?.status === 400),
       "only a 400 use_dpop_nonce may precede the refresh grant",
+    );
+    assert.ok(
+      refreshes
+        .slice(0, refreshes.indexOf(grant.record))
+        .every(
+          ({ answeredSeq }) =>
+            answeredSeq !== null && answeredSeq < grant.record.seq,
+        ),
+      "a challenge before the refresh grant was answered before the grant was sent",
     );
     reach("await-refresh-dpop-header");
     assert.ok(grant.record.facts.proof === true);
@@ -404,10 +432,11 @@ export function refreshLeg(records, runtime, resumeSeq) {
   });
 }
 
-// Resource nonce challenges: a managed-origin 401 use_dpop_nonce challenge
-// (by its JSON error or its WWW-Authenticate challenge, as the departure
-// matcher reads it) is well formed (the DPoP-Nonce header was present and the
-// body was read on arrival), and the challenges are at most one per document load that holds a
+// Resource nonce challenges: every answered managed-origin 401 was classified
+// on arrival (its body read finished), so none hides behind an unread body. A
+// use_dpop_nonce challenge (by its JSON error or its WWW-Authenticate
+// challenge, as the departure matcher reads it) carried the DPoP-Nonce
+// header, and the challenges are at most one per document load that holds a
 // session (the pass pattern's relation, not a per-load maximum). A load holds
 // a session when it read the session body, as in the Spaces admission.
 export function resourceNonceLeg(records) {
@@ -432,6 +461,15 @@ export function resourceNonceLeg(records) {
     "loads-with-session": loadsWithSession,
   };
   return runLeg(counts, (reach) => {
+    reach("await-resource-nonce-read");
+    assert.ok(
+      records
+        .filter(
+          (record) => record.role === "managed" && record.facts?.status === 401,
+        )
+        .every(({ facts }) => facts.rejection.bodyRead === true),
+      "every managed 401 was classified when it arrived",
+    );
     reach("await-resource-nonce-header");
     assert.ok(
       challenges.every(({ facts }) => facts.rejection.nonce),

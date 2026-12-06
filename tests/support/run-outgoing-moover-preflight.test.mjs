@@ -1333,6 +1333,43 @@ test("the control spec runs the control stages in the order of the pass pattern"
   );
 });
 
+test("the control's closing stage judges its one traffic snapshot after the public-state reads, with nothing awaited after it", () => {
+  const stage = [];
+  walk(controlSpecFile, (node) => {
+    if (
+      isRunStageCall(node) &&
+      ts.isStringLiteral(node.arguments[1]) &&
+      node.arguments[1].text === "canonical-head-unchanged"
+    )
+      stage.push(node.arguments.at(-1));
+  });
+  assert.equal(stage.length, 1);
+  const awaited = [];
+  walk(stage[0], (node) => {
+    if (ts.isAwaitExpression(node))
+      awaited.push(node.expression.getText(controlSpecFile));
+  });
+  const snapshots = awaited.filter((text) => text.includes("snapshot("));
+  assert.deepEqual(snapshots, ["traffic.snapshot()"]);
+  assert.equal(awaited.at(-1), "traffic.snapshot()");
+  assert.ok(
+    awaited.findIndex((text) => text.startsWith("readPublicState(")) >= 0 &&
+      awaited.findIndex((text) => text.startsWith("readPublicState(")) <
+        awaited.indexOf("traffic.snapshot()"),
+    "the public state is read before the closing snapshot",
+  );
+  const judgements = [];
+  walk(stage[0], (node) => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "judge"
+    )
+      judgements.push(node);
+  });
+  assert.equal(judgements.length, 1);
+});
+
 test("the control spec spells no selector, presses nothing itself and reads no body", () => {
   for (const word of [
     "locator(",

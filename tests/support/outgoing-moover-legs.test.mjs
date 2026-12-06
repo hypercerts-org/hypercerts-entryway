@@ -1490,8 +1490,8 @@ async function observe(scenario, recorderOptions) {
 }
 
 const rowsC4b = [];
-const rowC4b = (id, from, leg, scenario, expect, counts) =>
-  rowsC4b.push({ id, from, leg, scenario, expect, counts });
+const rowC4b = (id, from, leg, scenario, expect, counts, extra = {}) =>
+  rowsC4b.push({ id, from, leg, scenario, expect, counts, ...extra });
 
 // Refresh. Each of these starts from the sign-in, the idle and the reload.
 const refreshRun = (refresh, extra) => (ex, recorder) => {
@@ -2014,6 +2014,135 @@ rowC4b(
   fail("await-resource-nonce-header"),
   { "pds-nonce-challenges": 1, "loads-with-session": 1 },
 );
+// F2: the boundary is the reload's own navigation, not the recorded position.
+rowC4b(
+  "refresh-between-the-position-and-the-reload",
+  "new: a refresh grant after the recorded position and before the reload's navigation fails",
+  "refresh",
+  (ex, recorder) => {
+    cleanRun(ex);
+    markResume(recorder);
+    resumeRefresh(ex);
+    ex.navigate();
+    openLoad(ex, "/moover");
+  },
+  fail("await-refresh-after-idle"),
+  refreshCounts(1, 0),
+);
+rowC4b(
+  "refresh-without-a-reload-navigation",
+  "new: a refresh grant after the recorded position with no fork navigation after it fails",
+  "refresh",
+  (ex, recorder) => {
+    cleanRun(ex);
+    markResume(recorder);
+    resumeRefresh(ex);
+  },
+  fail("await-refresh-after-idle"),
+  refreshCounts(1, 0),
+);
+// F3: a token endpoint challenge counts by either signal, once per response.
+const headerChallenge = {
+  status: 400,
+  body: "{}",
+  responseHeaders: {
+    "dpop-nonce": "synthetic-nonce",
+    "www-authenticate": sessionChallenge.headers["www-authenticate"],
+  },
+};
+rowC4b(
+  "refresh-header-only-token-challenges-count",
+  "new: header-only token endpoint challenges, before the code grant and before the refresh grant, are counted",
+  "refresh",
+  refreshRun((ex) => {
+    issuerPost(ex, "/oauth/token", {
+      requestBody: "grant_type=authorization_code&code=y",
+      ...headerChallenge,
+    });
+    issuerPost(ex, "/oauth/token", {
+      requestBody: "grant_type=refresh_token&refresh_token=z",
+      ...headerChallenge,
+    });
+    emitCodeExchange(ex, { grant: "refresh_token" });
+  }),
+  pass,
+  refreshCounts(1, 2),
+);
+rowC4b(
+  "refresh-both-signals-count-once",
+  "new: a token endpoint challenge with both the JSON error and the header counts once",
+  "refresh",
+  refreshRun((ex) => {
+    issuerPost(ex, "/oauth/token", {
+      requestBody: "grant_type=refresh_token&refresh_token=z",
+      ...nonceChallenge,
+      responseHeaders: {
+        ...nonceChallenge.responseHeaders,
+        "www-authenticate": sessionChallenge.headers["www-authenticate"],
+      },
+    });
+    emitCodeExchange(ex, { grant: "refresh_token" });
+  }),
+  pass,
+  refreshCounts(1, 1),
+);
+// F4: the retry follows the answered challenge.
+rowC4b(
+  "refresh-overlapping-requests",
+  "new: two refresh requests sent before the first is answered, a challenge then a grant, fail",
+  "refresh",
+  refreshRun((ex) => {
+    const challenged = issuerPost(ex, "/oauth/token", {
+      requestBody: "grant_type=refresh_token&refresh_token=z",
+      respond: false,
+    });
+    const granted = emitCodeExchange(ex, {
+      grant: "refresh_token",
+      respond: false,
+    });
+    ex.emitResponse(challenged, {
+      status: nonceChallenge.status,
+      body: nonceChallenge.body,
+      headers: nonceChallenge.responseHeaders,
+    });
+    ex.emitResponse(granted, { status: 200, body: fixtureToken });
+  }),
+  fail("await-refresh-challenge-shape"),
+  refreshCounts(1, 1),
+);
+// F5: a rejection whose body read never finished is refused where it is judged.
+rowC4b(
+  "nonce-unread-managed-401",
+  "new: a managed 401 on describeServer whose body never arrives fails the resource leg",
+  "nonce",
+  (ex, recorder) => {
+    sessionLoad(ex, recorder);
+    get(ex, `${runtime.managed}/xrpc/com.atproto.server.describeServer`, {
+      status: 401,
+      body: "{}",
+      pending: true,
+    });
+  },
+  fail("await-resource-nonce-read"),
+  { "pds-nonce-challenges": 0, "loads-with-session": 1 },
+  { recorder: { rejectionReadBudgetMs: 20 } },
+);
+rowC4b(
+  "refresh-unread-code-exchange-rejection",
+  "new: a code exchange rejection whose body never arrives fails the refresh leg",
+  "refresh",
+  refreshRun((ex) => {
+    issuerPost(ex, "/oauth/token", {
+      requestBody: "grant_type=authorization_code&code=y",
+      ...nonceChallenge,
+      pending: true,
+    });
+    resumeRefresh(ex);
+  }),
+  fail("await-token-challenge-read"),
+  refreshCounts(1, 0),
+  { recorder: { rejectionReadBudgetMs: 20 } },
+);
 // M5: only a GET holds the session.
 rowC4b(
   "nonce-options-session-read-is-no-session",
@@ -2052,7 +2181,7 @@ rowC4b(
 
 for (const row of rowsC4b)
   test(`row ${row.id}`, async () => {
-    const { records, recorder } = await observe(row.scenario);
+    const { records, recorder } = await observe(row.scenario, row.recorder);
     const result = legsC4b[row.leg](records, recorder);
     assert.equal(result.ok, row.expect.ok, JSON.stringify(result));
     if (!row.expect.ok) {
@@ -2084,6 +2213,8 @@ test("the C4b rows cover every step token a new leg can fail at", () => {
     "await-refresh-subject",
     "await-resource-nonce-count",
     "await-resource-nonce-header",
+    "await-resource-nonce-read",
+    "await-token-challenge-read",
     "await-spaces-managed-per-load",
     "await-spaces-target-post",
     ...spacesAdmissionRules.map((rule) => `await-${rule}`),
