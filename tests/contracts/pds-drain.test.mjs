@@ -1296,3 +1296,38 @@ test("after a cancel a start with a new command key makes a new run with its own
   );
   assert.deepEqual(await host("source"), draining);
 });
+
+test("cancelling a new run leaves an earlier run's item for the same account as it was", async (t) => {
+  const { db, drains, place } = await fixture(t);
+  const alice = await place("source", "alice");
+  // The first run's move for the account started, and is still finishing.
+  const first = await drains.start("source", start());
+  await drains.recordAdmitted(first.id, alice, "transfer-1");
+  await startedMove(db, "transfer-1");
+  await drains.cancel("source", first.version);
+  // A new run makes its own item for the account. Its move has not started.
+  const second = await drains.start(
+    "source",
+    start(2, { commandKey: "drain-2" }),
+  );
+  await drains.recordAdmitted(second.id, alice, "transfer-2");
+  const cancelled = await drains.cancel("source", second.version);
+  assert.deepEqual(cancelled.counts, tally(0, 0, 0, 1));
+  assert.equal(cancelled.finishing, 0);
+  const byRun = async (drainId) =>
+    (await db.read("pds_host_drain_items"))
+      .filter((item) => item.drain_id === drainId)
+      .map(({ state, transfer_id, last_error_code }) => [
+        state,
+        transfer_id,
+        last_error_code,
+      ]);
+  assert.deepEqual(await byRun(second.id), [["cancelled", "transfer-2", null]]);
+  assert.deepEqual(await byRun(first.id), [["admitted", "transfer-1", null]]);
+  // The earlier run's move can still end its item.
+  await drains.recordOutcome(first.id, alice, "transfer-1", {
+    state: "complete",
+    errorCode: null,
+  });
+  assert.deepEqual(await byRun(first.id), [["complete", "transfer-1", null]]);
+});
