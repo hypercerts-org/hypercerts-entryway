@@ -354,71 +354,56 @@ function assertInventoryPairs(group: OperationGroup): void {
     unmapped();
 }
 
-const allStrings = (value: Record<string, unknown>, keys: string[]) =>
-  keys.every((key) => typeof value[key] === "string");
-
-type StateShape = (
-  value: Record<string, unknown>,
-  row: StateRow,
-  context: ProofContext,
-) => boolean;
-
-/** Structure of each unrelated state namespace a completed registration leaves. */
-const stateShapes: Record<string, StateShape> = {
-  browser: (value) =>
-    only(value, ["csrf", "createdAt"]) &&
-    typeof value.csrf === "string" &&
-    encodedDate(value.createdAt),
-  "auth-flows": (value, row) =>
-    only(value, ["id", "deviceId", "createdAt"]) &&
-    value.id === row.key &&
-    typeof value.deviceId === "string" &&
-    encodedDate(value.createdAt),
-  "oauth:devices": (value) =>
-    only(value, ["ipAddress", "lastSeenAt", "sessionId", "userAgent"]) &&
-    allStrings(value, ["sessionId", "ipAddress", "userAgent"]) &&
-    encodedDate(value.lastSeenAt),
-  "oauth:device-accounts": (value, row, context) =>
-    only(value, [
-      "createdAt",
-      "updatedAt",
-      "deviceId",
-      "did",
-      "membershipId",
-    ]) &&
-    typeof value.did === "string" &&
-    typeof value.deviceId === "string" &&
-    typeof value.membershipId === "string" &&
-    encodedDate(value.createdAt) &&
-    encodedDate(value.updatedAt) &&
-    row.key === `${value.deviceId}/${value.did}` &&
-    context.accountsByDid.has(value.did),
+/**
+ * State namespaces whose rows cannot, on their own, place an account on a host,
+ * keep an operation open on a host, or stand as custody evidence for a host.
+ * Where a row copies a host value, every reader compares it with the account's
+ * current placement or the registry before acting. Rows of these namespaces are
+ * neither parsed nor shape-checked by the reference proof. Any namespace that
+ * is not here, and is not one of the operation namespaces in `operationState`,
+ * is unmapped. The criterion is in
+ * `decisions/2026-12-06-tech689-u09-host-free-criterion.md`.
+ */
+export const hostFreeState = {
+  exact: {
+    browser: "Browser CSRF token per device; no account or host field.",
+    "auth-flows":
+      "Sign-in flow of one browser device: request, client, email and DID of the person; no host field.",
+    "otp-limits": "Rate-limit counter for sign-in mail; a bare number.",
+    events: "Audit record of an OAuth authorization: type, DID, client, time.",
+    "sms-outbox": "Queued SMS code: phone number, code, purpose, time.",
+    "service-replay":
+      "Replay guard for service credentials; key is DID and jti, value an expiry.",
+    "entryway:challenges":
+      "Extra-code challenge: digest, attempts, expiry, DID and security version.",
+    "entryway:invites":
+      "Invite code, capacity, the DIDs that used it; no host field.",
+    "entryway:invite-reservations":
+      "Invite held for a signup email and, later, the DID that used it; no host field.",
+    "entryway:limits": "Rate-limit counter: count and expiry.",
+    "entryway:scopes":
+      "Scope text behind a reference; a client-supplied audience in it is displayed, never used for placement.",
+    "security:challenges":
+      "Proof challenge; the migration proof holds the requested host id, which only gates the proof and is re-checked by placement when a move is admitted.",
+    "security:events": "Audit record of an email change or recovery.",
+    "security:limits": "Rate-limit counter; a bare number.",
+    "security:pending-email":
+      "Pending email change: addresses, expiry and security version; no host field.",
+    "security:revoked-at": "Time of the last credential revocation.",
+    "security:versions": "Security version of an account; a bare number.",
+    "account:reconfirm":
+      "Browser session that confirmed itself by email code: user and time.",
+  },
+  prefixes: {
+    "oauth:":
+      "OAuth provider storage; the account's host is read live from placement for every token, never from a row.",
+    "legacy:":
+      "Password-session storage; a family's service DID is compared with the account's current host on every use.",
+  },
+} as const satisfies {
+  exact: Record<string, string>;
+  prefixes: Record<string, string>;
 };
-
-function assertOtpLimit(row: StateRow): void {
-  let value: unknown;
-  try {
-    value = JSON.parse(row.value);
-  } catch {
-    unmapped();
-  }
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
-    unmapped();
-}
-
-function assertOtherState(rows: StateRow[], context: ProofContext): void {
-  for (const row of rows) {
-    if (row.namespace === "otp-limits") {
-      assertOtpLimit(row);
-      continue;
-    }
-    const value = object(row.value);
-    const shape = Object.hasOwn(stateShapes, row.namespace)
-      ? stateShapes[row.namespace]
-      : undefined;
-    if (!shape?.(value, row, context)) unmapped();
-  }
-}
 
 const reserved = (group: OperationGroup): group is ReservedGroup =>
   group.reservation !== undefined;
@@ -472,5 +457,13 @@ export async function assertOperationsDecoded(
     await decoder.evidence(group, context);
     assertInventoryPairs(group);
   }
-  assertOtherState(otherState, context);
+  // Rows of a host-free namespace are skipped, unparsed; any other is unmapped.
+  for (const { namespace } of otherState)
+    if (
+      !Object.hasOwn(hostFreeState.exact, namespace) &&
+      !Object.keys(hostFreeState.prefixes).some((prefix) =>
+        namespace.startsWith(prefix),
+      )
+    )
+      unmapped();
 }

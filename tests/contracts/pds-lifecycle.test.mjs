@@ -2671,7 +2671,7 @@ test("retirement rejects a conflicting extra authority phase marker", async (t) 
   assert.equal((await db.read("pds_host_lifecycle_events")).length, 0);
 });
 
-test("host proof ignores only browser sign-in OTP delivery", async (t) => {
+test("host proof ignores queued mail of every purpose", async (t) => {
   const { assertNoPdsHostReferences } =
     await import("../../dist/src/database/drizzle/pds-registry-enrollment-guard.js");
   const { db, first } = await fixture(t);
@@ -2692,8 +2692,5 @@ test("host proof ignores only browser sign-in OTP delivery", async (t) => {
   });
   await db.transact(() => assertNoPdsHostReferences(db, "candidate"));
   await db.update("mail_outbox", { purpose: "unknown" });
-  await assert.rejects(
-    db.transact(() => assertNoPdsHostReferences(db, "candidate")),
-    /PdsEnrollmentReferencesUnmapped/,
-  );
+  await db.transact(() => assertNoPdsHostReferences(db, "candidate"));
 });
