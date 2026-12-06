@@ -39,8 +39,8 @@ export interface HostDrainerDeps {
   window?: number;
 }
 
-/** One pass over every host with an active run. It rejects once the pass is
- * over if a store failed, after every host was tried. */
+/** One pass over every host with an active or a cancelled run. It rejects
+ * once the pass is over if a store failed, after every host was tried. */
 export type HostDrainPass = () => Promise<void>;
 
 const identifier = /^[A-Za-z][A-Za-z0-9]{0,127}$/;
