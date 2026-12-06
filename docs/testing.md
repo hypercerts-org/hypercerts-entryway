@@ -969,6 +969,71 @@ preparation against a stubbed Docker) and `run-outgoing-moover-preflight.test.mj
 and a stubbed Docker; they do not run the fork, a browser or a sandbox, so a
 green native run is not a preflight pass.
 
+### Departure facts: snapshot, restore and parallel legs (diagnostic)
+
+Audience: the operator of the TECH-690 B0 live round, who needs one build of the
+pre-probe state, restored once in place, with three probe legs run together.
+This is a diagnostic that records how the recorded PDS image and Entryway answered
+named calls; it meets no acceptance item. The build and the legs themselves are
+unit B0-U2b; until that lands the group's build and leg slots are stubs that
+refuse to run outside the native tests.
+
+Run it from a frozen, clean, detached worktree at the reviewed head, with rootless
+Docker, no other AiaB project being created on the machine, and nothing else
+running in the same worktree:
+
+```bash
+./tests/local.sh departure-facts
+```
+
+The group allocates one project and one private run directory under
+`tests/.runtime/departure-facts-*` (mode `0700`, with an owner manifest), then runs
+these phases in order and prints `departure-facts phase=<name> status=started`
+before each:
+
+1. `build`: the pre-probe state (the build slot writes the facts and the private
+   sidecar).
+2. `capture`: stop every container of the project without removing it (so the
+   project keeps its network, subnet and registry trust), archive each volume
+   carrying this project's Compose label from a one-shot helper container, and
+   archive `state/` and `compose.yaml`. The bundle manifest holds fixed tokens
+   only.
+3. `restore`: refused unless the network, `state/` and every archive digest match
+   the manifest; each volume is emptied and extracted in place; then
+   `./tests/local.sh up` runs unchanged. The run stops if it prints
+   `registry-targets=updated` or `REGISTRY_TARGETS_CHANGED`, or does not print
+   `registry-targets=unchanged`, `activated=false` and every host enabled.
+4. `gate`: worktree head and tree equal the manifest; every image is re-checked
+   against the build's record (`up` rebuilds worktree images, so a rebuilt local
+   image is recorded as `rebuilt`; a different reference PDS, PLC or database image
+   fails); DID facts and account stages equal the manifest; the clock is sane.
+5. `legs`: legs `A`, `B` and `X` run at the same time as separate process groups. A
+   failed leg does not stop the others and makes the exit non-zero.
+6. `receipts`: `departure-facts-restore-gate.txt` in the report directory carries
+   receipt statements 9 to 11 and the bundle identity as digest tokens.
+7. `teardown`: scoped `down --volumes --remove-orphans`, then the run asserts no
+   container, volume, network, image tag, helper container or bundle remains.
+
+A signal stops the legs and still tears down. The bundle holds sandbox secrets (CA
+key, PDS secrets, rotation keys, the sidecar); it never leaves the run directory
+and is gone when the run exits. The one exception is a step the owner guard
+rejects: the run then preserves the run directory untouched, because it can no
+longer prove it owns it, and says so.
+
+To keep a failed run for a read-only root-cause pass, start it with
+`DEPARTURE_FACTS_HOLD_BUNDLE=1`: a failed run then keeps the project and the run
+directory and prints `Held bundle for root-cause pass: <directory>`. Close the pass
+with `./tests/local.sh departure-facts-release <directory>`, which tears down the
+project, removes the directory and prints `bundle=absent`.
+
+Development: the owner guard is `tests/support/departure-facts-owner-guard.mjs`
+(pattern of `incoming-owner-guard.mjs`; it re-checks the manifest, the allocation
+token and the worktree head before every phase); capture, restore and the gate are
+`tests/support/departure-facts-snapshot.mjs`; the phase runner is
+`tests/support/run-departure-facts.sh`. The lifecycle cases run against stubbed
+Docker in `tests/support/departure-facts-lifecycle.test.mjs`, part of
+`npm run test:transfer-helpers`.
+
 ### Bumping the reference PDS
 
 Every sandbox PDS runs the image the pinned AiaB revision ships. The staged
@@ -1039,6 +1104,10 @@ Checklist:
    `faults`) and the staged profile.
 8. Keep `tests/contracts/pds-version-mentions.test.mjs` green: update or remove
    the allow-list entries whose version or mention the bump changes.
+9. Re-check AiaB's documented backup rule that `tests/support/departure-facts-snapshot.mjs`
+   relies on (back up `state/` and the matching Docker volumes together, while stopped;
+   restore them together) and that `sandbox up` still leaves an unchanged registry
+   verifier policy on a restored project.
 
 ## What the migration fixture proves and does not prove
 

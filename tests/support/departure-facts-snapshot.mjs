@@ -1,0 +1,624 @@
+// Snapshot tooling of the departure-facts group (plan 013a §4.3-4.4, unit
+// B0-U2a): stop, capture, restore, gate and identity, run by
+// run-departure-facts.sh after the owner guard accepted the step.
+//
+// Contributors: this script holds sandbox secrets only as opaque archive bytes
+// and never reads the sidecar's values. Output is fixed tokens and codes: an
+// error, a parser message or a manifest value is never printed, because any of
+// them may quote a secret. The one exception is the bundle-manifest violation
+// list, which names field paths with fixed words (helpers/departure-facts.mjs).
+//
+// Every volume operation is limited to volumes carrying this project's Compose
+// label, read again immediately before use; helper containers are one-shot,
+// `--rm`, network-less, labelled with the run's allocation token and swept by
+// that label after every verb.
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { requireExecutable } from "./executable-path.mjs";
+import {
+  ACCOUNT_STAGES,
+  BundleManifestError,
+  RECEIPT_STATEMENTS,
+  assertBundleManifest,
+} from "./helpers/departure-facts.mjs";
+
+const HELPER_LABEL = "com.hypercerts.entryway.departure-facts-helper";
+const PDS_SERVICES = Object.freeze(["pds1", "pds2", "pds3"]);
+// The host's own state travels in the manifest's volume list under these
+// reserved names; no Compose volume may carry one.
+const HOST_STATE = "host-state";
+const HOST_COMPOSE = "host-compose-yaml";
+const TOKEN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const SHA256_ID = /^sha256:[0-9a-f]{64}$/;
+const MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+class FactsError extends Error {
+  constructor(code, details = []) {
+    super(code);
+    this.code = code;
+    this.details = details;
+  }
+}
+const fail = (code, details) => {
+  throw new FactsError(code, details);
+};
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const env = (name) => {
+  const value = process.env[name];
+  if (!value) fail("ENVIRONMENT");
+  return value;
+};
+const project = env("SANDBOX_PROJECT");
+const checkout = env("SANDBOX_CHECKOUT");
+const context = env("DOCKER_CONTEXT");
+const token = env("DEPARTURE_FACTS_ALLOCATION_TOKEN");
+const bundle = join(dirname(env("DEPARTURE_FACTS_OWNER_MANIFEST")), "bundle");
+const archives = join(bundle, "archives");
+const files = {
+  manifest: join(bundle, "manifest.json"),
+  index: join(bundle, "index.json"),
+  facts: join(bundle, "facts.json"),
+  observed: join(bundle, "observed.json"),
+  sidecar: join(bundle, "sidecar.json"),
+  gate: join(bundle, "gate.json"),
+};
+const projectFilter = `label=com.docker.compose.project=${project}`;
+const helperFilter = `label=${HELPER_LABEL}=${token}`;
+
+function docker(...args) {
+  return execFileSync(
+    requireExecutable(process.env.ENTRYWAY_DOCKER_BIN),
+    ["--context", context, ...args],
+    {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 1 << 26,
+    },
+  );
+}
+function git(...args) {
+  return execFileSync(
+    requireExecutable(process.env.ENTRYWAY_GIT_BIN),
+    ["-C", root, ...args],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+  );
+}
+const lines = (text) =>
+  text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+const sha256 = (bytes) =>
+  `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+const fileDigest = (path) => sha256(readFileSync(path));
+
+// Reads JSON without ever surfacing the parser's message.
+function readJson(path, code) {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return fail(code);
+  }
+}
+function writeSecret(path, value) {
+  writeFileSync(path, JSON.stringify(value, null, 2), {
+    mode: 0o600,
+    flag: "w",
+  });
+  chmodSync(path, 0o600);
+}
+
+// --- containers and images --------------------------------------------------
+
+const runningIds = () =>
+  lines(docker("ps", "--quiet", "--filter", projectFilter));
+const allIds = () =>
+  lines(docker("ps", "--all", "--quiet", "--filter", projectFilter));
+
+const CONTAINER_FORMAT =
+  '{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.Config.Image}}|{{.Image}}';
+function containerFacts(id) {
+  const [owner, service, image, imageId] = docker(
+    "inspect",
+    "--format",
+    CONTAINER_FORMAT,
+    id,
+  )
+    .trim()
+    .split("|");
+  if (owner !== project) fail("CONTAINER_LABEL");
+  if (!TOKEN.test(service ?? "") || !SHA256_ID.test(imageId ?? ""))
+    fail("IMAGE_IDENTITY");
+  return { service, image, imageId };
+}
+
+// Image identities by name: one entry per service, plus the browser image when
+// the project built it. Classes follow decision 2026-12-06-b0-d2b-d2d (F-2).
+function collectImages() {
+  const found = new Map();
+  for (const id of allIds()) {
+    const { service, image, imageId } = containerFacts(id);
+    if (found.has(service)) fail("IMAGE_IDENTITY");
+    const imageClass = PDS_SERVICES.includes(service)
+      ? "reference-pds"
+      : image.startsWith(project)
+        ? "local"
+        : "pulled";
+    found.set(service, { name: service, class: imageClass, id: imageId });
+  }
+  try {
+    const id = JSON.parse(
+      docker(
+        "image",
+        "inspect",
+        "--format",
+        "{{json .Id}}",
+        `${project}-browser:local`,
+      ),
+    );
+    if (SHA256_ID.test(id))
+      found.set("browser-image", { name: "browser-image", class: "local", id });
+  } catch {
+    // TEST_IMAGES=test builds no browser image.
+  }
+  return found;
+}
+
+function recordedPdsImageId() {
+  const record = readJson(
+    join(root, "tests/atmosphere/pds-release.json"),
+    "IMAGE_IDENTITY",
+  );
+  try {
+    const id = JSON.parse(
+      docker("image", "inspect", "--format", "{{json .Id}}", record.image),
+    );
+    if (SHA256_ID.test(id)) return id;
+  } catch {
+    // reported below
+  }
+  return fail("IMAGE_IDENTITY");
+}
+
+// --- helper containers ------------------------------------------------------
+
+function sweepHelpers() {
+  const left = lines(
+    docker("ps", "--all", "--quiet", "--filter", helperFilter),
+  );
+  for (const id of left) docker("rm", "--force", id);
+  if (left.length > 0) fail("HELPER_LEFT");
+}
+
+const HELPER_RESULT = /^files=(\d+) tree=([0-9a-f]{64})$/;
+const COUNT_AND_TREE =
+  'printf "files=%s tree=%s\\n" "$(find . | wc -l | tr -d " ")" "$(find . -type f -exec sha256sum {} + | LC_ALL=C sort | sha256sum | cut -d" " -f1)"';
+
+function helperImage() {
+  return `${project}:local`;
+}
+
+// One one-shot helper per volume. `volume` was read from the project's labelled
+// list moments ago and its label is read again here.
+function helperRun(volume, direction, archiveName) {
+  assertLabelled(volume.name, volume.short);
+  const archive = `/archive/${archiveName}`;
+  const script =
+    direction === "archive"
+      ? `set -e; cd /volume; tar -cpf ${archive} .; ${COUNT_AND_TREE}`
+      : `set -e; cd /volume; find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +; tar -xpf ${archive} -C /volume; ${COUNT_AND_TREE}`;
+  let output;
+  try {
+    output = docker(
+      "run",
+      "--rm",
+      "--pull",
+      "never",
+      "--network",
+      "none",
+      "--user",
+      "0:0",
+      "--label",
+      `${HELPER_LABEL}=${token}`,
+      "--entrypoint",
+      "sh",
+      "-v",
+      `${volume.name}:/volume${direction === "archive" ? ":ro" : ""}`,
+      "-v",
+      `${archives}:/archive${direction === "archive" ? "" : ":ro"}`,
+      helperImage(),
+      "-c",
+      script,
+    );
+  } catch {
+    sweepHelpers();
+    return fail(direction === "archive" ? "VOLUME_ARCHIVE" : "VOLUME_RESTORE");
+  }
+  sweepHelpers();
+  const match = HELPER_RESULT.exec(lines(output).at(-1) ?? "");
+  if (!match)
+    fail(direction === "archive" ? "VOLUME_ARCHIVE" : "VOLUME_RESTORE");
+  return { files: Number(match[1]), tree: match[2] };
+}
+
+// --- volumes and network ----------------------------------------------------
+
+const VOLUME_FORMAT =
+  '{{index .Labels "com.docker.compose.project"}}|{{index .Labels "com.docker.compose.volume"}}';
+function assertLabelled(name, short) {
+  const [owner, label] = docker(
+    "volume",
+    "inspect",
+    "--format",
+    VOLUME_FORMAT,
+    name,
+  )
+    .trim()
+    .split("|");
+  if (owner !== project || label !== short) fail("VOLUME_LABEL");
+}
+function projectVolumes() {
+  const volumes = [];
+  for (const name of lines(
+    docker("volume", "ls", "--quiet", "--filter", projectFilter),
+  )) {
+    const [owner, short] = docker(
+      "volume",
+      "inspect",
+      "--format",
+      VOLUME_FORMAT,
+      name,
+    )
+      .trim()
+      .split("|");
+    if (owner !== project || !TOKEN.test(short ?? "")) fail("VOLUME_LABEL");
+    if (short === HOST_STATE || short === HOST_COMPOSE) fail("VOLUME_SET");
+    if (volumes.some((volume) => volume.short === short)) fail("VOLUME_SET");
+    volumes.push({ name, short });
+  }
+  if (volumes.length === 0) fail("VOLUME_SET");
+  return volumes.sort((a, b) => a.short.localeCompare(b.short));
+}
+const archiveName = (short) => `volume-${short}.tar`;
+
+function projectNetworks() {
+  const networks = [];
+  for (const id of lines(
+    docker("network", "ls", "--quiet", "--filter", projectFilter),
+  )) {
+    const subnet = docker(
+      "network",
+      "inspect",
+      "--format",
+      "{{range .IPAM.Config}}{{.Subnet}} {{end}}",
+      id,
+    ).trim();
+    if (!subnet) fail("NETWORK");
+    networks.push({ id, subnet });
+  }
+  if (networks.length === 0) fail("NETWORK");
+  return networks.sort((a, b) => a.id.localeCompare(b.id));
+}
+
+// --- host state -------------------------------------------------------------
+
+// A deterministic digest of a directory tree: paths, kinds, modes and content.
+function treeDigest(directory) {
+  const hash = createHash("sha256");
+  const walk = (relative) => {
+    const entries = readdirSync(join(directory, relative), {
+      withFileTypes: true,
+    }).sort((a, b) => (a.name < b.name ? -1 : 1));
+    for (const entry of entries) {
+      const path = join(relative, entry.name);
+      const full = join(directory, path);
+      if (entry.isSymbolicLink())
+        hash.update(`l ${path} ${readlinkSync(full)}\n`);
+      else if (entry.isDirectory()) {
+        hash.update(`d ${path}\n`);
+        walk(path);
+      } else if (entry.isFile()) {
+        const mode = lstatSync(full).mode & 0o777;
+        hash.update(`f ${path} ${mode} ${fileDigest(full)}\n`);
+      } else fail("STATE_DIGEST");
+    }
+  };
+  walk("");
+  return `sha256:${hash.digest("hex")}`;
+}
+const statePath = join(checkout, "state");
+const composePath = join(checkout, "compose.yaml");
+
+// --- sidecar and facts ------------------------------------------------------
+
+function checkSidecar() {
+  let stats;
+  try {
+    stats = lstatSync(files.sidecar);
+  } catch {
+    return fail("SIDECAR");
+  }
+  if (!stats.isFile() || (stats.mode & 0o777) !== 0o600) fail("SIDECAR");
+  const value = readJson(files.sidecar, "SIDECAR");
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    fail("SIDECAR");
+}
+
+function loadManifest() {
+  const manifest = readJson(files.manifest, "MANIFEST");
+  try {
+    assertBundleManifest(manifest);
+  } catch (error) {
+    if (error instanceof BundleManifestError)
+      fail("MANIFEST", error.message.replace(/^[^:]*: /, "").split("; "));
+    fail("MANIFEST");
+  }
+  if (manifest.project !== project)
+    fail("MANIFEST", ["manifest.project: invalid"]);
+  return manifest;
+}
+
+// --- verbs ------------------------------------------------------------------
+
+function stopProject() {
+  const ids = runningIds();
+  for (const id of ids) containerFacts(id);
+  // Stop only: the containers, the network and the volumes stay, so the
+  // project keeps its subnet and the registry its trust (plan 013a §4.3).
+  if (ids.length > 0) docker("stop", ...ids);
+  console.log(`departure-facts stopped containers=${ids.length}`);
+}
+
+function capture() {
+  if (runningIds().length > 0) fail("CONTAINERS_RUNNING");
+  const networks = projectNetworks();
+  const volumes = projectVolumes();
+  checkSidecar();
+  const facts = readJson(files.facts, "FACTS");
+  const images = [...collectImages().values()].sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  mkdirSync(archives, { mode: 0o700 });
+  const index = { networks, archives: {}, stateTar: "" };
+  const entries = [];
+  for (const volume of volumes) {
+    const result = helperRun(volume, "archive", archiveName(volume.short));
+    const archive = join(archives, archiveName(volume.short));
+    chmodSync(archive, 0o600);
+    index.archives[volume.short] = result;
+    entries.push({ name: volume.short, digest: fileDigest(archive) });
+    console.log(
+      `departure-facts archived volume=${volume.short} files=${result.files}`,
+    );
+  }
+  const stateTar = join(archives, "host-state.tar");
+  execFileSync("tar", ["-C", checkout, "-cpf", stateTar, "state"]);
+  chmodSync(stateTar, 0o600);
+  index.stateTar = fileDigest(stateTar);
+  copyFileSync(composePath, join(archives, "host-compose.yaml"));
+  chmodSync(join(archives, "host-compose.yaml"), 0o600);
+  entries.push({ name: HOST_STATE, digest: treeDigest(statePath) });
+  entries.push({ name: HOST_COMPOSE, digest: fileDigest(composePath) });
+  const manifest = {
+    worktreeHead: git("rev-parse", "HEAD").trim(),
+    project,
+    aiabPin: readFileSync(join(root, "tests/atmosphere/PIN"), "utf8").trim(),
+    capturedAt: new Date().toISOString(),
+    images,
+    volumes: entries,
+    accountStages: facts?.accountStages,
+    dids: facts?.dids,
+  };
+  try {
+    assertBundleManifest(manifest);
+  } catch (error) {
+    if (error instanceof BundleManifestError)
+      fail("MANIFEST", error.message.replace(/^[^:]*: /, "").split("; "));
+    fail("MANIFEST");
+  }
+  writeSecret(files.index, index);
+  writeSecret(files.manifest, manifest);
+  console.log(
+    `departure-facts captured volumes=${volumes.length} images=${images.length} bundle=present`,
+  );
+}
+
+function restore() {
+  const manifest = loadManifest();
+  const index = readJson(files.index, "INDEX");
+  checkSidecar();
+  // 1. The project network is still there with the recorded subnet.
+  if (JSON.stringify(projectNetworks()) !== JSON.stringify(index.networks))
+    fail("NETWORK");
+  if (runningIds().length > 0) fail("CONTAINERS_RUNNING");
+  // 2. state/ and the generated compose.yaml equal the capture.
+  const digestOf = (name) =>
+    manifest.volumes.find((volume) => volume.name === name)?.digest;
+  if (!existsSync(statePath) || treeDigest(statePath) !== digestOf(HOST_STATE))
+    fail("STATE_DIGEST");
+  if (
+    !existsSync(composePath) ||
+    fileDigest(composePath) !== digestOf(HOST_COMPOSE)
+  )
+    fail("STATE_DIGEST");
+  // 3. The labelled volumes are exactly the manifest's, and every archive is
+  //    intact, before any volume is emptied.
+  const volumes = projectVolumes();
+  const expected = manifest.volumes
+    .map((volume) => volume.name)
+    .filter((name) => name !== HOST_STATE && name !== HOST_COMPOSE)
+    .sort();
+  if (
+    JSON.stringify(volumes.map((volume) => volume.short).sort()) !==
+    JSON.stringify(expected)
+  )
+    fail("VOLUME_SET");
+  for (const volume of volumes) {
+    const path = join(archives, archiveName(volume.short));
+    if (!existsSync(path) || fileDigest(path) !== digestOf(volume.short))
+      fail("ARCHIVE_DIGEST");
+  }
+  if (fileDigest(join(archives, "host-state.tar")) !== index.stateTar)
+    fail("ARCHIVE_DIGEST");
+  // 4. Empty each volume, extract its archive, re-check it.
+  for (const volume of volumes) {
+    const result = helperRun(volume, "restore", archiveName(volume.short));
+    const recorded = index.archives?.[volume.short];
+    if (result.files !== recorded?.files || result.tree !== recorded?.tree)
+      fail("VOLUME_RESTORE");
+    console.log(
+      `departure-facts restored volume=${volume.short} files=${result.files}`,
+    );
+  }
+  console.log(`departure-facts restored volumes=${volumes.length}`);
+}
+
+function gate() {
+  const manifest = loadManifest();
+  const failures = [];
+  const report = { images: [] };
+  const say = (text, ok = true) => {
+    console.log(`restore-gate ${text}`);
+    if (!ok) failures.push(text);
+  };
+  report.head =
+    git("rev-parse", "HEAD").trim() === manifest.worktreeHead
+      ? "same"
+      : "different";
+  say(`head=${report.head}`, report.head === "same");
+  report.tree = git("status", "--porcelain").trim() === "" ? "clean" : "dirty";
+  say(`tree=${report.tree}`, report.tree === "clean");
+  const current = collectImages();
+  const referenceId = recordedPdsImageId();
+  for (const recorded of manifest.images) {
+    const now = current.get(recorded.name);
+    let result;
+    if (!now || now.class !== recorded.class) result = "different";
+    else if (now.id === recorded.id) result = "same";
+    else result = recorded.class === "local" ? "rebuilt" : "different";
+    if (
+      result === "same" &&
+      recorded.class === "reference-pds" &&
+      now.id !== referenceId
+    )
+      result = "different";
+    report.images.push({ name: recorded.name, class: recorded.class, result });
+    say(
+      `image name=${recorded.name} class=${recorded.class} result=${result}`,
+      result !== "different",
+    );
+  }
+  const recordedNames = new Set(manifest.images.map((image) => image.name));
+  const unexpected = [...current.keys()].filter(
+    (name) => !recordedNames.has(name),
+  );
+  report.unexpectedImages = unexpected.length;
+  say(`unexpected-images=${unexpected.length}`, unexpected.length === 0);
+  const observed = existsSync(files.observed)
+    ? readJson(files.observed, "OBSERVED")
+    : {};
+  const sameDids =
+    JSON.stringify(sortedDeep(observed.dids)) ===
+    JSON.stringify(sortedDeep(manifest.dids));
+  report.dids = sameDids ? "equal" : "different";
+  say(`dids=${report.dids}`, sameDids);
+  const sameStages =
+    JSON.stringify(sortedDeep(observed.accountStages)) ===
+      JSON.stringify(sortedDeep(manifest.accountStages)) &&
+    Object.entries(manifest.accountStages).every(
+      ([account, stage]) => ACCOUNT_STAGES[account]?.stage === stage,
+    );
+  report.stages = sameStages ? "equal" : "different";
+  say(`stages=${report.stages}`, sameStages);
+  const age = Date.now() - Date.parse(manifest.capturedAt);
+  report.clock = age >= -1000 && age <= MAX_AGE_MS ? "sane" : "insane";
+  say(`clock=${report.clock}`, report.clock === "sane");
+  writeSecret(files.gate, report);
+  if (failures.length > 0) fail("GATE");
+  console.log("restore-gate result=passed");
+}
+
+function sortedDeep(value) {
+  if (Array.isArray(value)) return value.map(sortedDeep);
+  if (value !== null && typeof value === "object")
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((key) => [key, sortedDeep(value[key])]),
+    );
+  return value;
+}
+
+// Receipt statements 9-11 and the bundle identity, as digest tokens only.
+function identity(outputPath) {
+  const manifest = loadManifest();
+  const report = readJson(files.gate, "GATE");
+  const text = [
+    "# Departure facts: bundle identity and restore gate",
+    "",
+    RECEIPT_STATEMENTS[2],
+    RECEIPT_STATEMENTS[3],
+    RECEIPT_STATEMENTS[4],
+    "",
+    `bundle-identity worktree-head=${manifest.worktreeHead} project=${manifest.project} aiab-pin=${manifest.aiabPin} captured-at=${manifest.capturedAt}`,
+    ...manifest.volumes.map(
+      (volume) => `bundle-volume name=${volume.name} digest=${volume.digest}`,
+    ),
+    ...manifest.images.map(
+      (image) =>
+        `bundle-image name=${image.name} class=${image.class} id=${image.id}`,
+    ),
+    ...report.images.map(
+      (image) =>
+        `restore-gate image name=${image.name} class=${image.class} result=${image.result}`,
+    ),
+    `restore-gate head=${report.head} tree=${report.tree} dids=${report.dids} stages=${report.stages} clock=${report.clock}`,
+    "",
+  ].join("\n");
+  writeFileSync(outputPath, text, { mode: 0o600 });
+  console.log("departure-facts identity=written");
+}
+
+try {
+  const [verb, argument] = process.argv.slice(2);
+  switch (verb) {
+    case "stop":
+      stopProject();
+      break;
+    case "capture":
+      capture();
+      break;
+    case "restore":
+      restore();
+      break;
+    case "gate":
+      gate();
+      break;
+    case "identity":
+      if (!argument) fail("ENVIRONMENT");
+      identity(argument);
+      break;
+    default:
+      fail("USAGE");
+  }
+} catch (error) {
+  const code = error instanceof FactsError ? error.code : "INTERNAL";
+  console.error(`code=DEPARTURE_FACTS_${code}`);
+  if (error instanceof FactsError)
+    for (const detail of error.details) console.error(`  ${detail}`);
+  process.exit(1);
+}
