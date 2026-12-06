@@ -2671,7 +2671,7 @@ test("retirement rejects a conflicting extra authority phase marker", async (t) 
   assert.equal((await db.read("pds_host_lifecycle_events")).length, 0);
 });
 
-test("host proof ignores queued mail of every purpose", async (t) => {
+test("no mail row is a host reference", async (t) => {
   const { assertNoPdsHostReferences } =
     await import("../../dist/src/database/drizzle/pds-registry-enrollment-guard.js");
   const { db, first } = await fixture(t);

@@ -782,9 +782,20 @@ test("state outside the host-free list stays unmapped", async (t) => {
   await verdict("a row in a namespace that is on no list", () =>
     db.set("unclassified-workflow", "entry", { opaque: true }),
   );
-  await verdict("a namespace that only starts like a prefix", () =>
-    db.set("oauthish", "entry", {}),
-  );
+  // Near misses of the exact names and the two prefixes; `constructor` is an
+  // inherited object property, not a listed name.
+  for (const namespace of [
+    "constructor",
+    "oauth",
+    "legacy",
+    "oauthx:tokens",
+    "legacy-x:sessions",
+    "security:unknown-member",
+    "browsers",
+  ])
+    await verdict(`the near miss ${namespace}`, () =>
+      db.set(namespace, "entry", {}),
+    );
   await verdict("a signup intent", () =>
     db.set("registration:intents", "someone@example.test", { pdsId: "one" }),
   );
