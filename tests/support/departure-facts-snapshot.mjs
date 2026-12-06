@@ -392,6 +392,39 @@ function stopProject() {
   console.log(`departure-facts stopped containers=${ids.length}`);
 }
 
+// The seal (decision 2026-12-06-b0-spare-head-rule §3.4): digests of the files
+// the bundle manifest does not cover, written last and exclusively, so a
+// capture that did not finish leaves none. Digests only, never a value.
+function writeSeal() {
+  const ownerManifest = env("DEPARTURE_FACTS_OWNER_MANIFEST");
+  const rows = join(
+    env("ACCEPTANCE_REPORT_DIR"),
+    "receipts",
+    "rows-build.json",
+  );
+  const allocationHead = readJson(ownerManifest, "SEAL").worktreeHead;
+  if (!existsSync(rows) || typeof allocationHead !== "string") fail("SEAL");
+  const digestOrAbsent = (path) =>
+    existsSync(path) ? fileDigest(path) : "absent";
+  writeFileSync(
+    join(dirname(ownerManifest), "seal.json"),
+    JSON.stringify(
+      {
+        allocationHead,
+        manifest: fileDigest(files.manifest),
+        index: fileDigest(files.index),
+        sidecar: fileDigest(files.sidecar),
+        facts: fileDigest(files.facts),
+        buildSummary: digestOrAbsent(files.summary),
+        rowsBuild: fileDigest(rows),
+      },
+      null,
+      2,
+    ),
+    { mode: 0o600, flag: "wx" },
+  );
+}
+
 function capture() {
   if (runningIds().length > 0) fail("CONTAINERS_RUNNING");
   const networks = projectNetworks();
@@ -443,6 +476,7 @@ function capture() {
   }
   writeSecret(files.index, index);
   writeSecret(files.manifest, manifest);
+  writeSeal();
   console.log(
     `departure-facts captured volumes=${volumes.length} images=${images.length} bundle=present`,
   );

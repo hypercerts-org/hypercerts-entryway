@@ -8,6 +8,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { requireExecutable } from "./executable-path.mjs";
+import { spareHeadAdmitted } from "./departure-facts-spare-head.mjs";
 
 try {
   const [root, marker, project, checkout, context, state = ""] =
@@ -62,7 +63,10 @@ try {
     data.checkout !== checkout ||
     data.context !== context ||
     data.bundle !== join(owner, "bundle") ||
-    data.worktreeHead !== git("rev-parse", "HEAD")
+    // The allocation head, or the one admitted spare head (spare.json valid
+    // and the head rule still true); owner.json itself is never rewritten.
+    (data.worktreeHead !== git("rev-parse", "HEAD") &&
+      !spareHeadAdmitted(git, owner, data.worktreeHead))
   )
     throw new Error("Guard check failed");
   try {

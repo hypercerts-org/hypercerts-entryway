@@ -6,12 +6,14 @@
 //   build   <bundle>  writes <bundle>/facts.json = { accountStages, dids }
 //                     (fixed tokens only, as bundleManifestViolations accepts)
 //                     and <bundle>/sidecar.json (mode 0600; the only place
-//                     passwords, app passwords and OAuth session handles live).
+//                     passwords, app passwords and OAuth session handles live),
+//                     and <ACCEPTANCE_REPORT_DIR>/receipts/rows-build.json,
+//                     the banked build rows the capture's seal covers.
 //   observe <bundle>  writes <bundle>/observed.json with the same shape, read
 //                     from the restored sandbox, for the restore gate.
 // The stub refuses to run unless DEPARTURE_FACTS_SLOT_STUB=1, so a live run
 // cannot pass on invented facts.
-import { chmodSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ACCOUNTS, ACCOUNT_STAGES } from "../helpers/departure-facts.mjs";
 
@@ -46,6 +48,11 @@ const fixedFacts = (drift) => ({
 });
 if (verb === "build") {
   writeFileSync(join(bundle, "facts.json"), JSON.stringify(fixedFacts(false)), {
+    mode: 0o600,
+  });
+  const receipts = join(process.env.ACCEPTANCE_REPORT_DIR, "receipts");
+  mkdirSync(receipts, { recursive: true });
+  writeFileSync(join(receipts, "rows-build.json"), '{"rows":[]}', {
     mode: 0o600,
   });
   const sidecar = join(bundle, "sidecar.json");

@@ -793,6 +793,83 @@ test("the bundle is gone at exit; a failed run with the hold flag keeps it until
   }
 });
 
+function release(held, owner) {
+  return spawnSync(
+    "bash",
+    [join(root, "tests/local.sh"), "departure-facts-release", owner],
+    { encoding: "utf8", timeout: 60000, env: held.harness.env },
+  );
+}
+
+test("capture ends by writing a private seal of digests only; a failed capture leaves none", () => {
+  const held = run("success", {
+    env: {
+      DEPARTURE_FACTS_STUB_LEG_FAIL: "A",
+      DEPARTURE_FACTS_HOLD_BUNDLE: "1",
+    },
+  });
+  try {
+    const [owner] = held.state.owners;
+    const seal = join(owner, "seal.json");
+    assert.equal(statSync(seal).mode & 0o777, 0o600);
+    const text = readFileSync(seal, "utf8");
+    const sealed = JSON.parse(text);
+    assert.deepEqual(Object.keys(sealed).sort(), [
+      "allocationHead",
+      "buildSummary",
+      "facts",
+      "index",
+      "manifest",
+      "rowsBuild",
+      "sidecar",
+    ]);
+    assert.equal(sealed.allocationHead, HEAD);
+    const digest = (path) =>
+      `sha256:${createHash("sha256").update(readFileSync(path)).digest("hex")}`;
+    const bundle = join(owner, "bundle");
+    assert.equal(sealed.manifest, digest(join(bundle, "manifest.json")));
+    assert.equal(sealed.index, digest(join(bundle, "index.json")));
+    assert.equal(sealed.sidecar, digest(join(bundle, "sidecar.json")));
+    assert.equal(sealed.facts, digest(join(bundle, "facts.json")));
+    const rows = join(held.state.reports[0], "receipts/rows-build.json");
+    assert.equal(sealed.rowsBuild, digest(rows));
+    const summary = join(bundle, "build-summary.json");
+    assert.equal(
+      sealed.buildSummary,
+      existsSync(summary) ? digest(summary) : "absent",
+    );
+    // Written last: the manifest it covers was already final.
+    assert.ok(
+      statSync(seal).mtimeMs >= statSync(join(bundle, "manifest.json")).mtimeMs,
+    );
+    for (const value of Object.values(sealed))
+      assert.match(value, /^(sha256:[0-9a-f]{64}|absent|[0-9a-f]{40})$/);
+    assert.equal(text.includes(SECRET), false);
+    assert.equal(held.state.leaked, false);
+    assert.equal(release(held, owner).status, 0);
+  } finally {
+    finish(held);
+  }
+  for (const env of [
+    { DEPARTURE_FACTS_STUB_SIDECAR_RAW: SECRET },
+    { DEPARTURE_FACTS_STUB_SIDECAR_MODE: "644" },
+  ]) {
+    const failed = run("success", {
+      env: { ...env, DEPARTURE_FACTS_HOLD_BUNDLE: "1" },
+    });
+    try {
+      assert.notEqual(failed.result.status, 0);
+      const [owner] = failed.state.owners;
+      assert.equal(existsSync(join(owner, "seal.json")), false);
+      assert.equal(existsSync(join(owner, "bundle/manifest.json")), false);
+      assert.equal(failed.state.leaked, false);
+      release(failed, owner);
+    } finally {
+      finish(failed);
+    }
+  }
+});
+
 test("a release of a directory that is not an owned allocation does nothing", () => {
   const harness = newHarness("success");
   const impostor = mkdtempSync(join(tmpdir(), "departure-facts-impostor-"));
