@@ -849,6 +849,51 @@ export const pds_host_lifecycle_events = table(
   ],
 );
 
+export const pds_host_drains = table(
+  "pds_host_drains",
+  {
+    id: text("id").primaryKey(),
+    host_id: text("host_id")
+      .notNull()
+      .references(() => pds_hosts.id),
+    target_host_id: text("target_host_id").references(() => pds_hosts.id),
+    state: text("state").notNull(),
+    version: count("version").notNull(),
+    command_key: text("command_key").notNull(),
+    request: text("request").notNull(),
+    created_at: count("created_at").notNull(),
+    updated_at: count("updated_at").notNull(),
+    ended_at: count("ended_at"),
+  },
+  (t) => [
+    uniqueIndex("pds_host_drain_command").on(t.host_id, t.command_key),
+    uniqueIndex("pds_host_drain_active")
+      .on(t.host_id)
+      .where(sql`${t.state} = 'active'`),
+  ],
+);
+
+export const pds_host_drain_items = table(
+  "pds_host_drain_items",
+  {
+    drain_id: text("drain_id")
+      .notNull()
+      .references(() => pds_host_drains.id),
+    did: text("did").notNull(),
+    state: text("state").notNull(),
+    transfer_id: text("transfer_id"),
+    last_error_code: text("last_error_code"),
+    created_at: count("created_at").notNull(),
+    updated_at: count("updated_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.drain_id, t.did] }),
+    uniqueIndex("pds_host_drain_transfer")
+      .on(t.transfer_id)
+      .where(sql`${t.transfer_id} IS NOT NULL`),
+  ],
+);
+
 export const pds_placement_reservations = table(
   "pds_placement_reservations",
   {

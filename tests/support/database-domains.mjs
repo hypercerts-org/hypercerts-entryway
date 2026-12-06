@@ -48,6 +48,7 @@ export const databaseDomains = {
     "pds-health-incidents",
     "pds-health-sweep",
     "pds-lifecycle",
+    "pds-drain",
     "pds-host-successor",
     "pds-registry-rotation",
     "pds-registry-routes",

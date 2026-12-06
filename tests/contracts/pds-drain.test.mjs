@@ -1,0 +1,632 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openDatabase } from "../../dist/src/database/connection.js";
+import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
+import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
+import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
+import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.js";
+import { createPdsHealthStore } from "../../dist/src/database/drizzle/pds-health.js";
+import { createPdsLifecycle } from "../../dist/src/database/drizzle/pds-lifecycle.js";
+import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
+import {
+  testDatabaseConfiguration,
+  failureTrigger,
+  removeFailureTrigger,
+  hasFailure,
+} from "../support/database-fixture.mjs";
+import {
+  seedRegistry,
+  insertPlacedAccount,
+  placementClaimVerifier,
+} from "../support/registry-fixture.mjs";
+
+const host = (id, order) => ({
+  id,
+  did: `did:web:${id}.example`,
+  url: `https://${id}.example`,
+  order,
+});
+const didFor = (name) => `did:plc:${name.padEnd(24, "a").slice(0, 24)}`;
+
+/** A seeded registry with enabled hosts `source`, `target`, `other` and
+ * `gone`, a stored-but-unassociated host `staged`, and a drain store on each
+ * connection. PostgreSQL gets a second connection for racing writers. */
+async function fixture(t, { activate = true } = {}) {
+  const directory = mkdtempSync(join(tmpdir(), "entryway-drain-"));
+  const configuration = await testDatabaseConfiguration(
+    join(directory, "authority.sqlite"),
+  );
+  const db = await openDatabase(configuration),
+    peer = db.backend === "postgresql" ? await openDatabase(configuration) : db;
+  t.after(async () => {
+    if (peer !== db) await peer.close();
+    await db.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const seeded = await seedRegistry(
+    db,
+    [host("source", 0), host("target", 1), host("other", 2), host("gone", 3)],
+    { activate },
+  );
+  await seeded.registry.stageHostWithCredentials(
+    {
+      host: {
+        hostId: "staged",
+        serviceDid: "did:web:staged.example",
+        publicUrl: "https://staged.example",
+        internalUrl: "https://staged.example",
+        order: 4,
+      },
+      credentials: {
+        outboundPassword: randomBytes(32).toString("base64url"),
+        inboundToken: randomBytes(32).toString("base64url"),
+      },
+    },
+    0,
+    "stage-staged",
+  );
+  const placement = seeded.placement(db);
+  const ownership = createOperationOwnership({
+    store: createOperationOwnershipStore(db),
+    workerId: "pds-drain-fixture",
+  });
+  const storage = createAccountStorage(
+    db,
+    placementClaimVerifier(placement, ownership),
+  );
+  const nodeFor = (connection) => {
+    const registry = createPdsRegistry(
+      connection,
+      seeded.keyring,
+      () => seeded.trust,
+    );
+    return createPdsDrainStore(
+      connection,
+      createPdsLifecycle(
+        connection,
+        registry,
+        createPdsHealthStore(connection),
+        () => seeded.trust,
+        seeded.policyFor,
+      ),
+    );
+  };
+  const ports = { db, placement, ownership, storage };
+  return {
+    db,
+    peer,
+    seeded,
+    drains: nodeFor(db),
+    peerDrains: nodeFor(peer),
+    /** Account placed through the real placement authority (host must be enabled). */
+    async place(hostId, name, status = "active") {
+      await insertPlacedAccount(ports, {
+        did: didFor(name),
+        email: `${name}@example.test`,
+        handle: `${name}.example.test`,
+        pdsId: hostId,
+        pdsUrl: `https://${hostId}.example`,
+        status,
+        createdAt: new Date().toISOString(),
+      });
+      return didFor(name);
+    },
+    /** A row landing on a host after its drain started, as an in-flight signup would. */
+    async land(hostId, name, sequence) {
+      await db.insert("accounts", {
+        did: didFor(name),
+        email: `${name}@example.test`,
+        handle: `${name}.example.test`,
+        pds_id: hostId,
+        status: "active",
+        data: "{}",
+        sequence,
+      });
+      return didFor(name);
+    },
+    host: (id) => seeded.registry.readHost(id),
+    /** Everything a refused start must leave untouched. */
+    async snapshot() {
+      const hosts = {};
+      for (const id of ["source", "target", "other", "gone", "staged"])
+        hosts[id] = await seeded.registry.readHost(id);
+      return {
+        hosts,
+        runs: await db.read("pds_host_drains"),
+        items: await db.read("pds_host_drain_items"),
+        events: (await db.read("pds_host_lifecycle_events")).length,
+      };
+    },
+  };
+}
+const start = (version = 1, extra = {}) => ({
+  revision: 1,
+  expectedLifecycleVersion: version,
+  commandKey: "drain-1",
+  ...extra,
+});
+
+test("starting a drain sets the host draining and creates one pending item per account, touching no other host", async (t) => {
+  const { drains, place, host, db } = await fixture(t);
+  const mine = [
+    await place("source", "alice"),
+    await place("source", "bob"),
+    await place("source", "carol"),
+  ];
+  const theirs = [await place("other", "dave"), await place("other", "erin")];
+  const otherBefore = await host("other");
+  const targetBefore = await host("target");
+  const run = await drains.start("source", start());
+  assert.equal(run.state, "active");
+  assert.equal(run.version, 1);
+  assert.equal(run.hostId, "source");
+  assert.equal(run.targetHostId, null);
+  assert.deepEqual(run.counts, {
+    pending: 3,
+    admitted: 0,
+    complete: 0,
+    cancelled: 0,
+    abandoned: 0,
+  });
+  const source = await host("source");
+  assert.equal(source.lifecycle, "draining");
+  assert.equal(source.lifecycleVersion, 2);
+  const pending = await drains.listPending(run.id, 10);
+  assert.deepEqual(pending.map((item) => item.did).sort(), [...mine].sort());
+  assert.ok(pending.every((item) => item.state === "pending"));
+  assert.deepEqual(await host("other"), otherBefore);
+  assert.deepEqual(await host("target"), targetBefore);
+  assert.equal(await drains.read("other"), null);
+  const items = await db.read("pds_host_drain_items");
+  assert.equal(items.length, 3);
+  assert.ok(items.every((item) => !theirs.includes(item.did)));
+});
+
+test("an exact retry returns the same run without new items or events; the same key with another target conflicts", async (t) => {
+  const { drains, place, host, snapshot } = await fixture(t);
+  await place("source", "alice");
+  await place("source", "bob");
+  const first = await drains.start(
+    "source",
+    start(1, { targetHostId: "target" }),
+  );
+  assert.equal(first.targetHostId, "target");
+  const before = await snapshot();
+  const again = await drains.start(
+    "source",
+    start(1, { targetHostId: "target" }),
+  );
+  assert.deepEqual(again, first);
+  assert.deepEqual(await snapshot(), before);
+  await assert.rejects(
+    drains.start("source", start(1, { targetHostId: "other" })),
+    /PdsDrainConflict/,
+  );
+  await assert.rejects(drains.start("source", start(1)), /PdsDrainConflict/);
+  for (const changed of [
+    start(2, { targetHostId: "target" }),
+    start(1, { targetHostId: "target", revision: 2 }),
+  ])
+    await assert.rejects(drains.start("source", changed), /PdsDrainConflict/);
+  assert.deepEqual(await snapshot(), before);
+  assert.equal((await host("source")).lifecycleVersion, 2);
+});
+
+test("a command key is scoped to its host", async (t) => {
+  const { drains, place, host } = await fixture(t);
+  await place("source", "alice");
+  await place("other", "bob");
+  const first = await drains.start("source", start());
+  const second = await drains.start("other", start());
+  assert.notEqual(second.id, first.id);
+  assert.equal(second.hostId, "other");
+  assert.equal(first.hostId, "source");
+  assert.equal((await drains.read("other")).id, second.id);
+  assert.equal((await drains.read("source")).id, first.id);
+  assert.equal((await host("other")).lifecycle, "draining");
+  assert.deepEqual(await drains.start("other", start()), second);
+});
+
+test("a second start with a new key is refused while a run is active", async (t) => {
+  const { drains, place, snapshot } = await fixture(t);
+  await place("source", "alice");
+  await drains.start("source", start());
+  const before = await snapshot();
+  await assert.rejects(
+    drains.start("source", start(2, { commandKey: "drain-2" })),
+    /PdsDrainConflict/,
+  );
+  assert.deepEqual(await snapshot(), before);
+});
+
+const postgresOnly = {
+  skip: process.env.CONTRACT_DATABASE_BACKEND !== "postgresql",
+};
+
+// Starts serialize on the authority transaction, so on an already-draining
+// host (no lifecycle write to fail first) the loser is refused by the
+// single-active-run rule, and the partial unique index backs it up.
+test(
+  "racing starts on a draining host leave exactly one active run",
+  postgresOnly,
+  async (t) => {
+    const { db, drains, peerDrains, place, seeded } = await fixture(t);
+    await place("source", "alice");
+    await seeded.lifecycle.transition("source", "drain", 1, 1, "plain-drain");
+    const results = await Promise.allSettled([
+      drains.start("source", start(2, { commandKey: "race-a" })),
+      peerDrains.start("source", start(2, { commandKey: "race-b" })),
+    ]);
+    const lost = results.filter((r) => r.status === "rejected");
+    assert.equal(results.length - lost.length, 1);
+    assert.match(lost[0].reason.message, /PdsDrainConflict/);
+    const runs = await db.read("pds_host_drains");
+    assert.equal(runs.filter((run) => run.state === "active").length, 1);
+    assert.equal((await db.read("pds_host_drain_items")).length, 1);
+  },
+);
+
+test(
+  "racing starts on an enabled host leave exactly one active run",
+  postgresOnly,
+  async (t) => {
+    const { db, drains, peerDrains, place } = await fixture(t);
+    await place("source", "alice");
+    const results = await Promise.allSettled([
+      drains.start("source", start(1, { commandKey: "race-a" })),
+      peerDrains.start("source", start(1, { commandKey: "race-b" })),
+    ]);
+    assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+    const runs = await db.read("pds_host_drains");
+    assert.equal(runs.filter((run) => run.state === "active").length, 1);
+    assert.equal((await db.read("pds_host_drain_items")).length, 1);
+  },
+);
+
+test(
+  "concurrent topUp calls report each added item once",
+  postgresOnly,
+  async (t) => {
+    const { db, drains, peerDrains, place, land } = await fixture(t);
+    await place("source", "alice");
+    const run = await drains.start("source", start());
+    await land("source", "frank", 1_000_001);
+    const counts = await Promise.all([
+      drains.topUp(run.id),
+      peerDrains.topUp(run.id),
+    ]);
+    assert.equal(counts[0] + counts[1], 1);
+    assert.equal((await db.read("pds_host_drain_items")).length, 2);
+  },
+);
+
+test("topUp adds one item for an account that appeared after the start, ignores deleted and other-host accounts, and is repeatable", async (t) => {
+  const { drains, place, land, db } = await fixture(t);
+  const alice = await place("source", "alice");
+  await place("source", "bob");
+  const deleted = await place("source", "dora", "deleted");
+  const run = await drains.start("source", start());
+  assert.equal((await drains.read("source")).counts.pending, 2);
+  await drains.recordAdmitted(run.id, alice, "transfer-1");
+  const late = await land("source", "frank", 1_000_001);
+  await land("other", "gina", 1_000_002);
+  assert.equal(await drains.topUp(run.id), 1);
+  assert.equal(await drains.topUp(run.id), 0);
+  const items = await db.read("pds_host_drain_items");
+  assert.equal(items.length, 3);
+  assert.ok(
+    items.some((item) => item.did === late && item.state === "pending"),
+  );
+  assert.ok(items.every((item) => item.did !== deleted));
+  assert.equal(
+    items.find((item) => item.did === alice).state,
+    "admitted",
+    "topUp leaves existing items alone",
+  );
+});
+
+test("topUp refuses a run that is not active", async (t) => {
+  const { drains } = await fixture(t);
+  const run = await drains.start("source", start());
+  await drains.complete(run.id, 1);
+  await assert.rejects(drains.topUp(run.id), /PdsDrainConflict/);
+  await assert.rejects(drains.topUp("missing"), /PdsDrainConflict/);
+});
+
+test("a failure while inserting items leaves the host enabled with no event and no run", async (t) => {
+  const { db, drains, place, host, snapshot } = await fixture(t);
+  await place("source", "alice");
+  const before = await snapshot();
+  await failureTrigger(
+    db,
+    "drain_item_failure",
+    "pds_host_drain_items",
+    "Injected drain item failure",
+  );
+  await assert.rejects(
+    drains.start("source", start()),
+    hasFailure("Injected drain item failure"),
+  );
+  const source = await host("source");
+  assert.equal(source.lifecycle, "enabled");
+  assert.equal(source.lifecycleVersion, 1);
+  assert.deepEqual(await snapshot(), before);
+  await removeFailureTrigger(db, "drain_item_failure", "pds_host_drain_items");
+  assert.equal((await drains.start("source", start())).counts.pending, 1);
+});
+
+test("refused starts write nothing", async (t) => {
+  const { drains, place, host, snapshot, seeded } = await fixture(t);
+  // Retirement requires that no account was ever placed in the registry.
+  await seeded.lifecycle.transition("gone", "drain", 1, 1, "gone-drain");
+  await seeded.lifecycle.transition("gone", "retire", 1, 2, "gone-retire");
+  await place("source", "alice");
+  assert.equal((await host("gone")).lifecycle, "retired");
+  const before = await snapshot();
+  const refusals = [
+    ["source", start(0), /PdsLifecycleConflict/],
+    ["source", start(2), /PdsLifecycleConflict/],
+    ["source", start(1, { revision: 2 }), /PdsLifecycleConflict/],
+    ["staged", start(0), /PdsLifecycleConflict/],
+    ["gone", start(3), /PdsLifecycleConflict/],
+    ["missing", start(0), /PdsLifecycleConflict/],
+    ["source", start(1, { targetHostId: "source" }), /PdsDrainConflict/],
+    ["source", start(1, { targetHostId: "staged" }), /PdsLifecycleIneligible/],
+    ["source", start(1, { targetHostId: "gone" }), /PdsLifecycleIneligible/],
+    ["source", start(1, { targetHostId: "missing" }), /PdsLifecycleIneligible/],
+    ["source", start(1, { commandKey: "" }), /InvalidPdsDrainRequest/],
+    [
+      "source",
+      start(1, { commandKey: "k".repeat(129) }),
+      /InvalidPdsDrainRequest/,
+    ],
+    ["source", start(1.5), /InvalidPdsDrainRequest/],
+    ["source", start(1, { revision: 0 }), /InvalidPdsDrainRequest/],
+    ["source", start(1, { targetHostId: "" }), /InvalidPdsDrainRequest/],
+  ];
+  for (const [hostId, request, code] of refusals) {
+    await assert.rejects(drains.start(hostId, request), code, hostId);
+    assert.deepEqual(
+      await snapshot(),
+      before,
+      `${hostId} ${request.commandKey}`,
+    );
+  }
+});
+
+test("a start in the bootstrap phase is refused and writes nothing", async (t) => {
+  const { drains, place, snapshot } = await fixture(t, { activate: false });
+  await place("source", "alice");
+  const before = await snapshot();
+  await assert.rejects(
+    drains.start("source", start()),
+    /PdsLifecycleModeConflict/,
+  );
+  assert.deepEqual(await snapshot(), before);
+});
+
+test("a start on a host that is already draining creates the run and leaves the lifecycle version alone", async (t) => {
+  const { drains, place, host, seeded, db } = await fixture(t);
+  await place("source", "alice");
+  await place("source", "bob");
+  await seeded.lifecycle.transition("source", "drain", 1, 1, "plain-drain");
+  const events = (await db.read("pds_host_lifecycle_events")).length;
+  const run = await drains.start("source", start(2));
+  assert.equal(run.counts.pending, 2);
+  const source = await host("source");
+  assert.equal(source.lifecycle, "draining");
+  assert.equal(source.lifecycleVersion, 2);
+  assert.equal((await db.read("pds_host_lifecycle_events")).length, events);
+});
+
+test("item and run transitions refuse a wrong prior state and change nothing", async (t) => {
+  const { drains, place, db } = await fixture(t);
+  const [alice, bob, carol] = [
+    await place("source", "alice"),
+    await place("source", "bob"),
+    await place("source", "carol"),
+  ];
+  const run = await drains.start("source", start());
+  const items = async () =>
+    (await db.read("pds_host_drain_items")).sort((a, b) =>
+      a.did.localeCompare(b.did),
+    );
+
+  await drains.recordAdmitted(run.id, alice, "transfer-a");
+  await drains.recordAdmitted(run.id, alice, "transfer-a");
+  assert.equal((await drains.read("source")).counts.admitted, 1);
+  await assert.rejects(
+    drains.recordAdmitted(run.id, alice, "transfer-other"),
+    /PdsDrainConflict/,
+  );
+  await assert.rejects(
+    drains.recordAdmitted(run.id, didFor("nobody"), "transfer-x"),
+    /PdsDrainConflict/,
+  );
+  await assert.rejects(
+    drains.recordAdmitted(run.id, bob, "transfer-a"),
+    /PdsDrainConflict/,
+  );
+  assert.equal((await drains.read("source")).counts.admitted, 1);
+  assert.deepEqual(
+    (await drains.listPending(run.id, 10)).map((item) => item.did).sort(),
+    [bob, carol].sort(),
+  );
+  assert.deepEqual(
+    (await drains.listPending(run.id, 1)).map((item) => item.did),
+    [[bob, carol].sort()[0]],
+  );
+
+  await drains.recordAdmitted(run.id, bob, "transfer-b");
+  await drains.recordOutcome(run.id, bob, "transfer-b", {
+    state: "pending",
+    errorCode: "TransferRejected",
+  });
+  let report = await drains.read("source");
+  assert.deepEqual(report.errors, [
+    { did: bob, errorCode: "TransferRejected" },
+  ]);
+  await drains.recordOutcome(run.id, bob, "transfer-b", {
+    state: "pending",
+    errorCode: null,
+  });
+  assert.deepEqual((await drains.read("source")).errors, []);
+  await assert.rejects(
+    drains.recordOutcome(run.id, bob, "transfer-b", {
+      state: "cancelled",
+      errorCode: null,
+    }),
+    /InvalidPdsDrainRequest/,
+  );
+
+  await drains.recordOutcome(run.id, alice, "transfer-a", {
+    state: "complete",
+    errorCode: null,
+  });
+  const settled = await items();
+  await assert.rejects(
+    drains.recordOutcome(run.id, alice, "transfer-a", {
+      state: "pending",
+      errorCode: null,
+    }),
+    /PdsDrainConflict/,
+  );
+  await assert.rejects(
+    drains.recordAdmitted(run.id, alice, "transfer-again"),
+    /PdsDrainConflict/,
+  );
+  assert.deepEqual(await items(), settled);
+
+  await assert.rejects(drains.complete(run.id, 1), /PdsDrainConflict/);
+  assert.equal((await drains.read("source")).state, "active");
+  await drains.recordOutcome(run.id, bob, "transfer-b", {
+    state: "complete",
+    errorCode: null,
+  });
+  await assert.rejects(drains.complete(run.id, 1), /PdsDrainConflict/);
+  await drains.recordAdmitted(run.id, carol, "transfer-c");
+  await assert.rejects(drains.complete(run.id, 1), /PdsDrainConflict/);
+  await drains.recordOutcome(run.id, carol, "transfer-c", {
+    state: "complete",
+    errorCode: null,
+  });
+
+  await assert.rejects(drains.complete(run.id, 2), /PdsDrainConflict/);
+  assert.equal((await drains.read("source")).state, "active");
+  const done = await drains.complete(run.id, 1);
+  assert.equal(done.state, "complete");
+  assert.equal(done.version, 2);
+  assert.ok(done.endedAt !== null);
+  assert.equal(done.counts.complete, 3);
+  assert.deepEqual(await drains.read("source"), { ...done, errors: [] });
+  await assert.rejects(drains.complete(run.id, 2), /PdsDrainConflict/);
+});
+
+test("an outcome from a superseded transfer changes nothing", async (t) => {
+  const { drains, place, db } = await fixture(t);
+  const alice = await place("source", "alice");
+  const run = await drains.start("source", start());
+  const item = async () =>
+    (await db.read("pds_host_drain_items")).find((row) => row.did === alice);
+
+  await assert.rejects(
+    drains.recordOutcome(run.id, alice, "transfer-1", {
+      state: "complete",
+      errorCode: null,
+    }),
+    /PdsDrainConflict/,
+    "an item that was never admitted has no transfer to report",
+  );
+  await drains.recordAdmitted(run.id, alice, "transfer-1");
+  await drains.recordOutcome(run.id, alice, "transfer-1", {
+    state: "pending",
+    errorCode: "Retry",
+  });
+  await drains.recordAdmitted(run.id, alice, "transfer-2");
+  const held = await item();
+  assert.equal(held.state, "admitted");
+  assert.equal(held.transfer_id, "transfer-2");
+
+  // The delayed outcome of the first transfer.
+  for (const stale of [
+    { state: "complete", errorCode: null },
+    { state: "pending", errorCode: "Late" },
+  ])
+    await assert.rejects(
+      drains.recordOutcome(run.id, alice, "transfer-1", stale),
+      /PdsDrainConflict/,
+    );
+  assert.deepEqual(await item(), held);
+  await assert.rejects(drains.complete(run.id, 1), /PdsDrainConflict/);
+
+  const outcome = { state: "complete", errorCode: null };
+  await drains.recordOutcome(run.id, alice, "transfer-2", outcome);
+  const settled = await item();
+  assert.equal(settled.state, "complete");
+  await drains.recordOutcome(run.id, alice, "transfer-2", outcome);
+  assert.deepEqual(await item(), settled);
+  await assert.rejects(
+    drains.recordOutcome(run.id, alice, "transfer-1", outcome),
+    /PdsDrainConflict/,
+  );
+  assert.equal((await drains.complete(run.id, 1)).state, "complete");
+});
+
+test("an item whose DID is far longer than a command key can be admitted and finished", async (t) => {
+  const { drains, db } = await fixture(t);
+  // The account write path bounds a DID by its "did:" prefix alone.
+  const long = `did:web:${"z".repeat(400)}.example`;
+  await db.insert("accounts", {
+    did: long,
+    email: "long@example.test",
+    handle: "long.example.test",
+    pds_id: "source",
+    status: "active",
+    data: "{}",
+    sequence: 1_000_001,
+  });
+  const run = await drains.start("source", start());
+  assert.deepEqual(
+    (await drains.listPending(run.id, 5)).map((item) => item.did),
+    [long],
+  );
+  await drains.recordAdmitted(run.id, long, "transfer-long");
+  await drains.recordOutcome(run.id, long, "transfer-long", {
+    state: "complete",
+    errorCode: null,
+  });
+  assert.equal((await drains.complete(run.id, 1)).counts.complete, 1);
+  await assert.rejects(
+    drains.recordAdmitted(run.id, "not-a-did", "transfer-x"),
+    /InvalidPdsDrainRequest/,
+  );
+});
+
+test("read reports the latest run with at most 50 errored items in a stable order", async (t) => {
+  const { drains, place, db } = await fixture(t);
+  await place("source", "alice");
+  const run = await drains.start("source", start());
+  const now = await db.databaseTime();
+  for (let index = 0; index < 55; index++)
+    await db.insert("pds_host_drain_items", {
+      drain_id: run.id,
+      did: `did:plc:err${String(index).padStart(3, "0")}`,
+      state: "pending",
+      last_error_code: "Boom",
+      created_at: now,
+      updated_at: now,
+    });
+  const report = await drains.read("source");
+  assert.equal(report.counts.pending, 56);
+  assert.equal(report.errors.length, 50);
+  assert.deepEqual(
+    report.errors.map((entry) => entry.did),
+    report.errors.map((entry) => entry.did).sort(),
+  );
+  assert.ok(report.errors.every((entry) => entry.errorCode === "Boom"));
+  assert.equal(await drains.read("target"), null);
+});
