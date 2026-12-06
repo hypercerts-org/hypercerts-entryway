@@ -536,6 +536,7 @@ esac
                    "tests/support/helpers/stock-plc-mailpit.test.mjs",
                    "tests/support/helpers/incoming-public-io.test.mjs",
                    "tests/support/helpers/incoming-journey.test.mjs",
+                   "tests/support/helpers/departure-facts.test.mjs",
                    "tests/support/registry-request-hook.test.mjs",
                    "tests/atmosphere/project-incoming-access.test.mjs",
                    "tests/atmosphere/registry-http.test.mjs",

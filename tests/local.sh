@@ -12,9 +12,17 @@ fi
 if [[ ${1:-} == incoming-before-signed-submit || ${1:-} == incoming-after-signed-publication || ${1:-} == incoming-stock || ( ${1:-} == fresh-group && ( ${2:-} == _incoming-before-signed-submit-run || ${2:-} == _incoming-after-signed-publication-run || ${2:-} == _incoming-stock-run ) ) ]]; then
   unset SANDBOX_CHECKOUT SANDBOX_PROJECT ACCEPTANCE_REPORT_DIR KEEP_FAILED_SANDBOX INCOMING_RESTART_CUTPOINT
 fi
+# The departure-facts group allocates its own project, checkout and report
+# directory; nothing inherited may select them. The stock profile only.
+if [[ ${1:-} == departure-facts || ${1:-} == departure-facts-release || ${1:-} == departure-facts-spare || ( ${1:-} == fresh-group && ${2:-} == _departure-facts-run ) ]]; then
+  unset SANDBOX_CHECKOUT SANDBOX_PROJECT ACCEPTANCE_REPORT_DIR KEEP_FAILED_SANDBOX DEPARTURE_FACTS_OWNER_MANIFEST DEPARTURE_FACTS_ALLOCATION_TOKEN ENTRYWAY_LATE_CUTOVER ENTRYWAY_TRANSFER_HISTORY ENTRYWAY_INCOMING_RESTART DATABASE_URL ENTRYWAY_PROFILE_NODE_COUNT
+fi
 # Internal execution is permitted only through the private controller manifest.
 if [[ ( ${1:-} == _incoming-before-signed-submit-run || ${1:-} == _incoming-after-signed-publication-run || ${1:-} == _incoming-stock-run ) && -z ${INCOMING_OWNER_MANIFEST:-} ]]; then
   echo 'Missing incoming controller ownership' >&2; exit 2
+fi
+if [[ ${1:-} == _departure-facts-run ]] && [[ -z ${DEPARTURE_FACTS_OWNER_MANIFEST:-} || -z ${DEPARTURE_FACTS_ALLOCATION_TOKEN:-} ]]; then
+  echo 'Missing departure-facts allocation ownership' >&2; exit 2
 fi
 # The managed-return internal step and its prepare/up children need the exact
 # launcher-created allocation; there is no direct or inherited entry.
@@ -23,6 +31,38 @@ if [[ ${1:-} == _managed-return-restart-run ]] && [[ -z ${MANAGED_RETURN_OWNER_M
 fi
 if [[ -n ${MANAGED_RETURN_OWNER_MANIFEST:-} && ( ${1:-} == prepare || ${1:-} == up || ${1:-} == _managed-return-restart-run ) ]]; then
   node "$root/tests/support/managed-return-owner-guard.mjs" "$MANAGED_RETURN_OWNER_MANIFEST" "${SANDBOX_PROJECT:-}" "${SANDBOX_CHECKOUT:-}" || exit 75
+fi
+# Closing a held departure-facts run: everything derives from the owner
+# directory and the guard accepts only an allocation this launcher made.
+if [[ ${1:-} == departure-facts-release ]]; then
+  [[ -n ${2:-} ]] || { echo 'usage: departure-facts-release <owner-directory>' >&2; exit 2; }
+  release_owner=$2
+  export SANDBOX_CHECKOUT="$release_owner/atmosphereinabox"
+  export SANDBOX_PROJECT="hypercerts-entryway-$(basename "$release_owner" | sha256sum | cut -c1-32)"
+  export ACCEPTANCE_REPORT_DIR="$root/tests/artifacts/$SANDBOX_PROJECT"
+  export DEPARTURE_FACTS_OWNER_MANIFEST="$release_owner/owner.json"
+  DEPARTURE_FACTS_ALLOCATION_TOKEN=$(node -e 'try{process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).token))}catch{}' "$DEPARTURE_FACTS_OWNER_MANIFEST")
+  export DEPARTURE_FACTS_ALLOCATION_TOKEN
+  ENTRYWAY_GIT_BIN=$(command -v git || true)
+  export ENTRYWAY_GIT_BIN
+  node "$root/tests/support/departure-facts-owner-guard.mjs" "$root" "$DEPARTURE_FACTS_OWNER_MANIFEST" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" "${ENTRYWAY_DOCKER_CONTEXT:-rootless}" || exit 75
+fi
+# The harness-only spare (decision 2026-12-06-b0-spare-head-rule): everything
+# derives from the held run directory exactly as the release does. It never goes
+# through fresh-group. The spare script runs the owner guard in admission mode
+# (no head check) before the head rule, because spare.json does not exist yet.
+if [[ ${1:-} == departure-facts-spare ]]; then
+  [[ -n ${2:-} && -z ${3:-} ]] || { echo 'usage: departure-facts-spare <owner-directory>' >&2; exit 2; }
+  spare_owner=$2
+  [[ "$spare_owner" == "$root"/tests/.runtime/departure-facts-* && -f "$spare_owner/owner.json" && -d "$spare_owner/atmosphereinabox" ]] || { echo 'code=DEPARTURE_FACTS_SPARE_NOT_HELD' >&2; exit 1; }
+  export SANDBOX_CHECKOUT="$spare_owner/atmosphereinabox"
+  export SANDBOX_PROJECT="hypercerts-entryway-$(basename "$spare_owner" | sha256sum | cut -c1-32)"
+  export ACCEPTANCE_REPORT_DIR="$root/tests/artifacts/$SANDBOX_PROJECT"
+  export DEPARTURE_FACTS_OWNER_MANIFEST="$spare_owner/owner.json"
+  DEPARTURE_FACTS_ALLOCATION_TOKEN=$(node -e 'try{process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).token))}catch{}' "$DEPARTURE_FACTS_OWNER_MANIFEST")
+  export DEPARTURE_FACTS_ALLOCATION_TOKEN
+  ENTRYWAY_GIT_BIN=$(command -v git || true)
+  export ENTRYWAY_GIT_BIN
 fi
 sandbox=${SANDBOX_CHECKOUT:-"$root/tests/.runtime/atmosphereinabox"}
 project=${SANDBOX_PROJECT:-hypercerts-entryway}
@@ -45,6 +85,9 @@ fi
 if [[ ${1:-} == _incoming-before-signed-submit-run || ${1:-} == _incoming-after-signed-publication-run || ${1:-} == _incoming-stock-run || ( ${ENTRYWAY_INCOMING_RESTART:-0} == 1 && ( ${1:-} == prepare || ${1:-} == up || ${1:-} == registry-enroll ) ) ]]; then
   node "$root/tests/support/incoming-owner-guard.mjs" "$root" "${INCOMING_OWNER_MANIFEST:-}" "$project" "$sandbox" "${ENTRYWAY_DOCKER_CONTEXT:-rootless}" || exit 75
 fi
+if [[ -n ${DEPARTURE_FACTS_OWNER_MANIFEST:-} && ( ${1:-} == _departure-facts-run || ${1:-} == prepare || ${1:-} == up || ${1:-} == registry-enroll ) ]]; then
+  node "$root/tests/support/departure-facts-owner-guard.mjs" "$root" "$DEPARTURE_FACTS_OWNER_MANIFEST" "$project" "$sandbox" "${ENTRYWAY_DOCKER_CONTEXT:-rootless}" || exit 75
+fi
 # Test images `up` builds. Database-only runs use `test`, so they do not depend
 # on the browser image's Ubuntu package mirror.
 read -r -a test_images <<< "${TEST_IMAGES:-test browser}"
@@ -59,7 +102,7 @@ export SANDBOX_CHECKOUT="$sandbox"
 mkdir -p "$artifacts"
 # Phase identity comes from the controller, never from a command or request body.
 case "$command" in
-  fresh|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|managed-create-barrier|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change) ;;
+  fresh|departure-facts|_departure-facts-run|departure-facts-release|departure-facts-spare|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|managed-create-barrier|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change) ;;
   *) echo 'code=UNKNOWN_PHASE'; exit 2 ;;
 esac
 printf 'phase=%s status=started\n' "$command"
@@ -77,6 +120,25 @@ assert_project_empty() {
 }
 guard_incoming_owner() {
   node "$run_guard_root/tests/support/incoming-owner-guard.mjs" "$run_guard_root" "$INCOMING_OWNER_MANIFEST" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" "$DOCKER_CONTEXT" "${1:-}" || return 75
+}
+guard_departure_owner() {
+  node "$run_guard_root/tests/support/departure-facts-owner-guard.mjs" "$run_guard_root" "$DEPARTURE_FACTS_OWNER_MANIFEST" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" "$DOCKER_CONTEXT" "${1:-}" || return 75
+}
+# Helper containers of the snapshot tooling carry the run's allocation token;
+# a survivor is removed by that label alone and still fails the run. Returns 0
+# when none existed, 1 when every leak was removed, 2 when a helper survives
+# (or cannot be listed), in which case the run directory must be kept.
+sweep_departure_helpers() {
+  local left id remaining label
+  label="label=com.hypercerts.entryway.departure-facts-helper=$DEPARTURE_FACTS_ALLOCATION_TOKEN"
+  left=$(docker --context "$DOCKER_CONTEXT" ps --all --quiet --filter "$label") || return 2
+  [[ -n "$left" ]] || { echo 'departure-helpers=absent'; return 0; }
+  for id in $left; do
+    docker --context "$DOCKER_CONTEXT" rm --force "$id" || true
+  done
+  remaining=$(docker --context "$DOCKER_CONTEXT" ps --all --quiet --filter "$label") || return 2
+  [[ -z "$remaining" ]] || return 2
+  return 1
 }
 guard_incoming_compose() {
   node "$run_guard_root/tests/support/incoming-compose-guard.mjs" "$DOCKER_CONTEXT" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" "$run_guard_root" || return 75
@@ -279,6 +341,51 @@ promote_staged_incoming_host() {
   registry_admin show pds1 activeRevision=2 staged=true lifecycle=enabled candidate=none
 }
 case "$command" in
+  departure-facts)
+    # Departure facts (plan 013a): one build, one capture, one in-place restore
+    # of the stopped project, then three parallel probe legs.
+    exec "$root/tests/local.sh" fresh-group _departure-facts-run
+    ;;
+  _departure-facts-run)
+    require_state
+    guard_departure_owner state || exit 75
+    # The build and the legs mount the access projection. The spare reuses this
+    # allocation's checkout, so the file written here is the one it finds.
+    prepare_incoming_access
+    # exec: a signal sent to this step's process group reaches the runner itself,
+    # which stops its legs before this step ends.
+    exec bash "$root/tests/support/run-departure-facts.sh"
+    ;;
+  departure-facts-spare)
+    # The one harness-only spare of a held bundle, in restore or capture mode
+    # (DEPARTURE_FACTS_SPARE_MODE); the logic is in the script.
+    exec bash "$root/tests/support/departure-facts-spare.sh"
+    ;;
+  departure-facts-release)
+    # Closes a root-cause pass: scoped teardown, then the bundle is destroyed
+    # and its absence verified.
+    if [[ -f "$SANDBOX_CHECKOUT/compose.yaml" ]]; then
+      guard_departure_owner state || exit 75
+      compose --profile '*' down --volumes --remove-orphans && assert_project_empty "$project" || { echo "Scoped cleanup failed; preserved $release_owner" >&2; exit 1; }
+    fi
+    sweep_status=0
+    sweep_departure_helpers || sweep_status=$?
+    (( sweep_status != 2 )) || { echo "A helper container survived; preserved $release_owner" >&2; exit 1; }
+    (( sweep_status == 0 )) || { echo "A helper container leaked and was removed; preserved $release_owner" >&2; exit 1; }
+    for tag in "$project:local" "$project-late-cutover-pds:local" "$project-browser:local" "$project-pds-moover:local" "$project-entryway-browser-client:latest" "$project-entryway-oauth-web-app:latest"; do
+      existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { echo "Image query failed: $tag; preserved $release_owner" >&2; exit 1; }
+      if [[ -n "$existing" ]]; then docker --context "$DOCKER_CONTEXT" image rm "$tag" || { echo "Image tag could not be removed: $tag; preserved $release_owner" >&2; exit 1; }; fi
+      existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { echo "Image query failed: $tag; preserved $release_owner" >&2; exit 1; }
+      [[ -z "$existing" ]] || { echo "Image tag survived cleanup: $tag; preserved $release_owner" >&2; exit 1; }
+    done
+    for resource in volume network; do
+      existing=$(docker --context "$DOCKER_CONTEXT" "$resource" ls -q --filter "label=com.docker.compose.project=$project") || { echo "Project $resource query failed; preserved $release_owner" >&2; exit 1; }
+      [[ -z "$existing" ]] || { echo "Project $resource survived cleanup; preserved $release_owner" >&2; exit 1; }
+    done
+    rm -rf -- "$release_owner"
+    [[ ! -e "$release_owner" ]] || { echo 'Bundle survived release' >&2; exit 1; }
+    echo 'bundle=absent'
+    ;;
   transfer-history)
     export ENTRYWAY_TRANSFER_HISTORY=1
     exec "$root/tests/local.sh" fresh-group _transfer-history-run
@@ -443,7 +550,7 @@ JS
     (( $# > 0 )) || { echo 'fresh-group needs at least one step' >&2; exit 2; }
     for step in "$@"; do
       case "$step" in
-        _incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|_managed-return-restart-run|registry-bootstrap|registry-operator|browser|contracts|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|registry-stock-check|registry-enroll|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change) ;;
+        _departure-facts-run|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|_managed-return-restart-run|registry-bootstrap|registry-operator|browser|contracts|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|registry-stock-check|registry-enroll|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change) ;;
         *) echo "Unknown fresh-group step: $step" >&2; exit 2 ;;
       esac
     done
@@ -457,6 +564,12 @@ JS
     # settings are exported here, before prepare and up, for every child step.
     # It runs alone: the other steps assume one Entryway container.
     for step in "$@"; do
+      if [[ "$step" == _departure-facts-run ]]; then
+        (( $# == 1 )) || { echo 'departure-facts runs in its own fresh group' >&2; exit 2; }
+        # Stock profile on single-node SQLite: no staged pds1, no history host.
+        unset ENTRYWAY_LATE_CUTOVER ENTRYWAY_TRANSFER_HISTORY DATABASE_URL ENTRYWAY_PROFILE_NODE_COUNT
+        export DATABASE_BACKEND=sqlite DEPLOYMENT_MODE=single-node
+      fi
       if [[ "$step" == _incoming-stock-run ]]; then
         (( $# == 1 )) || { echo 'incoming-stock runs in its own fresh group' >&2; exit 2; }
         unset ENTRYWAY_LATE_CUTOVER ENTRYWAY_TRANSFER_HISTORY
@@ -491,6 +604,8 @@ JS
     [[ ! -L "$root/tests/.runtime" && "$(realpath "$root/tests/.runtime")" == "$root/tests/.runtime" ]] || { echo "Invalid runtime directory" >&2; exit 1; }
     incoming_owned=0
     managed_owned=0
+    departure_owned=0
+    [[ "$*" != _departure-facts-run ]] || departure_owned=1
     [[ "$*" != _managed-return-restart-run ]] || managed_owned=1
     if [[ "$*" == _incoming-before-signed-submit-run || "$*" == _incoming-after-signed-publication-run || "$*" == _incoming-stock-run ]]; then
       incoming_owned=1
@@ -499,6 +614,8 @@ JS
       temp=$(mktemp -d "$root/tests/.runtime/incoming-XXXXXXXXXXXXXXXXXXXXXXXX")
     elif (( managed_owned )); then
       temp=$(mktemp -d "$root/tests/.runtime/managed-return-XXXXXXXXXXXXXXXXXXXXXXXX")
+    elif (( departure_owned )); then
+      temp=$(mktemp -d "$root/tests/.runtime/departure-facts-XXXXXXXXXXXXXXXXXXXXXXXX")
     else
       temp=$(mktemp -d "$root/tests/.runtime/hypercerts-entryway-e2e.XXXXXX")
     fi
@@ -524,6 +641,34 @@ JS
 import {writeFileSync} from 'node:fs'
 const [path,project,sandbox]=process.argv.slice(2)
 writeFileSync(path,JSON.stringify({project,sandbox,token:process.env.MANAGED_RETURN_ALLOCATION_TOKEN}),{mode:0o600,flag:'wx'})
+JS
+    fi
+    if (( departure_owned )); then
+      # Every destructive target derives from this exclusively created directory,
+      # never from an inherited selector. Even an improbable collision refuses.
+      export SANDBOX_PROJECT="hypercerts-entryway-$(basename "$temp" | sha256sum | cut -c1-32)"
+      export ACCEPTANCE_REPORT_DIR="$root/tests/artifacts/$SANDBOX_PROJECT"
+      unset KEEP_FAILED_SANDBOX
+      for resource in container volume network; do
+        args=(); [[ "$resource" != container ]] || args+=(--all)
+        existing=$(docker --context "$DOCKER_CONTEXT" "$resource" ls "${args[@]}" -q --filter "label=com.docker.compose.project=$SANDBOX_PROJECT") || { rm -rf -- "$temp"; exit 1; }
+        [[ -z "$existing" ]] || { echo 'Fresh project already has resources' >&2; rm -rf -- "$temp"; exit 1; }
+      done
+      for tag in "$SANDBOX_PROJECT:local" "$SANDBOX_PROJECT-late-cutover-pds:local" "$SANDBOX_PROJECT-browser:local" "$SANDBOX_PROJECT-pds-moover:local" "$SANDBOX_PROJECT-entryway-browser-client:latest" "$SANDBOX_PROJECT-entryway-oauth-web-app:latest"; do
+        existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { rm -rf -- "$temp"; exit 1; }
+        [[ -z "$existing" ]] || { echo 'Fresh project already has an image tag' >&2; rm -rf -- "$temp"; exit 1; }
+      done
+      mkdir -p "$ACCEPTANCE_REPORT_DIR"
+      mkdir "$SANDBOX_CHECKOUT"
+      mkdir -m 700 "$temp/bundle"
+      export DEPARTURE_FACTS_OWNER_MANIFEST="$temp/owner.json"
+      export DEPARTURE_FACTS_ALLOCATION_TOKEN
+      DEPARTURE_FACTS_ALLOCATION_TOKEN=$(node --input-type=module -e 'import {randomBytes} from "node:crypto"; process.stdout.write(randomBytes(32).toString("hex"))')
+      worktree_head=$(git -C "$root" rev-parse HEAD)
+      node --input-type=module - "$DEPARTURE_FACTS_OWNER_MANIFEST" "$(basename "$temp")" "$worktree_head" "$DOCKER_CONTEXT" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" "$temp/bundle" <<'JS'
+import { writeFileSync } from 'node:fs'
+const [path, runId, worktreeHead, context, project, checkout, bundle] = process.argv.slice(2)
+writeFileSync(path, JSON.stringify({ runId, token: process.env.DEPARTURE_FACTS_ALLOCATION_TOKEN, worktreeHead, context, project, checkout, bundle }), { mode: 0o600, flag: 'wx' })
 JS
     fi
     if [[ "$*" == _incoming-before-signed-submit-run || "$*" == _incoming-after-signed-publication-run || "$*" == _incoming-stock-run ]]; then
@@ -590,9 +735,26 @@ JS
         echo "Ownership not established; preserved $temp without teardown" >&2
         exit 1
       fi
-      if (( result != 0 )) && [[ "${KEEP_FAILED_SANDBOX:-0}" == 1 ]]; then
+      if (( departure_owned && result == 75 )); then
+        echo "Guard rejected this run; preserved $temp without teardown" >&2
+        exit 75
+      fi
+      if (( departure_owned )); then
+        # Before the sandbox exists there is no state to compare; the owner
+        # manifest alone must still hold.
+        state_check=''
+        [[ ! -f "$SANDBOX_CHECKOUT/state/manifest.json" ]] || state_check=state
+        guard_departure_owner "$state_check" || { echo "Ownership not established; preserved $temp without teardown" >&2; exit 1; }
+      fi
+      keep_failed=${KEEP_FAILED_SANDBOX:-0}
+      # Owner decision D-2c: a bundle may outlive a failed run only while a
+      # root-cause pass holds it; `departure-facts-release` closes the pass.
+      if (( departure_owned )) && [[ "${DEPARTURE_FACTS_HOLD_BUNDLE:-0}" == 1 ]]; then keep_failed=1; fi
+      if (( result != 0 )) && [[ "$keep_failed" == 1 ]]; then
         echo "Preserved project $SANDBOX_PROJECT at $temp" >&2
+        if (( departure_owned )); then echo "Held bundle for root-cause pass: $temp (close it with ./tests/local.sh departure-facts-release $temp)" >&2; fi
       else
+        if (( departure_owned )); then printf 'departure-facts phase=teardown status=started\n'; fi
         if [[ -f "$SANDBOX_CHECKOUT/compose.yaml" ]] \
           && ! { docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" -f "$SANDBOX_CHECKOUT/compose.yaml" -f "$run_root/tests/atmosphere/stacks/incoming-source-mail.yaml" --profile '*' down --volumes --remove-orphans \
             && assert_project_empty "$SANDBOX_PROJECT"; }; then
@@ -601,7 +763,17 @@ JS
           echo "Group exit: $result; reports: $ACCEPTANCE_REPORT_DIR"
           exit "$result"
         fi
-        if [[ "${ENTRYWAY_TRANSFER_HISTORY:-0}" == 1 ]] || (( incoming_owned )); then
+        if (( departure_owned )); then
+          sweep_status=0
+          sweep_departure_helpers || sweep_status=$?
+          if (( sweep_status == 2 )); then
+            echo "A helper container survived; preserved $temp for project $SANDBOX_PROJECT" >&2
+            echo "Group exit: 1; reports: $ACCEPTANCE_REPORT_DIR"
+            exit 1
+          fi
+          (( sweep_status == 0 )) || result=1
+        fi
+        if [[ "${ENTRYWAY_TRANSFER_HISTORY:-0}" == 1 ]] || (( incoming_owned )) || (( departure_owned )); then
           tags_absent=1
           for tag in "$SANDBOX_PROJECT:local" "$SANDBOX_PROJECT-late-cutover-pds:local" "$SANDBOX_PROJECT-browser:local" "$SANDBOX_PROJECT-pds-moover:local" "$SANDBOX_PROJECT-entryway-browser-client:latest" "$SANDBOX_PROJECT-entryway-oauth-web-app:latest"; do
             existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { result=1; tags_absent=0; continue; }
@@ -625,15 +797,43 @@ JS
         fi
         rm -rf -- "$temp"
         if [[ -e "$temp" ]]; then echo 'Checkout survived cleanup' >&2; result=1; else echo 'disposable-checkout=absent'; fi
+        if (( departure_owned )); then [[ ! -e "$temp/bundle" ]] && echo 'bundle=absent' || { echo 'Bundle survived cleanup' >&2; result=1; }; fi
       fi
       echo "Group exit: $result; reports: $ACCEPTANCE_REPORT_DIR"
       exit "$result"
     }
     trap cleanup EXIT
     exit_on_signals
+    # Bash defers a trap until a foreground child ends, so the departure-facts
+    # step runs in the background and is waited for: a signal reaches this shell
+    # at once, stops the step's process group (the runner stops its legs) and
+    # leaves through the cleanup above.
+    departure_pid=''
+    stop_departure() {
+      [[ -z "$departure_pid" ]] && return 0
+      kill -TERM -- "-$departure_pid" 2>/dev/null || true
+      wait "$departure_pid" 2>/dev/null || true
+    }
+    run_departure_step() {
+      local status=0 pending=''
+      # Until the pid is known the traps only record the signal, so teardown
+      # never starts while the step could still be running unregistered.
+      trap 'pending=130' INT
+      trap 'pending=143' TERM
+      setsid "$run_root/tests/local.sh" _departure-facts-run &
+      departure_pid=$!
+      trap 'stop_departure; exit 130' INT
+      trap 'stop_departure; exit 143' TERM
+      if [[ -n "$pending" ]]; then stop_departure; exit "$pending"; fi
+      wait "$departure_pid" || status=$?
+      departure_pid=''
+      return "$status"
+    }
     if [[ "$*" == _managed-return-restart-run ]]; then guard_managed_return || exit 1; fi
+    if (( departure_owned )); then guard_departure_owner || exit 75; fi
     "$run_root/tests/local.sh" prepare
     if [[ "$*" == _managed-return-restart-run ]]; then guard_managed_return || exit 1; fi
+    if (( departure_owned )); then guard_departure_owner state || exit 75; fi
     if (( incoming_owned )); then
       guard_incoming_owner state || exit 75
       guard_incoming_compose || exit 75
@@ -641,7 +841,9 @@ JS
     "$run_root/tests/local.sh" up
     for step in "$@"; do
       echo "== $step"
-      if [[ "$step" == incoming-late-cutover ]]; then
+      if [[ "$step" == _departure-facts-run ]]; then
+        run_departure_step
+      elif [[ "$step" == incoming-late-cutover ]]; then
         "$root/tests/local.sh" _incoming-late-cutover-run
       elif [[ "$step" == incoming-mode-change ]]; then
         "$root/tests/local.sh" _incoming-mode-change-run
@@ -672,6 +874,7 @@ JS
       guard_incoming_owner state || exit 75
       guard_incoming_compose || exit 75
     fi
+    if [[ -n ${DEPARTURE_FACTS_OWNER_MANIFEST:-} ]]; then guard_departure_owner state || exit 75; fi
     require_state
     if [[ "${DATABASE_BACKEND:-sqlite}" == postgresql ]]; then
       compose up -d --wait entryway-postgres

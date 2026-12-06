@@ -179,6 +179,37 @@ is vendored or patched.
 - Status: reusable as a harness only. The Entryway mode is not yet in the
   upstream default branch.
 
+### Outward preflight fork pin
+
+The outward no-move preflight ([testing](testing.md#outward-no-move-preflight-a0))
+drives a different pin of the same fork from the incoming journey above, as a
+test-only client, and ships nothing of it.
+
+- Pin: `6272819b01f64516d4eded9dbe6cfeda69bb1171` on the fork's
+  `tech-690/plc-config-only` branch (`forkRevision` in
+  `tests/support/outgoing-moover-gate.mjs`). It is two commits on upstream's
+  `3a99cb8b6f7b5ab2bc149b1307392d4077401b09` (`forkUpstreamBase`, the last
+  commit by Bailey Townsend, "attempt at better checks for spaces"):
+  `95e941b` makes the web UI's PLC directory origin configurable
+  (`PUBLIC_PLC_DIRECTORY_URL`) and `6272819` does the same for the OAuth handle
+  resolver origin (`PUBLIC_HANDLE_RESOLVER_URL`). Both are driven by
+  public environment variables whose defaults stay the production origins
+  (`plc.directory` and Cloudflare DoH). They are not merged upstream. Licence as above (MIT).
+- Handling: the same `tests/support/pds-moover/Dockerfile`, with
+  `MOOVER_COMMIT` set to the pin by the preparation script, which fetches and
+  verifies that commit and stamps the image with the pin and the Dockerfile's
+  digest. The launcher's inspector compares both labels and the image ID the
+  preparation recorded. No sibling checkout is used. The pin is not refreshed
+  from upstream by any check; moving it means rederiving the surface table and
+  reviewing the change.
+- Where the request and UI surface lives: `forkSurface` in
+  `tests/support/outgoing-moover-fork-surface.mjs`. Every entry cites the fork,
+  PDS or OAuth package file and line it was read from, and a native test pins
+  its `forkRevision` to the gate's. Facts the departure run must re-derive are
+  listed there as `a2Risks`.
+- Status: reusable as a harness only; its sign-in, wizard staging and Spaces
+  probes are exercised on the managed 0.6.0 platform without any move step.
+
 ### Client-managed migration design reference
 
 For maintainers implementing incoming migration, the user accepted the Rust-like
