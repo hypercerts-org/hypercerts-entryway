@@ -6,6 +6,7 @@ import type {
   PdsDrain,
   PdsDrainItem,
   PdsDrainItemState,
+  PdsDrainOpenItem,
   PdsDrainStartRequest,
   PdsDrainState,
   PdsDrainStore,
@@ -46,7 +47,8 @@ export function createPdsDrainStore(
   const hosts = db.tables.pds_hosts,
     drains = db.tables.pds_host_drains,
     items = db.tables.pds_host_drain_items,
-    accounts = db.tables.accounts;
+    accounts = db.tables.accounts,
+    journal = db.tables.key_value_state;
 
   async function summarize(
     run: StoredRow<"pds_host_drains">,
@@ -247,6 +249,27 @@ export function createPdsDrainStore(
         }),
       );
     },
+    async listOpen(drainId, limit) {
+      if (!Number.isSafeInteger(limit) || limit < 1)
+        throw new Error("InvalidPdsDrainRequest");
+      const rows = await db.read("pds_host_drain_items", {
+        where: and(
+          eq(items.drain_id, drainId),
+          inArray(items.state, ["pending", "admitted"]),
+        ),
+        orderBy: [asc(items.updated_at), asc(items.did)],
+        limit,
+      });
+      return rows.map(
+        (row): PdsDrainOpenItem => ({
+          did: row.did,
+          state: row.state as "pending" | "admitted",
+          transferId: row.transfer_id,
+          lastErrorCode: row.last_error_code,
+          updatedAt: row.updated_at,
+        }),
+      );
+    },
     async recordAdmitted(drainId, did, transferId) {
       if (!validDid(did) || !validText(transferId))
         throw new Error("InvalidPdsDrainRequest");
@@ -313,6 +336,57 @@ export function createPdsDrainStore(
           item.last_error_code !== outcome.errorCode
         )
           throw new Error("PdsDrainConflict");
+      });
+    },
+    async releaseDeparted(drainId, did, transferId) {
+      if (!validDid(did) || !validText(transferId))
+        throw new Error("InvalidPdsDrainRequest");
+      return db.transact(async () => {
+        const run = await activeRun(drainId);
+        const [item] = await db.read("pds_host_drain_items", {
+          where: and(eq(items.drain_id, drainId), eq(items.did, did)),
+        });
+        // Fenced by the transfer that holds the item, as an outcome is.
+        if (item?.transfer_id !== transferId)
+          throw new Error("PdsDrainConflict");
+        // A move exists under the id once its journal holds a row for it. It
+        // may be the one carrying the account off the host, so its item is
+        // never released. Only the row's existence is read.
+        const moves = await db.read("key_value_state", {
+          where: and(
+            eq(journal.namespace, "migration:history"),
+            eq(journal.key, transferId),
+          ),
+          limit: 1,
+        });
+        if (moves.length > 0) return false;
+        if (item.state === "cancelled" && item.last_error_code === null)
+          return true;
+        const live = await db.read("accounts", {
+          where: and(
+            eq(accounts.did, did),
+            eq(accounts.pds_id, run.host_id),
+            ne(accounts.status, "deleted"),
+          ),
+          limit: 1,
+        });
+        if (live.length > 0) return false;
+        const changed = await db.update(
+          "pds_host_drain_items",
+          {
+            state: "cancelled",
+            last_error_code: null,
+            updated_at: await db.databaseTime(),
+          },
+          and(
+            eq(items.drain_id, drainId),
+            eq(items.did, did),
+            eq(items.transfer_id, transferId),
+            inArray(items.state, ["pending", "admitted"]),
+          )!,
+        );
+        if (changed !== 1) throw new Error("PdsDrainConflict");
+        return true;
       });
     },
     async complete(drainId, expectedVersion) {

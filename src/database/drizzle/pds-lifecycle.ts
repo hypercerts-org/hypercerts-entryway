@@ -235,5 +235,14 @@ export function createPdsLifecycle(
         return selected;
       });
     },
+    async readable(hostId) {
+      return db.transact(async () => {
+        const [row] = await db.read("pds_hosts", {
+          where: eq(hosts.id, hostId),
+        });
+        if (!row || row.lifecycle === "retired") return false;
+        return eligible(row, true);
+      });
+    },
   };
 }

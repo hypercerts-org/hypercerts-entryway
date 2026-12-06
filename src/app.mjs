@@ -1,4 +1,5 @@
 import { createActiveDidTransferStore } from "./database/drizzle/active-did-transfer.js";
+import { createPdsDrainStore } from "./database/drizzle/pds-drain.js";
 import { HttpError } from "./http/http-error.mjs";
 import { mountChangePasswordRoute } from "./features/account-settings/change-password-route.js";
 import { mountOperationRecoveryRoutes } from "./features/account-settings/operation-recovery-routes.js";
@@ -21,6 +22,7 @@ import { createIncomingArrival } from "./compose-incoming-arrival.mjs";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
 import { pdsRegistryKeyStatus } from "./database/pds-registry-bootstrap.js";
 import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
+import { createHostDrainer } from "./features/pds-registry/drain-hosts.js";
 import { mountIncomingRoutes } from "./features/external-migration/routes.js";
 import { validateRegistryServingConfiguration } from "./pds/registry-serving-config.mjs";
 
@@ -153,6 +155,24 @@ export async function createApp({
     registryVerifier: accounts.registryVerifier,
     legacy,
     security,
+  });
+  // The drain worker is the only caller of the operator-authorized move.
+  const drainHosts = createHostDrainer({
+    hosts: () => registryRuntime.registry.listHosts(),
+    drains: createPdsDrainStore(db, registryRuntime.pdsLifecycle),
+    move: (input) => migration.moveForDrain(input),
+    transferStatus: (id) => migration.transferStatus(id),
+    sourceReadable: (id) => registryRuntime.pdsLifecycle.readable(id),
+    async destinationEligible(hostId) {
+      try {
+        return (await registryRuntime.pdsLifecycle.candidates(hostId)).some(
+          (host) => host.hostId === hostId,
+        );
+      } catch (error) {
+        if (error.message === "PdsLifecycleIneligible") return false;
+        throw error;
+      }
+    },
   });
   app.get("/_ready", async (req, res, next) => {
     try {
@@ -291,5 +311,5 @@ export async function createApp({
           : "The operation could not be completed. Retry or inspect service logs.",
     });
   });
-  return { app, reconcile };
+  return { app, reconcile, drainHosts };
 }

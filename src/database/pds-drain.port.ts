@@ -36,6 +36,17 @@ export interface PdsDrainItem {
   lastErrorCode: string | null;
 }
 
+/** An item still open: waiting to be started, or admitted under a move that
+ * has not finished. */
+export interface PdsDrainOpenItem {
+  did: string;
+  state: "pending" | "admitted";
+  /** The id saved before the item's move was last called. Spent once that move was refused. */
+  transferId: string | null;
+  lastErrorCode: string | null;
+  updatedAt: number;
+}
+
 export interface PdsDrainReport extends PdsDrain {
   /** At most 50 items that carry an error code, ordered by DID. */
   errors: { did: string; errorCode: string }[];
@@ -49,6 +60,8 @@ export interface PdsDrainStore {
   /** The latest run of the host, or null. */
   read(hostId: string): Promise<PdsDrainReport | null>;
   listPending(drainId: string, limit: number): Promise<PdsDrainItem[]>;
+  /** Open items, least recently updated first: a just-tried item comes last. */
+  listOpen(drainId: string, limit: number): Promise<PdsDrainOpenItem[]>;
   recordAdmitted(
     drainId: string,
     did: string,
@@ -66,5 +79,21 @@ export interface PdsDrainStore {
     transferId: string,
     outcome: { state: PdsDrainOutcomeState; errorCode: string | null },
   ): Promise<void>;
+  /**
+   * Closes the item of an account that is no longer a live account on the
+   * run's host (deleted, or placed on another host): the item becomes
+   * `cancelled` with no error code and the call returns true. Nothing changes
+   * and it returns false while a live account is on the host, and while the
+   * move journal (`migration:history`) holds a row for `transferId`: a move
+   * that exists is never released, as it may be carrying the account away.
+   * Only for an active run, and fenced by `transferId` as `recordOutcome` is.
+   * Releasing again an item a release already closed is a no-op that returns
+   * true.
+   */
+  releaseDeparted(
+    drainId: string,
+    did: string,
+    transferId: string,
+  ): Promise<boolean>;
   complete(drainId: string, expectedVersion: number): Promise<PdsDrain>;
 }
