@@ -1,0 +1,248 @@
+import { randomUUID } from "node:crypto";
+import type {
+  PdsDrain,
+  PdsDrainOpenItem,
+  PdsDrainStore,
+} from "../../database/pds-drain.port.js";
+
+/** The move a drain run starts for one account of its host. */
+interface DrainMoveInput {
+  did: string;
+  sourcePdsId: string;
+  targetPdsId: string;
+  transferId: string;
+  drainId: string;
+}
+
+/** What the worker asks about a move: its saved phase and the code of its last
+ * failure. */
+interface DrainMoveStatus {
+  phase: string;
+  lastError: string | null;
+}
+
+export interface HostDrainerDeps {
+  /** Every host of the registry. Only those with an active run are worked. */
+  hosts(): Promise<{ hostId: string }[]>;
+  drains: PdsDrainStore;
+  move(input: DrainMoveInput): Promise<unknown>;
+  transferStatus(transferId: string): Promise<DrainMoveStatus | null>;
+  /** Whether a move may read from this host now (DR-3). */
+  sourceReadable(hostId: string): Promise<boolean>;
+  /** Whether a move may be placed on this host now. */
+  destinationEligible(hostId: string): Promise<boolean>;
+  newTransferId?(): string;
+  /** Moves started per pass and run. One at a time (DR-5). */
+  limit?: number;
+  /** Open items read per pass and run. */
+  window?: number;
+}
+
+/** One pass over every host with an active run. It rejects once the pass is
+ * over if a store failed, after every host was tried. */
+export type HostDrainPass = () => Promise<void>;
+
+const identifier = /^[A-Za-z][A-Za-z0-9]{0,127}$/;
+
+/** The code a failed call is shown under on its item. The item's next step
+ * never depends on it: that comes from the move's saved state. */
+function failureCode(error: unknown): string {
+  const thrown = error as { error?: unknown; code?: unknown } | null;
+  const code = thrown?.error ?? thrown?.code;
+  return typeof code === "string" && identifier.test(code)
+    ? code
+    : "DrainMoveFailed";
+}
+
+/** Keeps one failure from stopping the rest of the pass. A write the store
+ * refused because its row had changed since it was read is dropped: another
+ * node or an operator wrote first, and nothing is left to do for that row. */
+function collect(failures: unknown[], error: unknown): void {
+  if (!(error instanceof Error && error.message === "PdsDrainConflict"))
+    failures.push(error);
+}
+
+/**
+ * The host drain worker. Each pass moves the accounts of every host that has
+ * an active drain run to that run's destination, without further command.
+ *
+ * The worker only starts moves. Every move it starts is resumed to its end by
+ * migration reconciliation; the worker reads its state and records the
+ * outcome. An item keeps its transfer id while its move is `null` or
+ * unfinished, and takes a new one only after the move was refused, so one id
+ * always names one move.
+ */
+export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
+  const { drains } = deps;
+  const limit = deps.limit ?? 1;
+  const window = deps.window ?? 200;
+  const newTransferId = deps.newTransferId ?? randomUUID;
+
+  /** Writes what a move's saved state means for its item. `thrown` is the
+   * code of a call that has just failed; without it the item is only asked
+   * what became of its move, which then exists. */
+  async function settle(
+    run: PdsDrain,
+    item: PdsDrainOpenItem,
+    status: DrainMoveStatus | null,
+    thrown: string | null,
+  ): Promise<"complete" | "open"> {
+    if (status?.phase === "complete") {
+      await drains.recordOutcome(run.id, item.did, {
+        state: "complete",
+        errorCode: null,
+      });
+      return "complete";
+    }
+    if (status?.phase === "refused") {
+      // The id is spent. The item takes a new one when it is started again.
+      await drains.recordOutcome(run.id, item.did, {
+        state: "pending",
+        errorCode: status.lastError ?? "PdsLifecycleIneligible",
+      });
+    } else {
+      // No move was left, or one that reconciliation owns: the item keeps its
+      // id and shows the latest code.
+      const code = thrown ?? status?.lastError ?? null;
+      if (thrown !== null || code !== item.lastErrorCode)
+        await drains.recordOutcome(run.id, item.did, {
+          state: "admitted",
+          errorCode: code,
+        });
+    }
+    return "open";
+  }
+
+  /** Asks every admitted item's move what became of it and records that. An
+   * item whose move does not exist yet is returned to be started. */
+  async function settleOpen(
+    run: PdsDrain,
+    open: PdsDrainOpenItem[],
+    failures: unknown[],
+  ): Promise<{ candidates: PdsDrainOpenItem[]; openLeft: number }> {
+    const candidates: PdsDrainOpenItem[] = [];
+    let openLeft = open.length;
+    for (const item of open) {
+      if (item.state === "pending") candidates.push(item);
+      else {
+        try {
+          // An admitted item carries the id saved before its move was called.
+          const status =
+            item.transferId === null
+              ? null
+              : await deps.transferStatus(item.transferId);
+          if (status === null) candidates.push(item);
+          else if ((await settle(run, item, status, null)) === "complete")
+            openLeft--;
+        } catch (error) {
+          collect(failures, error);
+        }
+      }
+    }
+    return { candidates, openLeft };
+  }
+
+  /** Starts an item's move and records what the call left. `started` runs
+   * when the move is called, whatever happens to it next. */
+  async function start(
+    run: PdsDrain,
+    hostId: string,
+    targetHostId: string,
+    item: PdsDrainOpenItem,
+    started: () => void,
+  ): Promise<"complete" | "open"> {
+    // A pending item takes a new id, saved here before the call. An item whose
+    // move does not exist yet keeps the id it saved.
+    const savedId = item.state === "admitted" ? item.transferId : null;
+    const transferId = savedId ?? newTransferId();
+    if (savedId === null)
+      await drains.recordAdmitted(run.id, item.did, transferId);
+    let thrown: string | null = null;
+    started();
+    try {
+      await deps.move({
+        did: item.did,
+        sourcePdsId: hostId,
+        targetPdsId: targetHostId,
+        transferId,
+        drainId: run.id,
+      });
+    } catch (error) {
+      thrown = failureCode(error);
+    }
+    if (thrown === null) {
+      await drains.recordOutcome(run.id, item.did, {
+        state: "complete",
+        errorCode: null,
+      });
+      return "complete";
+    }
+    // The code is for display only. What happens to the item comes from the
+    // move's saved state.
+    return settle(run, item, await deps.transferStatus(transferId), thrown);
+  }
+
+  /** One pass over one host's active run. No transaction is held across a
+   * move: every store call is its own. */
+  async function drain(
+    failures: unknown[],
+    hostId: string,
+    run: PdsDrain,
+  ): Promise<void> {
+    await drains.topUp(run.id);
+    const { candidates, openLeft } = await settleOpen(
+      run,
+      await drains.listOpen(run.id, window),
+      failures,
+    );
+    let leftOpen = openLeft;
+    const { targetHostId } = run;
+    // DR-3: a move starts only while the source is readable and the
+    // destination is eligible. Nothing is written to the items for that.
+    if (
+      targetHostId !== null &&
+      (await deps.sourceReadable(hostId)) &&
+      (await deps.destinationEligible(targetHostId))
+    ) {
+      let started = 0;
+      for (const item of candidates) {
+        if (started === limit) break;
+        try {
+          const outcome = await start(
+            run,
+            hostId,
+            targetHostId,
+            item,
+            () => started++,
+          );
+          if (outcome === "complete") leftOpen--;
+        } catch (error) {
+          collect(failures, error);
+        }
+      }
+    }
+    // Nothing is left to move and nothing new landed on the host: the run is
+    // complete. The store refuses while another node finished it or an item
+    // arrived meanwhile; that refusal is a lost race.
+    if (leftOpen === 0 && (await drains.topUp(run.id)) === 0)
+      await drains.complete(run.id, run.version);
+  }
+
+  return async function drainHosts(): Promise<void> {
+    const failures: unknown[] = [];
+    // Hosts are worked in id order, whatever order the registry lists them.
+    const hosts = [...(await deps.hosts())].sort(
+      (a, b) => Number(a.hostId > b.hostId) - Number(a.hostId < b.hostId),
+    );
+    for (const { hostId } of hosts) {
+      try {
+        const run = await drains.read(hostId);
+        if (run?.state === "active") await drain(failures, hostId, run);
+      } catch (error) {
+        collect(failures, error);
+      }
+    }
+    if (failures.length > 0)
+      throw new AggregateError(failures, "DrainPassFailed");
+  };
+}

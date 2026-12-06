@@ -36,6 +36,17 @@ export interface PdsDrainItem {
   lastErrorCode: string | null;
 }
 
+/** An item still open: waiting to be started, or admitted under a move that
+ * has not finished. */
+export interface PdsDrainOpenItem {
+  did: string;
+  state: "pending" | "admitted";
+  /** The id saved before the item's move was last called. Spent once that move was refused. */
+  transferId: string | null;
+  lastErrorCode: string | null;
+  updatedAt: number;
+}
+
 export interface PdsDrainReport extends PdsDrain {
   /** At most 50 items that carry an error code, ordered by DID. */
   errors: { did: string; errorCode: string }[];
@@ -49,6 +60,8 @@ export interface PdsDrainStore {
   /** The latest run of the host, or null. */
   read(hostId: string): Promise<PdsDrainReport | null>;
   listPending(drainId: string, limit: number): Promise<PdsDrainItem[]>;
+  /** Open items, least recently updated first: a just-tried item comes last. */
+  listOpen(drainId: string, limit: number): Promise<PdsDrainOpenItem[]>;
   recordAdmitted(
     drainId: string,
     did: string,

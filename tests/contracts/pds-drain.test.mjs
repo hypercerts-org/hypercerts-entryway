@@ -543,3 +543,165 @@ test("read reports the latest run with at most 50 errored items in a stable orde
   assert.ok(report.errors.every((entry) => entry.errorCode === "Boom"));
   assert.equal(await drains.read("target"), null);
 });
+
+test("listOpen lists pending and admitted items, least recently updated first, and leaves out finished items", async (t) => {
+  const { db, drains, place } = await fixture(t);
+  const { and, eq } = await import("drizzle-orm");
+  const items = db.tables.pds_host_drain_items;
+  const [alice, bob, carol, dora] = [
+    await place("source", "alice"),
+    await place("source", "bob"),
+    await place("source", "carol"),
+    await place("source", "dora"),
+  ];
+  const run = await drains.start("source", start());
+  const open = async (limit = 10) => drains.listOpen(run.id, limit);
+  // Created together, the items list by DID.
+  assert.deepEqual(
+    (await open()).map((item) => item.did),
+    [alice, bob, carol, dora],
+  );
+  // Past stamps decide the order until the store's own writes refresh them.
+  const { created_at } = (await db.read("pds_host_drain_items")).find(
+    (item) => item.did === bob,
+  );
+  for (const [name, offset] of [
+    ["dora", -40],
+    ["alice", -30],
+    ["carol", -20],
+    ["bob", -10],
+  ])
+    await db.update(
+      "pds_host_drain_items",
+      { updated_at: created_at + offset },
+      and(eq(items.drain_id, run.id), eq(items.did, didFor(name))),
+    );
+  const listed = async () => (await open()).map((item) => item.did);
+  assert.deepEqual(await listed(), [dora, alice, carol, bob]);
+  // A store write puts its item last, after every stamped one. A finished item
+  // leaves. Writes are made in DID order, so a tie of the clock's resolution
+  // cannot change the order.
+  await drains.recordOutcome(run.id, alice, {
+    state: "pending",
+    errorCode: "TransferRejected",
+  });
+  assert.deepEqual(await listed(), [dora, carol, bob, alice]);
+  await drains.recordAdmitted(run.id, carol, "transfer-c");
+  assert.deepEqual(await listed(), [dora, bob, alice, carol]);
+  await drains.recordOutcome(run.id, dora, {
+    state: "complete",
+    errorCode: null,
+  });
+  assert.deepEqual(await listed(), [bob, alice, carol]);
+  assert.deepEqual(
+    (await open()).map(({ updatedAt, ...item }) => ({
+      ...item,
+      written: updatedAt > created_at - 10,
+    })),
+    [
+      {
+        did: bob,
+        state: "pending",
+        transferId: null,
+        lastErrorCode: null,
+        written: false,
+      },
+      {
+        did: alice,
+        state: "pending",
+        transferId: null,
+        lastErrorCode: "TransferRejected",
+        written: true,
+      },
+      {
+        did: carol,
+        state: "admitted",
+        transferId: "transfer-c",
+        lastErrorCode: null,
+        written: true,
+      },
+    ],
+  );
+  assert.deepEqual(
+    (await open(2)).map((item) => item.did),
+    [bob, alice],
+  );
+  assert.deepEqual(await drains.listOpen("missing", 10), []);
+  await assert.rejects(drains.listOpen(run.id, 0), /InvalidPdsDrainRequest/);
+});
+
+test("readable asks for an associated, trusted host that is not retired and has a fresh, both-pass healthy observation on its serving revision, whatever its lifecycle", async (t) => {
+  const { db, seeded } = await fixture(t);
+  const { eq } = await import("drizzle-orm");
+  const { health, lifecycle, registry } = seeded;
+  const sample = async (hostId, publicOk, internalOk = publicOk) =>
+    health.complete(
+      await health.claim(
+        hostId,
+        1,
+        30_000,
+        0,
+        seeded.policyFor(await registry.readHostRevision(hostId, 1)),
+      ),
+      { publicOk, internalOk },
+    );
+  const healthy = async (hostId) => {
+    await sample(hostId, true);
+    await sample(hostId, true);
+  };
+  const observe = (hostId, values) =>
+    db.update(
+      "pds_host_health",
+      values,
+      eq(db.tables.pds_host_health.host_id, hostId),
+    );
+
+  assert.equal(await lifecycle.readable("missing"), false);
+  assert.equal(await lifecycle.readable("staged"), false, "not associated");
+  assert.equal(await lifecycle.readable("source"), true, "enabled");
+  await lifecycle.transition("source", "drain", 1, 1, "readable-drain");
+  assert.equal((await registry.readHost("source")).lifecycle, "draining");
+  assert.equal(await lifecycle.readable("source"), true, "draining");
+
+  await observe("source", { observed_at: (await db.databaseTime()) - 45_000 });
+  assert.equal(await lifecycle.readable("source"), false, "stale");
+
+  await sample("source", true);
+  await sample("source", true);
+  assert.equal(await lifecycle.readable("source"), true);
+  await sample("source", true, false);
+  assert.equal((await health.status("source")).state, "healthy");
+  assert.equal(await lifecycle.readable("source"), false, "split");
+
+  await healthy("source");
+  assert.equal(await lifecycle.readable("source"), true);
+  for (let failure = 0; failure < 3; failure++) await sample("source", false);
+  assert.equal((await health.status("source")).state, "unhealthy");
+  assert.equal(await lifecycle.readable("source"), false, "unhealthy");
+
+  await healthy("source");
+  assert.equal(await lifecycle.readable("source"), true);
+  await observe("source", { revision: 2 });
+  assert.equal(
+    await lifecycle.readable("source"),
+    false,
+    "observed on another revision",
+  );
+
+  await db.update(
+    "pds_host_verifier_policies",
+    { generation: 2, fingerprint: "changed" },
+    eq(db.tables.pds_host_verifier_policies.host_id, "target"),
+  );
+  assert.equal(await lifecycle.readable("target"), false, "policy changed");
+
+  await healthy("gone");
+  await lifecycle.transition("gone", "drain", 1, 1, "readable-gone-drain");
+  await lifecycle.transition("gone", "retire", 1, 2, "readable-gone-retire");
+  const retired = await health.status("gone");
+  assert.ok(
+    retired.fresh && retired.state === "healthy",
+    "still observed healthy",
+  );
+  assert.equal(await lifecycle.readable("gone"), false, "retired");
+});

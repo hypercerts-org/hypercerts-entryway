@@ -1,0 +1,602 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openDatabase } from "../../dist/src/database/connection.js";
+import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
+import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
+import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
+import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.js";
+import { createPdsHealthStore } from "../../dist/src/database/drizzle/pds-health.js";
+import { createPdsLifecycle } from "../../dist/src/database/drizzle/pds-lifecycle.js";
+import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
+import { createHostDrainer } from "../../dist/src/features/pds-registry/drain-hosts.js";
+import { HttpError } from "../../dist/src/http/http-error.mjs";
+import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
+import {
+  insertPlacedAccount,
+  placementClaimVerifier,
+  seedRegistry,
+} from "../support/registry-fixture.mjs";
+
+const didFor = (name) => `did:plc:${name.padEnd(24, "a").slice(0, 24)}`;
+/** A drain towards the target. `null` starts one without a destination. */
+const start = (target = "target") => ({
+  revision: 1,
+  expectedLifecycleVersion: 1,
+  commandKey: "drain-1",
+  ...(target ? { targetHostId: target } : {}),
+});
+const tally = (pending, admitted, complete) => ({
+  pending,
+  admitted,
+  complete,
+  cancelled: 0,
+  abandoned: 0,
+});
+const byDid = (a, b) => (a.did < b.did ? -1 : a.did > b.did ? 1 : 0);
+
+/** A seeded registry with enabled hosts `source`, `target` and `other`, and a
+ * drain store on each connection. PostgreSQL gets a second connection for
+ * racing workers. */
+async function fixture(t) {
+  const directory = mkdtempSync(join(tmpdir(), "entryway-drain-worker-"));
+  const configuration = await testDatabaseConfiguration(
+    join(directory, "authority.sqlite"),
+  );
+  const db = await openDatabase(configuration),
+    peer = db.backend === "postgresql" ? await openDatabase(configuration) : db;
+  t.after(async () => {
+    if (peer !== db) await peer.close();
+    await db.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const seeded = await seedRegistry(
+    db,
+    ["source", "target", "other"].map((id, order) => ({
+      id,
+      did: `did:web:${id}.example`,
+      url: `https://${id}.example`,
+      order,
+    })),
+  );
+  const placement = seeded.placement(db);
+  const ownership = createOperationOwnership({
+    store: createOperationOwnershipStore(db),
+    workerId: "pds-drain-worker-fixture",
+  });
+  const ports = {
+    db,
+    placement,
+    ownership,
+    storage: createAccountStorage(
+      db,
+      placementClaimVerifier(placement, ownership),
+    ),
+  };
+  const drainsFor = (connection) =>
+    createPdsDrainStore(
+      connection,
+      createPdsLifecycle(
+        connection,
+        createPdsRegistry(connection, seeded.keyring, () => seeded.trust),
+        createPdsHealthStore(connection),
+        () => seeded.trust,
+        seeded.policyFor,
+      ),
+    );
+  const drains = drainsFor(db);
+  const item = async (did) =>
+    (await db.read("pds_host_drain_items")).find((row) => row.did === did);
+  return {
+    db,
+    drains,
+    peerDrains: drainsFor(peer),
+    /** Account placed through the real placement authority. */
+    async place(hostId, name) {
+      await insertPlacedAccount(ports, {
+        did: didFor(name),
+        email: `${name}@example.test`,
+        handle: `${name}.example.test`,
+        pdsId: hostId,
+        pdsUrl: `https://${hostId}.example`,
+        status: "active",
+        createdAt: new Date().toISOString(),
+      });
+      return didFor(name);
+    },
+    /** A row landing on a host after its drain started, as an in-flight signup would. */
+    async land(hostId, name, sequence) {
+      await db.insert("accounts", {
+        did: didFor(name),
+        email: `${name}@example.test`,
+        handle: `${name}.example.test`,
+        pds_id: hostId,
+        status: "active",
+        data: "{}",
+        sequence,
+      });
+      return didFor(name);
+    },
+    report: (hostId = "source") => drains.read(hostId),
+    /** Every stored item (by DID) and run, as the worker leaves them. */
+    rows: async () => ({
+      items: (await db.read("pds_host_drain_items")).sort(byDid),
+      runs: await db.read("pds_host_drains"),
+    }),
+    item,
+    /** State, transfer id and error code of one stored item. */
+    stored: async (did) => {
+      const { state, transfer_id, last_error_code } = await item(did);
+      return [state, transfer_id, last_error_code];
+    },
+  };
+}
+
+/** The two migration operations the worker uses, as one double. Every call is
+ * recorded, and each transfer id keeps the phase its move is in. `behave`
+ * sets what a call leaves behind: the phase of its move, and an error to
+ * throw. A move exists and is unfinished from the moment it is called. */
+function moves() {
+  const phases = new Map();
+  const calls = [];
+  let behaviour = async () => ({ phase: "complete" });
+  return {
+    calls,
+    phases,
+    behave(next) {
+      behaviour = next;
+    },
+    async move(input) {
+      calls.push(input);
+      phases.set(input.transferId, {
+        did: input.did,
+        phase: "source-frozen",
+        lastError: null,
+      });
+      const outcome = await behaviour(input);
+      if (outcome.phase)
+        Object.assign(phases.get(input.transferId), {
+          phase: outcome.phase,
+          lastError: outcome.lastError ?? null,
+        });
+      else phases.delete(input.transferId);
+      if (outcome.error) throw outcome.error;
+      return {
+        did: input.did,
+        transferId: input.transferId,
+        pdsId: input.targetPdsId,
+        status: "complete",
+      };
+    },
+    async transferStatus(transferId) {
+      const move = phases.get(transferId);
+      return move ? { id: transferId, ...move } : null;
+    },
+  };
+}
+
+/** A worker on one connection. The gates are switches that record what was
+ * asked of them. */
+function worker(f, m, { drains = f.drains, hosts = ["source"] } = {}) {
+  const gate = { source: true, destination: true, asked: [] };
+  const drainHosts = createHostDrainer({
+    hosts: async () => hosts.map((hostId) => ({ hostId })),
+    drains,
+    move: m.move,
+    transferStatus: m.transferStatus,
+    sourceReadable: async (hostId) => {
+      gate.asked.push(`source:${hostId}`);
+      return gate.source;
+    },
+    destinationEligible: async (hostId) => {
+      gate.asked.push(`destination:${hostId}`);
+      return gate.destination;
+    },
+  });
+  return { drainHosts, gate };
+}
+
+const moved = (m) => m.calls.map((call) => call.did);
+/** Lets the database clock move on, as the 30 seconds between two passes do,
+ * so that an item the worker has just written is listed after the others. */
+const betweenPasses = () => new Promise((resolve) => setTimeout(resolve, 5));
+/** `alice`, `bob` and `carol` placed on a host, in DID order. */
+async function placeThree(f, hostId = "source") {
+  const placed = [];
+  for (const name of ["alice", "bob", "carol"])
+    placed.push(await f.place(hostId, name));
+  return placed;
+}
+
+test("three passes move three accounts one per pass in a stable order, and the run completes", async (t) => {
+  const f = await fixture(t);
+  const accounts = await placeThree(f);
+  const run = await f.drains.start("source", start());
+  const m = moves();
+  // Every move is called under an id already saved on an admitted item.
+  const atCall = [];
+  m.behave(async (input) => {
+    atCall.push([input, await f.stored(input.did)]);
+    return { phase: "complete" };
+  });
+  const { drainHosts } = worker(f, m);
+  const seen = [];
+  for (let pass = 0; pass < 3; pass++) {
+    await drainHosts();
+    seen.push((await f.report()).counts);
+  }
+  assert.deepEqual(moved(m), accounts);
+  assert.ok(
+    m.calls.every(
+      (call) =>
+        call.sourcePdsId === "source" &&
+        call.targetPdsId === "target" &&
+        call.drainId === run.id,
+    ),
+  );
+  for (const [input, stored] of atCall)
+    assert.deepEqual(stored, ["admitted", input.transferId, null]);
+  assert.equal(new Set(m.calls.map((call) => call.transferId)).size, 3);
+  assert.deepEqual(seen, [tally(2, 0, 1), tally(1, 0, 2), tally(0, 0, 3)]);
+  const done = await f.report();
+  assert.equal(done.state, "complete");
+  assert.equal(done.version, 2);
+  for (const { did, transferId } of m.calls)
+    assert.deepEqual(await f.stored(did), ["complete", transferId, null]);
+  // A finished run is not worked again.
+  await drainHosts();
+  assert.equal(m.calls.length, 3);
+});
+
+test("a worker restarted on the same database continues where the last one stopped, and each account is moved once", async (t) => {
+  const f = await fixture(t);
+  const accounts = await placeThree(f);
+  await f.drains.start("source", start());
+  const m = moves();
+  await worker(f, m).drainHosts();
+  assert.equal(m.calls.length, 1);
+  await worker(f, m).drainHosts();
+  await worker(f, m).drainHosts();
+  assert.deepEqual(moved(m), accounts);
+  assert.equal(m.phases.size, 3, "one move per account");
+  const done = await f.report();
+  assert.equal(done.state, "complete");
+  assert.deepEqual(done.counts, tally(0, 0, 3));
+  assert.deepEqual(done.errors, []);
+});
+
+test("an account whose move is refused with DrainAccountIneligible keeps its transfer id, is retried under it, and does not hold up the others", async (t) => {
+  const f = await fixture(t);
+  const [alice, bob, carol] = await placeThree(f);
+  await f.drains.start("source", start());
+  await betweenPasses();
+  const m = moves();
+  let refusals = 2;
+  m.behave(async (input) =>
+    input.did === alice && refusals-- > 0
+      ? {
+          error: new HttpError(
+            409,
+            "DrainAccountIneligible",
+            "Only an active account on the drained host can be moved",
+          ),
+        }
+      : { phase: "complete" },
+  );
+  const { drainHosts } = worker(f, m);
+
+  await drainHosts();
+  const id = (await f.item(alice)).transfer_id;
+  assert.ok(id);
+  assert.deepEqual(await f.stored(alice), [
+    "admitted",
+    id,
+    "DrainAccountIneligible",
+  ]);
+  assert.equal(await m.transferStatus(id), null, "no move was left behind");
+  assert.deepEqual((await f.report()).counts, tally(2, 1, 0));
+
+  // The other accounts move first: the account just tried comes last.
+  await drainHosts();
+  await drainHosts();
+  assert.deepEqual(moved(m), [alice, bob, carol]);
+  assert.deepEqual(await f.stored(alice), [
+    "admitted",
+    id,
+    "DrainAccountIneligible",
+  ]);
+  assert.equal((await f.report()).state, "active", "one account still to move");
+
+  // Tried again under the same id. It fails once more, then completes.
+  await drainHosts();
+  assert.deepEqual(
+    [m.calls.at(-1).did, m.calls.at(-1).transferId],
+    [alice, id],
+  );
+  assert.deepEqual(await f.stored(alice), [
+    "admitted",
+    id,
+    "DrainAccountIneligible",
+  ]);
+  await drainHosts();
+  assert.deepEqual(
+    [m.calls.at(-1).did, m.calls.at(-1).transferId],
+    [alice, id],
+  );
+  assert.deepEqual(await f.stored(alice), ["complete", id, null]);
+  assert.equal(m.phases.size, 3, "one move per account");
+  const done = await f.report();
+  assert.equal(done.state, "complete");
+  assert.deepEqual(done.counts, tally(0, 0, 3));
+});
+
+test("an account whose move is left unfinished is left to reconciliation, shows the move's error, and completes when the move does", async (t) => {
+  const f = await fixture(t);
+  const [alice, bob, carol] = await placeThree(f);
+  await f.drains.start("source", start());
+  const m = moves();
+  m.behave(async (input) =>
+    input.did === carol
+      ? {
+          phase: "source-frozen",
+          lastError: "OperationRecoveryRequired",
+          error: new HttpError(409, "OperationRecoveryRequired", "Paused"),
+        }
+      : { phase: "complete" },
+  );
+  const { drainHosts } = worker(f, m);
+  // The last account's move stops unfinished. The two before it completed.
+  for (let pass = 0; pass < 3; pass++) await drainHosts();
+  assert.deepEqual(moved(m), [alice, bob, carol]);
+  const id = (await f.item(carol)).transfer_id;
+  assert.equal((await m.transferStatus(id)).phase, "source-frozen");
+  assert.deepEqual(await f.stored(carol), [
+    "admitted",
+    id,
+    "OperationRecoveryRequired",
+  ]);
+  let report = await f.report();
+  assert.equal(report.state, "active", "a stuck account keeps the run open");
+  assert.deepEqual(report.counts, tally(0, 1, 2));
+
+  // The move's later error is what the item shows. It is never called again,
+  // and an account that still needs a move is started regardless.
+  m.phases.get(id).lastError = "IdentityChanged";
+  const late = await f.land("source", "frank", 1_000_001);
+  await drainHosts();
+  assert.deepEqual(moved(m), [alice, bob, carol, late]);
+  assert.deepEqual(await f.stored(carol), ["admitted", id, "IdentityChanged"]);
+  report = await f.report();
+  assert.equal(report.state, "active");
+  assert.deepEqual(report.counts, tally(0, 1, 3));
+  assert.deepEqual(report.errors, [
+    { did: carol, errorCode: "IdentityChanged" },
+  ]);
+
+  // Reconciliation finishes the move; the worker only records it.
+  Object.assign(m.phases.get(id), { phase: "complete", lastError: null });
+  await drainHosts();
+  assert.equal(m.calls.length, 4);
+  assert.deepEqual(await f.stored(carol), ["complete", id, null]);
+  report = await f.report();
+  assert.equal(report.state, "complete");
+  assert.deepEqual(report.counts, tally(0, 0, 4));
+});
+
+test("an account whose move is refused at admission returns to pending, and its next start uses a new transfer id", async (t) => {
+  const f = await fixture(t);
+  const [alice, bob, carol] = await placeThree(f);
+  await f.drains.start("source", start());
+  await betweenPasses();
+  const m = moves();
+  let refusals = 1;
+  m.behave(async () =>
+    refusals-- > 0
+      ? {
+          phase: "refused",
+          lastError: null,
+          error: new HttpError(
+            409,
+            "PdsLifecycleIneligible",
+            "The destination cannot accept a new migration",
+          ),
+        }
+      : { phase: "complete" },
+  );
+  const { drainHosts } = worker(f, m);
+
+  await drainHosts();
+  const spent = (await f.item(alice)).transfer_id;
+  assert.equal((await m.transferStatus(spent)).phase, "refused");
+  assert.deepEqual(await f.stored(alice), [
+    "pending",
+    spent,
+    "PdsLifecycleIneligible",
+  ]);
+  assert.deepEqual((await f.report()).counts, tally(3, 0, 0));
+
+  await drainHosts();
+  await drainHosts();
+  assert.deepEqual(moved(m), [alice, bob, carol]);
+
+  await drainHosts();
+  const retry = m.calls.at(-1);
+  assert.equal(retry.did, alice);
+  assert.notEqual(retry.transferId, spent);
+  assert.deepEqual(await f.stored(alice), ["complete", retry.transferId, null]);
+  assert.equal(m.phases.get(spent).phase, "refused", "one id names one move");
+  assert.equal(m.phases.size, 4, "the refused move and three completed moves");
+  const done = await f.report();
+  assert.equal(done.state, "complete");
+  assert.deepEqual(done.counts, tally(0, 0, 3));
+});
+
+test("nothing starts and no item changes while the source is unreadable, the destination is ineligible or the run has no destination; an open gate starts a move on the next pass", async (t) => {
+  const f = await fixture(t);
+  const [alice] = await placeThree(f);
+  await f.place("other", "dave");
+  await f.drains.start("source", start());
+  await f.drains.start("other", start(null));
+  const m = moves();
+  const { drainHosts, gate } = worker(f, m, { hosts: ["source", "other"] });
+  const before = await f.rows();
+  for (const closed of ["source", "destination"]) {
+    gate[closed] = false;
+    await drainHosts();
+    assert.deepEqual(m.calls, [], closed);
+    assert.deepEqual(await f.rows(), before, closed);
+    gate[closed] = true;
+  }
+
+  await drainHosts();
+  assert.deepEqual(moved(m), [alice]);
+  const after = await f.rows();
+  assert.deepEqual(
+    after.items.filter((item) => item.did !== alice),
+    before.items.filter((item) => item.did !== alice),
+  );
+  assert.deepEqual(after.runs, before.runs);
+});
+
+test("an account that lands on the host while a pass is moving another account is picked up and moved before the run completes", async (t) => {
+  const f = await fixture(t);
+  const alice = await f.place("source", "alice");
+  await f.drains.start("source", start());
+  const m = moves();
+  let late;
+  // The account lands while the pass is already moving another one.
+  m.behave(async (input) => {
+    if (input.did === alice) late = await f.land("source", "frank", 1_000_001);
+    return { phase: "complete" };
+  });
+  const { drainHosts } = worker(f, m);
+  await drainHosts();
+  assert.deepEqual(moved(m), [alice]);
+  let report = await f.report();
+  assert.equal(
+    report.state,
+    "active",
+    "a run whose host still holds an account stays open",
+  );
+  assert.deepEqual(report.counts, tally(1, 0, 1));
+  await drainHosts();
+  assert.deepEqual(moved(m), [alice, late]);
+  report = await f.report();
+  assert.equal(report.state, "complete");
+  assert.deepEqual(report.counts, tally(0, 0, 2));
+});
+
+test("hosts without an active run are left alone: nothing is moved, no item changes and no gate is asked", async (t) => {
+  const f = await fixture(t);
+  const { eq } = await import("drizzle-orm");
+  // A host with an account and no run.
+  await f.place("target", "gina");
+  // A finished run.
+  const alice = await f.place("source", "alice");
+  const finished = await f.drains.start("source", start());
+  await f.drains.recordAdmitted(finished.id, alice, "transfer-done");
+  await f.drains.recordOutcome(finished.id, alice, {
+    state: "complete",
+    errorCode: null,
+  });
+  await f.drains.complete(finished.id, 1);
+  // A cancelled run that still has an open item.
+  await f.place("other", "bob");
+  const cancelled = await f.drains.start("other", start());
+  await f.db.update(
+    "pds_host_drains",
+    { state: "cancelled" },
+    eq(f.db.tables.pds_host_drains.id, cancelled.id),
+  );
+  const m = moves();
+  const { drainHosts, gate } = worker(f, m, {
+    hosts: ["target", "source", "other"],
+  });
+  const before = await f.rows();
+  assert.deepEqual(
+    before.items.map((item) => item.state),
+    ["complete", "pending"],
+  );
+  await drainHosts();
+  assert.deepEqual(m.calls, []);
+  assert.deepEqual(gate.asked, []);
+  assert.deepEqual(await f.rows(), before);
+});
+
+test(
+  "two workers on two connections move each account once, under one transfer id",
+  { skip: process.env.CONTRACT_DATABASE_BACKEND !== "postgresql" },
+  async (t) => {
+    const f = await fixture(t);
+    const accounts = await placeThree(f);
+    accounts.push(await f.place("source", "dave"));
+    await f.drains.start("source", start());
+    const m = moves();
+    // A move stays in flight long enough for the other worker to read its item.
+    m.behave(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return { phase: "complete" };
+    });
+    const workers = [worker(f, m), worker(f, m, { drains: f.peerDrains })];
+    for (let round = 0; round < 10; round++) {
+      if ((await f.report()).state !== "active") break;
+      await Promise.all(workers.map((other) => other.drainHosts()));
+    }
+    const done = await f.report();
+    assert.equal(done.state, "complete");
+    assert.deepEqual(done.counts, tally(0, 0, 4));
+    const { items } = await f.rows();
+    assert.equal(items.length, 4);
+    assert.ok(items.every((item) => item.state === "complete"));
+    for (const did of accounts) {
+      const ids = new Set(
+        m.calls
+          .filter((call) => call.did === did)
+          .map((call) => call.transferId),
+      );
+      assert.equal(ids.size, 1, `${did} was moved under one transfer id`);
+      assert.equal(
+        items.find((item) => item.did === did).transfer_id,
+        [...ids][0],
+      );
+    }
+    assert.equal(m.phases.size, 4, "one move per account");
+  },
+);
+
+test("a store failure on one host's run is reported once the pass is over and does not stop another host's run in that pass", async (t) => {
+  const f = await fixture(t);
+  // Id order meets the failing run (`other`) before the healthy one.
+  const alice = await f.place("other", "alice");
+  const bob = await f.place("source", "bob");
+  const broken = await f.drains.start("other", start());
+  await f.drains.start("source", start());
+  const untouched = await f.item(alice);
+  const m = moves();
+  const { drainHosts } = worker(f, m, {
+    hosts: ["source", "other"],
+    drains: {
+      ...f.drains,
+      async listOpen(drainId, limit) {
+        if (drainId === broken.id) throw new Error("StoreUnavailable");
+        return f.drains.listOpen(drainId, limit);
+      },
+    },
+  });
+  await assert.rejects(
+    drainHosts(),
+    (error) =>
+      error instanceof AggregateError &&
+      error.errors.length === 1 &&
+      error.errors[0].message === "StoreUnavailable",
+  );
+  assert.deepEqual(moved(m), [bob]);
+  assert.deepEqual(await f.stored(bob), [
+    "complete",
+    m.calls[0].transferId,
+    null,
+  ]);
+  assert.deepEqual(await f.item(alice), untouched);
+});

@@ -4120,3 +4120,98 @@ test("the retirement report reads the journal a real drain move writes", async (
   });
   assert.deepEqual(target.samples.placements, [f.row.did]);
 });
+
+test("the drain worker moves a host's account with the real move and store, and completes the run after one PLC operation", async (t) => {
+  const { createAccountStorage } =
+    await import("../../dist/src/database/drizzle/account-storage.js");
+  const { createPdsDrainStore } =
+    await import("../../dist/src/database/drizzle/pds-drain.js");
+  const { createHostDrainer } =
+    await import("../../dist/src/features/pds-registry/drain-hosts.js");
+  const f = await fixture(t);
+  // As in the retirement report test above: the drain store lists the
+  // `accounts` table, so the move reads and saves its account through the
+  // product storage that writes it.
+  const storage = createAccountStorage(f.db, async () => true);
+  await storage.insertAccount(f.row);
+  f.accounts.get = (did) => storage.getByDid(did);
+  f.accounts.save = (row) => storage.saveAccount(row);
+  const drains = createPdsDrainStore(f.db, f.registryLifecycle);
+  const run = await drains.start("pds1", {
+    revision: 1,
+    expectedLifecycleVersion: 1,
+    targetHostId: "pds2",
+    commandKey: "drain-pds1",
+  });
+  assert.deepEqual(run.counts, {
+    pending: 1,
+    admitted: 0,
+    complete: 0,
+    cancelled: 0,
+    abandoned: 0,
+  });
+  const predecessor = f.getCurrent();
+  const log = (await f.accounts.plcClient.getAuditableLog()).length;
+  const counter = countSigns(f);
+  const drainHosts = createHostDrainer({
+    hosts: async () => [{ hostId: "pds2" }, { hostId: "pds1" }],
+    drains,
+    move: (input) => f.migration.moveForDrain(input),
+    transferStatus: (id) => f.migration.transferStatus(id),
+    sourceReadable: async () => true,
+    destinationEligible: async () => true,
+  });
+  for (
+    let pass = 0;
+    pass < 3 && (await drains.read("pds1")).state === "active";
+    pass++
+  )
+    await drainHosts();
+  const done = await drains.read("pds1");
+  assert.equal(done.state, "complete");
+  assert.deepEqual(done.counts, {
+    pending: 0,
+    admitted: 0,
+    complete: 1,
+    cancelled: 0,
+    abandoned: 0,
+  });
+  // One move, and the item names it.
+  const history = (await f.db.list("migration:history")).map(
+    (entry) => entry.value,
+  );
+  assert.equal(history.length, 1);
+  assert.equal(history[0].phase, "complete");
+  assert.deepEqual(history[0].authorization, {
+    kind: "host-drain",
+    drainId: run.id,
+  });
+  const items = await f.db.read("pds_host_drain_items");
+  assert.equal(items.length, 1);
+  assert.deepEqual(
+    [
+      items[0].did,
+      items[0].state,
+      items[0].transfer_id,
+      items[0].last_error_code,
+    ],
+    [f.row.did, "complete", history[0].id, null],
+  );
+  // The account is on the destination, as the owner's own move leaves it.
+  const account = await f.accounts.get(f.row.did);
+  assert.equal(account.pdsId, "pds2");
+  assert.equal(account.status, "active");
+  assert.ok(f.state.source.exists && !f.state.source.active);
+  assert.ok(
+    f.state.target.active && f.state.target.imported && f.state.target.blob,
+  );
+  assert.equal(f.getProofUsed(), false);
+  assert.equal(createAccountCalls(f), 1);
+  // Exactly one PLC operation was added: the head extends the predecessor and
+  // is the journaled operation.
+  assert.equal(counter.signs, 1);
+  assert.equal((await f.accounts.plcClient.getAuditableLog()).length, log + 1);
+  const head = f.getCurrent();
+  assert.equal(head.prev, String(await cidForCbor(predecessor)));
+  assert.deepEqual(head, history[0].plcOp);
+});

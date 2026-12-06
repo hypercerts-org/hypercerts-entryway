@@ -6,6 +6,7 @@ import type {
   PdsDrain,
   PdsDrainItem,
   PdsDrainItemState,
+  PdsDrainOpenItem,
   PdsDrainStartRequest,
   PdsDrainState,
   PdsDrainStore,
@@ -238,6 +239,27 @@ export function createPdsDrainStore(
           state: row.state as PdsDrainItemState,
           transferId: row.transfer_id,
           lastErrorCode: row.last_error_code,
+        }),
+      );
+    },
+    async listOpen(drainId, limit) {
+      if (!Number.isSafeInteger(limit) || limit < 1)
+        throw new Error("InvalidPdsDrainRequest");
+      const rows = await db.read("pds_host_drain_items", {
+        where: and(
+          eq(items.drain_id, drainId),
+          inArray(items.state, ["pending", "admitted"]),
+        ),
+        orderBy: [asc(items.updated_at), asc(items.did)],
+        limit,
+      });
+      return rows.map(
+        (row): PdsDrainOpenItem => ({
+          did: row.did,
+          state: row.state as "pending" | "admitted",
+          transferId: row.transfer_id,
+          lastErrorCode: row.last_error_code,
+          updatedAt: row.updated_at,
         }),
       );
     },
