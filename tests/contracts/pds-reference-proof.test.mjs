@@ -639,6 +639,8 @@ function handleAlterations({ db, signups }, change) {
       alter.attempt(publication, { target: "https://one.example/?x=1" }),
     "the publication went to a host's hostname with credentials": () =>
       alter.attempt(publication, { target: "https://user@one.example" }),
+    "the publication went to a host's hostname with a trailing dot": () =>
+      alter.attempt(publication, { target: "https://one.example./" }),
     "the publication went to the hostname of a host's internal address":
       async () => {
         await db.update(

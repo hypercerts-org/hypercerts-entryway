@@ -86,10 +86,13 @@ const handleJournal = {
   journal: ["handle", "previousHandle", "plcOp", "plcOpCid"],
 };
 
-/** The hostname a target names. A target that is no URL is not read. */
-function hostname(target: string): string {
+/**
+ * The hostname a URL names, without the one trailing dot that DNS ignores.
+ * A target that is no URL is not read.
+ */
+function hostname(url: string): string {
   try {
-    return new URL(target).hostname;
+    return new URL(url).hostname.replace(/\.$/, "");
   } catch {
     return unmapped();
   }
@@ -155,9 +158,7 @@ const handleChange: UnreservedDecoder = {
     // The directory is no host: its hostname is none of a stored revision's.
     const hosts = new Set(
       context.revisions.flatMap((revision) =>
-        [revision.public_url, revision.internal_url].map(
-          (url) => new URL(url).hostname,
-        ),
+        [revision.public_url, revision.internal_url].map(hostname),
       ),
     );
     const calls = attempts.filter((attempt) => attempt.step !== PUBLISH_HANDLE);
