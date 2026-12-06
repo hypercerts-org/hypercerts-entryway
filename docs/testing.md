@@ -1033,13 +1033,28 @@ DEPARTURE_FACTS_SPARE_ROOT_CAUSE=<record slug> ./tests/local.sh
 departure-facts-spare <directory>`. It is one-time: it re-restores the same bundle
 once in the held project, runs the gate, the legs and the receipts under
 `<report>/spare/`, and tears down (or keeps the run when the hold switch is set and
-it failed; close that with `departure-facts-release`). It never builds, captures or
-creates a project. It refuses, with a fixed code and before it is consumed, a bundle
+it failed; close that with `departure-facts-release`). In this default restore mode it
+never builds, captures or creates a project. It refuses, with a fixed code and before it is consumed, a bundle
 that is not held, incomplete or not the sealed one, a moved project, a spare already
 used, a head that is not the supplied head, a dirty tree or a changed path off the
 allocation head's list (`tests/support/spare-may-differ.json`), a missing root-cause
-slug, a changed image, and any change to a build-only file. A failed capture ends the
-round; it is never repaired by the spare, pending the owner's answer. When the repair
+slug, a changed image, and any change to a build-only file. When the capture
+step itself failed with a harness defect, the same single spare may instead complete the
+capture: set `DEPARTURE_FACTS_SPARE_MODE=capture` (`restore` is the default; any other
+value is refused as `MODE`; the spare never picks a mode itself). The capture mode needs
+the pre-capture anchor (`pre-capture.json`) that the main attempt's stop wrote, and a
+project that is stopped, never started again and unmoved since. It redoes the capture
+from the start with read-only archive mounts, parks the failed attempt's partial output
+under `bundle/failed-capture/`, seals the result as completed by the spare, and then
+restores, gates and runs the legs as usual; the gate prints `head=spare` and measures
+the 24-hour bound from the stop. It refuses, with a fixed code and before it is
+consumed, a missing or foreign anchor, an existing seal of any kind (a valid main seal
+means the restore mode), a running, restarted or changed container, a moved project,
+changed build outputs or images, and a stop time that is in the future or over 24 hours
+old. It is the same single spare: `spare.json` consumes it in either mode, and a later
+failure in either mode goes to the owner. A stop that failed and left containers
+running is not admitted, and neither is a seal that does not verify: both return to the
+owner. When the repair
 touches `departure-facts-transport.mjs` or `departure-facts-departure.mjs`, the
 root-cause record must name that file and say why the spare's observation is
 unaffected. A root-cause record that finds the bundle's content wrong ends the

@@ -6,7 +6,8 @@
 # (decision 2026-12-06-b0-spare-head-rule). It never builds, captures, runs
 # `prepare` or `sandbox create`, and never runs `down` before its teardown.
 #
-# Order: admission (read-only) -> spare.json -> stop -> restore -> up -> gate ->
+# Order: admission (read-only) -> spare.json -> stop (restore mode) or set-aside,
+# helper sweep, capture, anchor re-check, seal (capture mode) -> restore -> up -> gate ->
 # legs together -> receipts -> teardown.
 [[ -n "${DEPARTURE_FACTS_OWNER_MANIFEST:-}" && -n "${DEPARTURE_FACTS_ALLOCATION_TOKEN:-}" && -n "${SANDBOX_CHECKOUT:-}" && -n "${SANDBOX_PROJECT:-}" && -n "${ACCEPTANCE_REPORT_DIR:-}" && -n "${DOCKER_CONTEXT:-}" ]] || { echo 'Missing departure-facts allocation ownership' >&2; exit 2; }
 set -euo pipefail
@@ -34,10 +35,9 @@ node "$root/tests/support/departure-facts-spare.mjs" admit || exit 1
 snapshot admit-spare || exit 1
 if [[ "${DEPARTURE_FACTS_SPARE_MODE-restore}" == capture ]]; then
   node "$root/tests/support/departure-facts-spare.mjs" admit-capture-late || exit 1
-  # Part 2 of the capture-mode spare (spare.json, set-aside, capture, seal) is
-  # not built yet: an admitted capture-mode run stops here and consumes nothing.
-  echo 'code=DEPARTURE_FACTS_SPARE_CAPTURE_PENDING' >&2
-  exit 1
+  capture_mode=1
+else
+  capture_mode=0
 fi
 node "$root/tests/support/departure-facts-spare.mjs" record || exit 1
 
@@ -66,12 +66,28 @@ fail_phase() { printf 'departure-facts spare phase=%s status=failed\n' "$1"; con
 # From here the spare is consumed, so every step that can fail ends through
 # fail_phase and therefore through conclude (teardown, or held per the switch).
 mkdir -p "$spare_report/receipts" || fail_phase stop
-phase stop
-# Evidence separation (decision §3.8): the spare writes only under
-# <report>/spare/; the main attempt's files keep their names and bytes.
-cp -- "$ACCEPTANCE_REPORT_DIR/receipts/rows-build.json" "$spare_report/receipts/rows-build.json" || fail_phase stop
-snapshot stop || fail_phase stop
-finished stop
+if (( capture_mode == 1 )); then
+  # Capture mode (decision 2026-12-06-b0-capture-spare §3.5): no stop, start or
+  # up before the seal; the capture runs in its own process group so a signal
+  # can end it, and a capture that did not finish leaves no seal.
+  phase capture
+  cp -- "$ACCEPTANCE_REPORT_DIR/receipts/rows-build.json" "$spare_report/receipts/rows-build.json" || fail_phase capture
+  setsid node "$root/tests/support/departure-facts-snapshot.mjs" capture-spare &
+  pids+=("$!")
+  capture_status=0
+  wait "${pids[0]}" || capture_status=$?
+  pids=()
+  (( capture_status == 0 )) || fail_phase capture
+  finished capture
+  guard
+else
+  phase stop
+  # Evidence separation (decision §3.8): the spare writes only under
+  # <report>/spare/; the main attempt's files keep their names and bytes.
+  cp -- "$ACCEPTANCE_REPORT_DIR/receipts/rows-build.json" "$spare_report/receipts/rows-build.json" || fail_phase stop
+  snapshot stop || fail_phase stop
+  finished stop
+fi
 
 phase restore
 snapshot restore || fail_phase restore

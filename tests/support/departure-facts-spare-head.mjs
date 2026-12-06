@@ -131,23 +131,92 @@ export const SPARE_RECORD_KEYS = [
   "admittedAt",
   "allocationHead",
   "changed",
+  "mode",
   "rootCause",
   "sealDigest",
   "spareHead",
 ];
+export const SPARE_CAPTURE_RECORD_KEYS = [
+  "admittedAt",
+  "allocationHead",
+  "changed",
+  "mode",
+  "preCaptureDigest",
+  "rootCause",
+  "spareHead",
+];
+// The seal a capture-completing spare writes (decision 2026-12-06-b0-capture-
+// spare §3.6): the seven keys of a main seal plus four.
+export const SPARE_SEAL_KEYS = [
+  "allocationHead",
+  "buildSummary",
+  "capture",
+  "captureHead",
+  "facts",
+  "index",
+  "manifest",
+  "preCapture",
+  "rowsBuild",
+  "sidecar",
+  "spareRecord",
+];
+export const SPARE_CAPTURE_STATEMENT =
+  "this receipt is from the harness-only spare; the main attempt's capture did not complete; the spare captured the stopped project, whose containers had not been started since the build's services were stopped, and then restored it; the spare head differs from the build's head only in the listed harness files; the build was not repeated.";
 const ROOT_CAUSE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const isRootCauseToken = (value) =>
   typeof value === "string" && ROOT_CAUSE.test(value);
 
+const digestOfFile = (path) =>
+  `sha256:${createHash("sha256").update(readFileSync(path)).digest("hex")}`;
 const sealDigestOf = (ownerDirectory) =>
-  `sha256:${createHash("sha256")
-    .update(readFileSync(join(ownerDirectory, "seal.json")))
-    .digest("hex")}`;
+  digestOfFile(join(ownerDirectory, "seal.json"));
+
+/** The parsed spare.json of a held run, or null when there is none or it is not JSON. */
+export function readSpareRecord(ownerDirectory) {
+  try {
+    return JSON.parse(readFileSync(join(ownerDirectory, "spare.json"), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * State of seal.json against a capture-mode spare record: `absent`, `valid`
+ * (a private completed-by-spare seal naming this record, anchor and head) or
+ * `invalid` (anything else, including a main-attempt seal).
+ */
+export function captureSealState(ownerDirectory, record) {
+  const path = join(ownerDirectory, "seal.json");
+  try {
+    lstatSync(path);
+  } catch {
+    return "absent";
+  }
+  try {
+    const info = lstatSync(path);
+    if (!info.isFile() || (info.mode & 0o777) !== 0o600) return "invalid";
+    const seal = JSON.parse(readFileSync(path, "utf8"));
+    return seal !== null &&
+      typeof seal === "object" &&
+      Object.keys(seal).sort().join() === SPARE_SEAL_KEYS.join() &&
+      seal.capture === "completed-by-spare" &&
+      seal.allocationHead === record.allocationHead &&
+      seal.captureHead === record.spareHead &&
+      seal.preCapture === record.preCaptureDigest &&
+      seal.spareRecord === digestOfFile(join(ownerDirectory, "spare.json"))
+      ? "valid"
+      : "invalid";
+  } catch {
+    return "invalid";
+  }
+}
 
 /**
  * True only when `spare.json` in the owner directory is a valid, private,
  * once-written record for this allocation and every condition of the head rule
  * still holds at the current HEAD. Any deviation, including a read error, is false.
+ * Restore mode needs the main seal; capture mode needs a matching anchor and
+ * either no seal yet or the spare-made seal.
  */
 export function spareHeadAdmitted(git, ownerDirectory, allocationHead) {
   try {
@@ -158,16 +227,30 @@ export function spareHeadAdmitted(git, ownerDirectory, allocationHead) {
     if (
       record === null ||
       typeof record !== "object" ||
-      Object.keys(record).sort().join() !== SPARE_RECORD_KEYS.join() ||
       record.allocationHead !== allocationHead ||
       !isRootCauseToken(record.rootCause) ||
       typeof record.admittedAt !== "string" ||
-      record.sealDigest !== sealDigestOf(ownerDirectory) ||
       !Array.isArray(record.changed)
     )
       return false;
-    const seal = lstatSync(join(ownerDirectory, "seal.json"));
-    if (!seal.isFile() || (seal.mode & 0o777) !== 0o600) return false;
+    const keys = Object.keys(record).sort().join();
+    if (record.mode === "restore") {
+      if (keys !== SPARE_RECORD_KEYS.join()) return false;
+      if (record.sealDigest !== sealDigestOf(ownerDirectory)) return false;
+      const seal = lstatSync(join(ownerDirectory, "seal.json"));
+      if (!seal.isFile() || (seal.mode & 0o777) !== 0o600) return false;
+    } else if (record.mode === "capture") {
+      if (keys !== SPARE_CAPTURE_RECORD_KEYS.join()) return false;
+      const anchor = join(ownerDirectory, "pre-capture.json");
+      const anchorInfo = lstatSync(anchor);
+      if (
+        !anchorInfo.isFile() ||
+        (anchorInfo.mode & 0o777) !== 0o600 ||
+        record.preCaptureDigest !== digestOfFile(anchor) ||
+        captureSealState(ownerDirectory, record) === "invalid"
+      )
+        return false;
+    } else return false;
     const checked = checkSpareHead(git, {
       allocationHead,
       suppliedHead: record.spareHead,

@@ -262,6 +262,7 @@ function admit() {
 // Immediately before the first state-changing call: the head rule once more
 // (GLM C5), then spare.json, once, private. Its existence consumes the spare.
 function record() {
+  const mode = spareMode();
   const input = headInput();
   const admitted = admitHead();
   try {
@@ -279,8 +280,11 @@ function record() {
           admittedAt: new Date().toISOString(),
           allocationHead: input.allocationHead,
           changed: admitted.changed,
+          mode,
           rootCause: process.env.DEPARTURE_FACTS_SPARE_ROOT_CAUSE,
-          sealDigest: sha256(join(owner, "seal.json")),
+          ...(mode === "capture"
+            ? { preCaptureDigest: sha256(anchorPath) }
+            : { sealDigest: sha256(join(owner, "seal.json")) }),
           spareHead: admitted.head,
         },
         null,

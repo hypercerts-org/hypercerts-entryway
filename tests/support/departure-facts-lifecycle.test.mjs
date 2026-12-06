@@ -158,6 +158,7 @@ ${Object.entries(services)
   .map(([name, [, id]]) => `     cid-${name}) iid=sha256:${id};;`)
   .join("\n")}
    esac
+   [[ ! -f "$MOCK_DIR/iid-drift" || "$cid" != cid-plc ]] || iid=sha256:${hex64("9")}
    started=2026-12-06T10:00:00Z; finished=2026-12-06T10:30:00Z
    [[ ! -f "$MOCK_DIR/started-$cid" ]] || read -r started < "$MOCK_DIR/started-$cid"
    [[ ! -f "$MOCK_DIR/finished-$cid" ]] || read -r finished < "$MOCK_DIR/finished-$cid"
@@ -202,6 +203,13 @@ ${Object.entries(services)
    [[ "$MODE" != helper-left ]] || touch "$MOCK_DIR/helper-left"
    if [[ "$*" == *'tar -c'* ]]; then
      printf 'archive-of-%s' "$short" > "$archive/volume-$short.tar"
+     [[ ! -f "$MOCK_DIR/during-running" ]] || touch "$MOCK_DIR/running"
+     [[ ! -f "$MOCK_DIR/during-sidecar" ]] || echo x >> "$MOCK_ROOT"/tests/.runtime/departure-facts-*/bundle/sidecar.json
+     [[ ! -f "$MOCK_DIR/during-helper-drift" ]] || touch "$MOCK_DIR/helper-drift"
+     [[ ! -f "$MOCK_DIR/during-iid" ]] || touch "$MOCK_DIR/iid-drift"
+     [[ ! -f "$MOCK_DIR/during-dirty" ]] || touch "$MOCK_DIR/spare-dirty"
+     [[ ! -f "$MOCK_DIR/during-head" ]] || printf '%s\\n' ${"d".repeat(40)} > "$MOCK_DIR/spare-head"
+     [[ ! -f "$MOCK_DIR/capture-hang" ]] || { touch "$MOCK_DIR/capture-hanging"; sleep 60; }
    else
      touch "$MOCK_DIR/restored"
    fi
@@ -1869,7 +1877,7 @@ const anchorOf = (owner) => join(owner, "pre-capture.json");
 const readAnchor = (owner) => JSON.parse(readFileSync(anchorOf(owner), "utf8"));
 
 // Runs the snapshot script's own `stop` verb against a held run.
-function directStop(held, owner) {
+function directStop(held, owner, verb = "stop") {
   const project = `hypercerts-entryway-${createHash("sha256")
     .update(`${basename(owner)}\n`)
     .digest("hex")
@@ -1877,7 +1885,7 @@ function directStop(held, owner) {
   const marker = join(owner, "owner.json");
   const result = spawnSync(
     process.execPath,
-    [join(root, "tests/support/departure-facts-snapshot.mjs"), "stop"],
+    [join(root, "tests/support/departure-facts-snapshot.mjs"), verb],
     {
       encoding: "utf8",
       timeout: 60000,
@@ -2087,6 +2095,11 @@ function anchoredHold(options) {
     rmSync(path, { force: true });
   return { held, owner, bundle, seal };
 }
+// A leg fails and the hold switch keeps the run, so the spare's files stay.
+const HOLD_FAILED = {
+  DEPARTURE_FACTS_STUB_LEG_FAIL: "A",
+  DEPARTURE_FACTS_HOLD_BUNDLE: "1",
+};
 const capture = (held, owner, options = {}) =>
   spare(held, owner, {
     ...options,
@@ -2110,10 +2123,12 @@ test("CS1 the mode is explicit: an unknown value is MODE, restore is the default
       "SPARE_CAPTURE_INCOMPLETE",
     );
     // A mode value never makes a fully admissible capture-mode run restore.
-    const admitted = capture(held, owner);
+    const admitted = capture(held, owner, { env: HOLD_FAILED });
     assert.match(admitted.out, /spare-admission mode=capture/);
-    assert.equal(existsSync(join(owner, "spare.json")), false);
-    assert.doesNotMatch(admitted.calls, STATE_CHANGING);
+    assert.equal(
+      JSON.parse(readFileSync(join(owner, "spare.json"), "utf8")).mode,
+      "capture",
+    );
   } finally {
     finish(held);
   }
@@ -2350,10 +2365,630 @@ test("CS2 every capture-mode inadmissible case is refused with its fixed code, b
     }
     rmSync(join(owner, "spare.json"));
     // After every refusal the run is unchanged and still admissible.
-    const admitted = capture(held, owner);
+    const admitted = capture(held, owner, { env: HOLD_FAILED });
     assert.match(admitted.out, /spare-admission mode=capture/, admitted.out);
-    assert.equal(existsSync(join(owner, "spare.json")), false);
+    assert.match(admitted.out, /departure-facts spare=consumed/);
   } finally {
     finish(held);
   }
+});
+
+// --- part 2: the capture-mode run (CS3-CS12) ---------------------------------
+
+const sha = (path) =>
+  `sha256:${createHash("sha256").update(readFileSync(path)).digest("hex")}`;
+const modeOf = (path) => statSync(path).mode & 0o777;
+const readRecord = (owner) =>
+  JSON.parse(readFileSync(join(owner, "spare.json"), "utf8"));
+const archiveFiles = (bundle) => {
+  const found = {};
+  for (const name of readdirSync(join(bundle, "archives")))
+    found[`archives/${name}`] = sha(join(bundle, "archives", name));
+  return found;
+};
+const capturedHold = (options = {}, env = HOLD_FAILED) => {
+  const context = anchoredHold(options);
+  useSpareHead(context.held);
+  const ran = capture(context.held, context.owner, { head: SPARE_HEAD, env });
+  return { ...context, ran };
+};
+
+test("CS3 spare.json in capture mode carries mode and the anchor digest, restore mode gains mode, and a second invocation is ALREADY_USED", () => {
+  const { held, owner, ran } = capturedHold();
+  try {
+    assert.match(ran.out, /departure-facts spare=consumed/, ran.out);
+    const record = readRecord(owner);
+    assert.deepEqual(Object.keys(record).sort(), [
+      "admittedAt",
+      "allocationHead",
+      "changed",
+      "mode",
+      "preCaptureDigest",
+      "rootCause",
+      "spareHead",
+    ]);
+    assert.equal(record.mode, "capture");
+    assert.equal(record.preCaptureDigest, sha(anchorOf(owner)));
+    assert.equal(record.spareHead, SPARE_HEAD);
+    assert.equal(modeOf(join(owner, "spare.json")), 0o600);
+    // Consumed before the first state-changing call of the spare.
+    const consumed = ran.out.indexOf("departure-facts spare=consumed");
+    assert.ok(consumed < ran.out.indexOf("spare phase=capture status=started"));
+    for (const call of [capture, spare]) {
+      const again = call(held, owner, { head: SPARE_HEAD });
+      assert.notEqual(again.result.status, 0);
+      assert.match(again.out, /code=DEPARTURE_FACTS_SPARE_ALREADY_USED\b/);
+      assert.doesNotMatch(
+        again.calls,
+        /^--context \S+ (?!context inspect|info )/m,
+      );
+    }
+  } finally {
+    finish(held);
+  }
+  const restoring = heldBundle();
+  try {
+    useSpareHead(restoring.held);
+    spare(restoring.held, restoring.owner, {
+      head: SPARE_HEAD,
+      env: HOLD_FAILED,
+    });
+    const record = readRecord(restoring.owner);
+    assert.equal(record.mode, "restore");
+    assert.equal(record.sealDigest, sha(join(restoring.owner, "seal.json")));
+    assert.equal("preCaptureDigest" in record, false);
+    assert.equal(
+      Object.keys(JSON.parse(readFileSync(join(restoring.owner, "seal.json"))))
+        .length,
+      7,
+    );
+  } finally {
+    finish(restoring.held);
+  }
+});
+
+test("CS4 the capture-mode run keeps the order and exclusions of the decision", () => {
+  const { held, ran } = capturedHold({}, { DEPARTURE_FACTS_STUB_LEG_FAIL: "" });
+  try {
+    assert.equal(ran.result.status, 0, ran.out);
+    order(
+      ran.out,
+      "departure-facts spare=consumed",
+      "departure-facts spare phase=capture status=started",
+      "departure-facts helpers-left=0",
+      "departure-facts captured volumes=4",
+      "departure-facts spare phase=capture status=finished",
+      "departure-facts spare phase=restore status=started",
+      "restore-gate head=spare",
+      "restore-gate result=passed",
+      "departure-facts spare phase=legs status=started",
+      "departure-facts leg=A exit=0",
+      "departure-facts spare phase=receipts status=started",
+      "departure-facts spare phase=teardown status=started",
+      "bundle=absent",
+    );
+    assert.doesNotMatch(
+      ran.out,
+      /spare phase=stop|departure-facts stopped containers=/,
+    );
+    const archiving = ran.calls
+      .split("\n")
+      .filter((line) => line.includes("tar -cpf"));
+    assert.equal(archiving.length, 4);
+    for (const line of archiving)
+      assert.match(line, /_[a-z0-9-]+:\/volume:ro /);
+    // Nothing that stops, starts, brings up or restores runs before the seal,
+    // which is written after the last archive helper and before the restore.
+    const firstRestore = ran.calls.indexOf("tar -xpf");
+    assert.ok(firstRestore > ran.calls.lastIndexOf("tar -cpf"));
+    assert.doesNotMatch(
+      ran.calls.slice(0, firstRestore),
+      /^--context \S+ (stop|start|up|kill|restart|create|compose|rm --force (?!helper))/m,
+    );
+    assert.doesNotMatch(ran.calls, /^--context \S+ stop /m);
+    assert.doesNotMatch(
+      ran.calls,
+      /sandbox create|deno task install|build-slot stub=written/,
+    );
+    const beforeDown = ran.calls.slice(0, ran.calls.search(/compose .* down /));
+    assert.doesNotMatch(
+      beforeDown,
+      /^--context \S+ (volume|network) (rm|create)\b/m,
+    );
+    order(ran.calls, "tar -cpf", "tar -xpf", "sandbox up --build", " down ");
+  } finally {
+    finish(held);
+  }
+});
+
+test("CS7 the spare-made seal has exactly eleven private keys, restore mode refuses it and a main seal keeps seven", () => {
+  const { held, owner, ran } = capturedHold();
+  try {
+    const seal = join(owner, "seal.json");
+    assert.ok(existsSync(seal), ran.out);
+    const sealed = JSON.parse(readFileSync(seal, "utf8"));
+    assert.deepEqual(Object.keys(sealed).sort(), [
+      "allocationHead",
+      "buildSummary",
+      "capture",
+      "captureHead",
+      "facts",
+      "index",
+      "manifest",
+      "preCapture",
+      "rowsBuild",
+      "sidecar",
+      "spareRecord",
+    ]);
+    assert.equal(modeOf(seal), 0o600);
+    assert.equal(sealed.capture, "completed-by-spare");
+    assert.equal(sealed.allocationHead, HEAD);
+    assert.equal(sealed.captureHead, SPARE_HEAD);
+    assert.equal(sealed.preCapture, sha(anchorOf(owner)));
+    assert.equal(sealed.spareRecord, sha(join(owner, "spare.json")));
+    assert.equal(sealed.manifest, sha(join(owner, "bundle/manifest.json")));
+    // The manifest keeps its meaning: the head that captured.
+    assert.equal(
+      JSON.parse(readFileSync(join(owner, "bundle/manifest.json"), "utf8"))
+        .worktreeHead,
+      SPARE_HEAD,
+    );
+    // Restore mode never accepts a spare-made seal.
+    const record = readFileSync(join(owner, "spare.json"));
+    rmSync(join(owner, "spare.json"));
+    refusedCleanly(
+      spare(held, owner, { head: SPARE_HEAD }),
+      owner,
+      "SPARE_CAPTURE_INCOMPLETE",
+    );
+    writeFileSync(join(owner, "spare.json"), record, { mode: 0o600 });
+  } finally {
+    finish(held);
+  }
+});
+
+test("CS5 partial output of a failed capture ends under bundle/failed-capture/ byte-identical, and leftover helpers are removed by label", () => {
+  const cases = {
+    "archives only": (bundle) => {
+      rmSync(join(bundle, "index.json"));
+      rmSync(join(bundle, "manifest.json"));
+    },
+    "archives with index and manifest": () => {},
+    none: (bundle) => {
+      rmSync(join(bundle, "archives"), { recursive: true });
+      rmSync(join(bundle, "index.json"));
+      rmSync(join(bundle, "manifest.json"));
+    },
+  };
+  for (const [label, shape] of Object.entries(cases)) {
+    const { held, owner, bundle } = anchoredHold();
+    try {
+      shape(bundle);
+      const before = {};
+      if (existsSync(join(bundle, "archives")))
+        Object.assign(before, archiveFiles(bundle));
+      for (const name of ["index.json", "manifest.json"])
+        if (existsSync(join(bundle, name)))
+          before[name] = sha(join(bundle, name));
+      useSpareHead(held);
+      writeFileSync(join(held.harness.dir, "helper-left"), "");
+      const ran = capture(held, owner, { head: SPARE_HEAD, env: HOLD_FAILED });
+      assert.match(ran.out, /helpers-left=1/, `${label}: ${ran.out}`);
+      assert.match(ran.out, /captured volumes=4/, label);
+      assert.match(ran.calls, /rm --force helper-left-container/);
+      const parked = join(bundle, "failed-capture");
+      assert.equal(modeOf(parked), 0o700, label);
+      const after = {};
+      for (const name of readdirSync(parked, { recursive: true }))
+        if (statSync(join(parked, name)).isFile())
+          after[name] = sha(join(parked, name));
+      assert.deepEqual(after, before, label);
+      assert.ok(existsSync(join(owner, "seal.json")), label);
+    } finally {
+      finish(held);
+    }
+  }
+});
+
+test("CS6 an anchor fact that changes during the spare's capture fails before the seal with a fixed code", () => {
+  const cases = [
+    ["during-running", "SPARE_PROJECT_RUNNING"],
+    ["during-sidecar", "SPARE_BUILD_OUTPUT"],
+    ["during-helper-drift", "SPARE_IMAGE_IDENTITY"],
+    ["during-iid", "SPARE_PROJECT_TOUCHED"],
+  ];
+  for (const [hook, code] of cases) {
+    const { held, owner } = anchoredHold();
+    try {
+      useSpareHead(held);
+      writeFileSync(join(held.harness.dir, hook), "");
+      const ran = capture(held, owner, { head: SPARE_HEAD, env: HOLD_FAILED });
+      assert.notEqual(ran.result.status, 0, hook);
+      assert.match(
+        ran.out,
+        new RegExp(`code=DEPARTURE_FACTS_${code}\\b`),
+        hook,
+      );
+      assert.equal(existsSync(join(owner, "seal.json")), false, hook);
+      assert.doesNotMatch(ran.calls, /tar -xpf/, hook);
+      assert.match(ran.out, /Held bundle for root-cause pass/, hook);
+    } finally {
+      finish(held);
+    }
+  }
+});
+
+test("CS8 guard and release admit the spare head in capture mode before the seal and with a matching seal, and refuse every forged record", () => {
+  const unsealed = anchoredHold();
+  try {
+    useSpareHead(unsealed.held);
+    const owners = ["owner.json", "pre-capture.json"].map((name) =>
+      sha(join(unsealed.owner, name)),
+    );
+    writeFileSync(join(unsealed.held.harness.dir, "during-sidecar"), "");
+    const failed = capture(unsealed.held, unsealed.owner, {
+      head: SPARE_HEAD,
+      env: HOLD_FAILED,
+    });
+    assert.ok(existsSync(join(unsealed.owner, "spare.json")), failed.out);
+    assert.equal(existsSync(join(unsealed.owner, "seal.json")), false);
+    // Never written by the spare.
+    assert.deepEqual(
+      ["owner.json", "pre-capture.json"].map((name) =>
+        sha(join(unsealed.owner, name)),
+      ),
+      owners,
+    );
+    // Restore in capture mode without the spare's own seal is refused.
+    const logged = readFileSync(unsealed.held.harness.log, "utf8").length;
+    const direct = directStop(unsealed.held, unsealed.owner, "restore");
+    assert.notEqual(direct.result.status, 0);
+    assert.match(direct.out, /code=DEPARTURE_FACTS_SPARE_CAPTURE_INCOMPLETE/);
+    assert.doesNotMatch(
+      readFileSync(unsealed.held.harness.log, "utf8").slice(logged),
+      /tar -xpf/,
+    );
+    // A wrong anchor digest refuses release; the true one admits it.
+    const record = readRecord(unsealed.owner);
+    writeFileSync(
+      join(unsealed.owner, "spare.json"),
+      JSON.stringify({
+        ...record,
+        preCaptureDigest: `sha256:${"0".repeat(64)}`,
+      }),
+      { mode: 0o600 },
+    );
+    assert.notEqual(release(unsealed.held, unsealed.owner).status, 0);
+    assert.ok(existsSync(join(unsealed.owner, "bundle/manifest.json")));
+    writeFileSync(join(unsealed.owner, "spare.json"), JSON.stringify(record), {
+      mode: 0o600,
+    });
+    const released = release(unsealed.held, unsealed.owner);
+    assert.equal(released.status, 0, released.stderr + released.stdout);
+  } finally {
+    finish(unsealed.held);
+  }
+  const { held, owner, ran } = capturedHold();
+  try {
+    assert.ok(existsSync(join(owner, "seal.json")), ran.out);
+    const spareFile = join(owner, "spare.json");
+    const sealFile = join(owner, "seal.json");
+    const original = {
+      spare: readFileSync(spareFile),
+      seal: readFileSync(sealFile),
+    };
+    const sealed = JSON.parse(original.seal);
+    const record = JSON.parse(original.spare);
+    const tries = [
+      ["loosened spare.json", () => chmodSync(spareFile, 0o644)],
+      [
+        "extra key in spare.json",
+        () =>
+          writeFileSync(spareFile, JSON.stringify({ ...record, extra: 1 }), {
+            mode: 0o600,
+          }),
+      ],
+      [
+        "main-shaped seal",
+        () => {
+          const main = { ...sealed };
+          for (const key of [
+            "capture",
+            "captureHead",
+            "preCapture",
+            "spareRecord",
+          ])
+            delete main[key];
+          writeFileSync(sealFile, JSON.stringify(main));
+        },
+      ],
+      ...["captureHead", "preCapture", "spareRecord", "allocationHead"].map(
+        (key) => [
+          `seal naming another ${key}`,
+          () =>
+            writeFileSync(
+              sealFile,
+              JSON.stringify({ ...sealed, [key]: "c".repeat(40) }),
+            ),
+        ],
+      ),
+      ["loosened anchor", () => chmodSync(anchorOf(owner), 0o644)],
+    ];
+    for (const [label, change] of tries) {
+      change();
+      assert.notEqual(release(held, owner).status, 0, label);
+      assert.ok(existsSync(join(owner, "bundle/manifest.json")), label);
+      writeFileSync(spareFile, original.spare, { mode: 0o600 });
+      writeFileSync(sealFile, original.seal, { mode: 0o600 });
+      for (const path of [anchorOf(owner), spareFile, sealFile])
+        chmodSync(path, 0o600);
+    }
+    // The matching seal admits the spare head.
+    const released = release(held, owner);
+    assert.equal(released.status, 0, released.stderr + released.stdout);
+    assert.equal(existsSync(owner), false);
+  } finally {
+    finish(held);
+  }
+});
+
+// Moves the clock of the snapshot script's gate verb only.
+function clockShift(held, hours) {
+  const preload = join(held.harness.dir, "clock-shift.mjs");
+  writeFileSync(
+    preload,
+    `if (process.argv[1]?.endsWith("departure-facts-snapshot.mjs") && process.argv[2] === "gate") { const now = Date.now; Date.now = () => now() + ${hours} * 3600e3; }\n`,
+  );
+  return { NODE_OPTIONS: `--import ${preload}` };
+}
+
+test("CS9 gate tokens in capture mode: head=spare at a different spare head, head=same at the allocation head, a moved head never passes, and the clock runs from stoppedAt", () => {
+  const atSpare = capturedHold({}, { DEPARTURE_FACTS_STUB_LEG_FAIL: "" });
+  try {
+    assert.equal(atSpare.ran.result.status, 0, atSpare.ran.out);
+    assert.match(atSpare.ran.out, /restore-gate head=spare\b/);
+    assert.doesNotMatch(atSpare.ran.out, /restore-gate head=same\b/);
+  } finally {
+    finish(atSpare.held);
+  }
+  const atAllocation = anchoredHold();
+  try {
+    const ran = capture(atAllocation.held, atAllocation.owner, {
+      env: { DEPARTURE_FACTS_STUB_LEG_FAIL: "" },
+    });
+    assert.equal(ran.result.status, 0, ran.out);
+    assert.match(ran.out, /restore-gate head=same\b/);
+    assert.doesNotMatch(ran.out, /head=spare/);
+  } finally {
+    finish(atAllocation.held);
+  }
+  for (const hook of ["during-dirty", "during-head"]) {
+    const moved = anchoredHold();
+    try {
+      useSpareHead(moved.held);
+      writeFileSync(join(moved.held.harness.dir, hook), "");
+      const ran = capture(moved.held, moved.owner, {
+        head: SPARE_HEAD,
+        env: HOLD_FAILED,
+      });
+      assert.notEqual(ran.result.status, 0, hook);
+      assert.doesNotMatch(
+        ran.out,
+        /restore-gate head=spare|result=passed/,
+        hook,
+      );
+    } finally {
+      finish(moved.held);
+    }
+  }
+  // The clock: 23.5 hours since the stop at admission, a fresh capture, and a
+  // gate that runs an hour later.
+  for (const [shift, clock] of [
+    [0, "sane"],
+    [1, "insane"],
+  ]) {
+    const old = anchoredHold();
+    try {
+      useSpareHead(old.held);
+      const anchor = readAnchor(old.owner);
+      anchor.stoppedAt = new Date(Date.now() - 23.5 * 3600e3).toISOString();
+      writeFileSync(anchorOf(old.owner), JSON.stringify(anchor), {
+        mode: 0o600,
+      });
+      const ran = capture(old.held, old.owner, {
+        head: SPARE_HEAD,
+        env: { ...HOLD_FAILED, ...clockShift(old.held, shift) },
+      });
+      assert.match(ran.out, new RegExp(`restore-gate clock=${clock}`), ran.out);
+      if (shift > 0) assert.match(ran.out, /code=DEPARTURE_FACTS_GATE/);
+    } finally {
+      finish(old.held);
+    }
+  }
+});
+
+test("CS10 the identity file of a capture-mode spare names both heads, the anchor, the seal and the capture statement, under <report>/spare/, and the merge checks the build rows against the seal", () => {
+  const { held, owner } = capturedHold();
+  try {
+    const [report] = held.state.reports;
+    const identity = readFileSync(
+      join(report, "spare/departure-facts-restore-gate.txt"),
+      "utf8",
+    );
+    const record = readRecord(owner);
+    assert.match(
+      identity,
+      new RegExp(
+        `^spare-identity mode=capture allocation-head=${HEAD} spare-head=${SPARE_HEAD} root-cause=${ROOT_CAUSE} anchor=${record.preCaptureDigest} seal=${sha(join(owner, "seal.json"))}$`,
+        "m",
+      ),
+    );
+    assert.match(identity, /^bundle-capture=completed-by-spare$/m);
+    assert.match(
+      identity,
+      /^bundle-identity .* captured-at=\S+ stopped-at=\S+$/m,
+    );
+    assert.match(
+      identity,
+      /^spare-changed path=tests\/support\/departure-facts-legs\.mjs$/m,
+    );
+    assert.ok(
+      identity.includes(
+        "this receipt is from the harness-only spare; the main attempt's capture did not complete; the spare captured the stopped project, whose containers had not been started since the build's services were stopped, and then restored it; the spare head differs from the build's head only in the listed harness files; the build was not repeated.",
+      ),
+    );
+    assert.doesNotMatch(identity, /restored a second time/);
+    // The spare writes apart; the main attempt's build rows were copied after
+    // they matched the anchor.
+    assert.equal(
+      sha(join(report, "spare/receipts/rows-build.json")),
+      sha(join(report, "receipts/rows-build.json")),
+    );
+    assert.equal(
+      sha(join(report, "receipts/rows-build.json")),
+      JSON.parse(readFileSync(join(owner, "seal.json"), "utf8")).rowsBuild,
+    );
+    const merge = (target) =>
+      spawnSync(
+        process.execPath,
+        [
+          join(root, "tests/support/departure-facts-merge.mjs"),
+          target,
+          join(owner, "seal.json"),
+        ],
+        { encoding: "utf8" },
+      );
+    const good = merge(join(report, "spare/receipts"));
+    assert.doesNotMatch(`${good.stdout}${good.stderr}`, /RECEIPT_SEAL/);
+    const rows = join(report, "spare/receipts/rows-build.json");
+    writeFileSync(rows, `${readFileSync(rows, "utf8")} `);
+    const bad = merge(join(report, "spare/receipts"));
+    assert.notEqual(bad.status, 0);
+    assert.match(
+      `${bad.stdout}${bad.stderr}`,
+      /code=DEPARTURE_FACTS_RECEIPT_SEAL/,
+    );
+    assert.equal(held.state.leaked, false);
+  } finally {
+    finish(held);
+  }
+});
+
+test("CS11 end, release, a signal and a failed-departure bundle follow the end-of-spare rules in capture mode", async () => {
+  // A failed capture tears down without the hold switch.
+  const torn = anchoredHold();
+  try {
+    useSpareHead(torn.held);
+    writeFileSync(join(torn.held.harness.dir, "during-sidecar"), "");
+    const ran = capture(torn.held, torn.owner, {
+      head: SPARE_HEAD,
+      env: { DEPARTURE_FACTS_HOLD_BUNDLE: "0" },
+    });
+    assert.notEqual(ran.result.status, 0);
+    order(
+      ran.out,
+      "spare phase=capture status=failed",
+      "spare phase=teardown status=started",
+      "bundle=absent",
+    );
+    assert.equal(existsSync(torn.owner), false);
+  } finally {
+    finish(torn.held);
+  }
+  // A failed-departure bundle: leg X only, non-zero.
+  const departed = anchoredHold({ DEPARTURE_FACTS_STUB_DEPARTURE: "failed" });
+  try {
+    for (const g of ["A", "B", "X"])
+      rmSync(join(departed.held.harness.marks, `started-${g}`), {
+        force: true,
+      });
+    const ran = capture(departed.held, departed.owner, {
+      env: { DEPARTURE_FACTS_HOLD_BUNDLE: "0" },
+    });
+    assert.notEqual(ran.result.status, 0, ran.out);
+    assert.match(ran.out, /departure=failed: only leg X runs/);
+    assert.doesNotMatch(ran.out, /departure-facts leg=[AB] /);
+    assert.ok(existsSync(join(departed.held.harness.marks, "started-X")));
+  } finally {
+    finish(departed.held);
+  }
+  // A signal during the capture: no seal, no restore, then torn down or held.
+  for (const hold of ["0", "1"]) {
+    const { held, owner } = anchoredHold();
+    useSpareHead(held);
+    const logged = readFileSync(held.harness.log, "utf8").length;
+    writeFileSync(join(held.harness.dir, "capture-hang"), "");
+    const child = spawn(
+      "bash",
+      [join(root, "tests/local.sh"), "departure-facts-spare", owner],
+      {
+        env: {
+          ...held.harness.env,
+          DEPARTURE_FACTS_STUB_LEG_FAIL: "",
+          DEPARTURE_FACTS_HOLD_BUNDLE: hold,
+          DEPARTURE_FACTS_SPARE_MODE: "capture",
+          DEPARTURE_FACTS_SPARE_HEAD: SPARE_HEAD,
+          DEPARTURE_FACTS_SPARE_ROOT_CAUSE: ROOT_CAUSE,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: true,
+      },
+    );
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (out += d));
+    const exited = new Promise((done) =>
+      child.on("close", (code, signal) => done(code ?? `signal-${signal}`)),
+    );
+    const hanging = join(held.harness.dir, "capture-hanging");
+    for (let i = 0; i < 300 && !existsSync(hanging); i++) await delay(100);
+    assert.ok(existsSync(hanging), out);
+    process.kill(child.pid, "SIGTERM");
+    const code = await Promise.race([
+      exited,
+      delay(60000).then(() => {
+        process.kill(-child.pid, "SIGKILL");
+        return "timeout";
+      }),
+    ]);
+    try {
+      assert.equal(code, 143, out);
+      assert.doesNotMatch(out, /spare phase=restore/);
+      assert.doesNotMatch(
+        readFileSync(held.harness.log, "utf8").slice(logged),
+        /tar -xpf/,
+      );
+      if (hold === "0") {
+        order(out, "spare phase=teardown status=started", "bundle=absent");
+        assert.equal(existsSync(owner), false);
+      } else {
+        assert.match(out, /Held bundle for root-cause pass: \S+/);
+        assert.equal(existsSync(join(owner, "seal.json")), false);
+        assert.ok(existsSync(join(owner, "spare.json")));
+      }
+    } finally {
+      finish(held);
+    }
+  }
+});
+
+test("CS12 docs/testing.md describes the capture mode and no longer says a failed capture ends the round", () => {
+  const docs = readFileSync(join(root, "docs/testing.md"), "utf8").replace(
+    /\s+/g,
+    " ",
+  );
+  assert.doesNotMatch(docs, /A failed capture ends the round/);
+  assert.doesNotMatch(docs, /pending the owner's answer/);
+  for (const phrase of [
+    "DEPARTURE_FACTS_SPARE_MODE=capture",
+    "pre-capture.json",
+    "bundle/failed-capture/",
+    "read-only archive mounts",
+    "head=spare",
+    "same single spare",
+    "A stop that failed and left containers running is not admitted",
+    "a seal that does not verify",
+    "return to the owner",
+  ])
+    assert.ok(docs.includes(phrase), phrase);
 });

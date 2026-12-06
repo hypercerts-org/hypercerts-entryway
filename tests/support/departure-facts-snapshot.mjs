@@ -23,13 +23,18 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { requireExecutable } from "./executable-path.mjs";
 import {
+  SPARE_CAPTURE_STATEMENT,
   SPARE_RECEIPT_STATEMENT,
+  SPARE_SEAL_KEYS,
+  captureSealState,
+  readSpareRecord,
   spareHeadAdmitted,
 } from "./departure-facts-spare-head.mjs";
 import {
@@ -552,7 +557,7 @@ function writeSeal() {
   );
 }
 
-function capture() {
+function capture(bySpare = false) {
   if (runningIds().length > 0) fail("CONTAINERS_RUNNING");
   const networks = projectNetworks();
   const volumes = projectVolumes();
@@ -603,9 +608,81 @@ function capture() {
   }
   writeSecret(files.index, index);
   writeSecret(files.manifest, manifest);
-  writeSeal();
+  if (bySpare) {
+    recheckAnchor(manifest);
+    writeSpareSeal();
+  } else writeSeal();
   console.log(
     `departure-facts captured volumes=${volumes.length} images=${images.length} bundle=present`,
+  );
+}
+
+// The capture-completing spare (decision 2026-12-06-b0-capture-spare §3.5):
+// partial output of the failed capture goes to bundle/failed-capture/ with
+// nothing deleted, leftover helpers of this allocation are removed by label,
+// and the capture is redone whole.
+function setAsidePartialCapture() {
+  const parked = join(bundle, "failed-capture");
+  mkdirSync(parked, { mode: 0o700 });
+  for (const path of [archives, files.index, files.manifest])
+    if (existsSync(path)) renameSync(path, join(parked, basename(path)));
+}
+function captureSpare() {
+  const record = readSpareRecord(dirname(preCapturePath));
+  if (record?.mode !== "capture") fail("SPARE_MODE");
+  setAsidePartialCapture();
+  const left = lines(
+    docker("ps", "--all", "--quiet", "--filter", helperFilter),
+  );
+  for (const id of left) docker("rm", "--force", id);
+  console.log(`departure-facts helpers-left=${left.length}`);
+  capture(true);
+}
+
+// After the spare's capture, before the seal: every anchor fact still holds
+// (containers, networks, volumes, state, images) and the build's outputs and
+// every manifest image are the anchor's. Any difference leaves no seal.
+function recheckAnchor(manifest) {
+  const refuse = (reason) => fail(`SPARE_${reason}`);
+  admitCaptureSpare(refuse);
+  const anchor = readJson(preCapturePath, "ANCHOR");
+  const now = buildOutputDigests();
+  for (const key of Object.keys(now))
+    if (now[key] !== anchor[key]) refuse("BUILD_OUTPUT");
+  const captured = new Set(manifest.images.map((image) => image.id));
+  for (const container of anchor.containers)
+    if (!captured.has(container.imageId)) refuse("IMAGE_IDENTITY");
+}
+
+// The spare-made seal: the seven keys of a main seal plus four, with
+// allocationHead still the allocation head (decision §3.6).
+function writeSpareSeal() {
+  const ownerManifest = env("DEPARTURE_FACTS_OWNER_MANIFEST");
+  const ownerDirectory = dirname(ownerManifest);
+  const rows = join(
+    env("ACCEPTANCE_REPORT_DIR"),
+    "receipts",
+    "rows-build.json",
+  );
+  const manifest = readJson(files.manifest, "SEAL");
+  const seal = {
+    allocationHead: readJson(ownerManifest, "SEAL").worktreeHead,
+    manifest: fileDigest(files.manifest),
+    index: fileDigest(files.index),
+    sidecar: fileDigest(files.sidecar),
+    facts: fileDigest(files.facts),
+    buildSummary: digestOrAbsentAt(files.summary),
+    rowsBuild: fileDigest(rows),
+    capture: "completed-by-spare",
+    captureHead: manifest.worktreeHead,
+    preCapture: fileDigest(preCapturePath),
+    spareRecord: fileDigest(join(ownerDirectory, "spare.json")),
+  };
+  if (Object.keys(seal).sort().join() !== SPARE_SEAL_KEYS.join()) fail("SEAL");
+  writeFileSync(
+    join(ownerDirectory, "seal.json"),
+    JSON.stringify(seal, null, 2),
+    { mode: 0o600, flag: "wx" },
   );
 }
 
@@ -760,6 +837,13 @@ function admitSpare() {
 }
 
 function restore() {
+  // A capture-mode spare restores only what it sealed itself.
+  const spareRecord = readSpareRecord(dirname(preCapturePath));
+  if (
+    spareRecord?.mode === "capture" &&
+    captureSealState(dirname(preCapturePath), spareRecord) !== "valid"
+  )
+    fail("SPARE_CAPTURE_INCOMPLETE");
   const manifest = loadManifest();
   const index = readJson(files.index, "INDEX");
   checkSidecar();
@@ -825,10 +909,18 @@ function gate() {
     "GATE",
   ).worktreeHead;
   const currentHead = git("rev-parse", "HEAD").trim();
-  if (currentHead === manifest.worktreeHead) report.head = "same";
+  // `same` only at the allocation head; in capture mode the manifest names the
+  // spare head, so a spare-made seal naming this record is what admits it.
+  const spareRecord = readSpareRecord(ownerDirectory);
+  const sealedBySpare =
+    spareRecord?.mode === "capture" &&
+    captureSealState(ownerDirectory, spareRecord) === "valid";
+  if (currentHead === manifest.worktreeHead && currentHead === allocationHead)
+    report.head = "same";
   else if (
-    manifest.worktreeHead === allocationHead &&
-    spareHeadAdmitted(git, ownerDirectory, allocationHead)
+    spareHeadAdmitted(git, ownerDirectory, allocationHead) &&
+    (manifest.worktreeHead === allocationHead ||
+      (sealedBySpare && manifest.worktreeHead === currentHead))
   )
     report.head = "spare";
   else report.head = "different";
@@ -878,7 +970,12 @@ function gate() {
       ));
   report.stages = sameStages ? "equal" : "different";
   say(`stages=${report.stages}`, sameStages);
-  const age = Date.now() - Date.parse(manifest.capturedAt);
+  // For a completed-by-spare bundle the bound runs from the anchor's stoppedAt,
+  // not from the spare's capture (decision 2026-12-06-b0-capture-spare §3.6).
+  const clockStart = sealedBySpare
+    ? readJson(join(ownerDirectory, "pre-capture.json"), "GATE").stoppedAt
+    : manifest.capturedAt;
+  const age = Date.now() - Date.parse(clockStart);
   report.clock = age >= -1000 && age <= MAX_AGE_MS ? "sane" : "insane";
   say(`clock=${report.clock}`, report.clock === "sane");
   writeSecret(files.gate, report);
@@ -906,7 +1003,18 @@ function identity(outputPath) {
   const ownerDirectory = dirname(env("DEPARTURE_FACTS_OWNER_MANIFEST"));
   const sparePath = join(ownerDirectory, "spare.json");
   const spareLines = [];
-  if (existsSync(sparePath)) {
+  let stoppedAt = "";
+  const spareMade = readSpareRecord(ownerDirectory);
+  if (spareMade?.mode === "capture") {
+    const anchor = readJson(join(ownerDirectory, "pre-capture.json"), "GATE");
+    stoppedAt = ` stopped-at=${anchor.stoppedAt}`;
+    spareLines.push(
+      `spare-identity mode=capture allocation-head=${spareMade.allocationHead} spare-head=${spareMade.spareHead} root-cause=${spareMade.rootCause} anchor=${spareMade.preCaptureDigest} seal=${fileDigest(join(ownerDirectory, "seal.json"))}`,
+      "bundle-capture=completed-by-spare",
+      ...spareMade.changed.map((path) => `spare-changed path=${path}`),
+      SPARE_CAPTURE_STATEMENT,
+    );
+  } else if (existsSync(sparePath)) {
     const record = readJson(sparePath, "GATE");
     spareLines.push(
       `spare-identity allocation-head=${record.allocationHead} spare-head=${record.spareHead} root-cause=${record.rootCause} seal=${record.sealDigest}`,
@@ -922,7 +1030,7 @@ function identity(outputPath) {
     RECEIPT_STATEMENTS[4],
     "",
     ...spareLines,
-    `bundle-identity worktree-head=${manifest.worktreeHead} project=${manifest.project} aiab-pin=${manifest.aiabPin} captured-at=${manifest.capturedAt}`,
+    `bundle-identity worktree-head=${manifest.worktreeHead} project=${manifest.project} aiab-pin=${manifest.aiabPin} captured-at=${manifest.capturedAt}${stoppedAt}`,
     ...manifest.volumes.map(
       (volume) => `bundle-volume name=${volume.name} digest=${volume.digest}`,
     ),
@@ -950,6 +1058,9 @@ try {
       break;
     case "capture":
       capture();
+      break;
+    case "capture-spare":
+      captureSpare();
       break;
     case "restore":
       restore();
