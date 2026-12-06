@@ -540,12 +540,78 @@ async function observed(db, action) {
 }
 
 /**
+ * Change a stored custody record and every observed entry of its CID alike:
+ * what a directory that published the changed operation would have observed.
+ */
+async function publishedAlike(db, did, cid, change) {
+  const [record] = (await db.read("custody_operations")).filter(
+    (row) => row.did === did && row.cid === cid,
+  );
+  await db.update(
+    "custody_operations",
+    { operation: JSON.stringify(change(JSON.parse(record.operation))) },
+    sql`did = ${did} AND cid = ${cid}`,
+  );
+  for (const row of (await db.read("custody_observations")).filter(
+    (item) => item.did === did,
+  )) {
+    const value = JSON.parse(row.value);
+    if (!value.entries.some((entry) => entry.cid === cid)) continue;
+    await db.update(
+      "custody_observations",
+      {
+        value: JSON.stringify({
+          ...value,
+          entries: value.entries.map((entry) =>
+            entry.cid === cid
+              ? { ...entry, operation: change(entry.operation) }
+              : entry,
+          ),
+        }),
+      },
+      sql`id = ${row.id}`,
+    );
+  }
+}
+
+/** A signed update as if it had named the candidate host as its PDS. */
+const otherHost = (facts) => ({
+  ...facts,
+  services: {
+    ...facts.services,
+    atproto_pds: {
+      ...facts.services.atproto_pds,
+      endpoint: "https://three.example",
+    },
+  },
+});
+
+/**
+ * The signup observation of account `did`, with its observed event, names
+ * `operationId` instead of the signup. Everything else about it is in place.
+ */
+async function observationNaming(db, did, operationId) {
+  const row = (await db.read("custody_observations")).find(
+    (item) => item.did === did,
+  );
+  await db.update(
+    "custody_observations",
+    { value: JSON.stringify({ ...JSON.parse(row.value), operationId }) },
+    sql`id = ${row.id}`,
+  );
+  await db.update(
+    "custody_history",
+    { operation_id: operationId },
+    sql`supporting_observation_id = ${row.id}`,
+  );
+}
+
+/**
  * Every way a completed handle change can differ from what its writer leaves.
  * Alone, each keeps the authority unmapped.
  */
 function handleAlterations({ db, signups }, change) {
-  const { id, did, alter, publication, call, signed, observations, events } =
-    change;
+  const { id, did, alter, publication, call, signed, events } = change;
   const copy = (attempt, changes) =>
     db.insert("external_operation_attempts", {
       ...attempt,
@@ -558,18 +624,7 @@ function handleAlterations({ db, signups }, change) {
       id: `handle:${account}`,
       did: account,
     });
-  /** The signed update as stored and as the directory published it, changed alike. */
-  const publishedAlike = async (changeOf) => {
-    await alter.record(changeOf);
-    await alter.observation(observations.at(-1).row, (value) => ({
-      ...value,
-      entries: value.entries.map((entry) =>
-        entry.cid === signed.cid
-          ? { ...entry, operation: changeOf(entry.operation) }
-          : entry,
-      ),
-    }));
-  };
+  const alike = (changeOf) => publishedAlike(db, did, signed.cid, changeOf);
   return {
     "the operation is not complete": () =>
       alter.operation({ state: "running" }),
@@ -578,6 +633,23 @@ function handleAlterations({ db, signups }, change) {
       alter.attempt(publication, { target: "https://three.example/" }),
     "the publication's target is not a URL": () =>
       alter.attempt(publication, { target: "plc.example" }),
+    "the publication went to a host's hostname on another port": () =>
+      alter.attempt(publication, { target: "http://one.example:2582" }),
+    "the publication went to a host's hostname with a query": () =>
+      alter.attempt(publication, { target: "https://one.example/?x=1" }),
+    "the publication went to a host's hostname with credentials": () =>
+      alter.attempt(publication, { target: "https://user@one.example" }),
+    "the publication went to the hostname of a host's internal address":
+      async () => {
+        await db.update(
+          "pds_host_revisions",
+          { internal_url: "https://three-internal.example/" },
+          sql`host_id = 'three'`,
+        );
+        await alter.attempt(publication, {
+          target: "https://three-internal.example",
+        });
+      },
     "the publication is of another method": () =>
       alter.attempt(publication, { method: "plc.getDocument" }),
     "the publication is not acknowledged": () =>
@@ -609,24 +681,14 @@ function handleAlterations({ db, signups }, change) {
     "the signed event is about another account": () =>
       alter.event(signed, { did: OTHER_ACCOUNT }),
     "the signed event is removed": () => alter.removeEvent(signed),
-    "the signed update names another host": () =>
-      publishedAlike((facts) => ({
-        ...facts,
-        services: {
-          ...facts.services,
-          atproto_pds: {
-            ...facts.services.atproto_pds,
-            endpoint: "https://three.example",
-          },
-        },
-      })),
+    "the signed update names another host": () => alike(otherHost),
     "the signed update changes the rotation keys": () =>
-      publishedAlike((facts) => ({
+      alike((facts) => ({
         ...facts,
         rotationKeys: facts.rotationKeys.slice(1),
       })),
     "the signed update changes a verification method": () =>
-      publishedAlike((facts) => ({ ...facts, verificationMethods: {} })),
+      alike((facts) => ({ ...facts, verificationMethods: {} })),
     "the signed update's prev names no custody record of the account": () =>
       alter.record((facts) => ({
         ...facts,
@@ -634,6 +696,8 @@ function handleAlterations({ db, signups }, change) {
       })),
     "the signed update's prev is null": () =>
       alter.record((facts) => ({ ...facts, prev: null })),
+    "the signed update's prev is its own CID": () =>
+      alike((facts) => ({ ...otherHost(facts), prev: signed.cid })),
     "an event is neither the signed update nor an observation's": () =>
       db.insert("custody_history", {
         ...events[0],
@@ -668,6 +732,8 @@ function handleAlterations({ db, signups }, change) {
         did: OTHER_ACCOUNT,
         operationId: id,
       }),
+    "a consistent observation of another account names the operation": () =>
+      observationNaming(db, signups.two.did, id),
   };
 }
 
@@ -712,6 +778,13 @@ function custodyAlterations({ db, signups }, change) {
           },
         }));
       },
+    "an observed event names a CID that is no entry": () =>
+      alter.event(
+        own.find((event) => event.cid === entries.at(-1).cid),
+        {
+          cid: `bafyreieeventthatisnoentryoftheobservation${"a".repeat(17)}`,
+        },
+      ),
     "an entry's stored operation differs from the entry": () =>
       alter.record((facts) => ({
         ...facts,
@@ -776,11 +849,23 @@ function custodyAlterations({ db, signups }, change) {
         ...held,
         observation: { ...held.observation, at: "2020-01-01T00:00:00.000Z" },
       })),
+    "the inventory names an observation with a shorter chain than the account's longest":
+      async () => {
+        const signupObservation = (await db.read("custody_observations")).find(
+          (row) =>
+            row.did === did &&
+            JSON.parse(row.value).operationId === signup.operationId,
+        );
+        await alter.inventory((held) => ({
+          ...held,
+          observation: JSON.parse(signupObservation.value).snapshot,
+        }));
+      },
   };
 }
 
 /** Every way a completed custody refresh can differ from what its writer leaves. */
-function refreshAlterations({ db }, refresh) {
+function refreshAlterations({ db, signups }, refresh) {
   const { id, did, alter, events, observations } = refresh;
   return {
     "the operation is not complete": () =>
@@ -833,6 +918,8 @@ function refreshAlterations({ db }, refresh) {
         error: "CustodyEvidenceUnavailable",
         operationId: id,
       }),
+    "a consistent observation of another account names the operation": () =>
+      observationNaming(db, signups.two.did, id),
   };
 }
 
@@ -1766,6 +1853,61 @@ test("a handle change whose second observation was unavailable is read with its 
   await f.accounts.refreshCustodyObservation(did);
   assert.ok(!(await db.get("custody:refresh-pending", did)));
   await f.guard("three");
+});
+
+test("a handle change published to a directory that is no https origin is still read", async (t) => {
+  const f = await world(t);
+  const change = await observed(f.db, () =>
+    f.accounts.updateHandle(f.signups.one.did, "renamed-user.example"),
+  );
+  // The directory shares no hostname with a host, whatever its scheme, port,
+  // path or query. The repository's own sandbox configures http://plc:2582.
+  for (const target of ["http://plc:2582", "https://plc.example:8443/log?x=1"])
+    await t.test(target, () =>
+      f.accepted(() => change.alter.attempt(change.publication, { target })),
+    );
+});
+
+test("a signed update must lead back to the genesis through its predecessor records", async (t) => {
+  const f = await world(t);
+  const { db } = f;
+  const { did } = f.signups.one;
+  const first = await observed(db, () =>
+    f.accounts.updateHandle(did, "renamed-user.example"),
+  );
+  const later = await observed(db, () =>
+    f.accounts.updateHandle(did, "renamed-again.example"),
+  );
+  // Each update equals the other apart from prev and the handle, and both
+  // name the candidate: only the records leading back to the genesis tell.
+  await f.rolledBack(async () => {
+    await publishedAlike(db, did, first.signed.cid, (facts) => ({
+      ...otherHost(facts),
+      prev: later.signed.cid,
+    }));
+    await publishedAlike(db, did, later.signed.cid, otherHost);
+  }, UNMAPPED);
+});
+
+test("an inventory may name an older observation with an equally long chain", async (t) => {
+  const f = await world(t);
+  const { did } = f.signups.one;
+  const change = await observed(f.db, () =>
+    f.accounts.updateHandle(did, "renamed-user.example"),
+  );
+  const refresh = await observed(f.db, () =>
+    f.accounts.refreshCustodyObservation(did),
+  );
+  // A refresh that found nothing new observes the same chain again.
+  const { snapshot } = change.observations.at(-1).value;
+  assert.equal(
+    refresh.observations[0].value.snapshot.chain.length,
+    snapshot.chain.length,
+  );
+  // The inventory names the handle change's observation, not the refresh's.
+  await f.accepted(() =>
+    refresh.alter.inventory((held) => ({ ...held, observation: snapshot })),
+  );
 });
 
 /**

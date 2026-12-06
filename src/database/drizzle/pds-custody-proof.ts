@@ -14,7 +14,6 @@ import {
 import {
   assertJournal,
   historyReference,
-  revisionsAt,
 } from "./pds-account-operation-proof.js";
 
 /**
@@ -80,17 +79,28 @@ function assertOneAccount(group: OperationGroup): void {
   if (accounts.size > 1) unmapped();
 }
 
+const PUBLISH_HANDLE = "publish-handle";
 const UPDATE_ACCOUNT_HANDLE = "com.atproto.admin.updateAccountHandle";
 const handleJournal = {
   kind: "handle",
   journal: ["handle", "previousHandle", "plcOp", "plcOpCid"],
 };
 
+/** The hostname a target names. A target that is no URL is not read. */
+function hostname(target: string): string {
+  try {
+    return new URL(target).hostname;
+  } catch {
+    return unmapped();
+  }
+}
+
 /**
  * The update Entryway signed for a handle change: Entryway authorized it, and
  * it equals the account's previous custody record apart from `prev` and the
- * handle. So it named no other host and changed no key. A signed update is
- * never without its publication attempt.
+ * handle. So it named no other host and changed no key, and so on back to the
+ * genesis: following `prev` meets every record once and ends at a record whose
+ * `prev` is null. A signed update is never without its publication attempt.
  */
 function assertHandleUpdate(
   group: OperationGroup,
@@ -104,16 +114,26 @@ function assertHandleUpdate(
     event.supporting_observation_id !== null ||
     !update ||
     typeof update.prev !== "string" ||
-    !group.attempts.some((attempt) => attempt.step === "publish-handle")
+    !group.attempts.some((attempt) => attempt.step === PUBLISH_HANDLE)
   )
     unmapped();
   const previous = context.custodyByKey.get(custodyKey(event.did, update.prev));
+  if (!previous) unmapped();
   const apart = (facts: Record<string, unknown>) => {
     const { prev, alsoKnownAs, ...rest } = facts;
     return canonicalJson(rest);
   };
-  if (!previous || apart(update) !== apart(object(previous.operation)))
-    unmapped();
+  if (apart(update) !== apart(object(previous.operation))) unmapped();
+  const seen = new Set([event.cid, update.prev]);
+  let facts = object(previous.operation);
+  while (facts.prev !== null) {
+    const cid = facts.prev;
+    if (typeof cid !== "string" || seen.has(cid)) unmapped();
+    const earlier = context.custodyByKey.get(custodyKey(event.did, cid));
+    if (!earlier) unmapped();
+    seen.add(cid);
+    facts = object(earlier.operation);
+  }
 }
 
 /**
@@ -132,15 +152,21 @@ const handleChange: UnreservedDecoder = {
       operation.pending
     )
       return unmapped();
-    const calls = attempts.filter(
-      (attempt) => attempt.step !== "publish-handle",
+    // The directory is no host: its hostname is none of a stored revision's.
+    const hosts = new Set(
+      context.revisions.flatMap((revision) =>
+        [revision.public_url, revision.internal_url].map(
+          (url) => new URL(url).hostname,
+        ),
+      ),
     );
+    const calls = attempts.filter((attempt) => attempt.step !== PUBLISH_HANDLE);
     for (const attempt of attempts)
       if (
-        attempt.step === "publish-handle" &&
+        attempt.step === PUBLISH_HANDLE &&
         (attempt.state !== "acknowledged" ||
           attempt.method !== "plc.sendOperation" ||
-          revisionsAt(attempt.target, context).length)
+          hosts.has(hostname(attempt.target)))
       )
         unmapped();
     return calls.length

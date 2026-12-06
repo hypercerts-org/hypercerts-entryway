@@ -492,6 +492,37 @@ async function assertUnreservedEvidence(
 }
 
 /**
+ * The inventory is one row per account: every account with an observation has
+ * one, and it names an observation whose chain is the account's longest. An
+ * observation is recorded only when it extends the previous one, and the
+ * inventory is saved with it, so an equally long chain may be an older one.
+ */
+function assertInventories(
+  evidence: Evidence,
+  groups: Map<string, OperationGroup>,
+): void {
+  const inventoried = new Set(evidence.inventories.map((row) => row.did));
+  for (const { did } of evidence.observations)
+    if (!inventoried.has(did)) unmapped();
+  const chain = new Map<string, number>();
+  const longest = new Map<string, number>();
+  for (const { observations } of groups.values())
+    for (const { row, observation } of observations) {
+      chain.set(row.id, observation.snapshot.chain.length);
+      longest.set(
+        row.did,
+        Math.max(observation.snapshot.chain.length, longest.get(row.did) ?? 0),
+      );
+    }
+  for (const { inventories } of groups.values())
+    for (const { row, inventory } of inventories) {
+      const named =
+        inventory.observation && chain.get(inventory.observation.eventId);
+      if (!named || named < (longest.get(row.did) ?? 0)) unmapped();
+    }
+}
+
+/**
  * Prove, one authority operation at a time, that the authority holds nothing
  * the registered decoders cannot account for, and that no host reference
  * names the candidate. Everything else stays unmapped. Callers hold the
@@ -550,11 +581,7 @@ export async function assertOperationsDecoded(
     } else await assertUnreservedEvidence(group, context, registry);
     assertInventoryPairs(group);
   }
-  // The inventory is one row per account, so every account with an observation
-  // has one, whichever operation made the observation.
-  const inventoried = new Set(evidence.inventories.map((row) => row.did));
-  for (const { did } of evidence.observations)
-    if (!inventoried.has(did)) unmapped();
+  assertInventories(evidence, groups);
   // Rows of a host-free namespace are skipped, unparsed; any other is unmapped.
   for (const { namespace } of otherState)
     if (

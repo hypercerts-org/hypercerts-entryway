@@ -35,10 +35,7 @@ const accountActions: AccountAction[] = [
 ];
 
 /** The stored host revisions whose public or internal URL is the target. */
-export function revisionsAt(
-  target: string,
-  context: ProofContext,
-): HostRevision[] {
+function revisionsAt(target: string, context: ProofContext): HostRevision[] {
   let endpoint: string;
   try {
     endpoint = context.canonicalEndpoint(target);
