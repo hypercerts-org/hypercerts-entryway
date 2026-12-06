@@ -2,8 +2,10 @@
 # Operators: run only through ./tests/local.sh departure-facts-spare <run
 # directory>, with DEPARTURE_FACTS_SPARE_HEAD (the 40-hex head the supervisor
 # named) and DEPARTURE_FACTS_SPARE_ROOT_CAUSE (the slug of the root-cause
-# record) in the environment. One re-restore of the held bundle, one time
-# (decision 2026-12-06-b0-spare-head-rule). It never builds, captures, runs
+# record) in the environment. DEPARTURE_FACTS_SPARE_MODE selects the one spare:
+# restore (the default) re-restores the held bundle; capture completes a
+# capture that did not finish (decisions 2026-12-06-b0-spare-head-rule and
+# 2026-12-06-b0-capture-spare). One time either way. It never builds, runs
 # `prepare` or `sandbox create`, and never runs `down` before its teardown.
 #
 # Order: admission (read-only) -> spare.json -> stop (restore mode) or set-aside,

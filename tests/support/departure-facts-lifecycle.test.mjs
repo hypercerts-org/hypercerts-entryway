@@ -125,6 +125,7 @@ exit 0`,
   script(
     "docker",
     `printf '%s\\n' "$*" >> "$MOCK_LOG"
+[[ -z "\${FAIL_QUERY:-}" || "$*" != *"$FAIL_QUERY"* ]] || exit 1
 restored=0; [[ ! -f "$MOCK_DIR/restored" ]] || restored=1
 projects='${Object.keys(services)
       .map((s) => `cid-${s}`)
@@ -142,8 +143,10 @@ case "$*" in
    esac
    [[ "$MODE" == running-at-capture ]] || rm -f "$MOCK_DIR/running"; exit 0;;
  *'ps --all --quiet --filter label=${TOKEN_LABEL}='*)
+   if [[ "$MODE" == helper-stuck && -f "$MOCK_DIR/down" ]]; then echo stuck-helper-container; exit 0; fi
    [[ ! -f "$MOCK_DIR/during-sweep-browser" ]] || { mv "$MOCK_DIR/during-sweep-browser" "$MOCK_DIR/sweep-browser-used"; touch "$MOCK_DIR/browser-oneshot"; }
    [[ -f "$MOCK_DIR/helper-left" ]] && echo helper-left-container; exit 0;;
+ *' rm --force stuck-helper-container'*) exit 1;;
  *' rm --force helper-left-container'*) rm -f "$MOCK_DIR/helper-left"; exit 0;;
  *'ps --all --quiet'*)
    [[ -f "$MOCK_DIR/down" ]] && exit 0
@@ -3044,4 +3047,116 @@ test("CS12 docs/testing.md describes the capture mode and no longer says a faile
     "return to the owner",
   ])
     assert.ok(docs.includes(phrase), phrase);
+});
+
+// --- PR #71 CodeRabbit unit C: launcher (CR-1 to CR-4, C7) ---
+
+test("CR-1 a helper that cannot be removed at cleanup keeps the run directory and fails the run", () => {
+  const ctx = run("helper-stuck");
+  try {
+    const { result, state } = ctx;
+    assert.notEqual(result.status, 0);
+    assert.match(state.calls, /rm --force stuck-helper-container/);
+    assert.match(state.out, /preserved \S+/i);
+    assert.doesNotMatch(state.out, /disposable-checkout=absent/);
+    assert.ok(state.owners.length > 0);
+    for (const owner of state.owners)
+      assert.ok(existsSync(join(owner, "owner.json")), owner);
+  } finally {
+    finish(ctx);
+  }
+});
+
+test("CR-2 the real build slot finds the access projection the launcher wrote", () => {
+  const ctx = run("success", { env: { DEPARTURE_FACTS_SLOT_STUB: "" } });
+  try {
+    const { state } = ctx;
+    assert.doesNotMatch(state.out, /code=DEPARTURE_FACTS_ALLOCATION/);
+    assert.match(
+      state.calls,
+      /compose .* run .*incoming-access\.json:\/run\/incoming-access\.json:ro/,
+    );
+  } finally {
+    finish(ctx);
+  }
+});
+
+for (const [label, query] of [
+  ["image ls", "image ls -q"],
+  ["volume ls", "volume ls -q"],
+  ["network ls", "network ls -q"],
+]) {
+  test(`CR-3 a failed ${label} query keeps the held directory in release`, () => {
+    const held = run("success", {
+      env: {
+        DEPARTURE_FACTS_STUB_LEG_FAIL: "A",
+        DEPARTURE_FACTS_HOLD_BUNDLE: "1",
+      },
+    });
+    try {
+      const [owner] = held.state.owners;
+      assert.ok(existsSync(join(owner, "bundle/manifest.json")));
+      const failing = release(
+        { harness: { env: { ...held.harness.env, FAIL_QUERY: query } } },
+        owner,
+      );
+      assert.notEqual(failing.status, 0);
+      assert.doesNotMatch(failing.stdout, /bundle=absent/);
+      assert.ok(existsSync(join(owner, "bundle/manifest.json")));
+      const closed = release(held, owner);
+      assert.equal(closed.status, 0, closed.stderr + closed.stdout);
+      assert.equal(existsSync(owner), false);
+    } finally {
+      finish(held);
+    }
+  });
+}
+
+test("CR-4 (static) the step launches under recording traps and installs the real ones after taking the pid", () => {
+  const launcher = readFileSync(join(root, "tests/local.sh"), "utf8");
+  const start = launcher.indexOf("run_departure_step() {");
+  assert.ok(start > 0);
+  const body = launcher.slice(start, launcher.indexOf("\n    }\n", start));
+  const at = (needle) => {
+    const index = body.indexOf(needle);
+    assert.ok(index >= 0, `missing: ${needle}`);
+    return index;
+  };
+  const record = at("trap 'pending=130' INT");
+  assert.ok(at("trap 'pending=143' TERM") > 0);
+  const launch = at("setsid ");
+  const pid = at("departure_pid=$!");
+  const real = at("trap 'stop_departure; exit 130' INT");
+  const handle = at('if [[ -n "$pending" ]]');
+  assert.ok(record < launch && launch < pid && pid < real && real < handle);
+  assert.ok(handle < at('wait "$departure_pid"'));
+  assert.doesNotMatch(body.slice(0, pid), /stop_departure; exit/);
+});
+
+test("C7 the spare's operator comments name both modes and match the code", () => {
+  const shell = readFileSync(
+    join(root, "tests/support/departure-facts-spare.sh"),
+    "utf8",
+  );
+  const header = shell
+    .split("\n")
+    .slice(0, 12)
+    .map((line) => line.replace(/^# ?/, ""))
+    .join(" ");
+  assert.match(header, /DEPARTURE_FACTS_SPARE_MODE/);
+  assert.match(header, /capture/);
+  assert.doesNotMatch(header, /never builds, captures/);
+  assert.match(header, /never builds, runs\s+`prepare` or `sandbox create`/);
+  const launcher = readFileSync(join(root, "tests/local.sh"), "utf8");
+  const comment = launcher.slice(
+    launcher.indexOf("departure-facts-spare)"),
+    launcher.indexOf("exec bash", launcher.indexOf("departure-facts-spare)")),
+  );
+  assert.doesNotMatch(comment, /One re-restore of the held bundle/);
+  assert.match(comment, /capture/);
+  const module = readFileSync(
+    join(root, "tests/support/departure-facts-spare.mjs"),
+    "utf8",
+  );
+  assert.match(module.split("\n").slice(0, 8).join("\n"), /admit-capture-late/);
 });

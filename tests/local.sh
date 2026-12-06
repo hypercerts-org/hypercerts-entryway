@@ -125,16 +125,20 @@ guard_departure_owner() {
   node "$run_guard_root/tests/support/departure-facts-owner-guard.mjs" "$run_guard_root" "$DEPARTURE_FACTS_OWNER_MANIFEST" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" "$DOCKER_CONTEXT" "${1:-}" || return 75
 }
 # Helper containers of the snapshot tooling carry the run's allocation token;
-# a survivor is removed by that label alone and still fails the run.
+# a survivor is removed by that label alone and still fails the run. Returns 0
+# when none existed, 1 when every leak was removed, 2 when a helper survives
+# (or cannot be listed), in which case the run directory must be kept.
 sweep_departure_helpers() {
-  local left id status=0
-  left=$(docker --context "$DOCKER_CONTEXT" ps --all --quiet --filter "label=com.hypercerts.entryway.departure-facts-helper=$DEPARTURE_FACTS_ALLOCATION_TOKEN") || return 1
+  local left id remaining label
+  label="label=com.hypercerts.entryway.departure-facts-helper=$DEPARTURE_FACTS_ALLOCATION_TOKEN"
+  left=$(docker --context "$DOCKER_CONTEXT" ps --all --quiet --filter "$label") || return 2
+  [[ -n "$left" ]] || { echo 'departure-helpers=absent'; return 0; }
   for id in $left; do
     docker --context "$DOCKER_CONTEXT" rm --force "$id" || true
-    status=1
   done
-  (( status == 0 )) && echo 'departure-helpers=absent'
-  return "$status"
+  remaining=$(docker --context "$DOCKER_CONTEXT" ps --all --quiet --filter "$label") || return 2
+  [[ -z "$remaining" ]] || return 2
+  return 1
 }
 guard_incoming_compose() {
   node "$run_guard_root/tests/support/incoming-compose-guard.mjs" "$DOCKER_CONTEXT" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" "$run_guard_root" || return 75
@@ -345,12 +349,16 @@ case "$command" in
   _departure-facts-run)
     require_state
     guard_departure_owner state || exit 75
+    # The build and the legs mount the access projection. The spare reuses this
+    # allocation's checkout, so the file written here is the one it finds.
+    prepare_incoming_access || exit 1
     # exec: a signal sent to this step's process group reaches the runner itself,
     # which stops its legs before this step ends.
     exec bash "$root/tests/support/run-departure-facts.sh"
     ;;
   departure-facts-spare)
-    # One re-restore of the held bundle; the logic is in the script.
+    # The one harness-only spare of a held bundle, in restore or capture mode
+    # (DEPARTURE_FACTS_SPARE_MODE); the logic is in the script.
     exec bash "$root/tests/support/departure-facts-spare.sh"
     ;;
   departure-facts-release)
@@ -360,13 +368,19 @@ case "$command" in
       guard_departure_owner state || exit 75
       compose --profile '*' down --volumes --remove-orphans && assert_project_empty "$project" || { echo "Scoped cleanup failed; preserved $release_owner" >&2; exit 1; }
     fi
-    sweep_departure_helpers || { echo 'A helper container survived' >&2; exit 1; }
+    sweep_status=0
+    sweep_departure_helpers || sweep_status=$?
+    (( sweep_status != 2 )) || { echo "A helper container survived; preserved $release_owner" >&2; exit 1; }
+    (( sweep_status == 0 )) || { echo "A helper container leaked and was removed; preserved $release_owner" >&2; exit 1; }
     for tag in "$project:local" "$project-late-cutover-pds:local" "$project-browser:local" "$project-pds-moover:local" "$project-entryway-browser-client:latest" "$project-entryway-oauth-web-app:latest"; do
-      if [[ -n "$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag")" ]]; then docker --context "$DOCKER_CONTEXT" image rm "$tag"; fi
-      [[ -z "$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag")" ]] || { echo "Image tag survived cleanup: $tag" >&2; exit 1; }
+      existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { echo "Image query failed: $tag; preserved $release_owner" >&2; exit 1; }
+      if [[ -n "$existing" ]]; then docker --context "$DOCKER_CONTEXT" image rm "$tag" || { echo "Image tag could not be removed: $tag; preserved $release_owner" >&2; exit 1; }; fi
+      existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { echo "Image query failed: $tag; preserved $release_owner" >&2; exit 1; }
+      [[ -z "$existing" ]] || { echo "Image tag survived cleanup: $tag; preserved $release_owner" >&2; exit 1; }
     done
     for resource in volume network; do
-      [[ -z "$(docker --context "$DOCKER_CONTEXT" "$resource" ls -q --filter "label=com.docker.compose.project=$project")" ]] || { echo "Project $resource survived cleanup" >&2; exit 1; }
+      existing=$(docker --context "$DOCKER_CONTEXT" "$resource" ls -q --filter "label=com.docker.compose.project=$project") || { echo "Project $resource query failed; preserved $release_owner" >&2; exit 1; }
+      [[ -z "$existing" ]] || { echo "Project $resource survived cleanup; preserved $release_owner" >&2; exit 1; }
     done
     rm -rf -- "$release_owner"
     [[ ! -e "$release_owner" ]] || { echo 'Bundle survived release' >&2; exit 1; }
@@ -749,7 +763,16 @@ JS
           echo "Group exit: $result; reports: $ACCEPTANCE_REPORT_DIR"
           exit "$result"
         fi
-        if (( departure_owned )); then sweep_departure_helpers || result=1; fi
+        if (( departure_owned )); then
+          sweep_status=0
+          sweep_departure_helpers || sweep_status=$?
+          if (( sweep_status == 2 )); then
+            echo "A helper container survived; preserved $temp for project $SANDBOX_PROJECT" >&2
+            echo "Group exit: 1; reports: $ACCEPTANCE_REPORT_DIR"
+            exit 1
+          fi
+          (( sweep_status == 0 )) || result=1
+        fi
         if [[ "${ENTRYWAY_TRANSFER_HISTORY:-0}" == 1 ]] || (( incoming_owned )) || (( departure_owned )); then
           tags_absent=1
           for tag in "$SANDBOX_PROJECT:local" "$SANDBOX_PROJECT-late-cutover-pds:local" "$SANDBOX_PROJECT-browser:local" "$SANDBOX_PROJECT-pds-moover:local" "$SANDBOX_PROJECT-entryway-browser-client:latest" "$SANDBOX_PROJECT-entryway-oauth-web-app:latest"; do
@@ -792,11 +815,16 @@ JS
       wait "$departure_pid" 2>/dev/null || true
     }
     run_departure_step() {
-      local status=0
-      trap 'stop_departure; exit 130' INT
-      trap 'stop_departure; exit 143' TERM
+      local status=0 pending=''
+      # Until the pid is known the traps only record the signal, so teardown
+      # never starts while the step could still be running unregistered.
+      trap 'pending=130' INT
+      trap 'pending=143' TERM
       setsid "$run_root/tests/local.sh" _departure-facts-run &
       departure_pid=$!
+      trap 'stop_departure; exit 130' INT
+      trap 'stop_departure; exit 143' TERM
+      if [[ -n "$pending" ]]; then stop_departure; exit "$pending"; fi
       wait "$departure_pid" || status=$?
       departure_pid=''
       return "$status"

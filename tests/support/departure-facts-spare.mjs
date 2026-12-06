@@ -1,6 +1,8 @@
 // Admission and consumption of the harness-only spare (decision 2026-12-06-b0-
 // spare-head-rule §3.4-3.5, §4): `node departure-facts-spare.mjs admit` runs the
-// read-only checks that need no Docker, `record` writes spare.json exclusively.
+// read-only checks of restore mode that need no Docker, `admit-capture-late`
+// those of capture mode (decision 2026-12-06-b0-capture-spare), and `record`
+// writes spare.json exclusively.
 // The checks that need Docker are `departure-facts-snapshot.mjs admit-spare`.
 //
 // Contributors: output is fixed codes only. The one list that may be printed is
