@@ -42,7 +42,7 @@ done
 export DOCKER_CONTEXT=rootless ENTRYWAY_DOCKER_CONTEXT=rootless
 export SANDBOX_CHECKOUT="$sandbox" SANDBOX_PROJECT="$project" ACCEPTANCE_REPORT_DIR="$work/artifacts"
 unset COMPOSE_PROFILES COMPOSE_FILE COMPOSE_PROJECT_NAME BUILDX_BUILDER
-unset ENTRYWAY_LATE_CUTOVER ENTRYWAY_PROFILE_NODE_COUNT DATABASE_BACKEND DATABASE_URL DEPLOYMENT_MODE
+unset ENTRYWAY_LATE_CUTOVER ENTRYWAY_PROFILE_NODE_COUNT DATABASE_BACKEND DATABASE_URL DEPLOYMENT_MODE TEST_IMAGES
 D() { docker --context rootless "$@"; }
 [[ "$(D context inspect rootless --format '{{.Endpoints.docker.Host}}')" == "unix:///run/user/$(id -u)/docker.sock" ]] || refuse 'wrong Docker endpoint'
 security=$(D info --format '{{json .SecurityOptions}}')

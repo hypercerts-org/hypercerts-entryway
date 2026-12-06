@@ -88,6 +88,7 @@ function prepare({
   writeFileSync(
     join(archive, "tests/local.sh"),
     stub(`echo "local.sh $*" >> "$CALL_LOG"
+echo "local-env TEST_IMAGES=\${TEST_IMAGES-unset}" >> "$CALL_LOG"
 [[ "$1" != prepare ]] || mkdir -p "$SANDBOX_CHECKOUT"
 [[ "$1 $UP_FAILS" != "up 1" ]] || exit 1
 `),
@@ -213,7 +214,28 @@ test("preparation runs its phases in the planned order and records the fork imag
     run.calls.indexOf("--force-recreate entryway pds-moover") >
       run.calls.indexOf("local.sh up"),
   );
-  assert.ok(run.calls.includes(`inspect `));
+  // The launcher's own call: a line starting with the node stub's `inspect `
+  // that carries the main --inspect arguments (the docker context and buildx
+  // lines also contain the word "inspect" but never start with it).
+  assert.ok(
+    run.calls
+      .split("\n")
+      .some((l) =>
+        new RegExp(
+          `^inspect .*run-outgoing-moover\\.mjs --inspect \\S+ ${project}$`,
+        ).test(l),
+      ),
+  );
+});
+
+test("a TEST_IMAGES selector in the caller's environment never reaches local.sh", (t) => {
+  const run = prepare({ extraEnv: { TEST_IMAGES: "test" } });
+  t.after(run.cleanup);
+  assert.equal(run.status, 0, run.stderr);
+  const seen = [...run.calls.matchAll(/^local-env TEST_IMAGES=(.*)$/gm)].map(
+    ([, value]) => value,
+  );
+  assert.deepEqual(seen, ["unset", "unset"]);
 });
 
 test("preparation refuses before any phase when its preconditions fail", async (t) => {

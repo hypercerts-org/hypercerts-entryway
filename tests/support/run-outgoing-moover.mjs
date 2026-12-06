@@ -89,7 +89,12 @@ export function consumeRunnerDeparture() {
 
 function privateReview(path) {
   // Validate and read the same opened file; never follow a final symlink.
-  const descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  // O_NONBLOCK makes opening a FIFO return at once, so fstat refuses it
+  // instead of the launcher waiting for a writer; a regular file is unaffected.
+  const descriptor = openSync(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
   try {
     const stat = fstatSync(descriptor);
     assert.ok(

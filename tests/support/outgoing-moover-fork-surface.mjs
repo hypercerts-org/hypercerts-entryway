@@ -1,5 +1,3 @@
-import { forkRevision } from "./outgoing-moover-gate.mjs";
-
 // The pinned fork's request and UI surface on the managed @atproto/pds 0.6.0
 // platform, as data. The A0' recorder, legs and drivers read their rules and
 // selectors from here; none of them may hard-code a selector, a tolerated
@@ -64,8 +62,13 @@ export const originRoles = Object.freeze([
 
 export const directoryOrigin = "https://xrpc.invalid";
 
+// The fork revision this table was derived at. It is deliberately not taken
+// from the gate: a bump of the gate pin must fail the surface test until the
+// table is re-derived and this literal is updated with it.
+const derivedForkRevision = "6272819b01f64516d4eded9dbe6cfeda69bb1171";
+
 export const forkSurface = deepFreeze({
-  forkRevision,
+  forkRevision: derivedForkRevision,
   managedPds: {
     package: "@atproto/pds",
     version: "0.6.0",

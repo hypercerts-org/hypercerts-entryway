@@ -945,11 +945,16 @@ fails there and the question belongs to the Spaces work, not to the harness.
   preflight, and its one-shot launcher (`run-outgoing-moover.mjs`) is unchanged
   by it.
 
-A passing receipt set stands for a later head only if every bound file is
-byte-identical between the two heads: the launcher's `preflightFiles` (and
-`controlPreflightFiles`) in `tests/support/outgoing-moover-preflight.mjs`, the
+A passing receipt set stands for the head it ran on. It stands for a later head
+only if nothing the run builds or executes differs between the two: every bound
+file is byte-identical (the launcher's `preflightFiles` and
+`controlPreflightFiles` in `tests/support/outgoing-moover-preflight.mjs`, the
 shared modules listed beside them, and the inspector inventory in
-`tests/support/run-outgoing-moover.mjs`. Otherwise run it again on the new head.
+`tests/support/run-outgoing-moover.mjs`), and nothing changed under `src/`, in a
+package manifest or lockfile, in any Dockerfile, build script or preparation
+script the run builds with, in a stack template or compose overlay, in
+`tests/local.sh`, or in the sandbox, fork or PDS pins. Otherwise run it again on
+the new head.
 
 #### Native checks
 

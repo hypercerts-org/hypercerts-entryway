@@ -115,7 +115,10 @@ function readPrivatePreparation(sandbox) {
     `${basename(sandbox)}-preparation`,
     "fingerprint.json",
   );
-  const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  const fd = openSync(
+    path,
+    fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+  );
   try {
     const stat = fstatSync(fd);
     assert.ok(
@@ -196,7 +199,7 @@ export function preflightDispatch(
       ["now", "project", "sandboxPath", "variant"].includes(key),
     ),
   );
-  const { sandboxPath, project, now = Date.now(), variant = "main" } = input;
+  const { sandboxPath, project, now, variant = "main" } = input;
   assert.ok(Object.hasOwn(variantRuns, variant));
   const { files, config } = variantRuns[variant];
   try {
@@ -243,7 +246,8 @@ export function preflightDispatch(
   const started = Date.parse(
     snapshot.containers.find(({ role }) => role === "browser").started,
   );
-  const remaining = departureRunnerLifetimeSeconds * 1000 - (now - started);
+  const remaining =
+    departureRunnerLifetimeSeconds * 1000 - ((now ?? Date.now()) - started);
   if (
     !Number.isFinite(remaining) ||
     remaining < preflightTestTimeoutMs + preflightRunnerMarginMs

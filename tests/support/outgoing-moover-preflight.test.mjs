@@ -662,6 +662,12 @@ test("a failed stage reports only its enumerated sub-step, never payload", () =>
     line("stage=fixture-signup status=passed"),
     line("stage=public-identity-baseline status=passed"),
     line("stage=fork-oauth-signin status=failed"),
+    // Stages after the failure never ran: reported blocked, so the set of
+    // stage receipts stays complete and the launcher can relay the diagnostic.
+    line("stage=wizard-presign-staging status=blocked"),
+    line("stage=canonical-head-unchanged status=blocked"),
+    line("stage=fork-resume status=blocked"),
+    line("stage=natural-token-refresh status=blocked"),
     line("failed-step=fork-oauth-signin:await-issuer-reached"),
     line(
       "scope=diagnostic missing=fork-oauth-signin,wizard-presign-staging,canonical-head-unchanged,fork-resume,natural-token-refresh",

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { forkRevision, routes } from "./outgoing-moover-gate.mjs";
 import {
@@ -91,6 +92,13 @@ function collectBareRules(node, path, found) {
 }
 
 test("the surface is bound to the gate's fork revision", () => {
+  const source = readFileSync(
+    new URL("./outgoing-moover-fork-surface.mjs", import.meta.url),
+    "utf8",
+  );
+  // The surface keeps the revision it was derived at; it never reads the
+  // gate's value, so the comparison below is between two separate sources.
+  assert.ok(!/outgoing-moover-gate/.test(source));
   assert.equal(forkSurface.forkRevision, forkRevision);
   assert.match(forkSurface.forkRevision, /^[a-f0-9]{40}$/);
 });

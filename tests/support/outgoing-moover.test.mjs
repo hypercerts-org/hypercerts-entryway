@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -537,6 +544,30 @@ test("Corefile egress check accepts only the pinned stack's inert zone import", 
     assertNoCorefileEgress(".:53 {\n  errors\n}\n", []),
   );
 
+  // A mount above or below the zones directory can hide a zone file from the
+  // exact-destination check, so every such mount is refused.
+  const parent = mkdtempSync(join(tmpdir(), "corefile-parent-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  mkdirSync(join(parent, "zones"));
+  writeFileSync(join(parent, "zones", "records.server"), ".:53 {\n}\n");
+  for (const Destination of ["/config", "/config/", "/", "/config/zones/x"])
+    assert.throws(
+      () =>
+        assertNoCorefileEgress(stackCorefile, [
+          ...corefileOnly,
+          { Destination, RW: false, Type: "bind", Source: parent },
+        ]),
+      /no dns mount may cover or sit inside \/config\/zones/,
+      Destination,
+    );
+  // An unrelated sibling mount stays accepted.
+  assert.doesNotThrow(() =>
+    assertNoCorefileEgress(stackCorefile, [
+      ...corefileOnly,
+      { Destination: "/config/zones-other", RW: false, Type: "bind" },
+    ]),
+  );
+
   // A real zone file behind the import is resolvable configuration.
   writeFileSync(join(dir, "records.server"), ".:53 {\n}\n");
   assert.throws(
@@ -560,7 +591,17 @@ test("Corefile egress check accepts only the pinned stack's inert zone import", 
         ".:53 {\n  import /tmp/x.server\n}\n",
         corefileOnly,
       ),
-    /whole-line directive|unexpected Corefile import/,
+    /unexpected Corefile import/,
+  );
+  // An allowed target after another token is not a whole-line directive and
+  // never reaches the import-target check.
+  assert.throws(
+    () =>
+      assertNoCorefileEgress(
+        ".:53 {\n  errors import /config/zones/*.server\n}\n",
+        corefileOnly,
+      ),
+    /^AssertionError.*Corefile import must be a whole-line directive/,
   );
 
   // Egress keywords are still refused with or without the zone import.
@@ -1206,4 +1247,19 @@ test("the launcher takes the control variant only for an inspection", () => {
   );
   assert.match(launcher, /mode === "--inspect" && reviewPath === "--variant"/);
   assert.match(launcher, /control \? "control" : "main"/);
+});
+
+test("a FIFO review path refuses the one-shot launch at once instead of hanging", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "run-once-fifo-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fifo = join(dir, "review.json");
+  assert.equal(spawnSync("mkfifo", [fifo]).status, 0);
+  const launcher = join(import.meta.dirname, "run-outgoing-moover.mjs");
+  const result = spawnSync(
+    process.execPath,
+    [launcher, "--run-once", dir, "project", fifo],
+    { encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  assert.equal(result.error, undefined, "the launcher must not hang");
+  assert.equal(result.status, 1);
 });

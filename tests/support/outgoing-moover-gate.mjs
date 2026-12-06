@@ -140,8 +140,26 @@ export function assertNoCorefileEgress(corefile, dnsMounts) {
     "Corefile must not forward, proxy or rewrite",
   );
   if (!imports.length) return;
+  const zonesDirectory = "/config/zones";
+  const normalized = (destination) => destination.replace(/\/+$/, "") || "/";
+  // A mount above or below the zones directory can supply zone files without
+  // being the mount this function inspects, so it is refused outright.
+  assert.ok(
+    dnsMounts.every(({ Destination }) => {
+      const destination = normalized(Destination);
+      return (
+        destination === zonesDirectory ||
+        !(
+          zonesDirectory.startsWith(`${destination}/`) ||
+          destination === "/" ||
+          destination.startsWith(`${zonesDirectory}/`)
+        )
+      );
+    }),
+    "no dns mount may cover or sit inside /config/zones",
+  );
   const zoneMounts = dnsMounts.filter(
-    ({ Destination }) => Destination.replace(/\/+$/, "") === "/config/zones",
+    ({ Destination }) => normalized(Destination) === zonesDirectory,
   );
   assert.ok(zoneMounts.length <= 1, "multiple /config/zones mounts");
   // No mount leaves the glob unmatched: the import is inert.

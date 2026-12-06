@@ -238,7 +238,7 @@ export function parsePreflightReceiptLine(line) {
   const first = fields[1] ?? "";
   const second = fields[2] ?? "";
   // A failed stage may name the enumerated sub-step it reached. The value
-  // is a closed list of `<stage>:<step>` pairs, never free text.
+  // is a closed grammar of `<stage>:<step>` pairs, never free text.
   const failedStep = receiptField(first, "failed-step");
   if (failedStep !== null && fields.length === 2) {
     const pairs = failedStep.split(",");
@@ -451,12 +451,12 @@ export function createPreflightLedger({ variant = "main" } = {}) {
     },
     receiptLines() {
       const { scope, missing } = ledger.classification();
-      const lines = ledger
-        .receipts()
-        .map(
-          ({ stage, status }) =>
-            `outgoing-preflight stage=${stage} status=${status}`,
-        );
+      // A required stage nothing marked did not run: it is reported
+      // `blocked`, so a failed run still yields a complete receipt set.
+      const lines = required.map(
+        (stage) =>
+          `outgoing-preflight stage=${stage} status=${marks.get(stage) ?? "blocked"}`,
+      );
       // Only the enumerated stage and step tokens of a failed stage are
       // ever reported, never the failing assertion's message or payload.
       const failed = required

@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { dirname, join, posix } from "node:path";
+import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import ts from "typescript6";
 import {
@@ -65,7 +66,7 @@ after(() => {
 });
 
 const project = "hypercerts-entryway-tech690-departure-abcdefghijkl";
-const repoRoot = new URL("../..", import.meta.url).pathname;
+const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const workingTreeBytes = (path) => readFileSync(join(repoRoot, path));
 const digest = (letter) => letter.repeat(64);
 const candidateRevision = digest("c");
@@ -369,6 +370,37 @@ test("insufficient reviewed runner lifetime refuses before dispatch", (t) => {
         { sandboxPath: tempSandbox(t), project, now },
         {
           inspect: inspect.inspect,
+          readPreparation: () => inspect.snapshot,
+          revisionFileBytes: () => Buffer.from("bytes"),
+          containerFileDigest: () => sha256(Buffer.from("bytes")),
+          dispatch,
+        },
+      ),
+    (error) => error.reason === "lifetime",
+  );
+  assert.equal(calls.length, 0);
+});
+
+test("the lifetime bound reads the clock after inspection, not at entry", (t) => {
+  const inspect = inspectSeam();
+  const { calls, dispatch } = dispatchSeam();
+  const started = Date.parse(
+    inspect.snapshot.containers.find(({ role }) => role === "browser").started,
+  );
+  // Entry sees a fresh runner; the inspection itself runs past the bound.
+  const clock = t.mock.method(Date, "now", () => started);
+  assert.throws(
+    () =>
+      preflightDispatch(
+        { sandboxPath: tempSandbox(t), project },
+        {
+          inspect: (...args) => {
+            const inspected = inspect.inspect(...args);
+            clock.mock.mockImplementation(
+              () => started + departureRunnerLifetimeSeconds * 1000,
+            );
+            return inspected;
+          },
           readPreparation: () => inspect.snapshot,
           revisionFileBytes: () => Buffer.from("bytes"),
           containerFileDigest: () => sha256(Buffer.from("bytes")),
@@ -1334,7 +1366,7 @@ test("the control spec's wrong origin is the gate's, and no production origin is
   ].map((match) => match[1]);
   const hosts = [
     ...new Set(origins.map((origin) => new URL(origin).host)),
-  ].sort();
+  ].sort((a, b) => Number(a > b) - Number(a < b));
   assert.deepEqual(hosts, [
     "bsky.social",
     "cloudflare-dns.com",
