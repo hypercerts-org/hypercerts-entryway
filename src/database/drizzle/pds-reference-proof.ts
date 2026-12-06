@@ -1,3 +1,4 @@
+import { and, notInArray, sql, type SQL } from "drizzle-orm";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import { validateCustodyObservation } from "../../plc/custody-observation.js";
 import { validateCustodyInventory } from "../../plc/custody.js";
@@ -168,7 +169,9 @@ async function readEvidence(db: DatabaseExecutor): Promise<Evidence> {
   const custody = await db.read("custody_operations");
   const observations = await db.read("custody_observations");
   const inventories = await db.read("migration_custody_inventory");
-  const states = await db.read("key_value_state");
+  const states = await db.read("key_value_state", {
+    where: outsideHostFreeState(db),
+  });
   const accounts = await db.read("accounts");
   const revisions = await db.read("pds_host_revisions");
   const associations = await db.read("pds_host_enrollment_events");
@@ -229,12 +232,146 @@ type Partition = {
   stray: boolean;
 };
 
+/** The group of an operation id, made the first time the id is named. */
+type GroupFor = (id: string) => OperationGroup;
+
+/** Reservations, and the operations they belong to. */
+function placeReservations(evidence: Evidence, groupFor: GroupFor): void {
+  for (const reservation of evidence.reservations) {
+    const group = groupFor(reservation.operation_id);
+    if (group.reservation) unmapped();
+    group.reservation = reservation;
+  }
+  for (const operation of evidence.operations)
+    groupFor(operation.id).operation = operation;
+}
+
+function placeAttempts(evidence: Evidence, groupFor: GroupFor): void {
+  for (const attempt of evidence.attempts)
+    groupFor(attempt.operation_id).attempts.push(attempt);
+}
+
+/**
+ * Custody history events, and the custody records their signed events cite.
+ * A record that no signed event cites belongs to no operation.
+ */
+function placeCustody(
+  evidence: Evidence,
+  indexes: Indexes,
+  groupFor: GroupFor,
+): boolean {
+  const claimed = new Set<StoredRow<"custody_operations">>();
+  let stray = false;
+  for (const event of evidence.history) {
+    if (event.operation_id === null) {
+      stray = true;
+      continue;
+    }
+    const group = groupFor(event.operation_id);
+    group.history.push(event);
+    const record =
+      event.kind === "signed"
+        ? indexes.custodyByKey.get(custodyKey(event.did, event.cid))
+        : undefined;
+    if (record) {
+      claimed.add(record);
+      if (!group.custody.includes(record)) group.custody.push(record);
+    }
+  }
+  if (evidence.custody.some((row) => !claimed.has(row))) stray = true;
+  return stray;
+}
+
+/**
+ * Observations, each in the group of the operation its value names. Returns
+ * the operation of every observation it placed, which its inventory names.
+ */
+function placeObservations(
+  evidence: Evidence,
+  groupFor: GroupFor,
+): { observationOwner: Map<string, string>; stray: boolean } {
+  const observationOwner = new Map<string, string>();
+  let stray = false;
+  for (const row of evidence.observations) {
+    let observation: CustodyObservation;
+    try {
+      observation = validateCustodyObservation(object(row.value));
+    } catch {
+      stray = true;
+      continue;
+    }
+    if (!observation.operationId) {
+      stray = true;
+      continue;
+    }
+    observationOwner.set(row.id, observation.operationId);
+    groupFor(observation.operationId).observations.push({ row, observation });
+  }
+  return { observationOwner, stray };
+}
+
+/**
+ * Inventories, each in the group of the observation it names. One that names
+ * no observation placed before it belongs to no operation.
+ */
+function placeInventories(
+  evidence: Evidence,
+  observationOwner: ReadonlyMap<string, string>,
+  groupFor: GroupFor,
+): boolean {
+  let stray = false;
+  for (const row of evidence.inventories) {
+    let inventory: CustodyInventory;
+    try {
+      inventory = validateCustodyInventory(object(row.value));
+    } catch {
+      stray = true;
+      continue;
+    }
+    const owner = inventory.observation
+      ? observationOwner.get(inventory.observation.eventId)
+      : undefined;
+    if (owner === undefined) stray = true;
+    else groupFor(owner).inventories.push({ row, inventory });
+  }
+  return stray;
+}
+
+/**
+ * State rows. A row of an operation namespace goes to the operation its value
+ * names; every other is returned, for the check after the partition.
+ */
+function placeState(
+  evidence: Evidence,
+  groupFor: GroupFor,
+): { otherState: StateRow[]; stray: boolean } {
+  const otherState: StateRow[] = [];
+  let stray = false;
+  for (const row of evidence.states) {
+    if (!Object.hasOwn(operationState, row.namespace)) {
+      otherState.push(row);
+      continue;
+    }
+    const { operationKey, bucket } =
+      operationState[row.namespace as keyof typeof operationState];
+    const value = parsedObject(row.value);
+    const operationId = value?.[operationKey];
+    if (!value || typeof operationId !== "string") stray = true;
+    else groupFor(operationId)[bucket].push({ row, value });
+  }
+  return { otherState, stray };
+}
+
 /**
  * Group the evidence by authority operation id. Never refuses what it cannot
  * place: a row that belongs to no operation is reported in `stray`, and the
  * caller refuses it only after every reservation was checked, as before.
  * A second reservation for one operation is the one refusal made here; it was
  * the first check of the authority-wide proof.
+ *
+ * One step per source of rows. The steps run in a fixed order, and a group is
+ * made the first time its operation is named, so that order is also the order
+ * in which the groups are checked after this.
  */
 function partitionEvidence(evidence: Evidence, indexes: Indexes): Partition {
   const groups = new Map<string, OperationGroup>();
@@ -258,78 +395,18 @@ function partitionEvidence(evidence: Evidence, indexes: Indexes): Partition {
     }
     return group;
   };
-  let stray = false;
-  for (const reservation of evidence.reservations) {
-    const group = groupFor(reservation.operation_id);
-    if (group.reservation) unmapped();
-    group.reservation = reservation;
-  }
-  for (const operation of evidence.operations)
-    groupFor(operation.id).operation = operation;
-  for (const attempt of evidence.attempts)
-    groupFor(attempt.operation_id).attempts.push(attempt);
-  const claimed = new Set<StoredRow<"custody_operations">>();
-  for (const event of evidence.history) {
-    if (event.operation_id === null) {
-      stray = true;
-      continue;
-    }
-    const group = groupFor(event.operation_id);
-    group.history.push(event);
-    const record =
-      event.kind === "signed"
-        ? indexes.custodyByKey.get(custodyKey(event.did, event.cid))
-        : undefined;
-    if (record) {
-      claimed.add(record);
-      if (!group.custody.includes(record)) group.custody.push(record);
-    }
-  }
-  if (evidence.custody.some((row) => !claimed.has(row))) stray = true;
-  const observationOwner = new Map<string, string>();
-  for (const row of evidence.observations) {
-    let observation: CustodyObservation;
-    try {
-      observation = validateCustodyObservation(object(row.value));
-    } catch {
-      stray = true;
-      continue;
-    }
-    if (!observation.operationId) {
-      stray = true;
-      continue;
-    }
-    observationOwner.set(row.id, observation.operationId);
-    groupFor(observation.operationId).observations.push({ row, observation });
-  }
-  for (const row of evidence.inventories) {
-    let inventory: CustodyInventory;
-    try {
-      inventory = validateCustodyInventory(object(row.value));
-    } catch {
-      stray = true;
-      continue;
-    }
-    const owner = inventory.observation
-      ? observationOwner.get(inventory.observation.eventId)
-      : undefined;
-    if (owner === undefined) stray = true;
-    else groupFor(owner).inventories.push({ row, inventory });
-  }
-  const otherState: StateRow[] = [];
-  for (const row of evidence.states) {
-    if (!Object.hasOwn(operationState, row.namespace)) {
-      otherState.push(row);
-      continue;
-    }
-    const { operationKey, bucket } =
-      operationState[row.namespace as keyof typeof operationState];
-    const value = parsedObject(row.value);
-    const operationId = value?.[operationKey];
-    if (!value || typeof operationId !== "string") stray = true;
-    else groupFor(operationId)[bucket].push({ row, value });
-  }
-  return { groups, otherState, stray };
+  placeReservations(evidence, groupFor);
+  placeAttempts(evidence, groupFor);
+  let stray = placeCustody(evidence, indexes, groupFor);
+  const observations = placeObservations(evidence, groupFor);
+  const inventoryStray = placeInventories(
+    evidence,
+    observations.observationOwner,
+    groupFor,
+  );
+  const state = placeState(evidence, groupFor);
+  stray = stray || observations.stray || inventoryStray || state.stray;
+  return { groups, otherState: state.otherState, stray };
 }
 
 function referencesCandidate(
@@ -376,10 +453,10 @@ function assertInventoryPairs(group: OperationGroup): void {
  * State namespaces whose rows cannot, on their own, place an account on a host,
  * keep an operation open on a host, or stand as custody evidence for a host.
  * Where a row copies a host value, every reader compares it with the account's
- * current placement or the registry before acting. Rows of these namespaces are
- * neither parsed nor shape-checked by the reference proof. Any namespace that
- * is not here, and is not one of the operation namespaces in `operationState`,
- * is unmapped.
+ * current placement or the registry before acting. The reference proof does
+ * not read rows of these namespaces, and never parses or shape-checks them.
+ * Any namespace that is not here, and is not one of the operation namespaces
+ * in `operationState`, is unmapped.
  */
 export const hostFreeState = {
   exact: {
@@ -410,6 +487,8 @@ export const hostFreeState = {
     "security:versions": "Security version of an account; a bare number.",
     "account:reconfirm":
       "Browser session that confirmed itself by email code: user and time.",
+    "migration:snapshots":
+      "The bytes and the size of the copy a managed move kept of a repository or a blob; no host value. The move's journal in `migration:history` is what names hosts.",
   },
   prefixes: {
     "oauth:":
@@ -420,6 +499,24 @@ export const hostFreeState = {
 } as const satisfies {
   exact: Record<string, string>;
   prefixes: Record<string, string>;
+};
+
+/**
+ * The `key_value_state` rows the proof reads: every namespace but the host-free
+ * ones. A managed move stores each repository and blob it copies as a row, so
+ * reading every row made associating or retiring a host load every copy ever
+ * kept, for nothing. The comparisons are exact and case-sensitive in both
+ * dialects, as the check after the read is; `LIKE` is not, since SQLite ignores
+ * ASCII case.
+ */
+const outsideHostFreeState = (db: DatabaseExecutor): SQL | undefined => {
+  const { namespace } = db.tables.key_value_state;
+  return and(
+    notInArray(namespace, Object.keys(hostFreeState.exact)),
+    ...Object.keys(hostFreeState.prefixes).map(
+      (prefix) => sql`substr(${namespace}, 1, ${prefix.length}) <> ${prefix}`,
+    ),
+  );
 };
 
 const reserved = (group: OperationGroup): group is ReservedGroup =>

@@ -2096,11 +2096,7 @@ test("state outside the host-free list stays unmapped", async (t) => {
   await verdict("a signup intent", () =>
     db.set("registration:intents", "someone@example.test", { pdsId: "one" }),
   );
-  for (const namespace of [
-    "migration:history",
-    "migration:operations",
-    "migration:snapshots",
-  ])
+  for (const namespace of ["migration:history", "migration:operations"])
     await verdict(`a row of ${namespace}`, () =>
       db.set(namespace, "entry", { phase: "complete" }),
     );
@@ -2131,6 +2127,87 @@ test("state outside the host-free list stays unmapped", async (t) => {
     await verdict(`a ${namespace} row that names no operation`, () =>
       db.set(namespace, "entry", { id: "entry" }),
     );
+});
+
+/** How many times each name occurs. */
+const counted = (names) => {
+  const counts = new Map();
+  for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return counts;
+};
+
+test("a stored copy of a managed move no longer blocks an unrelated host", async (t) => {
+  const { db, guard } = await world(t);
+  // The rows a managed move leaves: the repository it copied and one blob.
+  const move = "0199a1c0-6f3e-7c2a-9d4e-1f2b5a6c7d8e";
+  await db.set("migration:snapshots", `${move}/repo`, {
+    base64: "cmVwb3NpdG9yeQ==",
+    size: 10,
+  });
+  await db.set(
+    "migration:snapshots",
+    `${move}/blob/bafkreigh2akiscaildcqabsygxw2cxtjt6apqzeekgsvpfscrsdfbgchd`,
+    { base64: "YmxvYg==", size: 4, type: "image/png" },
+  );
+  assert.equal((await db.list("migration:snapshots")).length, 2);
+  await guard("three");
+  // The signups are read as before: their own hosts are still referenced.
+  await assert.rejects(guard("one"), EXISTS);
+  await assert.rejects(guard("two"), EXISTS);
+});
+
+test("the proof reads no row of a host-free namespace", async (t) => {
+  const { db, guard } = await world(t);
+  const hostFree = new Set([
+    ...Object.keys(hostFreeState.exact),
+    ...Object.keys(hostFreeState.prefixes).map((prefix) => `${prefix}sample`),
+  ]);
+  // A row in each, as a deployment that served and moved accounts has them.
+  // The copy a managed move keeps of a repository is the large one.
+  for (const namespace of hostFree)
+    await db.set(namespace, "arbitrary", { opaque: true });
+  await db.set("migration:snapshots", "move/repo", {
+    base64: "AAAA".repeat(2 * 1024 * 1024),
+    size: 6 * 1024 * 1024,
+  });
+  const read = db.read.bind(db);
+  const namespaces = [];
+  t.mock.method(db, "read", async (table, options) => {
+    const rows = await read(table, options);
+    if (table === "key_value_state")
+      namespaces.push(...rows.map(({ namespace }) => namespace));
+    return rows;
+  });
+  await guard("three");
+  // No returned row is of a host-free namespace.
+  assert.deepEqual(
+    namespaces.filter((namespace) => hostFree.has(namespace)),
+    [],
+  );
+  // And nothing else was left out: every other stored row was read.
+  const stored = (await read("key_value_state"))
+    .map(({ namespace }) => namespace)
+    .filter((namespace) => !hostFree.has(namespace));
+  assert.ok(stored.length > 0);
+  assert.deepEqual(counted(namespaces), counted(stored));
+});
+
+test("a namespace near a host-free one, in letter case or in a prefix's length, is unmapped", async (t) => {
+  const { db, rolledBack } = await world(t);
+  const verdict = (name, namespace) =>
+    t.test(`${namespace}, ${name}`, () =>
+      rolledBack(() => db.set(namespace, "entry", {}), UNMAPPED),
+    );
+  for (const namespace of [
+    "Browser",
+    "SECURITY:versions",
+    "Migration:snapshots",
+  ])
+    await verdict("an exact name in another letter case", namespace);
+  for (const namespace of ["Oauth:tokens", "LEGACY:sessions"])
+    await verdict("a prefix in another letter case", namespace);
+  for (const namespace of ["oaut:tokens", "legac:sessions", "oa:requests"])
+    await verdict("only the first letters of a prefix", namespace);
 });
 
 test("a legacy session family that names the candidate's service DID is not a reference", async (t) => {
