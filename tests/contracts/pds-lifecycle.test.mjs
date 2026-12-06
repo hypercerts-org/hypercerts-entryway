@@ -15,6 +15,7 @@ import { createPdsEnrollment } from "../../dist/src/database/drizzle/pds-registr
 import { createPdsOutboundCheckStore } from "../../dist/src/database/drizzle/pds-registry-checks.js";
 import { createPdsHealthStore } from "../../dist/src/database/drizzle/pds-health.js";
 import { createPdsLifecycle } from "../../dist/src/database/drizzle/pds-lifecycle.js";
+import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.js";
 import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
 import {
   testDatabaseConfiguration,
@@ -22,6 +23,7 @@ import {
   removeFailureTrigger,
   hasFailure,
 } from "../support/database-fixture.mjs";
+import { seedRegistry } from "../support/registry-fixture.mjs";
 async function fixture(t, policyFor = () => "policy") {
   const directory = mkdtempSync(join(tmpdir(), "entryway-lifecycle-"));
   const configuration = await testDatabaseConfiguration(
@@ -2695,5 +2697,79 @@ test("host proof ignores only browser sign-in OTP delivery", async (t) => {
   await assert.rejects(
     db.transact(() => assertNoPdsHostReferences(db, "candidate")),
     /PdsEnrollmentReferencesUnmapped/,
+  );
+});
+
+test("enable is refused while a drain run is active, and after a cancel brings placement back while a started move is still finishing", async (t) => {
+  const { db } = await fixture(t);
+  const seeded = await seedRegistry(db, [
+    {
+      id: "source",
+      did: "did:web:source.example",
+      url: "https://source.example",
+    },
+    {
+      id: "target",
+      did: "did:web:target.example",
+      url: "https://target.example",
+    },
+  ]);
+  const { lifecycle, registry } = seeded;
+  const drains = createPdsDrainStore(db, lifecycle);
+  const run = await drains.start("source", {
+    revision: 1,
+    expectedLifecycleVersion: 1,
+    targetHostId: "target",
+    commandKey: "drain-source",
+  });
+  // The run's one move has started, and outlasts the run.
+  const now = await db.databaseTime();
+  await db.insert("pds_host_drain_items", {
+    drain_id: run.id,
+    did: "did:web:alice.example",
+    state: "admitted",
+    transfer_id: "transfer-1",
+    last_error_code: null,
+    created_at: now,
+    updated_at: now,
+  });
+  // A move exists under its id once the move journal holds a row for it.
+  await db.insert("key_value_state", {
+    namespace: "migration:history",
+    key: "transfer-1",
+    value: "opaque",
+  });
+  // The start moved the host from enabled to draining.
+  assert.equal((await registry.readHost("source")).lifecycleVersion, 2);
+  const enable = (commandKey) =>
+    lifecycle.transition("source", "enable", 1, 2, commandKey);
+  const candidates = async () =>
+    (await lifecycle.candidates()).map((host) => host.hostId);
+  await assert.rejects(enable("enable-during-run"), {
+    message: "PdsDrainConflict",
+  });
+  assert.equal((await registry.readHost("source")).lifecycle, "draining");
+  assert.deepEqual(await candidates(), ["target"]);
+  assert.equal(
+    (await drains.cancel("source", run.id, run.version)).finishing,
+    1,
+  );
+  // The move is still finishing: that alone does not hold placement back.
+  const enabled = await enable("enable-after-cancel");
+  assert.equal(enabled.lifecycle, "enabled");
+  assert.equal(enabled.lifecycleVersion, 3);
+  assert.deepEqual(await candidates(), ["source", "target"]);
+  assert.deepEqual((await drains.read("source")).counts, {
+    pending: 0,
+    admitted: 1,
+    complete: 0,
+    cancelled: 0,
+    abandoned: 0,
+  });
+  // The refused command left no event behind.
+  assert.ok(
+    !(await db.read("pds_host_lifecycle_events")).some(
+      (event) => event.command_key === "enable-during-run",
+    ),
   );
 });

@@ -37,6 +37,7 @@ const requestFileCommands = new Set([
   "activate",
   "lifecycle",
   "drain-start",
+  "drain-cancel",
 ]);
 const postCommands = new Set([
   "stage",
@@ -44,6 +45,7 @@ const postCommands = new Set([
   "activate",
   "lifecycle",
   "drain-start",
+  "drain-cancel",
   "check",
   "policy",
   "attest",
@@ -116,12 +118,13 @@ function drainRun(result) {
   };
 }
 /** What `drain-status` prints: no run, or the run with the items that carry
- * an error code and the answers that decide whether a move can start now. */
+ * an error code, the moves a cancel left to finish, and the answers that
+ * decide whether a move can start now. */
 function drainStatus(result, host) {
   const { drain, gate } = result ?? {};
   if (drain === null) return { drain: null };
   const run = drainRun(drain);
-  const { errors } = drain;
+  const { errors, finishing } = drain;
   const isListedError = (item) =>
     typeof item?.did === "string" && typeof item?.errorCode === "string";
   const isGate = (value) =>
@@ -131,12 +134,14 @@ function drainStatus(result, host) {
   if (
     run.hostId !== host ||
     !Array.isArray(errors) ||
+    !Number.isSafeInteger(finishing) ||
     !errors.every(isListedError) ||
     !isGate(gate)
   )
     throw new Error("UnexpectedDrainStatusResult");
   return {
     ...run,
+    finishing,
     errors: errors.map(({ did, errorCode }) => ({ did, errorCode })),
     gate:
       gate === null
@@ -173,6 +178,7 @@ const hostSuffixes = {
   lifecycle: "/lifecycle",
   "drain-start": "/drain",
   "drain-status": "/drain",
+  "drain-cancel": "/drain/cancel",
   "revoke-callback": "/callback/revoke",
   check: "/check",
   policy: "/policy",
@@ -205,6 +211,7 @@ function argumentsFor(argv) {
       "lifecycle",
       "drain-start",
       "drain-status",
+      "drain-cancel",
       "status",
       "list",
       "check",
@@ -253,6 +260,7 @@ function argumentsFor(argv) {
     "lifecycle",
     "drain-start",
     "drain-status",
+    "drain-cancel",
     "promote",
     "withdraw",
   ].includes(command);
@@ -361,10 +369,14 @@ try {
           activeRevision: result.activeRevision,
         }),
       );
-    } else if (command === "drain-start") {
+    } else if (command === "drain-start" || command === "drain-cancel") {
       const run = drainRun(result);
       if (run.hostId !== options["--host"])
-        throw new Error("UnexpectedDrainStartResult");
+        throw new Error(
+          command === "drain-start"
+            ? "UnexpectedDrainStartResult"
+            : "UnexpectedDrainCancelResult",
+        );
       printLine(JSON.stringify(run));
     } else if (command === "drain-status") {
       printLine(JSON.stringify(drainStatus(result, options["--host"])));

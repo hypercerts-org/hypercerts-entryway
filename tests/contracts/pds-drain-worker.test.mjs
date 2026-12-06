@@ -144,8 +144,11 @@ async function fixture(t) {
  * sets what a call leaves behind: the phase of its move, and an error to
  * throw. A call writes its move to its journal once it is admitted; until
  * then no move exists under the id. `hold` keeps one account's calls at that
- * `arrived` reports the next call. */
-function moves() {
+ * `arrived` reports the next call. With `authorize`, a call asks it at that
+ * point, as the real move asks the drain store inside its admission, and a
+ * refusal leaves no move. With `db`, the journal is also the database's, as
+ * the real move's is, so the store's cancel can tell which moves exist. */
+function moves({ db, authorize } = {}) {
   const phases = new Map();
   const calls = [];
   const arrivals = [];
@@ -178,10 +181,17 @@ function moves() {
       calls.push(input);
       for (const resolve of arrivals.splice(0)) resolve(input);
       await holds.get(input.did);
+      await authorize?.(input);
       phases.set(input.transferId, {
         did: input.did,
         phase: "source-frozen",
         lastError: null,
+      });
+      // Only that a row exists matters, not what it holds.
+      await db?.insert("key_value_state", {
+        namespace: "migration:history",
+        key: input.transferId,
+        value: "the drain store does not read the journal",
       });
       const outcome = await behaviour(input);
       if (outcome.phase)
@@ -189,7 +199,13 @@ function moves() {
           phase: outcome.phase,
           lastError: outcome.lastError ?? null,
         });
-      else phases.delete(input.transferId);
+      else {
+        phases.delete(input.transferId);
+        await db?.remove(
+          "key_value_state",
+          eq(db.tables.key_value_state.key, input.transferId),
+        );
+      }
       if (outcome.error) throw outcome.error;
       return {
         did: input.did,
@@ -897,5 +913,195 @@ test("a store write that was refused because the row changed first is dropped: t
     (await f.report()).state,
     "active",
     "the store refused to complete the run; a later pass asks again",
+  );
+});
+
+test("a cancelled run is only settled: nothing is started, added or ended, and each unfinished move ends its item complete or cancelled", async (t) => {
+  const f = await fixture(t);
+  const [alice, bob, carol] = await placeThree(f);
+  const dave = await f.place("source", "dave");
+  const run = await f.drains.start("source", start());
+  const m = moves({ db: f.db });
+  // After the first account moved, every move stops unfinished.
+  const unfinished = {
+    phase: "source-frozen",
+    lastError: "OperationRecoveryRequired",
+    error: new HttpError(409, "OperationRecoveryRequired", "Paused"),
+  };
+  m.behave(async (input) =>
+    input.did === alice ? { phase: "complete" } : unfinished,
+  );
+  const { drainHosts, gate } = worker(f, m);
+  for (let pass = 0; pass < 3; pass++) await drainHosts();
+  assert.deepEqual(moved(m), [alice, bob, carol]);
+  const [bobId, carolId] = [await f.item(bob), await f.item(carol)].map(
+    (item) => item.transfer_id,
+  );
+  // The operator cancels. The two unfinished moves are left to finish.
+  const cancelled = await f.drains.cancel("source", run.id, run.version);
+  assert.deepEqual(cancelled.counts, { ...tally(0, 2, 1), cancelled: 1 });
+  assert.equal(cancelled.finishing, 2);
+  const called = m.calls.length;
+  const asked = gate.asked.length;
+  // An account that lands now gets no item: the run is not added to.
+  const late = await f.land("source", "frank", 1_000_001);
+  await drainHosts();
+  await drainHosts();
+  assert.equal(m.calls.length, called, "no move is called");
+  assert.equal(gate.asked.length, asked, "no gate is asked");
+  assert.equal(await f.item(late), undefined);
+  assert.deepEqual(await f.stored(bob), [
+    "admitted",
+    bobId,
+    "OperationRecoveryRequired",
+  ]);
+  assert.deepEqual(await f.report(), {
+    ...cancelled,
+    errors: [
+      { did: bob, errorCode: "OperationRecoveryRequired" },
+      { did: carol, errorCode: "OperationRecoveryRequired" },
+    ],
+  });
+  // One move completes; the other is refused.
+  Object.assign(m.phases.get(bobId), { phase: "complete", lastError: null });
+  Object.assign(m.phases.get(carolId), { phase: "refused", lastError: null });
+  await drainHosts();
+  assert.deepEqual(await f.stored(bob), ["complete", bobId, null]);
+  assert.deepEqual(await f.stored(carol), [
+    "cancelled",
+    carolId,
+    "PdsLifecycleIneligible",
+  ]);
+  // With nothing left open, the run is still the cancelled one.
+  const after = await f.report();
+  assert.equal(after.state, "cancelled");
+  assert.equal(after.version, cancelled.version);
+  assert.equal(after.finishing, 0);
+  assert.deepEqual(after.counts, { ...tally(0, 0, 2), cancelled: 2 });
+  assert.deepEqual(await f.stored(alice), [
+    "complete",
+    m.calls[0].transferId,
+    null,
+  ]);
+  assert.deepEqual(await f.stored(dave), ["cancelled", null, null]);
+  assert.deepEqual(moved(m), [alice, bob, carol]);
+});
+
+test(
+  "a cancel that lands between an item's admission and its move's first write leaves the move refused and the item cancelled",
+  // A held move that is never released must fail the test, not hang the
+  // suite, on PostgreSQL as on SQLite.
+  { timeout: 120_000 },
+  async (t) => {
+    const f = await fixture(t);
+    const [alice, bob] = [
+      await f.place("source", "alice"),
+      await f.place("source", "bob"),
+    ];
+    const run = await f.drains.start("source", start());
+    const asked = [];
+    const m = moves({
+      authorize: (input) => {
+        asked.push(input);
+        return f.drains.assertAdmitted(
+          input.drainId,
+          input.did,
+          input.transferId,
+        );
+      },
+    });
+    const admit = m.hold(alice);
+    t.after(admit);
+    const { drainHosts, gate } = worker(f, m);
+    // A pass that a failed assertion leaves pending must not reject unobserved.
+    const unobserved = (pass) => void pass.catch(() => {});
+    const held = m.arrived();
+    const pass = drainHosts();
+    unobserved(pass);
+    await held;
+    const id = (await f.item(alice)).transfer_id;
+    assert.deepEqual(await f.stored(alice), ["admitted", id, null]);
+    // The operator cancels now. Nothing of the move exists yet, so its item
+    // is cancelled with the rest.
+    const cancelled = await f.drains.cancel("source", run.id, run.version);
+    assert.deepEqual(cancelled.counts, { ...tally(0, 0, 0), cancelled: 2 });
+    assert.equal(cancelled.finishing, 0);
+    admit();
+    await pass;
+    // The move asked as it was about to write, and was refused.
+    assert.deepEqual(asked, [
+      {
+        did: alice,
+        sourcePdsId: "source",
+        targetPdsId: "target",
+        transferId: id,
+        drainId: run.id,
+      },
+    ]);
+    assert.deepEqual(moved(m), [alice], "nothing else is started");
+    assert.equal(await m.transferStatus(id), null, "no move was left");
+    assert.deepEqual(await f.stored(alice), ["cancelled", id, null]);
+    assert.deepEqual(await f.stored(bob), ["cancelled", null, null]);
+    assert.deepEqual(await f.report(), { ...cancelled, errors: [] });
+    assert.deepEqual(gate.asked, ["source:source", "destination:target"]);
+  },
+);
+
+test("the host's run is its active run, whatever the clock says of an earlier one: it is read, worked by a pass and cancelled", async (t) => {
+  const f = await fixture(t);
+  const alice = await f.place("source", "alice");
+  const first = await f.drains.start("source", start());
+  await f.drains.cancel("source", first.id, first.version);
+  const second = await f.drains.start(
+    "source",
+    // The host is draining since the first start moved its lifecycle version on.
+    { ...start(), expectedLifecycleVersion: 2, commandKey: "drain-2" },
+  );
+  const stampEarlier = (values) =>
+    f.db.update(
+      "pds_host_drains",
+      values,
+      eq(f.db.tables.pds_host_drains.id, first.id),
+    );
+  // Both runs made in one millisecond.
+  await stampEarlier({ created_at: second.createdAt });
+  let run = await f.drains.read("source");
+  assert.equal(run.id, second.id);
+  assert.equal(run.state, "active");
+  // And also when the clock calls the earlier run the later one.
+  await stampEarlier({ created_at: second.createdAt + 1 });
+  run = await f.drains.read("source");
+  assert.equal(run.id, second.id);
+  // A pass works that run: alice's move starts under its id and is left
+  // unfinished.
+  const m = moves({ db: f.db });
+  m.behave(async () => ({
+    phase: "source-frozen",
+    lastError: "OperationRecoveryRequired",
+    error: new HttpError(409, "OperationRecoveryRequired", "Paused"),
+  }));
+  await worker(f, m).drainHosts();
+  assert.deepEqual(moved(m), [alice]);
+  assert.equal(m.calls[0].drainId, second.id);
+  assert.deepEqual(
+    (await f.db.read("pds_host_drain_items"))
+      .filter((item) => item.drain_id === second.id)
+      .map(({ state, transfer_id, last_error_code }) => [
+        state,
+        transfer_id,
+        last_error_code,
+      ]),
+    [["admitted", m.calls[0].transferId, "OperationRecoveryRequired"]],
+  );
+  // The operator's cancel ends that run. The earlier one stays as it was.
+  const cancelled = await f.drains.cancel("source", second.id, second.version);
+  assert.equal(cancelled.id, second.id);
+  assert.equal(cancelled.state, "cancelled");
+  assert.equal(cancelled.version, second.version + 1);
+  assert.equal(cancelled.finishing, 1);
+  assert.equal(
+    (await f.db.read("pds_host_drains")).find((run) => run.id === first.id)
+      .version,
+    first.version + 1,
   );
 });

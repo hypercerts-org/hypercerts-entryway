@@ -76,6 +76,8 @@ export function createPdsDrainStore(
       updatedAt: run.updated_at,
       endedAt: run.ended_at,
       counts,
+      // Moves a cancel left to finish: only a cancelled run has them.
+      finishing: run.state === "cancelled" ? counts.admitted : 0,
     };
   }
   async function readRun(drainId: string) {
@@ -88,6 +90,29 @@ export function createPdsDrainStore(
     const run = await readRun(drainId);
     if (run?.state !== "active") throw new Error("PdsDrainConflict");
     return run;
+  }
+  /** The host's current run: what every question about "the host's run" asks,
+   * as the status read and the worker do. It is the host's active run if it
+   * has one, whatever the clock says of an earlier run; otherwise the run
+   * created last, and of two made in one millisecond the one that ended
+   * last. */
+  async function currentRun(hostId: string) {
+    const ofHost = eq(drains.host_id, hostId);
+    const [running] = await db.read("pds_host_drains", {
+      where: and(ofHost, eq(drains.state, "active")),
+      limit: 1,
+    });
+    if (running) return running;
+    const [last] = await db.read("pds_host_drains", {
+      where: ofHost,
+      orderBy: [
+        desc(drains.created_at),
+        desc(drains.ended_at),
+        desc(drains.id),
+      ],
+      limit: 1,
+    });
+    return last;
   }
   /** Pending item for every live account on the host that has none. The count
    * is exact: callers run inside a serialized top-level transaction, so no
@@ -126,6 +151,57 @@ export function createPdsDrainStore(
       added++;
     }
     return added;
+  }
+
+  /** Cancels every item of a run whose move has not started: each `pending`
+   * item, and each `admitted` item that has no move under its id. An admitted
+   * item whose move has started is left to finish. A move exists under an id
+   * once the move journal holds a row for it, as `releaseDeparted` reads it;
+   * only the row is read. An item without an id has no move to look up. */
+  async function closeUnstarted(run: StoredRow<"pds_host_drains">) {
+    const closed = {
+      state: "cancelled",
+      last_error_code: null,
+      updated_at: await db.databaseTime(),
+    };
+    await db.update(
+      "pds_host_drain_items",
+      closed,
+      and(eq(items.drain_id, run.id), eq(items.state, "pending"))!,
+    );
+    const admitted = await db.read("pds_host_drain_items", {
+      where: and(eq(items.drain_id, run.id), eq(items.state, "admitted")),
+    });
+    const withId = admitted
+      .map((item) => item.transfer_id)
+      .filter((id): id is string => id !== null);
+    const started = new Set(
+      withId.length === 0
+        ? []
+        : (
+            await db.read("key_value_state", {
+              where: and(
+                eq(journal.namespace, "migration:history"),
+                inArray(journal.key, withId),
+              ),
+            })
+          ).map((row) => row.key),
+    );
+    const unstarted = admitted.filter(
+      (item) => item.transfer_id === null || !started.has(item.transfer_id),
+    );
+    if (unstarted.length > 0)
+      await db.update(
+        "pds_host_drain_items",
+        closed,
+        and(
+          eq(items.drain_id, run.id),
+          inArray(
+            items.did,
+            unstarted.map((item) => item.did),
+          ),
+        )!,
+      );
   }
 
   return {
@@ -213,11 +289,7 @@ export function createPdsDrainStore(
     },
     async read(hostId) {
       return db.transact(async () => {
-        const [run] = await db.read("pds_host_drains", {
-          where: eq(drains.host_id, hostId),
-          orderBy: [desc(drains.created_at), desc(drains.id)],
-          limit: 1,
-        });
+        const run = await currentRun(hostId);
         if (!run) return null;
         const rows = await db.read("pds_host_drain_items", {
           where: eq(items.drain_id, run.id),
@@ -309,12 +381,17 @@ export function createPdsDrainStore(
       )
         throw new Error("InvalidPdsDrainRequest");
       await db.transact(async () => {
+        // Only a `pending` outcome depends on the run. A run that is no
+        // longer active starts nothing again, so the item ends cancelled.
+        let state: PdsDrainItemState = outcome.state;
+        if (state === "pending" && (await readRun(drainId))?.state !== "active")
+          state = "cancelled";
         // Fenced by the transfer that holds the item: an outcome from a
         // superseded transfer matches nothing.
         const changed = await db.update(
           "pds_host_drain_items",
           {
-            state: outcome.state,
+            state,
             last_error_code: outcome.errorCode,
             updated_at: await db.databaseTime(),
           },
@@ -332,7 +409,7 @@ export function createPdsDrainStore(
         });
         if (
           item?.transfer_id !== transferId ||
-          item.state !== outcome.state ||
+          item.state !== state ||
           item.last_error_code !== outcome.errorCode
         )
           throw new Error("PdsDrainConflict");
@@ -420,6 +497,59 @@ export function createPdsDrainStore(
         );
         if (changed !== 1) throw new Error("PdsDrainConflict");
         const updated = await readRun(drainId);
+        if (!updated) throw new Error("PdsDrainConflict");
+        return summarize(updated);
+      });
+    },
+    async assertAdmitted(drainId, did, transferId) {
+      if (!validDid(did) || !validText(transferId))
+        throw new Error("InvalidPdsDrainRequest");
+      // Read inside the move's admission transaction, as the port says: a
+      // cancel cannot land between these reads and the journal's first row.
+      const run = await readRun(drainId);
+      if (run?.state !== "active") throw new Error("PdsDrainConflict");
+      const [item] = await db.read("pds_host_drain_items", {
+        where: and(eq(items.drain_id, drainId), eq(items.did, did)),
+      });
+      if (item?.state !== "admitted" || item.transfer_id !== transferId)
+        throw new Error("PdsDrainConflict");
+    },
+    async cancel(hostId, drainId, expectedVersion) {
+      if (
+        !validText(drainId) ||
+        !Number.isSafeInteger(expectedVersion) ||
+        expectedVersion < 1
+      )
+        throw new Error("InvalidPdsDrainRequest");
+      return db.transact(async () => {
+        // The request names its run, so a retry can never reach another one.
+        const run = await readRun(drainId);
+        if (run?.host_id !== hostId) throw new Error("PdsDrainConflict");
+        // The same cancel again finds the run it ended and answers it.
+        if (run.state === "cancelled" && run.version === expectedVersion + 1)
+          return summarize(run);
+        if (run.state !== "active" || run.version !== expectedVersion)
+          throw new Error("PdsDrainConflict");
+        const now = await db.databaseTime();
+        // The run ends first, fenced by its version: nothing is admitted for
+        // it from here on.
+        const ended = await db.update(
+          "pds_host_drains",
+          {
+            state: "cancelled",
+            version: expectedVersion + 1,
+            updated_at: now,
+            ended_at: now,
+          },
+          and(
+            eq(drains.id, run.id),
+            eq(drains.state, "active"),
+            eq(drains.version, expectedVersion),
+          )!,
+        );
+        if (ended !== 1) throw new Error("PdsDrainConflict");
+        await closeUnstarted(run);
+        const updated = await readRun(run.id);
         if (!updated) throw new Error("PdsDrainConflict");
         return summarize(updated);
       });

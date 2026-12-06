@@ -40,6 +40,7 @@ async function fixture(
     drainAfterHint = false,
     initialExtraRecord = false,
     thirdHost = false,
+    drainAdmission = true,
   } = {},
 ) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-migration-"));
@@ -684,6 +685,9 @@ async function fixture(
     thirdKey,
     registryLifecycle,
     registryClient,
+    /** The drain store's answer to a new drain move's admission, as the app
+     * wires the store's `assertAdmitted`. Admits until a test replaces it. */
+    authorizeDrainMove: async () => {},
     async supersedePolicy(hostId) {
       registryVerifier.ca = Buffer.from("different policy CA");
       const revision = await registryClient.readHostRevision(hostId, 1);
@@ -901,6 +905,10 @@ async function fixture(
       registryTransport: (url, options) => fetch(url, options),
       registryVerifier,
       legacy: {},
+      // Without it no drain move is admitted: the `drainAdmission` option.
+      ...(drainAdmission
+        ? { authorizeDrainMove: (input) => f.authorizeDrainMove(input) }
+        : {}),
     });
   };
   f.reopen = async () => {
@@ -4214,4 +4222,160 @@ test("the drain worker moves a host's account with the real move and store, and 
   const head = f.getCurrent();
   assert.equal(head.prev, String(await cidForCbor(predecessor)));
   assert.deepEqual(head, history[0].plcOp);
+});
+
+// A drain move is admitted by its run.
+test("a drain move whose run does not admit it is refused before anything is written, and so is one with nobody to ask", async (t) => {
+  const f = await fixture(t);
+  const asked = [];
+  f.authorizeDrainMove = async (input) => {
+    asked.push(input);
+    throw new Error("PdsDrainConflict");
+  };
+  const before = await effects(f);
+  await assert.rejects(
+    f.migration.moveForDrain(drainMove(f)),
+    /PdsDrainConflict/,
+  );
+  assert.deepEqual(asked, [
+    { drainId: "drain-1", did: f.row.did, transferId: "transfer-1" },
+  ]);
+  assert.equal(await effects(f), before);
+  assert.deepEqual(f.state.calls, []);
+  assert.equal(await f.migration.transferStatus("transfer-1"), null);
+
+  // A migration built without the drain store's answer admits no drain move.
+  const bare = await fixture(t, { drainAdmission: false });
+  const untouched = await effects(bare);
+  await assert.rejects(bare.migration.moveForDrain(drainMove(bare)), {
+    error: "PdsDrainConflict",
+    status: 409,
+  });
+  assert.equal(await effects(bare), untouched);
+  assert.deepEqual(bare.state.calls, []);
+  assert.equal(await bare.migration.transferStatus("transfer-1"), null);
+});
+
+/** The fixture with its account in the `accounts` table that the drain store
+ * lists, and a real drain store whose answer the move asks. `asked` records
+ * every admission the move asks for; `startDrain` starts a run on pds1. */
+async function drainStoreFixture(t) {
+  const { createAccountStorage } =
+    await import("../../dist/src/database/drizzle/account-storage.js");
+  const { createPdsDrainStore } =
+    await import("../../dist/src/database/drizzle/pds-drain.js");
+  const f = await fixture(t);
+  // As in the retirement report test: the drain store lists the `accounts`
+  // table, so the move reads and saves its account through the product
+  // storage that writes it.
+  const storage = createAccountStorage(f.db, async () => true);
+  await storage.insertAccount(f.row);
+  f.accounts.get = (did) => storage.getByDid(did);
+  f.accounts.save = (row) => storage.saveAccount(row);
+  const drains = createPdsDrainStore(f.db, f.registryLifecycle);
+  const asked = [];
+  f.authorizeDrainMove = (input) => {
+    asked.push(input);
+    return drains.assertAdmitted(input.drainId, input.did, input.transferId);
+  };
+  const startDrain = async (commandKey) =>
+    drains.start("pds1", {
+      revision: 1,
+      expectedLifecycleVersion: (await f.registryClient.readHost("pds1"))
+        .lifecycleVersion,
+      targetHostId: "pds2",
+      commandKey,
+    });
+  return { f, drains, asked, startDrain };
+}
+
+test("with the real drain store a new move is refused once its run is cancelled, and a move that already exists is resumed after the cancel and ends its item complete", async (t) => {
+  const { createHostDrainer } =
+    await import("../../dist/src/features/pds-registry/drain-hosts.js");
+  const { f, drains, asked, startDrain } = await drainStoreFixture(t);
+  const did = f.row.did;
+  // Admitted, then cancelled before the move wrote anything.
+  const first = await startDrain("drain-pds1");
+  await drains.recordAdmitted(first.id, did, "transfer-1");
+  await drains.cancel("pds1", first.id, first.version);
+  const refused = await effects(f);
+  await assert.rejects(
+    f.migration.moveForDrain(drainMove(f, { drainId: first.id })),
+    /PdsDrainConflict/,
+  );
+  assert.deepEqual(asked, [
+    { drainId: first.id, did, transferId: "transfer-1" },
+  ]);
+  assert.equal(await effects(f), refused);
+  assert.deepEqual(f.state.calls, []);
+
+  // A new run. Its move is admitted by the store and starts, then stops
+  // unfinished once its journal is written.
+  const second = await startDrain("drain-pds1-again");
+  const move = () =>
+    f.migration.moveForDrain(
+      drainMove(f, { drainId: second.id, transferId: "transfer-2" }),
+    );
+  await drains.recordAdmitted(second.id, did, "transfer-2");
+  asked.length = 0;
+  const signer = f.accounts.plcSigner;
+  const original = signer.signManagedMove.bind(signer);
+  let stopped = false;
+  signer.signManagedMove = (...args) =>
+    original(...args.slice(0, -1), async (...saved) => {
+      await args.at(-1)(...saved);
+      if (!stopped) {
+        stopped = true;
+        throw new Error("stopped after the signed journal");
+      }
+    });
+  await assert.rejects(move(), /stopped after the signed journal/);
+  assert.deepEqual(asked, [
+    { drainId: second.id, did, transferId: "transfer-2" },
+  ]);
+  assert.equal(
+    (await f.migration.transferStatus("transfer-2")).phase,
+    "authorized",
+  );
+  // The cancel leaves that item to finish.
+  const cancelled = await drains.cancel("pds1", second.id, second.version);
+  assert.equal(cancelled.finishing, 1);
+  // The store would refuse the move now. The move that exists is not asked.
+  f.authorizeDrainMove = async () => {
+    throw new Error("asked again");
+  };
+  assert.deepEqual(await move(), completedDrainMove(f, "transfer-2"));
+  assert.equal((await f.accounts.get(did)).pdsId, "pds2");
+  // The worker's pass over the cancelled run records what became of the item.
+  const drainHosts = createHostDrainer({
+    hosts: async () => [{ hostId: "pds1" }],
+    drains,
+    move: async () => {
+      throw new Error("nothing may be started for a cancelled run");
+    },
+    transferStatus: (id) => f.migration.transferStatus(id),
+    sourceReadable: async () => true,
+    destinationEligible: async () => true,
+  });
+  await drainHosts();
+  const after = await drains.read("pds1");
+  assert.equal(after.state, "cancelled");
+  assert.equal(after.version, second.version + 1);
+  assert.equal(after.finishing, 0);
+  assert.deepEqual(after.counts, {
+    pending: 0,
+    admitted: 0,
+    complete: 1,
+    cancelled: 0,
+    abandoned: 0,
+  });
+  const item = (await f.db.read("pds_host_drain_items")).find(
+    (stored) => stored.drain_id === second.id,
+  );
+  assert.deepEqual(
+    [item.state, item.transfer_id, item.last_error_code],
+    ["complete", "transfer-2", null],
+  );
+  assert.equal(createAccountCalls(f), 1);
+  assert.equal((await f.db.list("migration:history")).length, 1);
 });

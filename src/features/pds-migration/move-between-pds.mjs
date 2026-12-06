@@ -58,6 +58,9 @@ const isStockBlobAbsent = (failure) =>
  * roll back together under the operation fence. Ownership/custody conflicts reject;
  * uncertain writes require recovery authorization and observation before replay.
  * Source data is retained. PLC publication and PDS imports are not one transaction.
+ * `authorizeDrainMove` is the drain store's answer to a new drain move's
+ * admission ({ drainId, did, transferId }), asked inside the admission
+ * transaction; a drain move is refused without it.
  */
 export async function createAccountMigration({
   db,
@@ -69,6 +72,7 @@ export async function createAccountMigration({
   placement,
   registryVerifier,
   registryTransport = registryPdsFetch,
+  authorizeDrainMove,
 }) {
   registryVerifier = snapshotPdsRegistryVerifier(registryVerifier);
   const signingKey = await importJWK(config.jwtJwk, "ES256K");
@@ -2292,7 +2296,9 @@ export async function createAccountMigration({
     /** Starts or resumes a managed move on a host drain's authority instead of
      * the owner's. Composition passes this only to the drain worker; it is not
      * a route. The account rule is checked before admission and again inside
-     * the serialized operation. */
+     * the serialized operation. A new move is admitted only while its drain
+     * run admits it under the move's id; a move that already exists is resumed
+     * or replayed without asking. */
     async moveForDrain(input) {
       const { did, sourcePdsId, targetPdsId, transferId, drainId } =
         input ?? {};
@@ -2304,6 +2310,14 @@ export async function createAccountMigration({
           );
       if (sourcePdsId === targetPdsId)
         throw error("InvalidPds", "Choose another configured PDS");
+      // The run is the only authority for a new move, and only the drain
+      // store can say whether it still admits this one.
+      if (typeof authorizeDrainMove !== "function")
+        throw error(
+          "PdsDrainConflict",
+          "A drain move is not admitted without its drain run",
+          409,
+        );
       const early = await planDrainMove({
         did,
         sourcePdsId,
@@ -2338,10 +2352,15 @@ export async function createAccountMigration({
               row: plan.admit,
               target,
               sourceHost,
-              authorize: async () => ({
-                id: transferId,
-                fields: { authorization: { kind: "host-drain", drainId } },
-              }),
+              authorize: async () => {
+                // Asked inside the admission transaction, before the
+                // journal's first row: the run must still admit this move.
+                await authorizeDrainMove({ drainId, did, transferId });
+                return {
+                  id: transferId,
+                  fields: { authorization: { kind: "host-drain", drainId } },
+                };
+              },
             });
           }
           return drainResult(await db.get("migration:history", transferId));

@@ -381,6 +381,27 @@ export function mountPdsRegistryRoutes({
         res.json(await drain.status(req.params.hostId));
       }),
     );
+    app.post(
+      "/admin/pds-registry/hosts/:hostId/drain/cancel",
+      guarded(async (req, res) => {
+        const body = req.body;
+        if (
+          !record(body, ["drainId", "expectedVersion"]) ||
+          typeof body.drainId !== "string" ||
+          !body.drainId ||
+          !Number.isSafeInteger(body.expectedVersion) ||
+          body.expectedVersion < 1
+        )
+          throw invalid();
+        res.json(
+          await drain.cancel(
+            req.params.hostId,
+            body.drainId,
+            body.expectedVersion,
+          ),
+        );
+      }),
+    );
   }
   for (const kind of ["attest", "associate"]) {
     app.post(
