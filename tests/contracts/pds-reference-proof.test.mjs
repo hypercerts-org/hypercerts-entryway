@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { generateKeyPairSync } from "node:crypto";
 import https from "node:https";
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
@@ -10,17 +10,9 @@ import { join } from "node:path";
 import { sql } from "drizzle-orm";
 import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
-import { pdsVerifierPolicy } from "../../dist/src/pds/registry-targets.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
-import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
-import { createPdsEnrollment } from "../../dist/src/database/drizzle/pds-registry-enrollment.js";
-import { createPdsOutboundCheckStore } from "../../dist/src/database/drizzle/pds-registry-checks.js";
-import { createPdsHealthStore } from "../../dist/src/database/drizzle/pds-health.js";
-import { createPdsLifecycle } from "../../dist/src/database/drizzle/pds-lifecycle.js";
-import { createPdsPlacement } from "../../dist/src/database/drizzle/pds-placement.js";
 import { assertNoPdsHostReferences } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
 import { assertCompletedSignupReferences } from "../../dist/src/database/drizzle/pds-signup-reference-proof.js";
-import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
 import { hostFreeState } from "../../dist/src/database/drizzle/pds-reference-proof.js";
 import { approvalVersion } from "../../dist/src/database/oauth-approval.mjs";
 import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
@@ -30,6 +22,7 @@ import { createMailFeature } from "../../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
+import { seedRegistry } from "../support/registry-fixture.mjs";
 
 const UNMAPPED = /PdsEnrollmentReferencesUnmapped/;
 const EXISTS = /PdsEnrollmentReferencesExist/;
@@ -48,93 +41,15 @@ async function world(t) {
     await db.close();
     rmSync(directory, { recursive: true, force: true });
   });
-  const trust = {
-    issuer: "https://entryway.example",
-    serviceDid: "did:web:entryway.example",
-    jwtPublicKeyHex: "public",
-    plcRotationKeyDid: "did:key:fixture",
-  };
-  const verifier = {
-    targets: new Map(
-      hosts.map((id) => [`https://${id}.example`, ["127.0.0.1"]]),
-    ),
-    ca: Buffer.from("fixture"),
-  };
-  const policyFor = (revision) => pdsVerifierPolicy(revision, verifier);
-  const registry = createPdsRegistry(
+  const seeded = await seedRegistry(
     db,
-    parsePdsRegistryKeyring({
-      activeKeyId: "key",
-      keys: { key: randomBytes(32).toString("base64") },
-    }),
-    () => trust,
+    hosts.map((id) => ({
+      id,
+      did: `did:web:${id}.example`,
+      url: `https://${id}.example`,
+    })),
+    { activate: false },
   );
-  const checks = createPdsOutboundCheckStore(db, () => trust, policyFor);
-  const health = createPdsHealthStore(db);
-  const enrollment = createPdsEnrollment(db, registry, checks);
-  const lifecycle = createPdsLifecycle(
-    db,
-    registry,
-    health,
-    () => trust,
-    policyFor,
-  );
-  for (const id of hosts) {
-    await registry.stageHostWithCredentials(
-      {
-        host: {
-          hostId: id,
-          serviceDid: `did:web:${id}.example`,
-          publicUrl: `https://${id}.example`,
-          internalUrl: `https://${id}.example`,
-          order: 1,
-        },
-        credentials: {
-          outboundPassword: randomBytes(32).toString("base64url"),
-          inboundToken: randomBytes(32).toString("base64url"),
-        },
-      },
-      0,
-      `stage-${id}`,
-    );
-    const attempt = await checks.begin(id, 1);
-    const receipt = await checks.complete(id, 1, attempt.attemptId, {
-      publicDidOk: true,
-      internalDidOk: true,
-      publicMetadataOk: true,
-      internalMetadataOk: true,
-      adminAttempted: true,
-      adminOk: true,
-      reason: "ok",
-    });
-    const attestation = await enrollment.attest(id, {
-      revision: 1,
-      receiptId: receipt.receiptId,
-      idempotencyKey: `attest-${id}`,
-      emptyStock: true,
-      manifestApplied: true,
-      callbackCredentialApplied: true,
-      restartedBeforeCheck: true,
-    });
-    await enrollment.associate(id, {
-      revision: 1,
-      attestationId: attestation.attestationId,
-      idempotencyKey: `associate-${id}`,
-    });
-    if (id === "three") continue;
-    for (let i = 0; i < 2; i++)
-      await health.complete(
-        await health.claim(
-          id,
-          1,
-          30_000,
-          0,
-          policyFor(await registry.readHostRevision(id, 1)),
-        ),
-        { publicOk: true, internalOk: true },
-      );
-    await lifecycle.transition(id, "enable", 1, 0, `enable-${id}`);
-  }
   const signingKey = await Secp256k1Keypair.create();
   t.mock.method(https, "request", (url, _options, respond) => {
     const request = new EventEmitter();
@@ -164,8 +79,8 @@ async function world(t) {
       plcUrl: "https://plc.example",
       handleDomains: [".example"],
     },
-    placement: createPdsPlacement(db, () => trust, policyFor),
-    registryVerifier: verifier,
+    placement: seeded.placement(db),
+    registryVerifier: seeded.verifier,
   });
   // The directory publishes exactly the signed genesis the registration saved.
   accounts.plcClient.getAuditableLog = async (did) => {
