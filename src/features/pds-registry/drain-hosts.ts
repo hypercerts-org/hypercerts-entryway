@@ -22,7 +22,8 @@ interface DrainMoveStatus {
 }
 
 export interface HostDrainerDeps {
-  /** Every host of the registry. Only those with an active run are worked. */
+  /** Every host of the registry. Only those with an active or a cancelled
+   * run are worked. */
   hosts(): Promise<{ hostId: string }[]>;
   drains: PdsDrainStore;
   move(input: DrainMoveInput): Promise<unknown>;
@@ -77,6 +78,10 @@ function collect(failures: unknown[], error: unknown): void {
  * store closes that item as `cancelled`. The worker asks for that only when
  * no move exists under the id, so a move that exists is left to
  * reconciliation.
+ *
+ * A cancelled run is only settled. The items whose move had started end
+ * `complete` or `cancelled` with that move; nothing is added, started or
+ * ended for the run.
  */
 export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
   const { drains } = deps;
@@ -268,6 +273,22 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
       await drains.complete(run.id, run.version);
   }
 
+  /** One pass over one host's cancelled run. The moves its items started are
+   * left to reconciliation: the worker only reads each move's saved state and
+   * records how the item ended with it. Nothing else is added, started or
+   * ended. */
+  async function settleCancelled(
+    failures: unknown[],
+    run: PdsDrain,
+  ): Promise<void> {
+    const open = await drains.listOpen(run.id, window);
+    await settleOpen(
+      run,
+      open.filter((item) => item.state === "admitted"),
+      failures,
+    );
+  }
+
   return async function drainHosts(): Promise<void> {
     const failures: unknown[] = [];
     // Hosts are worked in id order, whatever order the registry lists them.
@@ -278,6 +299,8 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
       try {
         const run = await drains.read(hostId);
         if (run?.state === "active") await drain(failures, hostId, run);
+        else if (run?.state === "cancelled")
+          await settleCancelled(failures, run);
       } catch (error) {
         collect(failures, error);
       }
