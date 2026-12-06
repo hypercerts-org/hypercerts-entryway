@@ -145,6 +145,11 @@ export async function createApp({
     reserve: protocolOperations.reserveInvite,
     complete: protocolOperations.completeInvite,
   });
+  // One drain store serves the worker, the operator's commands and the status
+  // read, and answers for the move: inside the admission of each new drain
+  // move, the move asks it whether the run still admits that move. The worker
+  // is the only caller of the operator-authorized move.
+  const drains = createPdsDrainStore(db, registryRuntime.pdsLifecycle);
   const migration = await createAccountMigration({
     custody: accounts.custody,
     transfers: createActiveDidTransferStore(db),
@@ -155,11 +160,9 @@ export async function createApp({
     registryVerifier: accounts.registryVerifier,
     legacy,
     security,
+    authorizeDrainMove: ({ drainId, did, transferId }) =>
+      drains.assertAdmitted(drainId, did, transferId),
   });
-  // One drain store and one definition of each gate question serve the worker
-  // and the operator's status read. The worker is the only caller of the
-  // operator-authorized move.
-  const drains = createPdsDrainStore(db, registryRuntime.pdsLifecycle);
   const sourceReadable = (id) => registryRuntime.pdsLifecycle.readable(id);
   async function destinationEligible(hostId) {
     try {
