@@ -1,0 +1,12 @@
+# Explicit TECH-690 fixture only; never included by the standard stack.
+services:
+  entryway:
+    environment:
+      BROWSER_CLIENT_METADATA_URL: https://moover.atmosbox.internal/oauth-client-metadata.json
+  pds-moover:
+    image: ${SANDBOX_PROJECT:?use a dedicated TECH-690 project}-fork-ui:local
+    build: !reset null
+    environment:
+      PUBLIC_HANDLE_RESOLVER_URL: https://entryway.atmosbox.test
+      PUBLIC_PLC_DIRECTORY_URL: https://plc.atmosbox.test
+      PUBLIC_SENTRY_DSN: ""
