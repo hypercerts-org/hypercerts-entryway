@@ -1,0 +1,1265 @@
+import assert from "node:assert/strict";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { Secp256k1Keypair } from "@atproto/crypto";
+import * as plc from "@did-plc/lib";
+import {
+  assertLocalDepartureEnvironment,
+  assertNoCorefileEgress,
+  assertReviewedRuntime,
+  assertSandboxRegistry,
+  clientMetadata,
+  controlWrongOrigin,
+  departureAccess,
+  departureRunnerLifetimeSeconds,
+  fingerprintRuntime,
+  forkOrigin,
+  forkRevision,
+  forkUpstreamBase,
+  launcherCommand,
+  launcherDestination,
+  routes,
+  sandboxRevision,
+  spendDepartureGuard,
+  spendHostDepartureGuard,
+  trustedClients,
+} from "./outgoing-moover-gate.mjs";
+import {
+  assertDepartureAudit,
+  assertPausedInventory,
+  assertPlcDocument,
+  assertSuccessor,
+  matchDepartureAttempts,
+  moveSettings,
+  observePartial,
+  sessionObservation,
+} from "./helpers/outgoing-moover.mjs";
+import { consumeRunnerDeparture } from "./run-outgoing-moover.mjs";
+
+const project = "hypercerts-entryway-tech690-departure-abcdefghijkl";
+const networkName = `${project}_atmosinabox`;
+const digest = (letter) => letter.repeat(64);
+const image = `sha256:${digest("a")}`;
+const recordedImage = `sha256:${digest("c")}`;
+const launcherSha256 = digest("d");
+const dockerfileSha256 = digest("b");
+const forkImage = `sha256:${digest("9")}`;
+const launcherOptions = {
+  recordedImageId: recordedImage,
+  launcherSha256,
+  dockerfileSha256,
+  forkImageId: forkImage,
+  hashMountSource: () => launcherSha256,
+};
+const check = (network, rows, options = launcherOptions) =>
+  fingerprintRuntime(network, rows, project, options);
+const atmosphere = new URL("../atmosphere/", import.meta.url);
+const release = JSON.parse(
+  readFileSync(new URL("pds-release.json", atmosphere), "utf8"),
+);
+const runtimeRoles = [
+  "entryway",
+  "entryway-ingress",
+  "pds1",
+  "pds2",
+  "pds3",
+  "pds-moover",
+  "plc",
+  "mail-capture",
+  "gateway",
+  "dns",
+  "browser",
+];
+const roleIndex = (role) => runtimeRoles.indexOf(role);
+
+function accessFixture() {
+  return {
+    schemaVersion: 1,
+    project,
+    observations: { configuration: "current" },
+    network: { internal: true, physicalName: networkName },
+    trust: { certificateExists: true },
+    endpoints: [
+      ["pds", "pds3", routes.sourceUrl],
+      ["application", "entryway-ingress", routes.entrywayUrl],
+      ["application", "pds1", routes.destinationUrls[0]],
+      ["application", "pds2", routes.destinationUrls[1]],
+      ["application", "mail-capture", routes.mailpitUrl],
+      ["plc", "plc", routes.plcUrl],
+      ["application", "pds-moover", forkOrigin],
+    ].map(([serviceType, service, url]) => ({
+      serviceType,
+      service,
+      url,
+      kind: "exact",
+      hostname: new URL(url).hostname,
+    })),
+  };
+}
+
+function runtimeFixture() {
+  const network = {
+    Name: networkName,
+    Labels: { "com.docker.compose.project": project },
+    Internal: true,
+    Driver: "bridge",
+    Id: digest("f"),
+    Containers: {},
+  };
+  const rows = runtimeRoles.map((role, index) => {
+    const Id = digest(index.toString(16));
+    network.Containers[Id] = {};
+    return {
+      Id,
+      Image: ["pds1", "pds2", "pds3"].includes(role)
+        ? recordedImage
+        : role === "pds-moover"
+          ? forkImage
+          : image,
+      Config: {
+        Labels: {
+          "com.docker.compose.project": project,
+          "com.docker.compose.service": role,
+        },
+        Env: [],
+      },
+      HostConfig: {},
+      Mounts: [],
+      State: { Running: true, StartedAt: "2025-03-05T12:30:00Z" },
+      NetworkSettings: {
+        Networks: { [networkName]: { NetworkID: network.Id } },
+      },
+    };
+  });
+  const [entryway, , first, second, stock, fork] = rows.map(
+    ({ Config }) => Config,
+  );
+  entryway.Cmd = ["node", "dist/src/main.mjs"];
+  entryway.Env = [
+    `BROWSER_CLIENT_METADATA_URL=${clientMetadata}`,
+    `OAUTH_TRUSTED_CLIENTS=${trustedClients.join(",")}`,
+  ];
+  [first, second].forEach((config, index) => {
+    config.User = "0:0";
+    config.Cmd = launcherCommand;
+    config.Env = [`PDS_ID=pds${index + 1}`];
+    rows[index + 2].Mounts.push({
+      Type: "bind",
+      Source: "/reviewed/start-pds.mjs",
+      Destination: launcherDestination,
+      RW: false,
+    });
+  });
+  stock.Entrypoint = ["dumb-init", "--"];
+  stock.Cmd = ["node", "--enable-source-maps", "index.ts"];
+  stock.Env = [
+    "PDS_HOSTNAME=pds3.atmosbox.test",
+    "PDS_EMAIL_SMTP_URL=smtp://mail-capture:2525",
+    ...Object.entries(release.imageEnv).map(
+      ([name, value]) => `${name}=${value}`,
+    ),
+  ];
+  fork.User = "node";
+  fork.Cmd = ["node", "build"];
+  fork.Labels["org.opencontainers.image.revision"] = forkRevision;
+  fork.Labels["local.entryway.dockerfile-sha256"] = dockerfileSha256;
+  fork.Env = [
+    "PORT=3000",
+    `ORIGIN=${forkOrigin}`,
+    `PUBLIC_APP_URL=${forkOrigin}`,
+    `PUBLIC_HANDLE_RESOLVER_URL=${routes.entrywayUrl}`,
+    `PUBLIC_PLC_DIRECTORY_URL=${routes.plcUrl}`,
+    "PUBLIC_XRPC_BASE=xrpc.invalid",
+    "PUBLIC_SENTRY_DSN=",
+    "PUBLIC_AVATAR_CDN=https://avatars.invalid",
+    "PUBLIC_HUBBLE_URL=https://hubble.invalid",
+  ];
+  rows.at(-1).Config.Entrypoint = ["sh", "/app/tests/support/browser-trust.sh"];
+  rows.at(-1).Config.Cmd = ["sleep", String(departureRunnerLifetimeSeconds)];
+  rows.at(-1).Config.WorkingDir = "/app";
+  rows.at(-1).Config.Hostname = rows.at(-1).Id.slice(0, 12);
+  rows.at(-1).Config.Env = [
+    "SERVICE_CONFIG_PATH=/config/config.json",
+    `MAILPIT_URL=${routes.mailpitUrl}`,
+    "NODE_EXTRA_CA_CERTS=/ca/root.crt",
+  ];
+  return { network, rows };
+}
+
+test("departureAccess requires current owned, exact private roles including the fork", () => {
+  assert.deepEqual(departureAccess(accessFixture(), project), {
+    schemaVersion: 1,
+    project,
+    ...routes,
+  });
+  for (const change of [
+    (access) => {
+      access.project = `${project}a`;
+    },
+    (access) => {
+      access.observations.configuration = "stale";
+    },
+    (access) => {
+      access.network.internal = false;
+    },
+    (access) => {
+      access.endpoints[0].url = "https://public.example";
+    },
+    (access) => {
+      access.endpoints[3].service = "pds3";
+    },
+    (access) => {
+      access.endpoints.at(-1).kind = "wildcard";
+    },
+    (access) => {
+      access.endpoints.push(access.endpoints.at(-1));
+    },
+  ]) {
+    const candidate = accessFixture();
+    change(candidate);
+    assert.throws(() => departureAccess(candidate, project));
+  }
+  assert.throws(() => departureAccess(accessFixture(), "hypercerts-entryway"));
+});
+
+test("runtime fingerprint accepts the managed-0.6.0 platform shape", () => {
+  const { network, rows } = runtimeFixture();
+  const checked = check(network, rows);
+  assert.equal(checked.containers.length, 11);
+  assert.equal(checked.network, network.Id);
+  // The digest form of the recorded image is accepted for hosts that run it.
+  rows[roleIndex("pds3")].Image = release.image.slice(
+    release.image.indexOf("@") + 1,
+  );
+  assert.doesNotThrow(() => check(network, rows));
+});
+
+test("runtime fingerprint refuses metadata trust, role, image, launcher and isolation false positives", () => {
+  const roleOf = (rows, role) => rows[roleIndex(role)];
+  const mutations = {
+    "network not internal": (n) => {
+      n.Internal = false;
+    },
+    "extra network container": (n) => {
+      n.Containers[digest("b")] = {};
+    },
+    "metadata url changed": (_, r) => {
+      r[0].Config.Env[0] =
+        "BROWSER_CLIENT_METADATA_URL=https://browser.atmosbox.internal/oauth-client-metadata.json";
+    },
+    "trusted clients widened": (_, r) => {
+      r[0].Config.Env[1] += `,${clientMetadata}`;
+    },
+    "published port": (_, r) => {
+      r[3].HostConfig.PortBindings = { "443/tcp": [{}] };
+    },
+    "pds1 on Entryway's image": (_, r) => {
+      roleOf(r, "pds1").Image = image;
+    },
+    "pds2 on Entryway's image": (_, r) => {
+      roleOf(r, "pds2").Image = image;
+    },
+    "pds3 on another image": (_, r) => {
+      roleOf(r, "pds3").Image = image;
+    },
+    "Entryway on the recorded image": (_, r) => {
+      roleOf(r, "entryway").Image = recordedImage;
+    },
+    "pds3 jitter window missing": (_, r) => {
+      roleOf(r, "pds3").Config.Env = roleOf(r, "pds3").Config.Env.filter(
+        (pair) => !pair.startsWith("PDS_SPACES_MIGRATION_JITTER_WINDOW_MS="),
+      );
+    },
+    "pds1 old command": (_, r) => {
+      roleOf(r, "pds1").Config.Cmd = ["node", "tests/support/start-pds.mjs"];
+    },
+    "pds2 wrong user": (_, r) => {
+      roleOf(r, "pds2").Config.User = "node";
+    },
+    "pds1 no user": (_, r) => {
+      delete roleOf(r, "pds1").Config.User;
+    },
+    "launcher mount writable": (_, r) => {
+      roleOf(r, "pds1").Mounts[0].RW = true;
+    },
+    "launcher mount absent": (_, r) => {
+      roleOf(r, "pds2").Mounts = [];
+    },
+    "launcher mount not a bind": (_, r) => {
+      roleOf(r, "pds1").Mounts[0].Type = "volume";
+    },
+    "launcher mount at another path": (_, r) => {
+      roleOf(r, "pds1").Mounts[0].Destination = "/app/start-pds.mjs";
+    },
+    "second /app mount on a managed PDS": (_, r) => {
+      roleOf(r, "pds1").Mounts.push({ Destination: "/app/artifacts" });
+    },
+    "any /app mount on the browser": (_, r) => {
+      r.at(-1).Mounts.push({ Destination: "/app/tests" });
+    },
+    "launcher mount on the browser": (_, r) => {
+      r.at(-1).Mounts.push({ Destination: launcherDestination });
+    },
+    "/app mount on Entryway": (_, r) => {
+      roleOf(r, "entryway").Mounts.push({ Destination: "/app" });
+    },
+    "wrong fork revision label": (_, r) => {
+      r[5].Config.Labels["org.opencontainers.image.revision"] = "old";
+    },
+    "fork revision label missing": (_, r) => {
+      delete r[5].Config.Labels["org.opencontainers.image.revision"];
+    },
+    "fork dockerfile label missing": (_, r) => {
+      delete r[5].Config.Labels["local.entryway.dockerfile-sha256"];
+    },
+    "fork dockerfile label wrong": (_, r) => {
+      r[5].Config.Labels["local.entryway.dockerfile-sha256"] = digest("e");
+    },
+    "fork image id differs from the recorded one": (_, r) => {
+      r[5].Image = `sha256:${digest("8")}`;
+    },
+    "tls verification disabled": (_, r) => {
+      r[5].Config.Env.push("NODE_TLS_REJECT_UNAUTHORIZED=0");
+    },
+    "missing PUBLIC_ key": (_, r) => {
+      r[5].Config.Env = r[5].Config.Env.filter(
+        (pair) => !pair.startsWith("PUBLIC_HUBBLE_URL="),
+      );
+    },
+    "extra PUBLIC_ key": (_, r) => {
+      r[5].Config.Env.push("PUBLIC_EXTRA=1");
+    },
+    "PUBLIC_ value changed": (_, r) => {
+      r[5].Config.Env = r[5].Config.Env.map((pair) =>
+        pair.startsWith("PUBLIC_AVATAR_CDN=")
+          ? "PUBLIC_AVATAR_CDN=https://avatars.example"
+          : pair,
+      );
+    },
+    "fork port changed": (_, r) => {
+      r[5].Config.Env[0] = "PORT=3001";
+    },
+    "browser proxy": (_, r) => {
+      r.at(-1).Config.Env.push("HTTP_PROXY=http://outside");
+    },
+    "browser lifetime": (_, r) => {
+      r.at(-1).Config.Cmd = ["sleep", "900"];
+    },
+    "browser entrypoint": (_, r) => {
+      r.at(-1).Config.Entrypoint = ["sh", "/other-entrypoint.sh"];
+    },
+  };
+  for (const [name, change] of Object.entries(mutations)) {
+    const fixture = runtimeFixture();
+    change(fixture.network, fixture.rows);
+    assert.throws(() => check(fixture.network, fixture.rows), undefined, name);
+  }
+  const { network, rows } = runtimeFixture();
+  for (const [name, options] of Object.entries({
+    "launcher bytes differ": {
+      ...launcherOptions,
+      hashMountSource: () => digest("e"),
+    },
+    "recorded image id malformed": {
+      ...launcherOptions,
+      recordedImageId: "recorded",
+    },
+    "launcher digest malformed": { ...launcherOptions, launcherSha256: "x" },
+    "Dockerfile bytes changed after the build": {
+      ...launcherOptions,
+      dockerfileSha256: digest("e"),
+    },
+    "Dockerfile digest malformed": {
+      ...launcherOptions,
+      dockerfileSha256: "x",
+    },
+    "recorded fork image id malformed": {
+      ...launcherOptions,
+      forkImageId: "built",
+    },
+    "recorded fork image id is another image": {
+      ...launcherOptions,
+      forkImageId: image,
+    },
+  })) {
+    assert.throws(() => check(network, rows, options), undefined, name);
+  }
+});
+
+test("platform constants are bound to the pinned sandbox and the reviewed fork", () => {
+  const pin = readFileSync(new URL("PIN", atmosphere), "utf8").trim();
+  assert.equal(sandboxRevision, pin);
+  assert.equal(sandboxRevision, release.aiabRevision);
+  assert.match(forkRevision, /^[a-f0-9]{40}$/);
+  assert.match(forkUpstreamBase, /^[a-f0-9]{40}$/);
+});
+
+test("review must bind the exact current runtime rather than a tag or an inspection alone", async () => {
+  const { network, rows } = runtimeFixture();
+  const actual = check(network, rows);
+  const destinationRotationKey = (await Secp256k1Keypair.create()).did();
+  const checks = {
+    freshOwnedProject: true,
+    pinnedSourceBuiltImages: true,
+    registryEnrolled: true,
+    exactLocalTlsRoutesAndNoEgress: true,
+    unchangedStockPdsAndNoAppView: true,
+    exactMetadataReplacementNoTrustChange: true,
+  };
+  const receipt = { ...actual, destinationRotationKey, checks };
+  assert.equal(assertReviewedRuntime(receipt, actual), destinationRotationKey);
+  assert.throws(() => assertReviewedRuntime(actual, actual));
+  for (const name of Object.keys(checks)) {
+    assert.throws(
+      () =>
+        assertReviewedRuntime(
+          { ...receipt, checks: { ...checks, [name]: false } },
+          actual,
+        ),
+      undefined,
+      name,
+    );
+    const { [name]: _omitted, ...missing } = checks;
+    assert.throws(
+      () => assertReviewedRuntime({ ...receipt, checks: missing }, actual),
+      undefined,
+      `${name} missing`,
+    );
+  }
+  rows[0].State.StartedAt = "2025-03-05T13:30:00Z";
+  assert.throws(() => assertReviewedRuntime(receipt, check(network, rows)));
+});
+
+test("one-shot guard cannot be overwritten", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "moover-offline-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const guard = join(dir, "spent");
+  assert.throws(() => spendDepartureGuard(guard, "hypercerts-entryway"));
+  spendDepartureGuard(guard, project);
+  assert.throws(() => spendDepartureGuard(guard, project), { code: "EEXIST" });
+  assert.equal(readFileSync(guard, "utf8"), `${project}\n`);
+});
+
+test("departure preparation accepts explicit rootless only and refuses hosted or foreign settings", () => {
+  assertLocalDepartureEnvironment({});
+  assertLocalDepartureEnvironment({
+    DOCKER_CONTEXT: "rootless",
+    ENTRYWAY_DOCKER_CONTEXT: "rootless",
+  });
+  for (const env of [
+    { CI: "1" },
+    { GITHUB_ACTIONS: "true" },
+    { DOCKER_HOST: "unix:///var/run/docker.sock" },
+    { DOCKER_CONTEXT: "default" },
+    { ENTRYWAY_DOCKER_CONTEXT: "remote" },
+  ]) {
+    assert.throws(() => assertLocalDepartureEnvironment(env));
+  }
+});
+
+test("pinned AiaB registry may add only the consumer's four template registrations", () => {
+  const base = [{ id: "pinned-base" }];
+  const installed = [
+    ...base,
+    ...[
+      "hypercerts-entryway",
+      "entryway-fixtures",
+      "entryway-oauth-web-app",
+      "entryway-browser-client",
+    ].map((id) => ({
+      id,
+      file: `stacks/${id}.yaml`,
+      application: id,
+      definition: `stacks/${id}.definition.json`,
+    })),
+  ];
+  assertSandboxRegistry(base, installed);
+  assert.throws(() => assertSandboxRegistry(base, installed.slice(1)));
+  assert.throws(() =>
+    assertSandboxRegistry(base, [...installed, { id: "additional" }]),
+  );
+  assert.throws(() =>
+    assertSandboxRegistry(base, [
+      ...installed.slice(0, -1),
+      { ...installed.at(-1), file: "foreign.yaml" },
+    ]),
+  );
+});
+
+test("runner lifetime boundary refuses before spending the host guard", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "moover-runner-budget-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "guard");
+  const started = "2025-03-05T12:30:00Z";
+  const start = Date.parse(started);
+  const latest = start + (3600 - 900 - 120) * 1000;
+  for (const [timestamp, now] of [
+    [started, latest + 1],
+    [started, start + 3_600_000],
+    [started, start - 1],
+    ["invalid", latest],
+  ]) {
+    assert.throws(() => spendHostDepartureGuard(path, project, timestamp, now));
+    assert.throws(() => readFileSync(path), { code: "ENOENT" });
+  }
+  spendHostDepartureGuard(path, project, started, latest);
+  assert.equal(readFileSync(path, "utf8"), `${project}\n`);
+  assert.throws(() => spendHostDepartureGuard(path, project, started, latest), {
+    code: "EEXIST",
+  });
+});
+
+test("Corefile egress check accepts only the pinned stack's inert zone import", (t) => {
+  const stackCorefile =
+    ".:53 {\n  errors\n  hosts {\n    172.19.3.2 plc.atmosbox.test\n  }\n}\nimport /config/zones/*.server\n";
+  const corefileOnly = [
+    { Destination: "/config/Corefile", RW: false, Type: "bind" },
+  ];
+  const dir = mkdtempSync(join(tmpdir(), "corefile-zones-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bindZones = (source) => [
+    ...corefileOnly,
+    { Destination: "/config/zones", RW: false, Type: "bind", Source: source },
+  ];
+
+  // The pinned stack's Corefile with no zones mount: the glob matches nothing.
+  assert.doesNotThrow(() =>
+    assertNoCorefileEgress(stackCorefile, corefileOnly),
+  );
+  // A mounted but empty zones directory is equally inert.
+  assert.doesNotThrow(() =>
+    assertNoCorefileEgress(stackCorefile, bindZones(dir)),
+  );
+  // A Corefile without any import still passes as before.
+  assert.doesNotThrow(() =>
+    assertNoCorefileEgress(".:53 {\n  errors\n}\n", []),
+  );
+
+  // A mount above or below the zones directory can hide a zone file from the
+  // exact-destination check, so every such mount is refused.
+  const parent = mkdtempSync(join(tmpdir(), "corefile-parent-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  mkdirSync(join(parent, "zones"));
+  writeFileSync(join(parent, "zones", "records.server"), ".:53 {\n}\n");
+  for (const Destination of ["/config", "/config/", "/", "/config/zones/x"])
+    assert.throws(
+      () =>
+        assertNoCorefileEgress(stackCorefile, [
+          ...corefileOnly,
+          { Destination, RW: false, Type: "bind", Source: parent },
+        ]),
+      /no dns mount may cover or sit inside \/config\/zones/,
+      Destination,
+    );
+  // An unrelated sibling mount stays accepted.
+  assert.doesNotThrow(() =>
+    assertNoCorefileEgress(stackCorefile, [
+      ...corefileOnly,
+      { Destination: "/config/zones-other", RW: false, Type: "bind" },
+    ]),
+  );
+
+  // A real zone file behind the import is resolvable configuration.
+  writeFileSync(join(dir, "records.server"), ".:53 {\n}\n");
+  assert.throws(
+    () => assertNoCorefileEgress(stackCorefile, bindZones(dir)),
+    /no zone file/,
+  );
+  rmSync(join(dir, "records.server"));
+
+  // Any other import target, or import used inline, is refused.
+  assert.throws(
+    () =>
+      assertNoCorefileEgress(
+        stackCorefile.replace("/config/zones/*.server", "/etc/coredns/*.conf"),
+        corefileOnly,
+      ),
+    /unexpected Corefile import/,
+  );
+  assert.throws(
+    () =>
+      assertNoCorefileEgress(
+        ".:53 {\n  import /tmp/x.server\n}\n",
+        corefileOnly,
+      ),
+    /unexpected Corefile import/,
+  );
+  // An allowed target after another token is not a whole-line directive and
+  // never reaches the import-target check.
+  assert.throws(
+    () =>
+      assertNoCorefileEgress(
+        ".:53 {\n  errors import /config/zones/*.server\n}\n",
+        corefileOnly,
+      ),
+    /^AssertionError.*Corefile import must be a whole-line directive/,
+  );
+
+  // Egress keywords are still refused with or without the zone import.
+  for (const directive of [
+    "forward . 8.8.8.8",
+    "proxy / https://example.net",
+    "rewrite name suffix atmosbox.test example.net",
+  ]) {
+    assert.throws(
+      () =>
+        assertNoCorefileEgress(`${stackCorefile}${directive}\n`, corefileOnly),
+      /must not forward, proxy or rewrite/,
+    );
+  }
+  // A writable or unreadable zones mount is not accepted.
+  assert.throws(
+    () =>
+      assertNoCorefileEgress(
+        stackCorefile,
+        bindZones(dir).map((mount) => ({ ...mount, RW: true })),
+      ),
+    /read-only/,
+    "the Corefile mount itself being read-only does not license a writable zones mount",
+  );
+  assert.throws(
+    () =>
+      assertNoCorefileEgress(stackCorefile, [
+        ...corefileOnly,
+        { Destination: "/config/zones", RW: false, Type: "volume" },
+      ]),
+    /host bind/,
+  );
+});
+
+test("moveSettings permits only destination host replacement with separate ordered public key roles", async () => {
+  const [offline, hot, generated, stockKey, repoKey, priorRepoKey, other] =
+    await Promise.all(
+      Array.from({ length: 7 }, async () =>
+        (await Secp256k1Keypair.create()).did(),
+      ),
+    );
+  const initial = {
+    cid: "source-head",
+    operation: {
+      rotationKeys: [offline, hot],
+      verificationMethods: { atproto: priorRepoKey },
+    },
+  };
+  const destination = routes.sourceUrl;
+  const handle = "out-short.pds3.atmosbox.test";
+  const recommendation = {
+    verificationMethods: { atproto: repoKey },
+    rotationKeys: [stockKey],
+    services: {
+      atproto_pds: { type: "AtprotoPersonalDataServer", endpoint: destination },
+    },
+    alsoKnownAs: [`at://${handle}`],
+  };
+  const plan = {
+    destination,
+    handle,
+    destinationRotationKey: stockKey,
+    selected: [generated, offline, stockKey],
+  };
+  const expected = moveSettings(initial, recommendation, plan);
+  assert.deepEqual(expected.rotationKeys, plan.selected);
+  for (const selected of [
+    [generated, stockKey, offline],
+    [generated, hot, stockKey],
+    [repoKey, offline, stockKey],
+    [generated, stockKey],
+    [generated, offline, stockKey, hot],
+  ]) {
+    assert.throws(() =>
+      moveSettings(initial, recommendation, { ...plan, selected }),
+    );
+  }
+  assert.throws(() =>
+    moveSettings(initial, recommendation, {
+      ...plan,
+      destination: routes.destinationUrls[0],
+    }),
+  );
+  assert.throws(() =>
+    moveSettings(initial, recommendation, {
+      ...plan,
+      destinationRotationKey: other,
+    }),
+  );
+  assert.throws(() =>
+    moveSettings(initial, recommendation, {
+      ...plan,
+      handle: "another.pds3.atmosbox.test",
+    }),
+  );
+  const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+  const doc = plc.formatDidDoc({ did, ...expected });
+  assertPlcDocument(doc, did, expected);
+  assert.throws(() =>
+    assertPlcDocument(doc, "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb", expected),
+  );
+  assert.throws(() =>
+    assertPlcDocument(
+      plc.formatDidDoc({
+        did,
+        ...expected,
+        verificationMethods: { atproto: hot },
+      }),
+      did,
+      expected,
+    ),
+  );
+  await assert.rejects(
+    assertSuccessor({
+      initial,
+      expected,
+      did,
+      document: doc,
+      operation: {
+        ...expected,
+        type: "plc_operation",
+        prev: "unexpected-head",
+        sig: "forged",
+      },
+      audit: [],
+    }),
+  );
+  await assert.rejects(
+    assertSuccessor({
+      initial,
+      expected,
+      did,
+      document: doc,
+      operation: {
+        ...expected,
+        type: "plc_operation",
+        prev: initial.cid,
+        sig: "forged",
+      },
+      audit: [],
+    }),
+  );
+});
+
+test("paused import requires actual commit, all records and no missing blob or hidden page", () => {
+  const status = {
+    activated: false,
+    repoCommit: "signed-source-car-root",
+    indexedRecords: 2,
+    expectedBlobs: 1,
+    importedBlobs: 1,
+  };
+  const report = {
+    status,
+    missing: { blobs: [] },
+    inventory: { records: [{}, {}], blobs: [{}] },
+    initialCommit: "signed-source-car-root",
+  };
+  assertPausedInventory(report);
+  assert.throws(() =>
+    assertPausedInventory({
+      ...report,
+      missing: { blobs: [], cursor: "other-page" },
+    }),
+  );
+  assert.throws(() =>
+    assertPausedInventory({
+      ...report,
+      missing: { blobs: [{ cid: "missing" }] },
+    }),
+  );
+  for (const delta of [
+    { repoCommit: "empty" },
+    { activated: true },
+    { indexedRecords: 1 },
+    { importedBlobs: 0 },
+    { expectedBlobs: 0, importedBlobs: 0 },
+  ]) {
+    assert.throws(() =>
+      assertPausedInventory({ ...report, status: { ...status, ...delta } }),
+    );
+  }
+});
+
+test("old-source access distinguishes inactive identity, known refusal and unrelated errors", () => {
+  const identity = {
+    did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+    email: "synthetic@example.test",
+  };
+  const response = (status, body) => ({
+    status,
+    content: Buffer.from(JSON.stringify(body)),
+  });
+  assert.deepEqual(
+    sessionObservation(response(400, { error: "InvalidToken" }), identity),
+    { state: "denied" },
+  );
+  assert.deepEqual(
+    sessionObservation(response(200, { ...identity, active: false }), identity),
+    { state: "inactive" },
+  );
+  assert.throws(() =>
+    sessionObservation(
+      response(200, { ...identity, active: false }),
+      identity,
+      true,
+    ),
+  );
+  assert.throws(() =>
+    sessionObservation(response(200, { ...identity, active: true }), identity),
+  );
+  assert.throws(() =>
+    sessionObservation(
+      response(200, { ...identity, did: "other", active: false }),
+      identity,
+    ),
+  );
+  assert.throws(() =>
+    sessionObservation(response(503, { error: "InvalidToken" }), identity),
+  );
+});
+
+test("partial observation is read-only and does not confuse unavailable, diverged or active with success", async (t) => {
+  const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+  const source = routes.destinationUrls[0];
+  const destination = routes.sourceUrl;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    calls.push([url.origin, url.pathname, options.method]);
+    if (url.origin === source) throw new Error("unavailable");
+    assert.equal(url.origin, destination);
+    return Response.json({ did, active: true });
+  });
+  const read = async (suffix) =>
+    suffix
+      ? { prev: "foreign" }
+      : {
+          id: did,
+          service: [
+            {
+              id: "#atproto_pds",
+              type: "AtprotoPersonalDataServer",
+              serviceEndpoint: destination,
+            },
+          ],
+        };
+  assert.deepEqual(
+    await observePartial({
+      read,
+      initial: { cid: "saved" },
+      source,
+      destination,
+      did,
+    }),
+    ["diverged", "destination", "unavailable", "active"],
+  );
+  assert.deepEqual(
+    calls,
+    [source, destination].map((origin) => [
+      origin,
+      "/xrpc/com.atproto.sync.getRepoStatus",
+      "GET",
+    ]),
+  );
+});
+
+test("exact audit excludes added, duplicated and nullified history", () => {
+  const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+  const history = [
+    { cid: "genesis", operation: { prev: null } },
+    { cid: "successor", operation: { prev: "genesis" } },
+  ];
+  const audit = history.map((entry) => ({ ...entry, did, nullified: false }));
+  assertDepartureAudit(audit, did, history);
+  assert.throws(() =>
+    assertDepartureAudit([audit[0], audit[0], audit[1]], did, history),
+  );
+  assert.throws(() =>
+    assertDepartureAudit(
+      [audit[0], { ...audit[1], nullified: true }],
+      did,
+      history,
+    ),
+  );
+  assert.throws(() =>
+    assertDepartureAudit(
+      [audit[0], { ...audit[1], did: "different" }],
+      did,
+      history,
+    ),
+  );
+  assert.throws(() => assertDepartureAudit(audit.slice(1), did, history));
+});
+
+const writeEndpoint = {
+  origin: routes.destinationUrls[0],
+  pathname: "/xrpc/com.atproto.server.deactivateAccount",
+  method: "POST",
+};
+const attempt = (result) => ({ ...writeEndpoint, result });
+const validNonceChallenge = {
+  status: 401,
+  nonce: true,
+  error: "InvalidToken",
+  wwwAuthenticate: 'DPoP error="use_dpop_nonce"',
+};
+const accepted = { ...writeEndpoint, outcome: 200 };
+const refused = { ...writeEndpoint, outcome: "auth-refusal" };
+
+test("one verified DPoP challenge followed by success is one accepted write", () => {
+  const success = attempt({ status: 200 });
+  assert.deepEqual(
+    matchDepartureAttempts([attempt(validNonceChallenge), success], [accepted]),
+    [success],
+  );
+  const bodyChallenge = attempt({
+    status: 400,
+    nonce: true,
+    error: "use_dpop_nonce",
+  });
+  assert.deepEqual(
+    matchDepartureAttempts([bodyChallenge, success], [accepted]),
+    [success],
+  );
+  assert.throws(() =>
+    matchDepartureAttempts(
+      [attempt(validNonceChallenge), { ...success, origin: routes.sourceUrl }],
+      [accepted],
+    ),
+  );
+});
+
+test("a lone or malformed DPoP challenge cannot authorize password fallback", () => {
+  for (const challenge of [
+    validNonceChallenge,
+    { ...validNonceChallenge, nonce: false },
+    { ...validNonceChallenge, wwwAuthenticate: undefined },
+    {
+      ...validNonceChallenge,
+      wwwAuthenticate: 'Bearer error="use_dpop_nonce"',
+    },
+  ]) {
+    assert.throws(() =>
+      matchDepartureAttempts([attempt(challenge)], [refused]),
+    );
+  }
+});
+
+test("a definite terminal deactivation refusal is distinct from the password write", () => {
+  const refusal = attempt({
+    status: 401,
+    nonce: true,
+    error: "InvalidToken",
+    wwwAuthenticate: 'DPoP error="invalid_token"',
+  });
+  assert.deepEqual(matchDepartureAttempts([refusal], [refused]), [refusal]);
+  const success = attempt({ status: 200 });
+  assert.deepEqual(
+    matchDepartureAttempts(
+      [attempt(validNonceChallenge), refusal, success],
+      [refused, accepted],
+    ),
+    [refusal, success],
+  );
+});
+
+test("403 ScopeMissingError permits only the deactivation fallback followed by one success", () => {
+  const scope = attempt({
+    status: 403,
+    nonce: true,
+    error: "ScopeMissingError",
+  });
+  const success = attempt({ status: 200 });
+  assert.deepEqual(
+    matchDepartureAttempts([scope, success], [refused, accepted]),
+    [scope, success],
+  );
+  assert.throws(() =>
+    matchDepartureAttempts(
+      [attempt({ ...scope.result, status: 401 })],
+      [refused],
+    ),
+  );
+  for (const other of [
+    { method: "GET" },
+    { pathname: "/xrpc/com.atproto.server.activateAccount" },
+  ])
+    assert.throws(() =>
+      matchDepartureAttempts(
+        [{ ...scope, ...other }],
+        [{ ...refused, ...other }],
+      ),
+    );
+  assert.throws(() =>
+    sessionObservation(
+      { status: 403, content: Buffer.from('{"error":"ScopeMissingError"}') },
+      {},
+    ),
+  );
+});
+
+test("duplicate success cannot qualify as one accepted write", () => {
+  const success = attempt({ status: 200 });
+  assert.throws(() => matchDepartureAttempts([success, success], [accepted]));
+  assert.throws(() =>
+    matchDepartureAttempts(
+      [attempt(validNonceChallenge), success, success],
+      [accepted],
+    ),
+  );
+});
+
+test("a request missing its response is ambiguous even when another request succeeded", () => {
+  const success = attempt({ status: 200 });
+  for (const attempts of [
+    [attempt(), success],
+    [success, attempt()],
+    [attempt(validNonceChallenge), attempt()],
+    [attempt()],
+  ]) {
+    assert.throws(() => matchDepartureAttempts(attempts, [accepted]));
+    assert.throws(() => matchDepartureAttempts(attempts, [refused]));
+  }
+});
+
+test("selection alone does not authorize the runner", () => {
+  assert.throws(() => consumeRunnerDeparture());
+});
+
+test("the launcher hashes every file the browser runner imports", () => {
+  const testsRoot = new URL("../", import.meta.url);
+  const launcher = readFileSync(
+    new URL("run-outgoing-moover.mjs", import.meta.url),
+    "utf8",
+  );
+  const inventory = new Set(
+    [...launcher.matchAll(/^ {4}"(tests\/[^"]+|package-lock\.json)",$/gm)].map(
+      ([, path]) => path,
+    ),
+  );
+  const closure = new Set();
+  const visit = (relative) => {
+    if (closure.has(relative)) return;
+    closure.add(relative);
+    const source = readFileSync(
+      new URL(relative, new URL("../", testsRoot)),
+      "utf8",
+    );
+    for (const [, specifier] of source.matchAll(
+      /(?:from|import\()\s*"(\.{1,2}\/[^"]+\.mjs)"/g,
+    )) {
+      visit(join(relative, "..", specifier).replaceAll("\\", "/"));
+    }
+  };
+  visit("tests/outgoing-moover.playwright.config.mjs");
+  visit("tests/browser/outgoing-moover-journey.spec.mjs");
+  for (const path of closure) {
+    assert.ok(inventory.has(path), `launcher does not hash ${path}`);
+  }
+  // pds-release.mjs reads the release record; the record is bound too.
+  assert.ok(inventory.has("tests/atmosphere/pds-release.json"));
+  assert.ok(!inventory.has("tests/support/helpers/outgoing-goat.mjs"));
+  assert.ok(inventory.has("tests/support/helpers/outward-sandbox.mjs"));
+});
+
+test("the departure spec signs in and stages through the shared drivers and reads rejections from the recorder", () => {
+  const spec = readFileSync(
+    new URL("../browser/outgoing-moover-journey.spec.mjs", import.meta.url),
+    "utf8",
+  );
+  const inventory = readFileSync(
+    new URL("run-outgoing-moover.mjs", import.meta.url),
+    "utf8",
+  );
+  for (const call of [
+    "signInThroughFork(",
+    "stageWizardToReview(",
+    "terminalOauthLeg(",
+    "sessionsLeg(",
+    "zeroMoveLeg(",
+    "recordTraffic(",
+  ])
+    assert.ok(spec.includes(call), call);
+  // The shared modules the spec reaches are hashed by the departure inspector.
+  for (const path of [
+    "outgoing-moover-drivers",
+    "outgoing-moover-fork-surface",
+    "outgoing-moover-legs",
+    "outgoing-moover-preflight",
+    "outgoing-moover-traffic",
+  ])
+    assert.ok(inventory.includes(`"tests/support/${path}.mjs",`), path);
+  // The sign-in is no longer spelled in the spec, and a rejection's headers
+  // and body are no longer read lazily after the fact.
+  for (const leftover of [
+    "sign-in-handle",
+    "/auth/verify",
+    "/auth/consent",
+    "enterSignInCode",
+    "#new-pds",
+    '.headerValue("www-authenticate")',
+    '.headerValue("dpop-nonce")',
+    ".json().catch(",
+  ])
+    assert.ok(!spec.includes(leftover), leftover);
+  // The staged account is the spec's own destination identity.
+  assert.match(spec, /account: \{\s*email: destIdentity\.email,/);
+});
+
+test("the departure refuses Spaces probes, ticks the warning through the surface and judges late writes", () => {
+  const read = (name) =>
+    readFileSync(new URL(`../browser/${name}`, import.meta.url), "utf8");
+  const journey = read("outgoing-moover-journey.spec.mjs");
+  const control = read("outgoing-moover-control.spec.mjs");
+  const main = read("outgoing-moover-preflight.spec.mjs");
+  // The Spaces opt-in is run-level: only the preflight's closing stage judges
+  // Spaces, with spacesLeg, on the same snapshot as both legs' zero-move judge.
+  assert.doesNotMatch(journey, /spacesJudgedByRun|spacesLeg/);
+  assert.doesNotMatch(control, /spacesJudgedByRun|spacesLeg/);
+  const optIn = /zeroMoveLeg\(records, \{ spacesJudgedByRun: true \}\)/g;
+  assert.equal(main.match(optIn)?.length, 2);
+  assert.equal(main.match(/zeroMoveLeg\(/g).length, 2);
+  const closing = main.slice(main.indexOf('"natural-token-refresh"'));
+  assert.match(closing, /spacesLeg\(records, traffic\.destinationMarks\(\)\)/);
+  assert.match(
+    closing,
+    /zeroMoveLeg\(records, \{ spacesJudgedByRun: true \}\)/,
+  );
+  assert.equal(closing.match(/traffic\.snapshot\(\)/g).length, 1);
+  // M2: the warning is waited for and ticked through the surface entries.
+  assert.match(journey, /wizard\.spacesLeftBehind\.selector\)\.waitFor\(\)/);
+  assert.match(
+    journey,
+    /wizard\.acceptSpacesLeftBehind\.selector\)\.check\(\)/,
+  );
+  assert.doesNotMatch(
+    journey,
+    /#accept-spaces-left-behind|#spaces-left-behind/,
+  );
+  // m3: the operation check refuses a recorder-classified unexpected write.
+  assert.match(journey, /kind === "write-unexpected"/);
+  // m4: the final check also runs after the browser has closed.
+  assert.match(
+    journey,
+    /await browser\.close\(\);\s*browser = undefined;\s*(\/\/[^\n]*\n\s*)*await traffic\.onlyOperations\(cutoverOperations\);/,
+  );
+});
+
+test("the launcher resolves the recorded image and launcher bytes and keeps managed config separate", () => {
+  const launcher = readFileSync(
+    new URL("run-outgoing-moover.mjs", import.meta.url),
+    "utf8",
+  );
+  assert.match(launcher, /recordedImageId/);
+  assert.match(launcher, /tests\/support\/start-pds\.mjs/);
+  assert.match(launcher, /assert\.equal\(configDigest\("browser"\), config\)/);
+  assert.ok(!/\["pds1", "pds2", "browser"\]/.test(launcher));
+});
+
+// Plan 012 K1a: the no-fallback control runtime differs from the main one in
+// exactly the fork's two resolution settings.
+const withControlOrigins = (rows) => {
+  const { Env } = rows[roleIndex("pds-moover")].Config;
+  for (const name of ["PUBLIC_HANDLE_RESOLVER_URL", "PUBLIC_PLC_DIRECTORY_URL"])
+    Env[Env.findIndex((pair) => pair.startsWith(`${name}=`))] =
+      `${name}=${controlWrongOrigin}`;
+};
+
+test("the control origin is a wrong but valid in-sandbox HTTPS origin and no resolver, directory or production host", () => {
+  const origin = new URL(controlWrongOrigin);
+  assert.equal(origin.protocol, "https:");
+  assert.ok(origin.hostname.endsWith(".atmosbox.test"));
+  assert.ok(
+    ![routes.entrywayUrl, routes.plcUrl, forkOrigin].includes(
+      controlWrongOrigin,
+    ),
+  );
+  assert.equal(controlWrongOrigin, routes.mailpitUrl);
+});
+
+test("control fingerprint differs from the main one only in the fork container, and each launcher refuses the other's runtime", async () => {
+  const main = runtimeFixture();
+  const control = runtimeFixture();
+  withControlOrigins(control.rows);
+  const mainOptions = { ...launcherOptions, variant: "main" };
+  const controlOptions = { ...launcherOptions, variant: "control" };
+  // Omitting the variant is the main variant, unchanged.
+  assert.deepEqual(
+    check(main.network, main.rows),
+    check(main.network, main.rows, mainOptions),
+  );
+  const mainPrint = check(main.network, main.rows);
+  const controlPrint = check(control.network, control.rows, controlOptions);
+  assert.equal(mainPrint.network, controlPrint.network);
+  const differing = mainPrint.containers
+    .filter(
+      (item, index) =>
+        item.fingerprint !== controlPrint.containers[index].fingerprint,
+    )
+    .map(({ role }) => role);
+  assert.deepEqual(differing, ["pds-moover"]);
+  // Cross refusal: neither variant accepts the other's environment.
+  assert.throws(() => check(control.network, control.rows));
+  assert.throws(() => check(main.network, main.rows, controlOptions));
+  // A control with only one wrong value, or an unknown variant, is refused.
+  const half = runtimeFixture();
+  withControlOrigins(half.rows);
+  const env = half.rows[roleIndex("pds-moover")].Config.Env;
+  env[env.findIndex((pair) => pair.startsWith("PUBLIC_PLC_DIRECTORY_URL="))] =
+    `PUBLIC_PLC_DIRECTORY_URL=${routes.plcUrl}`;
+  assert.throws(() => check(half.network, half.rows, controlOptions));
+  assert.throws(() =>
+    check(main.network, main.rows, { ...launcherOptions, variant: "other" }),
+  );
+  // A review recorded for one variant does not match the other's runtime.
+  const checks = {
+    freshOwnedProject: true,
+    pinnedSourceBuiltImages: true,
+    registryEnrolled: true,
+    exactLocalTlsRoutesAndNoEgress: true,
+    unchangedStockPdsAndNoAppView: true,
+    exactMetadataReplacementNoTrustChange: true,
+  };
+  const destinationRotationKey = (await Secp256k1Keypair.create()).did();
+  const mainReview = { ...mainPrint, destinationRotationKey, checks };
+  const controlReview = { ...controlPrint, destinationRotationKey, checks };
+  assert.equal(
+    assertReviewedRuntime(mainReview, mainPrint),
+    destinationRotationKey,
+  );
+  assert.equal(
+    assertReviewedRuntime(controlReview, controlPrint),
+    destinationRotationKey,
+  );
+  assert.throws(() => assertReviewedRuntime(mainReview, controlPrint));
+  assert.throws(() => assertReviewedRuntime(controlReview, mainPrint));
+});
+
+test("the launcher takes the control variant only for an inspection", () => {
+  const launcher = readFileSync(
+    new URL("run-outgoing-moover.mjs", import.meta.url),
+    "utf8",
+  );
+  assert.match(launcher, /mode === "--inspect" && reviewPath === "--variant"/);
+  assert.match(launcher, /control \? "control" : "main"/);
+});
+
+test("a FIFO review path refuses the one-shot launch at once instead of hanging", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "run-once-fifo-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fifo = join(dir, "review.json");
+  assert.equal(spawnSync("mkfifo", [fifo]).status, 0);
+  const launcher = join(import.meta.dirname, "run-outgoing-moover.mjs");
+  const result = spawnSync(
+    process.execPath,
+    [launcher, "--run-once", dir, "project", fifo],
+    { encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  assert.equal(result.error, undefined, "the launcher must not hang");
+  assert.equal(result.status, 1);
+});
