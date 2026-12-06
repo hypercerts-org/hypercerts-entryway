@@ -983,7 +983,10 @@ async function servingApp(t, { activated = true } = {}) {
     runtime,
     basic,
     bootstrap: await serve(runtime.app),
-    serving,
+    /** The serving app's server; null until `activate()` has run. */
+    get serving() {
+      return serving;
+    },
     activate,
     place: (hostId, name, status = "active") =>
       insertPlacedAccount(
@@ -1113,8 +1116,11 @@ test("drain-start takes exactly two integers and two non-empty strings, and writ
   const admin = f.basic(f.config.adminPassword);
   const good = await drainRequest(f);
   const { commandKey, ...withoutKey } = good;
+  const { targetHostId, ...withoutTarget } = good;
   for (const body of [
     withoutKey,
+    // The route requires the destination, although the store takes its absence.
+    withoutTarget,
     { ...good, extra: true },
     { ...good, revision: "1" },
     { ...good, expectedLifecycleVersion: 1.5 },
@@ -1348,6 +1354,29 @@ test("status lists an item that carries an error code, with its DID and code", a
   // A blocked item still waits.
   assert.deepEqual(status.drain.counts, waiting(2));
   assert.deepEqual(json(await get(f.serving, showPath(), admin)).drain, status);
+});
+
+test("a run that is complete is still answered as that run, with no gate", async (t) => {
+  const f = await servingApp(t);
+  const admin = f.basic(f.config.adminPassword);
+  // A host with no accounts: nothing is left to move, so the run can end.
+  const run = json(
+    await post(f.serving, drainPath(), admin, await drainRequest(f)),
+  );
+  assert.deepEqual(run.counts, waiting(0));
+  const drains = createPdsDrainStore(f.db, f.runtime.pdsLifecycle);
+  await drains.complete(run.id, run.version);
+  const status = json(await get(f.serving, drainPath(), admin));
+  assert.deepEqual(status.drain, await drains.read("host"));
+  assert.equal(status.drain.state, "complete");
+  assert.equal(status.drain.version, run.version + 1);
+  assert.ok(status.drain.endedAt !== null);
+  assert.deepEqual(status.drain.counts, waiting(0));
+  assert.equal(status.gate, null);
+  const shown = json(await get(f.serving, showPath(), admin));
+  assert.deepEqual(shown.drain, status);
+  // The run's end leaves the lifecycle to the operator.
+  assert.equal(shown.host.lifecycle, "draining");
 });
 
 test("the bootstrap app has no drain routes, and its show carries no drain", async (t) => {
