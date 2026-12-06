@@ -606,7 +606,10 @@ test(
 
 test(
   "a second worker that reads an item while the first is still admitting its move starts that move under the same id",
-  { timeout: 5000 },
+  // A held move that is never released must fail the test, not hang the
+  // suite. On PostgreSQL the tests of this file have taken up to 72 seconds,
+  // so the limit leaves room above the slowest of them.
+  { timeout: 120_000 },
   async (t) => {
     const f = await fixture(t);
     const [alice, bob, carol] = await placeThree(f);
