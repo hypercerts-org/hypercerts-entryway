@@ -109,7 +109,7 @@ export type UnreservedDecoder = {
   /** The operation row and its attempts; returns the hosts they name. */
   references(group: OperationGroup, context: ProofContext): HostReference[];
   /** Journal, host reference, custody history, observations, own state. */
-  evidence(group: OperationGroup, context: ProofContext): void;
+  evidence(group: OperationGroup, context: ProofContext): Promise<void>;
 };
 export type DecoderRegistry = {
   byKind: ReadonlyMap<string, OperationDecoder>;
@@ -350,7 +350,11 @@ function referencesCandidate(
   );
 }
 
-/** Inventories and observations of one operation name each other. */
+/**
+ * An inventory of a group names one observation of the same account in that
+ * group, with an equal snapshot. The converse is not required: the inventory
+ * is one row per account, which each new observation takes over.
+ */
 function assertInventoryPairs(group: OperationGroup): void {
   for (const { row, inventory } of group.inventories) {
     if (inventory.did !== row.did || !inventory.observation) unmapped();
@@ -366,12 +370,6 @@ function assertInventoryPairs(group: OperationGroup): void {
     )
       unmapped();
   }
-  if (
-    group.observations.some(
-      ({ row }) => !group.inventories.some((item) => item.row.did === row.did),
-    )
-  )
-    unmapped();
 }
 
 /**
@@ -483,13 +481,13 @@ function assertUnreservedReferences(
  * Evidence of an operation without a reservation: the decoder of its kind
  * reads it, and when it has none there must be none.
  */
-function assertUnreservedEvidence(
+async function assertUnreservedEvidence(
   group: OperationGroup,
   context: ProofContext,
   registry: DecoderRegistry,
-): void {
+): Promise<void> {
   const decoder = unreservedDecoder(group, registry);
-  if (decoder) decoder.evidence(group, context);
+  if (decoder) await decoder.evidence(group, context);
   else if (!namesNoHost(group)) unmapped();
 }
 
@@ -549,9 +547,14 @@ export async function assertOperationsDecoded(
       const decoder =
         registry.byKind.get(group.operation.kind) ?? registry.undecoded;
       await decoder.evidence(group, context);
-    } else assertUnreservedEvidence(group, context, registry);
+    } else await assertUnreservedEvidence(group, context, registry);
     assertInventoryPairs(group);
   }
+  // The inventory is one row per account, so every account with an observation
+  // has one, whichever operation made the observation.
+  const inventoried = new Set(evidence.inventories.map((row) => row.did));
+  for (const { did } of evidence.observations)
+    if (!inventoried.has(did)) unmapped();
   // Rows of a host-free namespace are skipped, unparsed; any other is unmapped.
   for (const { namespace } of otherState)
     if (

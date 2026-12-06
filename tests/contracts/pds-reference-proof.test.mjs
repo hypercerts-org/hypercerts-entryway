@@ -82,19 +82,29 @@ async function world(t) {
     placement: seeded.placement(db),
     registryVerifier: seeded.verifier,
   });
-  // The directory publishes exactly the signed genesis the registration saved.
-  accounts.plcClient.getAuditableLog = async (did) => {
-    const operation = (await db.get("registration:host-references", did))
-      .signedGenesis;
-    return [
-      {
+  // The directory publishes the signed genesis the registration saved and,
+  // from then on, every operation Entryway sends it: the log only grows.
+  const published = new Map();
+  const auditLog = async (did) => {
+    const operations = published.get(did) ?? [
+      (await db.get("registration:host-references", did)).signedGenesis,
+    ];
+    return Promise.all(
+      operations.map(async (operation) => ({
         did,
         operation,
         cid: String(await cidForCbor(operation)),
         nullified: false,
         createdAt: new Date().toISOString(),
-      },
-    ];
+      })),
+    );
+  };
+  accounts.plcClient.getAuditableLog = auditLog;
+  accounts.plcClient.getLastOp = async (did) =>
+    (await auditLog(did)).at(-1).operation;
+  accounts.plcClient.sendOperation = async (did, operation) => {
+    const sent = (await auditLog(did)).map((entry) => entry.operation);
+    published.set(did, [...sent, operation]);
   };
   const signups = {};
   for (const id of ["one", "two"]) {
@@ -357,7 +367,7 @@ function unaccountedAlterations({ db, signups }, { operation, attempt }) {
     db.insert("authority_operations", {
       ...operation,
       id,
-      kind: "custody-observe",
+      kind: "unregistered-kind",
       ...changes,
     });
   const beside = async (evidence) => {
@@ -439,6 +449,390 @@ function unaccountedAlterations({ db, signups }, { operation, attempt }) {
           operationId: id,
         }),
       ),
+  };
+}
+
+const UPDATE_ACCOUNT_HANDLE = "com.atproto.admin.updateAccountHandle";
+
+/**
+ * Run one account action that observes custody, through the product code. As
+ * `performed`, and every custody row that names the operation, each with a way
+ * to alter it. `observations` are in the order the writer made them, each as
+ * its row and parsed value, `events` their observed events, `record` the
+ * custody record the last observation ends with.
+ */
+async function observed(db, action) {
+  const left = await performed(db, action);
+  const { operation, alter } = left;
+  const id = operation.id;
+  const of = async (table, names) => (await db.read(table)).filter(names);
+  const history = await of("custody_history", (row) => row.operation_id === id);
+  const observations = (
+    await of(
+      "custody_observations",
+      (row) => JSON.parse(row.value).operationId === id,
+    )
+  )
+    .map((row) => ({ row, value: JSON.parse(row.value) }))
+    // As the writer made them, whatever order the dialect returns rows in.
+    .sort((a, b) =>
+      a.value.at === b.value.at
+        ? a.value.entries.length - b.value.entries.length
+        : a.value.at.localeCompare(b.value.at),
+    );
+  const attempts = await of(
+    "external_operation_attempts",
+    (row) => row.operation_id === id,
+  );
+  const did = observations[0].row.did;
+  const last = observations.at(-1).value;
+  const [record] = await of(
+    "custody_operations",
+    (row) => row.did === did && row.cid === last.entries.at(-1).cid,
+  );
+  const changed = (text, change) => JSON.stringify(change(JSON.parse(text)));
+  return {
+    ...left,
+    id,
+    did,
+    attempts,
+    observations,
+    record,
+    signed: history.find((row) => row.kind === "signed"),
+    events: history.filter((row) => row.kind === "observed"),
+    publication: attempts.find((row) => row.step === "publish-handle"),
+    call: attempts.find((row) => row.step === UPDATE_ACCOUNT_HANDLE),
+    alter: {
+      ...alter,
+      attempt: (row, changes) =>
+        db.update("external_operation_attempts", changes, sql`id = ${row.id}`),
+      event: (event, changes) =>
+        db.update("custody_history", changes, sql`id = ${event.id}`),
+      removeEvent: (event) =>
+        db.remove("custody_history", sql`id = ${event.id}`),
+      observation: (row, change) =>
+        db.update(
+          "custody_observations",
+          { value: changed(row.value, change) },
+          sql`id = ${row.id}`,
+        ),
+      record: (change) =>
+        db.update(
+          "custody_operations",
+          { operation: changed(record.operation, change) },
+          sql`did = ${did} AND cid = ${record.cid}`,
+        ),
+      inventory: async (change) => {
+        const [row] = await of(
+          "migration_custody_inventory",
+          (item) => item.did === did,
+        );
+        await db.update(
+          "migration_custody_inventory",
+          { value: changed(row.value, change) },
+          sql`did = ${did}`,
+        );
+      },
+      removeInventory: () =>
+        db.remove("migration_custody_inventory", sql`did = ${did}`),
+    },
+  };
+}
+
+/**
+ * Every way a completed handle change can differ from what its writer leaves.
+ * Alone, each keeps the authority unmapped.
+ */
+function handleAlterations({ db, signups }, change) {
+  const { id, did, alter, publication, call, signed, observations, events } =
+    change;
+  const copy = (attempt, changes) =>
+    db.insert("external_operation_attempts", {
+      ...attempt,
+      id: `extra-${attempt.id}`,
+      ...changes,
+    });
+  const journalOf = (account) =>
+    db.set("operations", `handle:${account}`, {
+      ...change.journal.value,
+      id: `handle:${account}`,
+      did: account,
+    });
+  /** The signed update as stored and as the directory published it, changed alike. */
+  const publishedAlike = async (changeOf) => {
+    await alter.record(changeOf);
+    await alter.observation(observations.at(-1).row, (value) => ({
+      ...value,
+      entries: value.entries.map((entry) =>
+        entry.cid === signed.cid
+          ? { ...entry, operation: changeOf(entry.operation) }
+          : entry,
+      ),
+    }));
+  };
+  return {
+    "the operation is not complete": () =>
+      alter.operation({ state: "running" }),
+    "the operation is pending": () => alter.operation({ pending: true }),
+    "the publication went to a host's address": () =>
+      alter.attempt(publication, { target: "https://three.example/" }),
+    "the publication's target is not a URL": () =>
+      alter.attempt(publication, { target: "plc.example" }),
+    "the publication is of another method": () =>
+      alter.attempt(publication, { method: "plc.getDocument" }),
+    "the publication is not acknowledged": () =>
+      alter.attempt(publication, { state: "dispatched" }),
+    "the administrator call is not acknowledged": () =>
+      alter.attempt(call, { state: "dispatched" }),
+    "the administrator call went to no host": () =>
+      alter.attempt(call, { target: "https://nowhere.example/" }),
+    "an attempt is of another step": () =>
+      copy(call, {
+        step: "create-account",
+        method: "com.atproto.server.createAccount",
+      }),
+    "a second administrator call went to another host": () =>
+      copy(call, { target: "https://two.example/" }),
+    "the signed update was published by no attempt": () =>
+      db.remove("external_operation_attempts", sql`id = ${publication.id}`),
+    "a second signed event claims the operation": () =>
+      db.insert("custody_history", { ...signed, id: "second-signed-event" }),
+    "the signed event has other provenance": () =>
+      alter.event(signed, { provenance: "synthetic-fixture" }),
+    "the signed event names a supporting observation": async () =>
+      alter.event(signed, {
+        supporting_observation_id: (await db.read("custody_observations")).find(
+          (row) =>
+            JSON.parse(row.value).operationId === signups.one.operationId,
+        ).id,
+      }),
+    "the signed event is about another account": () =>
+      alter.event(signed, { did: OTHER_ACCOUNT }),
+    "the signed event is removed": () => alter.removeEvent(signed),
+    "the signed update names another host": () =>
+      publishedAlike((facts) => ({
+        ...facts,
+        services: {
+          ...facts.services,
+          atproto_pds: {
+            ...facts.services.atproto_pds,
+            endpoint: "https://three.example",
+          },
+        },
+      })),
+    "the signed update changes the rotation keys": () =>
+      publishedAlike((facts) => ({
+        ...facts,
+        rotationKeys: facts.rotationKeys.slice(1),
+      })),
+    "the signed update changes a verification method": () =>
+      publishedAlike((facts) => ({ ...facts, verificationMethods: {} })),
+    "the signed update's prev names no custody record of the account": () =>
+      alter.record((facts) => ({
+        ...facts,
+        prev: `bafyreienocustodyrecordoftheaccount${"q".repeat(25)}`,
+      })),
+    "the signed update's prev is null": () =>
+      alter.record((facts) => ({ ...facts, prev: null })),
+    "an event is neither the signed update nor an observation's": () =>
+      db.insert("custody_history", {
+        ...events[0],
+        id: "loose-event",
+        kind: "nullified",
+        provenance: "directory-asserted-nullification",
+        supporting_observation_id: null,
+      }),
+    "the journal is not complete": () =>
+      alter.journal({ phase: "pds-pending" }),
+    "the journal has a field its writer does not set": () =>
+      alter.journal({ status: "active" }),
+    "the journal is of another kind": () => alter.journal({ kind: "status" }),
+    "the journal is of another account": async () => {
+      await db.delete("operations", change.journal.key);
+      await journalOf(OTHER_ACCOUNT);
+    },
+    "a second journal row names the operation": () => journalOf(OTHER_ACCOUNT),
+    "a pending-refresh row has another shape": () =>
+      db.set("custody:refresh-pending", did, {
+        error: "SomethingElse",
+        operationId: id,
+      }),
+    "a pending-refresh row of another account names the operation": () =>
+      db.set("custody:refresh-pending", OTHER_ACCOUNT, {
+        error: "CustodyEvidenceUnavailable",
+        operationId: id,
+      }),
+    "a host-reference row names the operation": async () =>
+      db.set("registration:host-references", OTHER_ACCOUNT, {
+        ...(await db.get("registration:host-references", did)),
+        did: OTHER_ACCOUNT,
+        operationId: id,
+      }),
+  };
+}
+
+/**
+ * Every way the custody evidence an operation holds can differ from what its
+ * writer leaves. Alone, each keeps the authority unmapped. The last
+ * observation of the operation is the one altered.
+ */
+function custodyAlterations({ db, signups }, change) {
+  const { did, alter, observations, events } = change;
+  const signup = signups.one.did === did ? signups.one : signups.two;
+  const last = observations.at(-1).row;
+  const own = events.filter(
+    (event) => event.supporting_observation_id === last.id,
+  );
+  const value = (changeOf) => alter.observation(last, changeOf);
+  const { entries } = observations.at(-1).value;
+  return {
+    "an entry of an observation has no custody record": () =>
+      db.remove(
+        "custody_operations",
+        sql`did = ${did} AND cid = ${entries.at(-1).cid}`,
+      ),
+    "an entry of an observation names a CID that is no custody record":
+      async () => {
+        // The shape of a CID, so the observation stays valid evidence.
+        const cid = `bafyreientrythatisnocustodyrecord${"a".repeat(26)}`;
+        await alter.event(
+          own.find((event) => event.cid === entries[0].cid),
+          {
+            cid,
+          },
+        );
+        await value((held) => ({
+          ...held,
+          entries: held.entries.map((entry, index) =>
+            index ? entry : { ...entry, cid },
+          ),
+          snapshot: {
+            ...held.snapshot,
+            chain: [cid, ...held.snapshot.chain.slice(1)],
+          },
+        }));
+      },
+    "an entry's stored operation differs from the entry": () =>
+      alter.record((facts) => ({
+        ...facts,
+        alsoKnownAs: ["at://elsewhere.example"],
+      })),
+    "an observation is missing an observed event": () =>
+      alter.removeEvent(own[0]),
+    "an observation has an extra observed event": () =>
+      db.insert("custody_history", { ...own[0], id: "extra-observed-event" }),
+    "an observed event has other provenance": () =>
+      alter.event(own[0], {
+        provenance: "directory-asserted-nullification",
+      }),
+    "an observed event is of another kind": () =>
+      alter.event(own[0], { kind: "nullified" }),
+    "an observed event is about another account": () =>
+      alter.event(own[0], { did: OTHER_ACCOUNT }),
+    "the events of an observation name another operation than its value":
+      async () => {
+        for (const event of own)
+          await alter.event(event, { operation_id: signup.operationId });
+      },
+    "the value of an observation names another operation than its events": () =>
+      value((held) => ({ ...held, operationId: signup.operationId })),
+    "an entry of an observation is nullified": () =>
+      value((held) => ({
+        ...held,
+        entries: held.entries.map((entry, index) =>
+          index ? entry : { ...entry, nullified: true },
+        ),
+        snapshot: {
+          ...held.snapshot,
+          chain: held.snapshot.chain.slice(1),
+          nullified: [held.entries[0].cid],
+        },
+      })),
+    "an observation holds a tombstone": () =>
+      value((held) => ({
+        ...held,
+        snapshot: { ...held.snapshot, tombstone: true },
+      })),
+    "an observation holds no entry": () =>
+      value((held) => ({
+        ...held,
+        entries: [],
+        snapshot: { ...held.snapshot, chain: [] },
+      })),
+    "the value of an observation names another id than its row": () =>
+      value((held) => ({
+        ...held,
+        id: "another-observation",
+        snapshot: { ...held.snapshot, eventId: "another-observation" },
+      })),
+    "the value of an observation names another account than its row": () =>
+      value((held) => ({ ...held, did: OTHER_ACCOUNT })),
+    "the value of an observation names another directory than its row": () =>
+      value((held) => ({ ...held, directory: "https://elsewhere.example" })),
+    "the account has an observation and no inventory row": () =>
+      alter.removeInventory(),
+    "an inventory's snapshot differs from the observation it names": () =>
+      alter.inventory((held) => ({
+        ...held,
+        observation: { ...held.observation, at: "2020-01-01T00:00:00.000Z" },
+      })),
+  };
+}
+
+/** Every way a completed custody refresh can differ from what its writer leaves. */
+function refreshAlterations({ db }, refresh) {
+  const { id, did, alter, events, observations } = refresh;
+  return {
+    "the operation is not complete": () =>
+      alter.operation({ state: "running" }),
+    "the operation is pending": () => alter.operation({ pending: true }),
+    "a custody refresh has an attempt": async () =>
+      db.insert("external_operation_attempts", {
+        ...(await db.read("external_operation_attempts"))[0],
+        id: "refresh-attempt",
+        operation_id: id,
+      }),
+    "a custody refresh has a signed custody event": async () =>
+      db.insert("custody_history", {
+        ...(await db.read("custody_history")).find(
+          (row) => row.kind === "signed" && row.did === did,
+        ),
+        id: "refresh-signed-event",
+        operation_id: id,
+      }),
+    "a custody refresh has an observed event of no observation": () =>
+      db.insert("custody_history", {
+        ...events[0],
+        id: "loose-observed-event",
+        supporting_observation_id: null,
+      }),
+    "a custody refresh has no observation": async () => {
+      for (const event of events) await alter.removeEvent(event);
+      await db.remove(
+        "custody_observations",
+        sql`id = ${observations[0].row.id}`,
+      );
+    },
+    "a custody refresh has a journal row": async () => {
+      const [journal] = (await db.list("operations")).filter(
+        ({ key }) => key === `handle:${did}`,
+      );
+      await db.set("operations", journal.key, {
+        ...journal.value,
+        authorityOperationId: id,
+      });
+    },
+    "a custody refresh has a host-reference row": async () =>
+      db.set("registration:host-references", OTHER_ACCOUNT, {
+        ...(await db.get("registration:host-references", did)),
+        did: OTHER_ACCOUNT,
+        operationId: id,
+      }),
+    "a pending-refresh row names the refresh": () =>
+      db.set("custody:refresh-pending", did, {
+        error: "CustodyEvidenceUnavailable",
+        operationId: id,
+      }),
   };
 }
 
@@ -1070,6 +1464,308 @@ test("a host that an account action called is still refused first when later evi
         "three",
       ),
     );
+});
+
+/**
+ * Two worlds as the product leaves them, each with every alteration of one
+ * operation: after a handle change of host `one`'s account, and after a custody
+ * refresh of that account after the change.
+ *
+ * The change's own rows are altered in the first: the refresh observed the
+ * signed update again and would refuse an altered one first. Its observations
+ * are altered in the second: there the account's inventory names the later
+ * observation, so an altered one is not refused by the inventory first.
+ */
+async function alterationWorlds(t) {
+  const change = (f) =>
+    observed(f.db, () =>
+      f.accounts.updateHandle(f.signups.one.did, "renamed-user.example"),
+    );
+  const changed = await world(t);
+  const first = await change(changed);
+  const refreshed = await world(t);
+  const second = await change(refreshed);
+  const refresh = await observed(refreshed.db, () =>
+    refreshed.accounts.refreshCustodyObservation(refreshed.signups.one.did),
+  );
+  return [
+    [
+      changed,
+      "handle change",
+      Object.entries(handleAlterations(changed, first)),
+    ],
+    [
+      refreshed,
+      "handle change",
+      Object.entries(custodyAlterations(refreshed, second)),
+    ],
+    [
+      refreshed,
+      "custody refresh",
+      [
+        ...Object.entries(refreshAlterations(refreshed, refresh)),
+        ...Object.entries(custodyAlterations(refreshed, refresh)),
+      ],
+    ],
+  ];
+}
+
+test("a handle change no longer blocks an unrelated host", async (t) => {
+  const f = await world(t);
+  const change = await observed(f.db, () =>
+    f.accounts.updateHandle(f.signups.one.did, "renamed-user.example"),
+  );
+  // Two acknowledged calls, to the directory and to the host, a signed update
+  // and two observations; the second holds both entries of the directory's log.
+  assert.equal(change.operation.kind, "handle");
+  assert.deepEqual(
+    new Map(change.attempts.map(({ step, target }) => [step, target])),
+    new Map([
+      ["publish-handle", "https://plc.example"],
+      [UPDATE_ACCOUNT_HANDLE, "https://one.example/"],
+    ]),
+  );
+  assert.deepEqual(
+    change.observations.map(({ value }) => value.entries.length),
+    [1, 2],
+  );
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(f.guard("one"), EXISTS);
+  await assert.rejects(f.guard("two"), EXISTS);
+});
+
+test("two handle changes of one account are both accepted although only the later one has a journal", async (t) => {
+  const f = await world(t);
+  const { did } = f.signups.one;
+  const first = await observed(f.db, () =>
+    f.accounts.updateHandle(did, "renamed-user.example"),
+  );
+  await f.accounts.updateHandle(did, "renamed-again.example");
+  // The journal is one row per account and kind: the later change took it over.
+  const journals = (await f.db.list("operations")).filter(
+    ({ key }) => key === `handle:${did}`,
+  );
+  assert.deepEqual(
+    journals.map(({ value }) => [
+      value.handle,
+      value.authorityOperationId !== first.operation.id,
+    ]),
+    [["renamed-again.example", true]],
+  );
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(f.guard("one"), EXISTS);
+});
+
+test("an operator's custody refresh no longer blocks an unrelated host", async (t) => {
+  const f = await world(t);
+  const refresh = await observed(f.db, () =>
+    f.accounts.refreshCustodyObservation(f.signups.two.did),
+  );
+  // One observation of the directory's log, and nothing beside the operation row.
+  assert.equal(refresh.operation.kind, "custody-observe");
+  assert.equal(refresh.observations.length, 1);
+  assert.equal(refresh.attempts.length, 0);
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(f.guard("one"), EXISTS);
+  await assert.rejects(f.guard("two"), EXISTS);
+});
+
+test("a handle change, a status change and a custody refresh of one account do not block an unrelated host", async (t) => {
+  const f = await world(t);
+  const { did } = f.signups.one;
+  await f.accounts.updateHandle(did, "renamed-user.example");
+  await f.accounts.setStatus(did, "deactivated");
+  await f.accounts.refreshCustodyObservation(did);
+  assert.deepEqual(
+    new Set((await f.db.read("authority_operations")).map((row) => row.kind)),
+    new Set(["create", "handle", "status", "custody-observe"]),
+  );
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(f.guard("one"), EXISTS);
+});
+
+test("a host that a handle change called is refused as a reference although no account is placed on it", async (t) => {
+  const f = await world(t);
+  const change = await observed(f.db, () =>
+    f.accounts.updateHandle(f.signups.one.did, "renamed-user.example"),
+  );
+  // No account is placed on `three`: only the call's target names it.
+  const called = () =>
+    change.alter.attempt(change.call, { target: "https://three.example/" });
+  await t.test("the candidate is refused", () => f.rolledBack(called, EXISTS));
+  // The proof reads the call before later evidence of the change.
+  await t.test("before its journal is read", () =>
+    refusedThen(
+      f,
+      f.proof,
+      async () => {
+        await called();
+        await change.alter.journal({ phase: "pds-pending" });
+      },
+      EXISTS,
+    ),
+  );
+  await t.test("before an unknown state row is read", () =>
+    refusedThen(
+      f,
+      f.proof,
+      async () => {
+        await called();
+        await f.db.set("unclassified-workflow", "entry", { opaque: true });
+      },
+      EXISTS,
+    ),
+  );
+  // Nothing else of the handle change names a host.
+  await t.test("and not once the call is gone", () =>
+    f.accepted(async () => {
+      await called();
+      await f.db.remove(
+        "external_operation_attempts",
+        sql`id = ${change.call.id}`,
+      );
+    }),
+  );
+});
+
+test("a handle change or custody refresh altered in any piece is unmapped beside a valid signup", async (t) => {
+  for (const [f, kind, pieces] of await alterationWorlds(t)) {
+    // Unaltered, the operation is accepted beside the two signups.
+    await f.guard("three");
+    for (const [piece, alter] of pieces)
+      await t.test(`${kind}: ${piece}`, () => f.rolledBack(alter, UNMAPPED));
+  }
+});
+
+test("a host reference is still answered first when an altered handle change or custody refresh would be unmapped", async (t) => {
+  for (const [f, , pieces] of await alterationWorlds(t))
+    // The proof alone: `one` is named by its signup's reservation, which is
+    // compared before any operation without a reservation is read.
+    for (const [piece, alter] of pieces)
+      await t.test(piece, () => refusedThen(f, f.proof, alter, EXISTS, "one"));
+});
+
+test("the signup decoder is as strict as before: a signup whose own observation holds two entries is unmapped", async (t) => {
+  const f = await world(t);
+  const { db } = f;
+  const { did, operationId } = f.signups.one;
+  const change = await observed(db, () =>
+    f.accounts.updateHandle(did, "renamed-user.example"),
+  );
+  const signup = (await db.read("custody_observations")).find(
+    (row) => JSON.parse(row.value).operationId === operationId,
+  );
+  const { row: later, value: published } = change.observations.at(-1);
+  const update = published.entries.at(-1);
+  const observedUpdate = change.events.find(
+    (event) =>
+      event.supporting_observation_id === later.id && event.cid === update.cid,
+  );
+  // The signup's observation holds the update too, with its custody record
+  // and one observed event: everything the shared check reads is in place.
+  await f.rolledBack(async () => {
+    const value = JSON.parse(signup.value);
+    await db.update(
+      "custody_observations",
+      {
+        value: JSON.stringify({
+          ...value,
+          entries: [...value.entries, update],
+          snapshot: { ...published.snapshot, eventId: signup.id, at: value.at },
+        }),
+      },
+      sql`id = ${signup.id}`,
+    );
+    await db.insert("custody_history", {
+      ...observedUpdate,
+      id: `${signup.id}:${update.cid}`,
+      supporting_observation_id: signup.id,
+      operation_id: operationId,
+    });
+  }, UNMAPPED);
+  // The handle change beside it is read.
+  await f.guard("three");
+});
+
+test("a handle change that did only part of the work is still read", async (t) => {
+  const f = await world(t);
+  const { db } = f;
+  const { did } = f.signups.one;
+  const { plcClient } = f.accounts;
+  // The directory was observed, then its head could not be read to sign.
+  const lastOp = plcClient.getLastOp;
+  plcClient.getLastOp = async () => {
+    throw new Error("directory unavailable");
+  };
+  await assert.rejects(
+    f.accounts.updateHandle(did, "renamed-user.example"),
+    /directory unavailable/,
+  );
+  plcClient.getLastOp = lastOp;
+  assert.deepEqual(
+    (await db.read("authority_operations"))
+      .filter((row) => row.kind === "handle")
+      .map((row) => [row.state, row.pending]),
+    [["complete", false]],
+  );
+  await f.guard("three");
+  // A complete change that has not told its host.
+  const change = await observed(f.db, () =>
+    f.accounts.updateHandle(did, "renamed-user.example"),
+  );
+  await f.accepted(() =>
+    db.remove("external_operation_attempts", sql`id = ${change.call.id}`),
+  );
+  // One that only told its host, as a change resumed after an interruption does.
+  const [operation] = await db.read("authority_operations");
+  const resumed = (target) => async () => {
+    await db.insert("authority_operations", {
+      ...operation,
+      id: "resumed-handle",
+      kind: "handle",
+    });
+    await db.insert("external_operation_attempts", {
+      ...(await db.read("external_operation_attempts"))[0],
+      id: "resumed-call",
+      operation_id: "resumed-handle",
+      step: UPDATE_ACCOUNT_HANDLE,
+      method: UPDATE_ACCOUNT_HANDLE,
+      target,
+    });
+  };
+  await f.accepted(resumed("https://one.example/"));
+  await f.rolledBack(resumed("https://three.example/"), EXISTS);
+});
+
+test("a handle change whose second observation was unavailable is read with its pending refresh", async (t) => {
+  const f = await world(t);
+  const { db } = f;
+  const { did } = f.signups.one;
+  const { plcClient } = f.accounts;
+  // The directory answered once, then was unavailable while the change went on.
+  const auditLog = plcClient.getAuditableLog;
+  let reads = 0;
+  plcClient.getAuditableLog = async (id) => {
+    if (++reads === 2) throw Object.assign(new Error("down"), { status: 503 });
+    return auditLog(id);
+  };
+  const change = await performed(f.db, () =>
+    f.accounts.updateHandle(did, "renamed-user.example"),
+  );
+  plcClient.getAuditableLog = auditLog;
+  assert.deepEqual(await db.get("custody:refresh-pending", did), {
+    operationId: change.operation.id,
+    error: "CustodyEvidenceUnavailable",
+  });
+  await f.guard("three");
+  // The operator's refresh observes the account and clears the marker.
+  await f.accounts.refreshCustodyObservation(did);
+  assert.ok(!(await db.get("custody:refresh-pending", did)));
+  await f.guard("three");
 });
 
 /**
