@@ -23,6 +23,7 @@ import { forkSurface } from "./outgoing-moover-fork-surface.mjs";
 //   target   the move target (stock pds3) origin
 //   plc      the sandbox PLC directory origin
 //   did      the fixture DID
+//   handle   the fixture handle
 // The fork origin is the gate's `forkOrigin`.
 
 export const requestKinds = Object.freeze([
@@ -54,6 +55,7 @@ export const requestKinds = Object.freeze([
 const readMethods = ["GET", "HEAD", "OPTIONS"];
 const rejectionStatuses = [400, 401, 403];
 const xrpcPrefix = "/xrpc/";
+const resolveHandlePath = `${xrpcPrefix}com.atproto.identity.resolveHandle`;
 
 const { managedPost, managedRead } = forkSurface.spaces.perLoadWithSession;
 const { targetPost } = forkSurface.spaces.perLoadPerDestinationUrl;
@@ -198,6 +200,7 @@ function captureArrival(response, record, budgetMs) {
     status === 200;
   const sessionRead =
     record.kind === "xrpc-read" &&
+    record.method === "GET" &&
     record.role === "managed" &&
     record.pathname === `${xrpcPrefix}com.atproto.server.getSession` &&
     status === 200;
@@ -277,6 +280,8 @@ function captureArrival(response, record, budgetMs) {
 //   grantType      the token request's grant_type (issuer token endpoint)
 //   bodyMatches    Space posts: the body equals the surface body exactly
 //   queryMatches   Space read: the whole query equals the surface query
+//   handleMatches  GET of resolveHandle: its handle parameter equals
+//                  runtime.handle
 //   facts          null when response-less, otherwise captureArrival's facts
 export function createTrafficRecorder(
   runtime,
@@ -318,6 +323,11 @@ export function createTrafficRecorder(
       record.bodyMatches =
         request.postData() ===
         (kind === "space-managed-post" ? managedPost.body : targetPost.body);
+    // One boolean, read at request time: whether the resolver was asked for
+    // the fixture handle. The query itself is not kept.
+    if (method === "GET" && pathname === resolveHandlePath)
+      record.handleMatches =
+        new URL(request.url()).searchParams.get("handle") === runtime.handle;
     if (kind === "space-managed-read")
       record.queryMatches = search === `?${managedRead.query}`;
     records.push(record);
@@ -354,8 +364,20 @@ export function createTrafficRecorder(
     destinationMarks() {
       return Object.freeze([...destinationMarks]);
     },
+    // A position in the same event order, for a leg that must judge only the
+    // requests issued after it (an integer; nothing else is kept).
+    position() {
+      return seq++;
+    },
     async snapshot() {
-      await Promise.all(arrivals);
+      // A capture may start while an earlier one is awaited: wait until no
+      // capture is pending, not for the arrivals known at the first read.
+      let awaited = 0;
+      while (awaited < arrivals.length) {
+        const upTo = arrivals.length;
+        await Promise.all(arrivals.slice(awaited, upTo));
+        awaited = upTo;
+      }
       return Object.freeze(
         records.map((record) =>
           deepFreeze({ ...record, facts: structuredClone(record.facts) }),
@@ -400,11 +422,11 @@ export const spacesAdmissionRules = Object.freeze([
 ]);
 
 const spaceMethodPath = /^\/xrpc\/(?:[^/]*\.)?(?:space|memberspace)\./;
-const spaceKinds = [
+export const spaceKinds = Object.freeze([
   "space-managed-post",
   "space-managed-read",
   "space-target-post",
-];
+]);
 const { mayBePrecededBy } = managedRead;
 
 const isNonceChallenge = (entry) =>
@@ -458,6 +480,7 @@ export function evaluateSpacesAdmission(records, destinationMarks = []) {
     const hasSession = load.entries.some(
       (e) =>
         e.kind === "xrpc-read" &&
+        e.method === "GET" &&
         e.role === "managed" &&
         e.pathname === "/xrpc/com.atproto.server.getSession" &&
         e.facts?.session,
@@ -495,7 +518,13 @@ export function evaluateSpacesAdmission(records, destinationMarks = []) {
       let final = read;
       if (isNonceChallenge(read)) {
         final = reads[at + 1];
-        if (final === undefined || !final.queryMatches)
+        // The retry is a read sent after the challenge was answered.
+        if (
+          final === undefined ||
+          !final.queryMatches ||
+          read.answeredSeq === null ||
+          final.seq < read.answeredSeq
+        )
           return fail("space-managed-read-answer", read);
         at += 1;
       }

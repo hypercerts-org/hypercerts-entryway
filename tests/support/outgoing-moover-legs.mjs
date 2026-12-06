@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { matchDepartureAttempts } from "./helpers/outgoing-moover.mjs";
 import { forkSurface } from "./outgoing-moover-fork-surface.mjs";
 import { isStepToken } from "./outgoing-moover-preflight.mjs";
-import { evaluateSpacesAdmission } from "./outgoing-moover-traffic.mjs";
+import {
+  evaluateSpacesAdmission,
+  spaceKinds,
+} from "./outgoing-moover-traffic.mjs";
 
 // The A0' legs: PAR, callback, code exchange, sessions and the zero-move
 // buckets (carried from the old preflight), then the refresh, the resource
@@ -275,11 +278,7 @@ export function zeroMoveLeg(records, { spacesJudgedByRun = false } = {}) {
   const unexpected = ofKind("write-unexpected");
   const plcOther = ofKind("plc-other");
   const unlistedReads = ofKind("xrpc-unlisted");
-  const spacesRequests = ofKind(
-    "space-managed-post",
-    "space-managed-read",
-    "space-target-post",
-  );
+  const spacesRequests = ofKind(...spaceKinds);
   const counts = {
     "plc-reads": ofKind("plc-document-read").length,
     "foreign-attempts": foreign.length,
@@ -334,17 +333,24 @@ export function zeroMoveLeg(records, { spacesJudgedByRun = false } = {}) {
 }
 
 const tokenWrite = issuerWrite("/oauth/token");
+const isNonceHeaderChallenge = (record) =>
+  /\buse_dpop_nonce\b/i.test(record.facts?.rejection?.wwwAuthenticate ?? "");
 const isNonceRejection = (record) =>
   record.facts?.rejection?.error === "use_dpop_nonce";
 
-// Refresh: the fork's reload after the idle produced exactly one 200
-// refresh_token grant with a DPoP proof and the fixture `sub`, at most one
+// Refresh: the fork's reload after the idle (every refresh_token request
+// follows `resumeSeq`, the recorder position taken just before that reload)
+// produced exactly one 200 refresh_token grant with a DPoP proof and the fixture `sub`, at most one
 // use_dpop_nonce challenge before it and nothing after it, and no
 // authorization_code grant requested from the first refresh request on.
 // `token-nonce-challenges` counts the challenges of the whole token endpoint,
 // whatever the grant, because the pass pattern bounds the endpoint, not the
 // refresh.
-export function refreshLeg(records, runtime) {
+export function refreshLeg(records, runtime, resumeSeq) {
+  assert.ok(
+    Number.isInteger(resumeSeq),
+    "the idle reload position is required",
+  );
   const tokens = records.filter(tokenWrite);
   const refreshes = tokens.filter(
     ({ grantType }) => grantType === "refresh_token",
@@ -362,6 +368,11 @@ export function refreshLeg(records, runtime) {
   return runLeg(counts, (reach) => {
     reach("await-refresh-leg");
     assert.ok(refreshes.length > 0, "no refresh_token request was observed");
+    reach("await-refresh-after-idle");
+    assert.ok(
+      refreshes.every(({ seq }) => seq > resumeSeq),
+      "every refresh_token request follows the reload after the idle",
+    );
     reach("await-refresh-challenge-shape");
     const [grant] = matchDepartureAttempts(refreshes.map(attemptOf), [
       {
@@ -394,8 +405,9 @@ export function refreshLeg(records, runtime) {
 }
 
 // Resource nonce challenges: a managed-origin 401 use_dpop_nonce challenge
-// is well formed (the DPoP-Nonce header was present and the body was read on
-// arrival), and the challenges are at most one per document load that holds a
+// (by its JSON error or its WWW-Authenticate challenge, as the departure
+// matcher reads it) is well formed (the DPoP-Nonce header was present and the
+// body was read on arrival), and the challenges are at most one per document load that holds a
 // session (the pass pattern's relation, not a per-load maximum). A load holds
 // a session when it read the session body, as in the Spaces admission.
 export function resourceNonceLeg(records) {
@@ -403,12 +415,13 @@ export function resourceNonceLeg(records) {
     (record) =>
       record.role === "managed" &&
       record.facts?.status === 401 &&
-      isNonceRejection(record),
+      (isNonceRejection(record) || isNonceHeaderChallenge(record)),
   );
   const loadsWithSession = splitLoads(records).filter((load) =>
     load.some(
       (record) =>
         record.kind === "xrpc-read" &&
+        record.method === "GET" &&
         record.role === "managed" &&
         record.pathname === getSessionPath &&
         record.facts?.session,
@@ -533,6 +546,13 @@ export function controlResolverLeg(records, production, runtime) {
     assert.equal(counts["par-requests"], 0);
     reach("await-control-resolver-code");
     assert.equal(counts["code-grants"], 0);
+    reach("await-control-resolver-navigation");
+    assert.ok(
+      !records.some(
+        ({ navigation, role }) => navigation === true && role === "issuer",
+      ),
+      "the sign-in never navigated to the issuer",
+    );
   });
 }
 
@@ -568,12 +588,15 @@ export function controlDirectoryLeg(records, production, runtime) {
 // Because it is the only accounting those requests get, it admits nothing
 // else: every request at the wrong origin must be a read of the attempt path
 // or of one of `earlierPathnames` (the attempts of earlier stages, which the
-// recorder's snapshot still holds).
+// recorder's snapshot still holds). With `fixtureHandlePathname` the caller
+// also binds the handle attempt: a read of that path whose handle parameter
+// was the fixture handle (the recorder's `handleMatches`) must be among them.
 export function controlAttemptLeg(
   records,
   wrongOrigin,
   attemptPathname,
   earlierPathnames = [],
+  { fixtureHandlePathname = null } = {},
 ) {
   assert.equal(new URL(wrongOrigin).origin, wrongOrigin);
   assert.ok(attemptPathname.startsWith("/"));
@@ -589,6 +612,18 @@ export function controlAttemptLeg(
       ),
       "the fork attempted the configured wrong origin",
     );
+    if (fixtureHandlePathname !== null) {
+      reach("await-control-attempt-fixture-handle");
+      assert.ok(
+        atWrongOrigin.some(
+          ({ method, pathname, handleMatches }) =>
+            method === "GET" &&
+            pathname === fixtureHandlePathname &&
+            handleMatches === true,
+        ),
+        "the fork's handle attempt asked for the fixture handle",
+      );
+    }
     reach("await-control-wrong-origin-reads-only");
     assert.ok(
       atWrongOrigin.every(({ method }) => method === "GET"),

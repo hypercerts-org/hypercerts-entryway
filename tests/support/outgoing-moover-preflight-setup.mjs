@@ -163,6 +163,7 @@ async function establishRuntime(ledger) {
       target: world.moveTargetOrigin,
       plc: access.plcUrl,
       did: identity.did,
+      handle: identity.handle,
     };
   });
   return world;

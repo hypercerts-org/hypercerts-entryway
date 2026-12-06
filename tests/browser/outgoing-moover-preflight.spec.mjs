@@ -105,6 +105,7 @@ test("pinned fork preflight maps hosted sign-in, staging, resume and natural ref
     });
 
     let codeGrantsBeforeResume;
+    let resumeAfterIdle;
     await runStage(ledger, "fork-resume", async (step) => {
       step("await-traffic-snapshot-before-resume");
       codeGrantsBeforeResume = codeGrantRequests(await traffic.snapshot());
@@ -120,6 +121,8 @@ test("pinned fork preflight maps hosted sign-in, staging, resume and natural ref
     await runStage(ledger, "natural-token-refresh", async (step) => {
       step("await-token-idle");
       await page.waitForTimeout(preflightRefreshIdleMs);
+      // The reload below is the one the natural refresh must follow.
+      resumeAfterIdle = traffic.position();
       step("await-resume-after-idle");
       await resumeThroughFork(page, { identity, step });
       // The observation window closes here, with the browser still open, so
@@ -127,7 +130,7 @@ test("pinned fork preflight maps hosted sign-in, staging, resume and natural ref
       step("await-traffic-snapshot");
       const records = await traffic.snapshot();
       judge(ledger, step, [
-        refreshLeg(records, runtime),
+        refreshLeg(records, runtime, resumeAfterIdle),
         terminalOauthLeg(records, runtime),
         sessionsLeg(records, identity),
         resourceNonceLeg(records),

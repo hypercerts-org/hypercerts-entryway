@@ -46,8 +46,9 @@ const runtime = {
   target: "https://pds3.atmosbox.internal",
   plc: "https://plc.atmosbox.internal",
   did,
+  handle: "fixture.pds2.atmosbox.internal",
 };
-const identity = { did, handle: "fixture.pds2.atmosbox.internal" };
+const identity = { did, handle: runtime.handle };
 const sessionUrl = `${runtime.managed}/xrpc/com.atproto.server.getSession`;
 const documentUrl = `${runtime.plc}/${encodeURIComponent(did)}`;
 const footerImageUrl = "https://storage.ko-fi.com/cdn/kofi1.png?v=6";
@@ -1433,6 +1434,7 @@ function mainRun(ex, recorder, { refresh = {}, last = {} } = {}) {
     body: rejection("InvalidRequest"),
   });
   sessionLoad(ex, recorder);
+  markResume(recorder);
   ex.navigate();
   openLoad(ex, "/moover");
   resumeRefresh(ex, { challenge: true, ...refresh });
@@ -1462,8 +1464,16 @@ const baselineHead = {
   head: { cid: "bafyreisynthetic", operation: { type: "plc_operation" } },
 };
 
+// The recorder position taken just before the reload after the idle, the way
+// the main spec takes it; refreshLeg requires every refresh request after it.
+const resumePositions = new WeakMap();
+const markResume = (recorder) =>
+  resumePositions.set(recorder, recorder.position());
+const refreshOf = (records, recorder) =>
+  refreshLeg(records, runtime, resumePositions.get(recorder));
+
 const legsC4b = {
-  refresh: (records) => refreshLeg(records, runtime),
+  refresh: (records, recorder) => refreshOf(records, recorder),
   nonce: (records) => resourceNonceLeg(records),
   spaces: (records, recorder) =>
     spacesLeg(records, recorder.destinationMarks()),
@@ -1486,6 +1496,7 @@ const rowC4b = (id, from, leg, scenario, expect, counts) =>
 // Refresh. Each of these starts from the sign-in, the idle and the reload.
 const refreshRun = (refresh, extra) => (ex, recorder) => {
   cleanRun(ex);
+  markResume(recorder);
   ex.navigate();
   openLoad(ex, "/moover");
   refresh?.(ex);
@@ -1968,6 +1979,77 @@ rowC4b(
   { "production-directory-attempts": 0, "sandbox-plc-reads-from-fork": 1 },
 );
 
+// m9: the natural refresh follows the reload after the idle.
+rowC4b(
+  "refresh-before-the-idle-reload",
+  "new: the only refresh grant came before the recorder position of the idle reload",
+  "refresh",
+  (ex, recorder) => {
+    cleanRun(ex);
+    resumeRefresh(ex);
+    markResume(recorder);
+    ex.navigate();
+    openLoad(ex, "/moover");
+  },
+  fail("await-refresh-after-idle"),
+  refreshCounts(1, 0),
+);
+// m8: a managed 401 whose only nonce signal is the WWW-Authenticate header.
+rowC4b(
+  "nonce-header-only-challenge-counts",
+  "new: a managed 401 challenged by header alone, with no nonce, is counted and fails",
+  "nonce",
+  (ex) => {
+    openLoad(ex, "/moover");
+    emitSession(ex);
+    const request = ex.emitRequest(sessionUrl, "GET", "", proof);
+    ex.emitResponse(request, {
+      status: 401,
+      body: "{}",
+      headers: {
+        "www-authenticate": sessionChallenge.headers["www-authenticate"],
+      },
+    });
+  },
+  fail("await-resource-nonce-header"),
+  { "pds-nonce-challenges": 1, "loads-with-session": 1 },
+);
+// M5: only a GET holds the session.
+rowC4b(
+  "nonce-options-session-read-is-no-session",
+  "new: an OPTIONS 200 with an identity body does not make a load a load with a session",
+  "nonce",
+  (ex) => {
+    openLoad(ex, "/moover");
+    ex.emitResponse(ex.emitRequest(sessionUrl, "OPTIONS", "", proof), {
+      status: 200,
+      body: JSON.stringify(identity),
+    });
+    emitSession(ex, { challenge: true });
+  },
+  fail("await-resource-nonce-count"),
+  { "pds-nonce-challenges": 1, "loads-with-session": 0 },
+);
+// m5: no issuer round trip in the control.
+rowC4b(
+  "control-resolver-issuer-navigation",
+  "new: a main-frame navigation to the issuer with no PAR fails",
+  "resolver",
+  controlRun((ex) =>
+    ex.emitRequest(
+      `${runtime.issuer}/oauth/authorize`,
+      "GET",
+      "",
+      {},
+      {
+        navigation: true,
+      },
+    ),
+  ),
+  fail("await-control-resolver-navigation"),
+  { "par-requests": 0, "code-grants": 0, "production-resolver-attempts": 0 },
+);
+
 for (const row of rowsC4b)
   test(`row ${row.id}`, async () => {
     const { records, recorder } = await observe(row.scenario);
@@ -1994,6 +2076,7 @@ test("the C4b rows cover every step token a new leg can fail at", () => {
     rowsC4b.filter((row) => !row.expect.ok).map((row) => row.expect.step),
   );
   const expected = [
+    "await-refresh-after-idle",
     "await-refresh-challenge-shape",
     "await-refresh-dpop-header",
     "await-refresh-leg",
@@ -2007,6 +2090,7 @@ test("the C4b rows cover every step token a new leg can fail at", () => {
     "await-control-directory-plc",
     "await-control-directory-production",
     "await-control-resolver-code",
+    "await-control-resolver-navigation",
     "await-control-resolver-par",
     "await-control-resolver-production",
   ].sort();
@@ -2108,7 +2192,7 @@ async function mainVector(options) {
     terminalOauthLeg(records, runtime),
     sessionsLeg(records, identity),
     zeroMoveLeg(records, { spacesJudgedByRun: true }),
-    refreshLeg(records, runtime),
+    refreshOf(records, recorder),
     resourceNonceLeg(records),
     spacesLeg(records, recorder.destinationMarks()),
   ];
@@ -2216,7 +2300,7 @@ test("the main run's legs are independent of one another", async () => {
     }),
   );
   assert.equal(zeroMoveLeg(records).ok, false);
-  assert.equal(refreshLeg(records, runtime).ok, true);
+  assert.equal(refreshOf(records, recorder).ok, true);
   assert.equal(spacesLeg(records, recorder.destinationMarks()).ok, true);
   assert.equal(resourceNonceLeg(records).ok, true);
 });
@@ -2324,6 +2408,44 @@ test("control attempt leg: an unexpected read at the wrong origin fails beside t
       didPath,
     ).ok,
     false,
+  );
+});
+
+test("control attempt leg: the handle attempt must carry the fixture handle when the caller binds it", () => {
+  const bound = { fixtureHandlePathname: resolveHandlePath };
+  const records = (handleMatches) => [
+    { ...wrongRecord("GET", resolveHandlePath), handleMatches },
+  ];
+  assert.equal(
+    controlAttemptLeg(records(true), wrongOrigin, resolveHandlePath, [], bound)
+      .ok,
+    true,
+  );
+  const other = controlAttemptLeg(
+    records(false),
+    wrongOrigin,
+    resolveHandlePath,
+    [],
+    bound,
+  );
+  assert.equal(other.ok, false);
+  assert.equal(other.step, "await-control-attempt-fixture-handle");
+  // The later stages bind the earlier handle attempt, not their own path.
+  const didPath = "/did%3Aplc%3Aabc";
+  const later = (handleMatches) =>
+    controlAttemptLeg(
+      [...records(handleMatches), wrongRecord("GET", didPath)],
+      wrongOrigin,
+      didPath,
+      [resolveHandlePath],
+      bound,
+    );
+  assert.equal(later(true).ok, true);
+  assert.equal(later(false).step, "await-control-attempt-fixture-handle");
+  // Unbound callers keep the earlier behaviour.
+  assert.equal(
+    controlAttemptLeg(records(false), wrongOrigin, resolveHandlePath).ok,
+    true,
   );
 });
 

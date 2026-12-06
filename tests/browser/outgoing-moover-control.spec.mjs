@@ -48,6 +48,8 @@ const production = {
   directoryOrigins: ["https://plc.directory"],
 };
 const resolveHandlePath = "/xrpc/com.atproto.identity.resolveHandle";
+// The handle attempt must have asked the wrong resolver for the fixture handle.
+const boundToFixtureHandle = { fixtureHandlePathname: resolveHandlePath };
 const attemptTimeoutMs = 20_000;
 const attemptPollMs = 250;
 
@@ -112,7 +114,13 @@ test("pinned fork control refuses a wrong resolver and directory without falling
       step("await-traffic-snapshot");
       const records = await traffic.snapshot();
       judge(ledger, step, [
-        controlAttemptLeg(records, controlWrongOrigin, resolveHandlePath),
+        controlAttemptLeg(
+          records,
+          controlWrongOrigin,
+          resolveHandlePath,
+          [],
+          boundToFixtureHandle,
+        ),
         controlResolverLeg(records, production, runtime),
         zeroMoveLeg(withoutWrongOrigin(records)),
       ]);
@@ -131,9 +139,13 @@ test("pinned fork control refuses a wrong resolver and directory without falling
       step("await-traffic-snapshot");
       const records = await traffic.snapshot();
       judge(ledger, step, [
-        controlAttemptLeg(records, controlWrongOrigin, didPath, [
-          resolveHandlePath,
-        ]),
+        controlAttemptLeg(
+          records,
+          controlWrongOrigin,
+          didPath,
+          [resolveHandlePath],
+          boundToFixtureHandle,
+        ),
         controlResolverLeg(records, production, runtime),
         controlDirectoryLeg(records, production, runtime),
         zeroMoveLeg(withoutWrongOrigin(records)),
@@ -151,6 +163,7 @@ test("pinned fork control refuses a wrong resolver and directory without falling
           controlWrongOrigin,
           forkSurface.plcDocumentPath.pathOf(identity.did),
           [resolveHandlePath],
+          boundToFixtureHandle,
         ),
         controlResolverLeg(records, production, runtime),
         controlDirectoryLeg(records, production, runtime),

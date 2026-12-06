@@ -21,8 +21,9 @@ const runtime = {
   target: "https://pds3.atmosbox.internal",
   plc: "https://plc.atmosbox.internal",
   did,
+  handle: "fixture.pds2.atmosbox.internal",
 };
-const identity = { did, handle: "fixture.pds2.atmosbox.internal" };
+const identity = { did, handle: runtime.handle };
 const spaceMethod = "/xrpc/com.atproto.space.authorizeSpaceSync";
 
 const proof = { dpop: "synthetic-proof" };
@@ -458,6 +459,93 @@ test("Space requests keep exactly the facts the admission legs need", async () =
   assert.equal(records[7].answeredSeq, null);
 });
 
+test("a handle read keeps one boolean: whether it asked for the fixture handle, never the query", async () => {
+  const exchanges = fakeExchanges();
+  const recorder = record(exchanges);
+  const resolve = (query, method = "GET") =>
+    exchanges.emitRequest(
+      `https://resolver.example/xrpc/com.atproto.identity.resolveHandle${query}`,
+      method,
+    );
+  resolve(`?handle=${runtime.handle}`);
+  resolve("?handle=other.example");
+  resolve("");
+  resolve(`?handle=${runtime.handle}`, "POST");
+  const records = await recorder.snapshot();
+  assert.deepEqual(
+    records.map((entry) => entry.handleMatches),
+    [true, false, false, undefined],
+  );
+  assert.ok(!JSON.stringify(records).includes("other.example"));
+});
+
+test("a session fact needs a GET: an OPTIONS 200 with an identity body sets none", async () => {
+  const exchanges = fakeExchanges();
+  const recorder = record(exchanges);
+  exchanges.emitRequest(
+    `${forkOrigin}/moover`,
+    "GET",
+    "",
+    {},
+    {
+      navigation: true,
+    },
+  );
+  exchanges.emitResponse(
+    exchanges.emitRequest(
+      `${runtime.managed}/xrpc/com.atproto.server.getSession`,
+      "OPTIONS",
+      "",
+      proof,
+    ),
+    { status: 200, body: JSON.stringify(identity) },
+  );
+  exchanges.emitResponse(
+    exchanges.emitRequest(
+      `${runtime.managed}${spaceMethod}`,
+      "POST",
+      "{}",
+      proof,
+    ),
+    { status: 400, body: '{"error":"InvalidRequest"}' },
+  );
+  const records = await recorder.snapshot();
+  assert.equal(records[1].facts.session, undefined);
+  assert.equal(
+    evaluateSpacesAdmission(records, recorder.destinationMarks()).rule,
+    "space-without-session",
+  );
+});
+
+test("a snapshot waits for a capture that starts while it waits", async () => {
+  const exchanges = fakeExchanges();
+  const recorder = record(exchanges, { rejectionReadBudgetMs: 50 });
+  const url = `${runtime.managed}/xrpc/com.atproto.server.getSession`;
+  // The first capture stays pending until its read budget expires.
+  exchanges.emitResponse(exchanges.emitRequest(url, "GET", "", proof), {
+    status: 401,
+    pending: true,
+  });
+  const snapshot = recorder.snapshot();
+  // A second response arrives during that wait and reads its body late: it
+  // is answered at 30 ms and read at 70 ms, after the first budget (50 ms).
+  const request = exchanges.emitRequest(url, "GET", "", proof);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  recorder.onResponse({
+    url: () => url,
+    request: () => request,
+    status: () => 401,
+    headerValue: async () => null,
+    text: () =>
+      new Promise((resolve) =>
+        setTimeout(() => resolve('{"error":"use_dpop_nonce"}'), 40),
+      ),
+  });
+  const records = await snapshot;
+  assert.equal(records[1].facts?.rejection?.error, "use_dpop_nonce");
+  assert.notEqual(records[0].facts, null);
+});
+
 test("a credentialed Space post is visible as credentialed", async () => {
   const exchanges = fakeExchanges();
   const recorder = record(exchanges);
@@ -612,6 +700,27 @@ async function replay(build) {
           : { status, body: '{"error":"ScopeMissingError"}' },
       );
     },
+    // Two reads in flight at once: the 403 is not the retry of the 401.
+    overlappingReads() {
+      const read = () =>
+        exchanges.emitRequest(
+          `${runtime.managed}${listSpaces}?limit=1`,
+          "GET",
+          "",
+          proof,
+        );
+      const first = read();
+      const second = read();
+      exchanges.emitResponse(first, {
+        status: 401,
+        body: '{"error":"use_dpop_nonce"}',
+        headers: { "dpop-nonce": "n" },
+      });
+      exchanges.emitResponse(second, {
+        status: 403,
+        body: '{"error":"ScopeMissingError"}',
+      });
+    },
     chooseDestination: () => recorder.markDestinationChosen(),
     targetPost({
       headers = {},
@@ -676,6 +785,16 @@ test("three loads with a session pass with counts 3/3/1", async () => {
 });
 
 const failing = [
+  [
+    "two overlapping reads, the challenge not answered before the second was sent",
+    "space-managed-read-answer",
+    (api) => {
+      api.load();
+      api.session();
+      api.managedPost();
+      api.overlappingReads();
+    },
+  ],
   [
     "two posts in one load",
     "space-managed-post-repeated",
