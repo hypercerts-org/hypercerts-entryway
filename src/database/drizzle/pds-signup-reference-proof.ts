@@ -21,6 +21,10 @@ import {
   type ReservedGroup,
 } from "./pds-reference-proof.js";
 import { accountOperationDecoders } from "./pds-account-operation-proof.js";
+import {
+  assertObservation,
+  custodyOperationDecoders,
+} from "./pds-custody-proof.js";
 
 type CustodyEvent = StoredRow<"custody_history">;
 
@@ -280,49 +284,29 @@ function assertSignedHistory(
   return signed;
 }
 
-function assertObservation(
+/**
+ * The signup's observation: the shared observation check, and one entry only,
+ * which is the signed genesis.
+ */
+function assertGenesisObservation(
   group: ReservedGroup,
   context: ProofContext,
   did: string,
   signed: CustodyEvent[],
-  { row, observation }: ObservationEntry,
+  entry: ObservationEntry,
 ): void {
-  const [entry] = observation.entries;
+  assertObservation(group, context, entry);
+  const [first] = entry.observation.entries;
   if (
-    observation.id !== row.id ||
-    observation.did !== row.did ||
-    observation.directory !== row.directory ||
-    !observation.operationId ||
-    did !== row.did ||
-    observation.entries.length !== 1 ||
-    !entry ||
-    entry.nullified ||
-    observation.snapshot.tombstone
-  )
-    unmapped();
-  const hasSignedEvent = signed.some(
-    (event) =>
-      event.did === row.did &&
-      event.cid === entry.cid &&
-      event.operation_id === observation.operationId,
-  );
-  const record = context.custodyByKey.get(custodyKey(row.did, entry.cid));
-  if (
-    !hasSignedEvent ||
-    !record ||
-    canonicalJson(entry.operation) !== record.operation
-  )
-    unmapped();
-  const observed = group.history.filter(
-    (event) => event.supporting_observation_id === row.id,
-  );
-  if (
-    observed.length !== 1 ||
-    observed[0]?.kind !== "observed" ||
-    observed[0].provenance !== "directory-observed-publication" ||
-    observed[0].did !== row.did ||
-    observed[0].cid !== entry.cid ||
-    observed[0].operation_id !== observation.operationId
+    did !== entry.row.did ||
+    entry.observation.entries.length !== 1 ||
+    !first ||
+    !signed.some(
+      (event) =>
+        event.did === entry.row.did &&
+        event.cid === first.cid &&
+        event.operation_id === entry.observation.operationId,
+    )
   )
     unmapped();
 }
@@ -335,7 +319,7 @@ async function assertSignupEvidence(
   await assertHostReference(group, context, did);
   const signed = assertSignedHistory(group, context, did);
   for (const entry of group.observations)
-    assertObservation(group, context, did, signed, entry);
+    assertGenesisObservation(group, context, did, signed, entry);
   // History is the signed genesis plus one observed event per observation.
   if (group.history.length !== signed.length + group.observations.length)
     unmapped();
@@ -355,12 +339,16 @@ const signupDecoder: OperationDecoder = {
 };
 
 /**
- * A completed registration is decoded by its reservation. Status changes and
- * deletions reserve nothing, so they are decoded by their kind.
+ * A completed registration is decoded by its reservation. Status changes,
+ * deletions, handle changes and custody refreshes reserve nothing, so they are
+ * decoded by their kind.
  */
 const decoders: DecoderRegistry = {
   byKind: new Map([["create", signupDecoder]]),
-  unreservedByKind: accountOperationDecoders,
+  unreservedByKind: new Map([
+    ...accountOperationDecoders,
+    ...custodyOperationDecoders,
+  ]),
   undecoded: {
     placement: signupPlacement,
     operation: unmapped,

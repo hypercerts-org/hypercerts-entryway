@@ -1,0 +1,237 @@
+import type { StoredRow } from "../executor.js";
+import { canonicalJson } from "../../plc/canonical.js";
+import {
+  custodyKey,
+  object,
+  only,
+  unmapped,
+  type HostReference,
+  type ObservationEntry,
+  type OperationGroup,
+  type ProofContext,
+  type UnreservedDecoder,
+} from "./pds-reference-proof.js";
+import {
+  assertJournal,
+  historyReference,
+} from "./pds-account-operation-proof.js";
+
+/**
+ * An observation a decoder accepts. Its row and value agree, it holds no
+ * nullified entry and no tombstone, every entry it holds is the stored custody
+ * record of the same account, and the group holds exactly one observed event
+ * per entry that names the observation, and no other event that names it.
+ */
+export function assertObservation(
+  group: OperationGroup,
+  context: ProofContext,
+  { row, observation }: ObservationEntry,
+): void {
+  const named = group.history.filter(
+    (event) => event.supporting_observation_id === row.id,
+  );
+  if (
+    observation.id !== row.id ||
+    observation.did !== row.did ||
+    observation.directory !== row.directory ||
+    observation.operationId !== group.id ||
+    !observation.entries.length ||
+    observation.snapshot.tombstone ||
+    named.length !== observation.entries.length
+  )
+    unmapped();
+  for (const entry of observation.entries) {
+    const record = context.custodyByKey.get(custodyKey(row.did, entry.cid));
+    const [event] = named.filter((item) => item.cid === entry.cid);
+    if (
+      entry.nullified ||
+      !record ||
+      canonicalJson(entry.operation) !== record.operation ||
+      !event ||
+      event.kind !== "observed" ||
+      event.provenance !== "directory-observed-publication" ||
+      event.did !== row.did ||
+      event.operation_id !== group.id
+    )
+      unmapped();
+  }
+}
+
+/** The entries of every observation of the group, counted. */
+const entriesOf = (group: OperationGroup): number =>
+  group.observations.reduce(
+    (count, { observation }) => count + observation.entries.length,
+    0,
+  );
+
+/**
+ * Every history event, observation, journal and pending-refresh row of the
+ * group is about one account. A change that only called its host is about
+ * none.
+ */
+function assertOneAccount(group: OperationGroup): void {
+  const accounts = new Set<unknown>([
+    ...group.history.map((event) => event.did),
+    ...group.observations.map(({ row }) => row.did),
+    ...group.journals.map(({ value }) => value.did),
+    ...group.refreshPending.map(({ row }) => row.key),
+  ]);
+  if (accounts.size > 1) unmapped();
+}
+
+const PUBLISH_HANDLE = "publish-handle";
+const UPDATE_ACCOUNT_HANDLE = "com.atproto.admin.updateAccountHandle";
+const handleJournal = {
+  kind: "handle",
+  journal: ["handle", "previousHandle", "plcOp", "plcOpCid"],
+};
+
+/**
+ * The hostname a URL names, without the one trailing dot that DNS ignores.
+ * A target that is no URL is not read.
+ */
+function hostname(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/\.$/, "");
+  } catch {
+    return unmapped();
+  }
+}
+
+/**
+ * The update Entryway signed for a handle change: Entryway authorized it, and
+ * it equals the account's previous custody record apart from `prev` and the
+ * handle. So it named no other host and changed no key, and so on back to the
+ * genesis: following `prev` meets every record once and ends at a record whose
+ * `prev` is null. A signed update is never without its publication attempt.
+ */
+function assertHandleUpdate(
+  group: OperationGroup,
+  context: ProofContext,
+  event: StoredRow<"custody_history">,
+): void {
+  const stored = context.custodyByKey.get(custodyKey(event.did, event.cid));
+  const update = stored && object(stored.operation);
+  if (
+    event.provenance !== "entryway-authorized" ||
+    event.supporting_observation_id !== null ||
+    !update ||
+    typeof update.prev !== "string" ||
+    !group.attempts.some((attempt) => attempt.step === PUBLISH_HANDLE)
+  )
+    unmapped();
+  const previous = context.custodyByKey.get(custodyKey(event.did, update.prev));
+  if (!previous) unmapped();
+  const apart = (facts: Record<string, unknown>) => {
+    const { prev, alsoKnownAs, ...rest } = facts;
+    return canonicalJson(rest);
+  };
+  if (apart(update) !== apart(object(previous.operation))) unmapped();
+  const seen = new Set([event.cid, update.prev]);
+  let facts = object(previous.operation);
+  while (facts.prev !== null) {
+    const cid = facts.prev;
+    if (typeof cid !== "string" || seen.has(cid)) unmapped();
+    const earlier = context.custodyByKey.get(custodyKey(event.did, cid));
+    if (!earlier) unmapped();
+    seen.add(cid);
+    facts = object(earlier.operation);
+  }
+}
+
+/**
+ * A handle change: Entryway signed an update that changed only the handle,
+ * published it to the directory, observed the account's custody and told the
+ * host. The parts are read one by one, so an operation that did only part of
+ * the work is still read. Only the call to the host names a host.
+ */
+const handleChange: UnreservedDecoder = {
+  references: (group, context): HostReference[] => {
+    const { operation, attempts } = group;
+    if (
+      !operation ||
+      operation.kind !== "handle" ||
+      operation.state !== "complete" ||
+      operation.pending
+    )
+      return unmapped();
+    // The directory is no host: its hostname is none of a stored revision's.
+    const hosts = new Set(
+      context.revisions.flatMap((revision) =>
+        [revision.public_url, revision.internal_url].map(hostname),
+      ),
+    );
+    const calls = attempts.filter((attempt) => attempt.step !== PUBLISH_HANDLE);
+    for (const attempt of attempts)
+      if (
+        attempt.step === PUBLISH_HANDLE &&
+        (attempt.state !== "acknowledged" ||
+          attempt.method !== "plc.sendOperation" ||
+          hosts.has(hostname(attempt.target)))
+      )
+        unmapped();
+    return calls.length
+      ? [historyReference({ attempts: calls }, UPDATE_ACCOUNT_HANDLE, context)]
+      : [];
+  },
+  evidence: async (group, context) => {
+    const { history, hostReferences } = group;
+    if (hostReferences.length) unmapped();
+    assertOneAccount(group);
+    const signed = history.filter((event) => event.kind === "signed");
+    if (signed.length > 1) unmapped();
+    for (const event of signed) assertHandleUpdate(group, context, event);
+    for (const entry of group.observations)
+      assertObservation(group, context, entry);
+    // History is the signed update, if any, plus one observed event per entry.
+    if (history.length !== signed.length + entriesOf(group)) unmapped();
+    assertJournal(group, handleJournal);
+    for (const { value } of group.refreshPending)
+      if (
+        !only(value, ["error", "operationId"]) ||
+        value.error !== "CustodyEvidenceUnavailable"
+      )
+        unmapped();
+  },
+};
+
+/**
+ * An operator's custody refresh: observations of one account's custody and
+ * nothing else. It names no host.
+ */
+const custodyRefresh: UnreservedDecoder = {
+  references: ({ operation }): HostReference[] => {
+    if (
+      !operation ||
+      operation.kind !== "custody-observe" ||
+      operation.state !== "complete" ||
+      operation.pending
+    )
+      unmapped();
+    return [];
+  },
+  evidence: async (group, context) => {
+    const { history, attempts, journals, hostReferences, refreshPending } =
+      group;
+    if (
+      !group.observations.length ||
+      attempts.length ||
+      journals.length ||
+      hostReferences.length ||
+      refreshPending.length ||
+      // History is one observed event per entry of the observations.
+      history.length !== entriesOf(group)
+    )
+      unmapped();
+    assertOneAccount(group);
+    for (const entry of group.observations)
+      assertObservation(group, context, entry);
+  },
+};
+
+/** Handle changes and custody refreshes, by operation kind. */
+export const custodyOperationDecoders: ReadonlyMap<string, UnreservedDecoder> =
+  new Map([
+    ["handle", handleChange],
+    ["custody-observe", custodyRefresh],
+  ]);

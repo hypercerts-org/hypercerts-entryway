@@ -22,6 +22,9 @@ type AccountAction = {
   journal: string[];
 };
 
+/** A journal row's kind and the fields its writer sets. */
+export type JournalShape = Pick<AccountAction, "kind" | "journal">;
+
 const accountActions: AccountAction[] = [
   {
     kind: "status",
@@ -51,8 +54,8 @@ function revisionsAt(target: string, context: ProofContext): HostRevision[] {
  * Every attempt is an acknowledged call of `method` to one host, which is
  * returned as the history the operation left there.
  */
-function historyReference(
-  { attempts }: OperationGroup,
+export function historyReference(
+  { attempts }: Pick<OperationGroup, "attempts">,
   method: string,
   context: ProofContext,
 ): HostReference {
@@ -78,9 +81,9 @@ function historyReference(
  * The journal is one row per account and kind, so only the latest operation of
  * that kind for an account has one; an earlier operation has none.
  */
-function assertJournal(
-  { id, journals }: OperationGroup,
-  action: AccountAction,
+export function assertJournal(
+  { id, journals }: Pick<OperationGroup, "id" | "journals">,
+  action: JournalShape,
 ): void {
   const [entry] = journals;
   if (!entry) return;
@@ -123,7 +126,7 @@ const administratorCall = (action: AccountAction): UnreservedDecoder => {
       return unmapped();
     return [historyReference(group, action.method, context)];
   };
-  const evidence = (group: OperationGroup): void => {
+  const evidence = async (group: OperationGroup): Promise<void> => {
     const {
       history,
       custody,

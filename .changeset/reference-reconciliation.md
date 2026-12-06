@@ -6,4 +6,6 @@ Associating or retiring a host is no longer refused because of ordinary sign-in,
 
 Associating or retiring a host is also no longer refused because accounts changed a password or email, or were deactivated, reactivated or deleted on another host. A completed account action that wrote nothing about a host no longer counts as a reference, and a completed status change or account deletion counts as history on the host that served the account. A host that such an operation dealt with is still refused as referenced.
 
-Associating or retiring any host is still refused after a handle change or a migration, until later changes in this release. It also stays refused while a standalone signing-key reservation, an arrival claim or an external import is recorded, and by any record the proof does not recognize. There is no schema change and no operator action is needed.
+Associating or retiring a host is also no longer refused because an account changed its handle or an operator refreshed the custody evidence of an account. A completed handle change counts as history on the host that served the account, and a custody refresh names no host. A host that a handle change dealt with is still refused as referenced.
+
+Associating or retiring any host is still refused after a migration, until a later change in this release. It also stays refused while a standalone signing-key reservation, an arrival claim or an external import is recorded, and by any record the proof does not recognize. There is no schema change and no operator action is needed.

@@ -109,7 +109,7 @@ export type UnreservedDecoder = {
   /** The operation row and its attempts; returns the hosts they name. */
   references(group: OperationGroup, context: ProofContext): HostReference[];
   /** Journal, host reference, custody history, observations, own state. */
-  evidence(group: OperationGroup, context: ProofContext): void;
+  evidence(group: OperationGroup, context: ProofContext): Promise<void>;
 };
 export type DecoderRegistry = {
   byKind: ReadonlyMap<string, OperationDecoder>;
@@ -350,7 +350,11 @@ function referencesCandidate(
   );
 }
 
-/** Inventories and observations of one operation name each other. */
+/**
+ * An inventory of a group names one observation of the same account in that
+ * group, with an equal snapshot. The converse is not required: the inventory
+ * is one row per account, which each new observation takes over.
+ */
 function assertInventoryPairs(group: OperationGroup): void {
   for (const { row, inventory } of group.inventories) {
     if (inventory.did !== row.did || !inventory.observation) unmapped();
@@ -366,12 +370,6 @@ function assertInventoryPairs(group: OperationGroup): void {
     )
       unmapped();
   }
-  if (
-    group.observations.some(
-      ({ row }) => !group.inventories.some((item) => item.row.did === row.did),
-    )
-  )
-    unmapped();
 }
 
 /**
@@ -483,14 +481,45 @@ function assertUnreservedReferences(
  * Evidence of an operation without a reservation: the decoder of its kind
  * reads it, and when it has none there must be none.
  */
-function assertUnreservedEvidence(
+async function assertUnreservedEvidence(
   group: OperationGroup,
   context: ProofContext,
   registry: DecoderRegistry,
-): void {
+): Promise<void> {
   const decoder = unreservedDecoder(group, registry);
-  if (decoder) decoder.evidence(group, context);
+  if (decoder) await decoder.evidence(group, context);
   else if (!namesNoHost(group)) unmapped();
+}
+
+/**
+ * The inventory is one row per account: every account with an observation has
+ * one, and it names an observation whose chain is the account's longest. An
+ * observation is recorded only when it extends the previous one, and the
+ * inventory is saved with it, so an equally long chain may be an older one.
+ */
+function assertInventories(
+  evidence: Evidence,
+  groups: Map<string, OperationGroup>,
+): void {
+  const inventoried = new Set(evidence.inventories.map((row) => row.did));
+  for (const { did } of evidence.observations)
+    if (!inventoried.has(did)) unmapped();
+  const chain = new Map<string, number>();
+  const longest = new Map<string, number>();
+  for (const { observations } of groups.values())
+    for (const { row, observation } of observations) {
+      chain.set(row.id, observation.snapshot.chain.length);
+      longest.set(
+        row.did,
+        Math.max(observation.snapshot.chain.length, longest.get(row.did) ?? 0),
+      );
+    }
+  for (const { inventories } of groups.values())
+    for (const { row, inventory } of inventories) {
+      const named =
+        inventory.observation && chain.get(inventory.observation.eventId);
+      if (!named || named < (longest.get(row.did) ?? 0)) unmapped();
+    }
 }
 
 /**
@@ -549,9 +578,10 @@ export async function assertOperationsDecoded(
       const decoder =
         registry.byKind.get(group.operation.kind) ?? registry.undecoded;
       await decoder.evidence(group, context);
-    } else assertUnreservedEvidence(group, context, registry);
+    } else await assertUnreservedEvidence(group, context, registry);
     assertInventoryPairs(group);
   }
+  assertInventories(evidence, groups);
   // Rows of a host-free namespace are skipped, unparsed; any other is unmapped.
   for (const { namespace } of otherState)
     if (
