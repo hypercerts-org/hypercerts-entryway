@@ -20,6 +20,7 @@ import {
   type Reservation,
   type ReservedGroup,
 } from "./pds-reference-proof.js";
+import { accountOperationDecoders } from "./pds-account-operation-proof.js";
 
 type CustodyEvent = StoredRow<"custody_history">;
 
@@ -353,9 +354,13 @@ const signupDecoder: OperationDecoder = {
   evidence: assertSignupEvidence,
 };
 
-/** Only completed registration (`create`) operations are decoded. */
+/**
+ * A completed registration is decoded by its reservation. Status changes and
+ * deletions reserve nothing, so they are decoded by their kind.
+ */
 const decoders: DecoderRegistry = {
   byKind: new Map([["create", signupDecoder]]),
+  unreservedByKind: accountOperationDecoders,
   undecoded: {
     placement: signupPlacement,
     operation: unmapped,

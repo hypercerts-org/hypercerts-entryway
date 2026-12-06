@@ -72,9 +72,13 @@ export type OperationGroup = {
 };
 export type ReservedGroup = OperationGroup & { reservation: Reservation };
 
-/** A host that one operation's evidence ties an account or a key to. */
+/**
+ * A host that one operation's evidence names. A `placement` is where the
+ * operation put an account or a key, or reserved the host for one. A `history`
+ * is a host the operation dealt with and left nothing on.
+ */
 export type HostReference = {
-  kind: "placement";
+  kind: "placement" | "history";
   hostId: string;
   revision: HostRevision;
 };
@@ -93,8 +97,24 @@ export type OperationDecoder = {
   /** Journal, host reference, custody history, observations, own state. */
   evidence(group: ReservedGroup, context: ProofContext): Promise<void>;
 };
+
+/**
+ * Decodes one kind of authority operation that has no placement reservation.
+ * `references` runs once every reservation passed, `evidence` once the
+ * candidate was compared with every host the operation names. An operation
+ * without a reservation whose kind has no decoder here is accepted only when
+ * it names no host.
+ */
+export type UnreservedDecoder = {
+  /** The operation row and its attempts; returns the hosts they name. */
+  references(group: OperationGroup, context: ProofContext): HostReference[];
+  /** Journal, host reference, custody history, observations, own state. */
+  evidence(group: OperationGroup, context: ProofContext): void;
+};
 export type DecoderRegistry = {
   byKind: ReadonlyMap<string, OperationDecoder>;
+  /** By operation kind, for an operation that has no reservation. */
+  unreservedByKind: ReadonlyMap<string, UnreservedDecoder>;
   /**
    * Decoder for a reservation whose operation has no registered decoder (or no
    * operation row). It still reads the host the reservation names, so a
@@ -408,6 +428,67 @@ const reserved = (group: OperationGroup): group is ReservedGroup =>
   group.reservation !== undefined;
 
 /**
+ * An operation nobody reserved for that names no host: it completed, nothing
+ * is pending on it, and its group holds nothing at all. Its kind is not read,
+ * so an account action that wrote nothing about a host passes, whatever kind
+ * it is. An operation that is running or pending is never one of these; its
+ * admission row refuses the proof as well.
+ */
+function namesNoHost(group: OperationGroup): boolean {
+  const { operation } = group;
+  return Boolean(
+    operation &&
+    operation.state === "complete" &&
+    !operation.pending &&
+    group.attempts.length === 0 &&
+    group.history.length === 0 &&
+    group.custody.length === 0 &&
+    group.observations.length === 0 &&
+    group.inventories.length === 0 &&
+    group.journals.length === 0 &&
+    group.hostReferences.length === 0 &&
+    group.refreshPending.length === 0,
+  );
+}
+
+/** The decoder registered for the kind of an operation without a reservation. */
+function unreservedDecoder(
+  group: OperationGroup,
+  registry: DecoderRegistry,
+): UnreservedDecoder | undefined {
+  const { operation } = group;
+  return operation && registry.unreservedByKind.get(operation.kind);
+}
+
+/** Refuse a candidate that an operation without a reservation names. */
+function assertUnreservedReferences(
+  group: OperationGroup,
+  candidate: Candidate,
+  context: ProofContext,
+  registry: DecoderRegistry,
+): void {
+  const decoder = unreservedDecoder(group, registry);
+  if (!decoder) return;
+  for (const reference of decoder.references(group, context))
+    if (referencesCandidate(reference, candidate))
+      throw new Error("PdsEnrollmentReferencesExist");
+}
+
+/**
+ * Evidence of an operation without a reservation: the decoder of its kind
+ * reads it, and when the kind has none there must be none.
+ */
+function assertUnreservedEvidence(
+  group: OperationGroup,
+  context: ProofContext,
+  registry: DecoderRegistry,
+): void {
+  const decoder = unreservedDecoder(group, registry);
+  if (decoder) decoder.evidence(group, context);
+  else if (!namesNoHost(group)) unmapped();
+}
+
+/**
  * Prove, one authority operation at a time, that the authority holds nothing
  * the registered decoders cannot account for, and that no host reference
  * names the candidate. Everything else stays unmapped. Callers hold the
@@ -428,11 +509,17 @@ export async function assertOperationsDecoded(
   const { groups, otherState, stray } = partitionEvidence(evidence, indexes);
   const all = [...groups.values()];
   const withoutReservation = all.filter((group) => !group.reservation);
-  // An operation nobody reserved for and a reservation whose operation row is
-  // missing must balance. Each gap is refused below, but only in the
-  // reservation's own turn, after the candidate check made for it.
+  // An operation nobody reserved for that is neither of a decoded kind nor
+  // free of evidence, and a reservation whose operation row is missing, must
+  // balance. Each gap is refused below, but only in the reservation's own
+  // turn, after the candidate check made for it.
   if (
-    withoutReservation.filter((group) => group.operation).length !==
+    withoutReservation.filter(
+      (group) =>
+        group.operation &&
+        !namesNoHost(group) &&
+        !unreservedDecoder(group, registry),
+    ).length !==
     all.filter((group) => group.reservation && !group.operation).length
   )
     unmapped();
@@ -447,13 +534,17 @@ export async function assertOperationsDecoded(
         throw new Error("PdsEnrollmentReferencesExist");
     decoder.operation(group, context);
   }
+  for (const group of withoutReservation)
+    assertUnreservedReferences(group, candidate, context, registry);
   if (stray || evidence.admissions.length !== 0) unmapped();
   for (const group of groups.values()) {
-    // Evidence of an operation nobody reserved for belongs to no decoder.
-    if (!reserved(group) || !group.operation) return unmapped();
-    const decoder =
-      registry.byKind.get(group.operation.kind) ?? registry.undecoded;
-    await decoder.evidence(group, context);
+    if (reserved(group)) {
+      // Evidence of a reservation's operation belongs to the decoder of its kind.
+      if (!group.operation) return unmapped();
+      const decoder =
+        registry.byKind.get(group.operation.kind) ?? registry.undecoded;
+      await decoder.evidence(group, context);
+    } else assertUnreservedEvidence(group, context, registry);
     assertInventoryPairs(group);
   }
   // Rows of a host-free namespace are skipped, unparsed; any other is unmapped.
