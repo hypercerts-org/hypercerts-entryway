@@ -899,3 +899,45 @@ test("releaseDeparted closes an item whose account is no longer live on the host
     /InvalidPdsDrainRequest/,
   );
 });
+
+test("releaseDeparted changes nothing and returns false while the move journal holds a row for the transfer id, even with no live account left on the host", async (t) => {
+  const { db, drains, place } = await fixture(t);
+  const { eq } = await import("drizzle-orm");
+  const journal = db.tables.key_value_state;
+  const alice = await place("source", "alice");
+  const run = await drains.start("source", start());
+  await drains.recordAdmitted(run.id, alice, "transfer-a");
+  // The account has left the host, as it has once its move completed.
+  await db.update(
+    "accounts",
+    { pds_id: "other" },
+    eq(db.tables.accounts.did, alice),
+  );
+  // The move's journal row under the item's id. Only the row is read; its
+  // content is nothing a journal holds.
+  await db.insert("key_value_state", {
+    namespace: "migration:history",
+    key: "transfer-a",
+    value: "opaque: the drain store does not read the journal",
+  });
+  const before = await db.read("pds_host_drain_items");
+  assert.equal(
+    await drains.releaseDeparted(run.id, alice, "transfer-a"),
+    false,
+  );
+  assert.deepEqual(await db.read("pds_host_drain_items"), before);
+
+  // A row under another transfer id holds nothing.
+  await db.remove("key_value_state", eq(journal.key, "transfer-a"));
+  await db.insert("key_value_state", {
+    namespace: "migration:history",
+    key: "transfer-other",
+    value: "opaque",
+  });
+  assert.equal(await drains.releaseDeparted(run.id, alice, "transfer-a"), true);
+  assert.equal(
+    (await db.read("pds_host_drain_items")).find((item) => item.did === alice)
+      .state,
+    "cancelled",
+  );
+});

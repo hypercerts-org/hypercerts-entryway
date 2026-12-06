@@ -47,7 +47,8 @@ export function createPdsDrainStore(
   const hosts = db.tables.pds_hosts,
     drains = db.tables.pds_host_drains,
     items = db.tables.pds_host_drain_items,
-    accounts = db.tables.accounts;
+    accounts = db.tables.accounts,
+    journal = db.tables.key_value_state;
 
   async function summarize(
     run: StoredRow<"pds_host_drains">,
@@ -348,6 +349,17 @@ export function createPdsDrainStore(
         // Fenced by the transfer that holds the item, as an outcome is.
         if (item?.transfer_id !== transferId)
           throw new Error("PdsDrainConflict");
+        // A move exists under the id once its journal holds a row for it. It
+        // may be the one carrying the account off the host, so its item is
+        // never released. Only the row's existence is read.
+        const moves = await db.read("key_value_state", {
+          where: and(
+            eq(journal.namespace, "migration:history"),
+            eq(journal.key, transferId),
+          ),
+          limit: 1,
+        });
+        if (moves.length > 0) return false;
         if (item.state === "cancelled" && item.last_error_code === null)
           return true;
         const live = await db.read("accounts", {
