@@ -33,7 +33,9 @@ import {
   SPARE_CAPTURE_STATEMENT,
   SPARE_RECEIPT_STATEMENT,
   SPARE_SEAL_KEYS,
+  byCodeUnit,
   captureSealState,
+  readPrivateBytes,
   readSpareRecord,
   spareHeadAdmitted,
 } from "./departure-facts-spare-head.mjs";
@@ -364,14 +366,12 @@ const composePath = join(checkout, "compose.yaml");
 // --- sidecar and facts ------------------------------------------------------
 
 function checkSidecar() {
-  let stats;
+  let value;
   try {
-    stats = lstatSync(files.sidecar);
+    value = JSON.parse(readPrivateBytes(files.sidecar).toString("utf8"));
   } catch {
     return fail("SIDECAR");
   }
-  if (!stats.isFile() || (stats.mode & 0o777) !== 0o600) fail("SIDECAR");
-  const value = readJson(files.sidecar, "SIDECAR");
   if (value === null || typeof value !== "object" || Array.isArray(value))
     fail("SIDECAR");
 }
@@ -473,7 +473,7 @@ function rawProjectFacts() {
       .sort((a, b) => a.id.localeCompare(b.id)),
     volumes: lines(
       docker("volume", "ls", "--quiet", "--filter", projectFilter),
-    ).sort(),
+    ).sort(byCodeUnit),
     helperImage: rawImageId(helperImage()),
     browserImage: rawImageId(`${project}-browser:local`),
   };
@@ -701,7 +701,8 @@ function writeSpareSeal() {
     preCapture: fileDigest(preCapturePath),
     spareRecord: fileDigest(join(ownerDirectory, "spare.json")),
   };
-  if (Object.keys(seal).sort().join() !== SPARE_SEAL_KEYS.join()) fail("SEAL");
+  if (Object.keys(seal).sort(byCodeUnit).join() !== SPARE_SEAL_KEYS.join())
+    fail("SEAL");
   writeFileSync(
     join(ownerDirectory, "seal.json"),
     JSON.stringify(seal, null, 2),
@@ -823,9 +824,9 @@ function admitSpare() {
   const expected = manifest.volumes
     .map((volume) => volume.name)
     .filter((name) => name !== HOST_STATE && name !== HOST_COMPOSE)
-    .sort();
+    .sort(byCodeUnit);
   if (
-    JSON.stringify(volumes.map((volume) => volume.short).sort()) !==
+    JSON.stringify(volumes.map((volume) => volume.short).sort(byCodeUnit)) !==
     JSON.stringify(expected)
   )
     refuse("NOT_SAME_BUNDLE");
@@ -890,9 +891,9 @@ function restore() {
   const expected = manifest.volumes
     .map((volume) => volume.name)
     .filter((name) => name !== HOST_STATE && name !== HOST_COMPOSE)
-    .sort();
+    .sort(byCodeUnit);
   if (
-    JSON.stringify(volumes.map((volume) => volume.short).sort()) !==
+    JSON.stringify(volumes.map((volume) => volume.short).sort(byCodeUnit)) !==
     JSON.stringify(expected)
   )
     fail("VOLUME_SET");
@@ -1011,7 +1012,7 @@ function sortedDeep(value) {
   if (value !== null && typeof value === "object")
     return Object.fromEntries(
       Object.keys(value)
-        .sort()
+        .sort(byCodeUnit)
         .map((key) => [key, sortedDeep(value[key])]),
     );
   return value;

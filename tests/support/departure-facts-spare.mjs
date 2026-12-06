@@ -20,9 +20,11 @@ import {
 } from "./helpers/departure-facts.mjs";
 import {
   SpareHeadError,
+  byCodeUnit,
   checkSpareHead,
   confirmSpareHead,
   isRootCauseToken,
+  readPrivateJson,
 } from "./departure-facts-spare-head.mjs";
 
 // Files only the build executes (decision §3.3): a repair needing one means the
@@ -134,17 +136,14 @@ const anchorPath = join(owner, "pre-capture.json");
 function readAnchor() {
   let anchor;
   try {
-    const info = lstatSync(anchorPath);
-    if (!info.isFile() || (info.mode & 0o777) !== 0o600)
-      return refuse("SPARE_NO_ANCHOR");
-    anchor = JSON.parse(readFileSync(anchorPath, "utf8"));
+    anchor = readPrivateJson(anchorPath);
   } catch {
     return refuse("SPARE_NO_ANCHOR");
   }
   if (
     anchor === null ||
     typeof anchor !== "object" ||
-    Object.keys(anchor).sort().join() !== ANCHOR_KEYS.join() ||
+    Object.keys(anchor).sort(byCodeUnit).join() !== ANCHOR_KEYS.join() ||
     anchor.allocationHead !==
       readJson(ownerManifest, "SPARE_NOT_HELD").worktreeHead ||
     typeof anchor.stoppedAt !== "string" ||
@@ -224,11 +223,13 @@ function admit() {
     refuse("SPARE_CAPTURE_INCOMPLETE");
   // The head guard requires a private regular seal at a descendant head, so
   // admission does too: a looser one would consume the spare for nothing.
-  const sealInfo = lstatSync(seal);
-  if (!sealInfo.isFile() || (sealInfo.mode & 0o777) !== 0o600)
-    refuse("SPARE_CAPTURE_INCOMPLETE");
-  const sealed = readJson(seal, "SPARE_CAPTURE_INCOMPLETE");
-  if (Object.keys(sealed).sort().join() !== SEAL_KEYS.join())
+  let sealed;
+  try {
+    sealed = readPrivateJson(seal);
+  } catch {
+    return refuse("SPARE_CAPTURE_INCOMPLETE");
+  }
+  if (Object.keys(sealed).sort(byCodeUnit).join() !== SEAL_KEYS.join())
     refuse("SPARE_CAPTURE_INCOMPLETE");
   const manifest = readJson(manifestPath, "SPARE_CAPTURE_INCOMPLETE");
   try {

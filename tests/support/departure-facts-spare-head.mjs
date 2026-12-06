@@ -6,7 +6,13 @@
 // Contributors: a refusal carries a code and, for the path rule only, the
 // offending tracked paths. No other value is ever printed.
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 export const LIST_PATH = "tests/support/spare-may-differ.json";
@@ -22,6 +28,63 @@ export class SpareHeadError extends Error {
 const refuse = (code, paths) => {
   throw new SpareHeadError(code, paths);
 };
+
+/** Code-unit order, the same on every locale (never `localeCompare`). */
+export const byCodeUnit = (a, b) => Number(a > b) - Number(a < b);
+
+/** A refused private read: carries no path and no file content. */
+export class PrivateReadError extends Error {
+  constructor(absent) {
+    super("private read refused");
+    this.absent = absent;
+  }
+}
+
+/**
+ * Bytes of a private regular file (owned by this user, mode 0600), validated
+ * and read on one opened descriptor. A final symlink is never followed and
+ * O_NONBLOCK makes a FIFO open return at once so that `fstat` refuses it.
+ * `absent` is true only when nothing exists there (ENOENT/ENOTDIR).
+ */
+export function readPrivateBytes(path) {
+  let descriptor;
+  try {
+    descriptor = openSync(
+      path,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+  } catch (error) {
+    throw new PrivateReadError(
+      error?.code === "ENOENT" || error?.code === "ENOTDIR",
+    );
+  }
+  try {
+    const info = fstatSync(descriptor);
+    if (
+      !info.isFile() ||
+      info.uid !== process.getuid() ||
+      (info.mode & 0o777) !== 0o600
+    )
+      throw new PrivateReadError(false);
+    return readFileSync(descriptor);
+  } catch (error) {
+    throw error instanceof PrivateReadError
+      ? error
+      : new PrivateReadError(false);
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+/** JSON of a private regular file; a parse failure is a refused read too. */
+export function readPrivateJson(path) {
+  const bytes = readPrivateBytes(path);
+  try {
+    return JSON.parse(bytes.toString("utf8"));
+  } catch {
+    throw new PrivateReadError(false);
+  }
+}
 
 // `*` matches within one path segment, a trailing `/**` matches everything below.
 function matches(entry, path) {
@@ -103,7 +166,7 @@ export function checkSpareHead(git, { allocationHead, suppliedHead }) {
   )
     .split("\0")
     .filter(Boolean)
-    .sort();
+    .sort(byCodeUnit);
   const offending = changed.filter(
     (path) => !list.entries.some((entry) => matches(entry, path)),
   );
@@ -167,10 +230,9 @@ const ROOT_CAUSE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const isRootCauseToken = (value) =>
   typeof value === "string" && ROOT_CAUSE.test(value);
 
-const digestOfFile = (path) =>
-  `sha256:${createHash("sha256").update(readFileSync(path)).digest("hex")}`;
-const sealDigestOf = (ownerDirectory) =>
-  digestOfFile(join(ownerDirectory, "seal.json"));
+const digestOfBytes = (bytes) =>
+  `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+const digestOfFile = (path) => digestOfBytes(readPrivateBytes(path));
 
 /** The parsed spare.json of a held run, or null when there is none or it is not JSON. */
 export function readSpareRecord(ownerDirectory) {
@@ -187,19 +249,18 @@ export function readSpareRecord(ownerDirectory) {
  * `invalid` (anything else, including a main-attempt seal).
  */
 export function captureSealState(ownerDirectory, record) {
-  const path = join(ownerDirectory, "seal.json");
+  let seal;
   try {
-    lstatSync(path);
-  } catch {
-    return "absent";
+    seal = readPrivateJson(join(ownerDirectory, "seal.json"));
+  } catch (error) {
+    return error instanceof PrivateReadError && error.absent
+      ? "absent"
+      : "invalid";
   }
   try {
-    const info = lstatSync(path);
-    if (!info.isFile() || (info.mode & 0o777) !== 0o600) return "invalid";
-    const seal = JSON.parse(readFileSync(path, "utf8"));
     return seal !== null &&
       typeof seal === "object" &&
-      Object.keys(seal).sort().join() === SPARE_SEAL_KEYS.join() &&
+      Object.keys(seal).sort(byCodeUnit).join() === SPARE_SEAL_KEYS.join() &&
       seal.capture === "completed-by-spare" &&
       seal.allocationHead === record.allocationHead &&
       seal.captureHead === record.spareHead &&
@@ -221,10 +282,7 @@ export function captureSealState(ownerDirectory, record) {
  */
 export function spareHeadAdmitted(git, ownerDirectory, allocationHead) {
   try {
-    const path = join(ownerDirectory, "spare.json");
-    const info = lstatSync(path);
-    if (!info.isFile() || (info.mode & 0o777) !== 0o600) return false;
-    const record = JSON.parse(readFileSync(path, "utf8"));
+    const record = readPrivateJson(join(ownerDirectory, "spare.json"));
     if (
       record === null ||
       typeof record !== "object" ||
@@ -234,19 +292,16 @@ export function spareHeadAdmitted(git, ownerDirectory, allocationHead) {
       !Array.isArray(record.changed)
     )
       return false;
-    const keys = Object.keys(record).sort().join();
+    const keys = Object.keys(record).sort(byCodeUnit).join();
     if (record.mode === "restore") {
       if (keys !== SPARE_RECORD_KEYS.join()) return false;
-      if (record.sealDigest !== sealDigestOf(ownerDirectory)) return false;
-      const seal = lstatSync(join(ownerDirectory, "seal.json"));
-      if (!seal.isFile() || (seal.mode & 0o777) !== 0o600) return false;
+      // One read: the mode check and the digest are of the same bytes.
+      if (record.sealDigest !== digestOfFile(join(ownerDirectory, "seal.json")))
+        return false;
     } else if (record.mode === "capture") {
       if (keys !== SPARE_CAPTURE_RECORD_KEYS.join()) return false;
       const anchor = join(ownerDirectory, "pre-capture.json");
-      const anchorInfo = lstatSync(anchor);
       if (
-        !anchorInfo.isFile() ||
-        (anchorInfo.mode & 0o777) !== 0o600 ||
         record.preCaptureDigest !== digestOfFile(anchor) ||
         captureSealState(ownerDirectory, record) === "invalid"
       )

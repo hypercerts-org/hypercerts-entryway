@@ -8,7 +8,10 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { requireExecutable } from "./executable-path.mjs";
-import { spareHeadAdmitted } from "./departure-facts-spare-head.mjs";
+import {
+  readPrivateJson,
+  spareHeadAdmitted,
+} from "./departure-facts-spare-head.mjs";
 
 try {
   const [root, marker, project, checkout, context, state = "", mode = ""] =
@@ -33,7 +36,7 @@ try {
     )
       throw new Error("Guard check failed");
   }
-  for (const path of [runtime, owner, marker, checkout]) plain(path);
+  for (const path of [runtime, owner, checkout]) plain(path);
   const git = (...args) =>
     execFileSync(gitBinary, ["-C", controllerRoot, ...args], {
       encoding: "utf8",
@@ -48,11 +51,11 @@ try {
     marker !== join(owner, "owner.json") ||
     checkout !== join(owner, "atmosphereinabox") ||
     project !== expected ||
-    (lstatSync(owner).mode & 0o777) !== 0o700 ||
-    (lstatSync(marker).mode & 0o777) !== 0o600
+    (lstatSync(owner).mode & 0o777) !== 0o700
   )
     throw new Error("Guard check failed");
-  const data = JSON.parse(readFileSync(marker, "utf8"));
+  // One descriptor: never a symlink, a regular private file, read once.
+  const data = readPrivateJson(marker);
   const recorded = Buffer.from(String(data.token), "utf8");
   const presented = Buffer.from(token, "utf8");
   if (

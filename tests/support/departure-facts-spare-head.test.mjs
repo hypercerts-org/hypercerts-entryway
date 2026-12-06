@@ -12,6 +12,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
@@ -20,9 +21,16 @@ import { dirname, join, resolve } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   LIST_PATH,
+  SPARE_CAPTURE_RECORD_KEYS,
+  SPARE_RECORD_KEYS,
+  SPARE_SEAL_KEYS,
+  PrivateReadError,
   SpareHeadError,
+  byCodeUnit,
   checkSpareHead,
   confirmSpareHead,
+  readPrivateBytes,
+  readPrivateJson,
 } from "./departure-facts-spare-head.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
@@ -535,4 +543,155 @@ test("nothing bound by the rule imports a path the list allows to differ", () =>
   }
   assert.deepEqual(offenders, []);
   void statSync;
+});
+
+// --- Scanner unit S1: private reads on one descriptor, and the comparator ----
+
+function privateFixture(prepare) {
+  const dir = mkdtempSync(join(tmpdir(), "spare-head-private-"));
+  try {
+    return prepare(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+function refusedRead(path) {
+  try {
+    readPrivateBytes(path);
+  } catch (error) {
+    assert.ok(error instanceof PrivateReadError, String(error));
+    assert.equal(error.message, "private read refused");
+    return error;
+  }
+  return assert.fail("expected a refused read");
+}
+
+test("the private read returns the bytes of a private regular file", () => {
+  privateFixture((dir) => {
+    const path = join(dir, "file.json");
+    writeFileSync(path, '{"a":1}', { mode: 0o600 });
+    assert.equal(readPrivateBytes(path).toString("utf8"), '{"a":1}');
+    assert.deepEqual(readPrivateJson(path), { a: 1 });
+  });
+});
+
+test("the private read refuses a symlink, a directory, a loose mode and bad JSON", () => {
+  privateFixture((dir) => {
+    const target = join(dir, "target.json");
+    writeFileSync(target, "{}", { mode: 0o600 });
+    symlinkSync(target, join(dir, "link.json"));
+    mkdirSync(join(dir, "directory"), { mode: 0o700 });
+    const loose = join(dir, "loose.json");
+    writeFileSync(loose, "{}", { mode: 0o600 });
+    chmodSync(loose, 0o644);
+    const garbage = join(dir, "garbage.json");
+    writeFileSync(garbage, "{", { mode: 0o600 });
+    for (const name of ["link.json", "directory", "loose.json"])
+      assert.equal(refusedRead(join(dir, name)).absent, false, name);
+    assert.throws(() => readPrivateJson(garbage), PrivateReadError);
+  });
+});
+
+test("the private read refuses a FIFO at once instead of waiting for a writer", () => {
+  privateFixture((dir) => {
+    const fifo = join(dir, "fifo");
+    execFileSync("mkfifo", ["-m", "600", fifo]);
+    const run = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { readPrivateBytes } from ${JSON.stringify(
+          new URL("./departure-facts-spare-head.mjs", import.meta.url).href,
+        )};
+try { readPrivateBytes(${JSON.stringify(fifo)}); } catch { process.stdout.write("refused"); }`,
+      ],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    assert.equal(run.stdout, "refused");
+  });
+});
+
+test("the private read tells a missing file from every other refusal", () => {
+  privateFixture((dir) => {
+    assert.equal(refusedRead(join(dir, "missing.json")).absent, true);
+    writeFileSync(join(dir, "plain"), "x", { mode: 0o600 });
+    assert.equal(refusedRead(join(dir, "plain", "child")).absent, true);
+  });
+});
+
+test("the private-read helper never puts the path or the content in an error", () => {
+  privateFixture((dir) => {
+    const path = join(dir, "secret-name.json");
+    writeFileSync(path, "secret-content", { mode: 0o644 });
+    const error = refusedRead(path);
+    assert.doesNotMatch(String(error.stack), /secret-name|secret-content/);
+  });
+});
+
+function functionBody(source, name) {
+  const start = source.indexOf(`function ${name}(`);
+  assert.ok(start >= 0, name);
+  return source.slice(start, source.indexOf("\n}\n", start));
+}
+
+test("every private read of the spare and guard code goes through the one-descriptor helper", () => {
+  const read = (name) =>
+    readFileSync(join(root, "tests/support", name), "utf8");
+  const guard = read("departure-facts-owner-guard.mjs");
+  assert.doesNotMatch(guard, /readFileSync\(\s*marker/);
+  assert.match(guard, /readPrivateJson\(marker\)/);
+  const head = read("departure-facts-spare-head.mjs");
+  assert.doesNotMatch(head, /\blstatSync\b|\bstatSync\b/);
+  for (const name of ["captureSealState", "spareHeadAdmitted"])
+    assert.doesNotMatch(functionBody(head, name), /readFileSync/);
+  const spare = read("departure-facts-spare.mjs");
+  assert.doesNotMatch(
+    functionBody(spare, "readAnchor"),
+    /lstatSync|readFileSync/,
+  );
+  assert.match(functionBody(spare, "readAnchor"), /readPrivateJson\(/);
+  assert.doesNotMatch(functionBody(spare, "admit"), /lstatSync\(seal\)/);
+  const snapshot = read("departure-facts-snapshot.mjs");
+  assert.doesNotMatch(functionBody(snapshot, "checkSidecar"), /lstatSync/);
+  assert.match(functionBody(snapshot, "checkSidecar"), /readPrivateBytes\(/);
+});
+
+test("the key lists compared with sorted keys are in code-unit order and no sort is bare", () => {
+  const compared = new Map([
+    ["SPARE_RECORD_KEYS", SPARE_RECORD_KEYS],
+    ["SPARE_CAPTURE_RECORD_KEYS", SPARE_CAPTURE_RECORD_KEYS],
+    ["SPARE_SEAL_KEYS", SPARE_SEAL_KEYS],
+  ]);
+  const spareSource = readFileSync(
+    join(root, "tests/support/departure-facts-spare.mjs"),
+    "utf8",
+  );
+  for (const name of ["SEAL_KEYS", "ANCHOR_KEYS"]) {
+    const literal = new RegExp(`const ${name} = (\\[[^\\]]*\\]);`).exec(
+      spareSource,
+    );
+    assert.ok(literal, name);
+    compared.set(name, JSON.parse(literal[1].replace(/,\s*\]$/, "]")));
+  }
+  for (const [name, keys] of compared)
+    assert.deepEqual([...keys].sort(byCodeUnit), keys, name);
+  assert.deepEqual(["b", "B", "a", "é", "z"].sort(byCodeUnit), [
+    "B",
+    "a",
+    "b",
+    "z",
+    "é",
+  ]);
+  for (const name of [
+    "departure-facts-spare-head.mjs",
+    "departure-facts-spare.mjs",
+    "departure-facts-snapshot.mjs",
+    "departure-facts-owner-guard.mjs",
+  ])
+    assert.doesNotMatch(
+      readFileSync(join(root, "tests/support", name), "utf8"),
+      /\.sort\(\)/,
+      name,
+    );
 });
