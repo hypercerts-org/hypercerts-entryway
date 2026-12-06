@@ -1115,11 +1115,12 @@ const STATE_CHANGING =
   /^--context \S+ (stop|rm|run|up|down|create|cp|restart|start|kill|exec|build|compose|container (rm|stop)|volume (rm|create|prune)|network (rm|create)|image (rm|build))\b/m;
 
 // A held bundle: the main attempt failed a leg with the hold switch set.
-function heldBundle(mode = "success") {
+function heldBundle(mode = "success", extraEnv = {}) {
   const held = run(mode, {
     env: {
       DEPARTURE_FACTS_STUB_LEG_FAIL: "A",
       DEPARTURE_FACTS_HOLD_BUNDLE: "1",
+      ...extraEnv,
     },
   });
   const [owner] = held.state.owners;
@@ -1463,5 +1464,291 @@ test("B1 the spare entry derives everything from the run directory and refuses a
     }
   } finally {
     rmSync(harness.dir, { recursive: true, force: true });
+  }
+});
+
+// --- B6-B10: evidence, the end of the spare, release, signals, failed departure ---
+
+const useSpareHead = (
+  held,
+  changed = "tests/support/departure-facts-legs.mjs\0",
+) => {
+  writeFileSync(join(held.harness.dir, "spare-head"), `${SPARE_HEAD}\n`);
+  writeFileSync(join(held.harness.dir, "spare-diff"), changed);
+};
+const fileDigests = (directory, skip = "spare") => {
+  const digests = {};
+  const walk = (path, prefix) => {
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      if (prefix === "" && entry.name === skip) continue;
+      const full = join(path, entry.name);
+      if (entry.isDirectory()) walk(full, `${prefix}${entry.name}/`);
+      else
+        digests[`${prefix}${entry.name}`] = createHash("sha256")
+          .update(readFileSync(full))
+          .digest("hex");
+    }
+  };
+  walk(directory, "");
+  return digests;
+};
+
+test("B6 the spare keeps every file the main attempt wrote, writes apart and records both heads in its identity file", () => {
+  const { held, owner } = heldBundle();
+  try {
+    useSpareHead(held);
+    const [report] = held.state.reports;
+    const mainReport = fileDigests(report);
+    // The success path tears the run directory down, so the seal is read first.
+    const sealDigest = `sha256:${createHash("sha256")
+      .update(readFileSync(join(owner, "seal.json")))
+      .digest("hex")}`;
+    const ran = spare(held, owner, { head: SPARE_HEAD });
+    assert.equal(ran.result.status, 0, ran.out);
+    assert.deepEqual(fileDigests(report), mainReport);
+    for (const name of [
+      "departure-facts-restore-gate.txt",
+      "leg-A.log",
+      "leg-B.log",
+      "leg-X.log",
+    ])
+      assert.ok(existsSync(join(report, "spare", name)), name);
+    const identity = readFileSync(
+      join(report, "spare/departure-facts-restore-gate.txt"),
+      "utf8",
+    );
+    assert.match(
+      identity,
+      new RegExp(
+        `spare-identity allocation-head=${HEAD} spare-head=${SPARE_HEAD} root-cause=${ROOT_CAUSE} seal=${sealDigest}`,
+      ),
+    );
+    assert.match(
+      identity,
+      /spare-changed path=tests\/support\/departure-facts-legs\.mjs\n/,
+    );
+    assert.match(
+      identity,
+      /restore-gate image name=entryway class=local result=/,
+    );
+    assert.match(
+      identity,
+      /this receipt is from the harness-only spare; the same bundle was restored a second time; the spare head differs from the build's head only in the listed harness files; the build was not repeated\./,
+    );
+    assert.equal(held.state.leaked, false);
+  } finally {
+    finish(held);
+  }
+});
+
+test("B6 the main attempt's gate and observation stay under a new name in the held bundle", () => {
+  const { held, owner } = heldBundle();
+  try {
+    useSpareHead(held);
+    const bundle = join(owner, "bundle");
+    const mainGate = readFileSync(join(bundle, "gate.json"));
+    const mainObserved = readFileSync(join(bundle, "observed.json"));
+    const mainUp = readFileSync(join(owner, "restore-up.log"));
+    const ran = spare(held, owner, {
+      head: SPARE_HEAD,
+      env: { DEPARTURE_FACTS_STUB_LEG_FAIL: "B" },
+    });
+    assert.notEqual(ran.result.status, 0, ran.out);
+    assert.deepEqual(readFileSync(join(bundle, "gate.main.json")), mainGate);
+    assert.deepEqual(
+      readFileSync(join(bundle, "observed.main.json")),
+      mainObserved,
+    );
+    assert.deepEqual(readFileSync(join(owner, "restore-up.log")), mainUp);
+    assert.ok(existsSync(join(bundle, "gate.json")));
+    assert.ok(existsSync(join(owner, "spare-restore-up.log")));
+  } finally {
+    finish(held);
+  }
+});
+
+test("B7 a failed spare tears down without the hold switch and keeps the run with it; neither path allows another spare", () => {
+  const plain = heldBundle();
+  try {
+    const ran = spare(plain.held, plain.owner, {
+      env: {
+        DEPARTURE_FACTS_STUB_LEG_FAIL: "A",
+        DEPARTURE_FACTS_HOLD_BUNDLE: "0",
+      },
+    });
+    assert.notEqual(ran.result.status, 0, ran.out);
+    assert.match(ran.out, /bundle=absent/);
+    assert.equal(existsSync(plain.owner), false);
+    const again = spare(plain.held, plain.owner);
+    assert.match(again.out, /code=DEPARTURE_FACTS_SPARE_NOT_HELD\b/);
+    assert.doesNotMatch(again.calls, STATE_CHANGING);
+  } finally {
+    finish(plain.held);
+  }
+  const keep = heldBundle();
+  try {
+    const ran = spare(keep.held, keep.owner, {
+      env: {
+        DEPARTURE_FACTS_STUB_LEG_FAIL: "A",
+        DEPARTURE_FACTS_HOLD_BUNDLE: "1",
+      },
+    });
+    assert.notEqual(ran.result.status, 0, ran.out);
+    assert.match(ran.out, /Held bundle for root-cause pass: \S+/);
+    assert.doesNotMatch(ran.out, /bundle=absent/);
+    assert.ok(existsSync(join(keep.owner, "bundle/manifest.json")));
+    const again = spare(keep.held, keep.owner);
+    assert.match(again.out, /code=DEPARTURE_FACTS_SPARE_ALREADY_USED\b/);
+    assert.doesNotMatch(again.calls, STATE_CHANGING);
+    assert.equal(release(keep.held, keep.owner).status, 0);
+    assert.equal(existsSync(keep.owner), false);
+  } finally {
+    finish(keep.held);
+  }
+});
+
+test("B8 release works at the allocation head and at the admitted spare head, and removes nothing at any other head", () => {
+  const atAllocation = heldBundle();
+  try {
+    const result = release(atAllocation.held, atAllocation.owner);
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.match(result.stdout, /bundle=absent/);
+  } finally {
+    finish(atAllocation.held);
+  }
+  const { held, owner } = heldBundle();
+  try {
+    useSpareHead(held);
+    const ran = spare(held, owner, {
+      head: SPARE_HEAD,
+      env: {
+        DEPARTURE_FACTS_STUB_LEG_FAIL: "A",
+        DEPARTURE_FACTS_HOLD_BUNDLE: "1",
+      },
+    });
+    assert.ok(existsSync(join(owner, "spare.json")), ran.out);
+    const downBefore = (
+      readFileSync(held.harness.log, "utf8").match(/ down /g) ?? []
+    ).length;
+    const headFile = join(held.harness.dir, "spare-head");
+    writeFileSync(headFile, `${"c".repeat(40)}\n`);
+    const refused = release(held, owner);
+    assert.notEqual(refused.status, 0);
+    assert.ok(existsSync(join(owner, "bundle/manifest.json")));
+    assert.equal(
+      (readFileSync(held.harness.log, "utf8").match(/ down /g) ?? []).length,
+      downBefore,
+    );
+    // Without spare.json the spare head is no head at all.
+    const record = readFileSync(join(owner, "spare.json"));
+    rmSync(join(owner, "spare.json"));
+    writeFileSync(headFile, `${SPARE_HEAD}\n`);
+    assert.notEqual(release(held, owner).status, 0);
+    assert.ok(existsSync(join(owner, "bundle/manifest.json")));
+    writeFileSync(join(owner, "spare.json"), record, { mode: 0o600 });
+    const released = release(held, owner);
+    assert.equal(released.status, 0, released.stderr + released.stdout);
+    assert.equal(existsSync(owner), false);
+  } finally {
+    finish(held);
+  }
+});
+
+async function signalledSpare(hold) {
+  const { held, owner } = heldBundle();
+  // The main attempt's own marks must not stand in for the spare's legs.
+  for (const name of readdirSync(held.harness.marks))
+    rmSync(join(held.harness.marks, name));
+  const child = spawn(
+    "bash",
+    [join(root, "tests/local.sh"), "departure-facts-spare", owner],
+    {
+      env: {
+        ...held.harness.env,
+        DEPARTURE_FACTS_STUB_LEG_FAIL: "",
+        DEPARTURE_FACTS_STUB_LEG_HANG: "1",
+        DEPARTURE_FACTS_HOLD_BUNDLE: hold,
+        DEPARTURE_FACTS_SPARE_HEAD: HEAD,
+        DEPARTURE_FACTS_SPARE_ROOT_CAUSE: ROOT_CAUSE,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: true,
+    },
+  );
+  let out = "";
+  child.stdout.on("data", (d) => (out += d));
+  child.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((done) =>
+    child.on("close", (code, signal) => done(code ?? `signal-${signal}`)),
+  );
+  const started = (g) => existsSync(join(held.harness.marks, `started-${g}`));
+  for (let i = 0; i < 300 && !["A", "B", "X"].every(started); i++)
+    await delay(100);
+  assert.ok(["A", "B", "X"].every(started), out);
+  process.kill(child.pid, "SIGTERM");
+  const code = await Promise.race([
+    exited,
+    delay(60000).then(() => {
+      process.kill(-child.pid, "SIGKILL");
+      return "timeout";
+    }),
+  ]);
+  return { held, owner, out, code };
+}
+
+test("B9 a signal during the spare stops the legs' process groups and then follows the end-of-spare rule", async () => {
+  const torn = await signalledSpare("0");
+  try {
+    assert.equal(torn.code, 143, `${torn.code} ${torn.out}`);
+    for (const g of ["A", "B", "X"])
+      assert.ok(
+        existsSync(join(torn.held.harness.marks, `terminated-${g}`)),
+        g,
+      );
+    order(
+      torn.out,
+      "departure-facts spare phase=legs status=started",
+      "departure-facts spare phase=teardown status=started",
+      "bundle=absent",
+    );
+    assert.equal(existsSync(torn.owner), false);
+  } finally {
+    finish(torn.held);
+  }
+  const kept = await signalledSpare("1");
+  try {
+    assert.equal(kept.code, 143, kept.out);
+    for (const g of ["A", "B", "X"])
+      assert.ok(
+        existsSync(join(kept.held.harness.marks, `terminated-${g}`)),
+        g,
+      );
+    assert.match(kept.out, /Held bundle for root-cause pass: \S+/);
+    assert.ok(existsSync(join(kept.owner, "bundle/manifest.json")));
+    assert.ok(existsSync(join(kept.owner, "spare.json")));
+  } finally {
+    finish(kept.held);
+  }
+});
+
+test("B10 the spare of a failed-departure bundle runs leg X only and exits non-zero", () => {
+  const { held, owner } = heldBundle("success", {
+    DEPARTURE_FACTS_STUB_DEPARTURE: "failed",
+  });
+  try {
+    for (const g of ["A", "B", "X"])
+      rmSync(join(held.harness.marks, `started-${g}`), { force: true });
+    const ran = spare(held, owner, {
+      env: { DEPARTURE_FACTS_HOLD_BUNDLE: "0" },
+    });
+    assert.notEqual(ran.result.status, 0, ran.out);
+    assert.match(ran.out, /departure-facts departure=failed: only leg X runs/);
+    assert.match(ran.out, /departure-facts leg=X exit=0/);
+    assert.doesNotMatch(ran.out, /departure-facts leg=[AB] /);
+    assert.ok(existsSync(join(held.harness.marks, "started-X")));
+    assert.equal(existsSync(join(held.harness.marks, "started-A")), false);
+    assert.equal(existsSync(join(held.harness.marks, "started-B")), false);
+  } finally {
+    finish(held);
   }
 });

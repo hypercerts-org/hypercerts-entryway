@@ -28,7 +28,10 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { requireExecutable } from "./executable-path.mjs";
-import { spareHeadAdmitted } from "./departure-facts-spare-head.mjs";
+import {
+  SPARE_RECEIPT_STATEMENT,
+  spareHeadAdmitted,
+} from "./departure-facts-spare-head.mjs";
 import {
   ACCOUNT_STAGES,
   BundleManifestError,
@@ -698,6 +701,19 @@ function sortedDeep(value) {
 function identity(outputPath) {
   const manifest = loadManifest();
   const report = readJson(files.gate, "GATE");
+  // Both heads, the root-cause token, the changed paths and the seal digest
+  // appear only for the harness-only spare (decision 2026-12-06-b0-spare-head-rule §3.5).
+  const ownerDirectory = dirname(env("DEPARTURE_FACTS_OWNER_MANIFEST"));
+  const sparePath = join(ownerDirectory, "spare.json");
+  const spareLines = [];
+  if (existsSync(sparePath)) {
+    const record = readJson(sparePath, "GATE");
+    spareLines.push(
+      `spare-identity allocation-head=${record.allocationHead} spare-head=${record.spareHead} root-cause=${record.rootCause} seal=${record.sealDigest}`,
+      ...record.changed.map((path) => `spare-changed path=${path}`),
+      SPARE_RECEIPT_STATEMENT,
+    );
+  }
   const text = [
     "# Departure facts: bundle identity and restore gate",
     "",
@@ -705,6 +721,7 @@ function identity(outputPath) {
     RECEIPT_STATEMENTS[3],
     RECEIPT_STATEMENTS[4],
     "",
+    ...spareLines,
     `bundle-identity worktree-head=${manifest.worktreeHead} project=${manifest.project} aiab-pin=${manifest.aiabPin} captured-at=${manifest.capturedAt}`,
     ...manifest.volumes.map(
       (volume) => `bundle-volume name=${volume.name} digest=${volume.digest}`,

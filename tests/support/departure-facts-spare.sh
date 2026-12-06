@@ -117,7 +117,7 @@ pids=()
 phase receipts
 snapshot identity "$spare_report/departure-facts-restore-gate.txt" || fail_phase receipts
 if [[ "${DEPARTURE_FACTS_SLOT_STUB:-}" != 1 ]]; then
-  node "$root/tests/support/departure-facts-merge.mjs" "$spare_report/receipts" || fail_phase receipts
+  node "$root/tests/support/departure-facts-merge.mjs" "$spare_report/receipts" "$owner/seal.json" || fail_phase receipts
 fi
 finished receipts
 conclude "$result"

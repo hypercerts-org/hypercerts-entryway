@@ -2,6 +2,7 @@
 // (plan 013a §4.6): the matrix is covered exactly once or nothing is written.
 // Fixed tokens only; the credential classes and scopes come from the step
 // module, the banked notes from the build.
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -100,12 +101,38 @@ function renderClasses(notes) {
   ].join("\n");
 }
 
+class ReceiptSealError extends Error {
+  constructor() {
+    super(
+      "code=DEPARTURE_FACTS_RECEIPT_SEAL: the build rows differ from the seal",
+    );
+    this.name = "ReceiptSealError";
+  }
+}
+
+// The spare's merge: the banked build rows it was handed must be the ones the
+// capture sealed (decision 2026-12-06-b0-spare-head-rule §3.8).
+function assertBuildRowsSealed(receiptsDir, sealPath) {
+  let sealed;
+  try {
+    sealed = JSON.parse(readFileSync(sealPath, "utf8")).rowsBuild;
+  } catch {
+    throw new ReceiptSealError();
+  }
+  const rows = join(receiptsDir, "rows-build.json");
+  const actual = existsSync(rows)
+    ? `sha256:${createHash("sha256").update(readFileSync(rows)).digest("hex")}`
+    : "absent";
+  if (sealed !== actual) throw new ReceiptSealError();
+}
+
 /**
  * Reads `rows-build|A|B|X.json` from `receiptsDir`, checks the matrix is
  * covered exactly once and writes `receipt.md`. Throws `ReceiptMergeError`
  * (counts only) and writes nothing otherwise.
  */
-export function mergeReceipts({ receiptsDir }) {
+export function mergeReceipts({ receiptsDir, sealPath }) {
+  if (sealPath) assertBuildRowsSealed(receiptsDir, sealPath);
   const byGroup = {};
   const loaded = {};
   for (const group of GROUPS) {
@@ -150,11 +177,15 @@ if (
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   try {
-    const { rows } = mergeReceipts({ receiptsDir: process.argv[2] });
+    const { rows } = mergeReceipts({
+      receiptsDir: process.argv[2],
+      sealPath: process.argv[3],
+    });
     console.log(`departure-facts receipt=written rows=${rows.length}`);
   } catch (error) {
     console.error(
-      error instanceof Error && error.name === "ReceiptMergeError"
+      error instanceof Error &&
+        ["ReceiptMergeError", "ReceiptSealError"].includes(error.name)
         ? error.message
         : "code=DEPARTURE_FACTS_RECEIPT",
     );

@@ -123,6 +123,10 @@ export function confirmSpareHead(git, input, admitted) {
   return again;
 }
 
+/** The receipt statement the spare's identity file carries (decision §3.5). */
+export const SPARE_RECEIPT_STATEMENT =
+  "this receipt is from the harness-only spare; the same bundle was restored a second time; the spare head differs from the build's head only in the listed harness files; the build was not repeated.";
+
 export const SPARE_RECORD_KEYS = [
   "admittedAt",
   "allocationHead",

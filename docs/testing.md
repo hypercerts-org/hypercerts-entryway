@@ -1026,6 +1026,24 @@ directory and prints `Held bundle for root-cause pass: <directory>`. Close the p
 with `./tests/local.sh departure-facts-release <directory>`, which tears down the
 project, removes the directory and prints `bundle=absent`.
 
+The harness-only spare, for the operator of a held run whose failure is a harness
+defect: start B0-H with `DEPARTURE_FACTS_HOLD_BUNDLE=1`, or no spare is possible.
+After the root-cause record exists, run `DEPARTURE_FACTS_SPARE_HEAD=<40-hex head>
+DEPARTURE_FACTS_SPARE_ROOT_CAUSE=<record slug> ./tests/local.sh
+departure-facts-spare <directory>`. It is one-time: it re-restores the same bundle
+once in the held project, runs the gate, the legs and the receipts under
+`<report>/spare/`, and tears down (or keeps the run when the hold switch is set and
+it failed; close that with `departure-facts-release`). It never builds, captures or
+creates a project. It refuses, with a fixed code and before it is consumed, a bundle
+that is not held, incomplete or not the sealed one, a moved project, a spare already
+used, a head that is not the supplied head, a dirty tree or a changed path off the
+allocation head's list (`tests/support/spare-may-differ.json`), a missing root-cause
+slug, a changed image, and any change to a build-only file. A failed capture ends the
+round; it is never repaired by the spare, pending the owner's answer. When the repair
+touches `departure-facts-transport.mjs` or `departure-facts-departure.mjs`, the
+root-cause record must name that file and say why the spare's observation is
+unaffected.
+
 Development: the owner guard is `tests/support/departure-facts-owner-guard.mjs`
 (pattern of `incoming-owner-guard.mjs`; it re-checks the manifest, the allocation
 token and the worktree head before every phase); capture, restore and the gate are

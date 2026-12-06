@@ -347,3 +347,40 @@ test("a missing leg, a repeated row or a stray row refuses the merge by count an
     rmSync(ws.dir, { recursive: true, force: true });
   }
 });
+
+test("B6 the spare's merge refuses unless the build rows match the seal, and then still covers the matrix exactly once", async () => {
+  const ws = workspace();
+  try {
+    await produceAllReceipts(ws);
+    const rowsDigest = `sha256:${createHash("sha256")
+      .update(readFileSync(join(ws.receipts, "rows-build.json")))
+      .digest("hex")}`;
+    const seal = (rowsBuild) => {
+      const path = join(ws.dir, "seal.json");
+      writeFileSync(path, JSON.stringify({ rowsBuild }));
+      return path;
+    };
+    assert.throws(
+      () =>
+        mergeReceipts({
+          receiptsDir: ws.receipts,
+          sealPath: seal(`sha256:${"0".repeat(64)}`),
+        }),
+      /DEPARTURE_FACTS_RECEIPT_SEAL/,
+    );
+    assert.equal(readdirSync(ws.receipts).includes("receipt.md"), false);
+    const merged = mergeReceipts({
+      receiptsDir: ws.receipts,
+      sealPath: seal(rowsDigest),
+    });
+    assert.equal(merged.rows.length, PROBE_MATRIX.length);
+    rmSync(join(ws.receipts, "rows-A.json"));
+    assert.throws(
+      () =>
+        mergeReceipts({ receiptsDir: ws.receipts, sealPath: seal(rowsDigest) }),
+      /group A missing/,
+    );
+  } finally {
+    rmSync(ws.dir, { recursive: true, force: true });
+  }
+});
