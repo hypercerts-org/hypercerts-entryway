@@ -46,6 +46,7 @@ export const preflightSharedFiles = [
   "tests/support/outgoing-moover-traffic.mjs",
   "tests/support/outgoing-moover-legs.mjs",
   "tests/support/outgoing-moover-drivers.mjs",
+  "tests/support/outgoing-moover-preflight-setup.mjs",
 ];
 
 // Reuse the reviewed departure budget so the idle runner lifetime math stays

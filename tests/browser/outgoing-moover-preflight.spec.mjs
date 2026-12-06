@@ -1,21 +1,5 @@
 import { test } from "@playwright/test";
 import assert from "node:assert/strict";
-import { chromium } from "playwright";
-import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
-import {
-  managedSourceForDid,
-  outwardSandbox,
-} from "../support/helpers/outward-sandbox.mjs";
-import {
-  plcReader,
-  sourceHead,
-  strictGet,
-} from "../support/helpers/outgoing-moover.mjs";
-import { repoStatus } from "../support/helpers/outgoing-source.mjs";
-import {
-  clientMetadata,
-  forkOrigin,
-} from "../support/outgoing-moover-gate.mjs";
 import {
   resumeThroughFork,
   runStage,
@@ -32,11 +16,13 @@ import {
   zeroMoveLeg,
 } from "../support/outgoing-moover-legs.mjs";
 import {
-  consumeRunnerPreflight,
   createPreflightLedger,
   preflightRefreshIdleMs,
 } from "../support/outgoing-moover-preflight.mjs";
-import { recordTraffic } from "../support/outgoing-moover-traffic.mjs";
+import {
+  readPublicState,
+  runPreflightSuite,
+} from "../support/outgoing-moover-preflight-setup.mjs";
 
 // No-move TECH-690 A0' preflight, main run. It drives the pinned fork UI as a
 // user would, from a hosted sign-in to the review step of the wizard, then
@@ -75,132 +61,12 @@ const codeGrantRequests = (records) =>
 
 test("pinned fork preflight maps hosted sign-in, staging, resume and natural refresh without moving", async () => {
   const ledger = createPreflightLedger();
-  let failure = null;
-  let browser;
-  let access;
-  let config;
-  let roles;
-  let identity;
-  let read;
-  let managedOrigin;
-  let moveTargetOrigin;
-  let baseline;
-  let runtime;
-  let page;
-  let traffic;
-  try {
-    await runStage(ledger, "strict-local-services", async (step) => {
-      step("await-runner-envelope");
-      const plan = consumeRunnerPreflight();
-      access = plan.access;
-      assert.equal(process.env.MAILPIT_URL, access.mailpitUrl);
-      step("await-sandbox-config");
-      config = await readSandboxConfig();
-      roles = outwardSandbox(access, config, {
-        project: access.project,
-        mailpitUrl: process.env.MAILPIT_URL,
-      });
-      moveTargetOrigin = access.sourceUrl;
-      assert.equal(roles.independentDestination.origin, moveTargetOrigin);
-      step("await-fork-metadata");
-      const metadata = await strictGet(
-        forkOrigin,
-        "/oauth-client-metadata.json",
-      );
-      assert.equal(metadata.client_id, clientMetadata);
-      assert.deepEqual(metadata.redirect_uris, [
-        `${forkOrigin}/oauth/callback`,
-      ]);
-      assert.equal(metadata.token_endpoint_auth_method, "none");
-      assert.equal(metadata.dpop_bound_access_tokens, true);
-      step("await-issuer-metadata");
-      const issuerMetadata = await strictGet(
-        access.entrywayUrl,
-        "/.well-known/oauth-authorization-server",
-      );
-      assert.equal(issuerMetadata.issuer, access.entrywayUrl);
-      for (const [property, path] of [
-        ["authorization_endpoint", "/oauth/authorize"],
-        ["pushed_authorization_request_endpoint", "/oauth/par"],
-        ["token_endpoint", "/oauth/token"],
-      ])
-        assert.equal(issuerMetadata[property], `${access.entrywayUrl}${path}`);
-      step("await-mail-service-info");
-      await strictGet(access.mailpitUrl, "/api/v1/info");
-    });
-
-    await runStage(ledger, "fixture-signup", async (step) => {
-      // Public signup only: the preflight never uses a legacy password. The
-      // registry places the account on either managed host.
-      step("await-signup-browser-launch");
-      const signupBrowser = await chromium.launch();
-      try {
-        step("await-signup-page-open");
-        const signupPage = await signupBrowser.newPage();
-        // Loaded lazily: this helper reads the sandbox config at import time,
-        // which only exists inside the runtime.
-        step("await-signup-helper-import");
-        const { createAccount } =
-          await import("../support/helpers/browser-oauth.mjs");
-        step("await-account-created");
-        identity = await createAccount(signupPage, "outward-source");
-      } finally {
-        step("await-signup-browser-close");
-        await signupBrowser.close().catch(() => {});
-      }
-      read = plcReader(access.plcUrl, identity.did);
-    });
-
-    await runStage(ledger, "public-identity-baseline", async (step) => {
-      step("await-handle-resolved");
-      const resolved = await strictGet(
-        access.entrywayUrl,
-        `/xrpc/com.atproto.identity.resolveHandle?handle=${identity.handle}`,
-      );
-      assert.equal(resolved.did, identity.did);
-      step("await-did-document-read");
-      const document = await read();
-      // The managed origin is where the DID document points, not a constant.
-      managedOrigin = managedSourceForDid(
-        roles.managed,
-        document,
-        identity.did,
-      ).origin;
-      step("await-managed-resource-metadata");
-      const resource = await strictGet(
-        managedOrigin,
-        "/.well-known/oauth-protected-resource",
-      );
-      assert.deepEqual(resource.authorization_servers, [access.entrywayUrl]);
-      step("await-managed-repo-status");
-      const managedStatus = await repoStatus(managedOrigin, identity.did);
-      step("await-move-target-repo-status");
-      const targetStatus = await repoStatus(moveTargetOrigin, identity.did);
-      step("await-canonical-head-read");
-      const head = await sourceHead(read, {
-        did: identity.did,
-        handle: identity.handle,
-        source: managedOrigin,
-        config,
-      });
-      baseline = { managedStatus, targetStatus, head };
-      runtime = {
-        issuer: access.entrywayUrl,
-        managed: managedOrigin,
-        target: moveTargetOrigin,
-        plc: access.plcUrl,
-        did: identity.did,
-      };
-    });
-
+  await runPreflightSuite(ledger, async (world, openObservedPage) => {
+    const { access, identity, runtime, moveTargetOrigin, baseline } = world;
+    let page;
+    let traffic;
     await runStage(ledger, "fork-oauth-signin", async (step) => {
-      step("await-browser-launch");
-      browser = await chromium.launch();
-      step("await-page-open");
-      page = await browser.newPage({ ignoreHTTPSErrors: false });
-      page.setDefaultTimeout(20_000);
-      page.setDefaultNavigationTimeout(25_000);
-      traffic = recordTraffic(page, runtime);
+      ({ page, traffic } = await openObservedPage(step));
       step("await-sign-in-through-fork");
       await signInThroughFork(page, { access, identity, step });
       step("await-traffic-snapshot");
@@ -227,17 +93,10 @@ test("pinned fork preflight maps hosted sign-in, staging, resume and natural ref
     });
 
     await runStage(ledger, "canonical-head-unchanged", async (step) => {
-      step("await-managed-repo-status");
-      const managedStatus = await repoStatus(managedOrigin, identity.did);
-      step("await-move-target-repo-status");
-      const targetStatus = await repoStatus(moveTargetOrigin, identity.did);
-      step("await-canonical-head-read");
-      const head = await sourceHead(read, {
-        did: identity.did,
-        handle: identity.handle,
-        source: managedOrigin,
-        config,
-      });
+      const { managedStatus, targetStatus, head } = await readPublicState(
+        world,
+        step,
+      );
       judge(ledger, step, [
         headUnchangedLeg(baseline, { managedStatus, targetStatus, head }),
       ]);
@@ -274,11 +133,5 @@ test("pinned fork preflight maps hosted sign-in, staging, resume and natural ref
         zeroMoveLeg(records),
       ]);
     });
-  } catch (error) {
-    failure = error;
-  } finally {
-    await browser?.close().catch(() => {});
-  }
-  for (const line of ledger.receiptLines()) console.log(line);
-  if (failure) throw failure;
+  });
 });

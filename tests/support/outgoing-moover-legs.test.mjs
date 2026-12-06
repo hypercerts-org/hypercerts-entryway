@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { fakeExchanges } from "./outgoing-moover-fake-exchanges.mjs";
 import { forkOrigin } from "./outgoing-moover-gate.mjs";
 import {
   callbackLeg,
@@ -53,74 +54,6 @@ const footerImageUrl = "https://storage.ko-fi.com/cdn/kofi1.png?v=6";
 const footerSponsorUrl = "https://github.com/sponsors/fatfingers23/button";
 const typeaheadUrl =
   "https://typeahead.waow.tech/xrpc/app.bsky.actor.searchActorsTypeahead?q=fixture.bsky.social&limit=5";
-
-function fakeExchanges() {
-  const handlers = {};
-  const bodies = [];
-  const exchanges = {
-    lateBodyReads: 0,
-    connect(recorder) {
-      handlers.request = [recorder.onRequest];
-      handlers.response = [recorder.onResponse];
-    },
-    emitRequest(
-      url,
-      method = "GET",
-      postData = "",
-      headers = {},
-      { navigation = false } = {},
-    ) {
-      const request = {
-        url: () => url,
-        method: () => method,
-        postData: () => postData || null,
-        isNavigationRequest: () => navigation,
-        frame: () => ({ parentFrame: () => null }),
-        headerValue: async (name) => headers[name.toLowerCase()] ?? null,
-      };
-      for (const handler of handlers.request ?? []) handler(request);
-      return request;
-    },
-    emitResponse(
-      request,
-      {
-        status = 200,
-        body = "",
-        headers = {},
-        unreadable = false,
-        pending = false,
-      } = {},
-    ) {
-      const state = { navigatedAway: false };
-      bodies.push(state);
-      // Evaluated when the read is CALLED, like the browser: a body is
-      // readable only while its document is alive.
-      const readBody = () => {
-        if (pending) return new Promise(() => {});
-        if (state.navigatedAway) exchanges.lateBodyReads += 1;
-        if (unreadable || state.navigatedAway)
-          return Promise.reject(
-            new Error("No resource with given identifier found"),
-          );
-        return Promise.resolve(body);
-      };
-      for (const handler of handlers.response ?? [])
-        handler({
-          url: () => request.url(),
-          request: () => request,
-          status: () => status,
-          headerValue: async (name) => headers[name.toLowerCase()] ?? null,
-          text: () => readBody(),
-        });
-    },
-    // A cross-document navigation drops the bodies of every response the
-    // previous document received. Headers stay.
-    navigate() {
-      for (const state of bodies) state.navigatedAway = true;
-    },
-  };
-  return exchanges;
-}
 
 const proof = { dpop: "synthetic-proof" };
 // The issuer's answer to a fresh context's first proof, in `exchange` terms.

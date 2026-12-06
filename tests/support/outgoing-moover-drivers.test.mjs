@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import ts from "typescript6";
+import {
+  enclosingStatement,
+  isStepCall,
+  walk,
+} from "./step-token-analysis.mjs";
 import { forkOrigin } from "./outgoing-moover-gate.mjs";
 import { forkSurface } from "./outgoing-moover-fork-surface.mjs";
 import {
@@ -448,35 +453,6 @@ const sourceFile = ts.createSourceFile(
   ts.ScriptTarget.Latest,
   true,
 );
-
-function walk(node, visit) {
-  visit(node);
-  ts.forEachChild(node, (child) => walk(child, visit));
-}
-
-const isStatementList = (node) =>
-  ts.isBlock(node) || ts.isSourceFile(node) || ts.isCaseClause(node);
-
-// The statement that holds `node`, directly inside a block.
-function enclosingStatement(node) {
-  let current = node;
-  while (current.parent && !isStatementList(current.parent))
-    current = current.parent;
-  return current;
-}
-
-const isStepCall = (statement) => {
-  if (!ts.isExpressionStatement(statement)) return false;
-  const call = statement.expression;
-  return (
-    ts.isCallExpression(call) &&
-    ts.isIdentifier(call.expression) &&
-    call.expression.text === "step" &&
-    call.arguments.length === 1 &&
-    ts.isStringLiteral(call.arguments[0]) &&
-    isStepToken(call.arguments[0].text)
-  );
-};
 
 // Delegation: awaiting a call that is handed `step` is checked in the callee,
 // whose own awaits must each follow a step token.

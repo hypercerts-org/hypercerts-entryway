@@ -274,6 +274,7 @@ function inspect(sandbox, project, variant = "main") {
     "tests/support/outgoing-moover-traffic.mjs",
     "tests/support/outgoing-moover-legs.mjs",
     "tests/support/outgoing-moover-drivers.mjs",
+    "tests/support/outgoing-moover-preflight-setup.mjs",
     "package-lock.json",
   ];
   for (const path of launcherFiles) {

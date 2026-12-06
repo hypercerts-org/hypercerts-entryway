@@ -15,6 +15,11 @@ import { dirname, join, posix } from "node:path";
 import { after, before, test } from "node:test";
 import ts from "typescript6";
 import {
+  enclosingStatement,
+  isStepCall,
+  walk,
+} from "./step-token-analysis.mjs";
+import {
   assertLocalDepartureEnvironment,
   departureRunnerLifetimeSeconds,
   forkRevision,
@@ -26,7 +31,6 @@ import {
   accessTokenLifetimeMs,
   controlPreflightFiles,
   createPreflightLedger,
-  isStepToken,
   preflightCountNames,
   preflightFiles,
   preflightSharedFiles,
@@ -126,6 +130,39 @@ function inspectSeam(snapshot = snapshotFixture()) {
     };
   };
   return { calls, inspect, snapshot };
+}
+
+// One dispatch of the reviewed snapshot: every bound file matches, the runner
+// is the given `dispatch` seam.
+const dispatchReviewed = (t, inspect, dispatch) =>
+  preflightDispatch(
+    { sandboxPath: tempSandbox(t), project, now: Date.now() },
+    {
+      inspect: inspect.inspect,
+      readPreparation: () => inspect.snapshot,
+      revisionFileBytes: () => Buffer.from("bytes"),
+      containerFileDigest: () => sha256(Buffer.from("bytes")),
+      dispatch,
+    },
+  );
+
+// Dispatches against runner output that can never complete a receipt set, and
+// returns what the launcher printed. The runner ran exactly once, exited with
+// `exit` and the receipt set is incomplete.
+function relayIncomplete(t, runner, exit) {
+  const inspect = inspectSeam();
+  const { calls, dispatch } = dispatchSeam(runner);
+  const logs = [];
+  t.mock.method(console, "log", (...parts) => logs.push(parts.join(" ")));
+  const { runnerExit, receiptsComplete } = dispatchReviewed(
+    t,
+    inspect,
+    dispatch,
+  );
+  assert.equal(runnerExit, exit);
+  assert.equal(receiptsComplete, false);
+  assert.equal(calls.length, 1);
+  return { logs };
 }
 
 test("the launcher fails before dispatch on a missing or stale fingerprint", (t) => {
@@ -394,29 +431,17 @@ test("a passing review dispatches only the fixed no-move config with the bounded
 });
 
 test("a failed runner exit propagates and only sanitized receipts survive", (t) => {
-  const inspect = inspectSeam();
-  const { calls, dispatch } = dispatchSeam({
-    stdout: [
-      "outgoing-preflight stage=fork-oauth-signin status=failed",
-      "raw failure detail with did:plc:aaaaaaaaaaaaaaaaaaaaaaaa and tokens",
-    ].join("\n"),
-    status: 1,
-  });
-  const logs = [];
-  t.mock.method(console, "log", (...parts) => logs.push(parts.join(" ")));
-  const { runnerExit, receiptsComplete } = preflightDispatch(
-    { sandboxPath: tempSandbox(t), project, now: Date.now() },
+  const { logs } = relayIncomplete(
+    t,
     {
-      inspect: inspect.inspect,
-      readPreparation: () => inspect.snapshot,
-      revisionFileBytes: () => Buffer.from("bytes"),
-      containerFileDigest: () => sha256(Buffer.from("bytes")),
-      dispatch,
+      stdout: [
+        "outgoing-preflight stage=fork-oauth-signin status=failed",
+        "raw failure detail with did:plc:aaaaaaaaaaaaaaaaaaaaaaaa and tokens",
+      ].join("\n"),
+      status: 1,
     },
+    1,
   );
-  assert.equal(runnerExit, 1);
-  assert.equal(receiptsComplete, false);
-  assert.equal(calls.length, 1);
   assert.deepEqual(logs, [
     "outgoing-preflight stage=fork-oauth-signin status=failed",
     "outgoing-preflight receipt-set=incomplete",
@@ -426,31 +451,19 @@ test("a failed runner exit propagates and only sanitized receipts survive", (t) 
 });
 
 test("the launcher relays only canonical receipts and keeps every missing stage", (t) => {
-  const inspect = inspectSeam();
-  const { calls, dispatch } = dispatchSeam({
-    stdout: [
-      "outgoing-preflight stage=fixture-signup status=failed",
-      "outgoing-preflight token=abc123",
-      "outgoing-preflight stage=token-dump status=passed",
-      "outgoing-preflight scope=diagnostic missing=fixture-signup,fork-resume,natural-token-refresh",
-    ].join("\n"),
-    status: 1,
-  });
-  const logs = [];
-  t.mock.method(console, "log", (...parts) => logs.push(parts.join(" ")));
-  const { runnerExit, receiptsComplete } = preflightDispatch(
-    { sandboxPath: tempSandbox(t), project, now: Date.now() },
+  const { logs } = relayIncomplete(
+    t,
     {
-      inspect: inspect.inspect,
-      readPreparation: () => inspect.snapshot,
-      revisionFileBytes: () => Buffer.from("bytes"),
-      containerFileDigest: () => sha256(Buffer.from("bytes")),
-      dispatch,
+      stdout: [
+        "outgoing-preflight stage=fixture-signup status=failed",
+        "outgoing-preflight token=abc123",
+        "outgoing-preflight stage=token-dump status=passed",
+        "outgoing-preflight scope=diagnostic missing=fixture-signup,fork-resume,natural-token-refresh",
+      ].join("\n"),
+      status: 1,
     },
+    1,
   );
-  assert.equal(runnerExit, 1);
-  assert.equal(receiptsComplete, false);
-  assert.equal(calls.length, 1);
   // The comma-separated scope line is re-emitted completely, while the
   // lowercase secret-shaped and unknown-stage lines are dropped. The set is
   // still incomplete: fork-resume and natural-token-refresh lack receipts.
@@ -464,23 +477,7 @@ test("the launcher relays only canonical receipts and keeps every missing stage"
 });
 
 test("empty runner output never reads as success even on a zero exit", (t) => {
-  const inspect = inspectSeam();
-  const { calls, dispatch } = dispatchSeam({ stdout: "", status: 0 });
-  const logs = [];
-  t.mock.method(console, "log", (...parts) => logs.push(parts.join(" ")));
-  const { runnerExit, receiptsComplete } = preflightDispatch(
-    { sandboxPath: tempSandbox(t), project, now: Date.now() },
-    {
-      inspect: inspect.inspect,
-      readPreparation: () => inspect.snapshot,
-      revisionFileBytes: () => Buffer.from("bytes"),
-      containerFileDigest: () => sha256(Buffer.from("bytes")),
-      dispatch,
-    },
-  );
-  assert.equal(runnerExit, 0);
-  assert.equal(receiptsComplete, false);
-  assert.equal(calls.length, 1);
+  const { logs } = relayIncomplete(t, { stdout: "", status: 0 }, 0);
   assert.deepEqual(logs, [
     "outgoing-preflight receipt-set=incomplete",
     "outgoing-preflight runner-exit=0",
@@ -489,26 +486,14 @@ test("empty runner output never reads as success even on a zero exit", (t) => {
 });
 
 test("partial runner output on a zero exit fails the receipt-set gate", (t) => {
-  const inspect = inspectSeam();
-  const { calls, dispatch } = dispatchSeam({
-    stdout: "outgoing-preflight stage=strict-local-services status=passed",
-    status: 0,
-  });
-  const logs = [];
-  t.mock.method(console, "log", (...parts) => logs.push(parts.join(" ")));
-  const { runnerExit, receiptsComplete } = preflightDispatch(
-    { sandboxPath: tempSandbox(t), project, now: Date.now() },
+  const { logs } = relayIncomplete(
+    t,
     {
-      inspect: inspect.inspect,
-      readPreparation: () => inspect.snapshot,
-      revisionFileBytes: () => Buffer.from("bytes"),
-      containerFileDigest: () => sha256(Buffer.from("bytes")),
-      dispatch,
+      stdout: "outgoing-preflight stage=strict-local-services status=passed",
+      status: 0,
     },
+    0,
   );
-  assert.equal(runnerExit, 0);
-  assert.equal(receiptsComplete, false);
-  assert.equal(calls.length, 1);
   assert.deepEqual(logs, [
     "outgoing-preflight stage=strict-local-services status=passed",
     "outgoing-preflight receipt-set=incomplete",
@@ -518,29 +503,17 @@ test("partial runner output on a zero exit fails the receipt-set gate", (t) => {
 });
 
 test("contradictory runner output on a zero exit fails the receipt-set gate", (t) => {
-  const inspect = inspectSeam();
-  const { calls, dispatch } = dispatchSeam({
-    stdout: [
-      "outgoing-preflight stage=fixture-signup status=passed",
-      "outgoing-preflight scope=diagnostic missing=fixture-signup",
-    ].join("\n"),
-    status: 0,
-  });
-  const logs = [];
-  t.mock.method(console, "log", (...parts) => logs.push(parts.join(" ")));
-  const { runnerExit, receiptsComplete } = preflightDispatch(
-    { sandboxPath: tempSandbox(t), project, now: Date.now() },
+  const { logs } = relayIncomplete(
+    t,
     {
-      inspect: inspect.inspect,
-      readPreparation: () => inspect.snapshot,
-      revisionFileBytes: () => Buffer.from("bytes"),
-      containerFileDigest: () => sha256(Buffer.from("bytes")),
-      dispatch,
+      stdout: [
+        "outgoing-preflight stage=fixture-signup status=passed",
+        "outgoing-preflight scope=diagnostic missing=fixture-signup",
+      ].join("\n"),
+      status: 0,
     },
+    0,
   );
-  assert.equal(runnerExit, 0);
-  assert.equal(receiptsComplete, false);
-  assert.equal(calls.length, 1);
   assert.deepEqual(logs, [
     "outgoing-preflight stage=fixture-signup status=passed",
     "outgoing-preflight scope=diagnostic missing=fixture-signup",
@@ -568,15 +541,10 @@ test("the launcher relays count receipts through the shared grammar and they nev
     ].join("\n"),
     status: 1,
   });
-  const { runnerExit, receiptsComplete } = preflightDispatch(
-    { sandboxPath: tempSandbox(t), project, now: Date.now() },
-    {
-      inspect: inspect.inspect,
-      readPreparation: () => inspect.snapshot,
-      revisionFileBytes: () => Buffer.from("bytes"),
-      containerFileDigest: () => sha256(Buffer.from("bytes")),
-      dispatch,
-    },
+  const { runnerExit, receiptsComplete } = dispatchReviewed(
+    t,
+    inspect,
+    dispatch,
   );
   assert.equal(runnerExit, 1);
   assert.equal(receiptsComplete, false);
@@ -601,16 +569,7 @@ test("the launcher relays count receipts through the shared grammar and they nev
     stdout: "outgoing-preflight count=par-201 n=1",
     status: 0,
   });
-  const countsOnly = preflightDispatch(
-    { sandboxPath: tempSandbox(t), project, now: Date.now() },
-    {
-      inspect: inspect.inspect,
-      readPreparation: () => inspect.snapshot,
-      revisionFileBytes: () => Buffer.from("bytes"),
-      containerFileDigest: () => sha256(Buffer.from("bytes")),
-      dispatch: onlyCounts.dispatch,
-    },
-  );
+  const countsOnly = dispatchReviewed(t, inspect, onlyCounts.dispatch);
   assert.equal(countsOnly.runnerExit, 0);
   assert.equal(countsOnly.receiptsComplete, false);
   assert.deepEqual(logs, [
@@ -650,16 +609,7 @@ function runWith(t, stdout, status = 0) {
   const { dispatch } = dispatchSeam({ stdout, status });
   const logs = [];
   t.mock.method(console, "log", (...parts) => logs.push(parts.join(" ")));
-  const result = preflightDispatch(
-    { sandboxPath: tempSandbox(t), project, now: Date.now() },
-    {
-      inspect: inspect.inspect,
-      readPreparation: () => inspect.snapshot,
-      revisionFileBytes: () => Buffer.from("bytes"),
-      containerFileDigest: () => sha256(Buffer.from("bytes")),
-      dispatch,
-    },
-  );
+  const result = dispatchReviewed(t, inspect, dispatch);
   return { result, logs };
 }
 
@@ -782,17 +732,19 @@ const coveredBeforeSharing = [
   "package-lock.json",
 ];
 
-test("sharing five modules with the departure spec leaves the covered set unchanged", () => {
-  // The control run adds exactly its own config and spec to the covered set.
+test("sharing five modules with the departure spec adds only the control files and the shared setup module", () => {
+  // The control run adds exactly its own config and spec to the covered set;
+  // the setup both preflight specs run lives in one shared module.
   assert.deepEqual(
     [...coveredRuntimePaths].sort(),
     [
       ...coveredBeforeSharing,
       "tests/outgoing-moover-control.playwright.config.mjs",
       "tests/browser/outgoing-moover-control.spec.mjs",
+      "tests/support/outgoing-moover-preflight-setup.mjs",
     ].sort(),
   );
-  assert.equal(preflightSharedFiles.length, 5);
+  assert.equal(preflightSharedFiles.length, 6);
   for (const path of preflightSharedFiles) {
     assert.ok(inspectorCoveredPaths.includes(path), path);
     assert.ok(!preflightFiles.includes(path), path);
@@ -897,33 +849,17 @@ const specFile = ts.createSourceFile(
   true,
 );
 
-function walk(node, visit) {
-  visit(node);
-  ts.forEachChild(node, (child) => walk(child, visit));
-}
-
-const isStatementList = (node) =>
-  ts.isBlock(node) || ts.isSourceFile(node) || ts.isCaseClause(node);
-
-function enclosingStatement(node) {
-  let current = node;
-  while (current.parent && !isStatementList(current.parent))
-    current = current.parent;
-  return current;
-}
-
-const isStepCall = (statement) => {
-  if (!ts.isExpressionStatement(statement)) return false;
-  const call = statement.expression;
-  return (
-    ts.isCallExpression(call) &&
-    ts.isIdentifier(call.expression) &&
-    call.expression.text === "step" &&
-    call.arguments.length === 1 &&
-    ts.isStringLiteral(call.arguments[0]) &&
-    isStepToken(call.arguments[0].text)
-  );
-};
+// The setup both preflight specs run lives in one shared module (its three
+// stages, the observed browser and the public state read), so the static
+// checks read it as part of each spec.
+const setupPath = "tests/support/outgoing-moover-preflight-setup.mjs";
+const setupSource = read(setupPath);
+const setupFile = ts.createSourceFile(
+  "outgoing-moover-preflight-setup.mjs",
+  setupSource,
+  ts.ScriptTarget.Latest,
+  true,
+);
 
 const isRunStageCall = (node) =>
   ts.isCallExpression(node) &&
@@ -939,12 +875,27 @@ function stageBodies(source) {
   return bodies;
 }
 
+// The only two helpers a stage body may await without its own step token:
+// each takes the stage's `step` and spends it before every await of its own,
+// which the test "the shared setup's own awaits follow a static step token"
+// checks.
+const stepDelegates = new Set(["openObservedPage", "readPublicState"]);
+
+const delegatesItsStep = (node) =>
+  ts.isCallExpression(node.expression) &&
+  ts.isIdentifier(node.expression.expression) &&
+  stepDelegates.has(node.expression.expression.text) &&
+  node.expression.arguments.some(
+    (argument) => ts.isIdentifier(argument) && argument.text === "step",
+  );
+
 // Awaits inside `root` whose statement is not directly preceded by
 // `step("<token>")`.
 function unsteppedAwaits(root, source) {
   const bad = [];
   walk(root, (node) => {
     if (!ts.isAwaitExpression(node)) return;
+    if (delegatesItsStep(node)) return;
     const owner = enclosingStatement(node);
     const siblings = owner.parent.statements;
     const previous = siblings[siblings.indexOf(owner) - 1];
@@ -955,10 +906,32 @@ function unsteppedAwaits(root, source) {
 }
 
 test("every await in a stage body follows a static step token", () => {
-  const bodies = stageBodies(specFile);
+  const bodies = [
+    ...stageBodies(setupFile).map((body) => [body, setupFile]),
+    ...stageBodies(specFile).map((body) => [body, specFile]),
+  ];
   assert.equal(bodies.length, preflightPatterns.main.stages.length);
-  for (const body of bodies)
-    assert.deepEqual(unsteppedAwaits(body, specFile), []);
+  for (const [body, source] of bodies)
+    assert.deepEqual(unsteppedAwaits(body, source), []);
+});
+
+test("the shared setup's own awaits follow a static step token", () => {
+  // The two delegates a stage body may await: the public state read and the
+  // observed-browser opener, which is the function handed to the observer.
+  const delegates = [];
+  walk(setupFile, (node) => {
+    if (ts.isFunctionDeclaration(node) && node.name.text === "readPublicState")
+      delegates.push(node.body);
+    if (
+      ts.isArrowFunction(node) &&
+      ts.isCallExpression(node.parent) &&
+      node.parent.expression.getText() === "observe"
+    )
+      delegates.push(node.body);
+  });
+  assert.equal(delegates.length, stepDelegates.size);
+  for (const body of delegates)
+    assert.deepEqual(unsteppedAwaits(body, setupFile), []);
 });
 
 test("the await analysis flags an await with no step before it", () => {
@@ -975,14 +948,22 @@ test("the await analysis flags an await with no step before it", () => {
   assert.deepEqual(analyse("await a();"), [1]);
   assert.deepEqual(analyse('step("await-a");\nawait a();\nawait b();'), [3]);
   assert.deepEqual(analyse("step(name);\nawait a();"), [2]);
+  // A listed helper that is handed the stage's step is checked on its own; any
+  // other callee, or the same helper without the step, is flagged.
+  assert.deepEqual(analyse("await readPublicState(world, step);"), []);
+  assert.deepEqual(analyse("await openObservedPage(step);"), []);
+  assert.deepEqual(analyse("await readPublicState(world);"), [1]);
+  assert.deepEqual(analyse("await somethingElse(step);"), [1]);
 });
 
 test("the spec runs the main stages in the order of the pass pattern", () => {
+  // The shared setup runs its stages first, then the spec's own.
   const stages = [];
-  walk(specFile, (node) => {
-    if (isRunStageCall(node) && ts.isStringLiteral(node.arguments[1]))
-      stages.push(node.arguments[1].text);
-  });
+  for (const source of [setupFile, specFile])
+    walk(source, (node) => {
+      if (isRunStageCall(node) && ts.isStringLiteral(node.arguments[1]))
+        stages.push(node.arguments[1].text);
+    });
   assert.deepEqual(stages, preflightPatterns.main.stages);
 });
 
@@ -996,14 +977,17 @@ test("the spec spells no selector and never names a control that must not be pre
     "moveSubmit",
     ".click(",
   ])
-    assert.ok(!specSource.includes(word), `spec spells ${word}`);
+    assert.ok(
+      !(specSource + setupSource).includes(word),
+      `spec spells ${word}`,
+    );
   // Spec-only imports of the page are limited to the shared drivers.
-  assert.ok(!/\bpage\.(?:fill|click|goto)\b/.test(specSource));
+  assert.ok(!/\bpage\.(?:fill|click|goto)\b/.test(specSource + setupSource));
 });
 
 test("the spec reads no response or body: the recorder and the legs do", () => {
   for (const word of [".text()", ".json()", "headerValue", "postData"])
-    assert.ok(!specSource.includes(word), `spec reads ${word}`);
+    assert.ok(!(specSource + setupSource).includes(word), `spec reads ${word}`);
 });
 
 test("the destination mark is taken at the driver's own step token", () => {
@@ -1294,18 +1278,22 @@ const controlSpecFile = ts.createSourceFile(
 );
 
 test("every await in a control stage body follows a static step token", () => {
-  const bodies = stageBodies(controlSpecFile);
+  const bodies = [
+    ...stageBodies(setupFile).map((body) => [body, setupFile]),
+    ...stageBodies(controlSpecFile).map((body) => [body, controlSpecFile]),
+  ];
   assert.equal(bodies.length, preflightPatterns.control.stages.length);
-  for (const body of bodies)
-    assert.deepEqual(unsteppedAwaits(body, controlSpecFile), []);
+  for (const [body, source] of bodies)
+    assert.deepEqual(unsteppedAwaits(body, source), []);
 });
 
 test("the control spec runs the control stages in the order of the pass pattern", () => {
   const stages = [];
-  walk(controlSpecFile, (node) => {
-    if (isRunStageCall(node) && ts.isStringLiteral(node.arguments[1]))
-      stages.push(node.arguments[1].text);
-  });
+  for (const source of [setupFile, controlSpecFile])
+    walk(source, (node) => {
+      if (isRunStageCall(node) && ts.isStringLiteral(node.arguments[1]))
+        stages.push(node.arguments[1].text);
+    });
   assert.deepEqual(stages, preflightPatterns.control.stages);
   assert.match(
     controlSpecSource,
@@ -1327,12 +1315,20 @@ test("the control spec spells no selector, presses nothing itself and reads no b
     "postData",
     "page.route",
   ])
-    assert.ok(!controlSpecSource.includes(word), `control spec spells ${word}`);
-  assert.ok(!/\bpage\.(?:fill|click|goto)\b/.test(controlSpecSource));
+    assert.ok(
+      !(controlSpecSource + setupSource).includes(word),
+      `control spec spells ${word}`,
+    );
+  assert.ok(
+    !/\bpage\.(?:fill|click|goto)\b/.test(controlSpecSource + setupSource),
+  );
 });
 
 test("the control spec's wrong origin is the gate's, and no production origin is a runtime origin", () => {
-  assert.match(controlSpecSource, /controlWrongOrigin,\n\s+forkOrigin,/);
+  assert.match(
+    controlSpecSource,
+    /import \{ controlWrongOrigin \} from "\.\.\/support\/outgoing-moover-gate\.mjs";/,
+  );
   const origins = [
     ...controlSpecSource.matchAll(/"(https:\/\/[a-z.-]+)"/g),
   ].map((match) => match[1]);
