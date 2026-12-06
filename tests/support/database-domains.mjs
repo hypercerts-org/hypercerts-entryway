@@ -30,6 +30,7 @@ export const databaseDomains = {
     "xrpc-security",
   ],
   migration: [
+    "active-did-transfer",
     "repository-verification",
     "migration",
     "migration-payload",
@@ -39,7 +40,21 @@ export const databaseDomains = {
     "migration-custody",
     "incoming-arrival-storage",
   ],
+  registry: [
+    "authority-phase",
+    "pds-registry",
+    "pds-registry-enrollment",
+    "pds-health",
+    "pds-health-incidents",
+    "pds-health-sweep",
+    "pds-lifecycle",
+    "pds-host-successor",
+    "pds-registry-rotation",
+    "pds-registry-routes",
+    "pds-registry-targets",
+  ],
   routes: [
+    "log-redaction",
     "src/features/email-login/routes.test.mjs",
     "src/features/account-settings/operation-recovery-routes.test.mjs",
   ],
@@ -47,7 +62,7 @@ export const databaseDomains = {
 
 export function databaseFiles(domain) {
   if (domain && !Object.hasOwn(databaseDomains, domain))
-    throw Error(`Unknown database domain: ${domain}`);
+    throw new Error(`Unknown database domain: ${domain}`);
   return (
     domain ? databaseDomains[domain] : Object.values(databaseDomains).flat()
   ).map((name) =>
@@ -70,5 +85,7 @@ if (
   )
     databaseFiles(process.argv[3]);
   else
-    throw Error("Usage: database-domains.mjs --matrix | --validate <domain>");
+    throw new Error(
+      "Usage: database-domains.mjs --matrix | --validate <domain>",
+    );
 }

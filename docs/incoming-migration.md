@@ -26,7 +26,7 @@ binding change. The two-update handoff described below is the default for existi
 
 ## Stage the transfer before moving the DID
 
-Set `stagedIncomingMigration` to `true` on the selected entry in the service configuration’s `pds` array when that server supports authenticated, deactivated creation for an existing DID. The sandbox profile builds this capability from [upstream PDS PR #5831](https://github.com/bluesky-social/atproto/pull/5831). The default is `false`. Each arrival records its mode at preparation.
+The mode is stored on the host’s serving registry revision; the default is `false`. A host whose server supports authenticated, deactivated creation for an existing DID can use staged mode. The sandbox profile runs the reference PDS image plus a port of [upstream PDS PR #5831](https://github.com/bluesky-social/atproto/pull/5831) to its version, committed as `tests/support/pds-stage/entryway-stage-incoming.patch` ([provenance](../tests/atmosphere/PROVENANCE.md)). To change the mode on an associated host, stage a successor with `stagedIncomingMigration: true`, run the stock check and promote it with `modeDeclared: true` ([changing an associated host](database.md#changing-an-associated-host)). The change is refused while the host has unfinished work, and offers prepared earlier are refused with `ArrivalDestinationChanged`. Each arrival records host, revision and mode at preparation.
 
 1. Verify the destination email and prepare the arrival at `/incoming`. A staged response contains `migrationMode: "staged"`, `expectedPlcHead`, `approvedRotationKeys`, the destination endpoint and the one-time arrival code. To remove source keys at cutover, supply their public DIDs as `retireRotationKeys` during preparation. The default preserves the original keys in order. Entryway includes its configured rotation key in the approved list.
 2. Call Entryway’s `com.atproto.server.createAccount` with the arrival code and the source’s service JWT for that method. Entryway creates the destination already deactivated. The returned migration credentials work against the selected PDS for repository and blob import. The DID and its rotation keys still belong to the source configuration.
@@ -147,8 +147,10 @@ sequenceDiagram
     Tool->>Entryway: 3. Create account with arrival code and admission fields
     Entryway->>Destination: POST reserveSigningKey with claimed DID (no auth)
     Destination-->>Entryway: Public signingKey; private key stays on PDS
-    Entryway->>Entryway: Persist validated key with same arrival, DID and PDS
-    Note over Entryway,Destination: Entryway rotation authority signs move containing PDS public key
+    Entryway->>Destination: POST reserveKemKey with claimed DID (same authorization; not staged)
+    Destination-->>Entryway: Public kemKey, or HTTP 501/404/MethodNotImplemented or the 0.5.x "No service configured" 400 (no KEM key)
+    Entryway->>Entryway: Persist validated keys with same arrival, DID and PDS
+    Note over Entryway,Destination: Entryway rotation authority signs move containing PDS public keys
     Entryway->>Destination: Create with Entryway-signed destination move
     Destination->>PLC: Publish destination move
     Note over Destination,PLC: Identity cutover happens BEFORE data import
@@ -300,10 +302,19 @@ publication obligation, and the claim checkpoint, and then submits directly to t
 configured PLC directory. If any write in that transaction fails, the whole transaction rolls back, the
 DID is free again and the credential is not consumed. A failure after commit,
 including PLC submission, keeps the claim pending. From the commit on, this is the
-only live claimed arrival for the DID. Handoff admission refuses:
+only live claimed arrival for the DID. Stock handoff and staged creation also
+acquire the shared active-transfer claim in that transaction. An existing claim
+from another transfer refuses admission; pending and uncertain arrivals retain
+it until verified activation completes, when the exact arrival releases it in
+the account-activation transaction. Managed-move admission also acquires this
+shared claim in its admission transaction. Account-state and proof checks can
+refuse a competing route before it reaches the shared claim; live cross-entry
+qualification is separate from the transactional exclusion guarantee.
+Handoff admission refuses:
 
 - another claimed arrival for the DID, or a lease held elsewhere on this arrival,
   with `OperationPending`;
+- an existing shared active-transfer claim for the DID with `OperationConflict`;
 - a handle or email that a claimed arrival or an account has taken since
   preparation, with `HandleNotAvailable` or `EmailNotAvailable`;
 - a DID that became hosted, with `IdentityConflict`;
@@ -367,9 +378,21 @@ reservation is not source ownership proof. The saved key is used for creation an
 for the readiness check. These interfaces are specified in
 [C2](#c2-persisted-arrival-contract-accepted) and not implemented.
 
+Right after it, a non-staged arrival dispatches `POST
+/xrpc/com.atproto.server.reserveKemKey` with the same body and authorization.
+The response is `{"kemKey":"<public did:key>"}`, persisted in the same reservation
+record; only an XRPC `MethodNotImplemented` code, HTTP 501, HTTP 404, or the
+0.5.x catch-all's HTTP 400 `InvalidRequest` with message exactly `No service
+configured for com.atproto.server.reserveKemKey` means the destination holds no
+KEM key, and every other outcome fails closed with nothing signed or created
+(see C2). A 0.5.x destination with an app view configured answers 401 instead,
+so fresh-create moves to it fail closed.
+
 Entryway journals a destination PLC operation containing
-the reserved public repository key in `verificationMethods.atproto`, the target
-endpoint and approved destination custody. Entryway signs that operation with its
+the reserved public repository key in `verificationMethods.atproto`, the reserved
+public KEM key in `verificationMethods.atproto_kem` when the destination reported
+one (never the previous host's key), the target endpoint and approved destination
+custody. Entryway signs that operation with its
 PLC rotation authority, not the PDS repository private key. The selected PDS consumes
 its local private reservation during stock creation, publishes
 the identity move and creates the account active.
@@ -736,7 +759,7 @@ A session holds the standard fields `did`, `handle`, `email`, `emailConfirmed`,
 with scope `com.atproto.refresh`. These are the existing legacy families.
 
 Issuance and recovery require observed provisioning, observed deactivation, the
-saved-user binding, a pending (`provisioning`) account on the configured host that
+saved-user binding, a pending (`provisioning`) account on the registry host that
 matches the saved arrival, and no unresolved attempt. Refresh requires the same saved
 facts and bound unfinished state under the fence, but is not refused by an unresolved
 attempt (accepted decision). The family, its arrival association and, for recovery, the
@@ -771,8 +794,8 @@ ownership it checks, before journaling anything: the canonical PLC head is the e
 saved destination move and its endpoint, repository key, ordered rotation custody (the
 recovery key first when supplied, then the approved list; any other foreign key is
 refused) and handle equal the saved facts (`IdentityConflict`; an unreadable directory is
-`AccountUnavailable`); the configured host (a changed or removed placement is `OperationConflict` for
-saved-user activation; a credential for a removed host fails its own authorization
+`AccountUnavailable`); the registry host (a changed or retired placement is `OperationConflict` for
+saved-user activation; a credential for a retired host fails its own authorization
 first),
 local account and saved-user binding match (`OperationConflict`, `AccountMismatch`); no
 other unresolved attempt exists; and the backend is observed, is the same DID and
@@ -1008,7 +1031,7 @@ client-managed responsibility decision on 2026-11-11. Design acceptance does not
 complete credentials, activation, public integration or qualification.
 
 Source and destination versions stay distinct. The upstream facts here are
-inspection of pinned PDS 0.5.36, and the standalone qualification source is the
+inspection of pinned PDS 0.6.0, and the standalone qualification source is the
 separately pinned 0.5.34 image. No contract may treat the two as interchangeable.
 
 ### Owning repository areas
@@ -1218,7 +1241,26 @@ validated result is durable against that same tuple:
 2. The feature dispatches the unauthenticated `reserveSigningKey` request with the
    claimed DID through `ownership.dispatch` (its `observe` is `replay-safe`) and
    validates a public `did:key`.
-3. Persist the validated public key against the same operation, DID and PDS.
+3. For a non-staged arrival, dispatch `reserveKemKey` for the same DID with the
+   same authorization as step 2 (step `incoming-kem-reservation`, `replay-safe`).
+   The destination's reserved public `#atproto_kem` key is a `did:key`.
+   "Reports none" is a definite not-implemented answer only: an XRPC
+   `MethodNotImplemented` code, HTTP 501, HTTP 404 for the unknown method, or
+   HTTP 400 `InvalidRequest` whose message is exactly
+   `No service configured for com.atproto.server.reserveKemKey` (the 0.5.x
+   catch-all's pre-auth answer; a 0.5.x host with an app view answers 401, which
+   fails closed). It
+   persists `kemKey` as absent and the move names no KEM key. Every other outcome,
+   including a 200 reply whose `kemKey` is null, missing or not a `did:key`, fails
+   closed with `AccountUnavailable` (502) before any move is signed or account
+   created. A staged arrival reserves none; its key is read from
+   `getRecommendedDidCredentials` when the staged move is validated.
+4. Persist the validated public keys against the same operation, DID and PDS.
+   `signingKey` and the optional `kemKey` are written by the same conditional
+   update in the existing transaction, so they share one reservation record; a
+   differing saved `kemKey` is recorded as reconciliation-required
+   (`saved-key-differs`), never overwritten. The move names the saved `kemKey`
+   or none and never the previous host's `#atproto_kem` key.
 
 Callables, all owned by `src/database`. Each returns a new version or a stable
 outcome, and none overwrites an already-saved tuple member.
@@ -1226,7 +1268,7 @@ outcome, and none overwrites an already-saved tuple member.
 ```text
 claimArrival(tx, owner, expectedVersion, {operationId, did})
 recordAllocationIntent(tx, owner, expectedVersion, {operationId, did, pdsId, endpoint})
-recordReservationResult(tx, owner, expectedVersion, {operationId, did, pdsId, endpoint, signingKey})
+recordReservationResult(tx, owner, expectedVersion, {operationId, did, pdsId, endpoint, signingKey, kemKey?})
 retainUncertainAttempt(tx, owner, expectedVersion, attemptBinding)
 recordSignedOperation(tx, owner, expectedVersion, {operationId, did, kind, operation, cid})
 ```
@@ -1334,7 +1376,7 @@ action, the Entryway XRPC route and the stock backend callback. The current Entr
 route at `src/features/account-settings/xrpc-routes.mjs:29-48` calls
 `accounts.setStatus` and does not run arrival readiness.
 
-Stock backend behavior the guard must account for, from the pinned 0.5.36 inspection.
+Stock backend behavior the guard must account for, from the pinned 0.6.0 inspection.
 Package-relative paths below are under
 `node_modules/@atproto/pds/dist/api/com/atproto/`:
 
@@ -1343,7 +1385,7 @@ Package-relative paths below are under
   headers and performs no local activation, so delegation inherits Entryway's
   readiness gate rather than bypassing it.
 - Stock import and blob upload check takedown, not deactivation. The installed
-  `repo/importRepo.js:13-19` uses `checkTakedown: true` with the `ACCESS_FULL` access
+  `repo/importRepo.js:65-67` uses `checkTakedown: true` with the `ACCESS_FULL` access
   scope, and `repo/uploadBlob.js` uses `checkTakedown: true` through
   `authorizationOrUserServiceAuth`. Neither sets `checkDeactivated`, so a deactivated
   destination stays writable to a valid backend bearer, which is intentional for

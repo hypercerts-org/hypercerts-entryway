@@ -6,10 +6,18 @@ import { randomUUID } from "node:crypto";
 import { cidForCbor } from "@atproto/common";
 import { openDatabase } from "../../../dist/src/database/connection.js";
 import { createAccounts } from "../../../dist/src/compose-accounts.mjs";
-import { createArrivalStorage } from "../../../dist/src/database/drizzle/migration-arrival.js";
-import { composeIncomingArrival } from "../../../dist/src/compose-incoming-arrival.mjs";
+import {
+  composeIncomingArrival,
+  createIncomingArrivalStorage,
+} from "../../../dist/src/compose-incoming-arrival.mjs";
+import { registryPdsFetch } from "../../../dist/src/pds/registry-transport.mjs";
 import { createBetterAuthAuthentication } from "../../../dist/src/authentication/better-auth.mjs";
 import { createBrowserFlow } from "../../../dist/src/http/browser-flow.mjs";
+import { readSandboxConfig } from "../sandbox-hosts.mjs";
+import {
+  enrollPrivateRegistry,
+  sandboxRegistry,
+} from "../sandbox-registry.mjs";
 import { createMailFeature } from "../../../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../../../dist/src/database/drizzle/mail-outbox.js";
 import { createSmtpMailTransport } from "../../../dist/src/mail/smtp.js";
@@ -34,14 +42,14 @@ export async function discardAppliedArrivalResponse({
 
 // Contributors qualifying dormant composition use normal proof producers here;
 // no identity, arrival, or authentication rows are inserted by the harness.
+// The private authority enrolls the live sandbox hosts into its own registry
+// (real stock check and health samples) before any product row is written.
 export async function qualifyIncomingArrival(t, fault = "normal") {
   const access = JSON.parse(
     await readFile(process.env.INCOMING_ACCESS_PATH, "utf8"),
   );
   assert.equal(access.project, process.env.INCOMING_PROJECT);
-  const config = JSON.parse(
-    await readFile(process.env.SERVICE_CONFIG_PATH, "utf8"),
-  );
+  const config = await readSandboxConfig();
   const resume = process.env.INCOMING_RECOVERY === "1";
   const receiptPath = `/app/artifacts/incoming-live-recovery-${fault}.json`;
   const receipt = resume
@@ -55,6 +63,22 @@ export async function qualifyIncomingArrival(t, fault = "normal") {
     path: `${state}/authority.sqlite`,
   });
   t.after(() => db.close());
+  // A reopened authority keeps its enrollment; the sandbox keyring decrypts it.
+  const { placement, registryVerifier } = resume
+    ? await sandboxRegistry(db, config)
+    : await enrollPrivateRegistry(db, config);
+  // Product code sees hosts only through this registry. PDS calls go through
+  // the pinned registry transport; `observe` sees them there and on any
+  // global fetch without changing the request. `send` performs the request.
+  let observe = (_url, send) => send();
+  const registryTransport = (url, options, verifier, maxBytes) =>
+    observe(url, () => registryPdsFetch(url, options, verifier, maxBytes));
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (url, options) =>
+    observe(url, () => originalFetch(url, options));
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
   const mail = createMailFeature({
     outbox: createMailOutbox(db),
     transport: createSmtpMailTransport({ host: "mail-capture", port: 2525 }),
@@ -100,34 +124,18 @@ export async function qualifyIncomingArrival(t, fault = "normal") {
     provider: { deviceManager: { load: async () => ({ deviceId: unique }) } },
   });
   request.body.csrf = (await browserFlow.loadBrowser(request)).csrf;
-  const accounts = await createAccounts({ db, config });
+  const accounts = await createAccounts({
+    db,
+    config,
+    placement,
+    registryVerifier,
+    registryTransport,
+  });
   const storage = accounts.storage;
-  const arrivals = createArrivalStorage(db, config.pds, {
-    readAccount: (did) => storage.getByDid(did),
-    readBinding: (did) => storage.getVerifiedBinding(did),
-    reserveEmailClaim: (...args) => storage.reserveEmail(...args),
-    reserveHandleClaim: (...args) => storage.reserveHandle(...args),
-    recordSavedUserBinding: (did, userId) =>
-      db.insert(
-        "account_bindings",
-        { did, user_id: userId },
-        { ignoreConflict: true },
-      ),
-    activatePlacedAccount: (subject) => storage.activatePlacedAccount(subject),
-    insertPlacedAccount: (input) =>
-      storage.insertAccount(
-        {
-          did: input.did,
-          email: input.email,
-          emailVerified: true,
-          handle: input.handle,
-          pdsId: input.pdsId,
-          pdsUrl: input.pdsUrl,
-          status: "provisioning",
-          createdAt: new Date().toISOString(),
-        },
-        input.userId,
-      ),
+  // The application's own arrival persistence over the registry placement.
+  const arrivals = createIncomingArrivalStorage({
+    db,
+    accounts,
   });
   const composed = await composeIncomingArrival({
     db,
@@ -137,6 +145,7 @@ export async function qualifyIncomingArrival(t, fault = "normal") {
     legacy: await createLegacy({ db, config, accounts }),
     authentication,
     browserFlow,
+    registryTransport,
   });
   if (resume) {
     assert.equal(receipt.project, access.project);
@@ -156,15 +165,11 @@ export async function qualifyIncomingArrival(t, fault = "normal") {
       action: "observe",
     });
     let writes = 0;
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = async (url, options) => {
+    observe = (url, send) => {
       if (/createAccount|reserveSigningKey/.test(new URL(url).pathname))
         writes++;
-      return originalFetch(url, options);
+      return send();
     };
-    t.after(() => {
-      globalThis.fetch = originalFetch;
-    });
     assert.equal(
       (await composed.reconcileArrival(request, receipt.operationId)).state,
       "pending",
@@ -297,10 +302,9 @@ export async function qualifyIncomingArrival(t, fault = "normal") {
     creationCredential,
   );
   const calls = [];
-  const originalFetch = globalThis.fetch;
   let discarded = false;
-  globalThis.fetch = async (url, options) => {
-    const response = await originalFetch(url, options);
+  observe = async (url, send) => {
+    const response = await send();
     const method = new URL(url).pathname.split("/").at(-1);
     if (String(url).startsWith(prepared.destinationEndpoint)) {
       const binding = await storage.getVerifiedBinding(source.did);
@@ -319,9 +323,6 @@ export async function qualifyIncomingArrival(t, fault = "normal") {
     }
     return response;
   };
-  t.after(() => {
-    globalThis.fetch = originalFetch;
-  });
   if (fault !== "normal") {
     await assert.rejects(
       composed.continueCreation(request, prepared.operationId),
@@ -401,8 +402,10 @@ export async function qualifyIncomingArrival(t, fault = "normal") {
       .length,
     before,
   );
+  // Registry staging may normalize the stored URL; compare origins.
   const target = config.pds.find(
-    (item) => item.url === prepared.destinationEndpoint,
+    (item) =>
+      new URL(item.url).origin === new URL(prepared.destinationEndpoint).origin,
   );
   const status = await originalFetch(
     new URL(

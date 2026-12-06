@@ -19,6 +19,21 @@ export interface OwnedOperation {
   /** Whole-operation callers opt in; a staged workflow may return still pending. */
   readonly completeOnReturn?: boolean;
 }
+type AttemptAuthorization =
+  | { kind: "dispatched"; attempt: ExternalAttempt }
+  | { kind: "existing"; attempt: ExternalAttempt }
+  | { kind: "refused" }
+  | { kind: "prior-dispatch" };
+type AttemptGuard = (
+  claim: OperationClaim,
+  descriptor: ExternalAttemptInput,
+  begin: () => Promise<AttemptAuthorization>,
+) => Promise<AttemptAuthorization>;
+type FirstAttemptGuard = (
+  claim: OperationClaim,
+  descriptor: ExternalAttemptInput,
+) => Promise<AttemptAuthorization>;
+type RecoveryDisposition = "unapplied" | "replay-safe";
 interface Execution {
   readonly claim: OperationClaim;
   readonly resources: Set<string>;
@@ -67,6 +82,37 @@ export const requestDigest = (value: unknown) =>
 /** Scheduling may coalesce local work; durable admission and fencing own safety.
  * Lease renewal is created outside the fenced callback, so its narrow store
  * operation does not inherit an expired application mutation context. */
+/** Refuse, resume or pass on the attempt an authorization granted. */
+function admittedAttempt<T>(
+  authorization: AttemptAuthorization,
+  callbacks: DispatchCallbacks<T>,
+): { resumed: true; result: T } | { resumed: false; attempt: ExternalAttempt } {
+  if (authorization.kind === "refused")
+    throw new DomainError(
+      "PdsLifecycleIneligible",
+      409,
+      "The selected PDS cannot accept a new account.",
+    );
+  if (
+    authorization.kind === "existing" &&
+    authorization.attempt.state === "acknowledged"
+  )
+    return {
+      resumed: true,
+      result: callbacks.resume(authorization.attempt.result),
+    };
+  if (
+    authorization.kind === "prior-dispatch" ||
+    authorization.kind === "existing"
+  )
+    throw new DomainError(
+      "OperationRecoveryRequired",
+      409,
+      "An external account change is pending. Retry after the operator verifies recovery.",
+    );
+  return { resumed: false, attempt: authorization.attempt };
+}
+
 export function createOperationOwnership({
   store,
   workerId = randomUUID(),
@@ -264,8 +310,49 @@ export function createOperationOwnership({
       if (queue.get(resource) === next) queue.delete(resource);
     }
   }
+  /** A pending attempt may be approved for recovery; observe the remote state first. */
+  async function recoverPendingAttempt<T>(
+    claim: OperationClaim,
+    previous: ExternalAttempt,
+    callbacks: DispatchCallbacks<T>,
+  ): Promise<
+    | { applied: true; result: T }
+    | { applied: false; disposition: RecoveryDisposition }
+  > {
+    if (previous.state !== "recovery-approved")
+      throw new DomainError(
+        "OperationRecoveryRequired",
+        409,
+        "An external account change is pending. Retry after the operator verifies recovery.",
+      );
+    const observed = await callbacks.observe();
+    await assertActive();
+    if (observed.state === "applied" || observed.state === "partial") {
+      await store.acknowledgeExternal(
+        claim,
+        previous,
+        callbacks.project(observed.result),
+      );
+      return { applied: true, result: observed.result };
+    }
+    if (
+      (observed.state !== "unapplied" && observed.state !== "replay-safe") ||
+      previous.recovery?.action !== "retry-if-safe"
+    )
+      throw new DomainError(
+        "OperationRecoveryRequired",
+        409,
+        "The observed account state does not permit this recovery. Keep the account pending for operator investigation.",
+      );
+    return { applied: false, disposition: observed.state };
+  }
   async function dispatch<T>(
-    input: Omit<ExternalAttemptInput, "intentDigest"> & { intent: unknown },
+    input: Omit<ExternalAttemptInput, "intentDigest"> & {
+      intent: unknown;
+      beforeFirst?: () => Promise<void>;
+      authorizeAttempt?: AttemptGuard;
+      authorizeFirst?: FirstAttemptGuard;
+    },
     callbacks: DispatchCallbacks<T>,
     classifyRejection?: (error: unknown) => PlcSubmissionRejection | null,
   ): Promise<T> {
@@ -277,42 +364,32 @@ export function createOperationOwnership({
       intentDigest: requestDigest(input.intent),
     };
     const previous = await store.readExternal(claim, descriptor);
-    let recoveryDisposition: "unapplied" | "replay-safe" | undefined;
+    let recoveryDisposition: RecoveryDisposition | undefined;
     if (previous?.state === "acknowledged")
       return callbacks.resume(previous.result);
     if (previous) {
-      if (previous.state !== "recovery-approved")
-        throw new DomainError(
-          "OperationRecoveryRequired",
-          409,
-          "An external account change is pending. Retry after the operator verifies recovery.",
-        );
-      const observed = await callbacks.observe();
-      await assertActive();
-      if (observed.state === "applied" || observed.state === "partial") {
-        await store.acknowledgeExternal(
-          claim,
-          previous,
-          callbacks.project(observed.result),
-        );
-        return observed.result;
-      }
-      if (
-        (observed.state !== "unapplied" && observed.state !== "replay-safe") ||
-        previous.recovery?.action !== "retry-if-safe"
-      )
-        throw new DomainError(
-          "OperationRecoveryRequired",
-          409,
-          "The observed account state does not permit this recovery. Keep the account pending for operator investigation.",
-        );
-      recoveryDisposition = observed.state;
+      const recovery = await recoverPendingAttempt(claim, previous, callbacks);
+      if (recovery.applied) return recovery.result;
+      recoveryDisposition = recovery.disposition;
     }
-    const attempt = await store.beginExternal(
-      claim,
-      descriptor,
-      recoveryDisposition,
-    );
+    if (!previous) await input.beforeFirst?.();
+    const begin = async () =>
+      input.authorizeFirst && !previous
+        ? input.authorizeFirst(claim, descriptor)
+        : {
+            kind: "dispatched" as const,
+            attempt: await store.beginExternal(
+              claim,
+              descriptor,
+              recoveryDisposition,
+            ),
+          };
+    const authorization = input.authorizeAttempt
+      ? await input.authorizeAttempt(claim, descriptor, begin)
+      : await begin();
+    const admitted = admittedAttempt(authorization, callbacks);
+    if (admitted.resumed) return admitted.result;
+    const attempt = admitted.attempt;
     await assertActive();
     // No local check can fence the remote PDS. Any interruption after the
     // marker, even before send(), requires dispatch-source isolation and drain.
@@ -410,12 +487,20 @@ export function createOperationOwnership({
     approveRecovery: store.approveRecovery,
     /** Generic external writes remain pending on every failed response. */
     dispatch: <T>(
-      input: Omit<ExternalAttemptInput, "intentDigest"> & { intent: unknown },
+      input: Omit<ExternalAttemptInput, "intentDigest"> & {
+        intent: unknown;
+        authorizeAttempt?: AttemptGuard;
+        authorizeFirst?: FirstAttemptGuard;
+      },
       callbacks: DispatchCallbacks<T>,
     ) => dispatch(input, callbacks),
     /** Only the complete one-shot PLC operation may settle an audited rejection. */
     dispatchPlcSubmission: <T>(
-      input: { target: string; intent: unknown },
+      input: {
+        target: string;
+        intent: unknown;
+        authorizeAttempt?: AttemptGuard;
+      },
       callbacks: DispatchCallbacks<T> & {
         rejection: (error: unknown) => PlcSubmissionRejection | null;
       },
@@ -468,6 +553,30 @@ export const noExternalResult = {
         "The operation result requires operator inspection",
       );
     return undefined;
+  },
+};
+/** The only retained reserveKemKey result: the destination's reserved public
+ * `#atproto_kem` key, or null when the destination definitively has no such
+ * method and so holds no reservable KEM key. */
+export const kemKeyResult = {
+  project(value: unknown): { kemKey: string | null } {
+    if (
+      !value ||
+      typeof value !== "object" ||
+      !("kemKey" in value) ||
+      (value.kemKey !== null &&
+        (typeof value.kemKey !== "string" ||
+          !/^did:key:z[1-9A-HJ-NP-Za-km-z]+$/.test(value.kemKey)))
+    )
+      throw new DomainError(
+        "SchemaConflict",
+        503,
+        "The reserved KEM key requires operator inspection",
+      );
+    return { kemKey: value.kemKey };
+  },
+  resume(value: unknown): { kemKey: string | null } {
+    return this.project(value);
   },
 };
 /** The repository public key is the only retained reserveSigningKey result. */

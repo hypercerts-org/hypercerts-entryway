@@ -77,6 +77,11 @@
       "kind": "preserved/extracted MJS; checkJs remains false"
     },
     {
+      "path": "src/compose-registry-bootstrap.mjs",
+      "owner": "application composition/lifecycle",
+      "kind": "new MJS composition; checkJs remains false"
+    },
+    {
       "path": "src/config.mjs",
       "owner": "application composition/lifecycle",
       "kind": "preserved/extracted MJS; checkJs remains false"
@@ -110,11 +115,6 @@
       "path": "src/features/account-deletion/delete-account.test.mjs",
       "owner": "account-deletion",
       "kind": "co-located contract test"
-    },
-    {
-      "path": "src/features/account-deletion/page.mjs",
-      "owner": "account-deletion",
-      "kind": "preserved/extracted MJS; checkJs remains false"
     },
     {
       "path": "src/features/account-deletion/xrpc-routes.mjs",
@@ -202,11 +202,6 @@
       "kind": "preserved/extracted MJS; checkJs remains false"
     },
     {
-      "path": "src/features/connected-apps/page.mjs",
-      "owner": "connected-apps",
-      "kind": "preserved/extracted MJS; checkJs remains false"
-    },
-    {
       "path": "src/features/connected-apps/xrpc-routes.mjs",
       "owner": "connected-apps",
       "kind": "preserved/extracted MJS; checkJs remains false"
@@ -227,6 +222,11 @@
       "kind": "preserved/extracted MJS; checkJs remains false"
     },
     {
+      "path": "src/features/external-migration/page.mjs",
+      "owner": "external-migration",
+      "kind": "new MJS page wrapper for Svelte components; checkJs remains false"
+    },
+    {
       "path": "src/features/handle-change/actions.mjs",
       "owner": "handle-change",
       "kind": "preserved/extracted MJS; checkJs remains false"
@@ -235,11 +235,6 @@
       "path": "src/features/handle-change/change-handle.test.mjs",
       "owner": "handle-change",
       "kind": "co-located contract test"
-    },
-    {
-      "path": "src/features/handle-change/page.mjs",
-      "owner": "handle-change",
-      "kind": "preserved/extracted MJS; checkJs remains false"
     },
     {
       "path": "src/features/handle-change/xrpc-routes.mjs",
@@ -297,7 +292,7 @@
       "kind": "preserved/extracted MJS; checkJs remains false"
     },
     {
-      "path": "src/features/pds-migration/page.mjs",
+      "path": "src/features/pds-migration/publish-retained-return.mjs",
       "owner": "pds-migration",
       "kind": "preserved/extracted MJS; checkJs remains false"
     },
@@ -310,6 +305,16 @@
       "path": "src/features/pds-migration/xrpc-routes.mjs",
       "owner": "pds-migration",
       "kind": "preserved/extracted MJS; checkJs remains false"
+    },
+    {
+      "path": "src/features/pds-registry/routes.mjs",
+      "owner": "pds-registry",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
+      "path": "src/features/pds-registry/trust.mjs",
+      "owner": "pds-registry",
+      "kind": "new MJS; checkJs remains false"
     },
     {
       "path": "src/http/account-console.mjs",
@@ -367,6 +372,46 @@
       "kind": "preserved/extracted MJS; checkJs remains false"
     },
     {
+      "path": "src/pds/registry-check.mjs",
+      "owner": "pds",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
+      "path": "src/pds/registry-health-sampler.mjs",
+      "owner": "pds",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
+      "path": "src/pds/registry-health.mjs",
+      "owner": "pds",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
+      "path": "src/pds/registry-http.mjs",
+      "owner": "pds",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
+      "path": "src/pds/registry-policy.mjs",
+      "owner": "pds",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
+      "path": "src/pds/registry-serving-config.mjs",
+      "owner": "pds",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
+      "path": "src/pds/registry-targets.mjs",
+      "owner": "pds",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
+      "path": "src/pds/registry-transport.mjs",
+      "owner": "pds",
+      "kind": "new MJS; checkJs remains false"
+    },
+    {
       "path": "src/plc/xrpc-routes.mjs",
       "owner": "plc",
       "kind": "preserved/extracted MJS; checkJs remains false"
@@ -374,11 +419,6 @@
     {
       "path": "src/reconcile-accounts.mjs",
       "owner": "application composition/lifecycle",
-      "kind": "preserved/extracted MJS; checkJs remains false"
-    },
-    {
-      "path": "src/ui/account-forms.mjs",
-      "owner": "ui",
       "kind": "preserved/extracted MJS; checkJs remains false"
     },
     {

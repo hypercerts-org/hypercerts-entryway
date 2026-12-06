@@ -8,6 +8,8 @@ export type DomainErrorCode =
   | "HandleNotAvailable"
   | "InvalidAccount"
   | "SchemaConflict"
+  | "PdsLifecycleIneligible"
+  | "ArrivalDestinationChanged"
   | "OperationNoLongerEligible"
   | "OperationNoLongerPending"
   | "OperationPending"

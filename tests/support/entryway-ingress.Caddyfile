@@ -33,6 +33,15 @@
 
 :8080 {
 	import atproto_cors
+	# Test-only tag is generated only for a proxy-handler error, never an
+	# upstream HTTP response. The managed-return observer still requires 502.
+	handle_errors {
+		@managed_return path /account/migration-confirm
+		handle @managed_return {
+			header X-Entryway-Test-Gateway-Error "1"
+			respond "{err.status_code}" {err.status_code}
+		}
+	}
 	# ENTRYWAY_UPSTREAM is set by the resilience profiles (one or two nodes), to point at their node ingress.
 	reverse_proxy {$ENTRYWAY_UPSTREAM:entryway:3000} {
 		# Entryway trusts one hop. Forward only the real client address, not

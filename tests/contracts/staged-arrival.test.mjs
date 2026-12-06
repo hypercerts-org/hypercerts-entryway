@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import test from "node:test";
 import { eq } from "drizzle-orm";
 import { cidForCbor } from "@atproto/common";
-import { Secp256k1Keypair } from "@atproto/crypto";
+import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
 import { Secp256k1MigrationPlcSigner } from "../../dist/src/plc/signing.js";
 import { importJWK, jwtVerify } from "jose";
@@ -24,9 +25,17 @@ const create = "com.atproto.server.createAccount";
 for (const scenario of ["interrupted", "acknowledged", "direct"]) {
   const direct = scenario === "direct";
   test(`staged arrival keeps the source canonical through transfer and validates ${scenario} cutover`, async (t) => {
-    const f = await fixture(t, "modern", "distinct-handle");
-    const target = f.config.pds[0];
-    target.stagedIncomingMigration = true;
+    let registry;
+    const f = await fixture(t, "modern", "distinct-handle", "", {
+      stagedIncomingMigration: true,
+      onRegistry(value) {
+        registry = value;
+      },
+    });
+    const target = f.hosts[0];
+    // A staged host nominated by a root URL publishes its origin, without a
+    // trailing slash, as the DID service endpoint.
+    const savedEndpoint = new URL(endpoint).origin;
     let missing = true;
     let creates = 0;
     let failAfterActivation = false;
@@ -88,7 +97,8 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
         return Response.json({
           activated: !f.backendState.deactivated,
           validDid:
-            f.audit.at(-1).operation.services.atproto_pds.endpoint === endpoint,
+            f.audit.at(-1).operation.services.atproto_pds.endpoint ===
+            savedEndpoint,
         });
       if (method === "com.atproto.identity.getRecommendedDidCredentials")
         return Response.json({
@@ -126,9 +136,11 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
       }),
     );
     assert.equal(await f.arrivals.readArrivalAccess(f.did), null);
-    target.stagedIncomingMigration = false;
+    // A saved offer whose destination can no longer accept it is refused
+    // before any destination request and leaves nothing claimed.
+    await registry.lifecycle.transition("pds1", "drain", 1, 1, "drain-staged");
     await assert.rejects(f.composed.createIncomingAccount(createInput), {
-      code: "OperationConflict",
+      code: "PdsLifecycleIneligible",
     });
     assert.equal(await f.arrivals.readArrivalAccess(f.did), null);
     assert.equal(
@@ -141,7 +153,13 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
       null,
     );
     assert.deepEqual(intercepted, []);
-    target.stagedIncomingMigration = true;
+    await registry.lifecycle.transition(
+      "pds1",
+      "enable",
+      1,
+      2,
+      "enable-staged",
+    );
     if (!direct) {
       const retiredKey = f.predecessor.rotationKeys[0];
       await assert.rejects(
@@ -176,7 +194,7 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
       plc.formatAtprotoOp({
         signingKey: f.repository.did(),
         handle,
-        pds: endpoint,
+        pds: savedEndpoint,
         rotationKeys: [userKey, ...approved],
         prev: f.head,
       }),
@@ -493,8 +511,8 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
       );
       assert.equal(f.publicationAttempts.length, 0);
       changedSigner.mock.restore();
-      // The saved mode governs this arrival even if the operator changes placement capability.
-      target.stagedIncomingMigration = false;
+      // The saved contract governs this arrival: the seeded revision is
+      // immutable, so no later capability change can alter this cutover.
       await f.composed.submitIncomingHandoff(submission);
       await f.composed.submitIncomingHandoff(submission);
       assert.equal(f.publicationAttempts.length, 1);
@@ -527,6 +545,232 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
     assert.equal(f.backendState.activations, 1);
   });
 }
+
+test("a staged submit names the KEM key the destination reports and refuses the predecessor's own", async (t) => {
+  const f = await fixture(t, "modern", "previous-kem", "", {
+    stagedIncomingMigration: true,
+  });
+  const destinationKem = (await P256Keypair.create()).did();
+  const sourceKem = f.predecessor.verificationMethods.atproto_kem;
+  assert.ok(sourceKem, "the predecessor document carries its own #atproto_kem");
+  assert.notEqual(sourceKem, destinationKem);
+  const savedEndpoint = new URL(endpoint).origin;
+  const ordinaryFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const method = new URL(url).pathname.split("/").at(-1);
+    if (method === "com.atproto.server.reserveSigningKey")
+      return Response.json({ signingKey: f.repository.did() });
+    if (method === create) {
+      f.backendState.exists = true;
+      f.backendState.deactivated = true;
+      return Response.json({
+        did: f.did,
+        handle,
+        accessJwt: "discarded",
+        refreshJwt: "discarded",
+      });
+    }
+    if (method === "com.atproto.repo.listMissingBlobs")
+      return Response.json({ blobs: [] });
+    if (method === "com.atproto.server.checkAccountStatus")
+      return Response.json({
+        activated: !f.backendState.deactivated,
+        validDid: false,
+      });
+    if (method === "com.atproto.identity.getRecommendedDidCredentials")
+      return Response.json({
+        verificationMethods: {
+          atproto: f.repository.did(),
+          atproto_kem: destinationKem,
+        },
+      });
+    return ordinaryFetch(url, options);
+  };
+  const userKey = (await Secp256k1Keypair.create()).did();
+  const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
+    did: f.did,
+    handle,
+    retireRotationKeys: f.predecessor.rotationKeys,
+  });
+  const { code } = await (
+    await createInvites({
+      db: f.db,
+      config: f.config,
+      accounts: { get: async () => null },
+    })
+  ).createInviteCode({ useCount: 1 });
+  await f.composed.createIncomingAccount({
+    arrivalCode: prepared.arrivalCode,
+    presentation: await f.credential(create),
+    body: { did: f.did, handle, inviteCode: code, recoveryKey: userKey },
+  });
+  const move = (kemKey) =>
+    plc.signOperation(
+      {
+        ...plc.formatAtprotoOp({
+          signingKey: f.repository.did(),
+          handle,
+          pds: savedEndpoint,
+          rotationKeys: [userKey, ...prepared.approvedRotationKeys],
+          prev: f.head,
+        }),
+        verificationMethods: {
+          atproto: f.repository.did(),
+          ...(kemKey ? { atproto_kem: kemKey } : {}),
+        },
+      },
+      f.source,
+    );
+  const submit = async (kemKey) =>
+    f.composed.submitIncomingHandoff({
+      arrivalCode: prepared.arrivalCode,
+      presentation: await f.credential(),
+      body: { operation: await move(kemKey) },
+    });
+  const signedMoves = async () =>
+    (
+      await f.arrivals.readArrivalAggregate(
+        prepared.operationId,
+        f.principal.userId,
+      )
+    ).signedOperations.filter((item) => item.kind === "destination-move");
+  const attempts = async () =>
+    (await f.db.read("external_operation_attempts")).length;
+  const before = await attempts();
+  // The predecessor document's own #atproto_kem, and a move that names no
+  // #atproto_kem although the destination reports one, are refused before
+  // anything is recorded or dispatched.
+  for (const named of [sourceKem, undefined]) {
+    await assert.rejects(submit(named), {
+      status: 400,
+      error: "InvalidPlcOperation",
+    });
+    assert.deepEqual(await signedMoves(), []);
+    assert.equal(f.publicationAttempts.length, 0);
+    assert.equal(await attempts(), before);
+  }
+  // The destination's own key is accepted, recorded and dispatched.
+  await submit(destinationKem);
+  const [recorded] = await signedMoves();
+  assert.equal(
+    recorded.operation.verificationMethods.atproto_kem,
+    destinationKem,
+  );
+  assert.equal(f.publicationAttempts.length, 1);
+});
+
+test("a staged arrival offered before a credential-only promotion is refused as a changed destination", async (t) => {
+  let seeded;
+  const f = await fixture(t, "modern", "distinct-handle", "", {
+    stagedIncomingMigration: true,
+    onRegistry(value) {
+      seeded = value;
+    },
+  });
+  const destination = f.hosts[0];
+  const requests = [];
+  const ordinaryFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (new URL(url).origin === new URL(destination.url).origin)
+      requests.push(String(url));
+    return ordinaryFetch(url, options);
+  };
+  t.after(() => {
+    globalThis.fetch = ordinaryFetch;
+  });
+  const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
+    did: f.did,
+    handle,
+    retireRotationKeys: f.predecessor.rotationKeys,
+  });
+  const invitation = await createInvites({
+    db: f.db,
+    config: f.config,
+    accounts: { get: async () => null },
+  });
+  const { code } = await invitation.createInviteCode({ useCount: 1 });
+  const createInput = async () => ({
+    arrivalCode: prepared.arrivalCode,
+    presentation: await f.credential(create),
+    body: {
+      did: f.did,
+      handle,
+      inviteCode: code,
+      recoveryKey: (await Secp256k1Keypair.create()).did(),
+    },
+  });
+  const unclaimed = async () => {
+    assert.equal(await f.arrivals.readArrivalAccess(f.did), null);
+    const aggregate = await f.arrivals.readArrivalAggregate(
+      prepared.operationId,
+      f.principal.userId,
+    );
+    assert.equal(aggregate.arrival.claimOperationId, null);
+    assert.equal(aggregate.reservation, null);
+    assert.deepEqual(requests, []);
+    assert.equal((await f.db.read("external_operation_attempts")).length, 0);
+  };
+  // A drained host under the saved revision is only temporarily ineligible.
+  await seeded.lifecycle.transition("pds1", "drain", 1, 1, "drain-offer");
+  await assert.rejects(f.composed.createIncomingAccount(await createInput()), {
+    code: "PdsLifecycleIneligible",
+  });
+  await seeded.lifecycle.transition("pds1", "enable", 1, 2, "enable-offer");
+  await unclaimed();
+  // A credential-only promotion keeps the mode and endpoint but not the pin.
+  const candidate = await seeded.registry.stageHostWithCredentials(
+    {
+      host: {
+        hostId: "pds1",
+        serviceDid: destination.did,
+        publicUrl: new URL(destination.url).toString(),
+        internalUrl: new URL(destination.url).toString(),
+        order: 0,
+        stagedIncomingMigration: true,
+      },
+      credentials: { inboundToken: randomBytes(32).toString("base64url") },
+    },
+    1,
+    "stage-credential",
+  );
+  assert.equal(candidate.revision, 2);
+  const { attemptId } = await seeded.checks.begin("pds1", 2);
+  await seeded.checks.complete("pds1", 2, attemptId, {
+    publicDidOk: true,
+    internalDidOk: true,
+    publicMetadataOk: true,
+    internalMetadataOk: true,
+    adminAttempted: true,
+    adminOk: true,
+    reason: "ok",
+  });
+  const promoted = await seeded.enrollment.promote("pds1", {
+    revision: 2,
+    receiptId: attemptId,
+    idempotencyKey: "promote-credential",
+    configurationApplied: true,
+    restartedBeforeCheck: true,
+  });
+  assert.deepEqual(promoted.changes, ["inbound"]);
+  // Placement waits for samples under the promoted revision: still a change.
+  await assert.rejects(f.composed.createIncomingAccount(await createInput()), {
+    code: "ArrivalDestinationChanged",
+    status: 409,
+  });
+  await unclaimed();
+  // Healthy under the promoted revision, the saved pin is still refused.
+  const active = await seeded.registry.readHostRevision("pds1", 2);
+  for (let pass = 0; pass < 2; pass++)
+    await seeded.health.complete(
+      await seeded.health.claim("pds1", 2, 30_000, 0, seeded.policyFor(active)),
+      { publicOk: true, internalOk: true },
+    );
+  await assert.rejects(f.composed.createIncomingAccount(await createInput()), {
+    code: "ArrivalDestinationChanged",
+    status: 409,
+  });
+  await unclaimed();
+});
 
 test("staged custody retains non-ATProto services, methods and aliases and rejects unapproved removals", async () => {
   const source = await Secp256k1Keypair.create();

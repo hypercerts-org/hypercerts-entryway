@@ -1,8 +1,10 @@
+import { openAccountView } from "./support/account-navigation.mjs";
 import { test, expect } from "@playwright/test";
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   call,
   errorName,
@@ -29,6 +31,8 @@ import {
   ensureV3Commit,
 } from "@atproto/repo";
 import { Secp256k1Keypair } from "@atproto/crypto";
+import { cidForCbor } from "@atproto/common";
+import { plcAudit, plcData } from "../support/helpers/incoming-failures.mjs";
 import { waitForStockPlcMessage } from "../support/helpers/stock-plc-mailpit.mjs";
 import { nodeRouting } from "../support/helpers/incoming-nodes.mjs";
 
@@ -78,7 +82,7 @@ test.beforeAll(async () => {
   confidential = await import("./support/oauth-client.mjs");
   access = JSON.parse(readFileSync(process.env.INCOMING_ACCESS_PATH, "utf8"));
   assert.equal(access.project, process.env.INCOMING_PROJECT);
-  config = JSON.parse(readFileSync(process.env.SERVICE_CONFIG_PATH, "utf8"));
+  config = await readSandboxConfig();
   const order = test.info().project.metadata.nodes;
   assert.equal(Array.isArray(order), twoNode, "node order only on two nodes");
   nodes = nodeRouting(config.issuer, order);
@@ -131,6 +135,7 @@ test("the client verifies the source export before identity cutover", async () =
 test("the source signs the authority handoff and Entryway publishes only that", async () => {
   // Stock service tokens last about a minute: the creation token is minted
   // immediately before it is used, not here.
+  const sourceIdentity = await plcData(access, run.source.did);
   const since = Date.now();
   ok(
     await call(
@@ -162,6 +167,8 @@ test("the source signs the authority handoff and Entryway publishes only that", 
   );
   ok(signed, "signed handoff");
   const operation = json(signed).operation;
+  run.auditBeforeHandoff = await plcAudit(access, run.source.did);
+  expect(operation.prev).toBe(run.auditBeforeHandoff.at(-1).cid);
   await nodes.stage("handoff", 1, run.source.did, async () => {
     // Wrong code, then wrong method, are refused before anything is published.
     const wrongCode = await fetch(
@@ -180,6 +187,9 @@ test("the source signs the authority handoff and Entryway publishes only that", 
     nodes.expectServed(wrongCode, "wrong-code handoff");
     expect(wrongCode.status).toBe(409);
     expect((await wrongCode.json()).error).toBe("ArrivalExpired");
+    expect(await plcAudit(access, run.source.did)).toEqual(
+      run.auditBeforeHandoff,
+    );
     const wrongMethodJwt = await serviceAuth(creationMethod);
     const wrongMethod = await fetch(
       new URL(`/xrpc/${handoffMethod}`, config.issuer),
@@ -196,6 +206,9 @@ test("the source signs the authority handoff and Entryway publishes only that", 
     );
     nodes.expectServed(wrongMethod, "wrong-method handoff");
     expect(wrongMethod.status).toBe(403);
+    expect(await plcAudit(access, run.source.did)).toEqual(
+      run.auditBeforeHandoff,
+    );
     const submitted = await fetch(
       new URL(`/xrpc/${handoffMethod}`, config.issuer),
       {
@@ -213,6 +226,18 @@ test("the source signs the authority handoff and Entryway publishes only that", 
     expect(submitted.status).toBe(200);
     expect(submitted.headers.get("cache-control")).toBe("no-store");
   });
+  run.auditAfterHandoff = await plcAudit(access, run.source.did);
+  expect(run.auditAfterHandoff.slice(0, -1)).toEqual(run.auditBeforeHandoff);
+  expect(run.auditAfterHandoff.at(-1).operation).toEqual(operation);
+  expect(run.auditAfterHandoff.at(-1).cid).toBe(
+    String(await cidForCbor(operation)),
+  );
+  const handoffIdentity = await plcData(access, run.source.did);
+  expect(handoffIdentity.services.atproto_pds.endpoint).toBe(access.sourceUrl);
+  expect(handoffIdentity.alsoKnownAs).toEqual(sourceIdentity.alsoKnownAs);
+  expect(handoffIdentity.verificationMethods).toEqual(
+    sourceIdentity.verificationMethods,
+  );
   // createAccount publishes a second operation. Read the head before creation.
   const head = await fetch(
     new URL(`/${run.source.did}/log/last`, access.plcUrl),
@@ -273,6 +298,21 @@ async function createDestination() {
   expect(run.destination.did).toBe(run.source.did);
   expect(run.destination.handle).toBe(run.destinationHandle);
   expect(run.destination.active).toBe(false);
+  const auditAfterCreation = await plcAudit(access, run.source.did);
+  expect(auditAfterCreation).toHaveLength(run.auditBeforeHandoff.length + 2);
+  expect(auditAfterCreation.slice(0, -1)).toEqual(run.auditAfterHandoff);
+  const creationUpdate = auditAfterCreation.at(-1);
+  expect(creationUpdate.operation.prev).toBe(run.auditAfterHandoff.at(-1).cid);
+  expect(creationUpdate.cid).toBe(
+    String(await cidForCbor(creationUpdate.operation)),
+  );
+  const destinationIdentity = await plcData(access, run.source.did);
+  expect(destinationIdentity.services.atproto_pds.endpoint).toBe(
+    run.prepared.destinationEndpoint,
+  );
+  expect(creationUpdate.operation.verificationMethods.atproto).toBe(
+    destinationIdentity.verificationMethods.atproto,
+  );
   // An exact replay cannot mint another family once credentials were issued.
   const repeated = await fetch(
     new URL(`/xrpc/${creationMethod}`, config.issuer),
@@ -285,6 +325,30 @@ async function createDestination() {
   nodes.expectServed(repeated, "createAccount replay");
   expect(repeated.status).toBe(409);
   expect((await repeated.json()).error).toBe("OperationConflict");
+  expect(await plcAudit(access, run.source.did)).toEqual(auditAfterCreation);
+  // Independently prove the PLC key against the destination's own pre-import commit.
+  const destinationRepo = await call(
+    run.prepared.destinationEndpoint,
+    "com.atproto.sync.getRepo",
+    {
+      token: run.destination.accessJwt,
+      params: { did: run.source.did },
+    },
+  );
+  ok(destinationRepo, "pre-import destination export");
+  const destinationCar = await readCarWithRoot(destinationRepo.content);
+  const destinationCommit = ensureV3Commit(
+    await new MemoryBlockstore(destinationCar.blocks).readObj(
+      destinationCar.root,
+      def.versionedCommit,
+    ),
+  );
+  expect(
+    await verifyCommitSig(
+      destinationCommit,
+      creationUpdate.operation.verificationMethods.atproto,
+    ),
+  ).toBe(true);
   // The paused destination refuses ordinary activation paths at Entryway.
   const plain = await fetch(
     new URL("/xrpc/com.atproto.server.getSession", config.issuer),
@@ -299,7 +363,8 @@ async function createDestination() {
   expect(plain.status).toBeGreaterThanOrEqual(400);
 }
 
-// Observed on the pinned stock destination (@atproto/pds 0.5.36). Each refusal
+// Asserted against the pinned stock destination (the recorded @atproto/pds
+// release, tests/atmosphere/pds-release.json). Each refusal
 // must leave the paused destination's status and its own export byte-identical.
 // The two 500s are not an integrity-specific status: while importRepo reads the
 // body, @atproto/repo's verifyIncomingCarBlocks throws a plain Error ("Not a
@@ -730,7 +795,8 @@ async function revokeBrowserSession(page, identity) {
   await test.step("revocation removes the browser SDK client's server session", async () => {
     const account = await page.context().newPage();
     await account.goto(`${config.issuer}/account`);
-    const sessions = account.locator("#sessions");
+    await openAccountView(account, "Apps");
+    const sessions = account.locator("#applications");
     const sdkSession = sessions
       .locator("li")
       .filter({
@@ -753,7 +819,14 @@ async function revokeBrowserSession(page, identity) {
     await expect(page.getByLabel("Handle", { exact: true })).toBeVisible();
 
     await account.reload();
-    await expect(account.getByTestId("account-did")).toHaveText(identity.did);
+    const accountUrl = new URL(account.url());
+    expect(accountUrl.searchParams.get("did")).toBe(identity.did);
+    expect(accountUrl.searchParams.get("view")).toBe("apps");
+    const visibleDid = account
+      .locator(".account-sidebar code, .mobile-identity code")
+      .filter({ visible: true });
+    await expect(visibleDid).toHaveCount(1);
+    await expect(visibleDid).toHaveText(identity.did);
     await expect(sessions).toContainText("No active OAuth refresh sessions.");
     await expect(sdkSession).toHaveCount(0);
     await account.close();

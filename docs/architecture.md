@@ -48,7 +48,7 @@ public ATProto/OAuth discovery, endpoint compliance or account migration between
 hosts through the standard protocol. Earlier shared-discovery/router proposals
 are superseded historical context, not deferred implementation requirements.
 
-This is the target responsibility map. Fleet administration and public-protocol migration remain incomplete.
+This is the target responsibility map. Fleet registration, placement, drain, retirement guards, successor revisions and credential rotation are implemented; reference reconciliation (TECH-689), whole-PDS conversion and public-protocol migration acceptance remain incomplete.
 The account page is part of Entryway. Better Auth and the provider run inside each
 application instance; feature boundaries do not prescribe separately deployed services.
 PDS instances own repository data and private repository signing keys, distinct
@@ -110,27 +110,42 @@ Arrows describe interactions, not direct permission to read another component's 
 Each application instance contains the same vertical features. Each feature owns the operation that a
 user performs, its HTTP/XRPC handlers, feature-specific page and tests.
 
-| Feature              | Owns                                                                  |
-| -------------------- | --------------------------------------------------------------------- |
-| email-login          | Email proof, login flow and browser-session ending                    |
-| account-registration | Reservation/provisioning, signup proof, invitations and signup page   |
-| account-settings     | Email/backup/password changes, status and account summary             |
-| account-deletion     | Deletion proof and durable PDS deletion completion                    |
-| handle-change        | Hosted-handle validation, PLC publication and PDS callback            |
-| account-recovery     | Backup proof and replacement email recovery                           |
-| oauth-authorization  | Provider configuration, authorization/consent and scope references    |
-| connected-apps       | Grants, device memberships, browser sessions and app passwords        |
-| pds-migration        | Existing-account movement and its proof/progress                      |
-| external-migration   | Typed import journal/state machine and synthetic import orchestration |
+| Feature              | Owns                                                                                             |
+| -------------------- | ------------------------------------------------------------------------------------------------ |
+| email-login          | Email proof, login flow and browser-session ending                                               |
+| account-registration | Reservation/provisioning, signup proof, invitations and signup page                              |
+| account-settings     | Email/backup/password changes, status and account summary                                        |
+| account-deletion     | Deletion proof and durable PDS deletion completion                                               |
+| handle-change        | Hosted-handle validation, PLC publication and PDS callback                                       |
+| account-recovery     | Backup proof and replacement email recovery                                                      |
+| oauth-authorization  | Provider configuration, authorization/consent and scope references                               |
+| connected-apps       | Grants, device memberships, browser sessions and app passwords                                   |
+| pds-migration        | Existing-account movement and its proof/progress                                                 |
+| pds-registry         | Operator registry routes: staging, checks, association, lifecycle, successor revisions, rotation |
+| external-migration   | Typed import journal/state machine and synthetic import orchestration                            |
 
 A feature does not import another feature. Short root compose modules wire explicit
 operations together. Shared accounts code owns common facts, validation and proof
 primitives. A shared account summary can display feature-owned panels supplied by
 composition without importing those features.
 
+Browser pages are Svelte 5 components rendered on the server inside Express.
+Each feature exposes its components through one `ssr.ts` module, imported as
+`#entryway-ssr/<feature>`; shared components live in `src/ui`. Express keeps
+routing, cookies, status codes, headers and redirects. A component receives
+typed display data, the CSRF token and the selected DID, and renders native
+forms that work without JavaScript. Binding checks, fresh proof and credential
+writes stay in the feature's handlers. The architecture check rejects a
+component importing database, HTTP, protocol or account modules, or server
+packages. Components escape their output; `createRawSnippet` only combines
+markup that Svelte has already rendered. `src/ui/page.ts` wraps the body in a
+shell chosen by the handler: `oauth` (497px), `standalone` (420px), `settings`
+(640px) or the full `account` console. The server selects the brand from the
+validated client ID; client metadata never changes the palette.
+
 Browser forms for emailed account proofs retain the opaque challenge ID separately
-from the visible code, then combine them server-side. Render selectors through the
-HTML-escaping hidden-field helper; never infer a selector by searching for a code.
+from the visible code, then combine them server-side. Render selectors as hidden
+fields; never infer a selector by searching for a code.
 The primary-email change flow is the reference for browser-only proof issuance.
 Keep default protocol/XRPC proof-token behavior unchanged.
 Changes to shared transaction contracts, browser identity, signing custody and
@@ -368,14 +383,27 @@ version. Before publishing a code, the store checks the same membership ID,
 generations and requested grant scopes. Request deletion uses the same lock as
 update and consumption, preventing a delayed update from recreating it.
 
+For maintainers, one authorization request keeps one active attempt: admission
+records the entry owner, device and flow id, and replacing the flow retires the
+previous one and rebinds the same request instead of starting a new attempt.
+Reopening the authorization URL resumes that bound flow — consent, account
+choice or signup — without sending another code. If the bound flow no longer
+exists, for example after account revocation, the same browser starts a new
+attempt for the request instead. Choosing another mailbox
+answers with a redirect to the same entry and always requires fresh mailbox
+proof, so a reload cannot act on a retired flow id.
+
 The separate `runExchange` context carries the consumed code's DID, client and
 approval generations across provider awaits. Token insertion checks those
 generations atomically: grant revocation invalidates a consumed or published
 code, including after fresh consent. Device-forget blocks a pending remembered
 authorization but does not invalidate an already-published code. Provider
 validation remains in place. Failed authorization inside the outer transaction
-also rolls back the provider's request deletion; an expired request is rejected
-and cleaned on its next access.
+also rolls back the provider's request deletion. An expired request reopened by
+the browser that started it is deleted and answered with an `access_denied`
+callback to the client. Any other browser is refused without a callback, and the
+row is left in place, so the stored request parameters are released only to
+the browser that began the attempt.
 
 For operators upgrading a fleet, old codes without an approval version fail
 closed and clients must restart authorization. Legacy memberships without an ID
@@ -402,8 +430,17 @@ is revalidated with `accountAccess.requireBoundAccount` on every selected page
 request. Every settings action carries the DID; duplicate or conflicting
 selectors are rejected. The DID does not persist selection authority: tabs
 remain independent, while a revoked session or unbound DID cannot reuse an old
-form or fall through to a sibling account. Settings and email proofs use only the selected DID. No account
+form or fall through to a sibling account. Settings and email proofs use only the selected DID. Browser app-password creation rechecks the selected DID's binding inside the credential transaction, so a mailbox change committed meanwhile cannot attach the new credential to a sibling account. No account
 schema or persistent selection state is added.
+
+The account console presents an overview and separate Account, Devices, Apps,
+and About views, following the information architecture of the [stock PDS
+account UI](https://github.com/bluesky-social/atproto/tree/main/packages/oauth/oauth-provider-ui/src/routes/account/u/%24accountId).
+Account owns identity, recovery, lifecycle and enrolled data-server actions;
+Devices owns browser sessions and remembered devices; Apps owns application
+grants, sessions and app passwords. Links and action destinations retain the
+selected DID. Completed sign-outs and changes that invalidate the session return
+to sign-in instead of assuming that account access remains available.
 
 ### Confirm it's you
 
@@ -495,21 +532,34 @@ adapted to unchanged reference PDS support:
    PDS profile; Rust-only peer-secret settings are not requirements here.
 2. The PDS operator applies that configuration and restarts the PDS. A record
    staged before this step must stay disabled and unassociated.
-3. Verify the live PDS identity against the intended DID, its protected-resource
-   metadata against this Entryway issuer, and authenticated admin callback access.
-   Use the PDS callback credential securely; do not log or expose it in reports.
+3. Verify the live PDS identity against the intended DID and its protected-resource
+   identifier and issuer at both endpoints. For unchanged stock PDS, the required
+   callback check is an authenticated admin read from Entryway to the PDS using
+   the outbound credential for that host revision. This does not establish a
+   PDS-originated callback.
 4. Only after configuration and verification may Entryway associate the PDS and
    make it eligible under the separate placement policy. Failed or incomplete
    verification must not activate an association or admit new placements.
 
-This is the approved onboarding gate, not an implemented operator CLI or registry
-workflow. Current hosts are statically configured. Whole-PDS conversion additionally
+Protected registry staging, public trust export and outbound checks are available.
+For a fresh authority, a global administrator can separately
+record the PDS operator's empty-stock configuration confirmation and associate
+the exact checked revision with placement disabled. Inbound use remains unobserved;
+the attestation does not grant inbound authority. Whole-PDS conversion additionally
 needs its [account and custody import](data-custody.md#5-migration-and-whole-pds-joining);
 it does not waive this gate or permit early effective association.
 
-### Target registry lifecycle
+An associated host changes only by a successor revision: stage-successor, apply on
+the PDS, the stock check, then promote. A mode change of `stagedIncomingMigration`
+rests on the operator's declaration (`modeDeclared`); Entryway re-runs the stock check
+and performs no test write. The PDS is run by the Entryway operator or by an
+independent trusted operator; the global administrator runs every registry command
+and there is no narrower credential tier. Procedures and limits are in the
+[database guide](database.md#changing-an-associated-host).
 
-The proposed registry lifecycle is operator controlled:
+### Registry lifecycle
+
+The registry lifecycle is operator controlled:
 
 ```mermaid
 %%{init: {"theme":"base","themeVariables":{"primaryTextColor":"#172B4D","lineColor":"#45556C","edgeLabelBackground":"#FFFFFF","fontFamily":"Arial"}}}%%
@@ -517,9 +567,9 @@ flowchart LR
   configured["PDS configured<br/>Supplied settings applied and restarted"]
   registered["Associated after verification<br/>Not yet eligible for placement"]
   enabled["Enabled<br/>Accept new placements"]
-  draining["Draining<br/>Move existing accounts"]
+  draining["Draining<br/>No new placements; accounts stay"]
   retired["Retired<br/>Retain required history"]
-  configured -->|"Verify DID, issuer and callback access"| registered
+  configured -->|"Verify outbound identity and attest configuration"| registered
   registered -->|"Operator enables healthy host"| enabled
   enabled -->|"Operator stops new placement"| draining
   draining -->|"No placements, transfers or retention blockers"| retired
@@ -537,7 +587,18 @@ flowchart LR
 Health is a separate observation from lifecycle state.
 An unhealthy enabled PDS must not receive new placements.
 A planned drain assumes a readable source. Disaster recovery requires a separate restore procedure.
-Removing a configuration entry is not retirement.
+An associated host in any lifecycle except retired accepts a successor revision;
+promotion keeps its lifecycle and association.
+Hosts leave service only by retirement; there is no host configuration file to edit.
+
+Placement and operator override: selection is deterministic, by configured order
+then host id, among enabled, healthy, trusted hosts. A signup may name a host (the
+signup form's `pdsId`, or `pdsId` in XRPC `createAccount`); an ineligible requested
+host is refused with `PdsLifecycleIneligible`, never redirected. `pdsId` is a
+user-supplied field accepted for any eligible host; app-to-host mapping is later work.
+No drain is needed for a restart, upgrade or mode change; a mode change is refused
+while the host has unfinished work (see the
+[database guide](database.md#changing-an-associated-host)).
 
 ## 7. Current baseline and delivery gaps
 
@@ -548,13 +609,13 @@ Keep shared contracts narrow while features own their operation bodies.
 Still required: joining-PDS association import, full ePDS production
 consent/freshness parity, complete XRPC adapters,
 production email delivery,
-operator onboarding and fleet lifecycle, implementation of the approved custody
+implementation of the approved custody
 model and public-protocol migration. The [Drizzle database boundary](database.md) provides asynchronous authority
 transactions. [Shared operation ownership](shared-operations.md) implements durable
 account/PDS admission, execution fences, operator-verified uncertain-write recovery,
 mail attempts and authentication ordering. [Deployment lifecycle](deployment-profiles.md)
-provides readiness/draining and three profile controllers. Fleet placement and
-complete production qualification remain separate work. The
+provides readiness/draining and three profile controllers. Reference reconciliation
+(TECH-689), conversion and complete production qualification remain separate work. The
 [implementation assessment](implementation-assessment.md#known-limits) records
 remaining limits, including moderation and the credential-lifetime defect.
 The typed external workflow is invoked by the synthetic harness; managed account moves live in pds-migration.
@@ -597,8 +658,8 @@ data-integrity and recovery requirements.
 ## Open design decisions
 
 The onboarding order and isolated-deployment model are settled above. Remaining
-work covers registry implementation, operational key management, conversion and
-recovery qualification, and operator runbooks. Delivery details are maintained in
+work covers conversion and recovery qualification and reference reconciliation
+(TECH-689). Delivery details are maintained in
 the [Linear project](https://linear.app/hypercerts/project/epds-entryway-888a35a63fe4) and [project document](https://linear.app/hypercerts/document/m1-acceptance-matrices-epds-parity-protocol-and-migration-196f21e01e71).
 There is no deferred inter-Entryway discovery-router requirement. These decisions
 do not authorize reference PDS changes. See [implementation assessment](implementation-assessment.md) for source-grounded

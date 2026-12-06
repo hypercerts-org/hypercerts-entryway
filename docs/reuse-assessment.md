@@ -48,7 +48,7 @@ authentication now requires email OTP after seven days and keeps the selected
 account and OAuth `login_hint` binding through flow restart. Configured local
 public and confidential client flows have verified hint, freshness and consent
 behavior. Full ePDS production consent/freshness parity, production email
-delivery across the XRPC surface, fleet placement/drain/retirement, repeatable
+delivery across the XRPC surface, repeatable
 migration history and public-protocol migration still require work. Valid empty repositories and actual create-then-
 deactivate/PLC ordering must be covered by the complete migration contract.
 See [implementation limits](implementation-assessment.md#known-limits) for unresolved
@@ -76,8 +76,10 @@ moderation, credential lifetime and production qualification.
 
 ## Incoming public mechanism provenance
 
-For maintainers evaluating incoming migration, the reference PDS 0.5.36
-implementation exposes unauthenticated DID-keyed repository-key reservation and
+For maintainers evaluating incoming migration, the reference PDS 0.6.0
+implementation exposes DID-keyed repository-key reservation (unauthenticated by
+default; a service-auth bearer is verified when sent, and a call without one is
+refused only when `PDS_ENTRYWAY_REQUIRE_SERVICE_AUTH` is set) and
 forwards activation to Entryway when configured. Its repository export captures a
 root before paging blocks; import applies a verified diff, and missing-blob
 pagination operates on a mutable set. These implementation observations do not
@@ -140,6 +142,22 @@ against our contract.
 - Status: reusable as a harness only; stock unmodified goat does not support the
   Entryway surface.
 
+### Staged PDS patch provenance
+
+The staged incoming/return profiles run `pds1` on the recorded reference image
+plus a port of upstream [atproto #5831](https://github.com/bluesky-social/atproto/pull/5831)
+to `@atproto/pds` 0.6.0. It is test-only, not shipped or reused in `src/`.
+
+- Upstream: <https://github.com/bluesky-social/atproto>, tag `@atproto/pds@0.6.0`
+  (commit `fd0f815af7cbbd4db21301449e1036ae70e2c2ce`), licensed MIT or Apache-2.0.
+- Port: <https://github.com/Ashex/atproto>, branch
+  `entryway/stage-incoming-pds-0.6.0`, head `647e03ed1e5cc0339c01d6797b620906742241af`.
+- Handling: `tests/support/pds-stage/Dockerfile` applies the committed
+  `entryway-stage-incoming.patch` to the fetched tag, requires the reviewed tree,
+  and overlays four compiled files on the recorded image. Details, checks and the
+  bump procedure are in [PROVENANCE](../tests/atmosphere/PROVENANCE.md) and
+  [testing](testing.md#bumping-the-reference-pds).
+
 ### PDS MOOver test client provenance
 
 The `incoming-moover-journey` live test builds the PDS MOOver web UI as a test-only
@@ -177,7 +195,7 @@ This decision draws on the reviewed clean upstream revision
 custody-only pin below. In `crates/atproto-entryway`, `lifecycle.rs:204–289` performs
 identity preflight without inventory certification; `ops/migrate_in` provisions a
 deactivated account without PLC publication. Its client changes PLC after transfer.
-That sequencing is **not** adopted: our unchanged reference PDS requires the
+That sequencing is **not** adopted: our reference PDS (used unmodified) requires the
 accepted early cutover, create-active then pause sequence and its recovery guards.
 
 The Rust PDS wizard's approximate count/revision checks and lost-blob acknowledgement
@@ -206,17 +224,34 @@ key provisioning and recovery procedures remain separate delivery work.
 Use the process in the same Rust revision's `docs/deploy-entryway.md` section 4:
 `keys show`, apply the supplied PDS settings and restart, then `pds add` and
 `pds check`. The check verifies the `describeServer` DID, protected-resource
-`authorization_servers` against the Entryway issuer, and authenticated
-`admin.getAccountInfos` callback access. Rust's `registry::add` checks input shape
-and stores the record; the live check is separate. It does not itself enforce our
+`authorization_servers` against the Entryway issuer, and the PDS admin password.
+Its [callback check](https://tangled.org/ngerakines.me/atproto-crates/blob/02421130930198fcc0c2636bcffd531c748ef9cf/crates/atproto-entryway/src/pds/check.rs#L129)
+is an Entryway-to-PDS `GET com.atproto.admin.getAccountInfos` using the PDS's
+admin password. It does not test a PDS-to-Entryway credential. Rust's
+`registry::add` checks input shape and stores the record; the live check is
+separate. It does not itself enforce our
 [configuration-before-association gate](architecture.md#operator-onboarding).
 
+In the pinned stock `@atproto/pds` 0.6.0 package, `dist/context.js` constructs
+`entrywayAdminClient` for `PDS_ENTRYWAY_URL` with Basic `admin` authentication
+from `PDS_ENTRYWAY_ADMIN_TOKEN` (falling back to the PDS admin password), but
+no shipped runtime handler calls that client. The stock `getAccountInfos` reads
+local PDS state. Other Entryway calls use `entrywayClient` with caller
+credentials, per-account service auth, or no credentials; they do not test the
+configured inbound admin token. The normal stock endpoints therefore provide no
+observed inbound proof for the exact host, revision and credential before
+association. TECH-687 accepts the authenticated Entryway-to-stock-PDS read as
+its callback check, bound to the exact host, revision and outbound credential.
+An operator attestation confirms configuration only; neither it nor a direct
+request made by the operator can establish that the deployed PDS sent the inbound
+credential.
+
 Reuse the process, not Rust-only peer-secret files, private adoption APIs or
-session-cutoff extensions unsupported by unchanged reference PDS. In particular,
+session-cutoff extensions unsupported by the unmodified reference PDS. In particular,
 the reference's section 9 stages an existing PDS before its configuration switch;
 that does not authorize effective association here. Any preconfiguration staging
-must remain disabled and unassociated. The local operator workflow, registry,
-conversion qualification and runbooks remain unimplemented delivery work.
+must remain disabled and unassociated. The operator workflow, registry
+and runbooks are implemented; conversion qualification remains.
 
 Separate organizations may operate isolated Entryways without shared login,
 custody or an inter-Entryway discovery router. This isolation does not discard
@@ -263,10 +298,24 @@ tooling from its verification snapshot. The spike parent was
 that commit alone is not the complete imported snapshot. The later operational
 snapshot supplied test tooling, not a replacement for the newer hosted-handle
 pre-publication guard. That guard and its account, PDS and service-auth regressions
-were retained. Reference PDS remains pinned to `0.5.36` without an upstream patch.
+were retained. The reference PDS is the unmodified AiaB image recorded in
+`tests/atmosphere/pds-release.json` (`@atproto/pds` 0.6.0), with no fork or
+upstream patch. It changes only when a developer bumps the record; drift
+between the record, the pinned AiaB checkout, `package.json` and the running
+containers fails the test or launcher run (see `docs/testing.md`).
 
 The current source map preserves original/imported locations alongside current
 feature owners. Operational probes have consumer-owned guards, locks and cleanup;
 the raw interop profile still reports the inherited moderation requirement as a
 product failure. No production/DR/zero-downtime/real-provider qualification is
 inferred from these synthetic local checks.
+
+### Certified sign-in assets
+
+Entryway uses the Certified brandmark and monochrome wordmark from the ePDS
+auth-service public assets at revision `e84da4d5e2d0c1950e14a4e362734ee28b2faab7`.
+The original files are `packages/auth-service/public/certified-brandmark.svg` and
+`packages/auth-service/public/certified-text-monochrome.svg`; they are copied
+unchanged under `src/ui/assets`. They are used under the ePDS MIT license,
+reproduced alongside the assets. The assets are packaged locally and do not
+change trusted-client branding policy.

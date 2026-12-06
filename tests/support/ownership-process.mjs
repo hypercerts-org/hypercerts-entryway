@@ -76,7 +76,7 @@ export async function ownershipProcess(t, configuration) {
       "worker must not print database or transport state",
     );
   });
-  const identity = await command("open", configuration);
+  const identity = await command("open", { configuration });
   return {
     command,
     identity,

@@ -2,6 +2,7 @@ import { readdirSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
 const unitContracts = new Set([
+  "authority-restore.test.mjs",
   "external-workflow.test.mjs",
   "incoming-arrival-storage.test.mjs",
   "staged-arrival.test.mjs",
@@ -33,8 +34,14 @@ const unitContracts = new Set([
   "reconciliation-admission.test.mjs",
   "entryway-extras.test.mjs",
   "plc-rejection.test.mjs",
+  "kem-signed-moves.test.mjs",
   "migration.test.mjs",
   "xrpc-security.test.mjs",
+  "pds-release.test.mjs",
+  "pds-release-drift.test.mjs",
+  "pds-stage.test.mjs",
+  "pds-version-mentions.test.mjs",
+  "dependency-graph.test.mjs",
 ]);
 
 /** One discovery path for local commands and managed JUnit runs. */

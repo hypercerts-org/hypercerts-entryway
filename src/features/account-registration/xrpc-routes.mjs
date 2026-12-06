@@ -44,9 +44,61 @@ async function verifiedRegistrationOwner({
   return savedOwner;
 }
 
+function assertNewAccountRequest(body) {
+  if (
+    Object.hasOwn(body, "pdsId") &&
+    (typeof body.pdsId !== "string" || !body.pdsId.trim())
+  )
+    throw new HttpError(400, "InvalidPds", "Unknown PDS");
+  if (body.plcOp)
+    throw new HttpError(
+      400,
+      "InvalidRequest",
+      "A supplied PLC operation requires an authenticated existing DID migration",
+    );
+}
+
+function assertPasswordLength(password) {
+  if (
+    password !== undefined &&
+    (typeof password !== "string" ||
+      password.length < 12 ||
+      password.length > 256)
+  )
+    throw new HttpError(
+      400,
+      "InvalidPassword",
+      "Password must contain 12 to 256 characters",
+    );
+}
+
+async function verifySignupProofs({
+  protocolOperations,
+  body,
+  normalized,
+  emailProofVerified,
+}) {
+  const { verificationCode, verificationPhone } = body;
+  if (emailProofVerified)
+    await protocolOperations.verifySignup({
+      email: normalized,
+      token: verificationPhone ? body.emailVerificationCode : verificationCode,
+    });
+  if (verificationPhone)
+    await protocolOperations.verifyPhone({
+      phoneNumber: verificationPhone,
+      token: verificationCode,
+    });
+}
+
+function pdsSelectionFor(savedRegistration, requestedPdsId) {
+  if (savedRegistration && savedRegistration.pdsSelection === undefined)
+    return undefined;
+  return requestedPdsId === undefined ? "implicit" : "explicit";
+}
+
 export function mountAccountRegistrationXrpc({
   app,
-  config,
   accounts,
   oauth,
   legacy,
@@ -80,47 +132,24 @@ export function mountAccountRegistrationXrpc({
     const {
       email,
       handle,
-      pdsId = config.pds[0].id,
+      pdsId: requestedPdsId,
       password,
       recoveryKey,
       inviteCode,
-      verificationCode,
-      verificationPhone,
     } = req.body;
-    if (req.body.plcOp)
-      throw new HttpError(
-        400,
-        "InvalidRequest",
-        "A supplied PLC operation requires an authenticated existing DID migration",
-      );
+    assertNewAccountRequest(req.body);
     const normalized = emailAddress(email);
     const session = await oauth.requireSession(req);
-    if (
-      password !== undefined &&
-      (typeof password !== "string" ||
-        password.length < 12 ||
-        password.length > 256)
-    )
-      throw new HttpError(
-        400,
-        "InvalidPassword",
-        "Password must contain 12 to 256 characters",
-      );
+    assertPasswordLength(password);
     const sessionMatches =
       session?.emailVerified && session.email.toLowerCase() === normalized;
     const emailProofVerified = !sessionMatches;
-    if (emailProofVerified)
-      await protocolOperations.verifySignup({
-        email: normalized,
-        token: verificationPhone
-          ? req.body.emailVerificationCode
-          : verificationCode,
-      });
-    if (verificationPhone)
-      await protocolOperations.verifyPhone({
-        phoneNumber: verificationPhone,
-        token: verificationCode,
-      });
+    await verifySignupProofs({
+      protocolOperations,
+      body: req.body,
+      normalized,
+      emailProofVerified,
+    });
     const prior = await registrationAccountForEmail(
       accounts.storage,
       normalized,
@@ -139,7 +168,6 @@ export function mountAccountRegistrationXrpc({
       sessionMatches,
       emailProofVerified,
     });
-    await protocolOperations.reserveInvite(inviteCode, normalized);
     const userId =
       savedOwner?.userId ??
       (sessionMatches
@@ -150,10 +178,23 @@ export function mountAccountRegistrationXrpc({
       userId,
       email: normalized,
     };
+    const savedRegistration = await accounts.pendingRegistration(normalized);
+    const pdsSelection = pdsSelectionFor(savedRegistration, requestedPdsId);
+    const pdsId =
+      requestedPdsId ??
+      savedRegistration?.pdsId ??
+      (await accounts.selectRegistrationPds());
+    if (!pdsId)
+      throw new HttpError(
+        409,
+        "PdsLifecycleIneligible",
+        "No PDS is available for a new account",
+      );
     const account = await accounts.create({
       email: normalized,
       handle,
       pdsId,
+      pdsSelection,
       recoveryKey,
       inviteCode,
       registrationIdentity,

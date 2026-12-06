@@ -1,7 +1,6 @@
 import { InvalidRequestError } from "@atproto/oauth-provider/errors";
 import { HttpError } from "../../http/http-error.mjs";
 import { matchesFlowHints } from "../../accounts/rules.js";
-import { escapeHtml } from "../../ui/html.mjs";
 import { registrationAccountForEmail } from "./create-account.js";
 async function registrationInput({
   db,
@@ -17,6 +16,9 @@ async function registrationInput({
       email: existing.email,
       handle: existing.handle,
       pdsId: existing.pdsId,
+      ...(savedIntent?.pdsSelection
+        ? { pdsSelection: savedIntent.pdsSelection }
+        : {}),
       recoveryKey: existing.recoveryKey,
       inviteCode:
         (await db.get("entryway:invite-reservations", existing.email))?.code ??
@@ -30,6 +32,9 @@ async function registrationInput({
       ? String(savedIntent.handle).trim().toLowerCase()
       : withHandleDomain(body.handle, handleDomain),
     pdsId: String(savedIntent?.pdsId ?? body.pdsId ?? ""),
+    ...(savedIntent?.pdsSelection
+      ? { pdsSelection: savedIntent.pdsSelection }
+      : {}),
     inviteCode: body.inviteCode,
     registrationIdentity,
   };
@@ -154,7 +159,7 @@ export function mountSignupRoutes({
         return pageForFlow(
           res,
           "Create your account",
-          `<p role="alert">${escapeHtml(message)}</p>${await signupForm(flow, browser)}`,
+          await signupForm(flow, browser, { error: message }),
           flow,
           error.status >= 400 && error.status < 600 ? error.status : 503,
         );

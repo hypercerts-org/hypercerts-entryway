@@ -43,9 +43,11 @@ export function createLifecycle({
   const changed = () => {
     if (idle()) notifyIdle?.();
   };
-  const ready = async () => {
+  const ready = async (selectedProbe = probe) => {
     if (!initialized || draining) return false;
-    const usable = await probe(configuration.probeTimeoutMs).catch(() => false);
+    const usable = await selectedProbe(configuration.probeTimeoutMs).catch(
+      () => false,
+    );
     return usable && initialized && !draining;
   };
   const unavailable = (request: Request, response: Response) => {
@@ -55,8 +57,10 @@ export function createLifecycle({
       const nonce = randomUUID();
       const rendered = renderExperiencePage({
         title: "Service temporarily unavailable",
-        body: `<p role="alert">This request was not started.</p><p>Return to the previous page and review your details. Retry when service resumes. Details you have not submitted are not saved by this response.</p><button id="go-back" type="button">Return to previous page</button><script nonce="${nonce}">document.getElementById("go-back").addEventListener("click",()=>{if(history.length>1)history.back();else location.assign("/")})</script>`,
-        policy: { scriptNonce: nonce },
+        body: `<p role="alert">This request was not started.</p><p>Return to the previous page and review your details. Retry when service resumes. Details you have not submitted are not saved by this response.</p><button id="go-back" class="primary-action" type="button">Return to previous page</button><script nonce="${nonce}">document.getElementById("go-back").addEventListener("click",()=>{if(history.length>1)history.back();else location.assign("/")})</script>`,
+        // A plain page in the standalone shell: it must render while the
+        // service is unavailable, without depending on feature components.
+        policy: { scriptNonce: nonce, layout: "standalone" },
       });
       response.setHeader(
         "Content-Security-Policy",
@@ -73,18 +77,21 @@ export function createLifecycle({
         "This request was not started because the service is temporarily unavailable. Retry when service resumes.",
     });
   };
-  const readiness: RequestHandler = (_request, response, next) => {
-    response.setHeader("x-entryway-instance", instanceId);
-    void ready()
-      .then((usable) => {
-        usable = usable && !draining;
-        response.status(usable ? 200 : 503).json({
-          status: usable ? "ready" : draining ? "draining" : "unavailable",
-          instanceId,
-        });
-      })
-      .catch(next);
-  };
+  const readinessWithProbe =
+    (selectedProbe: (timeoutMs: number) => Promise<boolean>): RequestHandler =>
+    (_request, response, next) => {
+      response.setHeader("x-entryway-instance", instanceId);
+      void ready(selectedProbe)
+        .then((usable) => {
+          usable = usable && !draining;
+          response.status(usable ? 200 : 503).json({
+            status: usable ? "ready" : draining ? "draining" : "unavailable",
+            instanceId,
+          });
+        })
+        .catch(next);
+    };
+  const readiness = readinessWithProbe(probe);
   const admission: RequestHandler = (request, response, next) => {
     response.setHeader("x-entryway-instance", instanceId);
     void ready()
@@ -108,6 +115,7 @@ export function createLifecycle({
   return {
     instanceId,
     readiness,
+    readinessWithProbe,
     admission,
     ready,
     initialize() {

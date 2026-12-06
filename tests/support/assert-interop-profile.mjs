@@ -9,7 +9,7 @@ assert.equal(
   "MISSING_REQUIRED_MODERATION_COORDINATION",
 );
 assert.ok([404, 501].includes(profile.moderation.status));
-assert.equal(profile.pdsVersion, "0.5.36");
+assert.equal(profile.pdsVersion, "0.6.0");
 assert.equal(profile.descriptions.length, 3);
 for (const description of profile.descriptions) {
   assert.equal(description.status, 200);

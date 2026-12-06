@@ -207,15 +207,17 @@ test("acknowledged pre-DID key allocation retains saved signup context and recon
   const html = await createSignupForm({
     db: f.db,
     accounts: f.accounts,
+    // Host choices come from the seeded registry placement; no static list.
     config: {
-      pds: [{ id: "pds1", url: "https://pds1.entryway.atmosbox.test" }],
       handleDomains: [".entryway.atmosbox.test"],
     },
     fields: () => "",
   })({ authEmail: alice.email }, {});
-  assert.ok(html.includes(`value="${alice.handle}" readonly`));
+  const handleInput = /<input[^>]*\bid="handle"[^>]*>/.exec(html)?.[0] ?? "";
+  assert.ok(handleInput.includes(`value="${alice.handle}"`));
+  assert.match(handleInput, /\breadonly\b/);
   assert.ok(html.includes("Retry account setup"));
-  assert.ok(html.includes('value="pds1" selected'));
+  assert.match(html, /<option value="pds1" selected/);
   await assert.rejects(
     f.accounts.create({
       ...original,

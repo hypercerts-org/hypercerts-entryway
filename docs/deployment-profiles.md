@@ -11,9 +11,8 @@ replicates PDS data.
 Database-aware admission, worker draining and three consumer-owned profile
 controllers are implemented. These managed checks do not establish complete
 production resilience or fleet qualification. The approved
-[operator onboarding gate](architecture.md#operator-onboarding) still needs its
-registry/tooling implementation; existing-PDS conversion qualification and
-operator runbooks remain later work.
+[operator onboarding gate](architecture.md#operator-onboarding) is implemented by the
+registry CLI; existing-PDS conversion qualification remains later work.
 
 ## Shared-authority outages
 
@@ -207,7 +206,7 @@ with only one process. Failed projects and original failures remain available;
 cleanup targets only the selected owned rootless projects. Existing `fresh` and
 `database-contracts` gates remain required alongside these profiles.
 
-Fleet eligibility/placement, PDS drain/retirement, complete restore/key coverage
+Complete restore/key coverage
 across every deployment combination, public-protocol migration and exhaustive
 fault/abuse qualification remain separate work. The existing moderation blocker
 and [credential-lifetime defect](implementation-assessment.md#known-limits) remain unresolved. Delivery criteria

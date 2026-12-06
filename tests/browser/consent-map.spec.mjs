@@ -7,7 +7,7 @@
 // authentication, opts in, not trusted).
 import { test, expect } from "@playwright/test";
 import { readFileSync } from "node:fs";
-import { openDatabase } from "../../dist/src/database/connection.js";
+import { openSandboxDatabase } from "../support/sandbox-registry.mjs";
 import {
   NoMailpitMessageError,
   waitForMailpitCode,
@@ -86,6 +86,8 @@ async function signUp(target, client, account) {
     target.getByRole("heading", { name: "Create your account" }),
   ).toBeVisible();
   await target.getByLabel("Handle", { exact: true }).fill(account.handle);
+  // A registry signup form requires an explicit data server choice.
+  await target.getByLabel("Personal data server").selectOption("pds1");
   await target.getByRole("button", { name: "Create account" }).click();
 }
 
@@ -93,7 +95,10 @@ async function signUp(target, client, account) {
 // window. There is no product path to age a session, so the test edits the
 // stored device-account record the provider reads on every authorization.
 async function ageRememberedSessions(did) {
-  const db = await openDatabase({ backend: "sqlite", path: databasePath });
+  const db = await openSandboxDatabase({
+    backend: "sqlite",
+    path: databasePath,
+  });
   try {
     const old = new Date(Date.now() - 8 * 24 * 60 * 60_000);
     let aged = 0;

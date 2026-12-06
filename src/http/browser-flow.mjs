@@ -1,10 +1,11 @@
+import { renderFlowError } from "#entryway-ssr/ui";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import express from "express";
 import {
   AuthorizationError,
   InvalidRequestError,
 } from "@atproto/oauth-provider/errors";
-import { page, escapeHtml } from "../ui/html.mjs";
+import { page } from "../ui/html.mjs";
 import { hidden } from "../ui/forms.mjs";
 import { resolveBrand } from "../ui/experience.js";
 const FLOW_LIFETIME = 15 * 60_000;
@@ -67,6 +68,7 @@ export function createBrowserFlow({
   config,
   provider,
   redirectAuthorizationError,
+  stores,
 }) {
   const origin = new URL(config.issuer).origin;
   const brandClients = {
@@ -79,7 +81,10 @@ export function createBrowserFlow({
       title,
       body,
       status,
-      clientFormPolicy(flow),
+      {
+        ...clientFormPolicy(flow),
+        layout: flow?.requestUri ? "oauth" : "standalone",
+      },
       resolveBrand(flow?.clientId, brandClients),
     );
   const loadBrowser = async (req, res, rotate = false) => {
@@ -115,6 +120,33 @@ export function createBrowserFlow({
     await save(flow);
     return flow;
   };
+  // Call within the transaction that validates the current attempt.
+  const replaceFlow = async (current, browser, extra = {}, restart = false) => {
+    const next = await newFlow(browser, {
+      ...(restart ? {} : { createdAt: current.createdAt }),
+      requestUri: current.requestUri,
+      requestRecordId: current.requestRecordId,
+      requestOwner: current.requestOwner,
+      clientId: current.clientId,
+      clientName: current.clientName,
+      parameters: current.parameters,
+      accountHint: current.accountHint,
+      // A restart earns a fresh per-flow code budget: the new attempt sends
+      // its own code. A mailbox switch keeps the counters, so the cooldown
+      // and the per-flow limit survive the replacement.
+      ...(restart
+        ? {}
+        : {
+            otpRequestCount: current.otpRequestCount,
+            lastOtpSentAt: current.lastOtpSentAt,
+          }),
+      ...extra,
+    });
+    if (next.requestRecordId)
+      await stores.setAuthorizationFlow(next, current.id);
+    await db.delete("auth-flows", current.id);
+    return next;
+  };
   const readFlow = async (id, browser) => {
     const flow = await db.get("auth-flows", String(id ?? ""));
     if (!flow || flow.deviceId !== browser.deviceId) {
@@ -122,6 +154,7 @@ export function createBrowserFlow({
         "This sign-in has expired. Start again from your application.",
       );
     }
+    if (flow.requestRecordId) await stores.assertAuthorizationFlow(flow);
     const createdAt = new Date(flow.createdAt).getTime();
     if (
       !Number.isFinite(createdAt) ||
@@ -144,16 +177,23 @@ export function createBrowserFlow({
       throw new ChangedFlowIntentError(current, browser);
     return current;
   };
+  const runRequest = (flow, operation) =>
+    flow.requestRecordId
+      ? stores.runAuthorizationFlow(flow, operation)
+      : operation();
+  const request = (flow, browser) =>
+    runRequest(flow, () =>
+      provider.requestManager.get(
+        flow.requestUri,
+        browser.deviceId,
+        flow.clientId,
+      ),
+    );
   const getFlow = async (req, res) => {
     const browser = await loadBrowser(req, res);
     checkCsrf(req, browser);
     const flow = await readFlow(req.body?.flow, browser);
-    if (flow.requestUri)
-      await provider.requestManager.get(
-        flow.requestUri,
-        browser.deviceId,
-        flow.clientId,
-      );
+    if (flow.requestUri) await request(flow, browser);
     return { flow, browser };
   };
   const guarded = (fn) => async (req, res, next) => {
@@ -164,16 +204,26 @@ export function createBrowserFlow({
       if (err instanceof AuthorizationError)
         return redirectAuthorizationError(res, err);
       if (err instanceof ExpiredFlowError) {
-        const restartForm = err.flow.requestUri
-          ? `<p>Your sign-in expired. Restart it to continue the same verified application request.</p><form method="post" action="/auth/restart">${fields(err.flow, err.browser)}<button>Restart sign-in</button></form>`
-          : '<p>Your sign-in expired. Start again to request a new code.</p><a href="/login">Start a new sign-in</a>';
-        return pageForFlow(res, "Sign-in expired", restartForm, err.flow, 410);
+        const restart = err.flow.requestUri
+          ? { flow: err.flow.id, csrf: err.browser.csrf }
+          : undefined;
+        const message = restart
+          ? "Your sign-in expired. Restart it to continue the same verified application request."
+          : "Your sign-in expired. Start again to request a new code.";
+        return pageForFlow(
+          res,
+          "Sign-in expired",
+          renderFlowError({ message, ...(restart ? { restart } : {}) }).body,
+          err.flow,
+          410,
+        );
       }
       page(
         res,
         "Unable to continue",
-        `<p role="alert">${escapeHtml(err.message)}</p><a href="/login">Start a new sign-in</a>`,
+        renderFlowError({ message: err.message }).body,
         err.status >= 400 && err.status < 600 ? err.status : 400,
+        { layout: "standalone" },
       );
     }
   };
@@ -185,8 +235,16 @@ export function createBrowserFlow({
     fields,
     save,
     newFlow,
+    replaceFlow,
+    async bindFlow(flow, previousId) {
+      if (flow.requestRecordId)
+        await stores.setAuthorizationFlow(flow, previousId);
+    },
     getFlow,
     refreshFlow,
+    readFlow,
+    request,
+    runRequest,
     readCurrentIntent,
     pageForFlow,
     guarded,

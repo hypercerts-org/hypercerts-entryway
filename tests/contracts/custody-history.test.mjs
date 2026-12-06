@@ -492,7 +492,7 @@ test("managed operator refresh observes departed authority without restoring acc
       f.accounts.plcSigner.publicKey(),
     ],
     handle: alice.handle,
-    pds: f.config.pds[0].url,
+    pds: f.hosts[0].url,
   });
   const row = { did };
   const destination = await Secp256k1Keypair.create();

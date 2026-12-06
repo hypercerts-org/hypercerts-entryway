@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { page, escapeHtml } from "../../ui/html.mjs";
-import { hidden } from "../../ui/forms.mjs";
+import { page } from "../../ui/html.mjs";
+import { renderCallbackForm } from "#entryway-ssr/oauth-authorization";
 const opaque = () => randomBytes(32).toString("base64url");
 
 /** Only called with parameters already validated by upstream authorize/requestManager. */
@@ -13,16 +13,16 @@ export function authorizationRedirect(res, issuer, parameters, redirect) {
   };
   if (parameters.response_mode === "form_post") {
     const nonce = opaque();
-    const body = `<p>Continue back to your application.</p><form id="callback" method="post" action="${escapeHtml(destination.href)}">${Object.entries(
-      values,
-    )
-      .map(([k, v]) => hidden(k, v))
-      .join(
-        "",
-      )}<button>Continue</button></form><script nonce="${nonce}">document.getElementById('callback').submit()</script>`;
+    const body = `${
+      renderCallbackForm({
+        action: destination.href,
+        fields: Object.entries(values).map(([k, v]) => [k, String(v)]),
+      }).body
+    }<script nonce="${nonce}">document.getElementById('callback').submit()</script>`;
     return page(res, "Return to application", body, 200, {
       formOrigin: destination.origin,
       scriptNonce: nonce,
+      layout: "oauth",
     });
   }
   const params =
