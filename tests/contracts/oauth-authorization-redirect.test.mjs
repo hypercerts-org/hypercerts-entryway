@@ -118,11 +118,22 @@ function assertFormPost(response, expected) {
   );
   assert.equal(submit.type?.toLowerCase() ?? "submit", "submit");
 
-  const scripts = [
-    ...response.body.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi),
-  ];
-  assert.equal(scripts.length, 1, "expected one auto-submit script");
-  const [, scriptMarkup, script] = scripts[0];
+  // Locate script elements by tag boundaries rather than a closing-tag regex:
+  // any "</script" prefix ends a script per the HTML tokenizer, whatever follows.
+  const lowerBody = response.body.toLowerCase();
+  const scriptOpenings = [...response.body.matchAll(/<script\b([^>]*)>/gi)];
+  assert.equal(scriptOpenings.length, 1, "expected one auto-submit script");
+  assert.equal(
+    lowerBody.split("</script").length - 1,
+    1,
+    "expected one script end tag",
+  );
+  const [openingTag, scriptMarkup] = scriptOpenings[0];
+  const scriptStart = scriptOpenings[0].index + openingTag.length;
+  const script = response.body.slice(
+    scriptStart,
+    lowerBody.indexOf("</script", scriptStart),
+  );
   const { nonce, src } = attributes(scriptMarkup);
   assert.ok(
     /^[A-Za-z0-9+/_-]+={0,2}$/.test(nonce ?? ""),
