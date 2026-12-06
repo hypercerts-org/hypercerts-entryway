@@ -117,7 +117,9 @@ exit 0`,
         db-drift:1:plc-db) id=sha256:${hex64("9")};;
         local-rebuilt:1:entryway) id=sha256:${hex64("8")};;
       esac
-      echo "$SANDBOX_PROJECT|${name}|\${image/PROJECT/$SANDBOX_PROJECT}|$id";;`,
+      svc=${name}
+      [[ "$MODE:${name}" != duplicate-service:plc-db ]] || svc=plc
+      echo "$SANDBOX_PROJECT|$svc|\${image/PROJECT/$SANDBOX_PROJECT}|$id";;`,
     )
     .join("\n");
   script(
@@ -136,9 +138,11 @@ case "$*" in
    case "$MODE" in
      spare-head-moves) printf '%s\\n' ${"d".repeat(40)} > "$MOCK_DIR/spare-head";;
      spare-dirty-after) touch "$MOCK_DIR/spare-dirty";;
+     archives-exist) mkdir "$(echo "$MOCK_ROOT"/tests/.runtime/departure-facts-*/bundle)/archives";;
    esac
    [[ "$MODE" == running-at-capture ]] || rm -f "$MOCK_DIR/running"; exit 0;;
  *'ps --all --quiet --filter label=${TOKEN_LABEL}='*)
+   [[ ! -f "$MOCK_DIR/during-sweep-browser" ]] || { mv "$MOCK_DIR/during-sweep-browser" "$MOCK_DIR/sweep-browser-used"; touch "$MOCK_DIR/browser-oneshot"; }
    [[ -f "$MOCK_DIR/helper-left" ]] && echo helper-left-container; exit 0;;
  *' rm --force helper-left-container'*) rm -f "$MOCK_DIR/helper-left"; exit 0;;
  *'ps --all --quiet'*)
@@ -220,7 +224,9 @@ ${Object.entries(services)
    case "\${@: -1}" in
      ${pdsRelease.image}) if [[ -f "$MOCK_DIR/pds-record-drift" ]]; then echo '"sha256:${hex64("e")}"'; else echo '"sha256:${hex64("1")}"'; fi;;
      "$SANDBOX_PROJECT:local") if [[ -f "$MOCK_DIR/helper-drift" ]]; then echo '"sha256:${hex64("c")}"'; else echo '"sha256:${hex64("d")}"'; fi;;
-     *-browser:local) if [[ "$MODE" == browser-drift && "$restored" == 1 ]]; then echo '"sha256:${hex64("7")}"'; else echo '"sha256:${hex64("6")}"'; fi;;
+     *-browser:local)
+       if [[ -f "$MOCK_DIR/browser-oneshot" ]]; then rm -f "$MOCK_DIR/browser-oneshot"; echo '"sha256:${hex64("7")}"'
+       elif [[ "$MODE" == browser-drift && "$restored" == 1 ]]; then echo '"sha256:${hex64("7")}"'; else echo '"sha256:${hex64("6")}"'; fi;;
      *) exit 1;;
    esac; exit 0;;
  *'image ls'*) [[ ! -f "$MOCK_DIR/started" || -f "$MOCK_DIR/removed" ]] || echo image-id; exit 0;;
@@ -1960,22 +1966,37 @@ test("CA1 the main attempt writes a private pre-capture anchor of raw facts afte
   }
 });
 
-test("CA2 the anchor is present when the capture verb then fails at its own early checks", () => {
+test("CA2 the anchor is present and byte-identical when the capture verb then fails at its own early checks", () => {
   const cases = [
     ["foreign-volume", {}, "VOLUME_LABEL"],
     ["success", { DEPARTURE_FACTS_STUB_SIDECAR_RAW: SECRET }, "SIDECAR"],
     ["success", { DEPARTURE_FACTS_STUB_SIDECAR_MODE: "644" }, "SIDECAR"],
+    ["duplicate-service", {}, "IMAGE_IDENTITY"],
+    ["archives-exist", {}, null],
     ["helper-left", {}, "HELPER_LEFT"],
   ];
   for (const [mode, env, code] of cases) {
     const held = run(mode, { env: { ...env, ...holdEnv } });
+    const label = `${mode} ${code}`;
     try {
       const [owner] = held.state.owners;
-      assert.match(held.state.out, new RegExp(`code=DEPARTURE_FACTS_${code}`));
-      assert.match(held.state.out, /pre-capture=written/, mode + code);
-      assert.equal(existsSync(join(owner, "seal.json")), false);
+      if (code)
+        assert.match(
+          held.state.out,
+          new RegExp(`code=DEPARTURE_FACTS_${code}`),
+          label,
+        );
+      assert.match(held.state.out, /pre-capture=written/, label);
+      assert.equal(existsSync(join(owner, "seal.json")), false, label);
       assert.deepEqual(Object.keys(readAnchor(owner)).sort(), ANCHOR_KEYS);
       assert.equal(readAnchor(owner).allocationHead, HEAD);
+      // The capture verb run again fails the same way and leaves the
+      // anchor's bytes as the stop wrote them.
+      const before = readFileSync(anchorOf(owner));
+      const again = directStop(held, owner, "capture");
+      assert.notEqual(again.result.status, 0, label);
+      assert.ok(readFileSync(anchorOf(owner)).equals(before), label);
+      assert.equal(existsSync(join(owner, "seal.json")), false, label);
       assert.equal(held.state.leaked, false);
       assert.equal(release(held, owner).status, 0);
     } finally {
@@ -2619,6 +2640,28 @@ test("CS6 an anchor fact that changes during the spare's capture fails before th
   }
 });
 
+test("CS6b a browser image that differs in the spare's manifest from the anchor's fails before the seal even when the tag is back at the anchor's id", () => {
+  const { held, owner } = anchoredHold();
+  try {
+    useSpareHead(held);
+    // The tag reads another id once, for the capture's own image collection,
+    // and the anchor's id again at the re-check.
+    writeFileSync(join(held.harness.dir, "during-sweep-browser"), "");
+    const ran = capture(held, owner, { head: SPARE_HEAD, env: HOLD_FAILED });
+    assert.notEqual(ran.result.status, 0);
+    assert.match(ran.out, /code=DEPARTURE_FACTS_SPARE_IMAGE_IDENTITY\b/);
+    assert.ok(
+      readFileSync(join(owner, "bundle/manifest.json"), "utf8").includes(
+        hex64("7"),
+      ),
+    );
+    assert.equal(existsSync(join(owner, "seal.json")), false);
+    assert.doesNotMatch(ran.calls, /tar -xpf/);
+  } finally {
+    finish(held);
+  }
+});
+
 test("CS8 guard and release admit the spare head in capture mode before the seal and with a matching seal, and refuse every forged record", () => {
   const unsealed = anchoredHold();
   try {
@@ -2859,7 +2902,16 @@ test("CS10 the identity file of a capture-mode spare names both heads, the ancho
         ],
         { encoding: "utf8" },
       );
+    // The stubbed legs write no matrix rows, so a passing merge (exit 0) is
+    // out of reach here (B6 in departure-facts-run.test.mjs covers it with
+    // real rows). What this run shows: the seal check passes and the only
+    // refusal is the matrix coverage, never the seal.
     const good = merge(join(report, "spare/receipts"));
+    assert.equal(good.status, 1);
+    assert.match(
+      `${good.stdout}${good.stderr}`,
+      /do not cover the matrix exactly once/,
+    );
     assert.doesNotMatch(`${good.stdout}${good.stderr}`, /RECEIPT_SEAL/);
     const rows = join(report, "spare/receipts/rows-build.json");
     writeFileSync(rows, `${readFileSync(rows, "utf8")} `);
@@ -2985,7 +3037,7 @@ test("CS12 docs/testing.md describes the capture mode and no longer says a faile
     "pre-capture.json",
     "bundle/failed-capture/",
     "read-only archive mounts",
-    "head=spare",
+    "at a spare head that differs from the allocation head the gate prints `head=spare` (at the allocation head it prints `head=same`)",
     "same single spare",
     "A stop that failed and left containers running is not admitted",
     "a seal that does not verify",

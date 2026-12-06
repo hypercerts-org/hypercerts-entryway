@@ -1046,8 +1046,9 @@ the pre-capture anchor (`pre-capture.json`) that the main attempt's stop wrote, 
 project that is stopped, never started again and unmoved since. It redoes the capture
 from the start with read-only archive mounts, parks the failed attempt's partial output
 under `bundle/failed-capture/`, seals the result as completed by the spare, and then
-restores, gates and runs the legs as usual; the gate prints `head=spare` and measures
-the 24-hour bound from the stop. It refuses, with a fixed code and before it is
+restores, gates and runs the legs as usual; at a spare head that differs from the allocation head the gate prints `head=spare`
+(at the allocation head it prints `head=same`) and measures the 24-hour bound from the
+stop. It refuses, with a fixed code and before it is
 consumed, a missing or foreign anchor, an existing seal of any kind (a valid main seal
 means the restore mode), a running, restarted or changed container, a moved project,
 changed build outputs or images, and a stop time that is in the future or over 24 hours

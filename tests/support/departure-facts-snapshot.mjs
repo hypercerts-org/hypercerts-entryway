@@ -652,6 +652,13 @@ function recheckAnchor(manifest) {
   const captured = new Set(manifest.images.map((image) => image.id));
   for (const container of anchor.containers)
     if (!captured.has(container.imageId)) refuse("IMAGE_IDENTITY");
+  // Decision §3.6: every manifest image id equals the anchor's, the local
+  // browser image included.
+  const browser = manifest.images.find(
+    (image) => image.name === "browser-image",
+  );
+  if ((browser?.id ?? "absent") !== anchor.browserImage)
+    refuse("IMAGE_IDENTITY");
 }
 
 // The spare-made seal: the seven keys of a main seal plus four, with
