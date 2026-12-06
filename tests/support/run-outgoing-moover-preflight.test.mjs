@@ -1332,9 +1332,15 @@ test("the control spec's wrong origin is the gate's, and no production origin is
   const origins = [
     ...controlSpecSource.matchAll(/"(https:\/\/[a-z.-]+)"/g),
   ].map((match) => match[1]);
-  const hosts = origins.map((origin) => new URL(origin).host);
-  assert.ok(hosts.includes("cloudflare-dns.com"));
-  assert.ok(hosts.includes("plc.directory"));
+  const hosts = [
+    ...new Set(origins.map((origin) => new URL(origin).host)),
+  ].sort();
+  assert.deepEqual(hosts, [
+    "bsky.social",
+    "cloudflare-dns.com",
+    "plc.directory",
+    "public.api.bsky.app",
+  ]);
   for (const origin of origins)
     assert.ok(!Object.values(expectedRoutes).includes(origin), origin);
 });
