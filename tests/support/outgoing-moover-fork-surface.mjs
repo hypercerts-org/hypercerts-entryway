@@ -686,14 +686,13 @@ export const forkSurface = deepFreeze({
     },
     {
       id: "departure-spaces-admission",
-      risk: "the departure has no admission rule for the sign-in's managed Spaces probe, the wizard's destination probe or migrate()'s pre-create destination probe; it refuses all three before the move (zeroMoveLeg without spacesJudgedByRun), so it stops at sign-in until the departure's Spaces admission is decided",
+      risk: "the departure has no admission rule for the sign-in's managed Spaces probe or the wizard's destination probe; it refuses both before the move (zeroMoveLeg without spacesJudgedByRun), at the sign-in check and the pre-transfer check before transfer.click(), so it stops there until the departure's Spaces admission is decided; migrate()'s own pre-create destination probe is a separate window inside the transfer (see migrate-destination-probe)",
       provenance: [
         forkAt("packages/moover/lib/spaces.ts", "101-111"),
         forkAt("packages/moover/lib/spaces.ts", "260-274"),
         forkAt("packages/moover/lib/migrator.ts", "403-407"),
         pageAt("421"),
         pageAt("566-580"),
-        forkAt("packages/moover/lib/migrator.ts", "570-572"),
       ],
     },
     {
