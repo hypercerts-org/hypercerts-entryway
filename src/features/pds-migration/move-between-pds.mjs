@@ -2017,6 +2017,139 @@ export async function createAccountMigration({
       );
     return await issueProof(principal, { pdsId });
   };
+  /** The one admission for a managed move. `authorize` runs inside the
+   * admission transaction and returns the move's id and the authorization
+   * fields for the journal's first record, or `{ failure }` to commit what it
+   * counted and surface that failure. */
+  const admit = async ({ row, target, sourceHost, authorize }) => {
+    const admission = await db.transact(async () => {
+      const authorization = await authorize();
+      if (authorization.failure) return authorization;
+      const initial = {
+        id: authorization.id,
+        did: row.did,
+        handle: row.handle,
+        sourcePdsId: row.pdsId,
+        sourcePdsUrl: sourceHost.url,
+        sourcePdsDid: sourceHost.did,
+        ...(placement
+          ? {
+              sourcePdsRevision: row.pdsRevision,
+              targetPlcEndpoint: registryPlcEndpoint(
+                target.url,
+                target.stagedIncomingMigration === true,
+              ),
+            }
+          : {}),
+        targetPdsId: target.id,
+        phase: "authorized",
+        ...authorization.fields,
+        authorizedAt: new Date(),
+        originalStatus: row.status,
+      };
+      if (!(await transfers.claim(transferOwner(initial))))
+        throw error(
+          "OperationConflict",
+          "Another transfer already claims this DID",
+          409,
+        );
+      let refused = false;
+      if (placement) {
+        try {
+          await placement.reserve(
+            ownership.currentClaim,
+            "managed-migration",
+            ownership.currentClaim.requestDigest,
+            ["managed-migration:v1"],
+            target.id,
+          );
+        } catch (error_) {
+          if (error_.message !== "PdsLifecycleIneligible") throw error_;
+          refused = true;
+        }
+      }
+      if (refused) {
+        initial.phase = "refused";
+        initial.placementRefused = true;
+      }
+      await db.set("migration:operations", operationKey(row.did), initial);
+      const saved = await journal(initial);
+      if (refused && !(await transfers.release(transferOwner(initial))))
+        throw error("OperationConflict", "Migration claim changed", 409);
+      await ownership.checkpoint(
+        "migration-admitted",
+        { did: row.did, targetPdsId: target.id },
+        !refused,
+      );
+      return { saved, refused };
+    });
+    if (admission.failure) throw admission.failure;
+    if (admission.refused)
+      throw error(
+        "PdsLifecycleIneligible",
+        "The destination cannot accept a new migration",
+        409,
+      );
+    return await resume(admission.saved);
+  };
+  const releaseUnadmitted = async (did) => {
+    const saved = await read(did);
+    if (
+      (!saved || ["complete", "refused"].includes(saved.phase)) &&
+      !(await ownership.pendingExternal(did))
+    ) {
+      // Only an acknowledged unbound key may have been allocated. No
+      // migration journal or external uncertainty exists to retain.
+      await ownership.checkpoint("migration-validation-failed", null, false);
+    }
+  };
+  const managedAccount = async (did) => {
+    const row = await accounts.get(did);
+    if (!row || row.did !== did)
+      throw error(
+        "AuthorityNotManaged",
+        "This entryway has no verified account authority for that DID",
+        403,
+      );
+    return row;
+  };
+  /** What a drain move for this id must do: report a finished move, resume the
+   * saved one, or admit a new one for an account that is active on its source. */
+  const planDrainMove = async ({ did, sourcePdsId, transferId }) => {
+    const prior = await db.get("migration:history", transferId);
+    if (prior && (prior.did !== did || prior.phase === "refused"))
+      throw error("OperationConflict", "The transfer id was already used", 409);
+    if (prior?.phase === "complete") return { complete: prior };
+    const current = await read(did);
+    if (prior) {
+      if (current?.id !== transferId)
+        throw error("OperationConflict", "Saved migration changed", 409);
+      await managedAccount(did);
+      return { resume: current };
+    }
+    if (current && !["complete", "refused"].includes(current.phase))
+      throw error(
+        "OperationPending",
+        "Another migration is pending for this account",
+        409,
+      );
+    const row = await managedAccount(did);
+    if (row.pdsId !== sourcePdsId || row.status !== "active")
+      throw error(
+        "DrainAccountIneligible",
+        "Only an active account on the drained host can be moved",
+        409,
+      );
+    return { admit: row };
+  };
+  const completedDrainResult = async (operation) => ({
+    did: operation.did,
+    handle: operation.handle,
+    pdsId: operation.targetPdsId,
+    pdsUrl: (await placement.resolve(operation.targetPdsId))?.url,
+    status: "complete",
+    reauthenticationRequired: true,
+  });
   return {
     pendingRecovery: (did) => ownership.pendingExternal(did),
     async requestMigration(principal, input) {
@@ -2096,114 +2229,106 @@ export async function createAccountMigration({
             sourcePdsRevision: row.pdsRevision,
             sourcePdsUrl: row.pdsUrl,
           });
-          const admission = await db.transact(async () => {
-            let proof;
-            try {
-              proof = await security.confirmMigrationProof(principal, {
-                pdsId: target.id,
-                token: input.token,
-              });
-            } catch (error_) {
-              if (
-                ["InvalidToken", "ExpiredToken", "RateLimitExceeded"].includes(
-                  error_.error ?? error_.code ?? error_.message,
-                )
-              )
-                return { failure: error_ };
-              throw error_;
-            }
-            if (typeof proof?.operationId !== "string" || !proof.operationId)
-              throw error(
-                "InvalidToken",
-                "Migration proof has no operation binding",
-              );
-            const initial = {
-              id: proof.operationId,
-              did: row.did,
-              handle: row.handle,
-              sourcePdsId: row.pdsId,
-              sourcePdsUrl: sourceHost.url,
-              sourcePdsDid: sourceHost.did,
-              ...(placement
-                ? {
-                    sourcePdsRevision: row.pdsRevision,
-                    targetPlcEndpoint: registryPlcEndpoint(
-                      target.url,
-                      target.stagedIncomingMigration === true,
-                    ),
-                  }
-                : {}),
-              targetPdsId: target.id,
-              phase: "authorized",
-              requestedPlcOp: input.plcOp,
-              authorizedAt: new Date(),
-              originalStatus: row.status,
-            };
-            if (!(await transfers.claim(transferOwner(initial))))
-              throw error(
-                "OperationConflict",
-                "Another transfer already claims this DID",
-                409,
-              );
-            let refused = false;
-            if (placement) {
+          return await admit({
+            row,
+            target,
+            sourceHost,
+            authorize: async () => {
+              let proof;
               try {
-                await placement.reserve(
-                  ownership.currentClaim,
-                  "managed-migration",
-                  ownership.currentClaim.requestDigest,
-                  ["managed-migration:v1"],
-                  target.id,
-                );
+                proof = await security.confirmMigrationProof(principal, {
+                  pdsId: target.id,
+                  token: input.token,
+                });
               } catch (error_) {
-                if (error_.message !== "PdsLifecycleIneligible") throw error_;
-                refused = true;
+                if (
+                  [
+                    "InvalidToken",
+                    "ExpiredToken",
+                    "RateLimitExceeded",
+                  ].includes(error_.error ?? error_.code ?? error_.message)
+                )
+                  return { failure: error_ };
+                throw error_;
               }
-            }
-            if (refused) {
-              initial.phase = "refused";
-              initial.placementRefused = true;
-            }
-            await db.set(
-              "migration:operations",
-              operationKey(row.did),
-              initial,
-            );
-            const saved = await journal(initial);
-            if (refused && !(await transfers.release(transferOwner(initial))))
-              throw error("OperationConflict", "Migration claim changed", 409);
-            await ownership.checkpoint(
-              "migration-admitted",
-              { did: row.did, targetPdsId: target.id },
-              !refused,
-            );
-            return { saved, refused };
+              if (typeof proof?.operationId !== "string" || !proof.operationId)
+                throw error(
+                  "InvalidToken",
+                  "Migration proof has no operation binding",
+                );
+              return {
+                id: proof.operationId,
+                fields: { requestedPlcOp: input.plcOp },
+              };
+            },
           });
-          if (admission.failure) throw admission.failure;
-          if (admission.refused)
-            throw error(
-              "PdsLifecycleIneligible",
-              "The destination cannot accept a new migration",
-              409,
-            );
-          return await resume(admission.saved);
         } catch (error_) {
-          const saved = await read(input.did);
-          if (
-            (!saved || ["complete", "refused"].includes(saved.phase)) &&
-            !(await ownership.pendingExternal(input.did))
-          ) {
-            // Only an acknowledged unbound key may have been allocated. No
-            // migration journal or external uncertainty exists to retain.
-            await ownership.checkpoint(
-              "migration-validation-failed",
-              null,
-              false,
-            );
-          }
+          await releaseUnadmitted(input.did);
           throw error_;
         }
       });
+    },
+    /** Starts or resumes a managed move on a host drain's authority instead of
+     * the owner's. Composition passes this only to the drain worker; it is not
+     * a route. The account rule is checked before admission and again inside
+     * the serialized operation. */
+    async moveForDrain(input) {
+      const { did, sourcePdsId, targetPdsId, transferId, drainId } =
+        input ?? {};
+      for (const value of [did, sourcePdsId, targetPdsId, transferId, drainId])
+        if (typeof value !== "string" || !value)
+          throw error(
+            "InvalidRequest",
+            "A drain move needs did, sourcePdsId, targetPdsId, transferId and drainId",
+          );
+      if (sourcePdsId === targetPdsId)
+        throw error("InvalidPds", "Choose another configured PDS");
+      const early = await planDrainMove({ did, sourcePdsId, transferId });
+      if (early.complete) return await completedDrainResult(early.complete);
+      return serial(did, targetPdsId, async () => {
+        try {
+          const plan = await planDrainMove({ did, sourcePdsId, transferId });
+          if (plan.complete) return await completedDrainResult(plan.complete);
+          const savedReservation = await placement.read(ownership.currentClaim);
+          const target = await chooseTarget(
+            targetPdsId,
+            savedReservation?.revision,
+          );
+          if (plan.resume) {
+            if (plan.resume.targetPdsId !== target.id)
+              throw error(
+                "OperationPending",
+                "Retry the original migration target",
+                409,
+              );
+            return await resume(plan.resume);
+          }
+          const sourceHost = await chooseSource({
+            sourcePdsId: plan.admit.pdsId,
+            sourcePdsRevision: plan.admit.pdsRevision,
+            sourcePdsUrl: plan.admit.pdsUrl,
+          });
+          return await admit({
+            row: plan.admit,
+            target,
+            sourceHost,
+            authorize: async () => ({
+              id: transferId,
+              fields: { authorization: { kind: "host-drain", drainId } },
+            }),
+          });
+        } catch (error_) {
+          await releaseUnadmitted(did);
+          throw error_;
+        }
+      });
+    },
+    async transferStatus(transferId) {
+      const operation = await db.get("migration:history", transferId);
+      if (!operation) return null;
+      const { id, did, phase, sourcePdsId, targetPdsId, lastError, updatedAt } =
+        operation;
+      return { id, did, phase, sourcePdsId, targetPdsId, lastError, updatedAt };
     },
     async status(principal, { did = principal?.did } = {}) {
       await requireOwner(principal, did);
