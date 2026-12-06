@@ -2497,7 +2497,7 @@ test("unconnected host proof refuses an account whose host mapping is not decode
       ),
     unmapped,
   );
-  // Only the host's own administrative and sign-in codes are decoded mail.
+  // Queued mail never blocks, whatever its purpose and kind.
   const mail = (purpose, kind) => () =>
     db.insert("mail_outbox", {
       id: `mail-${purpose}-${kind}`,
@@ -2510,12 +2510,12 @@ test("unconnected host proof refuses an account whose host mapping is not decode
       attempt_count: 0,
       next_attempt_at: 1,
     });
-  await refuses(mail("sign-in", "admin"), unmapped);
-  await refuses(mail("pds-health", "otp"), unmapped);
-  await refuses(mail("recovery", "otp"), unmapped);
   await db.transact(async () => {
     await mail("sign-in", "otp")();
     await mail("pds-health", "admin")();
+    await mail("sign-in", "admin")();
+    await mail("pds-health", "otp")();
+    await mail("recovery", "otp")();
     await assertNoPdsHostReferences(db, "candidate");
   });
 });
