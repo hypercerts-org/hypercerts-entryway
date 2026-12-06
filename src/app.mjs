@@ -156,23 +156,45 @@ export async function createApp({
     legacy,
     security,
   });
-  // The drain worker is the only caller of the operator-authorized move.
+  // One drain store and one definition of each gate question serve the worker
+  // and the operator's status read. The worker is the only caller of the
+  // operator-authorized move.
+  const drains = createPdsDrainStore(db, registryRuntime.pdsLifecycle);
+  const sourceReadable = (id) => registryRuntime.pdsLifecycle.readable(id);
+  async function destinationEligible(hostId) {
+    try {
+      return (await registryRuntime.pdsLifecycle.candidates(hostId)).some(
+        (host) => host.hostId === hostId,
+      );
+    } catch (error) {
+      if (error.message === "PdsLifecycleIneligible") return false;
+      throw error;
+    }
+  }
+  // The operator's view of a host's drain: its latest run, and for an active
+  // run whether moves can start right now. The gate is asked when the status
+  // is read; nothing about it is stored. The run and the gate are read in one
+  // transaction, so the authority lock is taken once.
+  function drainStatus(hostId) {
+    return db.transact(async () => {
+      const run = await drains.read(hostId);
+      if (run?.state !== "active") return { drain: run, gate: null };
+      return {
+        drain: run,
+        gate: {
+          sourceReadable: await sourceReadable(hostId),
+          destinationEligible: await destinationEligible(run.targetHostId),
+        },
+      };
+    });
+  }
   const drainHosts = createHostDrainer({
     hosts: () => registryRuntime.registry.listHosts(),
-    drains: createPdsDrainStore(db, registryRuntime.pdsLifecycle),
+    drains,
     move: (input) => migration.moveForDrain(input),
     transferStatus: (id) => migration.transferStatus(id),
-    sourceReadable: (id) => registryRuntime.pdsLifecycle.readable(id),
-    async destinationEligible(hostId) {
-      try {
-        return (await registryRuntime.pdsLifecycle.candidates(hostId)).some(
-          (host) => host.hostId === hostId,
-        );
-      } catch (error) {
-        if (error.message === "PdsLifecycleIneligible") return false;
-        throw error;
-      }
-    },
+    sourceReadable,
+    destinationEligible,
   });
   app.get("/_ready", async (req, res, next) => {
     try {
@@ -275,6 +297,10 @@ export async function createApp({
     health: registryRuntime.health,
     incidents: registryRuntime.incidents,
     retirement: registryRuntime.retirement,
+    drain: {
+      start: (hostId, request) => drains.start(hostId, request),
+      status: drainStatus,
+    },
     phase: registryRuntime.phase,
     keyStatus: () => pdsRegistryKeyStatus(db, registryKeyring),
     checks: registryRuntime.checks,
