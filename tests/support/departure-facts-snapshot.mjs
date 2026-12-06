@@ -401,6 +401,122 @@ function stopProject() {
   // project keeps its subnet and the registry its trust (plan 013a §4.3).
   if (ids.length > 0) docker("stop", ...ids);
   console.log(`departure-facts stopped containers=${ids.length}`);
+  const anchor = writePreCapture();
+  if (anchor) console.log(`departure-facts pre-capture=${anchor}`);
+}
+
+// --- the pre-capture anchor (decision 2026-12-06-b0-capture-spare §3.2) -----
+
+const preCapturePath = join(
+  dirname(env("DEPARTURE_FACTS_OWNER_MANIFEST")),
+  "pre-capture.json",
+);
+const ownerFile = (name) =>
+  join(dirname(env("DEPARTURE_FACTS_OWNER_MANIFEST")), name);
+
+function rawContainer(id) {
+  const [containerId, imageId, startedAt, finishedAt] = docker(
+    "inspect",
+    "--format",
+    "{{.Id}}|{{.Image}}|{{.State.StartedAt}}|{{.State.FinishedAt}}",
+    id,
+  )
+    .trim()
+    .split("|");
+  return { id: containerId, imageId, startedAt, finishedAt };
+}
+function rawImageId(reference) {
+  try {
+    const id = JSON.parse(
+      docker("image", "inspect", "--format", "{{json .Id}}", reference),
+    );
+    return SHA256_ID.test(id) ? id : "absent";
+  } catch {
+    return "absent";
+  }
+}
+const digestOrAbsentAt = (path) =>
+  existsSync(path) ? fileDigest(path) : "absent";
+
+// Raw facts of the stopped project, with none of the capture verb's
+// classification or validation. Digests, ids and times only.
+function rawProjectFacts() {
+  return {
+    containers: lines(
+      docker("ps", "--all", "--quiet", "--filter", projectFilter),
+    )
+      .map(rawContainer)
+      .sort((a, b) => a.id.localeCompare(b.id)),
+    networks: lines(
+      docker("network", "ls", "--quiet", "--filter", projectFilter),
+    )
+      .map((id) => ({
+        id,
+        subnet: (
+          docker(
+            "network",
+            "inspect",
+            "--format",
+            "{{.Id}}|{{range .IPAM.Config}}{{.Subnet}} {{end}}",
+            id,
+          )
+            .trim()
+            .split("|")[1] ?? ""
+        ).trim(),
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+    volumes: lines(
+      docker("volume", "ls", "--quiet", "--filter", projectFilter),
+    ).sort(),
+    helperImage: rawImageId(helperImage()),
+    browserImage: rawImageId(`${project}-browser:local`),
+  };
+}
+function buildOutputDigests() {
+  return {
+    sidecar: digestOrAbsentAt(files.sidecar),
+    facts: digestOrAbsentAt(files.facts),
+    buildSummary: digestOrAbsentAt(files.summary),
+    rowsBuild: digestOrAbsentAt(
+      join(env("ACCEPTANCE_REPORT_DIR"), "receipts", "rows-build.json"),
+    ),
+  };
+}
+
+// Written once, after every container stopped, before the capture verb. It is
+// insurance for the spare and must never add a way to lose the round: any
+// failure is `absent`. Returns null when an anchor, seal or spare record
+// already exists (nothing is written, nothing is inspected).
+function writePreCapture() {
+  if (
+    ["pre-capture.json", "seal.json", "spare.json"].some((name) =>
+      existsSync(ownerFile(name)),
+    )
+  )
+    return null;
+  try {
+    if (runningIds().length > 0) return "absent";
+    const allocationHead = readJson(
+      env("DEPARTURE_FACTS_OWNER_MANIFEST"),
+      "ANCHOR",
+    ).worktreeHead;
+    const anchor = {
+      allocationHead,
+      stoppedAt: new Date().toISOString(),
+      ...rawProjectFacts(),
+      hostState: treeDigest(statePath),
+      hostCompose: fileDigest(composePath),
+      ...buildOutputDigests(),
+    };
+    writeFileSync(preCapturePath, JSON.stringify(anchor, null, 2), {
+      mode: 0o600,
+      flag: "wx",
+    });
+    chmodSync(preCapturePath, 0o600);
+    return "written";
+  } catch {
+    return "absent";
+  }
 }
 
 // The seal (decision 2026-12-06-b0-spare-head-rule §3.4): digests of the files
@@ -493,11 +609,88 @@ function capture() {
   );
 }
 
+// Capture mode (decision 2026-12-06-b0-capture-spare §3.3 items 1, 5, 6, 8):
+// the stopped project equals the pre-capture anchor. Read-only.
+function admitCaptureSpare(refuse) {
+  let anchor;
+  try {
+    anchor = readJson(preCapturePath, "ANCHOR");
+  } catch {
+    return refuse("NO_ANCHOR");
+  }
+  const noneOf = (list) => list().length === 0;
+  if (
+    noneOf(allIds) ||
+    noneOf(() =>
+      lines(docker("volume", "ls", "--quiet", "--filter", projectFilter)),
+    ) ||
+    noneOf(() =>
+      lines(docker("network", "ls", "--quiet", "--filter", projectFilter)),
+    )
+  )
+    refuse("NOT_HELD");
+  if (runningIds().length > 0) refuse("PROJECT_RUNNING");
+  let now;
+  try {
+    now = rawProjectFacts();
+  } catch {
+    return refuse("PROJECT_TOUCHED");
+  }
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const key = (container) => [
+    container.id,
+    container.imageId,
+    container.startedAt,
+    container.finishedAt,
+  ];
+  if (!same(now.containers.map(key), anchor.containers.map(key)))
+    refuse("PROJECT_TOUCHED");
+  if (
+    !same(now.networks, anchor.networks) ||
+    !same(now.volumes, anchor.volumes)
+  )
+    refuse("PROJECT_MOVED");
+  try {
+    if (
+      !existsSync(statePath) ||
+      treeDigest(statePath) !== anchor.hostState ||
+      !existsSync(composePath) ||
+      fileDigest(composePath) !== anchor.hostCompose
+    )
+      refuse("PROJECT_MOVED");
+  } catch (error) {
+    if (error instanceof FactsError && error.code.startsWith("SPARE_"))
+      throw error;
+    refuse("PROJECT_MOVED");
+  }
+  if (
+    now.helperImage !== anchor.helperImage ||
+    now.browserImage !== anchor.browserImage
+  )
+    refuse("IMAGE_IDENTITY");
+  try {
+    const referenceId = recordedPdsImageId();
+    for (const container of now.containers)
+      if (
+        PDS_SERVICES.includes(containerFacts(container.id).service) &&
+        container.imageId !== referenceId
+      )
+        refuse("IMAGE_IDENTITY");
+  } catch (error) {
+    if (error instanceof FactsError && error.code.startsWith("SPARE_"))
+      throw error;
+    refuse("IMAGE_IDENTITY");
+  }
+  console.log("departure-facts spare-admission mode=capture docker=checked");
+}
+
 // Read-only admission checks of the harness-only spare that need Docker or the
 // bundle's contents (decision 2026-12-06-b0-spare-head-rule §4). Nothing here
 // changes state; each refusal is one fixed code, run before spare.json exists.
 function admitSpare() {
   const refuse = (reason) => fail(`SPARE_${reason}`);
+  if (process.env.DEPARTURE_FACTS_SPARE_MODE === "capture")
+    return admitCaptureSpare(refuse);
   const attempt = (reason, check) => {
     try {
       return check();

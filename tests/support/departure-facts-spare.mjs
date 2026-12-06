@@ -103,9 +103,109 @@ function admitHead() {
   }
 }
 
+// --- capture mode (decision 2026-12-06-b0-capture-spare §3.3-3.4) ------------
+
+const MAX_ANCHOR_AGE_MS = 24 * 60 * 60 * 1000;
+const ANCHOR_KEYS = [
+  "allocationHead",
+  "browserImage",
+  "buildSummary",
+  "containers",
+  "facts",
+  "helperImage",
+  "hostCompose",
+  "hostState",
+  "networks",
+  "rowsBuild",
+  "sidecar",
+  "stoppedAt",
+  "volumes",
+];
+const anchorPath = join(owner, "pre-capture.json");
+
+// The anchor must be a private regular file of exactly the declared keys,
+// written for this allocation head. Anything else is NO_ANCHOR.
+function readAnchor() {
+  let anchor;
+  try {
+    const info = lstatSync(anchorPath);
+    if (!info.isFile() || (info.mode & 0o777) !== 0o600)
+      return refuse("SPARE_NO_ANCHOR");
+    anchor = JSON.parse(readFileSync(anchorPath, "utf8"));
+  } catch {
+    return refuse("SPARE_NO_ANCHOR");
+  }
+  if (
+    anchor === null ||
+    typeof anchor !== "object" ||
+    Object.keys(anchor).sort().join() !== ANCHOR_KEYS.join() ||
+    anchor.allocationHead !==
+      readJson(ownerManifest, "SPARE_NOT_HELD").worktreeHead ||
+    typeof anchor.stoppedAt !== "string" ||
+    !Array.isArray(anchor.containers)
+  )
+    return refuse("SPARE_NO_ANCHOR");
+  return anchor;
+}
+
+// Files only: the checks that need Docker are `admit-spare` in the snapshot
+// script. Runs first, so every refusal here precedes any Docker call.
+function admitCaptureFiles() {
+  if (!present(ownerManifest) || !present(bundle)) refuse("SPARE_NOT_HELD");
+  if (present(join(owner, "seal.json"))) refuse("SPARE_CAPTURE_COMPLETE");
+  readAnchor();
+  if (
+    present(join(owner, "restore-up.log")) ||
+    present(join(bundle, "gate.json")) ||
+    present(join(bundle, "observed.json"))
+  )
+    refuse("SPARE_PROJECT_TOUCHED");
+  console.log("departure-facts spare-admission mode=capture files=checked");
+}
+
+// After the Docker checks: build outputs, the clock, the head rule, the token.
+function admitCaptureLate() {
+  const anchor = readAnchor();
+  const rows = join(
+    requireEnv("ACCEPTANCE_REPORT_DIR"),
+    "receipts",
+    "rows-build.json",
+  );
+  const now = (path) => (present(path) ? sha256(path) : "absent");
+  const actual = {
+    sidecar: now(join(bundle, "sidecar.json")),
+    facts: now(join(bundle, "facts.json")),
+    buildSummary: now(join(bundle, "build-summary.json")),
+    rowsBuild: now(rows),
+  };
+  for (const key of Object.keys(actual)) {
+    const required = key !== "buildSummary";
+    if (actual[key] !== anchor[key] || (required && anchor[key] === "absent"))
+      refuse("SPARE_BUILD_OUTPUT");
+  }
+  const stoppedAt = Date.parse(anchor.stoppedAt);
+  const age = Date.now() - stoppedAt;
+  if (!Number.isFinite(stoppedAt) || age < 0 || age > MAX_ANCHOR_AGE_MS)
+    refuse("SPARE_CLOCK");
+  admitHead();
+  if (!isRootCauseToken(process.env.DEPARTURE_FACTS_SPARE_ROOT_CAUSE))
+    refuse("SPARE_ROOT_CAUSE");
+  console.log("departure-facts spare-admission mode=capture late=checked");
+}
+
+// Explicit and never inferred: unset is restore, anything else but the two
+// names (including an empty value) is MODE.
+function spareMode() {
+  const value = process.env.DEPARTURE_FACTS_SPARE_MODE;
+  if (value === undefined || value === "restore") return "restore";
+  if (value === "capture") return "capture";
+  return refuse("SPARE_MODE");
+}
+
 function admit() {
   // Already used comes first: it must hold before anything else is looked at.
   if (present(join(owner, "spare.json"))) refuse("SPARE_ALREADY_USED");
+  if (spareMode() === "capture") return admitCaptureFiles();
   if (!present(ownerManifest) || !present(bundle)) refuse("SPARE_NOT_HELD");
   const seal = join(owner, "seal.json");
   const manifestPath = join(bundle, "manifest.json");
@@ -197,6 +297,7 @@ function record() {
 try {
   const verb = process.argv[2];
   if (verb === "admit") admit();
+  else if (verb === "admit-capture-late") admitCaptureLate();
   else if (verb === "record") record();
   else refuse("USAGE");
 } catch (error) {

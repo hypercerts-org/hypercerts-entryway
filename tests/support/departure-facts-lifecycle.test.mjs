@@ -12,6 +12,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -19,7 +20,7 @@ import {
 } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { hermeticDockerEnv } from "./helpers/hermetic-docker-env.mjs";
@@ -140,12 +141,29 @@ case "$*" in
  *'ps --all --quiet --filter label=${TOKEN_LABEL}='*)
    [[ -f "$MOCK_DIR/helper-left" ]] && echo helper-left-container; exit 0;;
  *' rm --force helper-left-container'*) rm -f "$MOCK_DIR/helper-left"; exit 0;;
- *'ps --all --quiet'*) [[ -f "$MOCK_DIR/down" ]] || echo "$projects" | tr ' ' '\\n'; exit 0;;
+ *'ps --all --quiet'*)
+   [[ -f "$MOCK_DIR/down" ]] && exit 0
+   for c in $projects; do [[ ! -f "$MOCK_DIR/missing-container" || "$c" != "$(cat "$MOCK_DIR/missing-container")" ]] && echo "$c"; done
+   [[ ! -f "$MOCK_DIR/extra-container" ]] || echo cid-extra
+   exit 0;;
  *'ps --quiet'*) [[ ! -f "$MOCK_DIR/running" ]] || echo "$projects" | tr ' ' '\\n'; exit 0;;
  *'com.docker.compose.service'*)
    case "\${@: -1}" in
 ${serviceCase}
    esac; exit 0;;
+ *'{{.State.StartedAt}}'*)
+   cid="\${@: -1}"; iid=sha256:${hex64("a")}
+   case "$cid" in
+${Object.entries(services)
+  .map(([name, [, id]]) => `     cid-${name}) iid=sha256:${id};;`)
+  .join("\n")}
+   esac
+   started=2026-12-06T10:00:00Z; finished=2026-12-06T10:30:00Z
+   [[ ! -f "$MOCK_DIR/started-$cid" ]] || read -r started < "$MOCK_DIR/started-$cid"
+   [[ ! -f "$MOCK_DIR/finished-$cid" ]] || read -r finished < "$MOCK_DIR/finished-$cid"
+   echo "$cid|$iid|$started|$finished"; exit 0;;
+ *'network inspect'*'{{.Id}}|'*)
+   if [[ -f "$MOCK_DIR/anchor-net" ]]; then cat "$MOCK_DIR/anchor-net"; else echo 'network-id-1|10.8.1.0/24 '; fi; exit 0;;
  *'network ls --quiet'*) echo network-id-1; exit 0;;
  *'network inspect'*)
    count=0; [[ ! -f "$MOCK_DIR/net-count" ]] || read -r count < "$MOCK_DIR/net-count"; count=$((count + 1)); echo "$count" > "$MOCK_DIR/net-count"
@@ -192,7 +210,8 @@ ${serviceCase}
    echo "files=7 tree=$tree"; exit 0;;
  *'image inspect'*'{{json .Id}}'*)
    case "\${@: -1}" in
-     ${pdsRelease.image}) echo '"sha256:${hex64("1")}"';;
+     ${pdsRelease.image}) if [[ -f "$MOCK_DIR/pds-record-drift" ]]; then echo '"sha256:${hex64("e")}"'; else echo '"sha256:${hex64("1")}"'; fi;;
+     "$SANDBOX_PROJECT:local") if [[ -f "$MOCK_DIR/helper-drift" ]]; then echo '"sha256:${hex64("c")}"'; else echo '"sha256:${hex64("d")}"'; fi;;
      *-browser:local) if [[ "$MODE" == browser-drift && "$restored" == 1 ]]; then echo '"sha256:${hex64("7")}"'; else echo '"sha256:${hex64("6")}"'; fi;;
      *) exit 1;;
    esac; exit 0;;
@@ -1823,6 +1842,517 @@ test("B10 the spare of a failed-departure bundle runs leg X only and exits non-z
     assert.ok(existsSync(join(held.harness.marks, "started-X")));
     assert.equal(existsSync(join(held.harness.marks, "started-A")), false);
     assert.equal(existsSync(join(held.harness.marks, "started-B")), false);
+  } finally {
+    finish(held);
+  }
+});
+
+// --- the capture-completing spare, part 1 (decision 2026-12-06-b0-capture-spare) ---
+
+const ANCHOR_KEYS = [
+  "allocationHead",
+  "browserImage",
+  "buildSummary",
+  "containers",
+  "facts",
+  "helperImage",
+  "hostCompose",
+  "hostState",
+  "networks",
+  "rowsBuild",
+  "sidecar",
+  "stoppedAt",
+  "volumes",
+];
+const holdEnv = { DEPARTURE_FACTS_HOLD_BUNDLE: "1" };
+const anchorOf = (owner) => join(owner, "pre-capture.json");
+const readAnchor = (owner) => JSON.parse(readFileSync(anchorOf(owner), "utf8"));
+
+// Runs the snapshot script's own `stop` verb against a held run.
+function directStop(held, owner) {
+  const project = `hypercerts-entryway-${createHash("sha256")
+    .update(`${basename(owner)}\n`)
+    .digest("hex")
+    .slice(0, 32)}`;
+  const marker = join(owner, "owner.json");
+  const result = spawnSync(
+    process.execPath,
+    [join(root, "tests/support/departure-facts-snapshot.mjs"), "stop"],
+    {
+      encoding: "utf8",
+      timeout: 60000,
+      env: {
+        ...held.harness.env,
+        SANDBOX_CHECKOUT: join(owner, "atmosphereinabox"),
+        SANDBOX_PROJECT: project,
+        ACCEPTANCE_REPORT_DIR: held.state.reports[0],
+        DEPARTURE_FACTS_OWNER_MANIFEST: marker,
+        DEPARTURE_FACTS_ALLOCATION_TOKEN: JSON.parse(
+          readFileSync(marker, "utf8"),
+        ).token,
+        DOCKER_CONTEXT: "rootless",
+        ENTRYWAY_DOCKER_BIN: join(held.harness.dir, "bin/docker"),
+        ENTRYWAY_GIT_BIN: join(held.harness.dir, "bin/git"),
+      },
+    },
+  );
+  return { result, out: `${result.stdout}${result.stderr}` };
+}
+
+test("CA1 the main attempt writes a private pre-capture anchor of raw facts after the stop and prints pre-capture=written", () => {
+  const held = run("success", {
+    env: { DEPARTURE_FACTS_STUB_LEG_FAIL: "A", ...holdEnv },
+  });
+  try {
+    const [owner] = held.state.owners;
+    assert.match(held.state.out, /pre-capture=written/);
+    assert.equal(statSync(anchorOf(owner)).mode & 0o777, 0o600);
+    const text = readFileSync(anchorOf(owner), "utf8");
+    const anchor = JSON.parse(text);
+    assert.deepEqual(Object.keys(anchor).sort(), ANCHOR_KEYS);
+    assert.equal(anchor.allocationHead, HEAD);
+    assert.ok(Number.isFinite(Date.parse(anchor.stoppedAt)));
+    assert.equal(anchor.containers.length, 7);
+    for (const container of anchor.containers)
+      assert.deepEqual(Object.keys(container).sort(), [
+        "finishedAt",
+        "id",
+        "imageId",
+        "startedAt",
+      ]);
+    assert.deepEqual(anchor.networks, [
+      { id: "network-id-1", subnet: "10.8.1.0/24" },
+    ]);
+    assert.equal(anchor.volumes.length, 4);
+    assert.equal(anchor.helperImage, `sha256:${hex64("d")}`);
+    assert.equal(anchor.browserImage, `sha256:${hex64("6")}`);
+    const seal = JSON.parse(readFileSync(join(owner, "seal.json"), "utf8"));
+    const manifest = JSON.parse(
+      readFileSync(join(owner, "bundle/manifest.json"), "utf8"),
+    );
+    const digestOfVolume = (name) =>
+      manifest.volumes.find((volume) => volume.name === name).digest;
+    assert.equal(anchor.hostState, digestOfVolume("host-state"));
+    assert.equal(anchor.hostCompose, digestOfVolume("host-compose-yaml"));
+    assert.equal(anchor.sidecar, seal.sidecar);
+    assert.equal(anchor.facts, seal.facts);
+    assert.equal(anchor.buildSummary, seal.buildSummary);
+    assert.equal(anchor.rowsBuild, seal.rowsBuild);
+    assert.equal(text.includes(SECRET), false);
+    assert.equal(held.state.leaked, false);
+    // The anchor is written after the stop and before the capture's archives.
+    const stop = held.state.calls.search(/^--context \S+ stop /m);
+    const inspect = held.state.calls.indexOf("{{.State.StartedAt}}");
+    const firstArchive = held.state.calls.indexOf(" run --rm --pull never ");
+    assert.ok(stop > 0 && inspect > stop && firstArchive > inspect);
+    assert.equal(release(held, owner).status, 0);
+  } finally {
+    finish(held);
+  }
+});
+
+test("CA2 the anchor is present when the capture verb then fails at its own early checks", () => {
+  const cases = [
+    ["foreign-volume", {}, "VOLUME_LABEL"],
+    ["success", { DEPARTURE_FACTS_STUB_SIDECAR_RAW: SECRET }, "SIDECAR"],
+    ["success", { DEPARTURE_FACTS_STUB_SIDECAR_MODE: "644" }, "SIDECAR"],
+    ["helper-left", {}, "HELPER_LEFT"],
+  ];
+  for (const [mode, env, code] of cases) {
+    const held = run(mode, { env: { ...env, ...holdEnv } });
+    try {
+      const [owner] = held.state.owners;
+      assert.match(held.state.out, new RegExp(`code=DEPARTURE_FACTS_${code}`));
+      assert.match(held.state.out, /pre-capture=written/, mode + code);
+      assert.equal(existsSync(join(owner, "seal.json")), false);
+      assert.deepEqual(Object.keys(readAnchor(owner)).sort(), ANCHOR_KEYS);
+      assert.equal(readAnchor(owner).allocationHead, HEAD);
+      assert.equal(held.state.leaked, false);
+      assert.equal(release(held, owner).status, 0);
+    } finally {
+      finish(held);
+    }
+  }
+});
+
+test("CA3 an existing anchor, seal or spare record keeps the stop from writing one, and the re-restore spare leaves the anchor byte-identical", () => {
+  const { held, owner } = heldBundle();
+  try {
+    const before = readFileSync(anchorOf(owner));
+    // seal.json alone (anchor removed): nothing is written and nothing is printed.
+    rmSync(anchorOf(owner));
+    const sealed = directStop(held, owner);
+    assert.equal(sealed.result.status, 0, sealed.out);
+    assert.doesNotMatch(sealed.out, /pre-capture=/);
+    assert.equal(existsSync(anchorOf(owner)), false);
+    // An existing anchor is never rewritten.
+    writeFileSync(anchorOf(owner), before, { mode: 0o600 });
+    rmSync(join(owner, "seal.json"));
+    const again = directStop(held, owner);
+    assert.equal(again.result.status, 0, again.out);
+    assert.doesNotMatch(again.out, /pre-capture=/);
+    assert.deepEqual(readFileSync(anchorOf(owner)), before);
+    // spare.json alone: nothing is written.
+    rmSync(anchorOf(owner));
+    writeFileSync(join(owner, "spare.json"), "{}", { mode: 0o600 });
+    const spared = directStop(held, owner);
+    assert.doesNotMatch(spared.out, /pre-capture=/);
+    assert.equal(existsSync(anchorOf(owner)), false);
+  } finally {
+    finish(held);
+  }
+  // The real re-restore spare: its stop leaves the anchor byte-identical.
+  const second = heldBundle();
+  try {
+    const before = readFileSync(anchorOf(second.owner));
+    writeFileSync(
+      join(second.held.harness.dir, "spare-head"),
+      `${SPARE_HEAD}\n`,
+    );
+    writeFileSync(
+      join(second.held.harness.dir, "spare-diff"),
+      "tests/support/departure-facts-legs.mjs\0",
+    );
+    const ran = spare(second.held, second.owner, {
+      head: SPARE_HEAD,
+      env: { DEPARTURE_FACTS_STUB_LEG_FAIL: "A", ...holdEnv },
+    });
+    assert.match(ran.out, /spare phase=stop status=finished/);
+    assert.doesNotMatch(ran.out, /pre-capture=/);
+    assert.deepEqual(readFileSync(anchorOf(second.owner)), before);
+  } finally {
+    finish(second.held);
+  }
+});
+
+test("CA4 an anchor that cannot be written is reported absent with exit 0, and the capture still proceeds; a stop that leaves a container running leaves no anchor", () => {
+  const held = run("running-at-capture", { env: holdEnv });
+  try {
+    const [owner] = held.state.owners;
+    assert.match(held.state.out, /pre-capture=absent/);
+    assert.equal(existsSync(anchorOf(owner)), false);
+    assert.match(held.state.out, /code=DEPARTURE_FACTS_CONTAINERS_RUNNING/);
+    assert.equal(release(held, owner).status, 0);
+  } finally {
+    finish(held);
+  }
+  const { held: unwritable, owner } = heldBundle();
+  try {
+    rmSync(anchorOf(owner));
+    rmSync(join(owner, "seal.json"));
+    chmodSync(owner, 0o500);
+    const stopped = directStop(unwritable, owner);
+    chmodSync(owner, 0o700);
+    assert.equal(stopped.result.status, 0, stopped.out);
+    assert.match(stopped.out, /pre-capture=absent/);
+    assert.equal(existsSync(anchorOf(owner)), false);
+  } finally {
+    chmodSync(owner, 0o700);
+    finish(unwritable);
+  }
+  // A stop whose docker stop fails leaves no anchor.
+  const failing = heldBundle();
+  try {
+    rmSync(anchorOf(failing.owner));
+    rmSync(join(failing.owner, "seal.json"));
+    const bin = join(failing.held.harness.dir, "bin");
+    renameSync(join(bin, "docker"), join(bin, "docker.real"));
+    writeFileSync(
+      join(bin, "docker"),
+      `#!/bin/bash\nif [[ "$*" == *' stop '* ]]; then exit 1; fi\nexec ${join(bin, "docker.real")} "$@"\n`,
+      { mode: 0o755 },
+    );
+    const stopped = directStop(failing.held, failing.owner);
+    assert.notEqual(stopped.result.status, 0);
+    assert.doesNotMatch(stopped.out, /pre-capture=/);
+    assert.equal(existsSync(anchorOf(failing.owner)), false);
+  } finally {
+    finish(failing.held);
+  }
+});
+
+// A held run as the main attempt leaves it when its capture failed after the
+// stop: the anchor, no seal, none of the post-capture outputs, containers stopped.
+function anchoredHold(options) {
+  const { held, owner } = heldBundle("success", options);
+  const bundle = join(owner, "bundle");
+  const seal = readFileSync(join(owner, "seal.json"));
+  for (const path of [
+    join(owner, "seal.json"),
+    join(owner, "restore-up.log"),
+    join(bundle, "gate.json"),
+    join(bundle, "observed.json"),
+    join(held.harness.dir, "running"),
+  ])
+    rmSync(path, { force: true });
+  return { held, owner, bundle, seal };
+}
+const capture = (held, owner, options = {}) =>
+  spare(held, owner, {
+    ...options,
+    env: { DEPARTURE_FACTS_SPARE_MODE: "capture", ...options.env },
+  });
+
+test("CS1 the mode is explicit: an unknown value is MODE, restore is the default path, capture runs the capture admission", () => {
+  const { held, owner } = anchoredHold();
+  try {
+    for (const value of ["Capture", "", "auto", "restore "])
+      refusedCleanly(
+        spare(held, owner, { env: { DEPARTURE_FACTS_SPARE_MODE: value } }),
+        owner,
+        "SPARE_MODE",
+      );
+    // No seal: restore mode, explicit or not, is CAPTURE_INCOMPLETE.
+    refusedCleanly(spare(held, owner), owner, "SPARE_CAPTURE_INCOMPLETE");
+    refusedCleanly(
+      spare(held, owner, { env: { DEPARTURE_FACTS_SPARE_MODE: "restore" } }),
+      owner,
+      "SPARE_CAPTURE_INCOMPLETE",
+    );
+    // A mode value never makes a fully admissible capture-mode run restore.
+    const admitted = capture(held, owner);
+    assert.match(admitted.out, /spare-admission mode=capture/);
+    assert.equal(existsSync(join(owner, "spare.json")), false);
+    assert.doesNotMatch(admitted.calls, STATE_CHANGING);
+  } finally {
+    finish(held);
+  }
+});
+
+test("CS2 every capture-mode inadmissible case is refused with its fixed code, before spare.json and with no state-changing Docker call", () => {
+  const { held, owner, bundle, seal } = anchoredHold();
+  const dir = held.harness.dir;
+  const touch = (name, content = "") => writeFileSync(join(dir, name), content);
+  const untouch = (name) => rmSync(join(dir, name), { force: true });
+  const tamper = (path) => {
+    const original = readFileSync(path);
+    writeFileSync(path, Buffer.concat([original, Buffer.from("x")]));
+    return () => writeFileSync(path, original);
+  };
+  const editAnchor = (change) => {
+    const original = readFileSync(anchorOf(owner));
+    const value = JSON.parse(original);
+    change(value);
+    writeFileSync(anchorOf(owner), JSON.stringify(value));
+    return () => writeFileSync(anchorOf(owner), original);
+  };
+  const withFile =
+    (name, content = "") =>
+    () => {
+      touch(name, content);
+      return () => untouch(name);
+    };
+  const cid = "cid-plc";
+  const cases = [
+    ["SPARE_NOT_HELD", {}, withFile("down")],
+    [
+      "SPARE_NOT_HELD",
+      {},
+      () => {
+        const original = readFileSync(join(owner, "owner.json"));
+        rmSync(join(owner, "owner.json"));
+        return () =>
+          writeFileSync(join(owner, "owner.json"), original, { mode: 0o600 });
+      },
+    ],
+    [
+      "SPARE_CAPTURE_COMPLETE",
+      {},
+      () => {
+        writeFileSync(join(owner, "seal.json"), seal, { mode: 0o600 });
+        return () => rmSync(join(owner, "seal.json"));
+      },
+    ],
+    [
+      "SPARE_CAPTURE_COMPLETE",
+      {},
+      () => {
+        writeFileSync(join(owner, "seal.json"), "not json", { mode: 0o600 });
+        return () => rmSync(join(owner, "seal.json"));
+      },
+    ],
+    [
+      "SPARE_NO_ANCHOR",
+      {},
+      () => {
+        const original = readFileSync(anchorOf(owner));
+        rmSync(anchorOf(owner));
+        return () => writeFileSync(anchorOf(owner), original, { mode: 0o600 });
+      },
+    ],
+    [
+      "SPARE_NO_ANCHOR",
+      {},
+      () => {
+        chmodSync(anchorOf(owner), 0o644);
+        return () => chmodSync(anchorOf(owner), 0o600);
+      },
+    ],
+    ["SPARE_NO_ANCHOR", {}, () => tamper(anchorOf(owner))],
+    [
+      "SPARE_NO_ANCHOR",
+      {},
+      () =>
+        editAnchor((a) => {
+          a.allocationHead = "b".repeat(40);
+        }),
+    ],
+    [
+      "SPARE_NO_ANCHOR",
+      {},
+      () =>
+        editAnchor((a) => {
+          delete a.sidecar;
+        }),
+    ],
+    [
+      "SPARE_NO_ANCHOR",
+      {},
+      () =>
+        editAnchor((a) => {
+          a.extra = 1;
+        }),
+    ],
+    ["SPARE_PROJECT_RUNNING", {}, withFile("running")],
+    [
+      "SPARE_PROJECT_TOUCHED",
+      {},
+      withFile(`started-${cid}`, "2026-12-06T11:00:00Z\n"),
+    ],
+    [
+      "SPARE_PROJECT_TOUCHED",
+      {},
+      withFile(`finished-${cid}`, "2026-12-06T11:00:00Z\n"),
+    ],
+    ["SPARE_PROJECT_TOUCHED", {}, withFile("missing-container", `${cid}\n`)],
+    ["SPARE_PROJECT_TOUCHED", {}, withFile("extra-container")],
+    [
+      "SPARE_PROJECT_TOUCHED",
+      {},
+      () => {
+        writeFileSync(join(owner, "restore-up.log"), "x");
+        return () => rmSync(join(owner, "restore-up.log"));
+      },
+    ],
+    [
+      "SPARE_PROJECT_TOUCHED",
+      {},
+      () => {
+        writeFileSync(join(bundle, "gate.json"), "{}");
+        return () => rmSync(join(bundle, "gate.json"));
+      },
+    ],
+    [
+      "SPARE_PROJECT_TOUCHED",
+      {},
+      () => {
+        writeFileSync(join(bundle, "observed.json"), "{}");
+        return () => rmSync(join(bundle, "observed.json"));
+      },
+    ],
+    [
+      "SPARE_PROJECT_MOVED",
+      {},
+      withFile("anchor-net", "network-id-1|10.9.9.0/24 \n"),
+    ],
+    ["SPARE_PROJECT_MOVED", {}, withFile("extra")],
+    [
+      "SPARE_PROJECT_MOVED",
+      {},
+      () => tamper(join(owner, "atmosphereinabox/state/pds3.secrets.json")),
+    ],
+    [
+      "SPARE_PROJECT_MOVED",
+      {},
+      () => tamper(join(owner, "atmosphereinabox/compose.yaml")),
+    ],
+    ["SPARE_BUILD_OUTPUT", {}, () => tamper(join(bundle, "sidecar.json"))],
+    ["SPARE_BUILD_OUTPUT", {}, () => tamper(join(bundle, "facts.json"))],
+    [
+      "SPARE_BUILD_OUTPUT",
+      {},
+      () => {
+        // The anchor recorded build-summary.json as absent; one appeared.
+        writeFileSync(join(bundle, "build-summary.json"), "{}");
+        return () => rmSync(join(bundle, "build-summary.json"));
+      },
+    ],
+    [
+      "SPARE_BUILD_OUTPUT",
+      {},
+      () => tamper(join(held.state.reports[0], "receipts/rows-build.json")),
+    ],
+    [
+      "SPARE_BUILD_OUTPUT",
+      {},
+      () => {
+        const original = readFileSync(join(bundle, "facts.json"));
+        rmSync(join(bundle, "facts.json"));
+        return () =>
+          writeFileSync(join(bundle, "facts.json"), original, { mode: 0o600 });
+      },
+    ],
+    [
+      "SPARE_BUILD_OUTPUT",
+      {},
+      () =>
+        editAnchor((a) => {
+          a.rowsBuild = "absent";
+        }),
+    ],
+    ["SPARE_IMAGE_IDENTITY", {}, withFile("helper-drift")],
+    ["SPARE_IMAGE_IDENTITY", {}, withFile("pds-record-drift")],
+    ["SPARE_IMAGE_IDENTITY", { mode: "browser-drift" }, () => () => {}],
+    [
+      "SPARE_CLOCK",
+      {},
+      () =>
+        editAnchor((a) => {
+          a.stoppedAt = new Date(Date.now() - 25 * 3600e3).toISOString();
+        }),
+    ],
+    [
+      "SPARE_CLOCK",
+      {},
+      () =>
+        editAnchor((a) => {
+          a.stoppedAt = new Date(Date.now() + 3600e3).toISOString();
+        }),
+    ],
+    ["SPARE_HEAD_RULE", { head: "b".repeat(40) }, () => () => {}],
+    ["SPARE_HEAD_RULE", {}, withFile("spare-diff", "src/server.ts\0")],
+    [
+      "SPARE_REBUILD_NEEDED",
+      {},
+      withFile("spare-diff", "tests/support/departure-facts-build-run.mjs\0"),
+    ],
+    ["SPARE_ROOT_CAUSE", { rootCause: null }, () => () => {}],
+  ];
+  try {
+    for (const [code, options, arrange] of cases) {
+      const undo = arrange();
+      try {
+        refusedCleanly(capture(held, owner, options), owner, code);
+      } finally {
+        undo();
+      }
+    }
+    // spare.json present: ALREADY_USED before any Docker call, in either mode.
+    writeFileSync(join(owner, "spare.json"), "{}", { mode: 0o600 });
+    for (const options of [capture, spare].map((call) => call(held, owner))) {
+      assert.notEqual(options.result.status, 0);
+      assert.match(options.out, /code=DEPARTURE_FACTS_SPARE_ALREADY_USED\b/);
+      // Only the launcher's context checks ran; no call touched the project.
+      assert.doesNotMatch(
+        options.calls,
+        /^--context \S+ (?!context inspect|info )/m,
+      );
+    }
+    rmSync(join(owner, "spare.json"));
+    // After every refusal the run is unchanged and still admissible.
+    const admitted = capture(held, owner);
+    assert.match(admitted.out, /spare-admission mode=capture/, admitted.out);
+    assert.equal(existsSync(join(owner, "spare.json")), false);
   } finally {
     finish(held);
   }

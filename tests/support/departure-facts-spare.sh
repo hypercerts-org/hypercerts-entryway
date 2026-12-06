@@ -32,6 +32,13 @@ finished() { printf 'departure-facts spare phase=%s status=finished\n' "$1"; }
 guard admission
 node "$root/tests/support/departure-facts-spare.mjs" admit || exit 1
 snapshot admit-spare || exit 1
+if [[ "${DEPARTURE_FACTS_SPARE_MODE-restore}" == capture ]]; then
+  node "$root/tests/support/departure-facts-spare.mjs" admit-capture-late || exit 1
+  # Part 2 of the capture-mode spare (spare.json, set-aside, capture, seal) is
+  # not built yet: an admitted capture-mode run stops here and consumes nothing.
+  echo 'code=DEPARTURE_FACTS_SPARE_CAPTURE_PENDING' >&2
+  exit 1
+fi
 node "$root/tests/support/departure-facts-spare.mjs" record || exit 1
 
 pids=()
