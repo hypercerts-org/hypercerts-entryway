@@ -10,7 +10,8 @@
 // (fail, hang, mark directory) exist only so the launcher's lifecycle tests can
 // observe the runner's behaviour.
 import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 
 if (process.env.DEPARTURE_FACTS_SLOT_STUB !== "1") {
   console.error("departure-facts leg slot is a test stub");
@@ -18,7 +19,23 @@ if (process.env.DEPARTURE_FACTS_SLOT_STUB !== "1") {
 }
 const group = process.argv[2];
 if (!["A", "B", "X"].includes(group)) process.exit(2);
+// Marks go only to <tmpdir>/departure-facts-<suffix>/marks, the directory the
+// lifecycle harness creates; any other mark directory is refused like a
+// non-stub run, and nothing is written.
 const marks = process.env.DEPARTURE_FACTS_STUB_MARK_DIR;
+if (marks !== undefined && !isHarnessMarkDir(marks)) {
+  console.error("departure-facts leg slot is a test stub");
+  process.exit(3);
+}
+function isHarnessMarkDir(candidate) {
+  const harness = dirname(candidate);
+  return (
+    candidate === resolve(candidate) &&
+    basename(candidate) === "marks" &&
+    dirname(harness) === resolve(tmpdir()) &&
+    /^departure-facts-[^/]+$/.test(basename(harness))
+  );
+}
 const mark = (name) =>
   marks && writeFileSync(join(marks, `${name}-${group}`), "");
 process.on("SIGTERM", () => {

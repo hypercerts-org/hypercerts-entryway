@@ -7,9 +7,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
   existsSync,
+  fstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -849,6 +853,16 @@ test("the bundle is gone at exit; a failed run with the hold flag keeps it until
   }
 });
 
+// One descriptor for the mode and the text, so the file checked is the file read.
+function readOpenedSeal(path) {
+  const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    return { mode: fstatSync(fd).mode, text: readFileSync(fd, "utf8") };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function release(held, owner) {
   return spawnSync(
     "bash",
@@ -856,6 +870,26 @@ function release(held, owner) {
     { encoding: "utf8", timeout: 60000, env: held.harness.env },
   );
 }
+
+test("the leg stub writes marks only under the harness mark directory and refuses any other", () => {
+  const stub = join(root, "tests/support/departure-facts-stubs/leg.mjs");
+  const elsewhere = mkdtempSync(join(tmpdir(), "leg-stub-elsewhere-"));
+  try {
+    const refused = spawnSync("node", [stub, "A"], {
+      encoding: "utf8",
+      timeout: 20000,
+      env: {
+        PATH: process.env.PATH,
+        DEPARTURE_FACTS_SLOT_STUB: "1",
+        DEPARTURE_FACTS_STUB_MARK_DIR: elsewhere,
+      },
+    });
+    assert.equal(refused.status, 3);
+    assert.deepEqual(readdirSync(elsewhere), []);
+  } finally {
+    rmSync(elsewhere, { recursive: true, force: true });
+  }
+});
 
 test("capture ends by writing a private seal of digests only; a failed capture leaves none", () => {
   const held = run("success", {
@@ -867,8 +901,8 @@ test("capture ends by writing a private seal of digests only; a failed capture l
   try {
     const [owner] = held.state.owners;
     const seal = join(owner, "seal.json");
-    assert.equal(statSync(seal).mode & 0o777, 0o600);
-    const text = readFileSync(seal, "utf8");
+    const { mode, text } = readOpenedSeal(seal);
+    assert.equal(mode & 0o777, 0o600);
     const sealed = JSON.parse(text);
     assert.deepEqual(Object.keys(sealed).sort(), [
       "allocationHead",
@@ -1426,7 +1460,11 @@ test("B1 B4 B5 the spare at an admitted head runs stop, restore, up, gate, legs,
     const beforeDown = ran.calls.slice(0, ran.calls.search(/compose .* down /));
     assert.doesNotMatch(
       beforeDown,
-      /^--context \S+ (rm|container rm|network rm|volume rm) |tar -cpf|sandbox create|deno task install/m,
+      /^--context \S+ (?:rm|container rm|network rm|volume rm) /m,
+    );
+    assert.doesNotMatch(
+      beforeDown,
+      /tar -cpf|sandbox create|deno task install/,
     );
     assert.equal((ran.calls.match(/sandbox up --build/g) ?? []).length, 1);
     // The spare's identity file: head=spare with a clean tree, rebuilt image recorded.
