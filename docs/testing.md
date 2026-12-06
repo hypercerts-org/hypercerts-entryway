@@ -1034,6 +1034,18 @@ token and the worktree head before every phase); capture, restore and the gate a
 Docker in `tests/support/departure-facts-lifecycle.test.mjs`, part of
 `npm run test:transfer-helpers`.
 
+The build runs `tests/browser/departure-facts.spec.mjs` in the browser image
+(selected by `DEPARTURE_FACTS=1`; the build suite lists on a bare host with
+`DEPARTURE_FACTS=1 npx --no-install playwright test --config
+tests/playwright.config.mjs --list`). The legs and the restore observation run in
+the test image through `tests/support/departure-facts-run.mjs`, started by the host
+slots `departure-facts-build.mjs` and `departure-facts-leg.mjs`. The traced MOOver
+step table and the differences table are in
+`tests/support/helpers/departure-facts-steps.mjs` and are printed in the merged
+`receipts/receipt.md`. The launcher's own stubs live in
+`tests/support/departure-facts-stubs/` and are used only with
+`DEPARTURE_FACTS_SLOT_STUB=1`.
+
 ### Bumping the reference PDS
 
 Every sandbox PDS runs the image the pinned AiaB revision ships. The staged

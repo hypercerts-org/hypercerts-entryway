@@ -1,43 +1,54 @@
-// Leg-runner slot of the departure-facts group (plan 013a §4.5). STUB: unit
-// B0-U2b replaces this file with the probe legs.
-//
-// Contract the launcher's runner consumes: `node departure-facts-leg.mjs
-// <A|B|X> <bundle> <receipts-directory>`, one process per leg in its own
-// process group, started together after the restore gate; a non-zero exit marks
-// the leg failed without stopping the others; SIGTERM must stop the leg.
-// The stub refuses to run unless DEPARTURE_FACTS_SLOT_STUB=1. Its test knobs
-// (fail, hang, mark directory) exist only so the launcher's lifecycle tests can
-// observe the runner's behaviour.
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+// Leg slot of the departure-facts group (plan 013a §4.5, unit B0-U2b): `node
+// departure-facts-leg.mjs <A|B|X> <bundle> <receipts>`. The runner starts one of
+// these per leg, each in its own process group, after the restore gate. The leg
+// itself runs in the test image (tests/support/departure-facts-run.mjs): the
+// bundle is mounted read-only, the receipts directory writable. The exit status
+// is the leg's; SIGTERM stops it.
+import { isAbsolute } from "node:path";
+import {
+  AllocationError,
+  CONTAINER_ACCESS,
+  CONTAINER_BUNDLE,
+  CONTAINER_RECEIPTS,
+  accessMount,
+  composeRunArgv,
+  readAllocation,
+  runDocker,
+} from "./departure-facts-compose.mjs";
 
-if (process.env.DEPARTURE_FACTS_SLOT_STUB !== "1") {
-  console.error("departure-facts leg runner is a stub (B0-U2b)");
-  process.exit(3);
-}
-const group = process.argv[2];
-if (!["A", "B", "X"].includes(group)) process.exit(2);
-const marks = process.env.DEPARTURE_FACTS_STUB_MARK_DIR;
-const mark = (name) =>
-  marks && writeFileSync(join(marks, `${name}-${group}`), "");
-process.on("SIGTERM", () => {
-  mark("terminated");
-  process.exit(143);
-});
-mark("started");
-console.log(`departure-facts leg-slot stub group=${group}`);
-if (process.env.DEPARTURE_FACTS_STUB_LEG_HANG === "1") {
-  setInterval(() => {}, 1000);
-} else if (
-  (process.env.DEPARTURE_FACTS_STUB_LEG_FAIL ?? "").split(",").includes(group)
+const [group, bundle, receipts] = process.argv.slice(2);
+if (
+  !["A", "B", "X"].includes(group) ||
+  ![bundle, receipts].every((path) => path && isAbsolute(path))
 ) {
-  process.exit(1);
-} else {
-  setTimeout(
-    () => {
-      mark("done");
-      process.exit(0);
-    },
-    group === "X" ? 1400 : 700,
-  );
+  console.error("code=DEPARTURE_FACTS_USAGE");
+  process.exit(2);
 }
+let argv;
+try {
+  const allocation = readAllocation();
+  argv = composeRunArgv(allocation, {
+    service: "test",
+    command: [
+      "node",
+      "tests/support/departure-facts-run.mjs",
+      group,
+      CONTAINER_BUNDLE,
+      CONTAINER_RECEIPTS,
+    ],
+    volumes: [
+      `${bundle}:${CONTAINER_BUNDLE}:ro`,
+      `${receipts}:${CONTAINER_RECEIPTS}`,
+      accessMount(allocation),
+    ],
+    environment: [`INCOMING_ACCESS_PATH=${CONTAINER_ACCESS}`],
+  });
+} catch (error) {
+  console.error(
+    error instanceof AllocationError
+      ? error.message
+      : "code=DEPARTURE_FACTS_ALLOCATION",
+  );
+  process.exit(2);
+}
+process.exit(await runDocker(argv));

@@ -388,7 +388,7 @@ test("leg B mints (S) at pds3 immediately before each S cell, for that cell's ca
     );
   const row = rowFor(result.rows, "F2", "uploadBlob", "S", "t+6m");
   assert.equal(row.outcome, "accepted");
-  assert.equal(row.lifetime, "over-2m");
+  assert.equal(row.lifetime, "within-2m");
 });
 
 test("when pds3 declines to mint (S), those cells are recorded as not probed and the leg is not failed", async () => {
@@ -444,7 +444,7 @@ test("leg X runs its control cells before any cutover and keeps the activation r
   );
   assert.ok(f4i >= 0 && f4i < firstCutover);
   const activations = sandbox.events
-    .filter((e) => /activated|reactivated/.test(e.type))
+    .filter((e) => /^(activated|reactivated)/.test(e.type))
     .map((e) => `${e.type}:${e.account}`);
   assert.deepEqual(activations, [
     "reactivated:C",

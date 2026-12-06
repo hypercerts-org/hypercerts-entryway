@@ -228,6 +228,12 @@ test("the sidecar alone holds the passwords, app passwords and grants, at mode 0
       "O+",
     ]);
     assert.equal(sidecar.accounts.A.destination.password, "generated-secret-1");
+    // Each grant carries the refresh token the server holds now: the build
+    // rotated O's, and left O+'s as the browser collected it.
+    const rotated = world.sandbox.accounts.A.grantCounters.O;
+    assert.ok(rotated > 0);
+    assert.equal(sidecar.accounts.A.grants.O.refreshToken, `rt:A:O:${rotated}`);
+    assert.equal(sidecar.accounts.A.grants["O+"].refreshToken, "rt:A:O+:0");
     assert.notEqual(
       sidecar.accounts.A.destination.email,
       sidecar.accounts.A.email,

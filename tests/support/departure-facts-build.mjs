@@ -1,70 +1,101 @@
-// Build slot of the departure-facts group (plan 013a §4.2). STUB: unit B0-U2b
-// replaces this file with the real build (browser sign-ups, seeding, the
-// departures of A and B) and the `observe` read-back.
-//
-// Contract the launcher's runner consumes, unchanged by the replacement:
-//   build   <bundle>  writes <bundle>/facts.json = { accountStages, dids }
-//                     (fixed tokens only, as bundleManifestViolations accepts)
-//                     and <bundle>/sidecar.json (mode 0600; the only place
-//                     passwords, app passwords and OAuth session handles live).
-//   observe <bundle>  writes <bundle>/observed.json with the same shape, read
-//                     from the restored sandbox, for the restore gate.
-// The stub refuses to run unless DEPARTURE_FACTS_SLOT_STUB=1, so a live run
-// cannot pass on invented facts.
-import { chmodSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { ACCOUNTS, ACCOUNT_STAGES } from "./helpers/departure-facts.mjs";
+// Build and observe slots of the departure-facts group (plan 013a §4.2 and
+// §4.4, unit B0-U2b):
+//   build   <bundle>  runs the browser suite selected by DEPARTURE_FACTS=1 in the
+//                     browser image: seven sign-ups, seeding, the build cells, the
+//                     departures of A and B. It writes <bundle>/facts.json and
+//                     <bundle>/sidecar.json and the banked rows into the report
+//                     directory's receipts folder.
+//   observe <bundle>  reads each account's stage and heads from the restored
+//                     project in the test image and writes <bundle>/observed.json.
+// Contract the launcher's runner consumes, unchanged from the stub slot.
+import { chmodSync, existsSync, mkdirSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import {
+  AllocationError,
+  CONTAINER_ACCESS,
+  CONTAINER_BUNDLE,
+  CONTAINER_RECEIPTS,
+  accessMount,
+  composeRunArgv,
+  readAllocation,
+  runDocker,
+} from "./departure-facts-compose.mjs";
 
-if (process.env.DEPARTURE_FACTS_SLOT_STUB !== "1") {
-  console.error("departure-facts build slot is a stub (B0-U2b)");
-  process.exit(3);
-}
 const [verb, bundle] = process.argv.slice(2);
-const fixedFacts = (drift) => ({
-  accountStages: Object.fromEntries(
-    ACCOUNTS.map((account) => [account, ACCOUNT_STAGES[account].stage]),
-  ),
-  dids: Object.fromEntries(
-    ACCOUNTS.map((account, index) => [
-      account,
-      {
-        plcHeadCid:
-          drift && account === "A"
-            ? "bafyreibbbbbbbbbbbbbbbbbbbbbbbb"
-            : "bafyreiaaaaaaaaaaaaaaaaaaaaaaaa",
-        repoCid: "bafyreiccccccccccccccccccccccc",
-        repoRev: `222222222222${String.fromCharCode(97 + index)}`,
-      },
-    ]),
-  ),
-});
-if (verb === "build") {
-  writeFileSync(join(bundle, "facts.json"), JSON.stringify(fixedFacts(false)), {
-    mode: 0o600,
-  });
-  const sidecar = join(bundle, "sidecar.json");
-  writeFileSync(
-    sidecar,
-    process.env.DEPARTURE_FACTS_STUB_SIDECAR_RAW ??
-      JSON.stringify({
-        accounts: { A: { password: process.env.DEPARTURE_FACTS_STUB_SIDECAR } },
-      }),
-    { mode: 0o600 },
-  );
-  chmodSync(
-    sidecar,
-    parseInt(process.env.DEPARTURE_FACTS_STUB_SIDECAR_MODE ?? "600", 8),
-  );
-  console.log("departure-facts build-slot stub=written");
-} else if (verb === "observe") {
-  writeFileSync(
-    join(bundle, "observed.json"),
-    JSON.stringify(
-      fixedFacts(process.env.DEPARTURE_FACTS_STUB_OBSERVE_DRIFT === "1"),
-    ),
-    { mode: 0o600 },
-  );
-  console.log("departure-facts observe-slot stub=written");
-} else {
+if (!["build", "observe"].includes(verb) || !bundle || !isAbsolute(bundle)) {
+  console.error("code=DEPARTURE_FACTS_USAGE");
   process.exit(2);
+}
+let allocation;
+let argv;
+let receipts;
+try {
+  allocation = readAllocation();
+  receipts = join(allocation.report, "receipts");
+  const access = accessMount(allocation);
+  if (verb === "build") {
+    mkdirSync(receipts, { recursive: true });
+    argv = composeRunArgv(allocation, {
+      service: "browser",
+      command: [
+        "npx",
+        "--no-install",
+        "playwright",
+        "test",
+        "--config",
+        "tests/playwright.config.mjs",
+      ],
+      volumes: [
+        `${bundle}:${CONTAINER_BUNDLE}`,
+        `${receipts}:${CONTAINER_RECEIPTS}`,
+        access,
+      ],
+      environment: [
+        "DEPARTURE_FACTS=1",
+        `DEPARTURE_FACTS_BUNDLE=${CONTAINER_BUNDLE}`,
+        `DEPARTURE_FACTS_RECEIPTS=${CONTAINER_RECEIPTS}`,
+        `INCOMING_ACCESS_PATH=${CONTAINER_ACCESS}`,
+      ],
+    });
+  } else {
+    argv = composeRunArgv(allocation, {
+      service: "test",
+      command: [
+        "node",
+        "tests/support/departure-facts-run.mjs",
+        "observe",
+        CONTAINER_BUNDLE,
+      ],
+      volumes: [`${bundle}:${CONTAINER_BUNDLE}`, access],
+      environment: [`INCOMING_ACCESS_PATH=${CONTAINER_ACCESS}`],
+    });
+  }
+} catch (error) {
+  console.error(
+    error instanceof AllocationError
+      ? error.message
+      : "code=DEPARTURE_FACTS_ALLOCATION",
+  );
+  process.exit(2);
+}
+const status = await runDocker(argv);
+if (status !== 0) process.exit(status);
+if (verb === "build") {
+  const outputs = [
+    join(bundle, "facts.json"),
+    join(bundle, "sidecar.json"),
+    join(receipts, "rows-build.json"),
+  ];
+  if (!outputs.every((path) => existsSync(path))) {
+    console.error("code=DEPARTURE_FACTS_BUILD_OUTPUT");
+    process.exit(1);
+  }
+  // The container wrote the sidecar; the host makes sure only its owner can read it.
+  chmodSync(join(bundle, "sidecar.json"), 0o600);
+  console.log("departure-facts build-slot=written");
+} else if (!existsSync(join(bundle, "observed.json"))) {
+  console.error("code=DEPARTURE_FACTS_OBSERVE");
+  process.exit(1);
+} else {
+  console.log("departure-facts observe-slot=written");
 }
