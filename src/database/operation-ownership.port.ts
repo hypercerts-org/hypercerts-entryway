@@ -38,10 +38,16 @@ export const plcSubmissionRejectionReasons = [
   "incorrect-signing-key",
   "incorrect-handle",
   "invalid-signature",
+  "stale-predecessor",
+  "incorrect-kem-key",
+] as const;
+export const plcSubmissionRejectionErrors = [
+  "InvalidRequest",
+  "IncorrectKemKey",
 ] as const;
 export interface PlcSubmissionRejection {
   readonly status: 400;
-  readonly error: "InvalidRequest";
+  readonly error: (typeof plcSubmissionRejectionErrors)[number];
   readonly reason: (typeof plcSubmissionRejectionReasons)[number];
 }
 
@@ -94,6 +100,10 @@ export interface OperationOwnershipStore {
   readExternal(
     claim: OperationClaim,
     input: ExternalAttemptInput,
+  ): Promise<ExternalAttempt | null>;
+  readExternalById(
+    claim: OperationClaim,
+    attemptId: string,
   ): Promise<ExternalAttempt | null>;
   beginExternal(
     claim: OperationClaim,

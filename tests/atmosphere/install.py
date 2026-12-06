@@ -2,11 +2,27 @@
 import json
 import os
 import pathlib
+import re
 import shutil
 import sys
 from textwrap import indent
 root, sandbox = map(pathlib.Path, sys.argv[1:])
 source = root / 'tests/atmosphere'
+release = json.loads((source / 'pds-release.json').read_text())
+release_image = release['image']
+stage = json.loads((root / 'tests/support/pds-stage/stage.json').read_text())
+# Build arguments of tests/support/pds-stage/Dockerfile; the values live only in
+# pds-release.json and stage.json.
+stage_build = '\n'.join([
+    'build:',
+    '  context: ' + json.dumps(str(root / 'tests/support/pds-stage')),
+    '  args:',
+    '    BASE_IMAGE: ' + json.dumps(release_image),
+    '    ATPROTO_REVISION: ' + json.dumps(stage['atprotoRevision']),
+    '    ATPROTO_PDS_VERSION: ' + json.dumps(stage['atprotoPdsVersion']),
+    '    PORT_TREE: ' + json.dumps(stage['port']['tree']),
+    '    PATCH_SHA256: ' + json.dumps(stage['patch']['sha256']),
+])
 registry_path = sandbox / 'stacks/components.json'
 registry = json.loads(registry_path.read_text())
 for app in ['hypercerts-entryway','entryway-fixtures','entryway-oauth-web-app','entryway-browser-client']:
@@ -23,7 +39,11 @@ for app in ['hypercerts-entryway','entryway-fixtures','entryway-oauth-web-app','
             end = text.index('  pds2:\n', start)
             service = text[start:end]
             launcher = root / 'tests/support/start-pds.mjs'
-            image = indent((source / 'stacks/late-cutover-pds.yaml').read_text().rstrip(), '    ')
+            staged = (source / 'stacks/late-cutover-pds.yaml').read_text().rstrip()
+            placeholder = 'build: "@STAGED_BUILD@"'
+            if staged.count(placeholder) != 1:
+                raise SystemExit('Unexpected staged PDS image template')
+            image = indent(staged.replace(placeholder, stage_build), '    ')
             command_marker = '    command: node tests/support/start-pds.mjs'
             volumes_marker = '    volumes:\n'
             if service.count(command_marker) != 1 or service.count(volumes_marker) != 1:
@@ -31,6 +51,48 @@ for app in ['hypercerts-entryway','entryway-fixtures','entryway-oauth-web-app','
             service = service.replace(command_marker, image)
             service = service.replace(volumes_marker, f'    volumes:\n      - {launcher}:/app/services/pds/start-pds.mjs:ro,z\n')
             text = text[:start] + service + text[end:]
+        if app == 'hypercerts-entryway' and suffix == '.yaml':
+            # Managed PDSes run the image AiaB ships, with the launcher mounted so it
+            # imports that image's own @atproto/pds. The staged late-cutover pds1
+            # above runs the staged image built on that same image.
+            template = '    <<: *runtime\n    command: node tests/support/start-pds.mjs\n'
+            stock = (
+                f'    image: {release_image}\n'
+                # The image declares no USER and the sandbox configurator writes the
+                # mode-0600 service config as root; root keeps it readable, as in
+                # late-cutover-pds.yaml.
+                '    user: "0:0"\n'
+                '    init: true\n'
+                '    networks: [atmosinabox]\n'
+                '    command: node /app/services/pds/start-pds.mjs\n'
+            )
+            mount = f'    volumes:\n      - {root / "tests/support/start-pds.mjs"}:/app/services/pds/start-pds.mjs:ro,z\n'
+            for host in ['pds1', 'pds2']:
+                start = text.index(f'  {host}:\n')
+                end = re.compile(r'\n  [a-z]').search(text, text.index('    healthcheck:', start)).start() + 1
+                service = text[start:end]
+                if host == 'pds1' and os.environ.get('ENTRYWAY_LATE_CUTOVER') == '1':
+                    continue
+                if service.count(template) != 1 or service.count('    volumes:\n') != 1:
+                    raise SystemExit(f'Unexpected {host} template')
+                service = service.replace(template, stock).replace('    volumes:\n', mount)
+                text = text[:start] + service + text[end:]
+        if app == 'hypercerts-entryway' and os.environ.get('ENTRYWAY_TRANSFER_HISTORY') == '1':
+            if suffix == '.yaml':
+                start = text.index('\n  pds2:\n') + 1
+                end = text.index('\n  test:\n', start) + 1
+                service = text[start:end].replace('pds2', 'pds-history-c').replace('cluster2-data', 'cluster-c-data')
+                text = text[:end] + service + text[end:]
+                text = text.replace('      - pds2-config:/pds2-config\n', '      - pds2-config:/pds2-config\n      - pds-history-c-config:/pds-history-c-config\n')
+                text = text.replace('      ENTRYWAY_LATE_CUTOVER: ${ENTRYWAY_LATE_CUTOVER:-0}\n', '      ENTRYWAY_LATE_CUTOVER: ${ENTRYWAY_LATE_CUTOVER:-0}\n      ENTRYWAY_TRANSFER_HISTORY: "1"\n')
+                text = text.replace('  pds2-config: {}\n', '  pds2-config: {}\n  pds-history-c-config: {}\n  cluster-c-data: {}\n')
+            else:
+                definition = json.loads(text)
+                configure = next(service for service in definition['services'] if service['service'] == 'configure')
+                configure['environment'].append({'name': 'PDS_HISTORY_C_URL', 'source': {'kind': 'route-url', 'route': 'cluster-c'}})
+                definition['services'].append({'service': 'pds-history-c', 'environment': []})
+                definition['routes'].append({'id': 'cluster-c', 'service': 'pds-history-c', 'host': 'cluster-c', 'port': 3000})
+                text = json.dumps(definition, indent=2) + '\n'
         profile_nodes = os.environ.get('ENTRYWAY_PROFILE_NODE_COUNT')
         if profile_nodes and app == 'hypercerts-entryway':
             if profile_nodes not in ['1', '2']:

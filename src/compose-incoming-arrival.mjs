@@ -8,6 +8,8 @@ import { createInvites } from "./features/account-registration/invites.mjs";
 import { createIncomingPreparation } from "./features/external-migration/prepare-arrival.js";
 import { createProtocolChallenges } from "./accounts/challenges.mjs";
 import { createPdsAccountClient } from "./pds/account-client.mjs";
+import { authorizeRegistryTarget } from "./pds/registry-policy.mjs";
+import { registryPdsFetch } from "./pds/registry-transport.mjs";
 import { ArrivalPdsClient } from "./pds/arrival-client.js";
 import { createIncomingAuthorization } from "./features/external-migration/incoming-authorization.js";
 import { createArrivalLifecycle } from "./features/external-migration/manage-arrival.js";
@@ -22,31 +24,38 @@ import { createArrivalStorage } from "./database/drizzle/migration-arrival.js";
  * placed account, saved-user binding and the later `provisioning` -> `active`
  * flip all go through the reviewed account authority, in the arrival's own
  * transactions. */
-export function createIncomingArrivalStorage({ db, config, accounts }) {
+export function createIncomingArrivalStorage({ db, accounts }) {
+  if (!accounts.placement) throw new Error("RegistryServingUnavailable");
   const storage = accounts.storage;
-  return createArrivalStorage(db, config.pds, {
-    readAccount: (did) => storage.getByDid(did),
-    readBinding: (did) => storage.getVerifiedBinding(did),
-    reserveEmailClaim: (...args) => storage.reserveEmail(...args),
-    reserveHandleClaim: (...args) => storage.reserveHandle(...args),
-    recordSavedUserBinding: (did, userId) =>
-      storage.bindPlacedAccount(did, userId),
-    activatePlacedAccount: (did) => storage.activatePlacedAccount(did),
-    insertPlacedAccount: (input) =>
-      storage.insertAccount(
-        {
-          did: input.did,
-          email: input.email,
-          emailVerified: true,
-          handle: input.handle,
-          pdsId: input.pdsId,
-          pdsUrl: input.pdsUrl,
-          status: "provisioning",
-          createdAt: new Date().toISOString(),
-        },
-        input.userId,
-      ),
-  });
+  // The registry offer is the only host authority for an arrival.
+  return createArrivalStorage(
+    db,
+    {
+      readAccount: (did) => storage.getByDid(did),
+      readBinding: (did) => storage.getVerifiedBinding(did),
+      reserveEmailClaim: (...args) => storage.reserveEmail(...args),
+      reserveHandleClaim: (...args) => storage.reserveHandle(...args),
+      recordSavedUserBinding: (did, userId) =>
+        storage.bindPlacedAccount(did, userId),
+      activatePlacedAccount: (did) => storage.activatePlacedAccount(did),
+      insertPlacedAccount: (input) =>
+        storage.insertAccount(
+          {
+            did: input.did,
+            email: input.email,
+            emailVerified: true,
+            handle: input.handle,
+            pdsId: input.pdsId,
+            pdsUrl: input.pdsUrl,
+            pdsRevision: input.pdsRevision,
+            status: "provisioning",
+            createdAt: new Date().toISOString(),
+          },
+          input.userId,
+        ),
+    },
+    (hostId, revision) => accounts.placement.offer(hostId, revision),
+  );
 }
 
 /** The application's incoming-arrival feature: production storage, the real
@@ -57,6 +66,7 @@ export async function createIncomingArrival({
   accounts,
   legacy,
   oauth,
+  registryTransport = registryPdsFetch,
 }) {
   return composeIncomingArrival({
     db,
@@ -65,6 +75,7 @@ export async function createIncomingArrival({
     accounts,
     legacy,
     authentication: oauth,
+    registryTransport,
     browserFlow: {
       loadBrowser: (request) => oauth.loadBrowser(request, request.res),
       checkCsrf: oauth.checkCsrf,
@@ -80,6 +91,7 @@ export async function composeIncomingArrival({
   legacy,
   authentication,
   browserFlow,
+  registryTransport = registryPdsFetch,
 }) {
   const invitation = await createInvites({ db, config, accounts });
   const { rateLimit } = await createProtocolChallenges({
@@ -87,19 +99,19 @@ export async function composeIncomingArrival({
     config,
     accounts,
   });
-  const { choosePds, internalAccess } = await createPdsAccountClient({
+  const { internalAccess } = await createPdsAccountClient({
+    db,
     config,
     accounts,
+    registryTransport,
   });
-  const placement = (pdsId) => config.pds.find((pds) => pds.id === pdsId);
+  if (!accounts.placement || !accounts.registryVerifier)
+    throw new Error("RegistryServingUnavailable");
+  const placement = async (pdsId, revision) => {
+    if (!Number.isSafeInteger(revision) || revision < 1) return undefined;
+    return accounts.placement.resolve(pdsId, revision);
+  };
   const arrivalBackend = (saved) => {
-    const pds = choosePds(saved.pdsId);
-    if (pds.url !== saved.endpoint)
-      throw new DomainError(
-        "OperationConflict",
-        409,
-        "Arrival placement changed",
-      );
     if (
       saved.staged &&
       saved.staged.entrywayKey !== accounts.plcSigner.publicKey()
@@ -109,68 +121,155 @@ export async function composeIncomingArrival({
         409,
         "Restore the approved Entryway rotation key to continue this arrival",
       );
-    const transport = new ArrivalPdsClient({
-      endpoint: saved.endpoint,
-      did: saved.did,
-    });
-    const authorization = () =>
-      `Basic ${Buffer.from(`admin:${pds.adminPassword}`).toString("base64")}`;
-    const serviceAuthorization = async (method) =>
-      `Bearer ${await createServiceJwt({
-        iss: config.serviceDid,
-        aud: pds.did,
-        lxm: method,
-        keypair: await Secp256k1Keypair.import(
-          Buffer.from(config.jwtJwk.d, "base64url"),
-        ),
-      })}`;
-    const bearer = async () => `Bearer ${await internalAccess(saved, pds.did)}`;
+    const host = async () => {
+      if (
+        !Number.isSafeInteger(saved.pdsRevision) ||
+        saved.pdsRevision < 1 ||
+        typeof saved.stagedIncomingMigration !== "boolean" ||
+        Boolean(saved.staged) !== saved.stagedIncomingMigration
+      )
+        throw new DomainError(
+          "OperationConflict",
+          409,
+          "Arrival placement changed",
+        );
+      const pds = await accounts.placement.resolveMigration(
+        saved.pdsId,
+        saved.pdsRevision,
+      );
+      if (
+        !pds ||
+        pds.url !== saved.endpoint ||
+        pds.stagedIncomingMigration !== saved.stagedIncomingMigration
+      )
+        throw new DomainError(
+          "OperationConflict",
+          409,
+          "Arrival placement changed",
+        );
+      await authorizeRegistryTarget(
+        accounts.placement,
+        accounts.registryVerifier,
+        { ...pds, revision: saved.pdsRevision },
+      );
+      return pds;
+    };
+    const withClient = async (work) => {
+      const pds = await host();
+      const transport = new ArrivalPdsClient({
+        endpoint: pds.internalUrl,
+        did: saved.did,
+        fetch: async (url, options) => {
+          await authorizeRegistryTarget(
+            accounts.placement,
+            accounts.registryVerifier,
+            { ...pds, revision: saved.pdsRevision },
+          );
+          return registryTransport(
+            url,
+            options,
+            accounts.registryVerifier,
+            1_000_000,
+          );
+        },
+      });
+      const authorization = () =>
+        `Basic ${Buffer.from(`admin:${pds.adminPassword}`).toString("base64")}`;
+      const serviceAuthorization = async (method) =>
+        `Bearer ${await createServiceJwt({ iss: config.serviceDid, aud: pds.did, lxm: method, keypair: await Secp256k1Keypair.import(Buffer.from(config.jwtJwk.d, "base64url")) })}`;
+      const bearer = async () =>
+        `Bearer ${await internalAccess(saved, pds.did)}`;
+      return work({
+        pds,
+        transport,
+        authorization,
+        serviceAuthorization,
+        bearer,
+      });
+    };
     return {
+      authorizeAttempt: async (_claim, descriptor, begin) =>
+        db.transact(async () => {
+          const current = await host();
+          if (descriptor.target !== current.url)
+            throw new DomainError(
+              "OperationConflict",
+              409,
+              "Arrival placement changed",
+            );
+          return begin();
+        }),
+      validate: async () => {
+        await host();
+      },
       assertStagingEnabled: () => {
-        if (pds.stagedIncomingMigration !== true)
+        if (saved.stagedIncomingMigration !== true)
           throw new DomainError(
             "OperationConflict",
             409,
-            "The saved destination is no longer configured for staged creation",
+            "The saved destination is not configured for staged creation",
           );
       },
-      installedSigningKey: async () =>
-        transport.installedSigningKey(await bearer()),
-      checkStagedReadiness: async (afterCutover) =>
-        transport.checkStagedReadiness(
-          await bearer(),
-          saved.signingKey,
-          afterCutover,
+      installedSigningKey: () =>
+        withClient(async ({ transport, bearer }) =>
+          transport.installedSigningKey(await bearer()),
         ),
-      inspect: () => transport.getAccountInfo(authorization),
-      create: async (operation) => {
-        return transport.createAccount({
-          did: saved.did,
-          handle: saved.handle,
-          operation,
-          ...(saved.staged
-            ? {
-                authorization: await serviceAuthorization(
-                  "com.atproto.server.createAccount",
-                ),
-              }
-            : {}),
-        });
-      },
-      pause: () => transport.pauseAccount(authorization),
+      installedKemKey: () =>
+        withClient(async ({ transport, bearer }) =>
+          transport.installedKemKey(await bearer()),
+        ),
+      checkStagedReadiness: (afterCutover) =>
+        withClient(async ({ transport, bearer }) =>
+          transport.checkStagedReadiness(
+            await bearer(),
+            saved.signingKey,
+            afterCutover,
+          ),
+        ),
+      inspect: () =>
+        withClient(({ transport, authorization }) =>
+          transport.getAccountInfo(authorization),
+        ),
+      create: (operation) =>
+        withClient(async ({ transport, serviceAuthorization }) =>
+          transport.createAccount({
+            did: saved.did,
+            handle: saved.handle,
+            operation,
+            ...(saved.staged
+              ? {
+                  authorization: await serviceAuthorization(
+                    "com.atproto.server.createAccount",
+                  ),
+                }
+              : {}),
+          }),
+        ),
+      pause: () =>
+        withClient(({ transport, authorization }) =>
+          transport.pauseAccount(authorization),
+        ),
       activate: () =>
-        transport.activateAccount(
-          saved.staged
-            ? () =>
-                serviceAuthorization("com.atproto.admin.updateSubjectStatus")
-            : authorization,
+        withClient(({ transport, authorization, serviceAuthorization }) =>
+          transport.activateAccount(
+            saved.staged
+              ? () =>
+                  serviceAuthorization("com.atproto.admin.updateSubjectStatus")
+              : authorization,
+          ),
         ),
-      reserveSigningKey: async () =>
-        transport.reserveSigningKey(
-          saved.did,
-          saved.staged
-            ? await serviceAuthorization("com.atproto.server.reserveSigningKey")
-            : undefined,
+      reserveKemKey: () =>
+        withClient(({ transport }) => transport.reserveKemKey(saved.did)),
+      reserveSigningKey: () =>
+        withClient(async ({ transport, serviceAuthorization }) =>
+          transport.reserveSigningKey(
+            saved.did,
+            saved.staged
+              ? await serviceAuthorization(
+                  "com.atproto.server.reserveSigningKey",
+                )
+              : undefined,
+          ),
         ),
     };
   };
@@ -180,7 +279,7 @@ export async function composeIncomingArrival({
     checkCsrf: browserFlow.checkCsrf,
     loadBrowser: browserFlow.loadBrowser,
     rateLimit,
-    choosePds,
+    offerPds: () => accounts.placement.offer(),
     plcClient: accounts.plcClient,
     entrywayKey: accounts.plcSigner.publicKey(),
     entrywayDid: config.serviceDid,
@@ -208,6 +307,7 @@ export async function composeIncomingArrival({
       arrivalBackend(saved).assertStagingEnabled(),
     checkStagedReadiness: (saved) =>
       arrivalBackend(saved).checkStagedReadiness(false),
+    installedKemKey: (saved) => arrivalBackend(saved).installedKemKey(),
     provision: createDurableArrivalProvisioning({
       arrivals,
       ownership: accounts.ownership,
@@ -216,10 +316,20 @@ export async function composeIncomingArrival({
       signer: accounts.plcSigner,
       bindPending: admission.bindPending,
       backend: arrivalBackend,
+      placement: accounts.placement,
     }),
     verify,
     client: accounts.plcClient,
     digestKey: config.betterAuthSecret,
+    receipts: createOperationOwnershipStore(db),
+    placement: accounts.placement,
+    validateDestination: (saved) => arrivalBackend(saved).validate(),
+    authorizeDestinationAttempt:
+      (saved) => async (_claim, _descriptor, begin) =>
+        db.transact(async () => {
+          await arrivalBackend(saved).validate();
+          return begin();
+        }),
   });
   // Browser callables: browser authentication supplies the saved user, never
   // claim.resource or a user ID from the request body.

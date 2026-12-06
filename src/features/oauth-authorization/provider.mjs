@@ -8,6 +8,28 @@ import { oauthMiddleware } from "@atproto/oauth-provider/middleware";
 import { createOAuthStores } from "../../database/drizzle/oauth-stores.mjs";
 import { createAuthentication } from "../../compose-authentication.mjs";
 
+/** Serve registry-backed discovery from current associated resources on each request. */
+export function mountAssociatedResourceMetadata(app, provider, accounts) {
+  app.get(
+    "/.well-known/oauth-authorization-server",
+    async (_req, res, next) => {
+      try {
+        const resources = await accounts.associatedPds();
+        res.set("Access-Control-Allow-Origin", "*");
+        res.set("Cache-Control", "no-store");
+        res.json({
+          ...provider.metadata,
+          protected_resources: [
+            ...new Set(resources.map((resource) => resource.protectedResource)),
+          ],
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+}
+
 export function createClientMetadataFetch({
   config,
   safeFetch,
@@ -34,7 +56,7 @@ export function createClientMetadataFetch({
       configured.hash ||
       configured.pathname !== "/oauth-client-metadata.json"
     ) {
-      throw Error("Invalid managed browser client metadata URL");
+      throw new Error("Invalid managed browser client metadata URL");
     }
   }
   return async (input, init) => {
@@ -54,14 +76,14 @@ export function createClientMetadataFetch({
           : AbortSignal.timeout(timeoutMs),
       });
       if (response.status >= 300 && response.status < 400) {
-        throw Error("Client metadata redirect refused");
+        throw new Error("Client metadata redirect refused");
       }
       const chunks = [];
       let size = 0;
       for await (const chunk of response.body ?? []) {
         size += chunk.byteLength;
         if (size > 100_000) {
-          throw Error("Client metadata exceeds size limit");
+          throw new Error("Client metadata exceeds size limit");
         }
         chunks.push(chunk);
       }
@@ -107,7 +129,7 @@ export async function createOAuth({
   accountAccess,
   mail,
 }) {
-  const stores = createOAuthStores(db, accounts, config);
+  const stores = createOAuthStores(db, accounts);
   const clientFetch = createClientMetadataFetch({
     config,
     safeFetch: safeFetchWrap(),
@@ -123,7 +145,7 @@ export async function createOAuth({
       secure: new URL(config.issuer).protocol === "https:",
       sameSite: "lax",
     },
-    metadata: { protected_resources: config.pds.map((p) => p.url) },
+    metadata: { protected_resources: [] },
     inviteCodeRequired: Boolean(config.inviteCodeRequired),
     availableUserDomains: config.handleDomains,
     safeFetch: clientFetch,
@@ -158,6 +180,7 @@ export async function createOAuth({
   });
   // Mount the supported provider middleware after our authorization page and
   // before any global Express body parser. No provider routers are mutated.
+  mountAssociatedResourceMetadata(app, provider, accounts);
   const protocol = oauthMiddleware(provider, {
     onError(_req, _res, error, message) {
       console.error(message, error.message);

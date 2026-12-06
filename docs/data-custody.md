@@ -64,9 +64,12 @@ by another DID. Existing migration/import adapters still permit sharing; the
 accepted design restricts that exception to whole-PDS association import, not
 individual incoming arrivals. After OTP verification, multiple established
 bindings render an explicit chooser. Its browser flow retains the verified user
-identity, and submission re-reads current bindings before continuing only with
-the selected DID. The chooser does not create bindings; joining-PDS association
-import remains unimplemented. No DID is selected or bound from an email match alone.
+identity. Resuming or submitting an account choice rechecks current bindings
+before continuing with a selected DID. Switching mailboxes checks the verified
+session and current flow, then starts sign-in again without carrying forward the
+selected DID. The new mailbox requires fresh proof. The chooser does not create
+bindings; joining-PDS association import remains unimplemented. No DID is
+selected or bound from an email match alone.
 
 The account console follows the same authority rule. A single binding keeps the
 direct `/account` path; multiple bindings require an explicit choice before
@@ -93,7 +96,7 @@ and existing ePDS deployment conversion remain separate requirements.
 | Verified browser identity and sessions | Access / Better Auth adapter        | Better Auth-owned tables                                                                                                                                                                 |
 | Device-to-account membership           | Access                              | Indexed provider membership by DID and device ID                                                                                                                                         |
 | Clients, grants and protocol state     | Access / OAuth provider adapter     | Provider stores, partly using namespaced JSON storage                                                                                                                                    |
-| Current placement                      | PDS fleet, exposed through Accounts | `pds_id` in the account row; static configuration supplies hosts                                                                                                                         |
+| Current placement                      | PDS fleet, exposed through Accounts | `pds_id` in the account row; the PDS registry supplies hosts                                                                                                                             |
 | Transfer progress                      | PDS fleet workflow                  | Legacy operation store and newer versioned workflow/checkpoint tables                                                                                                                    |
 | Public custody evidence                | Identity                            | Import-time custody inventory; not a complete key lifecycle registry                                                                                                                     |
 | Repository, blobs and repository key   | Hosting PDS                         | Reference PDS-managed storage                                                                                                                                                            |
@@ -129,7 +132,7 @@ The existing ePDS deployment-conversion requirement is separate.
 
 This diagram describes the target relationships, including the approved multiple-DID email association.
 It does not prescribe new physical tables for provider-owned data.
-The PDS registry and repeatable transfer history are target additions. The current journal limits a DID to one workflow.
+Repeatable transfer history is a target addition; the PDS registry is implemented ([database](database.md#staging-a-pds-configuration)). The current journal limits a DID to one workflow.
 
 ```mermaid
 %%{init: {"theme":"base","themeVariables":{"primaryColor":"#EDE9FE","primaryTextColor":"#172B4D","primaryBorderColor":"#65538A","secondaryColor":"#DBEAFE","tertiaryColor":"#F0FDF4","lineColor":"#45556C","textColor":"#172B4D","fontFamily":"Arial"}}}%%
@@ -261,6 +264,25 @@ its existing PLC rotation authority subject to valid PLC rules and limits; do no
 replace it mechanically with the genesis arrangement or assume that its repository
 signing key is a recovery key.
 
+Every Entryway-signed move names the destination's own reserved `#atproto_kem`
+key and never the previous host's: a current PDS refuses a document that names a
+KEM key it does not hold. A fresh-create move (incoming arrival, external import
+or managed move) reads the key from `reserveKemKey` right after
+`reserveSigningKey`; a move to an account that already exists (a staged arrival
+or a retained return) reads it from the destination's
+`getRecommendedDidCredentials`. The move omits `#atproto_kem` only when the
+destination reports none: HTTP 501, HTTP 404, the XRPC `MethodNotImplemented`
+code, the 0.5.x catch-all's HTTP 400 `InvalidRequest` whose message is exactly
+`No service configured for com.atproto.server.reserveKemKey`, or, for an
+existing account, credentials that name no `atproto_kem`. Every other outcome
+(5xx, network failure, authorization refusal, a 200 reply whose key is null,
+missing or not a parseable `did:key`) fails closed with nothing signed, created
+or published. A 0.5.x destination with an app view configured answers 401, so
+fresh-create moves to it fail closed. A client-supplied staged move that names
+any other `#atproto_kem` is refused before it is recorded or published. See
+[public incoming migration](incoming-migration.md) for the persisted arrival
+contract.
+
 New registration now requires the public-only `plcRecoveryKeyDid` operator recovery
 reference. Its ordered genesis list is selected before PDS key allocation and
 retained in the pending intent; changing deployment defaults does not rewrite that
@@ -336,15 +358,18 @@ flowchart LR
   class plc peach;
 ```
 
-| Material                            | Custody direction                 | Rule and remaining operational work                                                    |
-| ----------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------- |
-| Email proof and browser credentials | Access / Better Auth              | Destination login binding; expiry, revocation, freshness and retention remain separate |
-| Hot PLC rotation signing key        | Entryway signing module           | Routine authorized operations; provisioning, backup and rotation need implementation   |
-| Offline PLC recovery key            | Operator, offline                 | Recovery authority; protection and recovery procedures need qualification              |
-| User recovery key, when supplied    | User or user-authorized custodian | Optional PLC rotation authority; may be added through an authorized PLC operation      |
-| Repository signing private key      | Hosting PDS                       | Distinct from PLC rotation; never copy into Entryway account or workflow state         |
-| OAuth issuer key                    | Access / provider adapter         | Lifecycle distinct from PLC and repository keys                                        |
-| Public custody records              | Identity                          | Public purpose, fingerprint, custodian, lifecycle and change history                   |
+| Material                            | Custody direction                 | Rule and remaining operational work                                                                      |
+| ----------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Email proof and browser credentials | Access / Better Auth              | Destination login binding; expiry, revocation, freshness and retention remain separate                   |
+| Hot PLC rotation signing key        | Entryway signing module           | Routine authorized operations; provisioning, backup and rotation need implementation                     |
+| Offline PLC recovery key            | Operator, offline                 | Recovery authority; protection and recovery procedures need qualification                                |
+| User recovery key, when supplied    | User or user-authorized custodian | Optional PLC rotation authority; may be added through an authorized PLC operation                        |
+| Repository signing private key      | Hosting PDS                       | Distinct from PLC rotation; never copy into Entryway account or workflow state                           |
+| Registry keyring                    | Operator, on every node           | Encrypts stored host credentials; distinct from repository signing and PLC rotation keys                 |
+| Outbound PDS admin password         | Operator, per host revision       | Stored encrypted under the registry keyring; distinct from repository signing and PLC rotation authority |
+| Inbound callback verifier           | Operator, per host revision       | Stored as a digest only; distinct from repository signing and PLC rotation authority                     |
+| OAuth issuer key                    | Access / provider adapter         | Lifecycle distinct from PLC and repository keys                                                          |
+| Public custody records              | Identity                          | Public purpose, fingerprint, custodian, lifecycle and change history                                     |
 
 Normal departure uses standard PLC confirmation, signing and publication. A valid
 destination key set may replace former host authority; no separate operator
@@ -468,9 +493,22 @@ flowchart LR
   class handoff,bind violet;
 ```
 
+Operators recovering a synthetic external import must account for the first-target-dispatch
+eligibility check occurring **after** the source authority handoff. If the reserved
+host becomes ineligible before that dispatch, placement is refused and the workflow
+remains at `authority-handed-off`. Re-enabling the host does not resume a refused
+reservation, and starting another workflow for that DID is refused too. There is
+no supported automatic replacement destination or recovery for this state; this
+limit does not introduce a drain restriction or a cleanup policy.
+
 Target creation is not atomically inactive. Public identity can change before repository import.
 Investigate client and relay observations, interruption recovery and public-protocol compatibility around the known PDS contract.
 No PDS modification is proposed.
+
+Spaces (permissioned data) is not supported behind Entryway yet. An
+Entryway-run move between hosts copies the repository and blobs only and does
+not carry Spaces data. This is a documented limit, not a refusal: the move
+proceeds. TECH-995 tracks Spaces support.
 
 ## 6. Decisions and corrections required
 

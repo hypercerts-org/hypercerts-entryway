@@ -1,9 +1,17 @@
 import { test, expect } from "@playwright/test";
+import { captureGallery } from "./support/visual-gallery.mjs";
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, readFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
-import { openDatabase } from "../../dist/src/database/connection.js";
+import { placementClaimVerifier } from "../../dist/src/database/drizzle/pds-placement.js";
+import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
+import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
+import {
+  openSandboxDatabase,
+  sandboxRegistry,
+} from "../support/sandbox-registry.mjs";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   countMailpitMessages,
   NoMailpitMessageError,
@@ -12,12 +20,7 @@ import {
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
 
-const config = JSON.parse(
-  readFileSync(
-    process.env.SERVICE_CONFIG_PATH ?? "./.runtime/config.json",
-    "utf8",
-  ),
-);
+const config = await readSandboxConfig();
 const databasePath =
   process.env.TEST_ACCOUNT_DATABASE_PATH ??
   "/entryway-data/account-authority.sqlite";
@@ -59,10 +62,30 @@ async function openOauthLogin(page, client = "primary") {
   const login = new URL("/client/login", config.clientUrl);
   login.searchParams.set("identifier", config.issuer);
   login.searchParams.set("client", client);
-  await page.goto(login.href);
+  const response = await page.goto(login.href);
   await expect(
     page.getByRole("heading", { name: "Sign in to authorize" }),
   ).toBeVisible();
+  return response;
+}
+
+async function assertBrandAndCsp(page, response, background, focus) {
+  const policy = response.headers()["content-security-policy"];
+  expect(policy).toContain("default-src 'none'");
+  expect(policy).toContain("form-action 'self'");
+  const button = page.getByRole("button", { name: "Send sign-in code" });
+  await expect(button).toHaveCSS("background-color", background);
+  await expect(button).toHaveCSS("color", "rgb(255, 255, 255)");
+  for (
+    let tab = 0;
+    tab < 20 &&
+    !(await button.evaluate((element) => element === document.activeElement));
+    tab++
+  )
+    await page.keyboard.press("Tab");
+  await expect(button).toBeFocused();
+  await expect(button).toHaveCSS("outline-style", "solid");
+  await expect(button).toHaveCSS("outline-color", focus);
 }
 
 test.describe.configure({ mode: "serial" });
@@ -109,7 +132,18 @@ test("trusted client branding falls back to Entryway for standalone sign-in", as
   const context = await browser.newContext({ ignoreHTTPSErrors: false });
   const page = await context.newPage();
   try {
-    await openOauthLogin(page, "primary");
+    let response = await openOauthLogin(page, "primary");
+    await assertBrandAndCsp(
+      page,
+      response,
+      "rgb(55, 87, 200)",
+      "rgb(40, 68, 172)",
+    );
+    await captureGallery(page, {
+      name: "branding-primary",
+      description: "Primary trusted client authorization branding",
+      heading: "Sign in to authorize",
+    });
     await expect(page.locator("main > small")).toHaveText(
       "Hypercerts · Entryway",
     );
@@ -121,7 +155,18 @@ test("trusted client branding falls back to Entryway for standalone sign-in", as
         ),
     ).toBe("#3757c8");
 
-    await openOauthLogin(page, "secondary");
+    response = await openOauthLogin(page, "secondary");
+    await assertBrandAndCsp(
+      page,
+      response,
+      "rgb(8, 126, 126)",
+      "rgb(0, 103, 103)",
+    );
+    await captureGallery(page, {
+      name: "branding-secondary",
+      description: "Secondary trusted client authorization branding",
+      heading: "Sign in to authorize",
+    });
     await expect(page.locator("main > small")).toHaveText(
       "Hypercerts test client · Entryway",
     );
@@ -133,7 +178,30 @@ test("trusted client branding falls back to Entryway for standalone sign-in", as
         ),
     ).toBe("#087e7e");
 
-    await page.goto(new URL("/login", config.issuer).href);
+    response = await openOauthLogin(page, "untrusted");
+    await assertBrandAndCsp(
+      page,
+      response,
+      "rgb(26, 19, 15)",
+      "rgb(26, 19, 15)",
+    );
+    await captureGallery(page, {
+      name: "branding-untrusted",
+      description: "Untrusted client neutral authorization branding",
+      heading: "Sign in to authorize",
+    });
+    response = await page.goto(new URL("/login", config.issuer).href);
+    await assertBrandAndCsp(
+      page,
+      response,
+      "rgb(26, 19, 15)",
+      "rgb(26, 19, 15)",
+    );
+    await captureGallery(page, {
+      name: "branding-neutral",
+      description: "Standalone neutral sign in branding",
+      heading: "Sign in",
+    });
     await expect(page.locator("main > small")).toHaveText(
       "Entryway account service",
     );
@@ -143,7 +211,7 @@ test("trusted client branding falls back to Entryway for standalone sign-in", as
         .evaluate((element) =>
           getComputedStyle(element).getPropertyValue("--accent").trim(),
         ),
-    ).toBe("#194e3b");
+    ).toBe("#1a130f");
   } finally {
     await context.close();
   }
@@ -260,9 +328,7 @@ test("resend invalidates the previous OTP and email correction binds the same fl
       .getByLabel("Personal data server")
       .selectOption(config.pds[0].id);
     await page.getByRole("button", { name: "Create account" }).click();
-    await expect(
-      page.getByRole("heading", { name: "Account settings" }),
-    ).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
     await expect(page.getByTestId("primary-email")).toContainText(
       replacementEmail,
     );
@@ -273,19 +339,33 @@ test("resend invalidates the previous OTP and email correction binds the same fl
       path: "artifacts/experience-account-desktop.png",
       fullPage: true,
     });
+    const homeLink = page
+      .getByRole("navigation", { name: "Account navigation" })
+      .getByRole("link", { name: "Home", exact: true });
+    // Reach the navigation from page load with the keyboard alone, then check
+    // the focus indicator on the link Tab reached.
+    await page.reload();
+    for (
+      let tab = 0;
+      tab < 20 &&
+      !(await homeLink.evaluate(
+        (element) => element === document.activeElement,
+      ));
+      tab++
+    )
+      await page.keyboard.press("Tab");
+    await expect(homeLink).toBeFocused();
+    await expect(homeLink).toHaveCSS("outline-style", "solid");
     await page.keyboard.press("Tab");
-    await expect(page.locator('a[href="#identity"]')).toBeFocused();
-    expect(
-      await page
-        .locator('a[href="#identity"]')
-        .evaluate((element) => getComputedStyle(element).outlineStyle),
-    ).not.toBe("none");
+    const accountLink = page
+      .getByRole("navigation", { name: "Account navigation" })
+      .getByRole("link", { name: "Account", exact: true });
+    await expect(accountLink).toBeFocused();
+    await expect(accountLink).toHaveCSS("outline-style", "solid");
 
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(new URL("/account", config.issuer).href);
-    await expect(
-      page.getByRole("heading", { name: "Account settings" }),
-    ).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
     await page.screenshot({
       path: "artifacts/experience-account-narrow.png",
       fullPage: true,
@@ -296,7 +376,10 @@ test("resend invalidates the previous OTP and email correction binds the same fl
     }));
     expect(widths.page).toBeLessThanOrEqual(widths.viewport + 1);
     await expect(
-      page.getByText(`Repository hosted at ${config.pds[0].url}`),
+      page.getByText(
+        // The registry stores the host URL in canonical form.
+        `Your account data is hosted at ${new URL(config.pds[0].url).href}.`,
+      ),
     ).toBeVisible();
   } finally {
     await context.close();
@@ -327,6 +410,11 @@ test("an expired sign-in code is rejected and resend issues one usable replaceme
     await expect(page.locator("#otp-error")).toContainText(
       "Invalid or expired code",
     );
+    await captureGallery(page, {
+      name: "standalone-expired-code",
+      description: "Separate fixture expired code retry",
+      heading: "Check your email",
+    });
     expect(await countMailpitMessages({ recipient: email, since })).toBe(1);
 
     ageCooldown(flowId);
@@ -384,6 +472,11 @@ test("expired OAuth flow restarts from the stored PAR and preserves trusted requ
     await expect(
       page.getByRole("heading", { name: "Sign-in expired" }),
     ).toBeVisible();
+    await captureGallery(page, {
+      name: "oauth-expired-flow",
+      description: "Separate fixture expired OAuth flow with restart",
+      heading: "Sign-in expired",
+    });
     await expect(
       waitForMailpitCode({
         recipient: email,
@@ -404,6 +497,11 @@ test("expired OAuth flow restarts from the stored PAR and preserves trusted requ
     await expect(page.locator("main > small")).toHaveText(
       "Hypercerts · Entryway",
     );
+    await captureGallery(page, {
+      name: "oauth-restarted-flow",
+      description: "Separate fixture resumed original OAuth request",
+      heading: "Sign in to authorize",
+    });
     const restartedId = await page
       .locator('form[action="/auth/email"] input[name="flow"]')
       .inputValue();
@@ -454,8 +552,21 @@ test("reserved external migration email remains usable by its verified owner", a
     .slice(0, 24);
   const did = `did:plc:${didSuffix}`;
   const handle = `reserved-${runId}.entryway.atmosbox.test`;
-  const db = await openDatabase({ backend: "sqlite", path: databasePath });
-  const accountStorage = createAccountStorage(db, config.pds);
+  const db = await openSandboxDatabase({
+    backend: "sqlite",
+    path: databasePath,
+  });
+  const { placement } = await sandboxRegistry(db, config);
+  const ownership = createOperationOwnership({
+    store: createOperationOwnershipStore(db),
+  });
+  // The reservation is admitted the way external migration admits it: inside
+  // its own operation, against a placement reservation on the target host.
+  // The fixture hosts are not a host source.
+  const accountStorage = createAccountStorage(
+    db,
+    placementClaimVerifier(placement, ownership),
+  );
   let reservationCreated = false;
   try {
     const ownerContext = await browser.newContext({ ignoreHTTPSErrors: false });
@@ -506,7 +617,7 @@ test("reserved external migration email remains usable by its verified owner", a
         sessionId: session.id,
       }),
     ).toMatchObject({ userId: user.id });
-    await accountStorage.reserveExternalMigration({
+    const reservation = {
       workflowId,
       did,
       handle,
@@ -514,7 +625,31 @@ test("reserved external migration email remains usable by its verified owner", a
       sessionId: session.id,
       targetPdsId: "pds1",
       targetPdsUrl: config.pds.find((pds) => pds.id === "pds1").url,
-    });
+    };
+    if (placement) {
+      const request = { workflowId, targetPdsUrl: reservation.targetPdsUrl };
+      await ownership.run(
+        did,
+        { kind: "external-migration", request, completeOnReturn: true },
+        () =>
+          db.transact(async () => {
+            const placed = await placement.reserve(
+              ownership.currentClaim,
+              "external-migration",
+              createHash("sha256")
+                .update(JSON.stringify(request))
+                .digest("hex"),
+              ["external-target-key"],
+              "pds1",
+            );
+            await accountStorage.reserveExternalMigration({
+              ...reservation,
+              targetPdsUrl: placed.public_target,
+              targetPdsRevision: placed.revision,
+            });
+          }),
+      );
+    } else await accountStorage.reserveExternalMigration(reservation);
     reservationCreated = true;
     await ownerContext.close();
 

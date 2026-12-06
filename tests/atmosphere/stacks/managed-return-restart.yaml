@@ -1,0 +1,7 @@
+# Test-only preload on the owned Entryway service; production images are unchanged.
+services:
+  entryway:
+    environment:
+      NODE_OPTIONS: --import=./tests/support/managed-return-fault-preload.mjs
+      OPERATION_LEASE_MS: "15000"
+      MANAGED_RETURN_FAULT_CONFIG: ${MANAGED_RETURN_FAULT_CONFIG:?managed return config path required}

@@ -65,11 +65,20 @@ incoming-public-journey incoming-public-failures` runs that group alone.
    source PLC head changes, a lost `createAccount` response, the pending account,
    and a restart of Entryway between two admitted steps.
 
-Two further targets run by hand and are not in CI:
+`fresh` also runs a `registry` group: `registry-placement`, `registry-mode-change`
+and `registry-rotation`, the steps of the per-PR `registry` CI job. Four runs
+are local acceptance only and are not in CI, each alone in its own group:
+`./tests/local.sh incoming-late-cutover` (the pinned capability build),
+`./tests/local.sh fresh-group incoming-two-node` (the incoming journey once on
+the two-node PostgreSQL profile in each node order, as one-off evidence),
+`./tests/local.sh fresh-group registry-placement-two-node` and
+`./tests/local.sh fresh-group incoming-mode-change` (a real mode change in both
+directions with a staged migration across an Entryway restart). The
+[registry gates](../../docs/testing.md#registry-gates) say what each proves.
+
+One further incoming target runs by hand and is not in CI:
 `./tests/local.sh fresh-group incoming-public-shapes` runs the journey for empty,
-blob-free, blob-bearing and multi-collection repositories, and
-`./tests/local.sh fresh-group incoming-two-node` runs it once on the two-node
-PostgreSQL profile in each node order, as one-off evidence. See
+blob-free, blob-bearing and multi-collection repositories. See
 [incoming migration targets](../../docs/testing.md#incoming-migration-targets) for
 what each proves, the known defects and what remains outstanding.
 

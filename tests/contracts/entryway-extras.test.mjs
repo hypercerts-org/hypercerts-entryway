@@ -1,3 +1,9 @@
+import {
+  seedRegistry,
+  registryAccountResources,
+} from "../support/registry-fixture.mjs";
+import { openDatabase as openRegistryDatabase } from "../../dist/src/database/connection.js";
+import { testDatabaseConfiguration as registryDatabaseConfiguration } from "../support/database-fixture.mjs";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import assert from "node:assert/strict";
@@ -8,34 +14,35 @@ import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
 import { cidForLex } from "@atproto/lex-cbor";
 import { decodeJwt, decodeProtectedHeader } from "jose";
-import { openTestDatabase } from "../support/database-fixture.mjs";
 import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/migration-custody.js";
 import { createProtocolOperations } from "../../dist/src/compose-protocol-operations.mjs";
 
 async function fixture(t, plcMail) {
-  const db = await openTestDatabase(":memory:");
+  const db = await openRegistryDatabase(await registryDatabaseConfiguration());
   t.after(async () => await db.close());
   const { privateKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
   const rotation = await Secp256k1Keypair.create({ exportable: true });
   const repo = await Secp256k1Keypair.create();
+  const hosts = [
+    {
+      id: "pds1",
+      did: "did:web:pds1.entryway.atmosbox.test",
+      url: "https://pds1.entryway.atmosbox.test",
+      internalUrl: "https://pds1.entryway.atmosbox.test/",
+    },
+  ];
+  const seeded = await seedRegistry(db, hosts);
+  const placement = seeded.placement(db);
   const config = {
     issuer: "https://entryway.atmosbox.test",
     betterAuthSecret: "protocol-operations-test-secret-at-least-32-characters",
     jwtJwk: { ...privateKey.export({ format: "jwk" }), alg: "ES256K" },
-    pds: [
-      {
-        id: "pds1",
-        did: "did:web:pds1.entryway.atmosbox.test",
-        url: "https://pds1.entryway.atmosbox.test",
-        internalUrl: "http://pds1:3000",
-      },
-    ],
   };
   const { did, op } = await plc.createOp({
     signingKey: repo.did(),
     rotationKeys: [rotation.did()],
     handle: "alice.entryway.atmosbox.test",
-    pds: config.pds[0].url,
+    pds: hosts[0].url,
     signer: rotation,
   });
   const row = {
@@ -44,11 +51,15 @@ async function fixture(t, plcMail) {
     email: "alice@example.com",
     status: "active",
     pdsId: "pds1",
+    pdsUrl: new URL(hosts[0].url).toString(),
+    pdsRevision: (await seeded.registry.readHost("pds1")).activeRevision,
   };
   const ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),
   });
   const accounts = {
+    ...registryAccountResources(placement),
+    registryVerifier: seeded.verifier,
     custody: createCustodyInventoryStorage(db),
     ownership,
     serialized: (did, perform, intent) =>
@@ -58,9 +69,6 @@ async function fixture(t, plcMail) {
     ),
     get(id) {
       return [did, row.handle, row.email].includes(id) ? row : null;
-    },
-    pdsFor() {
-      return config.pds[0];
     },
     plcClient: {
       async getLastOp() {
@@ -82,10 +90,16 @@ async function fixture(t, plcMail) {
     db,
     config,
     accounts,
+    registryTransport: (url, options, verifier, maxBytes) => {
+      assert.equal(verifier, seeded.verifier);
+      assert.equal(maxBytes, 1024 * 1024);
+      return fetch(url, options);
+    },
   });
   return {
     db,
     config,
+    hosts,
     accounts,
     row,
     op,
@@ -516,7 +530,7 @@ test("scope references are content-addressed, stable and cannot silently fall ba
 });
 
 test("account inspection and PLC submission use short target-PDS tokens and propagate stock rejections", async (t) => {
-  const { protocolOperations, row, config } = await fixture(t);
+  const { protocolOperations, row, hosts } = await fixture(t);
   const original = globalThis.fetch;
   const calls = [];
   globalThis.fetch = async (url, init) => {
@@ -546,7 +560,7 @@ test("account inspection and PLC submission use short target-PDS tokens and prop
   );
   await protocolOperations.requestPlcOperationSignature(row);
   for (const { url, init } of calls) {
-    assert.equal(new URL(url).origin, config.pds[0].internalUrl);
+    assert.equal(new URL(url).origin, new URL(hosts[0].internalUrl).origin);
     const token = init.headers.authorization.slice(7);
     assert.deepEqual(decodeProtectedHeader(token), {
       alg: "ES256K",
@@ -554,11 +568,119 @@ test("account inspection and PLC submission use short target-PDS tokens and prop
     });
     const payload = decodeJwt(token);
     assert.equal(payload.sub, row.did);
-    assert.equal(payload.aud, config.pds[0].did);
+    assert.equal(payload.aud, hosts[0].did);
     assert.equal(payload.scope, "com.atproto.access");
     assert.equal(payload.exp - payload.iat, 30);
-    assert.equal(init.redirect, "error");
+    // Redirect rejection belongs to registryPdsFetch, not Fetch options;
+    // this controlled seam asserts its verifier and response bound above.
+    assert.ok(init.signal instanceof AbortSignal);
   }
+});
+
+const staleHead = "If-Match does not match the most recent operation";
+async function lostSubmission(t, { headAfterLoss }) {
+  const { protocolOperations, row, accounts, db, op } = await fixture(t);
+  const original = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+  });
+  const prev = (await cidForLex(op)).toString();
+  const operation = { ...op, prev, sig: "retried-signature" };
+  const operationCid = (await cidForLex(operation)).toString();
+  const third = { ...op, prev, sig: "third-signature" };
+  let sends = 0;
+  let respond = () => {
+    throw new DOMException("Controlled timeout", "TimeoutError");
+  };
+  globalThis.fetch = async (url) => {
+    if (!String(url).endsWith("com.atproto.identity.submitPlcOperation"))
+      return Response.json({});
+    sends++;
+    return respond();
+  };
+  const store = createOperationOwnershipStore(db);
+  const submit = () =>
+    protocolOperations.submitPlcOperation(row, { operation });
+  const head = headAfterLoss({ op, operation, third });
+  accounts.plcClient.getLastOp = async () => head.current;
+  await assert.rejects(submit());
+  const first = await store.pendingExternal(row.did);
+  assert.equal(first.state, "dispatched");
+  await assert.rejects(submit(), { code: "OperationRecoveryRequired" });
+  assert.equal(sends, 1);
+  await store.approveRecovery({
+    operationId: first.operationId,
+    externalAttemptId: first.id,
+    executionAttemptId: first.executionAttemptId,
+    target: first.target,
+    dispatcherIsolationReference: "fixture:old-continuation-completed",
+    upstreamDrainReference: "fixture:remote-completion-barrier",
+    action: "retry-if-safe",
+  });
+  return {
+    store,
+    db,
+    row,
+    first,
+    protocolOperations,
+    submit,
+    operationCid,
+    sends: () => sends,
+    respond: (next) => {
+      respond = next;
+    },
+  };
+}
+
+test("a landed submission whose response was lost is acknowledged by observation and never re-sent or rejected", async (t) => {
+  const f = await lostSubmission(t, {
+    headAfterLoss: ({ operation }) => ({ current: operation }),
+  });
+  await f.submit();
+  assert.equal(f.sends(), 1);
+  const rows = await f.db.read("external_operation_attempts");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, f.first.id);
+  assert.equal(rows[0].state, "acknowledged");
+  assert.equal(await f.store.pendingExternal(f.row.did), null);
+});
+
+test("an unapplied lost submission is retried once and a stale-predecessor answer settles that retry", async (t) => {
+  const f = await lostSubmission(t, {
+    headAfterLoss: ({ op }) => ({ current: op }),
+  });
+  f.respond(() =>
+    Response.json(
+      { error: "InvalidRequest", message: staleHead },
+      { status: 400 },
+    ),
+  );
+  await assert.rejects(f.submit(), { error: "InvalidRequest" });
+  assert.equal(f.sends(), 2);
+  const rows = await f.db.read("external_operation_attempts");
+  assert.equal(rows.length, 2);
+  const retry = rows.find((r) => r.id !== f.first.id);
+  assert.equal(retry.state, "rejected");
+  assert.deepEqual(JSON.parse(retry.result), {
+    status: 400,
+    error: "InvalidRequest",
+    reason: "stale-predecessor",
+  });
+  assert.deepEqual(JSON.parse(rows.find((r) => r.id === f.first.id).result), {
+    recovery: "unapplied",
+  });
+  assert.equal(await f.store.pendingExternal(f.row.did), null);
+  assert.equal((await f.db.read("operation_admissions")).length, 0);
+  await f.protocolOperations.requestPlcOperationSignature(f.row);
+});
+
+test("a diverged lost submission is not sent after approval and stays pending", async (t) => {
+  const f = await lostSubmission(t, {
+    headAfterLoss: ({ third }) => ({ current: third }),
+  });
+  await assert.rejects(f.submit(), { code: "OperationRecoveryRequired" });
+  assert.equal(f.sends(), 1);
+  assert.equal((await f.store.pendingExternal(f.row.did)).id, f.first.id);
 });
 
 test("parallel protocol attempt reservations preserve the configured limit", async (t) => {

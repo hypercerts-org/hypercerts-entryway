@@ -1,21 +1,30 @@
 import type { BrandTokens, TrustedBrandClientIds } from "./branding-types.js";
 
+/** The neutral Certified palette, used when no trusted client is selected. */
 export const DEFAULT_BRAND: BrandTokens = {
   id: "entryway",
   name: "Entryway",
-  page: "#f4f3ef",
-  surface: "#ffffff",
-  text: "#18332c",
-  muted: "#52655c",
-  border: "#c8d1cb",
-  accent: "#194e3b",
+  page: "#e7e7e7",
+  surface: "#f7f7f7",
+  text: "#1a130f",
+  muted: "#666",
+  border: "#dedede",
+  accent: "#1a130f",
   accentText: "#ffffff",
-  focus: "#087a58",
+  focus: "#1a130f",
 };
+
+// Tokens the trusted palettes share. They are not derived from the neutral
+// palette, so changing it does not restyle a trusted client.
+const TRUSTED_BASE = {
+  surface: "#ffffff",
+  border: "#c8d1cb",
+  accentText: "#ffffff",
+} as const;
 
 const TRUSTED_BRANDS: Readonly<Record<"primary" | "secondary", BrandTokens>> = {
   primary: {
-    ...DEFAULT_BRAND,
+    ...TRUSTED_BASE,
     id: "hypercerts",
     name: "Hypercerts",
     page: "#f5f6fb",
@@ -25,7 +34,7 @@ const TRUSTED_BRANDS: Readonly<Record<"primary" | "secondary", BrandTokens>> = {
     focus: "#2844ac",
   },
   secondary: {
-    ...DEFAULT_BRAND,
+    ...TRUSTED_BASE,
     id: "hypercerts-secondary",
     name: "Hypercerts test client",
     page: "#f1f7f7",

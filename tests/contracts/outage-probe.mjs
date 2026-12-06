@@ -10,16 +10,12 @@ import {
   generateKeyPair,
   importJWK,
 } from "jose";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 
 const phase = process.env.OUTAGE_PHASE;
 if (!["before", "outage", "after", "restart"].includes(phase))
   throw new Error("OUTAGE_PHASE must be before, outage, after or restart");
-const config = JSON.parse(
-  await readFile(
-    process.env.SERVICE_CONFIG_PATH ?? "/config/config.json",
-    "utf8",
-  ),
-);
+const config = await readSandboxConfig();
 const statePath = "/resilience-private/state.json";
 const artifactDir = process.env.ARTIFACT_DIRECTORY ?? "/app/artifacts";
 const report = {

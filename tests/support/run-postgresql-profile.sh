@@ -40,7 +40,8 @@ if [[ "$reuse_sandbox" == 1 ]]; then
   compose up -d --wait entryway-postgres entryway 2>&1 | tee "$ACCEPTANCE_REPORT_DIR/up.log"
 else
   "$root/tests/local.sh" prepare 2>&1 | tee "$ACCEPTANCE_REPORT_DIR/prepare.log"
-  "$root/tests/local.sh" up 2>&1 | tee "$ACCEPTANCE_REPORT_DIR/up.log"
+  # The profile uses only the test image.
+  TEST_IMAGES=${TEST_IMAGES:-test} "$root/tests/local.sh" up 2>&1 | tee "$ACCEPTANCE_REPORT_DIR/up.log"
 fi
 probe() {
   local phase="$1"

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import express from "express";
-import { openTestDatabase } from "../../../tests/support/database-fixture.mjs";
+import { testDatabaseConfiguration } from "../../../tests/support/database-fixture.mjs";
+import { openDatabase } from "../../../dist/src/database/connection.js";
+import { seedRegistry } from "../../../tests/support/registry-fixture.mjs";
 import {
   createOperationOwnership,
   noExternalResult,
@@ -11,8 +13,16 @@ import { mountOperationRecoveryRoutes } from "../../../dist/src/features/account
 import { createSignupForm } from "../../../dist/src/features/account-registration/page.mjs";
 
 test("operator recovery requires Entryway authorization and exact nonreplayable attempt while preserving saved signup context", async (t) => {
-  const db = await openTestDatabase();
+  const db = await openDatabase(await testDatabaseConfiguration());
   t.after(() => db.close());
+  const seeded = await seedRegistry(db, [
+    {
+      id: "pds1",
+      did: "did:web:pds.example.test",
+      url: "https://pds.example.test/",
+    },
+  ]);
+  const placement = seeded.placement(db);
   const ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),
     heartbeatMs: 0,
@@ -124,6 +134,7 @@ test("operator recovery requires Entryway authorization and exact nonreplayable 
   const form = createSignupForm({
     db,
     accounts: {
+      placement,
       ownership,
       storage: {
         listByEmail: async () => [account],
@@ -132,7 +143,6 @@ test("operator recovery requires Entryway authorization and exact nonreplayable 
       },
     },
     config: {
-      pds: [{ id: "pds1", url: target }],
       handleDomains: [".example.test"],
     },
     fields: () => "",
@@ -218,7 +228,7 @@ test("operator recovery requires Entryway authorization and exact nonreplayable 
 });
 
 test("status accepts the arrival resource and refuses other resource shapes", async (t) => {
-  const db = await openTestDatabase();
+  const db = await openDatabase(await testDatabaseConfiguration());
   t.after(() => db.close());
   const ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),

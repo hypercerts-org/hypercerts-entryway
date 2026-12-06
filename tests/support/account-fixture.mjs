@@ -1,29 +1,38 @@
 import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
-import { openTestDatabase } from "./database-fixture.mjs";
+import { openDatabase } from "../../dist/src/database/connection.js";
+import { testDatabaseConfiguration } from "./database-fixture.mjs";
+import {
+  insertPlacedAccount as insertPlacedAccountThroughPlacement,
+  seedRegistry,
+} from "./registry-fixture.mjs";
 
 export async function fixture(
   t,
   reply,
-  { path = ":memory:", ownershipFactory } = {},
+  {
+    path = ":memory:",
+    ownershipFactory,
+    placement,
+    placementFactory,
+    registryVerifier,
+  } = {},
 ) {
   const rotation = await Secp256k1Keypair.create({ exportable: true });
   const offline = await Secp256k1Keypair.create();
+  const host = {
+    id: "pds1",
+    url: "https://pds1.entryway.atmosbox.test/",
+    internalUrl: "https://pds1.entryway.atmosbox.test/",
+    did: "did:web:pds1.entryway.atmosbox.test",
+    adminPassword: "test-admin",
+  };
   const config = {
     plcRecoveryKeyDid: offline.did(),
     plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
     plcUrl: "https://plc.invalid",
     handleDomains: [".entryway.atmosbox.test"],
-    pds: [
-      {
-        id: "pds1",
-        url: "https://pds1.entryway.atmosbox.test",
-        internalUrl: "http://pds1:3000",
-        did: "did:web:pds1.entryway.atmosbox.test",
-        adminPassword: "test-admin",
-      },
-    ],
   };
   const calls = [];
   const remote = new Map();
@@ -43,6 +52,17 @@ export async function fixture(
       return Response.json({
         signingKey: (await Secp256k1Keypair.create()).did(),
       });
+    // A 0.5.36-like destination has no reserveKemKey route and answers with the
+    // catch-all's pre-auth 400; a 0.6.0-like
+    // fixture answers through `reply` with its reserved key.
+    if (method === "com.atproto.server.reserveKemKey")
+      return Response.json(
+        {
+          error: "InvalidRequest",
+          message: "No service configured for com.atproto.server.reserveKemKey",
+        },
+        { status: 400 },
+      );
     if (method === "com.atproto.server.createAccount") {
       remote.set(body.did, {
         did: body.did,
@@ -84,16 +104,27 @@ export async function fixture(
     }
     return Response.json({});
   };
-  let db = await openTestDatabase(path);
+  let db = await openDatabase(await testDatabaseConfiguration(path));
   t.after(async () => {
     globalThis.fetch = previous;
     await db.close();
   });
+  // Tests may supply a stub placement; otherwise the fixture seeds a real
+  // registry host and composes the product over it through the controlled
+  // registry transport above.
+  const seedOptions = registryVerifier ? [{ verifier: registryVerifier }] : [];
+  const seeded =
+    placement || placementFactory
+      ? undefined
+      : await seedRegistry(db, [host], ...seedOptions);
   let accounts;
   const boot = async () => {
     accounts = await createAccounts({
       db,
       config,
+      registryVerifier: registryVerifier ?? seeded?.verifier,
+      placement: placementFactory?.(db) ?? placement ?? seeded?.placement(db),
+      registryTransport: (url, options) => fetch(url, options),
       ...(ownershipFactory ? { ownership: ownershipFactory(db) } : {}),
     });
     accounts.plcClient.getLastOp = async (did) => plcHeads.get(did);
@@ -115,7 +146,7 @@ export async function fixture(
   await boot();
   const recover = async (resource, action = "retry-if-safe") => {
     const attempt = await accounts.ownership.pendingExternal(resource);
-    if (!attempt) throw Error("Missing pending fixture attempt");
+    if (!attempt) throw new Error("Missing pending fixture attempt");
     // This controlled transport has already returned; there is no queued work.
     // Real process/upstream isolation is exercised separately by the AiaB drill.
     await accounts.ownership.approveRecovery({
@@ -144,13 +175,15 @@ export async function fixture(
       return accounts;
     },
     config,
+    hosts: [host],
+    seeded,
     calls,
     recover,
     remote,
     plcHeads,
     async reopen() {
       await db.close();
-      db = await openTestDatabase(path);
+      db = await openDatabase(await testDatabaseConfiguration(path));
       await boot();
     },
   };
@@ -160,3 +193,18 @@ export const alice = {
   handle: "alice.entryway.atmosbox.test",
   pdsId: "pds1",
 };
+
+/** Insert a synthetic account row through the real placement authority — the
+ * claim, reservation and first dispatch that registration itself performs —
+ * so the storage host guard admits a test-written row. */
+export async function insertPlacedAccount(f, row) {
+  await insertPlacedAccountThroughPlacement(
+    {
+      db: f.db,
+      placement: f.accounts.placement,
+      ownership: f.accounts.ownership,
+      storage: f.accounts.storage,
+    },
+    row,
+  );
+}

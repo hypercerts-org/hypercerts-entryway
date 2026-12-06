@@ -5,10 +5,15 @@ import { Secp256k1Keypair } from "@atproto/crypto";
 import { createServiceJwt } from "@atproto/xrpc-server";
 import * as plc from "@did-plc/lib";
 import { mountXrpc } from "../../dist/src/compose-protocol.mjs";
-import { openTestDatabase } from "../support/database-fixture.mjs";
+import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
+import { openDatabase } from "../../dist/src/database/connection.js";
+import {
+  seedRegistry,
+  registryAccountResources,
+} from "../support/registry-fixture.mjs";
 
 test("entryway verifies real service JWT signature, audience, method, subject and replay", async () => {
-  const db = await openTestDatabase(":memory:");
+  const db = await openDatabase(await testDatabaseConfiguration());
   try {
     const signer = await Secp256k1Keypair.create();
     const { did, op } = await plc.createOp({
@@ -18,11 +23,23 @@ test("entryway verifies real service JWT signature, audience, method, subject an
       pds: "https://pds1.entryway.atmosbox.test",
       signer,
     });
-    const account = { did, status: "active" };
+    const seeded = await seedRegistry(db, [
+      {
+        id: "pds1",
+        did: "did:web:pds1.entryway.atmosbox.test",
+        url: "https://pds1.entryway.atmosbox.test/",
+      },
+    ]);
+    const account = {
+      did,
+      status: "active",
+      pdsId: "pds1",
+      pdsRevision: 1,
+      pdsUrl: "https://pds1.entryway.atmosbox.test/",
+    };
     const doc = plc.formatDidDoc({ did, ...op });
     const config = {
       serviceDid: "did:web:entryway.atmosbox.test",
-      pds: [{ did: "did:web:pds1.entryway.atmosbox.test" }],
       jwtJwk: {
         ...generateKeyPairSync("ec", {
           namedCurve: "secp256k1",
@@ -38,6 +55,7 @@ test("entryway verifies real service JWT signature, audience, method, subject an
       db,
       config,
       accounts: {
+        ...registryAccountResources(seeded.placement(db)),
         get: (id) => (id === did ? account : null),
         plcClient: { getDocument: async () => doc },
       },

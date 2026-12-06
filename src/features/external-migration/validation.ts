@@ -98,34 +98,60 @@ export function validateJournaledOperation(value: unknown, cid: unknown): void {
   )
     invalid("ManualRecoveryRequired", "Journaled PLC operation is invalid");
 }
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0;
+const isHttpsUrl = (value: unknown): boolean =>
+  typeof value === "string" && value.startsWith("https://");
+const isTimestamp = (value: unknown): boolean =>
+  typeof value === "string" && Number.isFinite(Date.parse(value));
+const isCounter = (value: unknown, minimum: number): boolean =>
+  Number.isSafeInteger(value) && Number(value) >= minimum;
+
+function hasValidOwnerFields(value: Record<string, unknown>): boolean {
+  return (
+    typeof value.id === "string" &&
+    /^[A-Za-z0-9_-]{1,100}$/.test(value.id) &&
+    isPlcDid(value.did) &&
+    isNonEmptyString(value.ownerUserId) &&
+    typeof value.ownerEmail === "string" &&
+    value.ownerEmail.includes("@") &&
+    isNonEmptyString(value.ownerSessionReference)
+  );
+}
+
+function hasValidPlacementFields(value: Record<string, unknown>): boolean {
+  return (
+    isHttpsUrl(value.sourcePdsUrl) &&
+    isNonEmptyString(value.targetPdsId) &&
+    isHttpsUrl(value.targetPdsUrl) &&
+    (value.authorityOperationId === undefined ||
+      isNonEmptyString(value.authorityOperationId)) &&
+    (value.targetPdsRevision === undefined ||
+      isCounter(value.targetPdsRevision, 1))
+  );
+}
+
+function hasValidProgressFields(value: Record<string, unknown>): boolean {
+  return (
+    typeof value.handle === "string" &&
+    /^[a-z0-9.-]{3,253}$/.test(value.handle) &&
+    phases.includes(value.phase as MigrationPhase) &&
+    isCounter(value.version, 0) &&
+    isTimestamp(value.createdAt) &&
+    isTimestamp(value.updatedAt)
+  );
+}
+
+function hasValidWorkflowFields(value: Record<string, unknown>): boolean {
+  return (
+    hasValidOwnerFields(value) &&
+    hasValidPlacementFields(value) &&
+    hasValidProgressFields(value)
+  );
+}
+
 export function validateMigrationWorkflow(value: unknown): MigrationWorkflow {
-  if (
-    !isRecord(value) ||
-    typeof value.id !== "string" ||
-    !/^[A-Za-z0-9_-]{1,100}$/.test(value.id) ||
-    !isPlcDid(value.did) ||
-    typeof value.ownerUserId !== "string" ||
-    !value.ownerUserId ||
-    typeof value.ownerEmail !== "string" ||
-    !value.ownerEmail.includes("@") ||
-    typeof value.ownerSessionReference !== "string" ||
-    !value.ownerSessionReference ||
-    typeof value.sourcePdsUrl !== "string" ||
-    !value.sourcePdsUrl.startsWith("https://") ||
-    typeof value.targetPdsId !== "string" ||
-    !value.targetPdsId ||
-    typeof value.targetPdsUrl !== "string" ||
-    !value.targetPdsUrl.startsWith("https://") ||
-    typeof value.handle !== "string" ||
-    !/^[a-z0-9.-]{3,253}$/.test(value.handle) ||
-    !phases.includes(value.phase as MigrationPhase) ||
-    !Number.isSafeInteger(value.version) ||
-    Number(value.version) < 0 ||
-    typeof value.createdAt !== "string" ||
-    !Number.isFinite(Date.parse(value.createdAt)) ||
-    typeof value.updatedAt !== "string" ||
-    !Number.isFinite(Date.parse(value.updatedAt))
-  )
+  if (!isRecord(value) || !hasValidWorkflowFields(value))
     return invalid(
       "ManualRecoveryRequired",
       "Stored migration workflow is invalid",
@@ -155,6 +181,11 @@ export function validateMigrationWorkflow(value: unknown): MigrationWorkflow {
     return invalid(
       "ManualRecoveryRequired",
       "Stored target repository key is invalid",
+    );
+  if (value.targetKemKey !== undefined && !isDidKey(value.targetKemKey))
+    return invalid(
+      "ManualRecoveryRequired",
+      "Stored target KEM key is invalid",
     );
   if (
     value.handoffOperation !== undefined ||

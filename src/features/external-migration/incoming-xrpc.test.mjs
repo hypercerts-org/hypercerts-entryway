@@ -196,6 +196,44 @@ test("a superseded code fails like an unknown one and the renewed code works", a
   assert.equal(s.f.publicationAttempts.length, 1);
 });
 
+test("submitPlcOperation tells a changed destination from an unavailable one", async (t) => {
+  const s = await begin(t);
+  // Host revisions are immutable; a drifted saved contract is the registry
+  // form of a changed destination.
+  await query(
+    s.f.db,
+    "UPDATE arrivals SET endpoint = 'https://changed.example.test/' WHERE operation_id = ?",
+    [s.prepared.operationId],
+    "run",
+  );
+  const changed = await submit(s);
+  assert.equal(changed.status, 409);
+  assert.deepEqual(changed.json, {
+    error: "ArrivalDestinationChanged",
+    message:
+      "The destination's configuration changed after this arrival was prepared. Prepare the arrival again.",
+  });
+  assert.equal(s.f.publicationAttempts.length, 0);
+});
+
+test("submitPlcOperation keeps the temporary refusal for an unavailable host on the saved revision", async (t) => {
+  const s = await begin(t);
+  const { placement } = s.f;
+  const reserve = placement.reserve.bind(placement);
+  placement.reserve = async () => {
+    throw new Error("PdsLifecycleIneligible");
+  };
+  const refused = await submit(s);
+  placement.reserve = reserve;
+  assert.equal(refused.status, 409);
+  assert.deepEqual(refused.json, {
+    error: "PdsLifecycleIneligible",
+    message:
+      "The saved destination cannot accept this arrival. Keep the original offer and try again later.",
+  });
+  assert.equal(s.f.publicationAttempts.length, 0);
+});
+
 test("an unsigned or wrongly signed handoff is refused before publication", async (t) => {
   const s = await begin(t);
   const stranger = await Secp256k1Keypair.create();
@@ -752,7 +790,7 @@ test("a completed arrival is not reported on a repeat prepare", async (t) => {
 async function ordinaryFamily(f) {
   const minted = await f.legacy.arrivalSessions.prepare({
     did: f.did,
-    pdsId: f.config.pds[0].id,
+    pdsId: f.hosts[0].id,
   });
   await f.legacy.arrivalSessions.persist(minted);
   return minted;
@@ -955,14 +993,14 @@ for (const fault of ["unavailable", "head-race"])
 
 /** A hosted account that appeared after the arrival was prepared. */
 const host = (f, fields) =>
-  f.storage.insertAccount(
+  f.insertPlacedAccount(
     {
       did: `did:plc:${"b".repeat(24)}`,
       email: "someone-else@example.test",
       emailVerified: true,
       handle: "someone.example.test",
       pdsId: "pds1",
-      pdsUrl: "https://destination.example.test",
+      pdsUrl: "https://destination.example.test/",
       status: "active",
       createdAt: new Date().toISOString(),
       ...fields,
@@ -1255,6 +1293,9 @@ test("the password commitment is keyed: the digest depends on the server key and
               handle: saved.handle,
               pdsId: saved.pdsId,
               endpoint: saved.endpoint,
+              ...(saved.plcEndpoint === undefined
+                ? {}
+                : { plcEndpoint: saved.plcEndpoint }),
               sourcePlcHead: saved.sourcePlcHead,
               generation: aggregate.admissions.find(
                 (item) => item.method === incomingCreationMethod,
@@ -1450,4 +1491,150 @@ test("a late initial-password install is refused on an active account with no pa
     false,
   );
   assert.equal(await f.legacy.hasPassword(f.did), false);
+});
+
+const kemInvite = async (s) => ({
+  handle,
+  inviteCode: await invite(s.f),
+});
+const reservedKem = async (f) =>
+  (await rows(f, "arrival_reservations")).map((row) => row.kem_key);
+
+test("a destination that reserves a KEM key has it persisted with the signing key and named by the move", async (t) => {
+  const s = await published(t);
+  const kemKey = (await P256Keypair.create()).did();
+  s.f.backendState.kemReply = { body: { kemKey } };
+  const response = await create(s, await kemInvite(s));
+  assert.equal(response.status, 200, response.text);
+  assert.deepEqual(await reservedKem(s.f), [kemKey]);
+  const [placement] = await rows(s.f, "pds_placement_reservations");
+  assert.ok(
+    JSON.parse(placement.target_steps).includes("incoming-kem-reservation"),
+  );
+  const move = await savedMove(s.f);
+  assert.equal(move.verificationMethods.atproto_kem, kemKey);
+  assert.equal(
+    move.verificationMethods.atproto,
+    (await rows(s.f, "arrival_reservations"))[0].signing_key,
+  );
+  assert.ok(!JSON.stringify(response.json).includes(kemKey));
+});
+
+for (const [name, reply] of [
+  ["HTTP 501", { status: 501, body: {} }],
+  [
+    "the 0.5.36 catch-all 400 (No service configured)",
+    {
+      status: 400,
+      body: {
+        error: "InvalidRequest",
+        message: "No service configured for com.atproto.server.reserveKemKey",
+      },
+    },
+  ],
+  [
+    "XRPC MethodNotImplemented",
+    { status: 400, body: { error: "MethodNotImplemented" } },
+  ],
+  ["404 for an unknown method", { status: 404, body: {} }],
+]) {
+  test(`a destination answering ${name} holds no KEM key and the move names none`, async (t) => {
+    const s = await published(t);
+    s.f.backendState.kemReply = reply;
+    const response = await create(s, await kemInvite(s));
+    assert.equal(response.status, 200, response.text);
+    assert.deepEqual(await reservedKem(s.f), [null]);
+    assert.equal(
+      (await savedMove(s.f)).verificationMethods.atproto_kem,
+      undefined,
+    );
+  });
+}
+
+for (const [name, reply] of [
+  ["a 5xx", { status: 503, body: { error: "Unavailable" } }],
+  [
+    "an authorization refusal",
+    { status: 401, body: { error: "AuthRequired" } },
+  ],
+  ["a refusal", { status: 400, body: { error: "InvalidRequest" } }],
+  [
+    "the No-service message for a different method",
+    {
+      status: 400,
+      body: {
+        error: "InvalidRequest",
+        message:
+          "No service configured for com.atproto.server.reserveSigningKey",
+      },
+    },
+  ],
+  [
+    "a 400 InvalidRequest with another message",
+    {
+      status: 400,
+      body: {
+        error: "InvalidRequest",
+        message: 'Input must have the property "did"',
+      },
+    },
+  ],
+  ["a body with no key", { status: 200, body: {} }],
+  ["a null key", { status: 200, body: { kemKey: null } }],
+  ["a malformed key", { status: 200, body: { kemKey: "not-a-key" } }],
+  // Matches the did:key shape but does not parse as a supported key.
+  ["an unparseable did:key", { status: 200, body: { kemKey: "did:key:z1" } }],
+]) {
+  test(`${name} from reserveKemKey fails closed with no move and no account`, async (t) => {
+    const s = await published(t);
+    s.f.backendState.kemReply = reply;
+    const response = await create(s, await kemInvite(s));
+    assert.notEqual(response.status, 200);
+    assert.equal(response.status, 502, response.text);
+    assert.equal(response.json.error, "AccountUnavailable");
+    assert.equal(s.f.backendState.creates, 0);
+    assert.equal(
+      (await rows(s.f, "arrival_signed_operations")).filter(
+        (row) => row.kind === "destination-move",
+      ).length,
+      0,
+    );
+    assert.deepEqual(await reservedKem(s.f), [null]);
+  });
+}
+
+/** The source's document names its own `#atproto_kem` key, so the handoff and
+ * the destination move are relocated from a document that carries one. */
+async function publishedWithPreviousKem(t) {
+  const f = await fixture(t, "modern", "previous-kem");
+  const h = await incomingHttp(t, f);
+  const prepared = await f.prepare();
+  const previousKem = prepared.handoff.verificationMethods.atproto_kem;
+  assert.match(previousKem, /^did:key:z/);
+  const operation = await plc.signOperation(prepared.handoff, f.source);
+  const s = { f, h, prepared, operation };
+  const ok = await submit(s);
+  assert.equal(ok.status, 200, ok.text);
+  return { ...s, previousKem };
+}
+
+test("the previous host's KEM key is omitted from the destination move when the destination reports none", async (t) => {
+  const s = await publishedWithPreviousKem(t);
+  s.f.backendState.kemReply = { status: 501, body: {} };
+  const response = await create(s, await kemInvite(s));
+  assert.equal(response.status, 200, response.text);
+  assert.equal(
+    (await savedMove(s.f)).verificationMethods.atproto_kem,
+    undefined,
+  );
+});
+
+test("the destination's reserved KEM key replaces the previous host's key in the move", async (t) => {
+  const s = await publishedWithPreviousKem(t);
+  const kemKey = (await P256Keypair.create()).did();
+  assert.notEqual(kemKey, s.previousKem);
+  s.f.backendState.kemReply = { body: { kemKey } };
+  const response = await create(s, await kemInvite(s));
+  assert.equal(response.status, 200, response.text);
+  assert.equal((await savedMove(s.f)).verificationMethods.atproto_kem, kemKey);
 });

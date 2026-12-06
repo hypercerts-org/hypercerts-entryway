@@ -348,24 +348,36 @@ for (const [name, code, mutate] of refusals)
     assert.equal((await f.arrivals.readArrivalAccess(f.did)).complete, false);
   });
 
-test("changed placement and unavailable backend refuse without dispatch", async (t) => {
+test("a drifted saved destination and an unavailable backend refuse without dispatch", async (t) => {
   const { f, op } = await bound(t);
-  f.config.pds[0].url = "https://elsewhere.example.test";
+  // Host revisions are immutable; drift the saved contract instead of the
+  // configured host list.
+  await query(
+    f.db,
+    "UPDATE arrivals SET endpoint = 'https://elsewhere.example.test/'",
+    [],
+    "run",
+  );
   await assert.rejects(asUser(f, op), hasCode("OperationConflict"));
-  f.config.pds[0].url = "https://destination.example.test";
+  await query(
+    f.db,
+    "UPDATE arrivals SET endpoint = 'https://destination.example.test/'",
+    [],
+    "run",
+  );
   f.backendState.mode = "network";
   await assert.rejects(asUser(f, op), hasCode("AccountUnavailable"));
   f.backendState.mode = "normal";
   await assertUntouched(f, op);
 });
 
-test("a placement host removed from configuration is the documented conflict", async (t) => {
+test("a saved arrival whose host no longer resolves is the documented conflict", async (t) => {
   const { f, op } = await bound(t);
-  const [removed] = f.config.pds.splice(0, 1);
+  await query(f.db, "UPDATE arrivals SET pds_id = 'removed'", [], "run");
   try {
     await assert.rejects(asUser(f, op), hasCode("OperationConflict"));
   } finally {
-    f.config.pds.unshift(removed);
+    await query(f.db, "UPDATE arrivals SET pds_id = 'pds1'", [], "run");
   }
   await assertUntouched(f, op);
 });

@@ -1,4 +1,4 @@
-import { escapeHtml } from "../../ui/html.mjs";
+import { renderSignup } from "#entryway-ssr/account-registration";
 import { registrationAccountForEmail } from "./create-account.js";
 import {
   createPendingArrivalGuard,
@@ -23,15 +23,19 @@ const signupState = (recoveryRequired, retry) => {
   };
 };
 
-export function createSignupForm({ db, config, accounts, fields }) {
-  const signupForm = async (flow, browser) => {
+export function createSignupForm({ db, config, accounts }) {
+  /** The signup form for a verified email, or the pending-arrival notice.
+   * `error` is shown above the form after a refused creation. */
+  const signupForm = async (flow, browser, { error = "" } = {}) => {
+    const base = { flow: flow.id, csrf: browser.csrf, error };
     const account = flow.authEmail
       ? await registrationAccountForEmail(accounts.storage, flow.authEmail)
       : null;
     // An unfinished incoming arrival is not an unfinished signup: never offer
     // to "retry" or complete it here.
     if (await createPendingArrivalGuard(accounts.storage).isPending(account))
-      return `<p role="status">${escapeHtml(pendingArrivalMessage)}</p><p><a href="/incoming">Review your incoming migration</a></p>`;
+      return renderSignup({ ...base, pendingArrival: pendingArrivalMessage })
+        .body;
     const attempt = flow.authEmail
       ? await accounts.ownership?.pendingExternal(`email:${flow.authEmail}`)
       : null;
@@ -54,28 +58,24 @@ export function createSignupForm({ db, config, accounts, fields }) {
     }
     const initialHandle = retry
       ? pending.handle
-      : (hintedHandle ?? available?.[0] ?? "");
-    const handleHelp = config.publicHandles
-      ? `Available public test handles: ${available?.map(escapeHtml).join(", ") || "all current handles are reserved; sign in to an existing account"}.`
-      : `Use a name ending in ${escapeHtml(config.handleDomains?.[0] ?? ".entryway.test")}.`;
-    const suggestions = config.publicHandles
-      ? `<datalist id="public-handles">${available?.map((handle) => `<option value="${escapeHtml(handle)}">`).join("") ?? ""}</datalist>`
-      : "";
+      : (hintedHandle ?? available[0] ?? "");
     const reservedInvite = flow.authEmail
       ? (await db.get("entryway:invite-reservations", flow.authEmail))?.code
       : undefined;
-    const inviteInput =
+    const invite =
       config.inviteCodeRequired ||
       config.invites ||
       (await db.list("entryway:invites")).length
-        ? `<label for="inviteCode">Invite code${config.inviteCodeRequired ? "" : " (optional)"}</label><input id="inviteCode" name="inviteCode" value="${escapeHtml(reservedInvite ?? "")}" ${config.inviteCodeRequired ? "required" : ""} ${reservedInvite ? "readonly" : ""}>`
-        : "";
-    const pdsOptions = config.pds
-      .map((p) => {
-        const selected = retry && p.id === pending.pdsId ? " selected" : "";
-        return `<option value="${escapeHtml(p.id)}"${selected}>${escapeHtml(p.id)} — ${escapeHtml(p.url)}</option>`;
-      })
-      .join("");
+        ? {
+            required: Boolean(config.inviteCodeRequired),
+            value: reservedInvite ?? "",
+            readonly: Boolean(reservedInvite),
+          }
+        : null;
+    const choices = retry
+      ? [{ id: pending.pdsId, url: pending.pdsUrl }]
+      : await accounts.placement.choices();
+    const serversUnavailable = !retry && !choices.length;
     const { intro, button } = signupState(recoveryRequired, retry);
     const locked = retry || Boolean(hintedHandle);
     // An editable hosted handle takes only the name; the server appends this
@@ -86,16 +86,34 @@ export function createSignupForm({ db, config, accounts, fields }) {
         : "";
     const placeholder =
       config.publicHandles?.[0] ?? (suffix ? "alice" : "alice.entryway.test");
-    const handleInput = `<input id="handle" name="handle" placeholder="${escapeHtml(placeholder)}" value="${escapeHtml(initialHandle)}" ${locked ? "readonly" : ""} ${config.publicHandles ? 'list="public-handles"' : ""} aria-describedby="handle-help" required>`;
-    const handleField = suffix
-      ? `<div style="display:flex;align-items:center;gap:.25rem">${handleInput}<span id="handle-suffix" style="white-space:nowrap">${escapeHtml(suffix)}</span></div>`
-      : handleInput;
-    const handleHint = suffix
-      ? "Enter a name and " +
-        escapeHtml(suffix) +
-        " is added for you. A full handle containing a dot is used as typed."
-      : handleHelp;
-    return `<p>${intro}</p><form method="post" action="/auth/account">${fields(flow, browser)}<label for="handle">Handle</label>${handleField}${suggestions}<small id="handle-help">${handleHint}</small><label for="pdsId">Personal data server</label><select id="pdsId" name="pdsId" ${retry ? "disabled" : ""}>${pdsOptions}</select>${inviteInput}<button ${recoveryRequired ? "disabled" : ""}>${button}</button></form>`;
+    const hint = suffix
+      ? `Enter a name and ${suffix} is added for you. A full handle containing a dot is used as typed.`
+      : config.publicHandles
+        ? `Available public test handles: ${available.join(", ") || "all current handles are reserved; sign in to an existing account"}.`
+        : `Use a name ending in ${config.handleDomains?.[0] ?? ".entryway.test"}.`;
+    return renderSignup({
+      ...base,
+      intro,
+      button,
+      disabled: recoveryRequired,
+      handle: {
+        value: initialHandle,
+        placeholder,
+        readonly: locked,
+        suffix,
+        hint,
+        suggestions: config.publicHandles ? available : null,
+      },
+      servers: choices.map((p) => ({
+        id: p.id,
+        url: p.url,
+        selected: retry && p.id === pending.pdsId,
+      })),
+      serverLocked: retry,
+      chooseServer: !retry && choices.length > 0,
+      serversUnavailable,
+      invite,
+    }).body;
   };
   return signupForm;
 }

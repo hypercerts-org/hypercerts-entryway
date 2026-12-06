@@ -1,8 +1,21 @@
 // Read-only compatibility probe. An invalid empty subject cannot change an account.
+// Runs in the entryway container; host URLs come from the served registry.
 import { readFileSync } from "node:fs";
+import { loadDatabaseConfiguration } from "../../dist/src/config.mjs";
+import {
+  openSandboxDatabase,
+  sandboxPlacementHosts,
+} from "./sandbox-registry.mjs";
 const config = JSON.parse(
   readFileSync(process.env.SERVICE_CONFIG_PATH, "utf8"),
 );
+const db = await openSandboxDatabase(loadDatabaseConfiguration(process.env));
+let hosts;
+try {
+  hosts = await sandboxPlacementHosts(db, config);
+} finally {
+  await db.close();
+}
 const call = async (url, options) => {
   const response = await fetch(url, {
     ...options,
@@ -23,7 +36,10 @@ const moderation = await call(
   },
 );
 const descriptions = [];
-for (const origin of [config.issuer, ...config.pds.map((p) => p.url)]) {
+for (const origin of [
+  config.issuer,
+  ...hosts.map((host) => new URL(host.url).origin),
+]) {
   const result = await call(`${origin}/xrpc/com.atproto.server.describeServer`);
   descriptions.push({
     origin,

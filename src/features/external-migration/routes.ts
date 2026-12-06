@@ -6,11 +6,11 @@ import { page } from "../../ui/html.mjs";
 import type { PrepareArrivalInput } from "./prepare-arrival.js";
 import type { ArrivalSummary } from "./arrival-summary.js";
 import {
-  renderExisting,
+  incomingLayout,
   renderFailure,
   renderIncomingPage,
   renderResult,
-} from "./page.js";
+} from "./page.mjs";
 
 /** The incoming-arrival operations the browser surfaces call. Each already
  * performs origin/CSRF, the saved-user check and (where required) a fresh email
@@ -185,10 +185,24 @@ export function mountIncomingRoutes({
       return page(
         response,
         "Incoming migration",
-        renderFailure(mapped.message ?? "The request failed", false) +
-          renderExisting(mapped.existing),
+        renderFailure(
+          mapped.message ?? "The request failed",
+          false,
+          mapped.existing,
+        ),
         status,
+        incomingLayout,
       );
+    }
+    if (
+      request.is("application/json") &&
+      (mapped?.code === "PdsLifecycleIneligible" ||
+        mapped?.code === "ArrivalDestinationChanged")
+    ) {
+      response.set("Cache-Control", "no-store");
+      return response
+        .status(status)
+        .json({ error: mapped.code, message: mapped.message });
     }
     if (request.is("application/json")) return next(mapped);
     if (!(status >= 400 && status < 500)) return next(mapped);
@@ -199,6 +213,7 @@ export function mountIncomingRoutes({
       recovery ? "Migration waiting for recovery" : "Incoming migration",
       renderFailure(mapped.message ?? "The request failed", recovery),
       status,
+      incomingLayout,
     );
   };
   /** One POST: IP budget, exact shape, then the operation. Secret responses are
@@ -222,7 +237,13 @@ export function mountIncomingRoutes({
         const result = await run(req, parsed.data as never);
         res.set("Cache-Control", "no-store");
         if (json) return res.json(result);
-        return page(res, title, renderResult(result, secret));
+        return page(
+          res,
+          title,
+          renderResult(result, secret),
+          200,
+          incomingLayout,
+        );
       } catch (error) {
         failure(req, res, next, error);
       }
@@ -312,6 +333,8 @@ export function mountIncomingRoutes({
         res,
         "Incoming migration",
         renderIncomingPage(browser.csrf, summary),
+        200,
+        incomingLayout,
       );
     } catch (error) {
       failure(req, res, next, error);

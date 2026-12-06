@@ -11,11 +11,20 @@ import { DomainError } from "../../../dist/src/accounts/errors.js";
 import { PlcError } from "../../../dist/src/plc/errors.js";
 import { openDatabase } from "../../../dist/src/database/connection.js";
 import { createAccountStorage } from "../../../dist/src/database/drizzle/account-storage.js";
-import { createArrivalStorage } from "../../../dist/src/database/drizzle/migration-arrival.js";
 import { createOperationOwnershipStore } from "../../../dist/src/database/drizzle/operation-ownership.js";
 import { createOperationOwnership } from "../../../dist/src/accounts/operation-ownership.js";
 import { Secp256k1MigrationPlcSigner } from "../../../dist/src/plc/signing.js";
-import { composeIncomingArrival } from "../../../dist/src/compose-incoming-arrival.mjs";
+import {
+  composeIncomingArrival,
+  createIncomingArrivalStorage,
+} from "../../../dist/src/compose-incoming-arrival.mjs";
+import {
+  seedRegistry,
+  registryWorkerContext,
+  restoreRegistryWorkerContext,
+  placementClaimVerifier,
+  registryAccountResources,
+} from "../registry-fixture.mjs";
 import { createInvites } from "../../../dist/src/features/account-registration/invites.mjs";
 import {
   incomingCreationMethod,
@@ -69,6 +78,10 @@ const db = await openDatabase({
   backend: "sqlite",
   path: join(directory, "authority.sqlite"),
 });
+let registryContext;
+if (phase === "initial") {
+  registryContext = registryWorkerContext(await seedRegistry(db, hosts));
+}
 let source;
 if (phase === "initial") {
   source = await Secp256k1Keypair.create();
@@ -88,6 +101,7 @@ if (phase === "initial") {
   const did = await plc.didForCreateOp(predecessor);
   save({
     did,
+    registryContext,
     repository: repository.did(),
     hot: Buffer.from(await hot.export()).toString("hex"),
     audit: [
@@ -113,33 +127,17 @@ if (phase === "initial") {
   await verifiedUser(db, userId, email);
 }
 const initialRemote = load();
-const storage = createAccountStorage(db, hosts);
-const arrivals = createArrivalStorage(db, hosts, {
-  readAccount: (did) => storage.getByDid(did),
-  readBinding: (did) => storage.getVerifiedBinding(did),
-  reserveEmailClaim: (...args) => storage.reserveEmail(...args),
-  reserveHandleClaim: (...args) => storage.reserveHandle(...args),
-  recordSavedUserBinding: (did, owner) =>
-    db.insert(
-      "account_bindings",
-      { did, user_id: owner },
-      { ignoreConflict: true },
-    ),
-  activatePlacedAccount: (subject) => storage.activatePlacedAccount(subject),
-  insertPlacedAccount: (input) =>
-    storage.insertAccount(
-      {
-        did: input.did,
-        email: input.email,
-        emailVerified: true,
-        handle: input.handle,
-        pdsId: input.pdsId,
-        pdsUrl: input.pdsUrl,
-        status: "provisioning",
-        createdAt: new Date().toISOString(),
-      },
-      input.userId,
-    ),
+const { placement, verifier } = restoreRegistryWorkerContext(
+  db,
+  initialRemote.registryContext,
+);
+let ownership;
+const storage = createAccountStorage(db, (row, state) =>
+  placementClaimVerifier(placement, ownership)(row, state),
+);
+const arrivals = createIncomingArrivalStorage({
+  db,
+  accounts: { storage, placement },
 });
 const store = createOperationOwnershipStore(db);
 const acquire = store.acquire;
@@ -151,7 +149,7 @@ store.acquire = async (...args) => {
   if (takeoverReady) await stop("lease-takeover");
   return claim;
 };
-const ownership = createOperationOwnership({
+ownership = createOperationOwnership({
   store,
   heartbeatMs: 0,
 });
@@ -259,6 +257,14 @@ globalThis.fetch = async (url, options) => {
     await stop("intent-response-missing");
     return Response.json({ signingKey: load().repository });
   }
+  if (method.endsWith("reserveKemKey"))
+    return Response.json(
+      {
+        error: "InvalidRequest",
+        message: "No service configured for com.atproto.server.reserveKemKey",
+      },
+      { status: 400 },
+    );
   if (method.endsWith("getAccountInfo"))
     return load().actor
       ? Response.json(load().actor)
@@ -320,7 +326,6 @@ const principal = {
 };
 const config = {
   inviteCodeRequired: true,
-  pds: hosts,
   issuer: "https://entryway.example.test",
   clientUrl: "https://client.example.test",
   serviceDid: "did:web:entryway.example.test",
@@ -330,6 +335,8 @@ const config = {
   }).privateKey.export({ format: "jwk" }),
 };
 const fixtureAccounts = {
+  ...registryAccountResources(placement),
+  registryVerifier: verifier,
   ownership,
   storage,
   get: (did) => storage.getByDid(did),
@@ -340,6 +347,7 @@ const composed = await composeIncomingArrival({
   db,
   arrivals,
   config,
+  registryTransport: (url, request) => fetch(url, request),
   legacy: await createLegacy({ db, config, accounts: fixtureAccounts }),
   accounts: fixtureAccounts,
   authentication: {

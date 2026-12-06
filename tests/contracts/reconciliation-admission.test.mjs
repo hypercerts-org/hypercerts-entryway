@@ -1,3 +1,9 @@
+import {
+  seedRegistry,
+  registryWorkerContext,
+  placementClaimVerifier,
+  insertPlacedAccount,
+} from "../support/registry-fixture.mjs";
 // Controlled transport, real database connections and explicit scheduler barriers.
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -5,7 +11,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fixture, alice } from "../support/account-fixture.mjs";
-import { openTestDatabase, query } from "../support/database-fixture.mjs";
+import {
+  query,
+  testDatabaseConfiguration,
+} from "../support/database-fixture.mjs";
+import { openDatabase } from "../../dist/src/database/connection.js";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
@@ -21,15 +31,27 @@ async function pair(t, ownershipFactory, reply) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const f = await fixture(t, reply, { path, ownershipFactory });
   const row = await f.accounts.create(alice);
-  const db = await openTestDatabase(path);
+  const db = await openDatabase(await testDatabaseConfiguration(path));
   t.after(() => db.close());
   const ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),
     workerId: "independent-current-request",
   });
   const config = f.config;
-  const storage = createAccountStorage(db, config.pds);
-  const shared = createAccountPrimitives({ db, config, storage, ownership });
+  const placement = f.seeded.placement(db);
+  const storage = createAccountStorage(
+    db,
+    placementClaimVerifier(placement, ownership),
+  );
+  const shared = createAccountPrimitives({
+    db,
+    config,
+    storage,
+    ownership,
+    placement,
+    registryVerifier: f.seeded.verifier,
+    registryTransport: (url, options) => fetch(url, options),
+  });
   const context = {
     custody: createCustodyInventoryStorage(db),
     db,
@@ -446,28 +468,51 @@ for (const nomination of ["pending-status", "scheduled-delete"])
         pds: [
           {
             id: "pds1",
-            url: origin,
-            internalUrl: origin,
+            url: "https://pds.example.test/",
+            internalUrl: "https://pds.example.test/",
+            did: "did:web:pds.example.test",
             adminPassword: "fixture-only",
           },
         ],
       };
-      const storage = createAccountStorage(db, config.pds);
-      await storage.insertAccount({
-        did,
-        email: "owned@example.test",
-        handle: "owned.example.test",
-        pdsId: "pds1",
-        pdsUrl: origin,
-        status: "active",
-        createdAt: new Date().toISOString(),
+      const seeded = await seedRegistry(db, config.pds);
+      const placement = seeded.placement(db);
+      const ownership = createOperationOwnership({
+        store: createOperationOwnershipStore(db),
       });
+      const storage = createAccountStorage(
+        db,
+        placementClaimVerifier(placement, ownership),
+      );
+      const registry = registryWorkerContext(seeded);
+      await insertPlacedAccount(
+        { db, placement, ownership, storage },
+        {
+          did,
+          email: "owned@example.test",
+          handle: "owned.example.test",
+          pdsId: "pds1",
+          pdsUrl: origin,
+          status: "active",
+          createdAt: new Date().toISOString(),
+        },
+      );
       const first = await ownershipProcess(t, configuration),
         second = await ownershipProcess(t, configuration);
       assert.notEqual(first.identity.processId, second.identity.processId);
       assert.notEqual(first.identity.backendId, second.identity.backendId);
-      await first.command("accountOperationsOpen", { config, leaseMs: 30000 });
-      await second.command("accountOperationsOpen", { config, leaseMs: 30000 });
+      await first.command("accountOperationsOpen", {
+        config,
+        registry,
+        transportOrigin: origin,
+        leaseMs: 30000,
+      });
+      await second.command("accountOperationsOpen", {
+        config,
+        registry,
+        transportOrigin: origin,
+        leaseMs: 30000,
+      });
       if (nomination === "pending-status") {
         await first.command("accountInterruptAcknowledgement");
         await assert.rejects(

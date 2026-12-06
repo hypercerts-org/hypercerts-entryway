@@ -1,5 +1,10 @@
 import { parseDidKey } from "@atproto/crypto";
 import { DomainError } from "../accounts/errors.js";
+import {
+  isReservedKemKey,
+  reportsNoKemReservation,
+  reserveKemKeyMethod,
+} from "./xrpc-response.js";
 
 /** A stock PDS holds the reserved repository private key. This client only ever
  * receives public key material and never persists a returned session. */
@@ -85,17 +90,18 @@ export class ArrivalPdsClient {
     private readonly options: {
       readonly endpoint: string;
       readonly did: string;
+      readonly fetch?: typeof fetch;
     },
   ) {}
   /** Configured administrator credentials stay in composition's signing closure. */
   public async getAccountInfo(
-    authorization: () => string,
+    authorization: () => string | Promise<string>,
   ): Promise<{ did: string; handle: string; deactivated: boolean } | null> {
     const method = "com.atproto.admin.getAccountInfo";
     const url = this.#url(method);
     url.searchParams.set("did", this.options.did);
-    const response = await fetch(url, {
-      headers: { authorization: authorization() },
+    const response = await (this.options.fetch ?? fetch)(url, {
+      headers: { authorization: await authorization() },
       redirect: "error",
       signal: AbortSignal.timeout(15_000),
     });
@@ -141,7 +147,7 @@ export class ArrivalPdsClient {
     applied: boolean,
   ): Promise<void> {
     const method = "com.atproto.admin.updateSubjectStatus";
-    const response = await fetch(this.#url(method), {
+    const response = await (this.options.fetch ?? fetch)(this.#url(method), {
       method: "POST",
       headers: {
         authorization: await authorization(),
@@ -169,7 +175,7 @@ export class ArrivalPdsClient {
     authorization?: string,
   ): Promise<string> {
     const method = "com.atproto.server.reserveSigningKey";
-    const response = await fetch(this.#url(method), {
+    const response = await (this.options.fetch ?? fetch)(this.#url(method), {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -181,6 +187,42 @@ export class ArrivalPdsClient {
     });
     return reservationSigningKey(await readPublicJson(response, method));
   }
+  /** The destination's reserved `#atproto_kem` key, filed under the DID so
+   * creation with the saved move finds it. Undefined only when the destination
+   * definitively has no such method (it then holds no KEM key); any other
+   * failure propagates so the move never silently omits a key it should name. */
+  public async reserveKemKey(
+    did: string,
+    authorization?: string,
+  ): Promise<string | undefined> {
+    const method = reserveKemKeyMethod;
+    const response = await (this.options.fetch ?? fetch)(this.#url(method), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(authorization ? { authorization } : {}),
+      },
+      body: JSON.stringify({ did }),
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) {
+      const body: unknown = await response.json().catch(() => null);
+      if (
+        reportsNoKemReservation(
+          response.status,
+          isRecord(body) ? body.error : undefined,
+          isRecord(body) ? body.message : undefined,
+        )
+      )
+        return undefined;
+      throw upstreamFailure(method, response.status);
+    }
+    const value = await readPublicJson(response, method);
+    if (!isRecord(value) || !isReservedKemKey(value.kemKey))
+      throw invalidResponse(method);
+    return value.kemKey;
+  }
   async #query(
     method: string,
     authorization: string,
@@ -189,7 +231,7 @@ export class ArrivalPdsClient {
     const url = this.#url(method);
     if (params) url.search = params.toString();
     const value = await readPublicJson(
-      await fetch(url, {
+      await (this.options.fetch ?? fetch)(url, {
         headers: { authorization },
         redirect: "error",
         signal: AbortSignal.timeout(15_000),
@@ -201,14 +243,36 @@ export class ArrivalPdsClient {
   }
 
   public async installedSigningKey(authorization: string): Promise<string> {
+    return (await this.installedKeys(authorization)).signingKey;
+  }
+
+  /** The destination's reserved `#atproto_kem` key; undefined when its
+   * recommended credentials name none. Any other failure propagates. The
+   * reference handler names the key only when the account holds one and a
+   * 0.5.x staged host holds none, so this is deliberately not the
+   * `reserveKemKey` rule: a missing key is "none", not a failure. */
+  public async installedKemKey(
+    authorization: string,
+  ): Promise<string | undefined> {
+    return (await this.installedKeys(authorization)).kemKey;
+  }
+
+  async installedKeys(
+    authorization: string,
+  ): Promise<{ signingKey: string; kemKey: string | undefined }> {
     const method = "com.atproto.identity.getRecommendedDidCredentials";
     const { verificationMethods } = await this.#query(method, authorization);
     if (
       !isRecord(verificationMethods) ||
-      typeof verificationMethods.atproto !== "string"
+      typeof verificationMethods.atproto !== "string" ||
+      (verificationMethods.atproto_kem !== undefined &&
+        typeof verificationMethods.atproto_kem !== "string")
     )
       throw invalidResponse(method);
-    return verificationMethods.atproto;
+    return {
+      signingKey: verificationMethods.atproto,
+      kemKey: verificationMethods.atproto_kem,
+    };
   }
 
   /** The destination checks its own repository and PLC resolution. The client
@@ -247,7 +311,7 @@ export class ArrivalPdsClient {
     authorization?: string;
   }): Promise<{ did: string; handle: string }> {
     const method = "com.atproto.server.createAccount";
-    const response = await fetch(this.#url(method), {
+    const response = await (this.options.fetch ?? fetch)(this.#url(method), {
       method: "POST",
       headers: {
         "content-type": "application/json",

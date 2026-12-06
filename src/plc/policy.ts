@@ -2,6 +2,7 @@ import { cidForCbor } from "@atproto/common";
 import { parseDidKey } from "@atproto/crypto";
 import { ensureValidHandle } from "@atproto/syntax";
 import * as plc from "@did-plc/lib";
+import { nominatedHostIdentifier } from "../pds/registry-resource.js";
 import { PlcError } from "./errors.js";
 
 const invalid = (): never => {
@@ -21,6 +22,34 @@ export function publicRotationKey(value: unknown): string {
     return invalid();
   }
   return value;
+}
+
+/** Stock reference PDS publishes its origin as the exact DID service endpoint.
+ * A staged host nominated by its origin publishes the same form; one nominated
+ * with a path keeps that exact URL until separately qualified. */
+export function registryPlcEndpoint(
+  publicUrl: string,
+  staged: boolean,
+): string {
+  if (staged) return nominatedHostIdentifier(publicUrl);
+  try {
+    const url = new URL(publicUrl);
+    if (
+      url.protocol !== "https:" ||
+      url.username ||
+      url.password ||
+      url.pathname !== "/" ||
+      url.search ||
+      url.hash
+    )
+      throw new Error("InvalidPlcOperation");
+    return url.origin;
+  } catch {
+    throw new PlcError(
+      "InvalidPlcOperation",
+      "Stock PDS requires an HTTPS origin endpoint",
+    );
+  }
 }
 
 /** Genesis priority is policy, not a normalization rule for existing identities. */
@@ -198,13 +227,41 @@ export async function reapprovedSource(
   };
 }
 
-/** Validate the source signature and every approved destination fact together. */
+/** The public keys the destination PDS holds for the account. `kemKey` is its
+ * reserved `#atproto_kem` key, or undefined when it reports none. */
+export interface DestinationKeys {
+  readonly repositoryKey: string;
+  readonly kemKey: string | undefined;
+}
+
+/** The verification methods a move to a destination PDS names: the previous
+ * document's methods with the destination's repository key, and its reserved
+ * `#atproto_kem` key or none. The previous host's KEM key is never carried:
+ * a current PDS refuses a document naming a KEM key it does not hold. */
+export function relocatedVerificationMethods(
+  previous: plc.UnsignedOperation["verificationMethods"],
+  destination: DestinationKeys,
+): plc.UnsignedOperation["verificationMethods"] {
+  const { atproto_kem: _previousKem, ...retained } = previous;
+  return {
+    ...retained,
+    atproto: destination.repositoryKey,
+    ...(destination.kemKey === undefined
+      ? {}
+      : { atproto_kem: publicRotationKey(destination.kemKey) }),
+  };
+}
+
+/** Validate the source signature and every approved destination fact together.
+ * `kemKey` is the destination's own `#atproto_kem` key, or undefined when it
+ * reports none; the move must name exactly that. */
 export async function validateStagedMove(input: {
   operation: unknown;
   predecessor: unknown;
   endpoint: string;
   handle: string;
   repositoryKey: string;
+  kemKey: string | undefined;
   rotationKeys: readonly string[];
 }): Promise<plc.Operation> {
   try {
@@ -219,10 +276,10 @@ export async function validateStagedMove(input: {
       prev: String(await cidForCbor(predecessor)),
       sig: candidate.sig,
       rotationKeys: input.rotationKeys,
-      verificationMethods: {
-        ...facts.verificationMethods,
-        atproto: input.repositoryKey,
-      },
+      verificationMethods: relocatedVerificationMethods(
+        facts.verificationMethods,
+        { repositoryKey: input.repositoryKey, kemKey: input.kemKey },
+      ),
       services: {
         ...facts.services,
         atproto_pds: {
