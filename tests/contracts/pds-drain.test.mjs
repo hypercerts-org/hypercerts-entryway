@@ -461,7 +461,8 @@ test("item and run transitions refuse a wrong prior state and change nothing", a
     [[bob, carol].sort()[0]],
   );
 
-  await drains.recordOutcome(run.id, bob, {
+  await drains.recordAdmitted(run.id, bob, "transfer-b");
+  await drains.recordOutcome(run.id, bob, "transfer-b", {
     state: "pending",
     errorCode: "TransferRejected",
   });
@@ -469,23 +470,29 @@ test("item and run transitions refuse a wrong prior state and change nothing", a
   assert.deepEqual(report.errors, [
     { did: bob, errorCode: "TransferRejected" },
   ]);
-  await drains.recordOutcome(run.id, bob, {
+  await drains.recordOutcome(run.id, bob, "transfer-b", {
     state: "pending",
     errorCode: null,
   });
   assert.deepEqual((await drains.read("source")).errors, []);
   await assert.rejects(
-    drains.recordOutcome(run.id, bob, { state: "cancelled", errorCode: null }),
+    drains.recordOutcome(run.id, bob, "transfer-b", {
+      state: "cancelled",
+      errorCode: null,
+    }),
     /InvalidPdsDrainRequest/,
   );
 
-  await drains.recordOutcome(run.id, alice, {
+  await drains.recordOutcome(run.id, alice, "transfer-a", {
     state: "complete",
     errorCode: null,
   });
   const settled = await items();
   await assert.rejects(
-    drains.recordOutcome(run.id, alice, { state: "pending", errorCode: null }),
+    drains.recordOutcome(run.id, alice, "transfer-a", {
+      state: "pending",
+      errorCode: null,
+    }),
     /PdsDrainConflict/,
   );
   await assert.rejects(
@@ -496,14 +503,14 @@ test("item and run transitions refuse a wrong prior state and change nothing", a
 
   await assert.rejects(drains.complete(run.id, 1), /PdsDrainConflict/);
   assert.equal((await drains.read("source")).state, "active");
-  await drains.recordOutcome(run.id, bob, {
+  await drains.recordOutcome(run.id, bob, "transfer-b", {
     state: "complete",
     errorCode: null,
   });
   await assert.rejects(drains.complete(run.id, 1), /PdsDrainConflict/);
   await drains.recordAdmitted(run.id, carol, "transfer-c");
   await assert.rejects(drains.complete(run.id, 1), /PdsDrainConflict/);
-  await drains.recordOutcome(run.id, carol, {
+  await drains.recordOutcome(run.id, carol, "transfer-c", {
     state: "complete",
     errorCode: null,
   });
@@ -517,6 +524,86 @@ test("item and run transitions refuse a wrong prior state and change nothing", a
   assert.equal(done.counts.complete, 3);
   assert.deepEqual(await drains.read("source"), { ...done, errors: [] });
   await assert.rejects(drains.complete(run.id, 2), /PdsDrainConflict/);
+});
+
+test("an outcome from a superseded transfer changes nothing", async (t) => {
+  const { drains, place, db } = await fixture(t);
+  const alice = await place("source", "alice");
+  const run = await drains.start("source", start());
+  const item = async () =>
+    (await db.read("pds_host_drain_items")).find((row) => row.did === alice);
+
+  await assert.rejects(
+    drains.recordOutcome(run.id, alice, "transfer-1", {
+      state: "complete",
+      errorCode: null,
+    }),
+    /PdsDrainConflict/,
+    "an item that was never admitted has no transfer to report",
+  );
+  await drains.recordAdmitted(run.id, alice, "transfer-1");
+  await drains.recordOutcome(run.id, alice, "transfer-1", {
+    state: "pending",
+    errorCode: "Retry",
+  });
+  await drains.recordAdmitted(run.id, alice, "transfer-2");
+  const held = await item();
+  assert.equal(held.state, "admitted");
+  assert.equal(held.transfer_id, "transfer-2");
+
+  // The delayed outcome of the first transfer.
+  for (const stale of [
+    { state: "complete", errorCode: null },
+    { state: "pending", errorCode: "Late" },
+  ])
+    await assert.rejects(
+      drains.recordOutcome(run.id, alice, "transfer-1", stale),
+      /PdsDrainConflict/,
+    );
+  assert.deepEqual(await item(), held);
+  await assert.rejects(drains.complete(run.id, 1), /PdsDrainConflict/);
+
+  const outcome = { state: "complete", errorCode: null };
+  await drains.recordOutcome(run.id, alice, "transfer-2", outcome);
+  const settled = await item();
+  assert.equal(settled.state, "complete");
+  await drains.recordOutcome(run.id, alice, "transfer-2", outcome);
+  assert.deepEqual(await item(), settled);
+  await assert.rejects(
+    drains.recordOutcome(run.id, alice, "transfer-1", outcome),
+    /PdsDrainConflict/,
+  );
+  assert.equal((await drains.complete(run.id, 1)).state, "complete");
+});
+
+test("an item whose DID is far longer than a command key can be admitted and finished", async (t) => {
+  const { drains, db } = await fixture(t);
+  // The account write path bounds a DID by its "did:" prefix alone.
+  const long = `did:web:${"z".repeat(400)}.example`;
+  await db.insert("accounts", {
+    did: long,
+    email: "long@example.test",
+    handle: "long.example.test",
+    pds_id: "source",
+    status: "active",
+    data: "{}",
+    sequence: 1_000_001,
+  });
+  const run = await drains.start("source", start());
+  assert.deepEqual(
+    (await drains.listPending(run.id, 5)).map((item) => item.did),
+    [long],
+  );
+  await drains.recordAdmitted(run.id, long, "transfer-long");
+  await drains.recordOutcome(run.id, long, "transfer-long", {
+    state: "complete",
+    errorCode: null,
+  });
+  assert.equal((await drains.complete(run.id, 1)).counts.complete, 1);
+  await assert.rejects(
+    drains.recordAdmitted(run.id, "not-a-did", "transfer-x"),
+    /InvalidPdsDrainRequest/,
+  );
 });
 
 test("read reports the latest run with at most 50 errored items in a stable order", async (t) => {

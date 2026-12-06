@@ -67,9 +67,16 @@ export interface PdsDrainStore {
     did: string,
     transferId: string,
   ): Promise<void>;
+  /**
+   * Compare-and-set from `pending` or `admitted`, fenced by `transferId`: only
+   * the transfer that holds the item may record its outcome, so a delayed
+   * outcome from a superseded transfer is `PdsDrainConflict`. Replaying an
+   * outcome the item already has is a no-op.
+   */
   recordOutcome(
     drainId: string,
     did: string,
+    transferId: string,
     outcome: { state: PdsDrainOutcomeState; errorCode: string | null },
   ): Promise<void>;
   complete(drainId: string, expectedVersion: number): Promise<PdsDrain>;
