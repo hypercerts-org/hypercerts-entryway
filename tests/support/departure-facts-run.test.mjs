@@ -189,6 +189,27 @@ test("a missing or malformed bundle, access file or verb stops with a fixed code
   }
 });
 
+test("CR-12: a bundle whose summary does not say ok or failed is refused before any request", async () => {
+  for (const summary of [{}, { departure: "unknown" }, { departure: null }]) {
+    const ws = workspace();
+    try {
+      writeBundle(
+        ws,
+        makeBundle(createRestoredSandbox({ clock: createFakeClock() }), {
+          summary,
+        }),
+      );
+      const result = await runVerb(ws, "X");
+      assert.equal(result.code, 2, JSON.stringify(summary));
+      assert.deepEqual(result.err, ["code=DEPARTURE_FACTS_BUNDLE"]);
+      assert.equal(result.sandbox.requests.length, 0);
+      assert.deepEqual(readdirSync(ws.receipts), []);
+    } finally {
+      rmSync(ws.dir, { recursive: true, force: true });
+    }
+  }
+});
+
 test("observe reads each account's stage and heads from the restored project", async () => {
   const ws = workspace();
   try {

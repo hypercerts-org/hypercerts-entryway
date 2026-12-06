@@ -15,7 +15,6 @@
 import { randomBytes } from "node:crypto";
 import {
   AROUND_PROBE_READS,
-  NOT_PROBED,
   UnclassifiedResponseError,
   cellKey,
   checked,
@@ -424,6 +423,14 @@ function issueGrant(engine, account, label) {
   );
 }
 
+// Everything after F4 (iv) assumes the account really changed state. Only an
+// accepted transition shows that; any other row (a 500, a refusal, a cell not
+// sent) is kept as the answer and the cells that depend on it are not probed,
+// so no record write is sent to a store that is still active.
+function transitionAccepted(engine, transition) {
+  return engine.rows.get(cellKey(transition)).outcome === "accepted";
+}
+
 function isTransition(cell) {
   return cell.statusChange && cell.fact === "F4-iv";
 }
@@ -523,7 +530,7 @@ async function legA(engine) {
   });
   if (!engine.rows.has(cellKey(transition)))
     engine.skip(transition, "credential-not-issued");
-  if (engine.rows.get(cellKey(transition)).outcome === NOT_PROBED) {
+  if (!transitionAccepted(engine, transition)) {
     engine.sweepReason = "precondition-unmet";
     return;
   }
@@ -578,7 +585,7 @@ async function legB(engine) {
   });
   if (!engine.rows.has(cellKey(transition)))
     engine.skip(transition, "credential-not-issued");
-  if (engine.rows.get(cellKey(transition)).outcome === NOT_PROBED) {
+  if (!transitionAccepted(engine, transition)) {
     engine.sweepReason = "precondition-unmet";
     return;
   }
@@ -592,6 +599,12 @@ async function legB(engine) {
   await runByTimePoint(engine, startMs, async (batch) => {
     let previous = null;
     for (const cell of batch) {
+      // B's own CAR could not be exported: an import cell would describe an
+      // empty request, not B's own repository.
+      if (car === null && cell.probe === "com.atproto.repo.importRepo") {
+        engine.skip(cell, "stage-failed");
+        continue;
+      }
       if (!cell.storeWrite) {
         await engine.probe(cell, { context });
         continue;
@@ -753,20 +766,27 @@ async function legX(engine, { readPlcToken, departureFailed }) {
       continue;
     }
     await engine.clock.sleepUntil(completed[account] + OFFSETS["t+6m"]);
-    await engine.stage(`fresh-${account.toLowerCase()}`, async () => {
-      if (account === "F4ii")
-        engine.setCred(
-          account,
-          "O",
-          await engine.grantHolder(account, "O").credential({ force: true }),
-        );
-      else
-        engine.setCred(
-          account,
-          "L-fresh",
-          bearer((await engine.login(account)).accessJwt),
-        );
-    });
+    // The credential this cell is sent with must be the one issued for it. If
+    // the issuance failed, the t0 credential is still held and is not a stand-in.
+    const issued = await engine.stage(
+      `fresh-${account.toLowerCase()}`,
+      async () => {
+        if (account === "F4ii") {
+          const credential = await engine
+            .grantHolder(account, "O")
+            .credential({ force: true });
+          engine.setCred(account, "O", credential);
+          return credential;
+        }
+        const credential = bearer((await engine.login(account)).accessJwt);
+        engine.setCred(account, "L-fresh", credential);
+        return credential;
+      },
+    );
+    if (!issued) {
+      engine.skip(cell, "credential-not-issued");
+      continue;
+    }
     await engine.probe(cell, { fresh: true });
   }
 }

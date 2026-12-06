@@ -20,6 +20,7 @@ import {
 } from "../support/helpers/departure-facts-steps.mjs";
 import {
   BuildDepartureFailedError,
+  REQUIRED_GRANTS,
   runBuild,
 } from "../support/departure-facts-build-run.mjs";
 import { authorizeGrant } from "../support/departure-facts-oauth.mjs";
@@ -28,18 +29,6 @@ import {
   createRealClock,
   createTransport,
 } from "../support/departure-facts-transport.mjs";
-
-// Which grants each account needs (plan 013a §4.2 step 2): O is MOOver's scope
-// set exactly, O+ a separate, wider grant. C never departs and needs neither.
-const GRANTS = {
-  A: ["O", "O+"],
-  B: ["O", "O+"],
-  W: ["O", "O+"],
-  F4i: ["O"],
-  F4ii: ["O"],
-  F4iii: ["O"],
-  C: [],
-};
 
 const required = (name) => {
   const value = process.env[name];
@@ -113,7 +102,7 @@ test("departure facts build: sign-ups, grants, seeding, build cells and the depa
   };
 
   for (const account of ACCOUNTS)
-    for (const label of GRANTS[account])
+    for (const label of REQUIRED_GRANTS[account])
       await checked(
         `grant-${account.toLowerCase()}-${label === "O+" ? "oplus" : "o"}`,
         async () => {
@@ -141,10 +130,7 @@ test("departure facts build: sign-ups, grants, seeding, build cells and the depa
     transport,
     identities,
     clock,
-    readPlcToken: createMailboxReader({
-      transport,
-      fetchImpl: globalThis.fetch,
-    }),
+    readPlcToken: createMailboxReader({ transport }),
     randomSecret: () => randomBytes(24).toString("base64url"),
     bundleDir,
     receiptsDir,

@@ -97,6 +97,7 @@ export async function authorizeGrant({
   plcUrl,
   fetchImpl = globalThis.fetch,
   readSignInCode,
+  callbackTimeoutMs = 60_000,
 }) {
   const { clientId, clientMetadata, redirectUri } = loopbackClientFor(scope);
   const { stateStore, sessionStore } = createGrantStores();
@@ -109,10 +110,11 @@ export async function authorizeGrant({
     fetch: fetchImpl,
     allowHttp: false,
   });
+  let timer;
   const callback = new Promise((resolve, reject) => {
-    const timer = setTimeout(
+    timer = setTimeout(
       () => reject(new GrantNotHarvestedError()),
-      60_000,
+      callbackTimeoutMs,
     );
     page.route(`${redirectUri}**`, async (route) => {
       clearTimeout(timer);
@@ -120,16 +122,22 @@ export async function authorizeGrant({
       await route.abort();
     });
   });
-  const url = await client.authorize(issuer, {
-    scope,
-    redirect_uri: redirectUri,
-  });
-  await page.goto(url.href);
-  await readSignInCode(page, identity);
-  const redirected = await callback;
-  const { session } = await client.callback(redirected.searchParams);
-  const grant = grantFromStoredSession(await sessionStore.get(session.sub), {
-    clientId,
-  });
-  return grant;
+  // The sign-in step is awaited before the callback is, and the timer can fire
+  // in between: observe the rejection from the start so it is never unhandled.
+  callback.catch(() => {});
+  try {
+    const url = await client.authorize(issuer, {
+      scope,
+      redirect_uri: redirectUri,
+    });
+    await page.goto(url.href);
+    await readSignInCode(page, identity);
+    const redirected = await callback;
+    const { session } = await client.callback(redirected.searchParams);
+    return grantFromStoredSession(await sessionStore.get(session.sub), {
+      clientId,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 }

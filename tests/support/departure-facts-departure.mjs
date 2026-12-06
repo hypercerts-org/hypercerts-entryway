@@ -6,7 +6,7 @@
 // fixed-token stage errors that carry no response and no identifier.
 import { randomBytes } from "node:crypto";
 import { checked } from "./helpers/departure-facts.mjs";
-import { waitForStockPlcMessage } from "./helpers/stock-plc-mailpit.mjs";
+import { waitForMailpitCode } from "./helpers/mailpit.mjs";
 import { bearer } from "./departure-facts-transport.mjs";
 
 export class StageFailedError extends Error {
@@ -303,17 +303,25 @@ export async function cutover({
   return { completedAtMs: clock.now() };
 }
 
-/** The user's own mailbox, read through the sandbox Mailpit (stock PLC message). */
-export function createMailboxReader({ transport, fetchImpl }) {
+/**
+ * The user's own mailbox, read through the sandbox Mailpit. The source is a
+ * managed PDS: it forwards `requestPlcOperationSignature` to Entryway, which
+ * mails its own eight-digit code ("Your Entryway verification code") and
+ * consumes it as the `token` of `signPlcOperation`. The stock PDS message
+ * ("PLC Update Operation Requested") never arrives. The message must be for the
+ * recipient, newer than `since`, and not one this reader returned before.
+ */
+export function createMailboxReader({ transport }) {
+  const returned = new Set();
   return async ({ recipient, since }) => {
-    const { token } = await waitForStockPlcMessage({
+    const { code, messageId } = await waitForMailpitCode({
       recipient,
       since,
-      excludeIds: [],
+      excludeIds: [...returned],
       baseUrl: transport.origins.mailpit,
-      fetch: fetchImpl,
     });
-    return token;
+    returned.add(messageId);
+    return code;
   };
 }
 
@@ -393,7 +401,12 @@ export async function observeAccounts({ transport, accounts, log = quiet }) {
       status.body?.active === false
     )
       stage = "destination-prepared";
-    else if (onManaged && status.status === 400) stage = "active";
+    else if (
+      onManaged &&
+      status.status === 400 &&
+      status.body?.error === "RepoNotFound"
+    )
+      stage = "active";
     accountStages[key] = stage;
     dids[key] = {
       plcHeadCid: facts.plc.headCid,

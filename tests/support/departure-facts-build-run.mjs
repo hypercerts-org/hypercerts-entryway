@@ -63,6 +63,28 @@ const O_PLUS_REQUIRED = scopeTokens(O_PLUS_SCOPE)
   .filter((token) => token !== SPACES_SCOPE)
   .join(" ");
 
+// Which grants each account needs (plan 013a §4.2 step 2): O is MOOver's scope
+// set exactly, O+ a separate, wider grant. C never departs and needs neither.
+// The browser part collects these labels; the build checks them before any
+// request, so a missing one is a precondition and not a crash after seeding.
+export const REQUIRED_GRANTS = Object.freeze({
+  A: ["O", "O+"],
+  B: ["O", "O+"],
+  W: ["O", "O+"],
+  F4i: ["O"],
+  F4ii: ["O"],
+  F4iii: ["O"],
+  C: [],
+});
+
+const wellFormedGrant = (grant) =>
+  typeof grant?.refreshToken === "string" &&
+  grant.refreshToken !== "" &&
+  typeof grant.issuer === "string" &&
+  typeof grant.scope === "string" &&
+  typeof grant.dpopJwk === "object" &&
+  grant.dpopJwk !== null;
+
 const yesNo = (value) => (value ? "yes" : "no");
 
 function grantNotes(identities) {
@@ -193,6 +215,13 @@ export async function runBuild({
 
   // Preconditions that need no request: a missing grant fails the build before
   // any departure step, not as a finding.
+  for (const account of ACCOUNTS)
+    for (const label of REQUIRED_GRANTS[account]) {
+      const grant = identities[account]?.grants?.[label];
+      if (!grant) throw new BuildPreconditionError("grant-missing");
+      if (!wellFormedGrant(grant))
+        throw new BuildPreconditionError("grant-malformed");
+    }
   const notes = grantNotes(identities);
   if (
     notes.O["covers-required"] !== "yes" ||

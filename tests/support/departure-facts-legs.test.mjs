@@ -28,11 +28,14 @@ import {
 
 const MINUTE = 60 * 1000;
 
-async function legWorld(group, { options = {}, summary, bundleChanges } = {}) {
+async function legWorld(
+  group,
+  { options = {}, summary, bundleChanges, wrapFetch = (fetch) => fetch } = {},
+) {
   const clock = createFakeClock();
   const sandbox = createRestoredSandbox({ clock, options });
   const transport = createTransport({
-    fetchImpl: sandbox.fetch,
+    fetchImpl: wrapFetch(sandbox.fetch, clock),
     access: ACCESS,
     clock,
     phase: "restored",
@@ -285,10 +288,11 @@ test("a credential that cannot be issued leaves its cells recorded as not probed
   assert.ok(notProbed.some((row) => row.reason === "credential-not-issued"));
 });
 
-test("a transition the entryway answers with 500 is a row, and the rest of the leg still runs", async () => {
-  const { result } = await legWorld("A", {
+test("CR-8: a transition the entryway answers with 500 is a row, and nothing that depends on it is sent (leg A)", async () => {
+  const { result, sandbox } = await legWorld("A", {
     options: { deactivateRefused: ["A"] },
   });
+  validateGroupReceipt("A", result.rows);
   const transition = rowFor(
     result.rows,
     "F4-iv",
@@ -298,9 +302,52 @@ test("a transition the entryway answers with 500 is a row, and the rest of the l
   );
   assert.equal(transition.outcome, "unavailable");
   assert.equal(transition.status, 500);
+  const others = result.rows.filter((row) => row !== transition);
   assert.ok(
-    result.rows.filter((row) => row.outcome !== NOT_PROBED).length > 20,
+    others.every(
+      (row) =>
+        row.outcome === NOT_PROBED && row.reason === "precondition-unmet",
+    ),
   );
+  // The source is still active: no record write may reach it.
+  for (const nsid of [
+    "com.atproto.repo.createRecord",
+    "com.atproto.repo.putRecord",
+    "com.atproto.repo.uploadBlob",
+    "com.atproto.repo.importRepo",
+  ])
+    assert.equal(requestsFor(sandbox, nsid).length, 0, nsid);
+  assert.equal(result.failed, true);
+});
+
+test("CR-8: the same holds for leg B: a 500 on its transition sends no store write to the still-active retained store", async () => {
+  const { result, sandbox } = await legWorld("B", {
+    options: { deactivateRefused: ["B"] },
+  });
+  validateGroupReceipt("B", result.rows);
+  const transition = rowFor(
+    result.rows,
+    "F4-iv",
+    "deactivateAccount",
+    "L-fresh",
+    "t0",
+  );
+  assert.equal(transition.outcome, "unavailable");
+  const others = result.rows.filter((row) => row !== transition);
+  assert.ok(
+    others.every(
+      (row) =>
+        row.outcome === NOT_PROBED && row.reason === "precondition-unmet",
+    ),
+  );
+  for (const nsid of [
+    "com.atproto.repo.createRecord",
+    "com.atproto.repo.putRecord",
+    "com.atproto.repo.uploadBlob",
+    "com.atproto.repo.importRepo",
+  ])
+    assert.equal(requestsFor(sandbox, nsid).length, 0, nsid);
+  assert.equal(sandbox.accounts.B.sourceActive, true);
 });
 
 test("a departure that failed in the build leaves every cell of its leg not probed and sends nothing", async () => {
@@ -341,6 +388,40 @@ test("leg B exports its own CAR before the transition and imports exactly those 
   assert.ok(imports.length >= 13);
   for (const request of imports)
     assert.deepEqual(request.body, Buffer.from("fake-car-bytes"));
+});
+
+test("CR-9: when B's own CAR cannot be exported, the own-CAR imports are not probed and no import is sent", async () => {
+  const { result, sandbox } = await legWorld("B", {
+    wrapFetch: (inner) => async (input, init) =>
+      nsidOf(String(input)) === "com.atproto.sync.getRepo"
+        ? new Response(JSON.stringify({ error: "InternalServerError" }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          })
+        : inner(input, init),
+  });
+  validateGroupReceipt("B", result.rows);
+  assert.equal(requestsFor(sandbox, "com.atproto.repo.importRepo").length, 0);
+  const imports = result.rows.filter((row) =>
+    row.probe.endsWith("repo.importRepo"),
+  );
+  assert.ok(imports.length >= 13);
+  assert.ok(
+    imports.every(
+      (row) => row.outcome === NOT_PROBED && row.reason === "stage-failed",
+    ),
+  );
+  // The other probes of B still run.
+  assert.ok(requestsFor(sandbox, "com.atproto.repo.uploadBlob").length > 0);
+  const probedOthers = (rows) =>
+    rows.filter(
+      (row) =>
+        row.outcome !== NOT_PROBED && !row.probe.endsWith("repo.importRepo"),
+    ).length;
+  const baseline = await legWorld("B");
+  assert.ok(probedOthers(baseline.result.rows) > 10);
+  assert.equal(probedOthers(result.rows), probedOthers(baseline.result.rows));
+  assert.equal(result.failed, true);
 });
 
 test("leg B reads B's commit, missing blobs and account status around every probe, with B's own credential", async () => {
@@ -520,6 +601,57 @@ test("F4 (ii) and (iii) are refused after the cutover and repeated at t+6m with 
   }
   const stale = sandbox.accounts.F4ii;
   assert.equal(stale.sourceActive, true);
+});
+
+test("CR-10: a t+6m credential that cannot be issued is not replaced by the t0 one: the cell is not probed and no request is sent", async () => {
+  const late = (clock) => clock.now() + 5.5 * MINUTE;
+  let threshold = null;
+  const { result, sandbox } = await legWorld("X", {
+    wrapFetch: (inner, clock) => {
+      threshold = late(clock);
+      return async (input, init) => {
+        const url = new URL(String(input));
+        const failing =
+          clock.now() >= threshold &&
+          url.origin === ORIGINS.entryway &&
+          (url.pathname === "/oauth/token" ||
+            url.pathname.endsWith("createSession"));
+        return failing
+          ? new Response(JSON.stringify({ error: "InternalServerError" }), {
+              status: 500,
+              headers: { "content-type": "application/json" },
+            })
+          : inner(input, init);
+      };
+    },
+  });
+  for (const [fact, credential] of [
+    ["F4-ii", "O"],
+    ["F4-iii", "L-fresh"],
+  ]) {
+    const row = rowFor(
+      result.rows,
+      fact,
+      "deactivateAccount",
+      credential,
+      "t+6m",
+    );
+    assert.equal(row.outcome, NOT_PROBED, fact);
+    assert.equal(row.reason, "credential-not-issued", fact);
+    // The t0 cell was sent before the failure and stays a real row.
+    assert.notEqual(
+      rowFor(result.rows, fact, "deactivateAccount", credential, "t0").outcome,
+      NOT_PROBED,
+    );
+  }
+  assert.equal(result.failed, true);
+  // The controls (C, F4 (i)) and the two t0 cells of F4 (ii) and (iii); the
+  // t+6m cells send nothing.
+  const deactivations = requestsFor(
+    sandbox,
+    "com.atproto.server.deactivateAccount",
+  );
+  assert.equal(deactivations.length, 4);
 });
 
 test("old credentials of W are issued after the restore and immediately before its cutover", async () => {

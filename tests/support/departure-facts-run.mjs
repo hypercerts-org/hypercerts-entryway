@@ -44,11 +44,15 @@ function loadBundle(bundleDir) {
   const sidecar = readJson(join(bundleDir, "sidecar.json"));
   if (sidecar.version !== 1 || typeof sidecar.accounts !== "object")
     throw new BundleError();
+  const summary = readJson(join(bundleDir, "build-summary.json"));
+  // Leg X treats anything but "failed" as a departure that worked, so a summary
+  // that says neither is refused here, not run as a success.
+  if (!["ok", "failed"].includes(summary.departure)) throw new BundleError();
   return {
     sidecar,
     facts: readJson(join(bundleDir, "facts.json")),
     preDeparture: readJson(join(bundleDir, "pre-departure.json")),
-    summary: readJson(join(bundleDir, "build-summary.json")),
+    summary,
   };
 }
 
@@ -91,8 +95,7 @@ export async function main(argv, deps = {}) {
     stderr("code=DEPARTURE_FACTS_BUNDLE");
     return 2;
   }
-  const readPlcToken =
-    deps.readPlcToken ?? createMailboxReader({ transport, fetchImpl });
+  const readPlcToken = deps.readPlcToken ?? createMailboxReader({ transport });
 
   if (verb === "observe") {
     try {

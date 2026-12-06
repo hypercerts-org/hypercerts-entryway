@@ -6,8 +6,10 @@ import {
   createGrantHolder,
   createTransport,
 } from "./departure-facts-transport.mjs";
+import { createOtpMessage } from "../../src/mail/templates.ts";
 import {
   StageFailedError,
+  createMailboxReader,
   cutover,
   observeAccounts,
   prepareDestination,
@@ -298,4 +300,152 @@ test("an account in none of the three stages is reported as unknown, not guessed
   const facts = await observeAccounts({ transport, accounts });
   assert.equal(facts.accountStages.C, "unknown");
   assert.equal(facts.accountStages.A, "departed");
+});
+
+// --- CR-6: the mailbox reader reads what Entryway mails ------------------------
+
+// A Mailpit that serves the messages given, newest first, in the shape its API
+// uses. The messages are the ones Entryway's own template produces.
+function mailpitFake(messages) {
+  const seen = [];
+  const fetchImpl = async (input) => {
+    const url = new URL(String(input));
+    seen.push(url.pathname);
+    const json = (value) =>
+      new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    if (url.pathname === "/api/v1/search")
+      return json({
+        messages: messages.map(({ ID, Created, To, Subject }) => ({
+          ID,
+          Created,
+          To,
+          Subject,
+        })),
+      });
+    const id = decodeURIComponent(url.pathname.split("/").at(-1));
+    return json(messages.find((message) => message.ID === id));
+  };
+  return { fetchImpl, seen };
+}
+
+const mailpitMessage = (id, createdMs, recipient, code, purpose) => {
+  const message = createOtpMessage(recipient, code, purpose);
+  return {
+    ID: id,
+    Created: new Date(createdMs).toISOString(),
+    To: [{ Address: recipient }],
+    Subject: message.subject,
+    Text: message.text,
+  };
+};
+
+test("CR-6: the reader returns the code of the message Entryway mails for a PLC signature, not an earlier sign-in code", async () => {
+  const requestedAt = Date.parse("2026-12-07T10:00:00.000Z");
+  const recipient = "b@example.test";
+  const { fetchImpl } = mailpitFake([
+    mailpitMessage(
+      "new",
+      requestedAt + 500,
+      recipient,
+      "22222222",
+      "plc-operation",
+    ),
+    mailpitMessage(
+      "old",
+      requestedAt - 600_000,
+      recipient,
+      "11111111",
+      "sign-in",
+    ),
+    mailpitMessage(
+      "other",
+      requestedAt + 300,
+      "w@example.test",
+      "33333333",
+      "plc-operation",
+    ),
+  ]);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = fetchImpl;
+  try {
+    const { transport } = world();
+    const read = createMailboxReader({ transport });
+    assert.equal(
+      await read({ recipient, since: requestedAt - 2000 }),
+      "22222222",
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("CR-6: a message the reader already returned is not returned again for the same recipient", async () => {
+  const requestedAt = Date.parse("2026-12-07T10:00:00.000Z");
+  const recipient = "a@example.test";
+  const { fetchImpl } = mailpitFake([
+    mailpitMessage(
+      "second",
+      requestedAt + 900,
+      recipient,
+      "44444444",
+      "plc-operation",
+    ),
+    mailpitMessage(
+      "first",
+      requestedAt + 100,
+      recipient,
+      "55555555",
+      "plc-operation",
+    ),
+  ]);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = fetchImpl;
+  try {
+    const { transport } = world();
+    const read = createMailboxReader({ transport });
+    const since = requestedAt - 2000;
+    assert.equal(await read({ recipient, since }), "44444444");
+    assert.equal(await read({ recipient, since }), "55555555");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+// --- CR-7: only RepoNotFound is evidence that an account is not there yet -----
+
+test("CR-7: a destination that answers 400 with any other error does not make the stage 'active'", async () => {
+  const dids = (sandbox) =>
+    Object.fromEntries(
+      ACCOUNTS.map((key) => [key, { did: sandbox.accounts[key].did }]),
+    );
+  const fresh = world(createFreshSandbox);
+  const absent = await observeAccounts({
+    transport: fresh.transport,
+    accounts: dids(fresh.sandbox),
+  });
+  assert.equal(absent.accountStages.C, "active");
+
+  const odd = world(createFreshSandbox);
+  const inner = odd.sandbox.fetch;
+  const transport = createTransport({
+    fetchImpl: async (input, init) =>
+      nsidOf(String(input)) === "com.atproto.sync.getRepoStatus" &&
+      new URL(String(input)).origin === ORIGINS.pds3
+        ? new Response(JSON.stringify({ error: "InvalidRequest" }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          })
+        : inner(input, init),
+    access: ACCESS,
+    clock: odd.clock,
+    phase: "restored",
+  });
+  const observed = await observeAccounts({
+    transport,
+    accounts: dids(odd.sandbox),
+  });
+  assert.equal(observed.accountStages.C, "unknown");
 });

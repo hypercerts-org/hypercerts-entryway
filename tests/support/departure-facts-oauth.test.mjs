@@ -7,6 +7,7 @@ import {
 } from "./helpers/departure-facts-steps.mjs";
 import {
   GrantNotHarvestedError,
+  authorizeGrant,
   createGrantStores,
   grantFromStoredSession,
   loopbackClientFor,
@@ -104,3 +105,118 @@ test("the in-memory stores hold what the OAuth client writes and nothing leaves 
   });
   assert.deepEqual(sessionStore.subjects(), ["did:plc:x"]);
 });
+
+// --- CR-11: the callback timer ----------------------------------------------
+
+const ISSUER = "https://entryway.atmosbox.test";
+
+// An authorization server that is just enough for the OAuth client to build the
+// authorization URL (metadata, then PAR). `failMetadata` makes it refuse.
+function fakeAuthorizationServer({ failMetadata = false } = {}) {
+  const json = (value, status = 200) =>
+    new Response(JSON.stringify(value), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  return async (input, init) => {
+    const { pathname } = new URL(new Request(input, init).url);
+    if (failMetadata) throw new Error("connection refused");
+    if (pathname === "/.well-known/oauth-protected-resource")
+      return json({ resource: ISSUER, authorization_servers: [ISSUER] });
+    if (pathname === "/.well-known/oauth-authorization-server")
+      return json({
+        issuer: ISSUER,
+        authorization_endpoint: `${ISSUER}/oauth/authorize`,
+        token_endpoint: `${ISSUER}/oauth/token`,
+        pushed_authorization_request_endpoint: `${ISSUER}/oauth/par`,
+        require_pushed_authorization_requests: true,
+        response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        code_challenge_methods_supported: ["S256"],
+        token_endpoint_auth_methods_supported: ["none"],
+        dpop_signing_alg_values_supported: ["ES256"],
+        scopes_supported: ["atproto"],
+        authorization_response_iss_parameter_supported: true,
+        client_id_metadata_document_supported: true,
+      });
+    if (pathname === "/oauth/par")
+      return json({ request_uri: "urn:test:1", expires_in: 60 }, 201);
+    return json({}, 404);
+  };
+}
+
+const idlePage = { route: async () => {}, goto: async () => {} };
+
+test(
+  "CR-11: a sign-in step that outlasts the callback timeout ends as one GrantNotHarvestedError and no unhandled rejection",
+  { timeout: 10_000 },
+  async () => {
+    const unhandled = [];
+    const observe = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", observe);
+    try {
+      await assert.rejects(
+        authorizeGrant({
+          page: idlePage,
+          identity: {},
+          scope: "atproto",
+          issuer: ISSUER,
+          plcUrl: "https://plc.example.test",
+          fetchImpl: fakeAuthorizationServer(),
+          readSignInCode: () =>
+            new Promise((resolve) => setTimeout(resolve, 250)),
+          callbackTimeoutMs: 40,
+        }),
+        GrantNotHarvestedError,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off("unhandledRejection", observe);
+    }
+  },
+);
+
+test(
+  "CR-11: an authorization that fails leaves no armed callback timer and no later rejection",
+  { timeout: 10_000 },
+  async () => {
+    const delays = [4321, 60_000];
+    const live = new Set();
+    const realSet = globalThis.setTimeout;
+    const realClear = globalThis.clearTimeout;
+    globalThis.setTimeout = (callback, delay, ...rest) => {
+      const timer = realSet(callback, delay, ...rest);
+      if (delays.includes(delay)) live.add(timer);
+      return timer;
+    };
+    globalThis.clearTimeout = (timer) => {
+      live.delete(timer);
+      return realClear(timer);
+    };
+    const unhandled = [];
+    const observe = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", observe);
+    try {
+      await assert.rejects(
+        authorizeGrant({
+          page: idlePage,
+          identity: {},
+          scope: "atproto",
+          issuer: ISSUER,
+          plcUrl: "https://plc.example.test",
+          fetchImpl: fakeAuthorizationServer({ failMetadata: true }),
+          readSignInCode: async () => {},
+          callbackTimeoutMs: 4321,
+        }),
+      );
+      assert.equal(live.size, 0, "a callback timer is still armed");
+      assert.deepEqual(unhandled, []);
+    } finally {
+      for (const timer of live) realClear(timer);
+      globalThis.setTimeout = realSet;
+      globalThis.clearTimeout = realClear;
+      process.off("unhandledRejection", observe);
+    }
+  },
+);

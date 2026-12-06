@@ -21,6 +21,7 @@ import { createTransport } from "./departure-facts-transport.mjs";
 import {
   BuildDepartureFailedError,
   BuildPreconditionError,
+  REQUIRED_GRANTS,
   runBuild,
 } from "./departure-facts-build-run.mjs";
 import {
@@ -310,6 +311,68 @@ test("a grant that lacks the scope the departure needs stops the build before an
   } finally {
     cleanup(world);
   }
+});
+
+test("CR-5: an account without a grant the departure needs, or with a malformed one, stops the build before any request", async () => {
+  const cases = [
+    [
+      "B without O",
+      (identities) => {
+        delete identities.B.grants.O;
+      },
+      "grant-missing",
+    ],
+    [
+      "W without O+",
+      (identities) => {
+        delete identities.W.grants["O+"];
+      },
+      "grant-missing",
+    ],
+    [
+      "F4iii without O",
+      (identities) => {
+        identities.F4iii.grants = {};
+      },
+      "grant-missing",
+    ],
+    [
+      "A with an O that has no DPoP key",
+      (identities) => {
+        delete identities.A.grants.O.dpopJwk;
+      },
+      "grant-malformed",
+    ],
+    [
+      "B with an O+ that has no refresh token",
+      (identities) => {
+        identities.B.grants["O+"].refreshToken = "";
+      },
+      "grant-malformed",
+    ],
+  ];
+  for (const [name, change, token] of cases) {
+    const world = await buildWorld({}, change);
+    try {
+      assert.ok(world.error instanceof BuildPreconditionError, name);
+      assert.equal(world.error.message.endsWith(`=${token}`), true, name);
+      assert.equal(world.sandbox.requests.length, 0, `${name}: requests`);
+    } finally {
+      cleanup(world);
+    }
+  }
+});
+
+test("CR-5: the required grants table is the one the browser part uses, and C needs none", () => {
+  assert.deepEqual(REQUIRED_GRANTS, {
+    A: ["O", "O+"],
+    B: ["O", "O+"],
+    W: ["O", "O+"],
+    F4i: ["O"],
+    F4ii: ["O"],
+    F4iii: ["O"],
+    C: [],
+  });
 });
 
 test("an account that is not on the managed PDS at the start stops the build", async () => {
