@@ -58,8 +58,13 @@ export const KNOWN_CODES = Object.freeze([
   "RepoNotFound",
   "RepoTakendown",
   "UpstreamFailure",
+  "invalid_token",
   "Unlisted",
 ]);
+
+// Codes a refused credential can carry: the PDS's `InvalidToken` (also its
+// 400 "Bad token scope") and the OAuth provider's `invalid_token`.
+const AUTH_FAMILY_CODES = Object.freeze(["InvalidToken", "invalid_token"]);
 
 export class UnclassifiedResponseError extends Error {
   constructor() {
@@ -91,10 +96,13 @@ function errorCodeOf(body) {
  * or any 5xx is `unavailable` whatever its body says, so a spurious 500 is never
  * read as a refusal. 2xx is `accepted` whatever its body. A 4xx needs a
  * well-formed error body: `RepoNotFound` is `repo-not-found`, `RepoDeactivated`
- * is `repo-deactivated`, `ExpiredToken` (and `InvalidToken` when `afterExpiry`)
- * is `stale-token`, and any other code on 401/403 is `refused-auth`
- * (`AccountDeactivated` is therefore `refused-auth`, as plan 013 F1 expects).
- * Anything else throws `UnclassifiedResponseError`.
+ * is `repo-deactivated`, `ExpiredToken` is `stale-token`, and an auth-family
+ * code (`InvalidToken`, OAuth `invalid_token`) is `refused-auth` before expiry
+ * and `stale-token` when `afterExpiry`, on 400 as well as 401/403 (a 400 scope
+ * refusal is thus still a refusal; the row keeps the raw status). Any other
+ * code on 401/403 is `refused-auth` (`AccountDeactivated` is therefore
+ * `refused-auth`, as plan 013 F1 expects). Anything else throws
+ * `UnclassifiedResponseError`.
  */
 export function classifyOutcome(response, { afterExpiry = false } = {}) {
   if (response === null || typeof response !== "object")
@@ -112,8 +120,13 @@ export function classifyOutcome(response, { afterExpiry = false } = {}) {
     return { outcome: "repo-not-found", status, code };
   if (code === "RepoDeactivated")
     return { outcome: "repo-deactivated", status, code };
-  if (code === "ExpiredToken" || (code === "InvalidToken" && afterExpiry))
-    return { outcome: "stale-token", status, code };
+  if (code === "ExpiredToken") return { outcome: "stale-token", status, code };
+  if (AUTH_FAMILY_CODES.includes(code))
+    return {
+      outcome: afterExpiry ? "stale-token" : "refused-auth",
+      status,
+      code,
+    };
   if (status === 401 || status === 403)
     return { outcome: "refused-auth", status, code };
   throw new UnclassifiedResponseError();
@@ -121,6 +134,45 @@ export function classifyOutcome(response, { afterExpiry = false } = {}) {
 
 export function isAfterExpiry(timePoint) {
   return timePoint === AFTER_EXPIRY;
+}
+
+// --- Credential lifetime ------------------------------------------------------
+//
+// Token lifetimes are absolute, matrix time points are relative to a state
+// change (decision GLM condition 3), so every receipt row records the
+// credential's remaining-lifetime class at send time. The class is a fixed
+// token derived from `exp`; the credential itself is never printed or stored.
+export const LIFETIME_CLASSES = Object.freeze([
+  "over-2m",
+  "within-2m",
+  "expired",
+  "no-expiry",
+  "unknown",
+]);
+const WITHIN_MS = 2 * 60 * 1000;
+
+/** `exp` is seconds since the epoch; anything not finite is `unknown`. */
+export function lifetimeClassFromExp(exp, nowMs) {
+  if (!Number.isFinite(exp) || !Number.isFinite(nowMs)) return "unknown";
+  const remainingMs = exp * 1000 - nowMs;
+  if (remainingMs <= 0) return "expired";
+  return remainingMs <= WITHIN_MS ? "within-2m" : "over-2m";
+}
+
+/**
+ * Reads only the `exp` claim of a JWT (no verification) and returns its
+ * lifetime class. A credential that is not a decodable JWT with an `exp` is
+ * `unknown`; neither the token nor any claim but `exp` leaves this function.
+ */
+export function lifetimeClassOf(token, nowMs) {
+  try {
+    const payload = JSON.parse(
+      Buffer.from(String(token).split(".")[1], "base64url").toString("utf8"),
+    );
+    return lifetimeClassFromExp(payload.exp, nowMs);
+  } catch {
+    return "unknown";
+  }
 }
 
 // --- The probe matrix -------------------------------------------------------
@@ -133,18 +185,23 @@ export function isAfterExpiry(timePoint) {
 //   B    the expendable DID for F2 and F6's blob/import probes. After the first
 //        of them it is used for nothing else but `AROUND_PROBE_READS`.
 //   W    its own expendable DID for F3 (accepted createRecord after the cutover).
-//   T    a target that has not departed, for F6's activation-then-write step.
+//   C    the control account that has not departed, for F6's activation-then-write
+//        step (after F4 (i); decision GLM condition 2). B is never reactivated.
 //   F4i, F4ii, F4iii  one DID each for F4's deactivation variants.
+//
+// Array order is run order for account B: its only non-write cells are status
+// changes that precede its first store-writing probe (F2's inactive-store
+// precondition); afterwards B is used for nothing else.
 export const ACCOUNTS = Object.freeze([
   "A",
   "B",
   "W",
-  "T",
+  "C",
   "F4i",
   "F4ii",
   "F4iii",
 ]);
-export const STORE_WRITE_ACCOUNTS = Object.freeze(["B", "W", "T"]);
+export const STORE_WRITE_ACCOUNTS = Object.freeze(["B", "W", "C"]);
 
 // D-3 condition 7: read around each store-writing probe with B's own credential.
 export const AROUND_PROBE_READS = Object.freeze([
@@ -206,6 +263,19 @@ function build() {
     "self",
     "t0",
     {},
+    "accepted",
+  );
+
+  // F2 precondition: B's deactivation through the entryway (§3.2 step 5, F4 (iv)
+  // on B). A status change, so it sits before B's first store-writing probe.
+  add(
+    "F4-iv",
+    NSID("server.deactivateAccount"),
+    "entryway",
+    "B",
+    "L-fresh",
+    "t0",
+    { statusChange: true },
     "accepted",
   );
 
@@ -404,7 +474,7 @@ function build() {
     "F6",
     NSID("repo.createRecord"),
     "managed-pds",
-    "T",
+    "C",
     "L-fresh",
     "t0",
     { storeWrite: true },
@@ -473,6 +543,7 @@ export function cellKey(c) {
 export function matrixViolations(matrix = PROBE_MATRIX) {
   const problems = [];
   const seen = new Set();
+  let bFirstProbeSeen = false;
   for (const c of matrix) {
     const key = cellKey(c);
     if (seen.has(key)) problems.push(`duplicate cell ${key}`);
@@ -491,8 +562,13 @@ export function matrixViolations(matrix = PROBE_MATRIX) {
       problems.push(`F3 on the main actor in ${key}`);
     if (/\.space\./.test(c.probe) && !/\.space\.listSpaces$/.test(c.probe))
       problems.push(`Space call other than a read in ${key}`);
-    if (c.account === "B" && !c.storeWrite)
-      problems.push(`B used for a non-write probe in ${key}`);
+    if (c.account === "B") {
+      if (c.storeWrite) bFirstProbeSeen = true;
+      else if (!c.statusChange || bFirstProbeSeen)
+        problems.push(`B used for a non-write probe in ${key}`);
+      if (/\.activateAccount$/.test(c.probe))
+        problems.push(`B reactivated in ${key}`);
+    }
   }
   return problems;
 }
@@ -512,67 +588,138 @@ export class ReceiptRowError extends Error {
   }
 }
 
+export class ReceiptCoverageError extends Error {
+  constructor(omitted) {
+    // A count only: a cell is never silently omitted (GLM condition 3).
+    super(`receipt omits ${omitted} matrix cell(s); record them as not probed`);
+    this.name = "ReceiptCoverageError";
+  }
+}
+
+// A cell that could not be sent is written with this outcome and one of the
+// fixed reasons, never left out.
+export const NOT_PROBED = "not-probed";
+export const NOT_PROBED_REASONS = Object.freeze([
+  "token-expired-before-send",
+  "credential-not-issued",
+  "service-auth-not-minted",
+  "precondition-unmet",
+  "origin-not-verified",
+  "stage-failed",
+]);
+
+const PROBES = Object.freeze([...new Set(PROBE_MATRIX.map((c) => c.probe))]);
+const ORIGINS = Object.freeze([...new Set(PROBE_MATRIX.map((c) => c.origin))]);
+
 function validateRow(row) {
+  const notProbed = row?.outcome === NOT_PROBED;
   const checks = {
     fact: MATRIX_FACTS.includes(row?.fact),
+    probe: PROBES.includes(row?.probe),
+    origin: ORIGINS.includes(row?.origin),
     credential: CREDENTIALS.includes(row?.credential),
     timePoint: TIME_POINTS.includes(row?.timePoint),
     account: ACCOUNTS.includes(row?.account),
-    outcome: OUTCOMES.includes(row?.outcome),
-    code: row?.code === null || KNOWN_CODES.includes(row?.code),
-    status:
-      row?.status === null ||
-      (Number.isInteger(row?.status) && row.status >= 200 && row.status <= 599),
+    lifetime: LIFETIME_CLASSES.includes(row?.lifetime),
+    outcome: notProbed || OUTCOMES.includes(row?.outcome),
+    reason: notProbed
+      ? NOT_PROBED_REASONS.includes(row?.reason)
+      : row?.reason === null,
+    code: notProbed
+      ? row?.code === null
+      : row?.code === null || KNOWN_CODES.includes(row?.code),
+    status: notProbed
+      ? row?.status === null
+      : row?.status === null ||
+        (Number.isInteger(row?.status) &&
+          row.status >= 200 &&
+          row.status <= 599),
   };
   for (const [field, ok] of Object.entries(checks))
     if (!ok) throw new ReceiptRowError(field);
 }
 
-/** A matrix cell plus a classified observation, as one receipt row. */
-export function receiptRow(matrixCell, observation) {
+function rowIdentity(matrixCell) {
   return {
     fact: matrixCell.fact,
+    probe: matrixCell.probe,
+    origin: matrixCell.origin,
     credential: matrixCell.credential,
     timePoint: matrixCell.timePoint,
     account: matrixCell.account,
+  };
+}
+
+/**
+ * A matrix cell plus a classified observation, as one receipt row.
+ * `lifetime` is the credential's class at send time (see `lifetimeClassOf`).
+ */
+export function receiptRow(matrixCell, observation, lifetime) {
+  return {
+    ...rowIdentity(matrixCell),
+    lifetime,
     outcome: observation.outcome,
+    reason: null,
     code: observation.code,
     status: observation.status,
   };
 }
 
-/** Renders rows as fixed tokens only: no token, password, OTP, key or body. */
-export function renderReceipt(rows) {
+/** The row for a cell that could not be sent, with a fixed reason. */
+export function notProbedRow(matrixCell, reason, lifetime = "unknown") {
+  return {
+    ...rowIdentity(matrixCell),
+    lifetime,
+    outcome: NOT_PROBED,
+    reason,
+    code: null,
+    status: null,
+  };
+}
+
+const ROW_FIELDS = Object.freeze([
+  "fact",
+  "probe",
+  "origin",
+  "credential",
+  "timePoint",
+  "account",
+  "lifetime",
+  "outcome",
+  "reason",
+  "code",
+  "status",
+]);
+
+/**
+ * Renders rows as fixed tokens only: no token, password, OTP, key or body.
+ * When `matrix` is given, every cell of it must have a row (probed or not).
+ */
+export function renderReceipt(rows, { matrix } = {}) {
   for (const row of rows) validateRow(row);
+  if (matrix) {
+    const present = new Set(rows.map(cellKey));
+    const omitted = matrix.filter((c) => !present.has(cellKey(c))).length;
+    if (omitted > 0) throw new ReceiptCoverageError(omitted);
+  }
   const cellText = (value) => (value === null ? "-" : String(value));
   const lines = [
     "# Departure facts receipt",
     "",
     ...RECEIPT_STATEMENTS.map((statement) => `- ${statement}`),
     "",
-    "| fact | credential | time point | account | outcome | code | status |",
-    "|---|---|---|---|---|---|---|",
+    `| ${ROW_FIELDS.join(" | ")} |`,
+    `|${ROW_FIELDS.map(() => "---").join("|")}|`,
     ...rows.map(
-      (row) =>
-        `| ${[
-          row.fact,
-          row.credential,
-          row.timePoint,
-          row.account,
-          row.outcome,
-          row.code,
-          row.status,
-        ]
-          .map(cellText)
-          .join(" | ")} |`,
+      (row) => `| ${ROW_FIELDS.map((f) => cellText(row[f])).join(" | ")} |`,
     ),
     "",
   ];
   return lines.join("\n");
 }
 
-export function writeReceipt(path, rows) {
-  const text = renderReceipt(rows);
+export function writeReceipt(path, rows, options) {
+  const text = renderReceipt(rows, options);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, text);
 }

@@ -7,22 +7,33 @@ import {
   ACCOUNTS,
   AROUND_PROBE_READS,
   CREDENTIALS,
+  LIFETIME_CLASSES,
+  NOT_PROBED_REASONS,
   OUTCOMES,
   PROBE_MATRIX,
+  ReceiptCoverageError,
   ReceiptRowError,
   TIME_POINTS,
   UnclassifiedResponseError,
   cellKey,
   checked,
   classifyOutcome,
+  lifetimeClassFromExp,
+  lifetimeClassOf,
   matrixViolations,
+  notProbedRow,
   receiptRow,
   renderReceipt,
   writeReceipt,
 } from "./departure-facts.mjs";
 
 const SECRET = "eyJhbGciOiJFUzI1NksifQ.s3cr3t-value.sig_9f8e7d";
-const failure = (error) => ({ status: 401, body: { error } });
+const failure = (error, status = 401) => ({ status, body: { error } });
+const NOW_MS = Date.UTC(2026, 11, 6, 12, 0, 0);
+const jwtWithExp = (exp) =>
+  `${Buffer.from('{"alg":"none"}').toString("base64url")}.${Buffer.from(
+    JSON.stringify({ exp, sub: "did:plc:secretsubject" }),
+  ).toString("base64url")}.sig_9f8e7d`;
 
 test("each of the six outcome classes is assigned from its own fake", () => {
   const fakes = {
@@ -78,6 +89,50 @@ test("InvalidToken is a stale token only after expiry", () => {
     classifyOutcome(failure("AccountDeactivated"), { afterExpiry: true })
       .outcome,
     "refused-auth",
+  );
+});
+
+test("OAuth invalid_token follows the InvalidToken expiry rule (DF-3)", () => {
+  assert.deepEqual(classifyOutcome(failure("invalid_token")), {
+    outcome: "refused-auth",
+    status: 401,
+    code: "invalid_token",
+  });
+  assert.deepEqual(
+    classifyOutcome(failure("invalid_token"), { afterExpiry: true }),
+    { outcome: "stale-token", status: 401, code: "invalid_token" },
+  );
+});
+
+test("a 400 auth-family refusal is refused-auth before expiry and stale after, with its raw status (DF-2)", () => {
+  for (const code of ["InvalidToken", "invalid_token"]) {
+    assert.deepEqual(classifyOutcome(failure(code, 400)), {
+      outcome: "refused-auth",
+      status: 400,
+      code,
+    });
+    assert.deepEqual(
+      classifyOutcome(failure(code, 400), { afterExpiry: true }),
+      { outcome: "stale-token", status: 400, code },
+    );
+  }
+  assert.throws(
+    () => classifyOutcome(failure("InvalidRequest", 400)),
+    UnclassifiedResponseError,
+  );
+});
+
+test("F6's importRepo x A expectation is producible from the PDS's 400 scope refusal", () => {
+  const f6 = PROBE_MATRIX.find(
+    (c) =>
+      c.fact === "F6" &&
+      c.probe === "com.atproto.repo.importRepo" &&
+      c.credential === "A",
+  );
+  assert.equal(f6.expected, "refused-auth");
+  assert.equal(
+    classifyOutcome(failure("InvalidToken", 400)).outcome,
+    f6.expected,
   );
 });
 
@@ -204,6 +259,51 @@ test("F3 runs on its own expendable DID and no store write names the main actor"
   );
 });
 
+test("the F3 rule stands on its own, apart from the store-write rule", () => {
+  const f3 = PROBE_MATRIX.find((c) => c.fact === "F3");
+  const problems = matrixViolations([
+    { ...f3, account: "A", storeWrite: false },
+  ]);
+  assert.deepEqual(problems, [
+    `F3 on the main actor in ${cellKey({ ...f3, account: "A" })}`,
+  ]);
+});
+
+test("a status change on B is allowed before B's first probe, never after or as a reactivation", () => {
+  const first = PROBE_MATRIX.findIndex((c) => c.account === "B");
+  assert.equal(PROBE_MATRIX[first].statusChange, true);
+  assert.equal(PROBE_MATRIX[first].fact, "F4-iv");
+  const probe = PROBE_MATRIX.find((c) => c.fact === "F2");
+  const status = PROBE_MATRIX[first];
+  assert.deepEqual(matrixViolations([status, probe]), []);
+  assert.ok(
+    matrixViolations([probe, status]).some((p) => p.startsWith("B used")),
+  );
+  assert.ok(
+    matrixViolations([
+      {
+        ...status,
+        probe: "com.atproto.server.activateAccount",
+        timePoint: "t+2m",
+      },
+    ]).some((p) => p.startsWith("B reactivated")),
+  );
+  assert.ok(
+    PROBE_MATRIX.filter((c) => c.account === "B").every(
+      (c) => !c.probe.endsWith(".activateAccount"),
+    ),
+  );
+});
+
+test("F6's activation leg runs on the control account C and never on B", () => {
+  const leg = PROBE_MATRIX.filter(
+    (c) => c.fact === "F6" && c.probe === "com.atproto.repo.createRecord",
+  );
+  assert.equal(leg.length, 1);
+  assert.equal(leg[0].account, "C");
+  assert.ok(!PROBE_MATRIX.some((c) => c.account === "T"));
+});
+
 test("matrix rules reject a duplicate cell, a Space write and B reuse", () => {
   const sample = PROBE_MATRIX.find((c) => c.fact === "F2");
   assert.ok(
@@ -228,7 +328,7 @@ test("the before and after reads are the three reads of decision D-3", () => {
   );
 });
 
-test("a receipt carries fixed tokens only", () => {
+test("a receipt carries fixed tokens only, with the lifetime class", () => {
   const cellF1 = PROBE_MATRIX.find(
     (c) => c.fact === "F1" && c.timePoint === "t0",
   );
@@ -238,28 +338,42 @@ test("a receipt carries fixed tokens only", () => {
       status: 401,
       body: { error: "AccountDeactivated", message: SECRET },
     }),
+    "over-2m",
   );
   const text = renderReceipt([row]);
   assert.match(
     text,
-    /\| F1 \| L-old \| t0 \| A \| refused-auth \| AccountDeactivated \| 401 \|/,
+    /\| F1 \| com\.atproto\.repo\.createRecord \| retained-pds \| L-old \| t0 \| A \| over-2m \| refused-auth \| - \| AccountDeactivated \| 401 \|/,
   );
   assert.match(text, /not a MOOver run/);
   assert.match(text, /No TECH-690 acceptance item/);
   assert.ok(!text.includes("s3cr3t"));
 });
 
+const goodRow = {
+  fact: "F1",
+  probe: "com.atproto.repo.createRecord",
+  origin: "retained-pds",
+  credential: "L-old",
+  timePoint: "t0",
+  account: "A",
+  lifetime: "over-2m",
+  outcome: "refused-auth",
+  reason: null,
+  code: "ExpiredToken",
+  status: 401,
+};
+const notProbedExample = {
+  ...goodRow,
+  lifetime: "expired",
+  outcome: "not-probed",
+  reason: "token-expired-before-send",
+  code: null,
+  status: null,
+};
+
 test("the receipt writer refuses any value that is not a fixed token", () => {
-  const good = {
-    fact: "F1",
-    credential: "L-old",
-    timePoint: "t0",
-    account: "A",
-    outcome: "refused-auth",
-    code: "ExpiredToken",
-    status: 401,
-  };
-  renderReceipt([good]);
+  renderReceipt([goodRow]);
   for (const [field, value] of [
     ["code", SECRET],
     ["credential", SECRET],
@@ -268,9 +382,14 @@ test("the receipt writer refuses any value that is not a fixed token", () => {
     ["fact", "F1\n| injected"],
     ["timePoint", "t+9m"],
     ["account", SECRET],
+    ["probe", SECRET],
+    ["origin", SECRET],
+    ["lifetime", SECRET],
+    ["lifetime", "over-2m\n| injected"],
+    ["reason", SECRET],
   ]) {
     assert.throws(
-      () => renderReceipt([{ ...good, [field]: value }]),
+      () => renderReceipt([{ ...goodRow, [field]: value }]),
       (error) =>
         error instanceof ReceiptRowError &&
         error.message.includes(field) &&
@@ -279,14 +398,100 @@ test("the receipt writer refuses any value that is not a fixed token", () => {
   }
 });
 
+test("lifetime class is derived from exp and the token is never kept (DF-1)", () => {
+  const nowS = NOW_MS / 1000;
+  assert.equal(lifetimeClassFromExp(nowS + 300, NOW_MS), "over-2m");
+  assert.equal(lifetimeClassFromExp(nowS + 120, NOW_MS), "within-2m");
+  assert.equal(lifetimeClassFromExp(nowS + 1, NOW_MS), "within-2m");
+  assert.equal(lifetimeClassFromExp(nowS, NOW_MS), "expired");
+  assert.equal(lifetimeClassFromExp(nowS - 60, NOW_MS), "expired");
+  assert.equal(lifetimeClassFromExp(undefined, NOW_MS), "unknown");
+  const token = jwtWithExp(nowS + 300);
+  assert.equal(lifetimeClassOf(token, NOW_MS), "over-2m");
+  assert.equal(lifetimeClassOf(jwtWithExp(nowS - 1), NOW_MS), "expired");
+  for (const bad of [SECRET, "", null, undefined, "a.b.c", "x"])
+    assert.equal(lifetimeClassOf(bad, NOW_MS), "unknown");
+  for (const value of LIFETIME_CLASSES)
+    assert.ok(!value.includes("."), "a class is never token-shaped");
+  const row = receiptRow(
+    PROBE_MATRIX[0],
+    { outcome: "accepted", status: 200, code: null },
+    lifetimeClassOf(token, NOW_MS),
+  );
+  assert.ok(!renderReceipt([row]).includes(token.split(".")[1]));
+});
+
+test("a not-probed cell is written with a fixed reason, and secrets in either new field are refused", () => {
+  const cellF2 = PROBE_MATRIX.find(
+    (c) => c.fact === "F2" && c.timePoint === "t+6m",
+  );
+  const row = notProbedRow(cellF2, "token-expired-before-send", "expired");
+  const text = renderReceipt([row]);
+  assert.match(text, /\| not-probed \| token-expired-before-send \| - \| - \|/);
+  assert.ok(NOT_PROBED_REASONS.includes(row.reason));
+  assert.throws(
+    () => renderReceipt([notProbedRow(cellF2, SECRET, "expired")]),
+    (error) =>
+      error instanceof ReceiptRowError && !error.message.includes("s3cr3t"),
+  );
+  assert.throws(
+    () => renderReceipt([notProbedRow(cellF2, "stage-failed", SECRET)]),
+    (error) =>
+      error instanceof ReceiptRowError &&
+      error.message.includes("lifetime") &&
+      !error.message.includes("s3cr3t"),
+  );
+  for (const bad of [
+    { ...notProbedExample, reason: null },
+    { ...notProbedExample, code: "ExpiredToken" },
+    { ...notProbedExample, status: 401 },
+    { ...goodRow, reason: "stage-failed" },
+  ])
+    assert.throws(() => renderReceipt([bad]), ReceiptRowError);
+});
+
+test("a matrix cell is never omitted from a receipt: not-probed rows account for it", () => {
+  const small = PROBE_MATRIX.slice(0, 2);
+  const probed = receiptRow(
+    small[0],
+    { outcome: "refused-auth", status: 401, code: "ExpiredToken" },
+    "over-2m",
+  );
+  assert.throws(
+    () => renderReceipt([probed], { matrix: small }),
+    (error) =>
+      error instanceof ReceiptCoverageError &&
+      /omits 1 matrix cell/.test(error.message),
+  );
+  const text = renderReceipt(
+    [probed, notProbedRow(small[1], "precondition-unmet")],
+    { matrix: small },
+  );
+  assert.match(text, /not-probed \| precondition-unmet/);
+  const dir = mkdtempSync(join(tmpdir(), "departure-facts-"));
+  try {
+    const path = join(dir, "r.md");
+    writeReceipt(path, [probed, notProbedRow(small[1], "stage-failed")], {
+      matrix: small,
+    });
+    assert.match(readFileSync(path, "utf8"), /not-probed \| stage-failed/);
+    assert.throws(
+      () => writeReceipt(join(dir, "o.md"), [probed], { matrix: small }),
+      ReceiptCoverageError,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("writeReceipt persists the rendered text", () => {
   const dir = mkdtempSync(join(tmpdir(), "departure-facts-"));
   try {
-    const row = receiptRow(PROBE_MATRIX[0], {
-      outcome: "accepted",
-      status: 200,
-      code: null,
-    });
+    const row = receiptRow(
+      PROBE_MATRIX[0],
+      { outcome: "accepted", status: 200, code: null },
+      "over-2m",
+    );
     const path = join(dir, "nested", "receipt.md");
     writeReceipt(path, [row]);
     assert.equal(readFileSync(path, "utf8"), renderReceipt([row]));
