@@ -4146,21 +4146,16 @@ test("a move's signed update leads back to the genesis through the move decoder'
   );
   const { plcOp } = (await movesOf(f.db, did))[0].value;
   // The genesis names the handle update as its predecessor, as the update names
-  // the genesis: a cycle under the move's record, which is the line's one head.
+  // the genesis, in the record and in every entry observed of it: a cycle under
+  // the move's record, which is the line's one head.
   await refusedThen(
     f,
     check,
     () =>
-      f.db.update(
-        "custody_operations",
-        {
-          operation: JSON.stringify({
-            ...JSON.parse(genesis.operation),
-            prev: plcOp.prev,
-          }),
-        },
-        sql`did = ${did} AND cid = ${genesis.cid}`,
-      ),
+      publishedAlike(f.db, did, genesis.cid, (facts) => ({
+        ...facts,
+        prev: plcOp.prev,
+      })),
     UNMAPPED,
   );
 });
