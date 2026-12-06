@@ -10,4 +10,6 @@ Associating or retiring a host is also no longer refused because an account chan
 
 Associating or retiring a host no longer reads the copies that a managed move keeps of a moved account's repository and files, nor sign-in and session state, so its cost no longer grows with the data of moved accounts. The hosts it refuses do not change.
 
-Associating or retiring any host is still refused after a migration, until a later change in this release. It also stays refused while a standalone signing-key reservation, an arrival claim or an external import is recorded, and by any record the proof does not recognize. There is no schema change and no operator action is needed.
+Associating or retiring a host is also no longer refused because an account was moved from one host to another, by its owner or by a host drain. The destination counts as the account's host, and the source is refused because it keeps the account's inactive copy.
+
+Associating or retiring any host is still refused while a move is unfinished, returned an account to a former host, was repaired, was refused or was abandoned, until a later change in this release. It also stays refused while a standalone signing-key reservation, an arrival claim or an external import is recorded, and by any record the proof does not recognize. There is no schema change and no operator action is needed.

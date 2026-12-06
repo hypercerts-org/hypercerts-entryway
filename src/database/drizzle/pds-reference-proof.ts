@@ -34,6 +34,10 @@ type Indexes = {
   associated: Set<string>;
   accountsByDid: Map<string, StoredRow<"accounts">>;
   custodyByKey: Map<string, StoredRow<"custody_operations">>;
+  custodyByDid: Map<string, StoredRow<"custody_operations">[]>;
+  /** The signed history event of each custody record, by `custodyKey`. */
+  signedByKey: Map<string, StoredRow<"custody_history">>;
+  reservationsByOperation: Map<string, Reservation>;
 };
 /** What a decoder may use: the evidence and how to compare endpoints. */
 export type ProofContext = Evidence &
@@ -67,6 +71,10 @@ export type OperationGroup = {
   hostReferences: StateEntry[];
   /** Rows of `custody:refresh-pending` (`operationId`). */
   refreshPending: StateEntry[];
+  /** Rows of `migration:history` (`authorityOperationId`), one per move. */
+  moveHistory: StateEntry[];
+  /** Rows of `migration:operations` (`authorityOperationId`), one per account. */
+  moveOperations: StateEntry[];
   observations: ObservationEntry[];
   /** Inventories whose snapshot names one of the group's observations. */
   inventories: InventoryEntry[];
@@ -79,7 +87,7 @@ export type ReservedGroup = OperationGroup & { reservation: Reservation };
  * is a host the operation dealt with and left nothing on.
  */
 export type HostReference = {
-  kind: "placement" | "history";
+  kind: "placement" | "retention" | "history";
   hostId: string;
   revision: HostRevision;
 };
@@ -128,6 +136,27 @@ export const revisionKey = (host: string, revision: number) =>
   JSON.stringify([host, revision]);
 export const custodyKey = (did: string, cid: string) =>
   JSON.stringify([did, cid]);
+
+/** The reservation's host revision is an associated, non-staged stock revision. */
+export function associatedRevision(
+  context: ProofContext,
+  reservation: Reservation,
+) {
+  const { canonicalEndpoint } = context;
+  const key = revisionKey(reservation.host_id, reservation.revision);
+  const revision = context.revisionsByKey.get(key);
+  if (
+    !revision ||
+    !context.associated.has(key) ||
+    revision.staged_incoming_migration ||
+    canonicalEndpoint(revision.public_url) !==
+      canonicalEndpoint(reservation.public_target) ||
+    canonicalEndpoint(revision.internal_url) !==
+      canonicalEndpoint(reservation.target)
+  )
+    unmapped();
+  return revision;
+}
 
 export function unmapped(): never {
   throw new Error("PdsEnrollmentReferencesUnmapped");
@@ -192,6 +221,9 @@ async function readEvidence(db: DatabaseExecutor): Promise<Evidence> {
 }
 
 function indexEvidence(evidence: Evidence): Indexes {
+  const custodyByDid = new Map<string, Rows<"custody_operations">>();
+  for (const row of evidence.custody)
+    custodyByDid.set(row.did, [...(custodyByDid.get(row.did) ?? []), row]);
   return {
     revisionsByKey: new Map(
       evidence.revisions.map((row) => [
@@ -208,6 +240,15 @@ function indexEvidence(evidence: Evidence): Indexes {
     custodyByKey: new Map(
       evidence.custody.map((row) => [custodyKey(row.did, row.cid), row]),
     ),
+    custodyByDid,
+    signedByKey: new Map(
+      evidence.history
+        .filter((event) => event.kind === "signed")
+        .map((event) => [custodyKey(event.did, event.cid), event]),
+    ),
+    reservationsByOperation: new Map(
+      evidence.reservations.map((row) => [row.operation_id, row]),
+    ),
   };
 }
 
@@ -221,6 +262,14 @@ const operationState = {
   "custody:refresh-pending": {
     operationKey: "operationId",
     bucket: "refreshPending",
+  },
+  "migration:history": {
+    operationKey: "authorityOperationId",
+    bucket: "moveHistory",
+  },
+  "migration:operations": {
+    operationKey: "authorityOperationId",
+    bucket: "moveOperations",
   },
 } as const;
 
@@ -388,6 +437,8 @@ function partitionEvidence(evidence: Evidence, indexes: Indexes): Partition {
         journals: [],
         hostReferences: [],
         refreshPending: [],
+        moveHistory: [],
+        moveOperations: [],
         observations: [],
         inventories: [],
       };
@@ -542,6 +593,8 @@ function namesNoHost(group: OperationGroup): boolean {
     group.inventories.length === 0 &&
     group.journals.length === 0 &&
     group.hostReferences.length === 0 &&
+    group.moveHistory.length === 0 &&
+    group.moveOperations.length === 0 &&
     group.refreshPending.length === 0,
   );
 }
@@ -619,6 +672,21 @@ function assertInventories(
     }
 }
 
+/** The kind of authority operation that moves an account between hosts. */
+export const managedMoveKind = "managed-migration";
+
+/**
+ * Rows of the move journals belong to a managed move and to no other kind of
+ * operation; only the decoder of a move reads them.
+ */
+function assertMoveJournalsOwned(group: OperationGroup): void {
+  if (
+    (group.moveHistory.length || group.moveOperations.length) &&
+    group.operation?.kind !== managedMoveKind
+  )
+    unmapped();
+}
+
 /**
  * Prove, one authority operation at a time, that the authority holds nothing
  * the registered decoders cannot account for, and that no host reference
@@ -669,6 +737,7 @@ export async function assertOperationsDecoded(
     assertUnreservedReferences(group, candidate, context, registry);
   if (stray || evidence.admissions.length !== 0) unmapped();
   for (const group of groups.values()) {
+    assertMoveJournalsOwned(group);
     if (reserved(group)) {
       // Evidence of a reservation's operation belongs to the decoder of its kind.
       if (!group.operation) return unmapped();
