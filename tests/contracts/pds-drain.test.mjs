@@ -207,8 +207,28 @@ test("an exact retry returns the same run without new items or events; the same 
     /PdsDrainConflict/,
   );
   await assert.rejects(drains.start("source", start(1)), /PdsDrainConflict/);
+  for (const changed of [
+    start(2, { targetHostId: "target" }),
+    start(1, { targetHostId: "target", revision: 2 }),
+  ])
+    await assert.rejects(drains.start("source", changed), /PdsDrainConflict/);
   assert.deepEqual(await snapshot(), before);
   assert.equal((await host("source")).lifecycleVersion, 2);
+});
+
+test("a command key is scoped to its host", async (t) => {
+  const { drains, place, host } = await fixture(t);
+  await place("source", "alice");
+  await place("other", "bob");
+  const first = await drains.start("source", start());
+  const second = await drains.start("other", start());
+  assert.notEqual(second.id, first.id);
+  assert.equal(second.hostId, "other");
+  assert.equal(first.hostId, "source");
+  assert.equal((await drains.read("other")).id, second.id);
+  assert.equal((await drains.read("source")).id, first.id);
+  assert.equal((await host("other")).lifecycle, "draining");
+  assert.deepEqual(await drains.start("other", start()), second);
 });
 
 test("a second start with a new key is refused while a run is active", async (t) => {
@@ -223,19 +243,66 @@ test("a second start with a new key is refused while a run is active", async (t)
   assert.deepEqual(await snapshot(), before);
 });
 
-test("racing starts on two connections leave exactly one active run", async (t) => {
-  const { db, drains, peerDrains, place } = await fixture(t);
-  if (db.backend !== "postgresql") return t.skip("PostgreSQL-only race");
-  await place("source", "alice");
-  const results = await Promise.allSettled([
-    drains.start("source", start(1, { commandKey: "race-a" })),
-    peerDrains.start("source", start(1, { commandKey: "race-b" })),
-  ]);
-  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
-  const runs = await db.read("pds_host_drains");
-  assert.equal(runs.filter((run) => run.state === "active").length, 1);
-  assert.equal((await db.read("pds_host_drain_items")).length, 1);
-});
+const postgresOnly = {
+  skip: process.env.CONTRACT_DATABASE_BACKEND !== "postgresql",
+};
+
+// Starts serialize on the authority transaction, so on an already-draining
+// host (no lifecycle write to fail first) the loser is refused by the
+// single-active-run rule, and the partial unique index backs it up.
+test(
+  "racing starts on a draining host leave exactly one active run",
+  postgresOnly,
+  async (t) => {
+    const { db, drains, peerDrains, place, seeded } = await fixture(t);
+    await place("source", "alice");
+    await seeded.lifecycle.transition("source", "drain", 1, 1, "plain-drain");
+    const results = await Promise.allSettled([
+      drains.start("source", start(2, { commandKey: "race-a" })),
+      peerDrains.start("source", start(2, { commandKey: "race-b" })),
+    ]);
+    const lost = results.filter((r) => r.status === "rejected");
+    assert.equal(results.length - lost.length, 1);
+    assert.match(lost[0].reason.message, /PdsDrainConflict/);
+    const runs = await db.read("pds_host_drains");
+    assert.equal(runs.filter((run) => run.state === "active").length, 1);
+    assert.equal((await db.read("pds_host_drain_items")).length, 1);
+  },
+);
+
+test(
+  "racing starts on an enabled host leave exactly one active run",
+  postgresOnly,
+  async (t) => {
+    const { db, drains, peerDrains, place } = await fixture(t);
+    await place("source", "alice");
+    const results = await Promise.allSettled([
+      drains.start("source", start(1, { commandKey: "race-a" })),
+      peerDrains.start("source", start(1, { commandKey: "race-b" })),
+    ]);
+    assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+    const runs = await db.read("pds_host_drains");
+    assert.equal(runs.filter((run) => run.state === "active").length, 1);
+    assert.equal((await db.read("pds_host_drain_items")).length, 1);
+  },
+);
+
+test(
+  "concurrent topUp calls report each added item once",
+  postgresOnly,
+  async (t) => {
+    const { db, drains, peerDrains, place, land } = await fixture(t);
+    await place("source", "alice");
+    const run = await drains.start("source", start());
+    await land("source", "frank", 1_000_001);
+    const counts = await Promise.all([
+      drains.topUp(run.id),
+      peerDrains.topUp(run.id),
+    ]);
+    assert.equal(counts[0] + counts[1], 1);
+    assert.equal((await db.read("pds_host_drain_items")).length, 2);
+  },
+);
 
 test("topUp adds one item for an account that appeared after the start, ignores deleted and other-host accounts, and is repeatable", async (t) => {
   const { drains, place, land, db } = await fixture(t);
@@ -380,6 +447,11 @@ test("item and run transitions refuse a wrong prior state and change nothing", a
     drains.recordAdmitted(run.id, didFor("nobody"), "transfer-x"),
     /PdsDrainConflict/,
   );
+  await assert.rejects(
+    drains.recordAdmitted(run.id, bob, "transfer-a"),
+    /PdsDrainConflict/,
+  );
+  assert.equal((await drains.read("source")).counts.admitted, 1);
   assert.deepEqual(
     (await drains.listPending(run.id, 10)).map((item) => item.did).sort(),
     [bob, carol].sort(),

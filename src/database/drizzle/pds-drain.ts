@@ -81,7 +81,9 @@ export function createPdsDrainStore(
     if (run?.state !== "active") throw new Error("PdsDrainConflict");
     return run;
   }
-  /** Pending item for every live account on the host that has none. */
+  /** Pending item for every live account on the host that has none. The count
+   * is exact: callers run inside a serialized top-level transaction, so no
+   * other writer adds items between the snapshot read and the inserts. */
   async function addMissingItems(
     run: StoredRow<"pds_host_drains">,
   ): Promise<number> {
@@ -176,26 +178,24 @@ export function createPdsDrainStore(
             commandKey,
           );
         const now = await db.databaseTime();
-        const id = randomUUID();
-        // Two racing starts for one host meet at the unique index on the active
-        // run; the loser inserts nothing and rolls back its lifecycle change.
-        await db.insert(
-          "pds_host_drains",
-          {
-            id,
-            host_id: hostId,
-            target_host_id: targetHostId,
-            state: "active",
-            version: 1,
-            command_key: commandKey,
-            request: stored,
-            created_at: now,
-            updated_at: now,
-          },
-          { ignoreConflict: true },
-        );
-        const run = await readRun(id);
-        if (!run) throw new Error("PdsDrainConflict");
+        // Top-level transactions serialize (SQLite BEGIN IMMEDIATE; PostgreSQL
+        // advisory lock), so a racing start reads this one's committed run and
+        // is refused at the active-run read above. The partial unique index on
+        // the active run is the backstop, and a plain insert lets any violated
+        // uniqueness surface instead of being folded into a domain code.
+        const run = {
+          id: randomUUID(),
+          host_id: hostId,
+          target_host_id: targetHostId,
+          state: "active",
+          version: 1,
+          command_key: commandKey,
+          request: stored,
+          created_at: now,
+          updated_at: now,
+          ended_at: null,
+        };
+        await db.insert("pds_host_drains", run);
         await addMissingItems(run);
         return summarize(run);
       });
@@ -245,6 +245,11 @@ export function createPdsDrainStore(
       if (!validText(did) || !validText(transferId))
         throw new Error("InvalidPdsDrainRequest");
       await db.transact(async () => {
+        const [holder] = await db.read("pds_host_drain_items", {
+          where: eq(items.transfer_id, transferId),
+        });
+        if (holder && (holder.drain_id !== drainId || holder.did !== did))
+          throw new Error("PdsDrainConflict");
         const changed = await db.update(
           "pds_host_drain_items",
           {
