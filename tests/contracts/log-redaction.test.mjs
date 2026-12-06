@@ -55,6 +55,7 @@ test("registry and arrival refusal codes reach the log event, unknown codes do n
     "PdsModeChangeBlocked",
     "PdsSuccessorIdentityChanged",
     "PdsRegistryKeyringMismatch",
+    "PdsDrainConflict",
     "PdsLifecycleIneligible",
     "ArrivalDestinationChanged",
     "AccountSelectionRequired",

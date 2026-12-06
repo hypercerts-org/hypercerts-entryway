@@ -40,6 +40,7 @@ async function fixture(
     drainAfterHint = false,
     initialExtraRecord = false,
     thirdHost = false,
+    drainAdmission = true,
   } = {},
 ) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-migration-"));
@@ -684,6 +685,9 @@ async function fixture(
     thirdKey,
     registryLifecycle,
     registryClient,
+    /** The drain store's answer to a new drain move's admission, as the app
+     * wires the store's `assertAdmitted`. Admits until a test replaces it. */
+    authorizeDrainMove: async () => {},
     async supersedePolicy(hostId) {
       registryVerifier.ca = Buffer.from("different policy CA");
       const revision = await registryClient.readHostRevision(hostId, 1);
@@ -901,6 +905,10 @@ async function fixture(
       registryTransport: (url, options) => fetch(url, options),
       registryVerifier,
       legacy: {},
+      // Without it no drain move is admitted: the `drainAdmission` option.
+      ...(drainAdmission
+        ? { authorizeDrainMove: (input) => f.authorizeDrainMove(input) }
+        : {}),
     });
   };
   f.reopen = async () => {
@@ -3451,4 +3459,923 @@ test("three registered fake hosts return C inventory to retained A", async (t) =
     returned.plcOpCid,
   );
   assert.deepEqual(await f.db.read("active_did_transfers"), []);
+});
+
+// Operator-authorized (host drain) managed move.
+const drainMove = (f, overrides = {}) => ({
+  did: f.row.did,
+  sourcePdsId: "pds1",
+  targetPdsId: "pds2",
+  transferId: "transfer-1",
+  drainId: "drain-1",
+  ...overrides,
+});
+const userMove = (f) => ({
+  did: f.row.did,
+  pdsId: "pds2",
+  token: "migration-proof",
+});
+const effects = async (f) =>
+  JSON.stringify({
+    calls: f.state.calls,
+    account: await f.db.get("accounts", f.row.did),
+    operations: await f.db.list("migration:operations"),
+    history: await f.db.list("migration:history"),
+    reservations: await f.db.read("pds_placement_reservations"),
+    transfers: await f.db.read("active_did_transfers"),
+    attempts: await f.db.read("external_operation_attempts"),
+  });
+const completedDrainMove = (f, transferId = "transfer-1") => ({
+  did: f.row.did,
+  transferId,
+  pdsId: "pds2",
+  status: "complete",
+});
+const countSigns = (f) => {
+  const signer = f.accounts.plcSigner;
+  const original = signer.signManagedMove.bind(signer);
+  const counter = { signs: 0 };
+  signer.signManagedMove = (...args) => {
+    counter.signs++;
+    return original(...args);
+  };
+  return counter;
+};
+// Exactly one operation was signed, and the PLC head is that operation, one
+// link above the predecessor and equal to the journaled bytes.
+const assertOnePlcOperation = async (f, predecessor, counter) => {
+  assert.equal(counter.signs, 1);
+  const head = f.getCurrent();
+  const saved = await f.db.get("migration:history", "transfer-1");
+  assert.equal(head.prev, String(await cidForCbor(predecessor)));
+  assert.equal(String(await cidForCbor(head)), saved.plcOpCid);
+  assert.deepEqual(head, saved.plcOp);
+};
+const createAccountCalls = (f) =>
+  f.state.calls.filter(
+    (call) => call === "pds2/com.atproto.server.createAccount",
+  ).length;
+
+test("a drain-authorized move ends in the owner's move end state with no proof and the drain recorded", async (t) => {
+  const f = await fixture(t);
+  const result = await f.migration.moveForDrain(drainMove(f));
+  assert.deepEqual(result, completedDrainMove(f));
+  assert.equal(f.getProofUsed(), false);
+  const account = await f.accounts.get(f.row.did);
+  assert.equal(account.pdsId, "pds2");
+  assert.equal(account.status, "active");
+  assert.ok(f.state.source.exists && !f.state.source.active);
+  assert.ok(
+    f.state.target.active && f.state.target.imported && f.state.target.blob,
+  );
+  assert.notEqual(f.state.target.commit, f.state.source.commit);
+  assert.equal(await f.targetSignatureValid(), true);
+  assert.deepEqual(
+    [...f.state.target.blobs.keys()],
+    [...f.state.source.blobs.keys()],
+  );
+  assert.equal(f.getCurrent().verificationMethods.atproto, f.targetKey.did());
+  assert.equal(await f.db.get("revocation", f.row.did), 2);
+  const operation = await f.db.get(
+    "migration:operations",
+    `migrate:${f.row.did}`,
+  );
+  const saved = await f.db.get("migration:history", "transfer-1");
+  assert.equal(operation.id, "transfer-1");
+  assert.equal(saved.phase, "complete");
+  assert.deepEqual(saved.authorization, {
+    kind: "host-drain",
+    drainId: "drain-1",
+  });
+  assert.equal("requestedPlcOp" in saved, false);
+  assert.deepEqual(saved.retainedSource, {
+    activated: false,
+    repoCommit: saved.snapshot.status.repoCommit,
+  });
+  assert.equal(saved.sourceSigningKey, f.sourceKey.did());
+  assert.deepEqual(await f.db.read("active_did_transfers"), []);
+  assert.deepEqual(await f.db.read("mail_outbox"), []);
+  assert.ok(!f.state.calls.some((call) => call.includes("deleteAccount")));
+});
+
+for (const kemKey of [undefined, (await P256Keypair.create()).did()])
+  test(`a drain move signs the same PLC operation form as the owner's move (${kemKey ? "destination reserves a KEM key" : "no KEM key"})`, async (t) => {
+    const signedBy = async (name, start) => {
+      let signed;
+      await t.test(name, async (sub) => {
+        const f = await fixture(sub);
+        if (kemKey) f.state.kem = { pds2: { body: { kemKey } } };
+        const predecessor = f.getCurrent();
+        const signer = f.accounts.plcSigner;
+        const original = signer.signManagedMove.bind(signer);
+        let signs = 0;
+        signer.signManagedMove = (...args) => {
+          signs++;
+          return original(...args);
+        };
+        await start(f);
+        assert.equal(signs, 1);
+        const op = f.getCurrent();
+        assert.equal(
+          op.prev,
+          String(await cidForCbor(predecessor)),
+          "the move extends the predecessor",
+        );
+        assert.deepEqual(op.rotationKeys, predecessor.rotationKeys);
+        assert.equal(
+          op.services.atproto_pds.endpoint,
+          new URL(f.hosts[1].url).origin,
+        );
+        assert.equal(op.verificationMethods.atproto, f.targetKey.did());
+        assert.equal(op.verificationMethods.atproto_kem, kemKey);
+        await plc.assureValidSig(predecessor.rotationKeys, op);
+        // Set aside what differs by construction: signature, predecessor link
+        // and the per-fixture keys already checked above.
+        const { sig, prev, rotationKeys, ...rest } = op;
+        assert.ok(sig && prev && rotationKeys);
+        signed = {
+          fields: Object.keys(op).sort(),
+          shape: {
+            ...rest,
+            verificationMethods: {
+              ...rest.verificationMethods,
+              atproto: "<destination repository key>",
+            },
+          },
+        };
+      });
+      return signed;
+    };
+    const owner = await signedBy("owner move", (f) =>
+      f.migration.importAccount(f.actor, userMove(f)),
+    );
+    const drain = await signedBy("drain move", (f) =>
+      f.migration.moveForDrain(drainMove(f)),
+    );
+    assert.ok(owner && drain);
+    assert.deepEqual(drain.fields, owner.fields);
+    assert.deepEqual(drain.shape, owner.shape);
+  });
+
+test("repeating a completed drain move sends nothing and creates nothing", async (t) => {
+  const f = await fixture(t);
+  const first = await f.migration.moveForDrain(drainMove(f));
+  const before = await effects(f);
+  const again = await f.migration.moveForDrain(drainMove(f));
+  assert.deepEqual(again, first);
+  assert.equal(await effects(f), before);
+  assert.equal(createAccountCalls(f), 1);
+});
+
+test("repeating an interrupted drain move resumes the same move: one journal, one reservation, one PLC operation", async (t) => {
+  const f = await fixture(t);
+  const predecessor = f.getCurrent();
+  const counter = countSigns(f);
+  const signer = f.accounts.plcSigner;
+  const original = signer.signManagedMove.bind(signer);
+  let faulted = false;
+  signer.signManagedMove = async (...args) => {
+    const persist = args.pop();
+    return original(...args, async (signed, facts, cid) => {
+      await persist(signed, facts, cid);
+      if (!faulted) {
+        faulted = true;
+        throw new Error("fault after signed journal commit before return");
+      }
+    });
+  };
+  await assert.rejects(
+    f.migration.moveForDrain(drainMove(f)),
+    /fault after signed journal/,
+  );
+  assert.equal(createAccountCalls(f), 0);
+  assert.equal(
+    (await f.migration.transferStatus("transfer-1")).phase,
+    "authorized",
+  );
+  const result = await f.migration.moveForDrain(drainMove(f));
+  assert.deepEqual(result, completedDrainMove(f));
+  assert.equal(createAccountCalls(f), 1);
+  await assertOnePlcOperation(f, predecessor, counter);
+  assert.equal((await f.db.list("migration:history")).length, 1);
+  assert.equal((await f.db.read("pds_placement_reservations")).length, 1);
+  assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds2");
+  assert.equal(
+    (await f.db.get("migration:history", "transfer-1")).authorization.drainId,
+    "drain-1",
+  );
+});
+
+for (const [name, input] of [
+  ["did", { did: "" }],
+  ["sourcePdsId", { sourcePdsId: undefined }],
+  ["targetPdsId", { targetPdsId: 7 }],
+  ["transferId", { transferId: "" }],
+  ["drainId", { drainId: null }],
+])
+  test(`a drain move without a usable ${name} is refused before anything is written`, async (t) => {
+    const f = await fixture(t);
+    const before = await effects(f);
+    await assert.rejects(f.migration.moveForDrain(drainMove(f, input)), {
+      error: "InvalidRequest",
+      status: 400,
+    });
+    assert.equal(await effects(f), before);
+    assert.deepEqual(f.state.calls, []);
+  });
+
+const refusals = [
+  {
+    name: "a source that is not the account's host",
+    input: { sourcePdsId: "pds2", targetPdsId: "pds1" },
+    code: "DrainAccountIneligible",
+  },
+  {
+    name: "a deactivated account with a scheduled deletion",
+    prepare: (f) =>
+      f.db.set("accounts", f.row.did, {
+        ...f.row,
+        status: "deactivated",
+        deleteAfter: "2027-01-01T00:00:00.000Z",
+      }),
+    code: "DrainAccountIneligible",
+    expected: {
+      status: "deactivated",
+      deleteAfter: "2027-01-01T00:00:00.000Z",
+    },
+  },
+  {
+    name: "a provisioning account",
+    prepare: (f) =>
+      f.db.set("accounts", f.row.did, { ...f.row, status: "provisioning" }),
+    code: "DrainAccountIneligible",
+    expected: { status: "provisioning" },
+  },
+  {
+    name: "a deleted account",
+    prepare: (f) =>
+      f.db.set("accounts", f.row.did, { ...f.row, status: "deleted" }),
+    code: "DrainAccountIneligible",
+    expected: { status: "deleted" },
+  },
+  {
+    name: "an unknown DID",
+    input: { did: "did:plc:unknown" },
+    code: "AuthorityNotManaged",
+    status: 403,
+  },
+  {
+    name: "another managed move pending for the DID",
+    prepare: async (f) => {
+      f.state.failures.set("pds2/com.atproto.server.createAccount", true);
+      await assert.rejects(
+        f.migration.importAccount(f.actor, userMove(f)),
+        /connection loss/,
+      );
+    },
+    input: { transferId: "transfer-2" },
+    code: "OperationPending",
+    pending: true,
+  },
+  {
+    name: "an incoming transfer claim on the DID",
+    prepare: async (f) => {
+      assert.equal(
+        await createActiveDidTransferStore(f.db).claim({
+          did: f.row.did,
+          operationId: "incoming-owner",
+          transferKind: "incoming",
+        }),
+        true,
+      );
+    },
+    code: "OperationConflict",
+    claimed: true,
+  },
+];
+for (const refusal of refusals)
+  test(`a drain move for ${refusal.name} is refused with no effect`, async (t) => {
+    const f = await fixture(t);
+    await refusal.prepare?.(f);
+    const before = await effects(f);
+    const calls = f.state.calls.length;
+    await assert.rejects(
+      f.migration.moveForDrain(drainMove(f, refusal.input)),
+      { error: refusal.code, status: refusal.status ?? 409 },
+    );
+    assert.equal(await effects(f), before);
+    assert.equal(f.state.calls.length, calls, "no request reaches any PDS");
+    if (!refusal.pending) {
+      assert.deepEqual(await f.db.list("migration:operations"), []);
+      assert.deepEqual(await f.db.list("migration:history"), []);
+      assert.deepEqual(await f.db.read("pds_placement_reservations"), []);
+      assert.equal(
+        (await f.db.read("active_did_transfers")).length,
+        refusal.claimed ? 1 : 0,
+      );
+    }
+    assert.equal(await f.migration.transferStatus("transfer-1"), null);
+    assert.equal(await f.migration.transferStatus("transfer-2"), null);
+    for (const [field, value] of Object.entries(refusal.expected ?? {}))
+      assert.equal((await f.accounts.get(f.row.did))[field], value);
+  });
+
+test("an active account with an unverified email is moved", async (t) => {
+  const f = await fixture(t);
+  await f.db.set("accounts", f.row.did, { ...f.row, emailVerified: false });
+  const result = await f.migration.moveForDrain(drainMove(f));
+  assert.equal(result.status, "complete");
+  assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds2");
+  assert.equal((await f.accounts.get(f.row.did)).status, "active");
+  assert.equal(f.getProofUsed(), false);
+});
+
+for (const [name, options, interrupt, stopped, needsRecovery] of [
+  [
+    "after the source freeze",
+    {},
+    (f) =>
+      f.state.failures.set("pds1/com.atproto.admin.updateSubjectStatus", true),
+    async (f) => {
+      assert.equal(f.state.source.active, false);
+      assert.equal(f.state.target.exists, false);
+      assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds1");
+    },
+    true,
+  ],
+  [
+    "after target creation with a lost response",
+    {},
+    (f) => f.state.failures.set("pds2/com.atproto.server.createAccount", true),
+    async (f) => {
+      assert.equal(f.state.target.exists, true);
+      assert.equal(createAccountCalls(f), 1);
+      assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds1");
+    },
+    true,
+  ],
+  [
+    "after local completion",
+    { interruptCompletion: true },
+    () => {},
+    async (f) => {
+      assert.equal(
+        (await f.db.get("migration:history", "transfer-1")).phase,
+        "complete",
+      );
+      assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds2");
+    },
+    false,
+  ],
+])
+  test(`a drain move interrupted ${name} is finished by reconcile with one PLC operation`, async (t) => {
+    const f = await fixture(t, options);
+    const predecessor = f.getCurrent();
+    const counter = countSigns(f);
+    interrupt(f);
+    await assert.rejects(
+      f.migration.moveForDrain(drainMove(f)),
+      /connection loss|Interrupted/,
+    );
+    await stopped(f);
+    await f.reopen();
+    let finished = (await f.migration.reconcile())[0];
+    if (needsRecovery) {
+      assert.equal(finished.status, "pending");
+      await f.recover();
+      finished = (await f.migration.reconcile())[0];
+    }
+    assert.equal(finished.status, "complete");
+    assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds2");
+    assert.equal(createAccountCalls(f), 1);
+    await assertOnePlcOperation(f, predecessor, counter);
+    assert.deepEqual(
+      await f.migration.moveForDrain(drainMove(f)),
+      completedDrainMove(f),
+    );
+    assert.equal((await f.db.list("migration:history")).length, 1);
+    assert.equal((await f.db.read("pds_placement_reservations")).length, 1);
+    assert.deepEqual(
+      (await f.db.get("migration:history", "transfer-1")).authorization,
+      { kind: "host-drain", drainId: "drain-1" },
+    );
+    assert.equal(f.getProofUsed(), false);
+  });
+
+test("transferStatus reports no move, the pending phase and error, then complete", async (t) => {
+  const f = await fixture(t);
+  assert.equal(await f.migration.transferStatus("transfer-1"), null);
+  f.state.failures.set("pds2/com.atproto.server.createAccount", true);
+  await assert.rejects(
+    f.migration.moveForDrain(drainMove(f)),
+    /connection loss/,
+  );
+  const pending = await f.migration.transferStatus("transfer-1");
+  assert.deepEqual(Object.keys(pending).sort(), [
+    "did",
+    "id",
+    "lastError",
+    "phase",
+    "sourcePdsId",
+    "targetPdsId",
+    "updatedAt",
+  ]);
+  assert.equal(pending.id, "transfer-1");
+  assert.equal(pending.did, f.row.did);
+  assert.equal(pending.phase, "operation-ready");
+  assert.equal(pending.sourcePdsId, "pds1");
+  assert.equal(pending.targetPdsId, "pds2");
+  assert.ok(pending.lastError);
+  assert.equal(await f.migration.transferStatus("transfer-2"), null);
+  await f.reopen();
+  assert.equal((await f.migration.reconcile())[0].status, "pending");
+  await f.recover();
+  assert.equal((await f.migration.reconcile())[0].status, "complete");
+  const finished = await f.migration.transferStatus("transfer-1");
+  assert.equal(finished.phase, "complete");
+  assert.equal(finished.lastError, null);
+});
+
+test("the owner's move still needs the owner and a valid proof for an account a drain move would accept", async (t) => {
+  const f = await fixture(t);
+  await assert.rejects(f.migration.importAccount(undefined, userMove(f)), {
+    error: "Forbidden",
+  });
+  await assert.rejects(
+    f.migration.importAccount(f.actor, { ...userMove(f), token: "wrong" }),
+    { message: "InvalidToken" },
+  );
+  assert.equal(await f.migration.status(f.actor), null);
+  assert.deepEqual(await f.db.list("migration:history"), []);
+  assert.deepEqual(f.state.calls, []);
+  assert.equal(
+    (await f.migration.moveForDrain(drainMove(f))).status,
+    "complete",
+  );
+});
+
+const destinationRefusal = {
+  error: "PdsLifecycleIneligible",
+  status: 409,
+  message: "The destination cannot accept a new migration",
+};
+
+test("a drain move refused at admission is refused again on replay and the spent id is never re-admitted; a new id completes", async (t) => {
+  const f = await fixture(t);
+  await f.registryLifecycle.transition(
+    "pds2",
+    "drain",
+    1,
+    1,
+    "drain-before-drain-move",
+  );
+  await assert.rejects(
+    f.migration.moveForDrain(drainMove(f)),
+    destinationRefusal,
+  );
+  const refused = await f.db.get("migration:history", "transfer-1");
+  assert.equal(refused.phase, "refused");
+  assert.equal(refused.placementRefused, true);
+  assert.equal(
+    (await f.migration.transferStatus("transfer-1")).phase,
+    "refused",
+  );
+  assert.deepEqual(await f.db.read("active_did_transfers"), []);
+  assert.equal(
+    f.state.calls.filter((call) => call.startsWith("pds2/")).length,
+    0,
+  );
+  const before = await effects(f);
+  await assert.rejects(
+    f.migration.moveForDrain(drainMove(f)),
+    destinationRefusal,
+  );
+  assert.equal(await effects(f), before);
+
+  await f.registryLifecycle.transition(
+    "pds2",
+    "enable",
+    1,
+    2,
+    "reenable-for-drain-move",
+  );
+  const enabled = await effects(f);
+  await assert.rejects(
+    f.migration.moveForDrain(drainMove(f)),
+    destinationRefusal,
+  );
+  assert.equal(await effects(f), enabled, "the spent id stays refused");
+
+  const result = await f.migration.moveForDrain(
+    drainMove(f, { transferId: "transfer-2" }),
+  );
+  assert.deepEqual(result, completedDrainMove(f, "transfer-2"));
+  assert.equal((await f.db.list("migration:history")).length, 2);
+  assert.deepEqual(
+    await f.db.get("migration:history", "transfer-1"),
+    refused,
+    "the refused record is kept unchanged",
+  );
+  assert.equal(
+    (await f.db.get("migration:history", "transfer-2")).phase,
+    "complete",
+  );
+  assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds2");
+});
+
+for (const state of ["complete", "unfinished"])
+  for (const [name, overrides] of [
+    ["another source host", { sourcePdsId: "pds3" }],
+    ["another destination", { targetPdsId: "pds3" }],
+    ["another DID", { did: "did:plc:other" }],
+  ])
+    test(`a ${state} drain move's id used for ${name} is a conflict with no effect`, async (t) => {
+      const f = await fixture(t);
+      if (state === "unfinished") {
+        f.state.failures.set("pds2/com.atproto.server.createAccount", true);
+        await assert.rejects(
+          f.migration.moveForDrain(drainMove(f)),
+          /connection loss/,
+        );
+      } else await f.migration.moveForDrain(drainMove(f));
+      const before = await effects(f);
+      await assert.rejects(f.migration.moveForDrain(drainMove(f, overrides)), {
+        error: "OperationConflict",
+        status: 409,
+      });
+      assert.equal(await effects(f), before);
+    });
+
+test("a saved unfinished drain move that is no longer the account's current move is a conflict with no effect", async (t) => {
+  const f = await fixture(t);
+  f.state.failures.set("pds2/com.atproto.server.createAccount", true);
+  await assert.rejects(
+    f.migration.moveForDrain(drainMove(f)),
+    /connection loss/,
+  );
+  await f.db.delete("migration:operations", `migrate:${f.row.did}`);
+  const before = await effects(f);
+  await assert.rejects(f.migration.moveForDrain(drainMove(f)), {
+    error: "OperationConflict",
+    message: "Saved migration changed",
+  });
+  assert.equal(await effects(f), before);
+});
+
+test("a drain move whose source and destination are the same host is refused with no effect", async (t) => {
+  const f = await fixture(t);
+  const before = await effects(f);
+  await assert.rejects(
+    f.migration.moveForDrain(
+      drainMove(f, { sourcePdsId: "pds1", targetPdsId: "pds1" }),
+    ),
+    { error: "InvalidPds", status: 400 },
+  );
+  assert.equal(await effects(f), before);
+  assert.deepEqual(f.state.calls, []);
+});
+
+test("a drain move for an account with another account operation pending is refused with no effect", async (t) => {
+  const f = await fixture(t);
+  await assert.rejects(
+    f.accounts.ownership.run(
+      f.row.did,
+      { kind: "status", request: { status: "deactivated" } },
+      async () => {
+        await f.accounts.ownership.checkpoint(
+          "status-pending",
+          { status: "deactivated" },
+          true,
+        );
+        throw new Error("interrupted status change");
+      },
+    ),
+    /interrupted status change/,
+  );
+  const before = await effects(f);
+  await assert.rejects(f.migration.moveForDrain(drainMove(f)), {
+    error: "OperationPending",
+    status: 409,
+  });
+  assert.equal(await effects(f), before);
+  assert.deepEqual(f.state.calls, []);
+  assert.deepEqual(await f.db.list("migration:history"), []);
+});
+
+test("replaying a completed drain move after the account moved on under another id answers the saved move with no effect", async (t) => {
+  const f = await fixture(t, { thirdHost: true });
+  const first = await f.migration.moveForDrain(drainMove(f));
+  assert.deepEqual(first, completedDrainMove(f));
+  const onward = await f.migration.moveForDrain(
+    drainMove(f, {
+      sourcePdsId: "pds2",
+      targetPdsId: "pds3",
+      transferId: "transfer-2",
+      drainId: "drain-2",
+    }),
+  );
+  assert.deepEqual(onward, {
+    ...completedDrainMove(f, "transfer-2"),
+    pdsId: "pds3",
+  });
+  assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds3");
+  const before = await effects(f);
+  const operations = JSON.stringify(await f.db.read("authority_operations"));
+  const replay = await f.migration.moveForDrain(drainMove(f));
+  assert.deepEqual(replay, first);
+  assert.equal(await effects(f), before, "no PDS call and no stored change");
+  assert.equal(
+    JSON.stringify(await f.db.read("authority_operations")),
+    operations,
+    "no account operation was admitted",
+  );
+});
+
+test("the retirement report reads the journal a real drain move writes", async (t) => {
+  const { createAccountStorage } =
+    await import("../../dist/src/database/drizzle/account-storage.js");
+  const { readRetirementBlockers } =
+    await import("../../dist/src/database/drizzle/pds-retirement-blockers.js");
+  const f = await fixture(t);
+  // This fixture keeps its account in a key-value double. The report reads the
+  // `accounts` table that the product's storage writes, so the move reads and
+  // saves its account through that storage. Placement admission is not what
+  // is under test here.
+  const storage = createAccountStorage(f.db, async () => true);
+  await storage.insertAccount(f.row);
+  f.accounts.get = (did) => storage.getByDid(did);
+  f.accounts.save = (row) => storage.saveAccount(row);
+  assert.deepEqual(
+    await f.migration.moveForDrain(drainMove(f)),
+    completedDrainMove(f),
+  );
+  const source = await readRetirementBlockers(f.db, "pds1");
+  // The journal says the move left pds1 and completed.
+  assert.equal(source.retention.retainedSources, 1);
+  assert.deepEqual(source.samples.retainedSources, [f.row.did]);
+  assert.equal(source.operations.outboundMoves, 0);
+  assert.deepEqual(source.placements, {
+    active: 0,
+    deactivated: 0,
+    provisioning: 0,
+  });
+  const target = await readRetirementBlockers(f.db, "pds2");
+  assert.equal(target.retention.retainedSources, 0);
+  assert.deepEqual(target.placements, {
+    active: 1,
+    deactivated: 0,
+    provisioning: 0,
+  });
+  assert.deepEqual(target.samples.placements, [f.row.did]);
+});
+
+test("the drain worker moves a host's account with the real move and store, and completes the run after one PLC operation", async (t) => {
+  const { createAccountStorage } =
+    await import("../../dist/src/database/drizzle/account-storage.js");
+  const { createPdsDrainStore } =
+    await import("../../dist/src/database/drizzle/pds-drain.js");
+  const { createHostDrainer } =
+    await import("../../dist/src/features/pds-registry/drain-hosts.js");
+  const f = await fixture(t);
+  // As in the retirement report test above: the drain store lists the
+  // `accounts` table, so the move reads and saves its account through the
+  // product storage that writes it.
+  const storage = createAccountStorage(f.db, async () => true);
+  await storage.insertAccount(f.row);
+  f.accounts.get = (did) => storage.getByDid(did);
+  f.accounts.save = (row) => storage.saveAccount(row);
+  const drains = createPdsDrainStore(f.db, f.registryLifecycle);
+  const run = await drains.start("pds1", {
+    revision: 1,
+    expectedLifecycleVersion: 1,
+    targetHostId: "pds2",
+    commandKey: "drain-pds1",
+  });
+  assert.deepEqual(run.counts, {
+    pending: 1,
+    admitted: 0,
+    complete: 0,
+    cancelled: 0,
+    abandoned: 0,
+  });
+  const predecessor = f.getCurrent();
+  const log = (await f.accounts.plcClient.getAuditableLog()).length;
+  const counter = countSigns(f);
+  const drainHosts = createHostDrainer({
+    hosts: async () => [{ hostId: "pds2" }, { hostId: "pds1" }],
+    drains,
+    move: (input) => f.migration.moveForDrain(input),
+    transferStatus: (id) => f.migration.transferStatus(id),
+    sourceReadable: async () => true,
+    destinationEligible: async () => true,
+  });
+  for (
+    let pass = 0;
+    pass < 3 && (await drains.read("pds1")).state === "active";
+    pass++
+  )
+    await drainHosts();
+  const done = await drains.read("pds1");
+  assert.equal(done.state, "complete");
+  assert.deepEqual(done.counts, {
+    pending: 0,
+    admitted: 0,
+    complete: 1,
+    cancelled: 0,
+    abandoned: 0,
+  });
+  // One move, and the item names it.
+  const history = (await f.db.list("migration:history")).map(
+    (entry) => entry.value,
+  );
+  assert.equal(history.length, 1);
+  assert.equal(history[0].phase, "complete");
+  assert.deepEqual(history[0].authorization, {
+    kind: "host-drain",
+    drainId: run.id,
+  });
+  const items = await f.db.read("pds_host_drain_items");
+  assert.equal(items.length, 1);
+  assert.deepEqual(
+    [
+      items[0].did,
+      items[0].state,
+      items[0].transfer_id,
+      items[0].last_error_code,
+    ],
+    [f.row.did, "complete", history[0].id, null],
+  );
+  // The account is on the destination, as the owner's own move leaves it.
+  const account = await f.accounts.get(f.row.did);
+  assert.equal(account.pdsId, "pds2");
+  assert.equal(account.status, "active");
+  assert.ok(f.state.source.exists && !f.state.source.active);
+  assert.ok(
+    f.state.target.active && f.state.target.imported && f.state.target.blob,
+  );
+  assert.equal(f.getProofUsed(), false);
+  assert.equal(createAccountCalls(f), 1);
+  // Exactly one PLC operation was added: the head extends the predecessor and
+  // is the journaled operation.
+  assert.equal(counter.signs, 1);
+  assert.equal((await f.accounts.plcClient.getAuditableLog()).length, log + 1);
+  const head = f.getCurrent();
+  assert.equal(head.prev, String(await cidForCbor(predecessor)));
+  assert.deepEqual(head, history[0].plcOp);
+});
+
+// A drain move is admitted by its run.
+test("a drain move whose run does not admit it is refused before anything is written, and so is one with nobody to ask", async (t) => {
+  const f = await fixture(t);
+  const asked = [];
+  f.authorizeDrainMove = async (input) => {
+    asked.push(input);
+    throw new Error("PdsDrainConflict");
+  };
+  const before = await effects(f);
+  await assert.rejects(
+    f.migration.moveForDrain(drainMove(f)),
+    /PdsDrainConflict/,
+  );
+  assert.deepEqual(asked, [
+    { drainId: "drain-1", did: f.row.did, transferId: "transfer-1" },
+  ]);
+  assert.equal(await effects(f), before);
+  assert.deepEqual(f.state.calls, []);
+  assert.equal(await f.migration.transferStatus("transfer-1"), null);
+
+  // A migration built without the drain store's answer admits no drain move.
+  const bare = await fixture(t, { drainAdmission: false });
+  const untouched = await effects(bare);
+  await assert.rejects(bare.migration.moveForDrain(drainMove(bare)), {
+    error: "PdsDrainConflict",
+    status: 409,
+  });
+  assert.equal(await effects(bare), untouched);
+  assert.deepEqual(bare.state.calls, []);
+  assert.equal(await bare.migration.transferStatus("transfer-1"), null);
+});
+
+/** The fixture with its account in the `accounts` table that the drain store
+ * lists, and a real drain store whose answer the move asks. `asked` records
+ * every admission the move asks for; `startDrain` starts a run on pds1. */
+async function drainStoreFixture(t) {
+  const { createAccountStorage } =
+    await import("../../dist/src/database/drizzle/account-storage.js");
+  const { createPdsDrainStore } =
+    await import("../../dist/src/database/drizzle/pds-drain.js");
+  const f = await fixture(t);
+  // As in the retirement report test: the drain store lists the `accounts`
+  // table, so the move reads and saves its account through the product
+  // storage that writes it.
+  const storage = createAccountStorage(f.db, async () => true);
+  await storage.insertAccount(f.row);
+  f.accounts.get = (did) => storage.getByDid(did);
+  f.accounts.save = (row) => storage.saveAccount(row);
+  const drains = createPdsDrainStore(f.db, f.registryLifecycle);
+  const asked = [];
+  f.authorizeDrainMove = (input) => {
+    asked.push(input);
+    return drains.assertAdmitted(input.drainId, input.did, input.transferId);
+  };
+  const startDrain = async (commandKey) =>
+    drains.start("pds1", {
+      revision: 1,
+      expectedLifecycleVersion: (await f.registryClient.readHost("pds1"))
+        .lifecycleVersion,
+      targetHostId: "pds2",
+      commandKey,
+    });
+  return { f, drains, asked, startDrain };
+}
+
+test("with the real drain store a new move is refused once its run is cancelled, and a move that already exists is resumed after the cancel and ends its item complete", async (t) => {
+  const { createHostDrainer } =
+    await import("../../dist/src/features/pds-registry/drain-hosts.js");
+  const { f, drains, asked, startDrain } = await drainStoreFixture(t);
+  const did = f.row.did;
+  // Admitted, then cancelled before the move wrote anything.
+  const first = await startDrain("drain-pds1");
+  await drains.recordAdmitted(first.id, did, "transfer-1");
+  await drains.cancel("pds1", first.id, first.version);
+  const refused = await effects(f);
+  await assert.rejects(
+    f.migration.moveForDrain(drainMove(f, { drainId: first.id })),
+    /PdsDrainConflict/,
+  );
+  assert.deepEqual(asked, [
+    { drainId: first.id, did, transferId: "transfer-1" },
+  ]);
+  assert.equal(await effects(f), refused);
+  assert.deepEqual(f.state.calls, []);
+
+  // A new run. Its move is admitted by the store and starts, then stops
+  // unfinished once its journal is written.
+  const second = await startDrain("drain-pds1-again");
+  const move = () =>
+    f.migration.moveForDrain(
+      drainMove(f, { drainId: second.id, transferId: "transfer-2" }),
+    );
+  await drains.recordAdmitted(second.id, did, "transfer-2");
+  asked.length = 0;
+  const signer = f.accounts.plcSigner;
+  const original = signer.signManagedMove.bind(signer);
+  let stopped = false;
+  signer.signManagedMove = (...args) =>
+    original(...args.slice(0, -1), async (...saved) => {
+      await args.at(-1)(...saved);
+      if (!stopped) {
+        stopped = true;
+        throw new Error("stopped after the signed journal");
+      }
+    });
+  await assert.rejects(move(), /stopped after the signed journal/);
+  assert.deepEqual(asked, [
+    { drainId: second.id, did, transferId: "transfer-2" },
+  ]);
+  assert.equal(
+    (await f.migration.transferStatus("transfer-2")).phase,
+    "authorized",
+  );
+  // The cancel leaves that item to finish.
+  const cancelled = await drains.cancel("pds1", second.id, second.version);
+  assert.equal(cancelled.finishing, 1);
+  // The store would refuse the move now. The move that exists is not asked.
+  f.authorizeDrainMove = async () => {
+    throw new Error("asked again");
+  };
+  assert.deepEqual(await move(), completedDrainMove(f, "transfer-2"));
+  assert.equal((await f.accounts.get(did)).pdsId, "pds2");
+  // The worker's pass over the cancelled run records what became of the item.
+  const drainHosts = createHostDrainer({
+    hosts: async () => [{ hostId: "pds1" }],
+    drains,
+    move: async () => {
+      throw new Error("nothing may be started for a cancelled run");
+    },
+    transferStatus: (id) => f.migration.transferStatus(id),
+    sourceReadable: async () => true,
+    destinationEligible: async () => true,
+  });
+  await drainHosts();
+  const after = await drains.read("pds1");
+  assert.equal(after.state, "cancelled");
+  assert.equal(after.version, second.version + 1);
+  assert.equal(after.finishing, 0);
+  assert.deepEqual(after.counts, {
+    pending: 0,
+    admitted: 0,
+    complete: 1,
+    cancelled: 0,
+    abandoned: 0,
+  });
+  const item = (await f.db.read("pds_host_drain_items")).find(
+    (stored) => stored.drain_id === second.id,
+  );
+  assert.deepEqual(
+    [item.state, item.transfer_id, item.last_error_code],
+    ["complete", "transfer-2", null],
+  );
+  assert.equal(createAccountCalls(f), 1);
+  assert.equal((await f.db.list("migration:history")).length, 1);
 });

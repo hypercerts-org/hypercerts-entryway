@@ -1,17 +1,31 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createECDH, randomBytes } from "node:crypto";
+import { createECDH, generateKeyPairSync, randomBytes } from "node:crypto";
+import http from "node:http";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import express from "express";
+import { eq } from "drizzle-orm";
 import { openTestDatabase } from "../support/database-fixture.mjs";
 import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
+import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.js";
+import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
+import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
+import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
+import { readRetirementBlockers } from "../../dist/src/database/drizzle/pds-retirement-blockers.js";
 import { pdsRegistryKeyStatus } from "../../dist/src/database/pds-registry-bootstrap.js";
+import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
+import { createLifecycle } from "../../dist/src/http/lifecycle.js";
 import { createProtocolRouting } from "../../dist/src/http/protocol-authentication.mjs";
+import { createRegistryBootstrap } from "../../dist/src/compose-registry-bootstrap.mjs";
+import { createApp } from "../../dist/src/app.mjs";
+import { createMailFeature } from "../../dist/src/mail/create-mail.js";
 import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
 import { mountPdsRegistryRoutes } from "../../dist/src/features/pds-registry/routes.mjs";
 import {
+  insertPlacedAccount,
   passingRegistryObservation,
+  placementClaimVerifier,
   seedRegistry,
 } from "../support/registry-fixture.mjs";
 
@@ -790,4 +804,808 @@ test("store failures without a route of their own map through the shared table",
       );
     }
   }
+});
+
+/** One request as an operator sends it, answered with its status and text.
+ * The serving app answers only its own hostname, which `fetch` will not
+ * name, so the Host header is set here. A body makes the request a POST. */
+const send = (server, method, path, authorization, body) =>
+  new Promise((resolve, reject) => {
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const request = http.request(
+      {
+        host: "127.0.0.1",
+        port: server.address().port,
+        path,
+        method,
+        headers: {
+          host: "entryway.example.test",
+          ...(authorization ? { authorization } : {}),
+          ...(payload === undefined
+            ? {}
+            : { "content-type": "application/json" }),
+        },
+      },
+      (response) => {
+        let text = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk) => (text += chunk));
+        response.on("end", () =>
+          resolve({ status: response.statusCode, text }),
+        );
+      },
+    );
+    request.on("error", reject);
+    request.end(payload);
+  });
+const get = (server, path, authorization) =>
+  send(server, "GET", path, authorization);
+const post = (server, path, authorization, body) =>
+  send(server, "POST", path, authorization, body);
+const json = (response) => JSON.parse(response.text);
+const didFor = (name) => `did:plc:${name.padEnd(24, "a").slice(0, 24)}`;
+const showPath = (hostId = "host") => `/admin/pds-registry/hosts/${hostId}`;
+const drainPath = (hostId = "host") => `${showPath(hostId)}/drain`;
+const cancelPath = (hostId = "host") => `${drainPath(hostId)}/cancel`;
+/** The move journal's row for a transfer id: what makes a move exist under
+ * that id, so that a cancel leaves its item to finish. */
+const startedMove = (f, transferId) =>
+  f.db.insert("key_value_state", {
+    namespace: "migration:history",
+    key: transferId,
+    value: "opaque: the drain store does not read the journal",
+  });
+/** Item counts of a run that has only waiting items. */
+const waiting = (pending) => ({
+  pending,
+  admitted: 0,
+  complete: 0,
+  cancelled: 0,
+  abandoned: 0,
+});
+/** The body `drain-start` sends to drain `hostId` to `other`: its serving
+ * revision and lifecycle version, a retry key and the destination. */
+const drainRequest = async (f, hostId = "host", overrides = {}) => {
+  const host = await f.runtime.registry.readHost(hostId);
+  return {
+    revision: host.activeRevision,
+    expectedLifecycleVersion: host.lifecycleVersion,
+    targetHostId: "other",
+    commandKey: "drain-one",
+    ...overrides,
+  };
+};
+
+/** A seeded registry with two associated, enabled, healthy hosts, `host` and
+ * `other`; the bootstrap app listening on it; and, unless `activated` is
+ * false, the authority activated and the serving app of `createApp` listening
+ * too. `activate()` serves the serving app, once, for a test that reads the
+ * bootstrap app first. `place` puts an account on a host through the real
+ * placement authority, so the host must be enabled, and answers its DID. */
+async function servingApp(t, { activated = true } = {}) {
+  const rotation = await Secp256k1Keypair.create({ exportable: true });
+  const jwtJwk = {
+    ...generateKeyPairSync("ec", { namedCurve: "secp256k1" }).privateKey.export(
+      { format: "jwk" },
+    ),
+    alg: "ES256K",
+  };
+  const config = {
+    issuer: "https://entryway.example.test",
+    serviceDid: "did:web:entryway.example.test",
+    clientUrl: "https://client.example.test",
+    handleDomains: [".example.test"],
+    plcUrl: "https://plc.example.test",
+    jwtJwk,
+    jwtPublicHex: `04${Buffer.from(jwtJwk.x, "base64url").toString("hex")}${Buffer.from(jwtJwk.y, "base64url").toString("hex")}`,
+    plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
+    plcRotationKeyDid: rotation.did(),
+    plcRecoveryKeyDid: (await Secp256k1Keypair.create()).did(),
+    dpopSecret: randomBytes(32).toString("hex"),
+    betterAuthSecret: randomBytes(32).toString("hex"),
+    adminPassword: randomBytes(32).toString("base64url"),
+    mail: { host: "mail.invalid", port: 25 },
+    pdsHealth: { intervalMs: 30000, timeoutMs: 3000 },
+  };
+  const db = await openTestDatabase();
+  const keyring = parsePdsRegistryKeyring({
+    activeKeyId: "test",
+    keys: { test: randomBytes(32).toString("base64") },
+  });
+  const hosts = [
+    { id: "host", did: "did:web:host.example", url: "https://host.example" },
+    { id: "other", did: "did:web:other.example", url: "https://other.example" },
+  ];
+  const verifier = {
+    targets: new Map(hosts.map((host) => [host.url, ["127.0.0.1"]])),
+    ca: Buffer.from("fixture"),
+  };
+  // Associated, enabled hosts on an authority that is not activated yet.
+  const seeded = await seedRegistry(db, hosts, {
+    keyring,
+    verifier,
+    trust: pdsPublicTrust(config),
+    activate: false,
+  });
+  const lifecycle = createLifecycle({
+    probe: db.probe,
+    configuration: { probeTimeoutMs: 100, shutdownTimeoutMs: 1000 },
+  });
+  lifecycle.initialize();
+  const runtime = createRegistryBootstrap({
+    config,
+    db,
+    lifecycle,
+    registryKeyring: keyring,
+    registryTargets: verifier,
+    healthContacts: {},
+    workerId: "test",
+  });
+  const servers = [];
+  const serve = async (app) => {
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise((resolve) => server.once("listening", resolve));
+    servers.push(server);
+    return server;
+  };
+  t.after(async () => {
+    for (const server of servers)
+      await new Promise((resolve) => server.close(resolve));
+    await db.close();
+  });
+  let serving = null;
+  const activate = async () => {
+    if (!serving) {
+      await runtime.phase.activate(1, "activate");
+      const { app } = await createApp({
+        config,
+        db,
+        mail: createMailFeature({
+          outbox: createMailOutbox(db),
+          transport: { send: async () => {} },
+        }),
+        lifecycle,
+        registryKeyring: keyring,
+        registryTargets: verifier,
+        registryRuntime: runtime,
+      });
+      serving = await serve(app);
+    }
+    return serving;
+  };
+  if (activated) await activate();
+  const placement = runtime.placement;
+  const ownership = createOperationOwnership({
+    store: createOperationOwnershipStore(db),
+    workerId: "routes-fixture",
+  });
+  const storage = createAccountStorage(
+    db,
+    placementClaimVerifier(placement, ownership),
+  );
+  const basic = (password) =>
+    `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`;
+  return {
+    db,
+    config,
+    seeded,
+    runtime,
+    basic,
+    bootstrap: await serve(runtime.app),
+    /** The serving app's server; null until `activate()` has run. */
+    get serving() {
+      return serving;
+    },
+    activate,
+    place: (hostId, name, status = "active") =>
+      insertPlacedAccount(
+        { db, placement, ownership, storage },
+        {
+          did: didFor(name),
+          email: `${name}@example.test`,
+          handle: `${name}.example.test`,
+          pdsId: hostId,
+          pdsUrl: `https://${hostId}.example`,
+          status,
+          createdAt: new Date().toISOString(),
+        },
+      ).then(() => didFor(name)),
+  };
+}
+
+test("`show` gives an administrator the retirement report in the serving app, null before activation, and nothing without credentials", async (t) => {
+  const { db, config, seeded, basic, bootstrap, activate, place } =
+    await servingApp(t, { activated: false });
+  const admin = basic(config.adminPassword);
+  const path = "/admin/pds-registry/hosts/host";
+
+  const before = await get(bootstrap, path, admin);
+  assert.equal(before.status, 200);
+  assert.equal(JSON.parse(before.text).retirement, null);
+
+  const serving = await activate();
+  const did = await place("host", "alice");
+
+  const shown = await get(serving, path, admin);
+  assert.equal(shown.status, 200);
+  const report = JSON.parse(shown.text).retirement;
+  assert.deepEqual(report, await readRetirementBlockers(db, "host"));
+  assert.deepEqual(report.placements, {
+    active: 1,
+    deactivated: 0,
+    provisioning: 0,
+  });
+  assert.deepEqual(report.samples.placements, [did]);
+  const other = JSON.parse(
+    (await get(serving, "/admin/pds-registry/hosts/other", admin)).text,
+  );
+  assert.deepEqual(other.retirement.placements, {
+    active: 0,
+    deactivated: 0,
+    provisioning: 0,
+  });
+
+  // A host callback credential and a wrong password are not the administrator's.
+  for (const authorization of [
+    undefined,
+    basic("wrong"),
+    basic(seeded.credentials.host.inboundToken),
+  ]) {
+    const refused = await get(serving, path, authorization);
+    assert.equal(refused.status, 401);
+    assert.equal(Object.hasOwn(JSON.parse(refused.text), "retirement"), false);
+    assert.equal(refused.text.includes(did), false);
+  }
+});
+
+test("an administrator starts a drain: one pending item per account, the host drains and takes no more accounts", async (t) => {
+  const f = await servingApp(t);
+  const admin = f.basic(f.config.adminPassword);
+  await f.place("host", "alice");
+  await f.place("host", "bob");
+  const started = await post(
+    f.serving,
+    drainPath(),
+    admin,
+    await drainRequest(f),
+  );
+  assert.equal(started.status, 200);
+  // The run as the store returns it.
+  const { errors, ...run } = await createPdsDrainStore(
+    f.db,
+    f.runtime.pdsLifecycle,
+  ).read("host");
+  assert.deepEqual(json(started), run);
+  assert.equal(run.targetHostId, "other");
+  assert.equal(run.state, "active");
+  assert.deepEqual(run.counts, waiting(2));
+  const shown = json(await get(f.serving, showPath(), admin));
+  assert.equal(shown.host.lifecycle, "draining");
+  await assert.rejects(
+    f.runtime.pdsLifecycle.candidates("host"),
+    /PdsLifecycleIneligible/,
+  );
+  // The destination is untouched.
+  assert.deepEqual(
+    (await f.runtime.pdsLifecycle.candidates("other")).map(
+      (host) => host.hostId,
+    ),
+    ["other"],
+  );
+});
+
+test("the drain routes answer the administrator only, and a refused caller leaves the drain tables untouched", async (t) => {
+  const f = await servingApp(t);
+  const alice = await f.place("host", "alice");
+  const body = await drainRequest(f);
+  // No credentials, a wrong password and a host callback token.
+  for (const authorization of [
+    undefined,
+    f.basic("wrong"),
+    f.basic(f.seeded.credentials.host.inboundToken),
+  ]) {
+    const written = await post(f.serving, drainPath(), authorization, body);
+    assert.equal(written.status, 401);
+    assert.equal(Object.hasOwn(json(written), "counts"), false);
+    const unread = await get(f.serving, drainPath(), authorization);
+    assert.equal(unread.status, 401);
+    assert.equal(Object.hasOwn(json(unread), "drain"), false);
+    assert.equal(unread.text.includes(alice), false);
+  }
+  assert.deepEqual(await f.db.read("pds_host_drains"), []);
+  assert.deepEqual(await f.db.read("pds_host_drain_items"), []);
+  assert.equal(
+    (await f.runtime.registry.readHost("host")).lifecycle,
+    "enabled",
+  );
+});
+
+test("drain-start takes exactly two integers and two non-empty strings, and writes nothing for another body", async (t) => {
+  const f = await servingApp(t);
+  const admin = f.basic(f.config.adminPassword);
+  const good = await drainRequest(f);
+  const { commandKey, ...withoutKey } = good;
+  const { targetHostId, ...withoutTarget } = good;
+  for (const body of [
+    withoutKey,
+    // The route requires the destination, although the store takes its absence.
+    withoutTarget,
+    { ...good, extra: true },
+    { ...good, revision: "1" },
+    { ...good, expectedLifecycleVersion: 1.5 },
+    { ...good, targetHostId: 7 },
+    { ...good, commandKey: null },
+    { ...good, targetHostId: "" },
+    { ...good, commandKey: "" },
+    [],
+    null,
+  ]) {
+    const refused = await post(f.serving, drainPath(), admin, body);
+    assert.deepEqual(
+      [refused.status, json(refused).error],
+      [400, "InvalidRequest"],
+      JSON.stringify(body),
+    );
+  }
+  assert.deepEqual(await f.db.read("pds_host_drains"), []);
+  assert.deepEqual(await f.db.read("pds_host_drain_items"), []);
+  assert.equal(
+    (await f.runtime.registry.readHost("host")).lifecycle,
+    "enabled",
+  );
+});
+
+test("a start the store refuses is the same client error", async (t) => {
+  const f = await servingApp(t);
+  const admin = f.basic(f.config.adminPassword);
+  // The route checks the types; the store also bounds the values.
+  for (const body of [
+    await drainRequest(f, "host", { revision: 0 }),
+    await drainRequest(f, "host", { commandKey: "k".repeat(129) }),
+  ]) {
+    const refused = await post(f.serving, drainPath(), admin, body);
+    assert.deepEqual(
+      [refused.status, json(refused).error],
+      [400, "InvalidRequest"],
+    );
+  }
+  assert.deepEqual(await f.db.read("pds_host_drains"), []);
+});
+
+test("an exact retry answers the same run, and every conflicting start is 409 with its code and writes nothing", async (t) => {
+  const f = await servingApp(t);
+  const admin = f.basic(f.config.adminPassword);
+  await f.place("host", "alice");
+  const body = await drainRequest(f);
+  const first = await post(f.serving, drainPath(), admin, body);
+  assert.equal(first.status, 200);
+  const again = await post(f.serving, drainPath(), admin, body);
+  assert.equal(again.status, 200);
+  assert.deepEqual(json(again), json(first));
+  const runs = await f.db.read("pds_host_drains");
+  const items = await f.db.read("pds_host_drain_items");
+  assert.equal(runs.length, 1);
+  assert.equal(items.length, 1);
+  for (const [hostId, refusedBody, error] of [
+    // The same retry key with another destination.
+    ["host", { ...body, targetHostId: "elsewhere" }, "PdsDrainConflict"],
+    // A second run while one is active: the host's current revision and
+    // lifecycle version, which the first start moved on, and a new key.
+    [
+      "host",
+      await drainRequest(f, "host", { commandKey: "drain-two" }),
+      "PdsDrainConflict",
+    ],
+    // The destination is the host itself.
+    [
+      "other",
+      await drainRequest(f, "other", { targetHostId: "other" }),
+      "PdsDrainConflict",
+    ],
+    // The destination takes no accounts: it is draining, or unknown.
+    [
+      "other",
+      await drainRequest(f, "other", { targetHostId: "host" }),
+      "OperationConflict",
+    ],
+    [
+      "other",
+      await drainRequest(f, "other", { targetHostId: "missing" }),
+      "OperationConflict",
+    ],
+    // A stale revision or lifecycle version, and a host that does not exist.
+    [
+      "host",
+      { ...body, commandKey: "drain-stale-revision", revision: 2 },
+      "OperationConflict",
+    ],
+    [
+      "host",
+      {
+        ...body,
+        commandKey: "drain-stale-version",
+        expectedLifecycleVersion: 3,
+      },
+      "OperationConflict",
+    ],
+    ["missing", body, "OperationConflict"],
+  ]) {
+    const refused = await post(
+      f.serving,
+      drainPath(hostId),
+      admin,
+      refusedBody,
+    );
+    assert.deepEqual(
+      [refused.status, json(refused).error],
+      [409, error],
+      JSON.stringify(refusedBody),
+    );
+  }
+  assert.deepEqual(await f.db.read("pds_host_drains"), runs);
+  assert.deepEqual(await f.db.read("pds_host_drain_items"), items);
+});
+
+test("drain status reads the same from the drain route and from show; a host with no run has neither run nor gate", async (t) => {
+  const f = await servingApp(t);
+  const admin = f.basic(f.config.adminPassword);
+  for (const hostId of ["host", "other"]) {
+    const empty = json(await get(f.serving, drainPath(hostId), admin));
+    assert.deepEqual(empty, { drain: null, gate: null });
+    assert.deepEqual(
+      json(await get(f.serving, showPath(hostId), admin)).drain,
+      empty,
+    );
+  }
+  // An unknown host is not found.
+  const unknown = await get(f.serving, drainPath("missing"), admin);
+  assert.deepEqual(
+    [unknown.status, json(unknown)],
+    [404, { error: "NotFound", message: "Host not found" }],
+  );
+  await f.place("host", "alice");
+  assert.equal(
+    (await post(f.serving, drainPath(), admin, await drainRequest(f))).status,
+    200,
+  );
+  const status = json(await get(f.serving, drainPath(), admin));
+  assert.equal(status.drain.state, "active");
+  assert.deepEqual(status.drain.counts, waiting(1));
+  assert.deepEqual(status.drain.errors, []);
+  assert.deepEqual(json(await get(f.serving, showPath(), admin)).drain, status);
+});
+
+test("status reports whether moves can start right now, asked when it is read and stored nowhere", async (t) => {
+  const f = await servingApp(t);
+  const { db } = f;
+  const { health, lifecycle, registry } = f.seeded;
+  const admin = f.basic(f.config.adminPassword);
+  await f.place("host", "alice");
+  assert.equal(
+    (await post(f.serving, drainPath(), admin, await drainRequest(f))).status,
+    200,
+  );
+  const gate = async () => json(await get(f.serving, drainPath(), admin)).gate;
+  const rows = async () => ({
+    runs: await db.read("pds_host_drains"),
+    items: await db.read("pds_host_drain_items"),
+  });
+  const sample = async (hostId, passed) =>
+    health.complete(
+      await health.claim(
+        hostId,
+        1,
+        30_000,
+        0,
+        f.seeded.policyFor(await registry.readHostRevision(hostId, 1)),
+      ),
+      { publicOk: passed, internalOk: passed },
+    );
+  const healthy = async (hostId) => {
+    await sample(hostId, true);
+    await sample(hostId, true);
+  };
+  const before = await rows();
+  assert.deepEqual(await gate(), {
+    sourceReadable: true,
+    destinationEligible: true,
+  });
+  // Stale: the source's last observation is older than the freshness window.
+  await db.update(
+    "pds_host_health",
+    { observed_at: (await db.databaseTime()) - 45_000 },
+    eq(db.tables.pds_host_health.host_id, "host"),
+  );
+  assert.deepEqual(await gate(), {
+    sourceReadable: false,
+    destinationEligible: true,
+  });
+  await healthy("host");
+  assert.deepEqual(await gate(), {
+    sourceReadable: true,
+    destinationEligible: true,
+  });
+  // Unhealthy: three failing samples.
+  for (let failure = 0; failure < 3; failure++) await sample("host", false);
+  assert.equal((await health.status("host")).state, "unhealthy");
+  assert.deepEqual(await gate(), {
+    sourceReadable: false,
+    destinationEligible: true,
+  });
+  await healthy("host");
+  // The destination stops taking accounts.
+  await lifecycle.transition("other", "drain", 1, 1, "status-destination");
+  assert.deepEqual(await gate(), {
+    sourceReadable: true,
+    destinationEligible: false,
+  });
+  assert.deepEqual(await rows(), before);
+});
+
+test("status lists an item that carries an error code, with its DID and code", async (t) => {
+  const f = await servingApp(t);
+  const admin = f.basic(f.config.adminPassword);
+  const alice = await f.place("host", "alice");
+  await f.place("host", "bob");
+  const run = json(
+    await post(f.serving, drainPath(), admin, await drainRequest(f)),
+  );
+  const drains = createPdsDrainStore(f.db, f.runtime.pdsLifecycle);
+  await drains.recordAdmitted(run.id, alice, "transfer-alice");
+  await drains.recordOutcome(run.id, alice, "transfer-alice", {
+    state: "pending",
+    errorCode: "DrainAccountIneligible",
+  });
+  const status = json(await get(f.serving, drainPath(), admin));
+  assert.deepEqual(status.drain.errors, [
+    { did: alice, errorCode: "DrainAccountIneligible" },
+  ]);
+  // A blocked item still waits.
+  assert.deepEqual(status.drain.counts, waiting(2));
+  assert.deepEqual(json(await get(f.serving, showPath(), admin)).drain, status);
+});
+
+test("a run that is complete is still answered as that run, with no gate", async (t) => {
+  const f = await servingApp(t);
+  const admin = f.basic(f.config.adminPassword);
+  // A host with no accounts: nothing is left to move, so the run can end.
+  const run = json(
+    await post(f.serving, drainPath(), admin, await drainRequest(f)),
+  );
+  assert.deepEqual(run.counts, waiting(0));
+  const drains = createPdsDrainStore(f.db, f.runtime.pdsLifecycle);
+  await drains.complete(run.id, run.version);
+  const status = json(await get(f.serving, drainPath(), admin));
+  assert.deepEqual(status.drain, await drains.read("host"));
+  assert.equal(status.drain.state, "complete");
+  assert.equal(status.drain.version, run.version + 1);
+  assert.ok(status.drain.endedAt !== null);
+  assert.deepEqual(status.drain.counts, waiting(0));
+  assert.equal(status.gate, null);
+  const shown = json(await get(f.serving, showPath(), admin));
+  assert.deepEqual(shown.drain, status);
+  // The run's end leaves the lifecycle to the operator.
+  assert.equal(shown.host.lifecycle, "draining");
+});
+
+test("the bootstrap app has no drain routes, and its show carries no drain", async (t) => {
+  const f = await servingApp(t);
+  const admin = f.basic(f.config.adminPassword);
+  const shown = await get(f.bootstrap, showPath(), admin);
+  assert.equal(shown.status, 200);
+  assert.equal(json(shown).drain, null);
+  assert.equal((await get(f.bootstrap, drainPath(), admin)).status, 404);
+  assert.equal(
+    (await post(f.bootstrap, drainPath(), admin, await drainRequest(f))).status,
+    404,
+  );
+  assert.deepEqual(await f.db.read("pds_host_drains"), []);
+  assert.deepEqual(await f.db.read("pds_host_drain_items"), []);
+});
+
+test("lifecycle drain stops new placements and starts no run", async (t) => {
+  const f = await servingApp(t);
+  const admin = f.basic(f.config.adminPassword);
+  await f.place("host", "alice");
+  const drained = await post(f.serving, `${showPath()}/lifecycle`, admin, {
+    command: "drain",
+    revision: 1,
+    expectedLifecycleVersion: 1,
+    commandKey: "lifecycle-drain",
+  });
+  assert.equal(drained.status, 200);
+  assert.equal(json(drained).lifecycle, "draining");
+  assert.deepEqual(json(await get(f.serving, drainPath(), admin)), {
+    drain: null,
+    gate: null,
+  });
+  assert.deepEqual(json(await get(f.serving, showPath(), admin)).drain, {
+    drain: null,
+    gate: null,
+  });
+  assert.deepEqual(await f.db.read("pds_host_drains"), []);
+  assert.deepEqual(await f.db.read("pds_host_drain_items"), []);
+});
+
+test("an administrator cancels a drain: the run is answered, its status shows it cancelled with the counts and the move still finishing, and the host stays draining", async (t) => {
+  const f = await servingApp(t);
+  const admin = f.basic(f.config.adminPassword);
+  const alice = await f.place("host", "alice");
+  await f.place("host", "bob");
+  const run = json(
+    await post(f.serving, drainPath(), admin, await drainRequest(f)),
+  );
+  assert.equal(run.finishing, 0);
+  const drains = createPdsDrainStore(f.db, f.runtime.pdsLifecycle);
+  // alice's move has started; bob's has not.
+  await drains.recordAdmitted(run.id, alice, "transfer-alice");
+  await startedMove(f, "transfer-alice");
+  const request = { drainId: run.id, expectedVersion: run.version };
+  const cancelled = await post(f.serving, cancelPath(), admin, request);
+  assert.equal(cancelled.status, 200);
+  // The run as the store returns it.
+  const { errors, ...stored } = await drains.read("host");
+  assert.deepEqual(json(cancelled), stored);
+  assert.equal(stored.state, "cancelled");
+  assert.equal(stored.version, run.version + 1);
+  assert.ok(stored.endedAt !== null);
+  assert.deepEqual(stored.counts, {
+    pending: 0,
+    admitted: 1,
+    complete: 0,
+    cancelled: 1,
+    abandoned: 0,
+  });
+  assert.equal(stored.finishing, 1);
+  const status = json(await get(f.serving, drainPath(), admin));
+  assert.deepEqual(status, { drain: { ...stored, errors: [] }, gate: null });
+  const shown = json(await get(f.serving, showPath(), admin));
+  assert.deepEqual(shown.drain, status);
+  // The run's end leaves the lifecycle to the operator.
+  assert.equal(shown.host.lifecycle, "draining");
+  // The same request sent again answers the same run.
+  const again = await post(f.serving, cancelPath(), admin, request);
+  assert.deepEqual(json(again), stored);
+  // It still does after a new run of the host was started, which it leaves
+  // active: a request names one run.
+  const next = await post(
+    f.serving,
+    drainPath(),
+    admin,
+    await drainRequest(f, "host", { commandKey: "drain-two" }),
+  );
+  assert.equal(next.status, 200);
+  assert.notEqual(json(next).id, run.id);
+  const late = await post(f.serving, cancelPath(), admin, request);
+  assert.deepEqual(json(late), stored);
+  const later = json(await get(f.serving, drainPath(), admin));
+  assert.equal(later.drain.id, json(next).id);
+  assert.equal(later.drain.state, "active");
+  assert.deepEqual(later.gate, {
+    sourceReadable: true,
+    destinationEligible: true,
+  });
+});
+
+test("drain-cancel answers the administrator only, takes exactly a run of the path's host and its version, and conflicts on another run or version, changing nothing; the bootstrap app has no such route", async (t) => {
+  const f = await servingApp(t);
+  const admin = f.basic(f.config.adminPassword);
+  const alice = await f.place("host", "alice");
+  const run = json(
+    await post(f.serving, drainPath(), admin, await drainRequest(f)),
+  );
+  const request = { drainId: run.id, expectedVersion: run.version };
+  const rows = async () => ({
+    runs: await f.db.read("pds_host_drains"),
+    items: await f.db.read("pds_host_drain_items"),
+  });
+  const before = await rows();
+  // No credentials, a wrong password and a host callback token.
+  for (const authorization of [
+    undefined,
+    f.basic("wrong"),
+    f.basic(f.seeded.credentials.host.inboundToken),
+  ]) {
+    const refused = await post(f.serving, cancelPath(), authorization, request);
+    assert.equal(refused.status, 401);
+    assert.equal(Object.hasOwn(json(refused), "counts"), false);
+    assert.equal(refused.text.includes(alice), false);
+  }
+  for (const body of [
+    // Without the run, without the version, and with another field.
+    { expectedVersion: run.version },
+    { drainId: run.id },
+    { ...request, extra: true },
+    // A run id that is not a non-empty string.
+    { ...request, drainId: "" },
+    { ...request, drainId: 7 },
+    { ...request, drainId: null },
+    // A version that is not a safe integer of at least 1.
+    { ...request, expectedVersion: "1" },
+    { ...request, expectedVersion: 1.5 },
+    { ...request, expectedVersion: 0 },
+    { ...request, expectedVersion: -1 },
+    [],
+    null,
+  ]) {
+    const refused = await post(f.serving, cancelPath(), admin, body);
+    assert.deepEqual(
+      [refused.status, json(refused).error],
+      [400, "InvalidRequest"],
+      JSON.stringify(body),
+    );
+  }
+  // A version that is not the run's, a run of another host, and a run that
+  // does not exist.
+  for (const [hostId, body] of [
+    ["host", { ...request, expectedVersion: run.version + 1 }],
+    ["other", request],
+    ["host", { ...request, drainId: "missing" }],
+  ]) {
+    const refused = await post(f.serving, cancelPath(hostId), admin, body);
+    assert.deepEqual(
+      [refused.status, json(refused).error],
+      [409, "PdsDrainConflict"],
+      hostId,
+    );
+  }
+  assert.deepEqual(await rows(), before);
+  assert.equal(
+    (await post(f.bootstrap, cancelPath(), admin, request)).status,
+    404,
+  );
+  assert.deepEqual(await rows(), before);
+});
+
+test("lifecycle enable is refused while a run is active, and after a cancel brings placement back while a move is still finishing", async (t) => {
+  const f = await servingApp(t);
+  const admin = f.basic(f.config.adminPassword);
+  const alice = await f.place("host", "alice");
+  const run = json(
+    await post(f.serving, drainPath(), admin, await drainRequest(f)),
+  );
+  const drains = createPdsDrainStore(f.db, f.runtime.pdsLifecycle);
+  await drains.recordAdmitted(run.id, alice, "transfer-alice");
+  await startedMove(f, "transfer-alice");
+  // The start moved the host from enabled to draining: version 2.
+  const enable = (commandKey) =>
+    post(f.serving, `${showPath()}/lifecycle`, admin, {
+      command: "enable",
+      revision: 1,
+      expectedLifecycleVersion: 2,
+      commandKey,
+    });
+  const hostPath = showPath();
+  const refused = await enable("enable-during-run");
+  assert.deepEqual(
+    [refused.status, json(refused).error],
+    [409, "PdsDrainConflict"],
+  );
+  assert.equal(
+    json(await get(f.serving, hostPath, admin)).host.lifecycle,
+    "draining",
+  );
+  assert.equal(
+    (
+      await post(f.serving, cancelPath(), admin, {
+        drainId: run.id,
+        expectedVersion: run.version,
+      })
+    ).status,
+    200,
+  );
+  const enabled = await enable("enable-after-cancel");
+  assert.equal(enabled.status, 200);
+  assert.equal(json(enabled).lifecycle, "enabled");
+  const shown = json(await get(f.serving, hostPath, admin));
+  assert.equal(shown.host.lifecycle, "enabled");
+  assert.equal(shown.drain.drain.finishing, 1, "the move is still finishing");
+  // Placement is back: the host takes an account again.
+  assert.deepEqual(
+    (await f.runtime.pdsLifecycle.candidates("host")).map(
+      (host) => host.hostId,
+    ),
+    ["host"],
+  );
+  await f.place("host", "late");
 });

@@ -1,4 +1,5 @@
 import { createActiveDidTransferStore } from "./database/drizzle/active-did-transfer.js";
+import { createPdsDrainStore } from "./database/drizzle/pds-drain.js";
 import { HttpError } from "./http/http-error.mjs";
 import { mountChangePasswordRoute } from "./features/account-settings/change-password-route.js";
 import { mountOperationRecoveryRoutes } from "./features/account-settings/operation-recovery-routes.js";
@@ -21,6 +22,7 @@ import { createIncomingArrival } from "./compose-incoming-arrival.mjs";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
 import { pdsRegistryKeyStatus } from "./database/pds-registry-bootstrap.js";
 import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
+import { createHostDrainer } from "./features/pds-registry/drain-hosts.js";
 import { mountIncomingRoutes } from "./features/external-migration/routes.js";
 import { validateRegistryServingConfiguration } from "./pds/registry-serving-config.mjs";
 
@@ -143,6 +145,11 @@ export async function createApp({
     reserve: protocolOperations.reserveInvite,
     complete: protocolOperations.completeInvite,
   });
+  // One drain store serves the worker, the operator's commands and the status
+  // read, and answers for the move: inside the admission of each new drain
+  // move, the move asks it whether the run still admits that move. The worker
+  // is the only caller of the operator-authorized move.
+  const drains = createPdsDrainStore(db, registryRuntime.pdsLifecycle);
   const migration = await createAccountMigration({
     custody: accounts.custody,
     transfers: createActiveDidTransferStore(db),
@@ -153,6 +160,44 @@ export async function createApp({
     registryVerifier: accounts.registryVerifier,
     legacy,
     security,
+    authorizeDrainMove: ({ drainId, did, transferId }) =>
+      drains.assertAdmitted(drainId, did, transferId),
+  });
+  const sourceReadable = (id) => registryRuntime.pdsLifecycle.readable(id);
+  async function destinationEligible(hostId) {
+    try {
+      return (await registryRuntime.pdsLifecycle.candidates(hostId)).some(
+        (host) => host.hostId === hostId,
+      );
+    } catch (error) {
+      if (error.message === "PdsLifecycleIneligible") return false;
+      throw error;
+    }
+  }
+  // The operator's view of a host's drain: its latest run, and for an active
+  // run whether moves can start right now. The gate is asked when the status
+  // is read; nothing about it is stored. The run and the gate are read in one
+  // transaction, so the authority lock is taken once.
+  function drainStatus(hostId) {
+    return db.transact(async () => {
+      const run = await drains.read(hostId);
+      if (run?.state !== "active") return { drain: run, gate: null };
+      return {
+        drain: run,
+        gate: {
+          sourceReadable: await sourceReadable(hostId),
+          destinationEligible: await destinationEligible(run.targetHostId),
+        },
+      };
+    });
+  }
+  const drainHosts = createHostDrainer({
+    hosts: () => registryRuntime.registry.listHosts(),
+    drains,
+    move: (input) => migration.moveForDrain(input),
+    transferStatus: (id) => migration.transferStatus(id),
+    sourceReadable,
+    destinationEligible,
   });
   app.get("/_ready", async (req, res, next) => {
     try {
@@ -254,6 +299,13 @@ export async function createApp({
     enrollment: registryRuntime.enrollment,
     health: registryRuntime.health,
     incidents: registryRuntime.incidents,
+    retirement: registryRuntime.retirement,
+    drain: {
+      start: (hostId, request) => drains.start(hostId, request),
+      status: drainStatus,
+      cancel: (hostId, drainId, expectedVersion) =>
+        drains.cancel(hostId, drainId, expectedVersion),
+    },
     phase: registryRuntime.phase,
     keyStatus: () => pdsRegistryKeyStatus(db, registryKeyring),
     checks: registryRuntime.checks,
@@ -290,5 +342,5 @@ export async function createApp({
           : "The operation could not be completed. Retry or inspect service logs.",
     });
   });
-  return { app, reconcile };
+  return { app, reconcile, drainHosts };
 }
