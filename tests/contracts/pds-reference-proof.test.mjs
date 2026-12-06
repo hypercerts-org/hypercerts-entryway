@@ -148,6 +148,300 @@ async function world(t) {
   return { db, accounts, signups, guard, proof, rolledBack, accepted, run };
 }
 
+const OTHER_ACCOUNT = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+const STATUS_CHANGE = "com.atproto.admin.updateSubjectStatus";
+const ACCOUNT_DELETION = "com.atproto.admin.deleteAccount";
+
+/**
+ * `change` is made, then `check`, the guard or the proof alone, must refuse
+ * the host with `verdict`. The transaction is always rolled back.
+ */
+const refusedThen = (f, check, change, verdict, host = "three") =>
+  assert.rejects(
+    f.db.transact(async () => {
+      await change();
+      await assert.rejects(check(host), verdict);
+      throw new Error("rollback-reference-proof");
+    }),
+    /rollback-reference-proof/,
+  );
+
+/**
+ * Run one account action through the product code. Returns the authority
+ * operation it created, its attempt and its journal row, with a way to alter
+ * each of the three.
+ */
+async function performed(db, action) {
+  const before = new Set(
+    (await db.read("authority_operations")).map((row) => row.id),
+  );
+  await action();
+  const [operation] = (await db.read("authority_operations")).filter(
+    (row) => !before.has(row.id),
+  );
+  const [attempt] = (await db.read("external_operation_attempts")).filter(
+    (row) => row.operation_id === operation.id,
+  );
+  const [journal] = (await db.list("operations")).filter(
+    ({ value }) => value.authorityOperationId === operation.id,
+  );
+  return {
+    operation,
+    attempt,
+    journal,
+    alter: {
+      operation: (changes) =>
+        db.update("authority_operations", changes, sql`id = ${operation.id}`),
+      attempt: (changes) =>
+        db.update(
+          "external_operation_attempts",
+          changes,
+          sql`id = ${attempt.id}`,
+        ),
+      journal: (changes) =>
+        db.set("operations", journal.key, { ...journal.value, ...changes }),
+    },
+  };
+}
+
+/** A custody history event of a signup, to be copied for another operation. */
+const historyEventOf = async (db, operationId, kind) =>
+  (await db.read("custody_history")).find(
+    (row) => row.operation_id === operationId && row.kind === kind,
+  );
+
+/**
+ * A copy of an account's custody observation: valid, recorded for another
+ * account, under another id and naming another operation.
+ */
+async function observationNamed(db, did, id, operationId) {
+  const row = (await db.read("custody_observations")).find(
+    (item) => item.did === did,
+  );
+  const value = JSON.parse(row.value);
+  value.did = OTHER_ACCOUNT;
+  value.id = id;
+  value.snapshot.eventId = id;
+  value.operationId = operationId;
+  return { ...row, did: OTHER_ACCOUNT, id, value: JSON.stringify(value) };
+}
+
+/** A custody inventory of that other account that pairs the observation `id`. */
+async function inventoryPairing(db, did, id) {
+  const row = (await db.read("migration_custody_inventory")).find(
+    (item) => item.did === did,
+  );
+  const value = JSON.parse(row.value);
+  value.did = OTHER_ACCOUNT;
+  value.observation.eventId = id;
+  return {
+    did: OTHER_ACCOUNT,
+    updated_at: row.updated_at,
+    value: JSON.stringify(value),
+  };
+}
+
+/** The copied observation with an inventory of its own, so that the two pair. */
+async function observedWithInventory(db, did, id, operationId) {
+  await db.insert(
+    "migration_custody_inventory",
+    await inventoryPairing(db, did, id),
+  );
+  await db.insert(
+    "custody_observations",
+    await observationNamed(db, did, id, operationId),
+  );
+}
+
+/**
+ * Every way a completed status change or account deletion can differ from
+ * what its writer leaves. Alone, each keeps the authority unmapped.
+ */
+function actionAlterations({ db, signups }, action) {
+  const { operation, attempt, journal, alter } = action;
+  const { did, kind } = journal.value;
+  const deletion = kind === "delete";
+  const otherMethod = deletion ? STATUS_CHANGE : ACCOUNT_DELETION;
+  const signup = signups.one.did === did ? signups.one : signups.two;
+  const observation = () =>
+    observationNamed(db, did, "altered-observation", operation.id);
+  const second = (changes) =>
+    db.insert("external_operation_attempts", {
+      ...attempt,
+      id: "second-attempt",
+      ...changes,
+    });
+  return {
+    "the operation is not complete": () =>
+      alter.operation({ state: "running" }),
+    "the operation is pending": () => alter.operation({ pending: true }),
+    "there is no attempt": () =>
+      db.remove("external_operation_attempts", sql`id = ${attempt.id}`),
+    "an attempt is of another method": () =>
+      alter.attempt({ method: otherMethod }),
+    "an attempt is of another step": () => alter.attempt({ step: otherMethod }),
+    "an attempt is not acknowledged": () =>
+      alter.attempt({ state: "dispatched" }),
+    "a second attempt is not acknowledged": () =>
+      second({ state: "dispatched" }),
+    "an attempt went to no host": () =>
+      alter.attempt({ target: "https://nowhere.example/" }),
+    "an attempt's target is not a URL": () =>
+      alter.attempt({ target: "one.example" }),
+    "a second attempt went to another host": () =>
+      second({ target: "https://three.example/" }),
+    "a second attempt went to no host": () =>
+      second({ target: "https://nowhere.example/" }),
+    "a signed custody event claims the operation": async () =>
+      db.insert("custody_history", {
+        ...(await historyEventOf(db, signup.operationId, "signed")),
+        id: "altered-event",
+        operation_id: operation.id,
+      }),
+    "an observed custody event names the operation": async () =>
+      db.insert("custody_history", {
+        ...(await historyEventOf(db, signup.operationId, "observed")),
+        id: "altered-observed-event",
+        operation_id: operation.id,
+      }),
+    "a custody observation names the operation": async () =>
+      db.insert("custody_observations", await observation()),
+    "a custody inventory pairs an observation of the operation": () =>
+      observedWithInventory(db, did, "altered-observation", operation.id),
+    "a host-reference row names the operation": async () =>
+      db.set("registration:host-references", OTHER_ACCOUNT, {
+        ...(await db.get("registration:host-references", did)),
+        did: OTHER_ACCOUNT,
+        operationId: operation.id,
+      }),
+    "a pending-refresh row names the operation": () =>
+      db.set("custody:refresh-pending", OTHER_ACCOUNT, {
+        error: "CustodyEvidenceUnavailable",
+        operationId: operation.id,
+      }),
+    "the journal is not complete": () =>
+      alter.journal({ phase: "pds-pending" }),
+    "the journal is of another kind": () =>
+      alter.journal({ kind: deletion ? "status" : "delete" }),
+    "the journal has a field its writer does not set": () =>
+      alter.journal(deletion ? { status: "active" } : { unexpected: true }),
+    "the journal's id is not its key": () =>
+      alter.journal({ id: `${journal.key}:elsewhere` }),
+    "the journal's key does not name its account": () =>
+      alter.journal({ did: OTHER_ACCOUNT }),
+    "the journal's account is not a string": async () => {
+      await db.delete("operations", journal.key);
+      await db.set("operations", `${kind}:null`, {
+        ...journal.value,
+        id: `${kind}:null`,
+        did: null,
+      });
+    },
+    "a second journal row names the operation": () =>
+      db.set("operations", `${kind}:${OTHER_ACCOUNT}`, {
+        ...journal.value,
+        id: `${kind}:${OTHER_ACCOUNT}`,
+        did: OTHER_ACCOUNT,
+      }),
+  };
+}
+
+/**
+ * An operation of a kind no decoder reads: unfinished, or with one piece of
+ * evidence beside its row. Nothing accounts for it, so the proof refuses it
+ * before any host is compared.
+ */
+function unaccountedAlterations({ db, signups }, { operation, attempt }) {
+  const id = "unaccounted-operation";
+  const bare = (changes = {}) =>
+    db.insert("authority_operations", {
+      ...operation,
+      id,
+      kind: "custody-observe",
+      ...changes,
+    });
+  const beside = async (evidence) => {
+    await bare();
+    await evidence();
+  };
+  return {
+    "an operation with no evidence is not complete": () =>
+      bare({ state: "running" }),
+    "an operation with no evidence is pending": () => bare({ pending: true }),
+    "an operation of an undecoded kind has an attempt": () =>
+      beside(() =>
+        db.insert("external_operation_attempts", {
+          ...attempt,
+          id: "unaccounted-attempt",
+          operation_id: id,
+        }),
+      ),
+    "an operation of an undecoded kind has a custody history event": () =>
+      beside(async () =>
+        db.insert("custody_history", {
+          ...(await historyEventOf(db, signups.one.operationId, "signed")),
+          id: "unaccounted-event",
+          operation_id: id,
+        }),
+      ),
+    "an operation of an undecoded kind has an observed custody event": () =>
+      beside(async () =>
+        db.insert("custody_history", {
+          ...(await historyEventOf(db, signups.one.operationId, "observed")),
+          id: "unaccounted-observed-event",
+          operation_id: id,
+        }),
+      ),
+    "an operation of an undecoded kind has a custody observation": () =>
+      beside(async () =>
+        db.insert(
+          "custody_observations",
+          await observationNamed(
+            db,
+            signups.one.did,
+            "unaccounted-observation",
+            id,
+          ),
+        ),
+      ),
+    "an operation of an undecoded kind has a custody observation and inventory":
+      () =>
+        beside(() =>
+          observedWithInventory(
+            db,
+            signups.one.did,
+            "unaccounted-observation",
+            id,
+          ),
+        ),
+    "an operation of an undecoded kind has a journal row": () =>
+      beside(() =>
+        db.set("operations", `handle:${OTHER_ACCOUNT}`, {
+          id: `handle:${OTHER_ACCOUNT}`,
+          kind: "handle",
+          did: OTHER_ACCOUNT,
+          phase: "complete",
+          authorityOperationId: id,
+        }),
+      ),
+    "an operation of an undecoded kind has a host-reference row": () =>
+      beside(async () =>
+        db.set("registration:host-references", OTHER_ACCOUNT, {
+          ...(await db.get("registration:host-references", signups.one.did)),
+          did: OTHER_ACCOUNT,
+          operationId: id,
+        }),
+      ),
+    "an operation of an undecoded kind has a pending-refresh row": () =>
+      beside(() =>
+        db.set("custody:refresh-pending", OTHER_ACCOUNT, {
+          error: "CustodyEvidenceUnavailable",
+          operationId: id,
+        }),
+      ),
+  };
+}
+
 test("a host holding no signup passes and each signup host is refused", async (t) => {
   const { guard, proof } = await world(t);
   await guard("three");
@@ -305,7 +599,7 @@ test("a signup whose custody refresh is pending is still accepted", async (t) =>
 });
 
 test("evidence that no decoder or class accounts for is unmapped", async (t) => {
-  const { db, signups, rolledBack, run } = await world(t);
+  const { db, signups, rolledBack, accepted, run } = await world(t);
   const { operationId } = signups.one;
   const [operation] = (await db.read("authority_operations")).filter(
     (row) => row.id === operationId,
@@ -320,11 +614,9 @@ test("evidence that no decoder or class accounts for is unmapped", async (t) => 
       UNMAPPED,
     ),
   );
+  // Completed, with no reservation and nothing beside its row: no host is named.
   await t.test("an operation with no reservation", () =>
-    rolledBack(
-      () => db.insert("authority_operations", stray("create")),
-      UNMAPPED,
-    ),
+    accepted(() => db.insert("authority_operations", stray("create"))),
   );
   await t.test("an attempt whose operation has no reservation", () =>
     rolledBack(async () => {
@@ -479,7 +771,7 @@ test("refusals made after the reservation loop never replace a host reference", 
       ),
     EXISTS,
   );
-  // Answered before the host reference is compared: these win.
+  // Completed, with no reservation and nothing beside its row: no host is named.
   await refused(
     "an operation with no reservation",
     async () =>
@@ -489,8 +781,9 @@ test("refusals made after the reservation loop never replace a host reference", 
         ),
         id: "unreserved-operation",
       }),
-    UNMAPPED,
+    EXISTS,
   );
+  // Answered before the host reference is compared: these win.
   await refused(
     "a reservation that is not dispatched",
     () =>
@@ -522,6 +815,261 @@ test("a candidate sharing only a service identity or only an endpoint is refused
     ["did:web:other.example"],
     ["https://other.example"],
   );
+});
+
+test("deactivating and reactivating an account no longer blocks an unrelated host", async (t) => {
+  const f = await world(t);
+  const { did } = f.signups.one;
+  await f.accounts.setStatus(did, "deactivated");
+  await f.accounts.setStatus(did, "active");
+  // Two completed status operations without a reservation, as the product leaves them.
+  const reserved = new Set(
+    (await f.db.read("pds_placement_reservations")).map(
+      (row) => row.operation_id,
+    ),
+  );
+  const status = (await f.db.read("authority_operations")).filter(
+    (row) => row.kind === "status",
+  );
+  assert.equal(status.length, 2);
+  assert.ok(status.every((row) => !reserved.has(row.id)));
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(f.guard("one"), EXISTS);
+});
+
+test("deleting an account no longer blocks an unrelated host", async (t) => {
+  const f = await world(t);
+  const deletion = await performed(f.db, () =>
+    f.accounts.deleteAccount(f.signups.two.did),
+  );
+  assert.equal(deletion.operation.kind, "delete");
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(f.guard("two"), EXISTS);
+});
+
+test("two status changes of one account are both accepted although only the later one has a journal", async (t) => {
+  const f = await world(t);
+  const { did } = f.signups.one;
+  await performed(f.db, () => f.accounts.setStatus(did, "deactivated"));
+  const later = await performed(f.db, () =>
+    f.accounts.setStatus(did, "active"),
+  );
+  // The journal is one row per account and kind: the later operation took it over.
+  const journals = (await f.db.list("operations")).filter(
+    ({ key }) => key === `status:${did}`,
+  );
+  assert.deepEqual(
+    journals.map(({ value }) => value.authorityOperationId),
+    [later.operation.id],
+  );
+  await f.guard("three");
+  await f.proof("three");
+});
+
+test("a completed operation that left no evidence does not block an unrelated host, whatever its kind", async (t) => {
+  const f = await world(t);
+  const { did } = f.signups.one;
+  // Two kinds the product writes without a host call, and one it never writes.
+  for (const kind of ["account-local", "email", "no-such-kind"])
+    await t.test(kind, async () => {
+      await f.accounts.ownership.accountStep(
+        did,
+        { kind, request: {} },
+        async () => {},
+      );
+      await f.guard("three");
+    });
+  await assert.rejects(f.guard("one"), EXISTS);
+  await assert.rejects(f.guard("two"), EXISTS);
+});
+
+test("a status change refused before its journal, or a repeated deletion, leaves an operation that names no host", async (t) => {
+  const f = await world(t);
+  const { one, two } = f.signups;
+  // Refused before the first journal write: an invalid status, and, after a
+  // real deletion, the deleted account. A repeated deletion returns at once.
+  const invalidStatus = await performed(f.db, () =>
+    assert.rejects(f.accounts.setStatus(one.did, "deleted"), {
+      status: 400,
+      error: "InvalidStatus",
+    }),
+  );
+  await performed(f.db, () => f.accounts.deleteAccount(two.did));
+  const deletedAccount = await performed(f.db, () =>
+    assert.rejects(f.accounts.setStatus(two.did, "active"), {
+      status: 404,
+      error: "AccountNotFound",
+    }),
+  );
+  const repeatedDeletion = await performed(f.db, () =>
+    f.accounts.deleteAccount(two.did),
+  );
+  const left = [invalidStatus, deletedAccount, repeatedDeletion];
+  assert.deepEqual(
+    left.map(({ operation }) => [
+      operation.kind,
+      operation.state,
+      operation.pending,
+    ]),
+    [
+      ["status", "complete", false],
+      ["status", "complete", false],
+      ["delete", "complete", false],
+    ],
+  );
+  // Nothing beside the operation row: no attempt and no journal row.
+  for (const { attempt, journal } of left) {
+    assert.equal(attempt, undefined);
+    assert.equal(journal, undefined);
+  }
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(f.guard("one"), EXISTS);
+  await assert.rejects(f.guard("two"), EXISTS);
+});
+
+test("a status change with a deletion deadline is decoded", async (t) => {
+  const f = await world(t);
+  const deleteAfter = new Date(Date.now() + 7 * 86_400_000).toISOString();
+  const status = await performed(f.db, () =>
+    f.accounts.setStatus(f.signups.one.did, "deactivated", { deleteAfter }),
+  );
+  // The writer keeps the deadline in the journal, beside the status.
+  assert.equal(status.journal.value.deleteAfter, deleteAfter);
+  assert.equal(status.journal.value.status, "deactivated");
+  await f.guard("three");
+});
+
+test("a host that a status change called is refused as a reference although no account is placed on it", async (t) => {
+  const f = await world(t);
+  const { db } = f;
+  const { attempt } = await performed(db, () =>
+    f.accounts.setStatus(f.signups.one.did, "deactivated"),
+  );
+  const called = (target) =>
+    db.update(
+      "external_operation_attempts",
+      { target },
+      sql`id = ${attempt.id}`,
+    );
+  // No account is placed on `three`: only the call's target names it. The host
+  // is stored with one address for both, so it is given a distinct internal
+  // one and each address is matched on its own.
+  const storedApart = () =>
+    db.update(
+      "pds_host_revisions",
+      { internal_url: "https://three-internal.example/" },
+      sql`host_id = 'three'`,
+    );
+  await t.test("through its public address", () =>
+    f.rolledBack(async () => {
+      await storedApart();
+      await called("https://three.example/");
+    }, EXISTS),
+  );
+  await t.test("through its internal address", () =>
+    f.rolledBack(async () => {
+      await storedApart();
+      await called("https://three-internal.example/");
+    }, EXISTS),
+  );
+  // Nothing else names a candidate that is another host but shares only the
+  // service identity, or only the address, of the host the call went to.
+  for (const [name, [dids, endpoints]] of Object.entries({
+    "sharing only its service identity": [["did:web:three.example"], []],
+    "sharing only its address": [[], ["https://three.example/"]],
+  }))
+    await t.test(name, () =>
+      refusedThen(
+        f,
+        () => f.proof("candidate", dids, endpoints),
+        () => called("https://three.example/"),
+        EXISTS,
+      ),
+    );
+});
+
+test("a status change or deletion altered in any piece is unmapped beside a valid signup", async (t) => {
+  const f = await world(t);
+  const status = await performed(f.db, () =>
+    f.accounts.setStatus(f.signups.one.did, "deactivated"),
+  );
+  const deletion = await performed(f.db, () =>
+    f.accounts.deleteAccount(f.signups.two.did),
+  );
+  // Unaltered, both are accepted beside the two signups.
+  await f.guard("three");
+  for (const [name, action] of [
+    ["status", status],
+    ["deletion", deletion],
+  ])
+    for (const [piece, change] of Object.entries(actionAlterations(f, action)))
+      await t.test(`${name}: ${piece}`, () => f.rolledBack(change, UNMAPPED));
+  for (const [piece, change] of Object.entries(
+    unaccountedAlterations(f, deletion),
+  ))
+    await t.test(piece, () => f.rolledBack(change, UNMAPPED));
+  await t.test("a pending deletion authorization", () =>
+    f.rolledBack(
+      () =>
+        f.db.set("security:deletion-authorizations", f.signups.two.did, {
+          operationId: deletion.operation.id,
+        }),
+      UNMAPPED,
+    ),
+  );
+});
+
+test("a host reference is still answered first when an altered account action would be unmapped", async (t) => {
+  const f = await world(t);
+  const status = await performed(f.db, () =>
+    f.accounts.setStatus(f.signups.one.did, "deactivated"),
+  );
+  // The proof alone, since the accounts' own placement already refuses `one`.
+  // `one` is named by its signup's reservation, which is compared before any
+  // operation without a reservation is read.
+  for (const [piece, change] of Object.entries(actionAlterations(f, status)))
+    await t.test(piece, () => refusedThen(f, f.proof, change, EXISTS, "one"));
+  // What no decoder reads is refused earlier, by the balance rule.
+  for (const [piece, change] of Object.entries(
+    unaccountedAlterations(f, status),
+  ))
+    await t.test(piece, () => refusedThen(f, f.proof, change, UNMAPPED, "one"));
+});
+
+test("a host that an account action called is still refused first when later evidence is unmapped", async (t) => {
+  const f = await world(t);
+  const status = await performed(f.db, () =>
+    f.accounts.setStatus(f.signups.one.did, "deactivated"),
+  );
+  // `three` is named by the call's target only. The proof reads that before
+  // admissions, unknown state and the action's own evidence.
+  const later = {
+    "an operation admission": () =>
+      f.db.insert("operation_admissions", {
+        resource: OTHER_ACCOUNT,
+        operation_id: status.operation.id,
+      }),
+    "a row in an unknown state namespace": () =>
+      f.db.set("unclassified-workflow", "entry", { opaque: true }),
+    "the action's journal is not complete": () =>
+      status.alter.journal({ phase: "pds-pending" }),
+  };
+  for (const [name, change] of Object.entries(later))
+    await t.test(name, () =>
+      refusedThen(
+        f,
+        f.proof,
+        async () => {
+          await status.alter.attempt({ target: "https://three.example/" });
+          await change();
+        },
+        EXISTS,
+        "three",
+      ),
+    );
 });
 
 /**
