@@ -513,7 +513,9 @@ proceeds. TECH-995 tracks Spaces support.
 ### Retained source after public departure
 
 This is decided policy from the owner disposition of 2026-12-03 (Linear TECH-690
-comment `8c21fb02-549d-470b-aed7-1fa0c00ae0c2`). B1 implements and verifies it.
+comment `8c21fb02-549d-470b-aed7-1fa0c00ae0c2`). This section records decided
+policy. It does not describe current behaviour; its implementation and
+verification are tracked in TECH-690.
 
 A departure is verified only when both facts are present: a validated canonical
 PLC update points away from the managed host with approved replacement custody,
@@ -528,26 +530,30 @@ reclaim) are refused. Old credentials never reactivate the source.
 
 The handle and email claims stay reserved for the same DID. They are not released
 to other accounts. A returning DID reclaims them only through the supported return
-path.
+path. A matching inactive same-DID row is history, never authority.
 
 The repository, blobs and backups are kept by default. They are erased only by an
-operator-authorized procedure for that one DID, when no move, retry, return or
-conflicting hold is unresolved and the operator has acknowledged which copies would
-be lost. Nothing is deleted automatically, by timer or by purge.
+operator-authorized procedure with explicit per-DID authority, when no move, retry,
+return or conflicting hold is unresolved and the operator gives explicit
+acknowledgement of which copies would be lost. There is no automatic deletion,
+timer or auto-purge of shared bytes.
 
 A partial or uncertain move is held for operator reconciliation, indefinitely. It
 is never automatically retried, completed or reverted.
 
-Preferences are AppView state, outside this policy. A departure never requires,
-fabricates or claims a preferences transfer.
+Preferences are AppView state, outside this policy. No departure acceptance may
+require, fabricate, bypass or claim preferences transfer. A tool warning about
+skipped preferences is correct behaviour, not a defect.
 
 The adopted incoming and return path is the staged, deferred cutover: the
 destination account is created deactivated, the client transfers and verifies the
-data while the DID still points at the source, and one source-signed PLC operation
-then moves the DID (see [staged
+data while the DID still points at the source with its original rotation keys, and
+one source-signed PLC operation then moves the DID and retires only the explicitly
+selected keys (see [staged
 migration](incoming-migration.md#stage-the-transfer-before-moving-the-did)). The
 staged profile is the recorded Atmosphere in a Box PDS image plus the committed
 port of [upstream PDS PR #5831](https://github.com/bluesky-social/atproto/pull/5831).
+Early PLC cutover is superseded for the public return by this staged sequence.
 
 ## 6. Decisions and corrections required
 
