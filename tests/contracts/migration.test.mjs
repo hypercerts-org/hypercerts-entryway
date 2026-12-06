@@ -4225,7 +4225,7 @@ test("the drain worker moves a host's account with the real move and store, and 
 });
 
 // A drain move is admitted by its run.
-test("a drain move whose run does not admit it is refused before anything is written, and so is one with nobody to ask", async (t) => {
+test("a drain move whose run does not admit it is refused before anything is written", async (t) => {
   const f = await fixture(t);
   const asked = [];
   f.authorizeDrainMove = async (input) => {
@@ -4243,17 +4243,19 @@ test("a drain move whose run does not admit it is refused before anything is wri
   assert.equal(await effects(f), before);
   assert.deepEqual(f.state.calls, []);
   assert.equal(await f.migration.transferStatus("transfer-1"), null);
+});
 
+test("a drain move is refused before anything is written when the migration has nobody to ask about its run", async (t) => {
   // A migration built without the drain store's answer admits no drain move.
-  const bare = await fixture(t, { drainAdmission: false });
-  const untouched = await effects(bare);
-  await assert.rejects(bare.migration.moveForDrain(drainMove(bare)), {
+  const f = await fixture(t, { drainAdmission: false });
+  const untouched = await effects(f);
+  await assert.rejects(f.migration.moveForDrain(drainMove(f)), {
     error: "PdsDrainConflict",
     status: 409,
   });
-  assert.equal(await effects(bare), untouched);
-  assert.deepEqual(bare.state.calls, []);
-  assert.equal(await bare.migration.transferStatus("transfer-1"), null);
+  assert.equal(await effects(f), untouched);
+  assert.deepEqual(f.state.calls, []);
+  assert.equal(await f.migration.transferStatus("transfer-1"), null);
 });
 
 /** The fixture with its account in the `accounts` table that the drain store
