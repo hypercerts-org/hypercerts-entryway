@@ -58,6 +58,7 @@ const safeCodes = new Set([
   "OperationPending",
   "OperationRecoveryRequired",
   "OwnerBindingChanged",
+  "PdsDrainConflict",
   "PdsLifecycleIneligible",
   "PdsModeChangeBlocked",
   "PdsRegistryKeyringMismatch",
