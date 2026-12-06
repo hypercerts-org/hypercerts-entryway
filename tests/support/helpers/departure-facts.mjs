@@ -406,8 +406,7 @@ function build() {
     // (account-authority.mjs:217-238: deletes the oauth:tokens rows and the
     // oauth:grants row) and legacy.revokeAccount (legacy-credentials.mjs:116-122:
     // revokedAt on every session family). A pre-departure refresh family then
-    // fails with 400 ExpiredToken (legacy-credentials.mjs:25-26,450,521), and
-    // the PDS forwards getSession to the entryway, so L-old fails the same way.
+    // fails with 400 ExpiredToken (legacy-credentials.mjs:25-26,450,521).
     // Source-derived expectations (GLM D-2b/D-2d condition 1), not policy.
     add(
       "F5",
@@ -419,26 +418,25 @@ function build() {
       {},
       "stale-token",
     );
-    add(
-      "F5",
-      NSID("server.getSession"),
-      "retained-pds",
-      "A",
-      "L-old",
-      tp,
-      {},
-      "stale-token",
-    );
-    add(
-      "F5",
-      NSID("server.getSession"),
-      "retained-pds",
-      "A",
-      "L-fresh",
-      tp,
-      {},
-      afterExpiryOutcome(tp, "accepted"),
-    );
+    // getSession (source-predicted, not observed): the PDS verifies the legacy
+    // access JWT itself, then forwards with a fresh service JWT minted from A's
+    // retained key (getSession.js:16-18, context.js:489-516), never the
+    // presented token. The entryway's service-JWT path checks that signature
+    // against A's current PLC key, which names pds3 after the departure, and
+    // answers 401 InvalidToken: refused-auth for L-old and L-fresh alike at t0.
+    // After expiry the PDS answers ExpiredToken locally: stale-token. Unverified:
+    // whether the PDS passes the entryway's 401 through or answers 5xx.
+    for (const credential of ["L-old", "L-fresh"])
+      add(
+        "F5",
+        NSID("server.getSession"),
+        "retained-pds",
+        "A",
+        credential,
+        tp,
+        {},
+        afterExpiryOutcome(tp, "refused-auth"),
+      );
     // The deleted OAuth grant makes the token endpoint answer 400
     // `invalid_grant`, an auth-family code (DF-2/DF-3): refused-auth before
     // expiry, stale-token after it.
@@ -720,7 +718,7 @@ export class ReceiptCoverageError extends Error {
 // fixed reasons, never left out.
 export const NOT_PROBED = "not-probed";
 
-// Whether a DPoP nonce challenge was answered with one retry for this cell, so
+// Whether a DPoP nonce challenge was answered once within the same request for this cell, so
 // "one request per cell" stays auditable. A fixed token; the nonce value is
 // never recorded.
 export const NONCE_CHALLENGE_RESULTS = Object.freeze([

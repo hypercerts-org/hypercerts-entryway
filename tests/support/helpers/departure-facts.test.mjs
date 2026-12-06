@@ -1067,15 +1067,13 @@ test("F5 on A deactivated through the entryway expects the revoked-credential ou
       f5("com.atproto.server.refreshSession", "R-old", tp).expected,
       "stale-token",
     );
-    assert.equal(
-      f5("com.atproto.server.getSession", "L-old", tp).expected,
-      "stale-token",
-    );
+    // Source-predicted; the PDS's propagation of the entryway's 401 is unverified.
+    for (const credential of ["L-old", "L-fresh"])
+      assert.equal(
+        f5("com.atproto.server.getSession", credential, tp).expected,
+        tp === "t0" ? "refused-auth" : "stale-token",
+      );
   }
-  assert.equal(
-    f5("com.atproto.server.getSession", "L-fresh", "t0").expected,
-    "accepted",
-  );
   assert.equal(f5("oauth.token.refresh", "O", "t0").expected, "refused-auth");
   assert.equal(f5("oauth.token.refresh", "O", "t+6m").expected, "stale-token");
   // The outcomes are those the classifier produces for the source's responses.
