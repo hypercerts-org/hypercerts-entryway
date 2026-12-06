@@ -24,9 +24,10 @@ import { evaluateSpacesAdmission } from "./outgoing-moover-traffic.mjs";
 // rule runs, so a failing leg still reports them. A non-assertion error is a
 // defect in the harness and propagates.
 //
-// The Space requests (kinds space-*) are not judged by the zero-move leg: the
-// per-load admission (`evaluateSpacesAdmission`) owns them, `spacesLeg` wraps
-// it, and they are not counted in any zero-move bucket.
+// The Space requests (kinds space-*) are owned by the per-load admission
+// (`evaluateSpacesAdmission`, wrapped by `spacesLeg`) only when the run
+// declares it with `spacesJudgedByRun`; they are then counted in no zero-move
+// bucket. Without that declaration the zero-move leg refuses them.
 
 const rejectionStatuses = [400, 401, 403];
 const getSessionPath = "/xrpc/com.atproto.server.getSession";
