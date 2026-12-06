@@ -142,10 +142,14 @@ async function fixture(t) {
 /** The two migration operations the worker uses, as one double. Every call is
  * recorded, and each transfer id keeps the phase its move is in. `behave`
  * sets what a call leaves behind: the phase of its move, and an error to
- * throw. A move exists and is unfinished from the moment it is called. */
+ * throw. A call writes its move to its journal once it is admitted; until
+ * then no move exists under the id. `hold` keeps one account's calls at that
+ * `arrived` reports the next call. */
 function moves() {
   const phases = new Map();
   const calls = [];
+  const arrivals = [];
+  const holds = new Map();
   let behaviour = async () => ({ phase: "complete" });
   return {
     calls,
@@ -153,8 +157,27 @@ function moves() {
     behave(next) {
       behaviour = next;
     },
+    /** Keeps every later call for this account before it writes its journal,
+     * until the returned function is called. */
+    hold(did) {
+      let release;
+      holds.set(
+        did,
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+      );
+      return release;
+    },
+    /** Resolves with the input of the next call. */
+    arrived: () =>
+      new Promise((resolve) => {
+        arrivals.push(resolve);
+      }),
     async move(input) {
       calls.push(input);
+      for (const resolve of arrivals.splice(0)) resolve(input);
+      await holds.get(input.did);
       phases.set(input.transferId, {
         did: input.did,
         phase: "source-frozen",
@@ -578,6 +601,49 @@ test(
       );
     }
     assert.equal(m.phases.size, 4, "one move per account");
+  },
+);
+
+test(
+  "a second worker that reads an item while the first is still admitting its move starts that move under the same id",
+  { timeout: 5000 },
+  async (t) => {
+    const f = await fixture(t);
+    const [alice, bob, carol] = await placeThree(f);
+    await f.drains.start("source", start());
+    const m = moves();
+    const admit = m.hold(alice);
+    t.after(admit);
+    const first = worker(f, m);
+    const second = worker(f, m, { drains: f.peerDrains });
+    // A pass that a failed assertion leaves pending must not reject unobserved.
+    const unobserved = (pass) => void pass.catch(() => {});
+    // The first worker saves its id and calls the move. The move has not
+    // written its journal yet.
+    const held = m.arrived();
+    const firstPass = first.drainHosts();
+    unobserved(firstPass);
+    await held;
+    const id = (await f.item(alice)).transfer_id;
+    assert.deepEqual(await f.stored(alice), ["admitted", id, null]);
+    assert.equal(await m.transferStatus(id), null);
+    // The other accounts come first for the second worker.
+    await second.drainHosts();
+    await second.drainHosts();
+    assert.deepEqual(moved(m), [alice, bob, carol]);
+    // No move exists under the saved id, so the second worker starts that same
+    // move. It does not take a new id.
+    const again = m.arrived();
+    const secondPass = second.drainHosts();
+    unobserved(secondPass);
+    assert.deepEqual(await again, m.calls[0]);
+    admit();
+    await Promise.all([firstPass, secondPass]);
+    assert.deepEqual(await f.stored(alice), ["complete", id, null]);
+    assert.equal(m.phases.size, 3, "one move per account");
+    const done = await f.report();
+    assert.equal(done.state, "complete");
+    assert.deepEqual(done.counts, tally(0, 0, 3));
   },
 );
 
