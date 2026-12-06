@@ -611,6 +611,9 @@ test(
     const f = await fixture(t);
     const [alice, bob, carol] = await placeThree(f);
     await f.drains.start("source", start());
+    // The id the first worker saves must be stamped after the items were
+    // made, or its item ties with the others and lists first.
+    await betweenPasses();
     const m = moves();
     const admit = m.hold(alice);
     t.after(admit);
@@ -618,8 +621,8 @@ test(
     const second = worker(f, m, { drains: f.peerDrains });
     // A pass that a failed assertion leaves pending must not reject unobserved.
     const unobserved = (pass) => void pass.catch(() => {});
-    // The first worker saves its id and calls the move. The move has not
-    // written its journal yet.
+    // The first worker saves its id, which puts its item behind the others,
+    // and calls the move. The move has not written its journal yet.
     const held = m.arrived();
     const firstPass = first.drainHosts();
     unobserved(firstPass);
