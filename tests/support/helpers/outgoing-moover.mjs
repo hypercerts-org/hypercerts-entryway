@@ -15,9 +15,6 @@ import { httpsOrigin } from "../../atmosphere/project-incoming-access.mjs";
 import { call, errorName } from "./incoming-journey.mjs";
 import { repoStatus, responseBody } from "./outgoing-source.mjs";
 
-// Exact code-unit order, as the default sort, without an implicit comparator.
-const byCodeUnit = (a, b) => Number(a > b) - Number(a < b);
-
 export async function strictGet(origin, path) {
   const response = await fetch(new URL(path, origin), {
     redirect: "error",
@@ -157,15 +154,18 @@ export async function assertSuccessor({
   did,
   document,
 }) {
-  assert.deepEqual(Object.keys(operation).sort(byCodeUnit), [
-    "alsoKnownAs",
-    "prev",
-    "rotationKeys",
-    "services",
-    "sig",
-    "type",
-    "verificationMethods",
-  ]);
+  assert.deepEqual(
+    Object.keys(operation).sort((a, b) => Number(a > b) - Number(a < b)),
+    [
+      "alsoKnownAs",
+      "prev",
+      "rotationKeys",
+      "services",
+      "sig",
+      "type",
+      "verificationMethods",
+    ],
+  );
   assert.equal(operation.type, "plc_operation");
   assert.equal(operation.prev, initial.cid);
   assert.deepEqual(operationSettings(operation), expected);
@@ -190,8 +190,8 @@ export async function verifiedRepo(origin, did, inventory, signingKey, token) {
         ({ collection, rkey, cid }) =>
           `at://${did}/${collection}/${rkey} ${cid}`,
       )
-      .sort(byCodeUnit),
-    inventory.records.map(({ uri, cid }) => `${uri} ${cid}`).sort(byCodeUnit),
+      .sort(),
+    inventory.records.map(({ uri, cid }) => `${uri} ${cid}`).sort(),
   );
   const car = await readCarWithRoot(content);
   const commit = ensureV3Commit(

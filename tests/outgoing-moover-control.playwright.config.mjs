@@ -1,4 +1,3 @@
-import { fileURLToPath } from "node:url";
 import { defineConfig } from "@playwright/test";
 import { preflightTestTimeoutMs } from "./support/outgoing-moover-preflight.mjs";
 
@@ -15,10 +14,7 @@ export default defineConfig({
   retries: 0,
   repeatEach: 1,
   timeout: preflightTestTimeoutMs,
-  // Repository-owned scratch (ignored `.runtime/`), not a shared directory.
-  outputDir: fileURLToPath(
-    new URL("./.runtime/outgoing-moover-control-output", import.meta.url),
-  ),
+  outputDir: "/dev/shm/outgoing-moover-control-output",
   use: {
     ignoreHTTPSErrors: false,
     screenshot: "off",
