@@ -64,6 +64,7 @@ if [[ "$*" == "-C $MOCK_ROOT show "*"tests/support/spare-may-differ.json" ]]; th
   cat "$MOCK_ROOT/tests/support/spare-may-differ.json"; exit 0
 fi
 if [[ "$*" == "-C $MOCK_ROOT diff --name-only"* ]]; then
+  [[ ! -f "$MOCK_DIR/git-slow" ]] || sleep 5
   [[ ! -f "$MOCK_DIR/spare-diff" ]] || cat "$MOCK_DIR/spare-diff"; exit 0
 fi
 if [[ "$*" == "-C $MOCK_ROOT status --porcelain"* ]]; then
@@ -215,6 +216,7 @@ ${Object.entries(services)
      [[ ! -f "$MOCK_DIR/during-sidecar" ]] || echo x >> "$MOCK_ROOT"/tests/.runtime/departure-facts-*/bundle/sidecar.json
      [[ ! -f "$MOCK_DIR/during-helper-drift" ]] || touch "$MOCK_DIR/helper-drift"
      [[ ! -f "$MOCK_DIR/during-iid" ]] || touch "$MOCK_DIR/iid-drift"
+     [[ ! -f "$MOCK_DIR/during-predeparture" ]] || echo x >> "$MOCK_ROOT"/tests/.runtime/departure-facts-*/bundle/pre-departure.json
      [[ ! -f "$MOCK_DIR/during-dirty" ]] || touch "$MOCK_DIR/spare-dirty"
      [[ ! -f "$MOCK_DIR/during-head" ]] || printf '%s\\n' ${"d".repeat(40)} > "$MOCK_DIR/spare-head"
      [[ ! -f "$MOCK_DIR/capture-hang" ]] || { touch "$MOCK_DIR/capture-hanging"; sleep 60; }
@@ -873,6 +875,7 @@ test("capture ends by writing a private seal of digests only; a failed capture l
       "facts",
       "index",
       "manifest",
+      "preDeparture",
       "rowsBuild",
       "sidecar",
     ]);
@@ -884,6 +887,10 @@ test("capture ends by writing a private seal of digests only; a failed capture l
     assert.equal(sealed.index, digest(join(bundle, "index.json")));
     assert.equal(sealed.sidecar, digest(join(bundle, "sidecar.json")));
     assert.equal(sealed.facts, digest(join(bundle, "facts.json")));
+    assert.equal(
+      sealed.preDeparture,
+      digest(join(bundle, "pre-departure.json")),
+    );
     const rows = join(held.state.reports[0], "receipts/rows-build.json");
     assert.equal(sealed.rowsBuild, digest(rows));
     const summary = join(bundle, "build-summary.json");
@@ -1233,6 +1240,23 @@ test("B2 every inadmissible spare is refused with its fixed code, before spare.j
       },
     ],
     ["SPARE_NOT_SAME_BUNDLE", {}, () => tamper(join(bundle, "sidecar.json"))],
+    [
+      "SPARE_NOT_SAME_BUNDLE",
+      {},
+      () => tamper(join(bundle, "pre-departure.json")),
+    ],
+    [
+      "SPARE_NOT_SAME_BUNDLE",
+      {},
+      () => {
+        const original = readFileSync(join(bundle, "pre-departure.json"));
+        rmSync(join(bundle, "pre-departure.json"));
+        return () =>
+          writeFileSync(join(bundle, "pre-departure.json"), original, {
+            mode: 0o600,
+          });
+      },
+    ],
     [
       "SPARE_NOT_SAME_BUNDLE",
       {},
@@ -1878,6 +1902,7 @@ const ANCHOR_KEYS = [
   "hostCompose",
   "hostState",
   "networks",
+  "preDeparture",
   "rowsBuild",
   "sidecar",
   "stoppedAt",
@@ -1957,6 +1982,7 @@ test("CA1 the main attempt writes a private pre-capture anchor of raw facts afte
     assert.equal(anchor.facts, seal.facts);
     assert.equal(anchor.buildSummary, seal.buildSummary);
     assert.equal(anchor.rowsBuild, seal.rowsBuild);
+    assert.equal(anchor.preDeparture, seal.preDeparture);
     assert.equal(text.includes(SECRET), false);
     assert.equal(held.state.leaked, false);
     // The anchor is written after the stop and before the capture's archives.
@@ -2312,6 +2338,39 @@ test("CS2 every capture-mode inadmissible case is refused with its fixed code, b
     [
       "SPARE_BUILD_OUTPUT",
       {},
+      () => tamper(join(bundle, "pre-departure.json")),
+    ],
+    [
+      "SPARE_BUILD_OUTPUT",
+      {},
+      () => {
+        const original = readFileSync(join(bundle, "pre-departure.json"));
+        rmSync(join(bundle, "pre-departure.json"));
+        return () =>
+          writeFileSync(join(bundle, "pre-departure.json"), original, {
+            mode: 0o600,
+          });
+      },
+    ],
+    [
+      "SPARE_BUILD_OUTPUT",
+      {},
+      () =>
+        editAnchor((a) => {
+          a.preDeparture = "absent";
+        }),
+    ],
+    [
+      "SPARE_NO_ANCHOR",
+      {},
+      () =>
+        editAnchor((a) => {
+          delete a.preDeparture;
+        }),
+    ],
+    [
+      "SPARE_BUILD_OUTPUT",
+      {},
       () => {
         // The anchor recorded build-summary.json as absent; one appeared.
         writeFileSync(join(bundle, "build-summary.json"), "{}");
@@ -2466,7 +2525,7 @@ test("CS3 spare.json in capture mode carries mode and the anchor digest, restore
     assert.equal(
       Object.keys(JSON.parse(readFileSync(join(restoring.owner, "seal.json"))))
         .length,
-      7,
+      8,
     );
   } finally {
     finish(restoring.held);
@@ -2527,7 +2586,7 @@ test("CS4 the capture-mode run keeps the order and exclusions of the decision", 
   }
 });
 
-test("CS7 the spare-made seal has exactly eleven private keys, restore mode refuses it and a main seal keeps seven", () => {
+test("CS7 the spare-made seal has exactly twelve private keys, restore mode refuses it and a main seal keeps eight", () => {
   const { held, owner, ran } = capturedHold();
   try {
     const seal = join(owner, "seal.json");
@@ -2542,11 +2601,16 @@ test("CS7 the spare-made seal has exactly eleven private keys, restore mode refu
       "index",
       "manifest",
       "preCapture",
+      "preDeparture",
       "rowsBuild",
       "sidecar",
       "spareRecord",
     ]);
     assert.equal(modeOf(seal), 0o600);
+    assert.equal(
+      sealed.preDeparture,
+      sha(join(owner, "bundle/pre-departure.json")),
+    );
     assert.equal(sealed.capture, "completed-by-spare");
     assert.equal(sealed.allocationHead, HEAD);
     assert.equal(sealed.captureHead, SPARE_HEAD);
@@ -2620,6 +2684,7 @@ test("CS6 an anchor fact that changes during the spare's capture fails before th
   const cases = [
     ["during-running", "SPARE_PROJECT_RUNNING"],
     ["during-sidecar", "SPARE_BUILD_OUTPUT"],
+    ["during-predeparture", "SPARE_BUILD_OUTPUT"],
     ["during-helper-drift", "SPARE_IMAGE_IDENTITY"],
     ["during-iid", "SPARE_PROJECT_TOUCHED"],
   ];
@@ -2663,6 +2728,76 @@ test("CS6b a browser image that differs in the spare's manifest from the anchor'
     assert.doesNotMatch(ran.calls, /tar -xpf/);
   } finally {
     finish(held);
+  }
+});
+
+test("CR-14 a spare whose capture sees another head than the admitted spare head refuses before the seal with SPARE_HEAD_RULE", () => {
+  const { held, owner } = anchoredHold();
+  try {
+    useSpareHead(held);
+    // The checkout's HEAD moves while the archives are taken, so the manifest
+    // records a head other than the one spare.json admitted.
+    writeFileSync(join(held.harness.dir, "during-head"), "");
+    const ran = capture(held, owner, { head: SPARE_HEAD, env: HOLD_FAILED });
+    assert.notEqual(ran.result.status, 0, ran.out);
+    assert.match(ran.out, /code=DEPARTURE_FACTS_SPARE_HEAD_RULE\b/, ran.out);
+    assert.equal(existsSync(join(owner, "seal.json")), false);
+    assert.doesNotMatch(ran.calls, /tar -xpf/);
+  } finally {
+    finish(held);
+  }
+});
+
+test("CR-15 restore admission refuses a main seal that is not a private regular file, before spare.json", () => {
+  const { held, owner } = heldBundle();
+  const seal = join(owner, "seal.json");
+  try {
+    for (const mode of [0o644, 0o640, 0o400]) {
+      chmodSync(seal, mode);
+      refusedCleanly(spare(held, owner), owner, "SPARE_CAPTURE_INCOMPLETE");
+    }
+    chmodSync(seal, 0o600);
+    const admitted = spare(held, owner);
+    assert.match(admitted.out, /departure-facts spare=consumed/, admitted.out);
+  } finally {
+    finish(held);
+  }
+});
+
+test("CR-16 an anchor that turns 24 hours old while the spare's git calls run is refused as SPARE_CLOCK at consumption, with no spare.json", () => {
+  const { held, owner } = anchoredHold();
+  try {
+    useSpareHead(held);
+    const anchor = readAnchor(owner);
+    anchor.stoppedAt = new Date(Date.now() - 24 * 3600e3 + 4000).toISOString();
+    writeFileSync(anchorOf(owner), JSON.stringify(anchor), { mode: 0o600 });
+    // Every git diff takes five seconds: the late admission passes first.
+    writeFileSync(join(held.harness.dir, "git-slow"), "");
+    const ran = capture(held, owner, { head: SPARE_HEAD, env: HOLD_FAILED });
+    assert.match(ran.out, /spare-admission mode=capture late=checked/, ran.out);
+    refusedCleanly(ran, owner, "SPARE_CLOCK");
+  } finally {
+    finish(held);
+  }
+});
+
+test("R-3 restore admission refuses a bundle captured over 24 hours ago, or in the future, as SPARE_CLOCK before spare.json", () => {
+  for (const hours of [25, -1]) {
+    const { held, owner } = heldBundle();
+    try {
+      const manifestPath = join(owner, "bundle/manifest.json");
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      manifest.capturedAt = new Date(Date.now() - hours * 3600e3).toISOString();
+      writeFileSync(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+      // Keep the seal true to the edited bundle, so only the clock refuses.
+      const sealPath = join(owner, "seal.json");
+      const sealed = JSON.parse(readFileSync(sealPath, "utf8"));
+      sealed.manifest = sha(manifestPath);
+      writeFileSync(sealPath, JSON.stringify(sealed), { mode: 0o600 });
+      refusedCleanly(spare(held, owner), owner, "SPARE_CLOCK");
+    } finally {
+      finish(held);
+    }
   }
 });
 

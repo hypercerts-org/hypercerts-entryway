@@ -91,6 +91,7 @@ const files = {
   observed: join(spareReport ?? bundle, "observed.json"),
   sidecar: join(bundle, "sidecar.json"),
   summary: join(bundle, "build-summary.json"),
+  preDeparture: join(bundle, "pre-departure.json"),
   gate: join(spareReport ?? bundle, "gate.json"),
 };
 const projectFilter = `label=com.docker.compose.project=${project}`;
@@ -482,6 +483,7 @@ function buildOutputDigests() {
     sidecar: digestOrAbsentAt(files.sidecar),
     facts: digestOrAbsentAt(files.facts),
     buildSummary: digestOrAbsentAt(files.summary),
+    preDeparture: digestOrAbsentAt(files.preDeparture),
     rowsBuild: digestOrAbsentAt(
       join(env("ACCEPTANCE_REPORT_DIR"), "receipts", "rows-build.json"),
     ),
@@ -535,7 +537,12 @@ function writeSeal() {
     "rows-build.json",
   );
   const allocationHead = readJson(ownerManifest, "SEAL").worktreeHead;
-  if (!existsSync(rows) || typeof allocationHead !== "string") fail("SEAL");
+  if (
+    !existsSync(rows) ||
+    !existsSync(files.preDeparture) ||
+    typeof allocationHead !== "string"
+  )
+    fail("SEAL");
   const digestOrAbsent = (path) =>
     existsSync(path) ? fileDigest(path) : "absent";
   writeFileSync(
@@ -548,6 +555,7 @@ function writeSeal() {
         sidecar: fileDigest(files.sidecar),
         facts: fileDigest(files.facts),
         buildSummary: digestOrAbsent(files.summary),
+        preDeparture: fileDigest(files.preDeparture),
         rowsBuild: fileDigest(rows),
       },
       null,
@@ -649,6 +657,13 @@ function recheckAnchor(manifest) {
   const now = buildOutputDigests();
   for (const key of Object.keys(now))
     if (now[key] !== anchor[key]) refuse("BUILD_OUTPUT");
+  // The seal records the head that captured; it must be the admitted spare
+  // head, or spare-head.mjs rejects the seal and it cannot be rewritten.
+  if (
+    manifest.worktreeHead !==
+    readSpareRecord(dirname(preCapturePath))?.spareHead
+  )
+    refuse("HEAD_RULE");
   const captured = new Set(manifest.images.map((image) => image.id));
   for (const container of anchor.containers)
     if (!captured.has(container.imageId)) refuse("IMAGE_IDENTITY");
@@ -661,7 +676,7 @@ function recheckAnchor(manifest) {
     refuse("IMAGE_IDENTITY");
 }
 
-// The spare-made seal: the seven keys of a main seal plus four, with
+// The spare-made seal: the eight keys of a main seal plus four, with
 // allocationHead still the allocation head (decision §3.6).
 function writeSpareSeal() {
   const ownerManifest = env("DEPARTURE_FACTS_OWNER_MANIFEST");
@@ -679,6 +694,7 @@ function writeSpareSeal() {
     sidecar: fileDigest(files.sidecar),
     facts: fileDigest(files.facts),
     buildSummary: digestOrAbsentAt(files.summary),
+    preDeparture: fileDigest(files.preDeparture),
     rowsBuild: fileDigest(rows),
     capture: "completed-by-spare",
     captureHead: manifest.worktreeHead,

@@ -7,6 +7,8 @@
 //                     (fixed tokens only, as bundleManifestViolations accepts)
 //                     and <bundle>/sidecar.json (mode 0600; the only place
 //                     passwords, app passwords and OAuth session handles live),
+//                     <bundle>/pre-departure.json (public key tokens only; the
+//                     seal and the spare's anchor cover it, as the real slot's)
 //                     and <ACCEPTANCE_REPORT_DIR>/receipts/rows-build.json,
 //                     the banked build rows the capture's seal covers.
 //   observe <bundle>  writes <bundle>/observed.json with the same shape, read
@@ -55,6 +57,11 @@ if (verb === "build") {
   writeFileSync(join(receipts, "rows-build.json"), '{"rows":[]}', {
     mode: 0o600,
   });
+  writeFileSync(
+    join(bundle, "pre-departure.json"),
+    JSON.stringify({ A: { signingKey: "did:key:zA" }, B: {} }),
+    { mode: 0o600 },
+  );
   const sidecar = join(bundle, "sidecar.json");
   writeFileSync(
     sidecar,

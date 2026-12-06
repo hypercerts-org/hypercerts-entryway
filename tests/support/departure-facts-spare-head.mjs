@@ -146,7 +146,7 @@ export const SPARE_CAPTURE_RECORD_KEYS = [
   "spareHead",
 ];
 // The seal a capture-completing spare writes (decision 2026-12-06-b0-capture-
-// spare §3.6): the seven keys of a main seal plus four.
+// spare §3.6): the eight keys of a main seal plus four.
 export const SPARE_SEAL_KEYS = [
   "allocationHead",
   "buildSummary",
@@ -156,6 +156,7 @@ export const SPARE_SEAL_KEYS = [
   "index",
   "manifest",
   "preCapture",
+  "preDeparture",
   "rowsBuild",
   "sidecar",
   "spareRecord",

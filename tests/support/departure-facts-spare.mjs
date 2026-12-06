@@ -38,6 +38,7 @@ const SEAL_KEYS = [
   "facts",
   "index",
   "manifest",
+  "preDeparture",
   "rowsBuild",
   "sidecar",
 ];
@@ -108,6 +109,8 @@ function admitHead() {
 // --- capture mode (decision 2026-12-06-b0-capture-spare §3.3-3.4) ------------
 
 const MAX_ANCHOR_AGE_MS = 24 * 60 * 60 * 1000;
+// The restore gate tolerates a capture time up to a second ahead of this clock.
+const MAX_CLOCK_SKEW_MS = 1000;
 const ANCHOR_KEYS = [
   "allocationHead",
   "browserImage",
@@ -118,6 +121,7 @@ const ANCHOR_KEYS = [
   "hostCompose",
   "hostState",
   "networks",
+  "preDeparture",
   "rowsBuild",
   "sidecar",
   "stoppedAt",
@@ -165,6 +169,13 @@ function admitCaptureFiles() {
   console.log("departure-facts spare-admission mode=capture files=checked");
 }
 
+function requireAnchorAge(anchor, at) {
+  const stoppedAt = Date.parse(anchor.stoppedAt);
+  const age = at - stoppedAt;
+  if (!Number.isFinite(stoppedAt) || age < 0 || age > MAX_ANCHOR_AGE_MS)
+    refuse("SPARE_CLOCK");
+}
+
 // After the Docker checks: build outputs, the clock, the head rule, the token.
 function admitCaptureLate() {
   const anchor = readAnchor();
@@ -178,6 +189,7 @@ function admitCaptureLate() {
     sidecar: now(join(bundle, "sidecar.json")),
     facts: now(join(bundle, "facts.json")),
     buildSummary: now(join(bundle, "build-summary.json")),
+    preDeparture: now(join(bundle, "pre-departure.json")),
     rowsBuild: now(rows),
   };
   for (const key of Object.keys(actual)) {
@@ -185,10 +197,7 @@ function admitCaptureLate() {
     if (actual[key] !== anchor[key] || (required && anchor[key] === "absent"))
       refuse("SPARE_BUILD_OUTPUT");
   }
-  const stoppedAt = Date.parse(anchor.stoppedAt);
-  const age = Date.now() - stoppedAt;
-  if (!Number.isFinite(stoppedAt) || age < 0 || age > MAX_ANCHOR_AGE_MS)
-    refuse("SPARE_CLOCK");
+  requireAnchorAge(anchor, Date.now());
   admitHead();
   if (!isRootCauseToken(process.env.DEPARTURE_FACTS_SPARE_ROOT_CAUSE))
     refuse("SPARE_ROOT_CAUSE");
@@ -212,6 +221,11 @@ function admit() {
   const seal = join(owner, "seal.json");
   const manifestPath = join(bundle, "manifest.json");
   if (!present(seal) || !present(manifestPath))
+    refuse("SPARE_CAPTURE_INCOMPLETE");
+  // The head guard requires a private regular seal at a descendant head, so
+  // admission does too: a looser one would consume the spare for nothing.
+  const sealInfo = lstatSync(seal);
+  if (!sealInfo.isFile() || (sealInfo.mode & 0o777) !== 0o600)
     refuse("SPARE_CAPTURE_INCOMPLETE");
   const sealed = readJson(seal, "SPARE_CAPTURE_INCOMPLETE");
   if (Object.keys(sealed).sort().join() !== SEAL_KEYS.join())
@@ -243,6 +257,9 @@ function admit() {
     facts: present(join(bundle, "facts.json"))
       ? sha256(join(bundle, "facts.json"))
       : "absent",
+    preDeparture: present(join(bundle, "pre-departure.json"))
+      ? sha256(join(bundle, "pre-departure.json"))
+      : "absent",
     buildSummary: present(summary) ? sha256(summary) : "absent",
     rowsBuild: present(rows) ? sha256(rows) : "absent",
   };
@@ -255,6 +272,15 @@ function admit() {
     if (!present(archive) || sha256(archive) !== volume.digest)
       refuse("SPARE_NOT_SAME_BUNDLE");
   }
+  // The restore gate's 24-hour bound, evaluated before the spare is consumed
+  // (triage R-3); the bound itself is unchanged.
+  const capturedAge = Date.now() - Date.parse(manifest.capturedAt);
+  if (
+    !Number.isFinite(capturedAge) ||
+    capturedAge < -MAX_CLOCK_SKEW_MS ||
+    capturedAge > MAX_ANCHOR_AGE_MS
+  )
+    refuse("SPARE_CLOCK");
   admitHead();
   if (!isRootCauseToken(process.env.DEPARTURE_FACTS_SPARE_ROOT_CAUSE))
     refuse("SPARE_ROOT_CAUSE");
@@ -274,12 +300,15 @@ function record() {
       refuse("SPARE_HEAD_RULE", [`reason=${error.code}`]);
     throw error;
   }
+  // One timestamp: the age is checked against the moment recorded.
+  const admittedAt = new Date();
+  if (mode === "capture") requireAnchorAge(readAnchor(), admittedAt.getTime());
   try {
     writeFileSync(
       join(owner, "spare.json"),
       JSON.stringify(
         {
-          admittedAt: new Date().toISOString(),
+          admittedAt: admittedAt.toISOString(),
           allocationHead: input.allocationHead,
           changed: admitted.changed,
           mode,
