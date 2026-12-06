@@ -203,6 +203,39 @@ export const ACCOUNTS = Object.freeze([
 ]);
 export const STORE_WRITE_ACCOUNTS = Object.freeze(["B", "W", "C"]);
 
+// Cell groups (plan 013a §4.5): `build` runs in the build before any
+// departure, `A`, `B` and `X` are the three parallel legs of the restored run.
+// `build` holds only cells that change no state and need no transition.
+export const GROUPS = Object.freeze(["build", "A", "B", "X"]);
+export const GROUP_ACCOUNTS = Object.freeze({
+  build: Object.freeze(["A"]),
+  A: Object.freeze(["A"]),
+  B: Object.freeze(["B"]),
+  X: Object.freeze(["F4i", "C", "W", "F4ii", "F4iii"]),
+});
+
+// The account-stage table (plan 013a §1.5): where each account stands when the
+// snapshot is captured, and the transition its probes are tied to after the
+// restore. Fixed tokens only.
+export const ACCOUNT_STAGES = Object.freeze({
+  A: Object.freeze({ stage: "departed", transition: "source-deactivation" }),
+  B: Object.freeze({ stage: "departed", transition: "source-deactivation" }),
+  W: Object.freeze({ stage: "destination-prepared", transition: "cutover" }),
+  F4ii: Object.freeze({
+    stage: "destination-prepared",
+    transition: "cutover",
+  }),
+  F4iii: Object.freeze({
+    stage: "destination-prepared",
+    transition: "cutover",
+  }),
+  C: Object.freeze({ stage: "active", transition: "none" }),
+  F4i: Object.freeze({ stage: "active", transition: "none" }),
+});
+export const STAGES = Object.freeze([
+  ...new Set(Object.values(ACCOUNT_STAGES).map((entry) => entry.stage)),
+]);
+
 // D-3 condition 7: read around each store-writing probe with B's own credential.
 export const AROUND_PROBE_READS = Object.freeze([
   "com.atproto.sync.getLatestCommit",
@@ -213,7 +246,25 @@ export const AROUND_PROBE_READS = Object.freeze([
 const afterExpiryOutcome = (timePoint, early, late = "stale-token") =>
   timePoint === AFTER_EXPIRY ? late : early;
 
+// F8 and F9 (a) rows also carry comparison tokens (decision D-2b condition 2):
+// whether the identity material read equals what was recorded before the
+// departure. No key value is ever printed, only these fixed fields.
+export const COMPARISON_RESULTS = Object.freeze(["yes", "no", "not-compared"]);
+const GET_RECOMMENDED = "com.atproto.identity.getRecommendedDidCredentials";
+export const COMPARISON_FIELDS = Object.freeze({
+  [`F8|${GET_RECOMMENDED}`]: Object.freeze([
+    "signing-key-equals-pre-departure",
+    "kem-key-equals-pre-departure-or-absent-in-both",
+    "endpoint-is-retained-host",
+  ]),
+  [`F9|${GET_RECOMMENDED}`]: Object.freeze([
+    "canonical-kem-equals-destination-recommendation",
+    "canonical-kem-differs-from-retained",
+  ]),
+});
+
 function cell(
+  group,
   fact,
   probe,
   origin,
@@ -224,6 +275,7 @@ function cell(
   expected,
 ) {
   return Object.freeze({
+    group,
     fact,
     probe,
     origin,
@@ -237,11 +289,57 @@ function cell(
   });
 }
 
+// Cells are listed in run order: the build group first (before any departure,
+// decision D-2d), then leg A, leg B and leg X (plan 013a §4.5).
 function build() {
   const cells = [];
-  const add = (...args) => cells.push(cell(...args));
+  let group = "build";
+  const add = (...args) => cells.push(cell(group, ...args));
   const NSID = (name) => `com.atproto.${name}`;
 
+  // F7: activateAccount refuses OAuth. Sent in the build, on an active account
+  // that has not departed (decision D-2d), so t0 means "before any departure".
+  // The gate is confirmed only by a 403 `Forbidden` at the managed PDS and at
+  // the entryway. The destination is a separate authorization server: it is
+  // expected to refuse the entryway-issued token at verification (401
+  // `invalid_token`), before the handler gate, so that row is never cited for
+  // the gate. The classifier maps both to `refused-auth`; the row keeps status
+  // and code.
+  for (const origin of ["managed-pds", "entryway", "destination-pds"])
+    add(
+      "F7",
+      NSID("server.activateAccount"),
+      origin,
+      "A",
+      "O",
+      "t0",
+      { expectedRefusal: true },
+      "refused-auth",
+    );
+  // F9 (c): a Space read, no state, no transition needed.
+  add(
+    "F9",
+    NSID("space.listSpaces"),
+    "managed-pds",
+    "A",
+    "L-fresh",
+    "t0",
+    {},
+    "accepted",
+  );
+
+  // Leg A. F4 (iv) on A is the supported deactivation through the entryway.
+  group = "A";
+  add(
+    "F4-iv",
+    NSID("server.deactivateAccount"),
+    "entryway",
+    "A",
+    "L-fresh",
+    "t0",
+    { statusChange: true },
+    "accepted",
+  );
   // F1: record writes on the deactivated retained source (account A).
   for (const credential of ["L-old", "L-fresh", "O+", "A"])
     for (const tp of TIME_POINTS)
@@ -265,94 +363,6 @@ function build() {
     {},
     "accepted",
   );
-
-  // F2 precondition: B's deactivation through the entryway (§3.2 step 5, F4 (iv)
-  // on B). A status change, so it sits before B's first store-writing probe.
-  add(
-    "F4-iv",
-    NSID("server.deactivateAccount"),
-    "entryway",
-    "B",
-    "L-fresh",
-    "t0",
-    { statusChange: true },
-    "accepted",
-  );
-
-  // F2: blob upload and own-CAR import into an inactive retained store (B).
-  // The own-CAR import is a state-changing write: the stored rev changes.
-  const f2 = (probe, credentials) => {
-    for (const credential of credentials)
-      for (const tp of TIME_POINTS)
-        add(
-          "F2",
-          probe,
-          "retained-pds",
-          "B",
-          credential,
-          tp,
-          { storeWrite: true },
-          credential === "S" ? "accepted" : afterExpiryOutcome(tp, "accepted"),
-        );
-  };
-  f2(NSID("repo.uploadBlob"), ["L-old", "L-fresh", "O+", "A", "S"]);
-  f2(NSID("repo.importRepo"), ["L-old", "L-fresh", "O+", "S"]);
-
-  // F3: old-session writes after the cutover, before deactivation (own DID W).
-  for (const credential of ["L-old", "O+"])
-    add(
-      "F3",
-      NSID("repo.createRecord"),
-      "retained-pds",
-      "W",
-      credential,
-      "t0",
-      { storeWrite: true },
-      "accepted",
-    );
-
-  // F4: deactivation, one DID per variant; (iv) is the supported path on A.
-  add(
-    "F4-i",
-    NSID("server.deactivateAccount"),
-    "managed-pds",
-    "F4i",
-    "O",
-    "t0",
-    { statusChange: true },
-    "accepted",
-  );
-  add(
-    "F4-ii",
-    NSID("server.deactivateAccount"),
-    "managed-pds",
-    "F4ii",
-    "O",
-    "t0",
-    { statusChange: true, expectedRefusal: true },
-    "refused-auth",
-  );
-  add(
-    "F4-iii",
-    NSID("server.deactivateAccount"),
-    "managed-pds",
-    "F4iii",
-    "L-fresh",
-    "t0",
-    { statusChange: true, expectedRefusal: true },
-    "refused-auth",
-  );
-  add(
-    "F4-iv",
-    NSID("server.deactivateAccount"),
-    "entryway",
-    "A",
-    "L-fresh",
-    "t0",
-    { statusChange: true },
-    "accepted",
-  );
-
   // F5: reads and session operations after departure, on A.
   for (const tp of ["t0", "t+6m"]) {
     add(
@@ -438,7 +448,59 @@ function build() {
       "repo-deactivated",
     );
   }
+  // F8 and F9 (a): identity material, read on A (stock profile only).
+  add(
+    "F8",
+    GET_RECOMMENDED,
+    "retained-pds",
+    "A",
+    "L-fresh",
+    "t0",
+    {},
+    "accepted",
+  );
+  add(
+    "F9",
+    GET_RECOMMENDED,
+    "destination-pds",
+    "A",
+    "L-fresh",
+    "t0",
+    {},
+    "accepted",
+  );
 
+  // Leg B. F2 precondition: B's deactivation through the entryway (F4 (iv) on
+  // B). A status change, so it sits before B's first store-writing probe.
+  group = "B";
+  add(
+    "F4-iv",
+    NSID("server.deactivateAccount"),
+    "entryway",
+    "B",
+    "L-fresh",
+    "t0",
+    { statusChange: true },
+    "accepted",
+  );
+  // F2: blob upload and own-CAR import into an inactive retained store (B).
+  // The own-CAR import is a state-changing write: the stored rev changes.
+  const f2 = (probe, credentials) => {
+    for (const credential of credentials)
+      for (const tp of TIME_POINTS)
+        add(
+          "F2",
+          probe,
+          "retained-pds",
+          "B",
+          credential,
+          tp,
+          { storeWrite: true },
+          credential === "S" ? "accepted" : afterExpiryOutcome(tp, "accepted"),
+        );
+  };
+  f2(NSID("repo.uploadBlob"), ["L-old", "L-fresh", "O+", "A", "S"]);
+  f2(NSID("repo.importRepo"), ["L-old", "L-fresh", "O+", "S"]);
   // F6: credential scoping. (L) against import and blob is F2's L-fresh cells.
   add(
     "F6",
@@ -470,6 +532,19 @@ function build() {
     { storeWrite: true },
     "refused-auth",
   );
+
+  // Leg X: control accounts first, so a failed cutover cannot lose them.
+  group = "X";
+  add(
+    "F4-i",
+    NSID("server.deactivateAccount"),
+    "managed-pds",
+    "F4i",
+    "O",
+    "t0",
+    { statusChange: true },
+    "accepted",
+  );
   add(
     "F6",
     NSID("repo.createRecord"),
@@ -480,51 +555,43 @@ function build() {
     { storeWrite: true },
     "accepted",
   );
-
-  // F7: activateAccount refuses OAuth at three origins.
-  for (const origin of ["managed-pds", "entryway", "destination-pds"])
+  // F3: old-session writes after the cutover, before deactivation (own DID W).
+  for (const credential of ["L-old", "O+"])
     add(
-      "F7",
-      NSID("server.activateAccount"),
-      origin,
-      "A",
-      "O",
+      "F3",
+      NSID("repo.createRecord"),
+      "retained-pds",
+      "W",
+      credential,
       "t0",
-      { expectedRefusal: true },
+      { storeWrite: true },
+      "accepted",
+    );
+  // F4 (ii) and (iii), at t0 and again at t+6m. The t+6m cells are sent with a
+  // credential issued fresh for them, so they are expected as at t0 (not
+  // stale-token): a driver must classify them with `afterExpiry` false.
+  for (const tp of ["t0", "t+6m"]) {
+    add(
+      "F4-ii",
+      NSID("server.deactivateAccount"),
+      "managed-pds",
+      "F4ii",
+      "O",
+      tp,
+      { statusChange: true, expectedRefusal: true },
       "refused-auth",
     );
-
-  // F8 and F9: identity material, read on A.
-  add(
-    "F8",
-    NSID("identity.getRecommendedDidCredentials"),
-    "retained-pds",
-    "A",
-    "L-fresh",
-    "t0",
-    {},
-    "accepted",
-  );
-  add(
-    "F9",
-    NSID("identity.getRecommendedDidCredentials"),
-    "destination-pds",
-    "A",
-    "L-fresh",
-    "t0",
-    {},
-    "accepted",
-  );
-  add(
-    "F9",
-    NSID("space.listSpaces"),
-    "managed-pds",
-    "A",
-    "L-fresh",
-    "t0",
-    {},
-    "accepted",
-  );
+    add(
+      "F4-iii",
+      NSID("server.deactivateAccount"),
+      "managed-pds",
+      "F4iii",
+      "L-fresh",
+      tp,
+      { statusChange: true, expectedRefusal: true },
+      "refused-auth",
+    );
+  }
   return Object.freeze(cells);
 }
 
@@ -544,6 +611,7 @@ export function matrixViolations(matrix = PROBE_MATRIX) {
   const problems = [];
   const seen = new Set();
   let bFirstProbeSeen = false;
+  let nonBuildSeen = false;
   for (const c of matrix) {
     const key = cellKey(c);
     if (seen.has(key)) problems.push(`duplicate cell ${key}`);
@@ -556,6 +624,16 @@ export function matrixViolations(matrix = PROBE_MATRIX) {
       problems.push(`unknown account in ${key}`);
     if (c.expected !== null && !OUTCOMES.includes(c.expected))
       problems.push(`unknown expected outcome in ${key}`);
+    if (!GROUPS.includes(c.group)) problems.push(`unknown group in ${key}`);
+    else if (!GROUP_ACCOUNTS[c.group].includes(c.account))
+      problems.push(`account outside its group in ${key}`);
+    if (c.group === "build") {
+      if (nonBuildSeen) problems.push(`build cell after a leg cell in ${key}`);
+      if (c.storeWrite || c.statusChange)
+        problems.push(`build cell that changes state in ${key}`);
+    } else nonBuildSeen = true;
+    if (/\.activateAccount$/.test(c.probe) && c.group !== "build")
+      problems.push(`activateAccount outside the build group in ${key}`);
     if (c.storeWrite && !STORE_WRITE_ACCOUNTS.includes(c.account))
       problems.push(`store write on a non-expendable account in ${key}`);
     if (c.fact === "F3" && c.account === "A")
@@ -578,6 +656,11 @@ export function matrixViolations(matrix = PROBE_MATRIX) {
 export const RECEIPT_STATEMENTS = Object.freeze([
   "This is a repository-owned driver following MOOver's call order. It is not a MOOver run and is not evidence of compatibility with any migration tool.",
   "No TECH-690 acceptance item is met by this run.",
+  "Between the build and the probes every service was stopped, the project's volumes were archived and restored, and the services were restarted. For A and B this fell between destination activation and source deactivation; for W, F4ii and F4iii between the destination import and the PLC signature request. A tool-driven departure has no such restart.",
+  "Every credential in this receipt was issued after the restore. A credential labelled old was issued immediately before the transition it outlives; each row carries its remaining-lifetime class.",
+  "The bundle identity is recorded as digest tokens only, with the restore gate result and, per image, whether it was the same or rebuilt.",
+  "F8 and F9 (b) were observed on the stock profile only. The staged profile was not run.",
+  "F7 was sent before any departure, on an active account that had not departed and had no destination account.",
 ]);
 
 export class ReceiptRowError extends Error {
@@ -611,6 +694,27 @@ export const NOT_PROBED_REASONS = Object.freeze([
 const PROBES = Object.freeze([...new Set(PROBE_MATRIX.map((c) => c.probe))]);
 const ORIGINS = Object.freeze([...new Set(PROBE_MATRIX.map((c) => c.origin))]);
 
+function comparisonFieldsOf(row) {
+  return COMPARISON_FIELDS[`${row?.fact}|${row?.probe}`] ?? null;
+}
+
+// F8 and F9 (a) rows carry exactly their fixed comparison fields; a read that
+// was not accepted is "not-compared". Every other row carries none.
+function comparisonIsValid(row) {
+  const fields = comparisonFieldsOf(row);
+  if (fields === null) return row?.comparison === null;
+  const comparison = row?.comparison;
+  if (comparison === null || typeof comparison !== "object") return false;
+  const keys = Object.keys(comparison);
+  if (keys.length !== fields.length || !fields.every((f) => keys.includes(f)))
+    return false;
+  return fields.every(
+    (f) =>
+      COMPARISON_RESULTS.includes(comparison[f]) &&
+      (row.outcome === "accepted" || comparison[f] === "not-compared"),
+  );
+}
+
 function validateRow(row) {
   const notProbed = row?.outcome === NOT_PROBED;
   const checks = {
@@ -620,6 +724,10 @@ function validateRow(row) {
     credential: CREDENTIALS.includes(row?.credential),
     timePoint: TIME_POINTS.includes(row?.timePoint),
     account: ACCOUNTS.includes(row?.account),
+    group:
+      GROUPS.includes(row?.group) &&
+      GROUP_ACCOUNTS[row.group].includes(row?.account),
+    comparison: comparisonIsValid(row),
     lifetime: LIFETIME_CLASSES.includes(row?.lifetime),
     outcome: notProbed || OUTCOMES.includes(row?.outcome),
     reason: notProbed
@@ -642,6 +750,7 @@ function validateRow(row) {
 function rowIdentity(matrixCell) {
   return {
     fact: matrixCell.fact,
+    group: matrixCell.group,
     probe: matrixCell.probe,
     origin: matrixCell.origin,
     credential: matrixCell.credential,
@@ -650,14 +759,29 @@ function rowIdentity(matrixCell) {
   };
 }
 
+function notComparedFor(matrixCell) {
+  const fields = comparisonFieldsOf(matrixCell);
+  return fields === null
+    ? null
+    : Object.fromEntries(fields.map((f) => [f, "not-compared"]));
+}
+
 /**
  * A matrix cell plus a classified observation, as one receipt row.
  * `lifetime` is the credential's class at send time (see `lifetimeClassOf`).
+ * `comparison` applies to F8 and F9 (a) cells only (`COMPARISON_FIELDS`); when
+ * omitted every field is "not-compared".
  */
-export function receiptRow(matrixCell, observation, lifetime) {
+export function receiptRow(
+  matrixCell,
+  observation,
+  lifetime,
+  comparison = notComparedFor(matrixCell),
+) {
   return {
     ...rowIdentity(matrixCell),
     lifetime,
+    comparison,
     outcome: observation.outcome,
     reason: null,
     code: observation.code,
@@ -670,6 +794,7 @@ export function notProbedRow(matrixCell, reason, lifetime = "unknown") {
   return {
     ...rowIdentity(matrixCell),
     lifetime,
+    comparison: notComparedFor(matrixCell),
     outcome: NOT_PROBED,
     reason,
     code: null,
@@ -679,6 +804,7 @@ export function notProbedRow(matrixCell, reason, lifetime = "unknown") {
 
 const ROW_FIELDS = Object.freeze([
   "fact",
+  "group",
   "probe",
   "origin",
   "credential",
@@ -689,6 +815,7 @@ const ROW_FIELDS = Object.freeze([
   "reason",
   "code",
   "status",
+  "comparison",
 ]);
 
 /**
@@ -702,7 +829,14 @@ export function renderReceipt(rows, { matrix } = {}) {
     const omitted = matrix.filter((c) => !present.has(cellKey(c))).length;
     if (omitted > 0) throw new ReceiptCoverageError(omitted);
   }
-  const cellText = (value) => (value === null ? "-" : String(value));
+  const cellText = (value) =>
+    value === null
+      ? "-"
+      : typeof value === "object"
+        ? Object.entries(value)
+            .map(([field, result]) => `${field}=${result}`)
+            .join(";")
+        : String(value);
   const lines = [
     "# Departure facts receipt",
     "",
@@ -722,6 +856,236 @@ export function writeReceipt(path, rows, options) {
   const text = renderReceipt(rows, options);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, text);
+}
+
+// --- Per-group receipts and their merge ------------------------------------------
+
+export class ReceiptMergeError extends Error {
+  constructor(problems) {
+    // Counts only: no row content is echoed.
+    super(
+      `receipts do not cover the matrix exactly once: ${problems.join(", ")}`,
+    );
+    this.name = "ReceiptMergeError";
+  }
+}
+
+export function groupCells(group, matrix = PROBE_MATRIX) {
+  return matrix.filter((c) => c.group === group);
+}
+
+// Tallies a group's rows against that group's cells: rows whose group differs,
+// rows naming no cell of the group, repeated rows and cells without a row.
+function groupProblems(group, rows, matrix) {
+  const wanted = new Set(groupCells(group, matrix).map(cellKey));
+  const seen = new Set();
+  let wrongGroup = 0;
+  let foreign = 0;
+  let repeated = 0;
+  for (const row of rows) {
+    validateRow(row);
+    const key = cellKey(row);
+    if (row.group !== group) wrongGroup += 1;
+    else if (!wanted.has(key)) foreign += 1;
+    else if (seen.has(key)) repeated += 1;
+    else seen.add(key);
+  }
+  const problems = [];
+  if (wrongGroup) problems.push(`${wrongGroup} row(s) of another group`);
+  if (foreign) problems.push(`${foreign} row(s) outside the group's cells`);
+  if (repeated) problems.push(`${repeated} repeated row(s)`);
+  if (seen.size < wanted.size)
+    problems.push(`${wanted.size - seen.size} cell(s) without a row`);
+  return problems;
+}
+
+/** Validates one leg's receipt rows against that group's cells only. */
+export function validateGroupReceipt(group, rows, matrix = PROBE_MATRIX) {
+  if (!GROUPS.includes(group)) throw new ReceiptMergeError(["unknown group"]);
+  const problems = groupProblems(group, rows, matrix);
+  if (problems.length > 0) throw new ReceiptMergeError(problems);
+}
+
+/**
+ * Merges per-leg receipts, `{ build: rows, A: rows, B: rows, X: rows }`, into
+ * one row list in matrix order. It accepts the union only when every group is
+ * present and valid, so the matrix is covered exactly once.
+ */
+export function mergeGroupReceipts(byGroup, matrix = PROBE_MATRIX) {
+  const problems = [];
+  const supplied = Object.keys(byGroup ?? {});
+  const unknown = supplied.filter((g) => !GROUPS.includes(g)).length;
+  if (unknown) problems.push(`${unknown} unknown group(s)`);
+  for (const group of GROUPS) {
+    const rows = byGroup?.[group];
+    if (!Array.isArray(rows)) {
+      problems.push(`group ${group} missing`);
+      continue;
+    }
+    for (const problem of groupProblems(group, rows, matrix))
+      problems.push(`group ${group}: ${problem}`);
+  }
+  if (problems.length > 0) throw new ReceiptMergeError(problems);
+  const byKey = new Map(
+    GROUPS.flatMap((g) => byGroup[g]).map((row) => [cellKey(row), row]),
+  );
+  return matrix.map((c) => byKey.get(cellKey(c)));
+}
+
+// --- Bundle manifest ----------------------------------------------------------
+//
+// The bundle manifest (plan 013a §4.3 step 4 and D-2d's image classes) holds
+// fixed tokens only. The validator is pure and reports violations as field
+// paths with fixed words; it never returns or throws a value from the
+// manifest, and it names no key it does not know, so a secret placed in a value
+// or a key cannot reach output.
+export const IMAGE_CLASSES = Object.freeze([
+  "reference-pds",
+  "pulled",
+  "local",
+]);
+
+const TOKEN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const COMMIT = /^[0-9a-f]{40}$/;
+const PIN = /^[0-9a-f]{7,40}$/;
+const SHA256 = /^sha256:[0-9a-f]{64}$/;
+const CID = /^baf[a-z2-7]{20,120}$/;
+const REV = /^[2-7a-z]{13}$/;
+const CAPTURE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+
+const isRecord = (value) =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+// Checks `value` is an object with exactly `shape`'s keys, each passing its
+// test; an extra key is counted, never named.
+function checkRecord(path, value, shape, problems) {
+  if (!isRecord(value)) {
+    problems.push(`${path}: not an object`);
+    return false;
+  }
+  for (const [key, test] of Object.entries(shape)) {
+    if (!Object.hasOwn(value, key)) problems.push(`${path}.${key}: missing`);
+    else if (!test(value[key])) problems.push(`${path}.${key}: invalid`);
+  }
+  const extra = Object.keys(value).filter((k) => !Object.hasOwn(shape, k));
+  if (extra.length > 0)
+    problems.push(`${path}: ${extra.length} unexpected field(s)`);
+  return true;
+}
+
+function checkList(path, value, checkItem, problems, keyOf) {
+  if (!Array.isArray(value) || value.length === 0) {
+    problems.push(`${path}: missing or empty`);
+    return;
+  }
+  const seen = new Set();
+  value.forEach((item, index) => {
+    checkItem(`${path}[${index}]`, item);
+    const key = keyOf(item);
+    if (key !== undefined && seen.has(key))
+      problems.push(`${path}[${index}]: repeated`);
+    seen.add(key);
+  });
+}
+
+/** Returns the list of manifest violations (an empty list when sound). */
+export function bundleManifestViolations(manifest) {
+  const problems = [];
+  const matches = (re) => (v) => typeof v === "string" && re.test(v);
+  const rootShape = {
+    worktreeHead: matches(COMMIT),
+    project: matches(TOKEN),
+    aiabPin: matches(PIN),
+    capturedAt: (v) =>
+      matches(CAPTURE_TIME)(v) && Number.isFinite(Date.parse(v)),
+    images: () => true,
+    volumes: () => true,
+    accountStages: () => true,
+    dids: () => true,
+  };
+  if (!checkRecord("manifest", manifest, rootShape, problems)) return problems;
+
+  checkList(
+    "images",
+    manifest.images,
+    (path, image) =>
+      checkRecord(
+        path,
+        image,
+        {
+          name: matches(TOKEN),
+          class: (v) => IMAGE_CLASSES.includes(v),
+          id: matches(SHA256),
+        },
+        problems,
+      ),
+    problems,
+    (image) => (isRecord(image) ? image.name : undefined),
+  );
+  checkList(
+    "volumes",
+    manifest.volumes,
+    (path, volume) =>
+      checkRecord(
+        path,
+        volume,
+        { name: matches(TOKEN), digest: matches(SHA256) },
+        problems,
+      ),
+    problems,
+    (volume) => (isRecord(volume) ? volume.name : undefined),
+  );
+
+  // The stage of every account must equal the table of plan 013a §1.5.
+  const stages = manifest.accountStages;
+  if (!isRecord(stages)) problems.push("accountStages: not an object");
+  else {
+    for (const account of ACCOUNTS)
+      if (!Object.hasOwn(stages, account))
+        problems.push(`accountStages.${account}: missing`);
+      else if (stages[account] !== ACCOUNT_STAGES[account].stage)
+        problems.push(`accountStages.${account}: invalid`);
+    const extra = Object.keys(stages).filter((k) => !ACCOUNTS.includes(k));
+    if (extra.length > 0)
+      problems.push(`accountStages: ${extra.length} unexpected field(s)`);
+  }
+
+  // Per DID: the PLC head CID and the repository cid and rev.
+  const dids = manifest.dids;
+  if (!isRecord(dids)) problems.push("dids: not an object");
+  else {
+    for (const account of ACCOUNTS)
+      if (!Object.hasOwn(dids, account))
+        problems.push(`dids.${account}: missing`);
+      else
+        checkRecord(
+          `dids.${account}`,
+          dids[account],
+          {
+            plcHeadCid: matches(CID),
+            repoCid: matches(CID),
+            repoRev: matches(REV),
+          },
+          problems,
+        );
+    const extra = Object.keys(dids).filter((k) => !ACCOUNTS.includes(k));
+    if (extra.length > 0)
+      problems.push(`dids: ${extra.length} unexpected field(s)`);
+  }
+  return problems;
+}
+
+export class BundleManifestError extends Error {
+  constructor(problems) {
+    super(`bundle manifest is not acceptable: ${problems.join("; ")}`);
+    this.name = "BundleManifestError";
+  }
+}
+
+/** Throws a `BundleManifestError` naming field paths only. */
+export function assertBundleManifest(manifest) {
+  const problems = bundleManifestViolations(manifest);
+  if (problems.length > 0) throw new BundleManifestError(problems);
 }
 
 // --- Stage wrapper ------------------------------------------------------------

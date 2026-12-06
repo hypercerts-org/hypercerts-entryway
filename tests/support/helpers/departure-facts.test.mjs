@@ -5,25 +5,38 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   ACCOUNTS,
+  ACCOUNT_STAGES,
   AROUND_PROBE_READS,
+  BundleManifestError,
+  COMPARISON_FIELDS,
   CREDENTIALS,
+  GROUPS,
+  GROUP_ACCOUNTS,
   LIFETIME_CLASSES,
   NOT_PROBED_REASONS,
   OUTCOMES,
   PROBE_MATRIX,
+  RECEIPT_STATEMENTS,
   ReceiptCoverageError,
+  ReceiptMergeError,
   ReceiptRowError,
+  STAGES,
   TIME_POINTS,
   UnclassifiedResponseError,
+  assertBundleManifest,
+  bundleManifestViolations,
   cellKey,
   checked,
   classifyOutcome,
+  groupCells,
   lifetimeClassFromExp,
   lifetimeClassOf,
   matrixViolations,
+  mergeGroupReceipts,
   notProbedRow,
   receiptRow,
   renderReceipt,
+  validateGroupReceipt,
   writeReceipt,
 } from "./departure-facts.mjs";
 
@@ -262,7 +275,7 @@ test("F3 runs on its own expendable DID and no store write names the main actor"
 test("the F3 rule stands on its own, apart from the store-write rule", () => {
   const f3 = PROBE_MATRIX.find((c) => c.fact === "F3");
   const problems = matrixViolations([
-    { ...f3, account: "A", storeWrite: false },
+    { ...f3, account: "A", group: "A", storeWrite: false },
   ]);
   assert.deepEqual(problems, [
     `F3 on the main actor in ${cellKey({ ...f3, account: "A" })}`,
@@ -343,7 +356,7 @@ test("a receipt carries fixed tokens only, with the lifetime class", () => {
   const text = renderReceipt([row]);
   assert.match(
     text,
-    /\| F1 \| com\.atproto\.repo\.createRecord \| retained-pds \| L-old \| t0 \| A \| over-2m \| refused-auth \| - \| AccountDeactivated \| 401 \|/,
+    /\| F1 \| A \| com\.atproto\.repo\.createRecord \| retained-pds \| L-old \| t0 \| A \| over-2m \| refused-auth \| - \| AccountDeactivated \| 401 \| - \|/,
   );
   assert.match(text, /not a MOOver run/);
   assert.match(text, /No TECH-690 acceptance item/);
@@ -352,6 +365,8 @@ test("a receipt carries fixed tokens only, with the lifetime class", () => {
 
 const goodRow = {
   fact: "F1",
+  group: "A",
+  comparison: null,
   probe: "com.atproto.repo.createRecord",
   origin: "retained-pds",
   credential: "L-old",
@@ -387,6 +402,10 @@ test("the receipt writer refuses any value that is not a fixed token", () => {
     ["lifetime", SECRET],
     ["lifetime", "over-2m\n| injected"],
     ["reason", SECRET],
+    ["group", SECRET],
+    ["group", "X"],
+    ["comparison", SECRET],
+    ["comparison", { signing: SECRET }],
   ]) {
     assert.throws(
       () => renderReceipt([{ ...goodRow, [field]: value }]),
@@ -548,4 +567,466 @@ test("checked never echoes the error, its cause or a secret-looking value", asyn
     }),
     (error) => !String(error.message).includes("s3cr3t"),
   );
+});
+
+// --- B0-U1b: groups, F4 t+6, merge, stages, manifest, statements -----------------
+
+const cellsOf = (group) => PROBE_MATRIX.filter((c) => c.group === group);
+const SUCCESS = { outcome: "accepted", status: 200, code: null };
+const rowsFor = (cells) =>
+  cells.map((c) => receiptRow(c, { ...SUCCESS }, "over-2m"));
+const legReceipts = () =>
+  Object.fromEntries(GROUPS.map((g) => [g, rowsFor(cellsOf(g))]));
+
+test("every cell carries a group, the groups split the matrix as planned, and build runs first", () => {
+  assert.deepEqual(
+    GROUPS.map((g) => cellsOf(g).length),
+    [4, 36, 31, 8],
+  );
+  assert.equal(PROBE_MATRIX.length, 79);
+  assert.ok(PROBE_MATRIX.every((c) => GROUPS.includes(c.group)));
+  assert.deepEqual(
+    cellsOf("build").map((c) => c.fact),
+    ["F7", "F7", "F7", "F9"],
+  );
+  assert.deepEqual(
+    PROBE_MATRIX.slice(0, 4).map((c) => c.group),
+    ["build", "build", "build", "build"],
+  );
+  for (const g of GROUPS)
+    assert.ok(cellsOf(g).every((c) => GROUP_ACCOUNTS[g].includes(c.account)));
+  assert.deepEqual(groupCells("B"), cellsOf("B"));
+});
+
+test("a cell whose account is not in its group is a violation", () => {
+  const a = cellsOf("A")[0];
+  const x = cellsOf("X")[0];
+  assert.deepEqual(matrixViolations([{ ...a, group: "B" }]), [
+    `account outside its group in ${cellKey(a)}`,
+  ]);
+  assert.ok(
+    matrixViolations([{ ...x, group: "A" }]).some((p) =>
+      p.startsWith("account outside its group"),
+    ),
+  );
+  for (const group of ["Z", undefined])
+    assert.ok(
+      matrixViolations([{ ...a, group }]).some((p) =>
+        p.startsWith("unknown group"),
+      ),
+    );
+});
+
+test("an activateAccount cell outside the build group is a violation (D-2d)", () => {
+  const f7 = PROBE_MATRIX.filter((c) => c.fact === "F7");
+  assert.equal(f7.length, 3);
+  for (const cellF7 of f7) {
+    assert.equal(cellF7.group, "build");
+    for (const group of ["A", "B", "X"])
+      assert.ok(
+        matrixViolations([{ ...cellF7, group }]).some((p) =>
+          p.startsWith("activateAccount outside the build group"),
+        ),
+      );
+  }
+});
+
+test("build cells precede every leg cell and change no state", () => {
+  const [first] = cellsOf("build");
+  const leg = cellsOf("A")[0];
+  assert.deepEqual(matrixViolations([first, leg]), []);
+  assert.ok(
+    matrixViolations([leg, first]).some((p) =>
+      p.startsWith("build cell after a leg cell"),
+    ),
+  );
+  assert.ok(
+    matrixViolations([{ ...first, statusChange: true }]).some((p) =>
+      p.startsWith("build cell that changes state"),
+    ),
+  );
+  assert.ok(
+    matrixViolations([{ ...first, storeWrite: true }]).some((p) =>
+      p.startsWith("build cell that changes state"),
+    ),
+  );
+});
+
+test("F4 (ii) and (iii) are repeated at t+6m with a fresh credential, expected as at t0", () => {
+  for (const [fact, credential] of [
+    ["F4-ii", "O"],
+    ["F4-iii", "L-fresh"],
+  ]) {
+    const [t0, late] = ["t0", "t+6m"].map((tp) =>
+      PROBE_MATRIX.find((c) => c.fact === fact && c.timePoint === tp),
+    );
+    assert.ok(late, `${fact} at t+6m`);
+    assert.equal(late.credential, credential);
+    assert.equal(late.group, "X");
+    assert.equal(late.expected, "refused-auth");
+    assert.equal(late.expected, t0.expected);
+    assert.equal(late.origin, t0.origin);
+    assert.equal(late.account, t0.account);
+  }
+});
+
+test("the account-stage table of plan 013a section 1.5 is data covering every account", () => {
+  assert.deepEqual(Object.keys(ACCOUNT_STAGES).sort(), [...ACCOUNTS].sort());
+  assert.deepEqual(
+    Object.fromEntries(
+      Object.entries(ACCOUNT_STAGES).map(([a, e]) => [a, e.stage]),
+    ),
+    {
+      A: "departed",
+      B: "departed",
+      W: "destination-prepared",
+      F4ii: "destination-prepared",
+      F4iii: "destination-prepared",
+      C: "active",
+      F4i: "active",
+    },
+  );
+  assert.deepEqual(
+    Object.fromEntries(
+      Object.entries(ACCOUNT_STAGES).map(([a, e]) => [a, e.transition]),
+    ),
+    {
+      A: "source-deactivation",
+      B: "source-deactivation",
+      W: "cutover",
+      F4ii: "cutover",
+      F4iii: "cutover",
+      C: "none",
+      F4i: "none",
+    },
+  );
+  assert.deepEqual([...STAGES].sort(), [
+    "active",
+    "departed",
+    "destination-prepared",
+  ]);
+});
+
+test("F8 and F9 (a) rows carry fixed comparison tokens; any other value is refused (D-2b)", () => {
+  const f8 = PROBE_MATRIX.find((c) => c.fact === "F8");
+  const f9a = PROBE_MATRIX.find(
+    (c) => c.fact === "F9" && c.probe.endsWith("getRecommendedDidCredentials"),
+  );
+  const f9c = PROBE_MATRIX.find(
+    (c) => c.fact === "F9" && c.probe.endsWith("listSpaces"),
+  );
+  const f8Fields = COMPARISON_FIELDS[`F8|${f8.probe}`];
+  assert.equal(f8Fields.length, 3);
+  const all = (value) => Object.fromEntries(f8Fields.map((f) => [f, value]));
+  const f9Comparison = Object.fromEntries(
+    COMPARISON_FIELDS[`F9|${f9a.probe}`].map((f, i) => [f, i ? "no" : "yes"]),
+  );
+  const text = renderReceipt([
+    receiptRow(f8, SUCCESS, "over-2m", all("yes")),
+    receiptRow(f9a, SUCCESS, "over-2m", f9Comparison),
+    receiptRow(f9c, SUCCESS, "over-2m"),
+  ]);
+  assert.match(text, /signing-key-equals-pre-departure=yes;kem-key-equals/);
+  assert.match(text, /canonical-kem-equals-destination-recommendation=yes;/);
+  // The default is not-compared; a read that was not accepted may only say so.
+  assert.deepEqual(
+    receiptRow(f8, SUCCESS, "over-2m").comparison,
+    all("not-compared"),
+  );
+  assert.throws(
+    () =>
+      renderReceipt([
+        receiptRow(
+          f8,
+          { outcome: "refused-auth", status: 401, code: null },
+          "over-2m",
+          all("yes"),
+        ),
+      ]),
+    ReceiptRowError,
+  );
+  const keyLike = "zQ3shKeyLikeValue1234567890abcdefghijklmnop";
+  for (const bad of [
+    all(SECRET),
+    all(keyLike),
+    { ...all("yes"), extraKey: "yes" },
+    { ...all("yes"), [f8Fields[0]]: SECRET },
+    Object.fromEntries(f8Fields.slice(1).map((f) => [f, "yes"])),
+    null,
+    "yes",
+  ])
+    assert.throws(
+      () => renderReceipt([receiptRow(f8, SUCCESS, "over-2m", bad)]),
+      (error) =>
+        error instanceof ReceiptRowError &&
+        error.message.includes("comparison") &&
+        !error.message.includes("s3cr3t") &&
+        !error.message.includes("zQ3sh"),
+    );
+  // A cell with no comparison fields refuses one.
+  assert.throws(
+    () => renderReceipt([receiptRow(f9c, SUCCESS, "over-2m", all("yes"))]),
+    ReceiptRowError,
+  );
+  assert.ok(
+    renderReceipt([notProbedRow(f8, "stage-failed")]).includes(
+      "signing-key-equals-pre-departure=not-compared",
+    ),
+  );
+});
+
+test("a per-group receipt validates against that group's cells only", () => {
+  const b = cellsOf("B");
+  validateGroupReceipt("B", rowsFor(b));
+  const mergeError = (pattern) => (error) =>
+    error instanceof ReceiptMergeError && pattern.test(error.message);
+  assert.throws(
+    () => validateGroupReceipt("B", rowsFor(b.slice(1))),
+    mergeError(/1 cell\(s\) without a row/),
+  );
+  assert.throws(
+    () => validateGroupReceipt("B", [...rowsFor(b), ...rowsFor(b.slice(0, 2))]),
+    mergeError(/2 repeated row/),
+  );
+  assert.throws(
+    () =>
+      validateGroupReceipt("B", [
+        ...rowsFor(b),
+        ...rowsFor(cellsOf("A").slice(0, 1)),
+      ]),
+    mergeError(/1 row\(s\) of another group/),
+  );
+  assert.throws(() => validateGroupReceipt("Z", []), ReceiptMergeError);
+  const stray = { ...rowsFor(b)[0], timePoint: "t+2m" };
+  assert.throws(
+    () => validateGroupReceipt("B", [...rowsFor(b), stray]),
+    mergeError(/outside the group's cells/),
+  );
+});
+
+test("the merge accepts the union only when it covers the matrix exactly once", () => {
+  const merged = mergeGroupReceipts(legReceipts());
+  assert.equal(merged.length, PROBE_MATRIX.length);
+  assert.deepEqual(merged.map(cellKey), PROBE_MATRIX.map(cellKey));
+  renderReceipt(merged, { matrix: PROBE_MATRIX });
+
+  for (const group of GROUPS) {
+    const legs = legReceipts();
+    delete legs[group];
+    assert.throws(
+      () => mergeGroupReceipts(legs),
+      (error) =>
+        error instanceof ReceiptMergeError &&
+        error.message.includes(`group ${group} missing`),
+    );
+  }
+  const dropped = legReceipts();
+  dropped.X = dropped.X.slice(1);
+  assert.throws(() => mergeGroupReceipts(dropped), /group X: 1 cell/);
+  const doubled = legReceipts();
+  doubled.A = [...doubled.A, doubled.A[0]];
+  assert.throws(() => mergeGroupReceipts(doubled), /group A: 1 repeated/);
+  const crossed = legReceipts();
+  crossed.build = [...crossed.build, crossed.A[0]];
+  assert.throws(
+    () => mergeGroupReceipts(crossed),
+    /group build: 1 row\(s\) of another group/,
+  );
+  assert.throws(
+    () => mergeGroupReceipts({ ...legReceipts(), extra: [] }),
+    /1 unknown group/,
+  );
+  assert.throws(() => mergeGroupReceipts(undefined), ReceiptMergeError);
+  // A secret in a row is refused by row validation, never echoed.
+  const secretRow = legReceipts();
+  secretRow.B[0] = { ...secretRow.B[0], code: SECRET };
+  assert.throws(
+    () => mergeGroupReceipts(secretRow),
+    (error) =>
+      error instanceof ReceiptRowError && !error.message.includes("s3cr3t"),
+  );
+});
+
+const CID_A = `bafyreia${"a".repeat(44)}`;
+const CID_B = `bafyreib${"b".repeat(44)}`;
+const digest = (c) => `sha256:${c.repeat(64)}`;
+const goodManifest = () => ({
+  worktreeHead: "07e0fd3".padEnd(40, "0"),
+  project: "entryway-b0-run1",
+  aiabPin: "79ece7b",
+  capturedAt: "2026-12-06T12:00:00Z",
+  images: [
+    { name: "pds-reference", class: "reference-pds", id: digest("1") },
+    { name: "plc", class: "pulled", id: digest("2") },
+    { name: "entryway", class: "local", id: digest("3") },
+  ],
+  volumes: [
+    { name: "cluster1-data", digest: digest("4") },
+    { name: "entryway-config", digest: digest("5") },
+  ],
+  accountStages: Object.fromEntries(
+    Object.entries(ACCOUNT_STAGES).map(([a, e]) => [a, e.stage]),
+  ),
+  dids: Object.fromEntries(
+    ACCOUNTS.map((a) => [
+      a,
+      { plcHeadCid: CID_A, repoCid: CID_B, repoRev: "3labcdefghij2" },
+    ]),
+  ),
+});
+
+test("a complete bundle manifest of fixed tokens is accepted", () => {
+  assert.deepEqual(bundleManifestViolations(goodManifest()), []);
+  assertBundleManifest(goodManifest());
+});
+
+test("a manifest that omits any required component is rejected, naming the path only", () => {
+  const required = [
+    "worktreeHead",
+    "project",
+    "aiabPin",
+    "capturedAt",
+    "images",
+    "volumes",
+    "accountStages",
+    "dids",
+  ];
+  for (const key of required) {
+    const manifest = goodManifest();
+    delete manifest[key];
+    assert.ok(
+      bundleManifestViolations(manifest).includes(`manifest.${key}: missing`),
+      key,
+    );
+    assert.throws(() => assertBundleManifest(manifest), BundleManifestError);
+  }
+  for (const key of ["images", "volumes"]) {
+    const manifest = goodManifest();
+    manifest[key] = [];
+    assert.deepEqual(bundleManifestViolations(manifest), [
+      `${key}: missing or empty`,
+    ]);
+  }
+  for (const [list, field] of [
+    ["images", "id"],
+    ["images", "class"],
+    ["images", "name"],
+    ["volumes", "digest"],
+    ["volumes", "name"],
+  ]) {
+    const manifest = goodManifest();
+    delete manifest[list][0][field];
+    assert.ok(
+      bundleManifestViolations(manifest).includes(
+        `${list}[0].${field}: missing`,
+      ),
+    );
+  }
+  for (const account of ACCOUNTS) {
+    const noStage = goodManifest();
+    delete noStage.accountStages[account];
+    assert.ok(
+      bundleManifestViolations(noStage).includes(
+        `accountStages.${account}: missing`,
+      ),
+    );
+    const noDid = goodManifest();
+    delete noDid.dids[account];
+    assert.ok(
+      bundleManifestViolations(noDid).includes(`dids.${account}: missing`),
+    );
+    for (const field of ["plcHeadCid", "repoCid", "repoRev"]) {
+      const partial = goodManifest();
+      delete partial.dids[account][field];
+      assert.ok(
+        bundleManifestViolations(partial).includes(
+          `dids.${account}.${field}: missing`,
+        ),
+      );
+    }
+  }
+  assert.deepEqual(bundleManifestViolations(null), ["manifest: not an object"]);
+  assert.ok(bundleManifestViolations({}).length >= required.length);
+});
+
+test("an account stage that differs from the table, or a non-token value, is rejected", () => {
+  const wrongStage = goodManifest();
+  wrongStage.accountStages.A = "active";
+  assert.deepEqual(bundleManifestViolations(wrongStage), [
+    "accountStages.A: invalid",
+  ]);
+  const manifest = goodManifest();
+  manifest.worktreeHead = "main";
+  manifest.aiabPin = "v0.8";
+  manifest.capturedAt = "yesterday";
+  manifest.images[0].class = "other";
+  manifest.volumes[0].digest = "sha256:abc";
+  manifest.dids.A.repoRev = "x";
+  manifest.dids.B.plcHeadCid = "Qm123";
+  assert.equal(bundleManifestViolations(manifest).length, 7);
+  const repeated = goodManifest();
+  repeated.volumes.push({ ...repeated.volumes[0] });
+  assert.deepEqual(bundleManifestViolations(repeated), [
+    "volumes[2]: repeated",
+  ]);
+});
+
+test("a secret in any manifest value or key never reaches a violation or an error", () => {
+  const edits = [
+    (m) => (m.project = SECRET),
+    (m) => (m.worktreeHead = SECRET),
+    (m) => (m.aiabPin = SECRET),
+    (m) => (m.capturedAt = SECRET),
+    (m) => (m.images[1].name = SECRET),
+    (m) => (m.images[1].id = SECRET),
+    (m) => (m.volumes[0].name = SECRET),
+    (m) => (m.accountStages.A = SECRET),
+    (m) => (m.accountStages[SECRET] = "active"),
+    (m) => (m.dids.C.repoCid = SECRET),
+    (m) => (m.dids[SECRET] = { plcHeadCid: SECRET }),
+    (m) => (m[SECRET] = SECRET),
+    (m) => (m.password = SECRET),
+    (m) => (m.images[0][SECRET] = SECRET),
+    (m) => (m.images = SECRET),
+    (m) => (m.dids = { A: SECRET }),
+    (m) => (m.volumes = [SECRET]),
+  ];
+  for (const edit of edits) {
+    const manifest = goodManifest();
+    edit(manifest);
+    const problems = bundleManifestViolations(manifest);
+    assert.ok(problems.length > 0);
+    assert.ok(!JSON.stringify(problems).includes("s3cr3t"));
+    assert.ok(!JSON.stringify(problems).includes("password"));
+    assert.throws(
+      () => assertBundleManifest(manifest),
+      (error) =>
+        error instanceof BundleManifestError &&
+        !error.message.includes("s3cr3t") &&
+        !String(error.stack).includes("s3cr3t"),
+    );
+  }
+  // An unexpected field is counted, not named.
+  const extra = goodManifest();
+  extra.sidecarPassword = "x";
+  assert.deepEqual(bundleManifestViolations(extra), [
+    "manifest: 1 unexpected field(s)",
+  ]);
+});
+
+test("receipt statements 9 to 13 are present", () => {
+  const joined = RECEIPT_STATEMENTS.join("\n");
+  for (const phrase of [
+    "every service was stopped, the project's volumes were archived and restored",
+    "A tool-driven departure has no such restart",
+    "Every credential in this receipt was issued after the restore",
+    "remaining-lifetime class",
+    "bundle identity is recorded as digest tokens",
+    "restore gate result",
+    "F8 and F9 (b) were observed on the stock profile only. The staged profile was not run.",
+    "F7 was sent before any departure, on an active account that had not departed and had no destination account.",
+  ])
+    assert.ok(joined.includes(phrase), phrase);
+  assert.equal(RECEIPT_STATEMENTS.length, 7);
+  assert.match(renderReceipt([]), /staged profile was not run/);
 });
