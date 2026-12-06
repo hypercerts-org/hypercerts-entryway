@@ -3477,6 +3477,32 @@ const effects = async (f) =>
     transfers: await f.db.read("active_did_transfers"),
     attempts: await f.db.read("external_operation_attempts"),
   });
+const completedDrainMove = (f, transferId = "transfer-1") => ({
+  did: f.row.did,
+  transferId,
+  pdsId: "pds2",
+  status: "complete",
+});
+const countSigns = (f) => {
+  const signer = f.accounts.plcSigner;
+  const original = signer.signManagedMove.bind(signer);
+  const counter = { signs: 0 };
+  signer.signManagedMove = (...args) => {
+    counter.signs++;
+    return original(...args);
+  };
+  return counter;
+};
+// Exactly one operation was signed, and the PLC head is that operation, one
+// link above the predecessor and equal to the journaled bytes.
+const assertOnePlcOperation = async (f, predecessor, counter) => {
+  assert.equal(counter.signs, 1);
+  const head = f.getCurrent();
+  const saved = await f.db.get("migration:history", "transfer-1");
+  assert.equal(head.prev, String(await cidForCbor(predecessor)));
+  assert.equal(String(await cidForCbor(head)), saved.plcOpCid);
+  assert.deepEqual(head, saved.plcOp);
+};
 const createAccountCalls = (f) =>
   f.state.calls.filter(
     (call) => call === "pds2/com.atproto.server.createAccount",
@@ -3485,14 +3511,7 @@ const createAccountCalls = (f) =>
 test("a drain-authorized move ends in the owner's move end state with no proof and the drain recorded", async (t) => {
   const f = await fixture(t);
   const result = await f.migration.moveForDrain(drainMove(f));
-  assert.deepEqual(result, {
-    did: f.row.did,
-    handle: f.row.handle,
-    pdsId: "pds2",
-    pdsUrl: f.hosts[1].url,
-    status: "complete",
-    reauthenticationRequired: true,
-  });
+  assert.deepEqual(result, completedDrainMove(f));
   assert.equal(f.getProofUsed(), false);
   const account = await f.accounts.get(f.row.did);
   assert.equal(account.pdsId, "pds2");
@@ -3602,6 +3621,8 @@ test("repeating a completed drain move sends nothing and creates nothing", async
 
 test("repeating an interrupted drain move resumes the same move: one journal, one reservation, one PLC operation", async (t) => {
   const f = await fixture(t);
+  const predecessor = f.getCurrent();
+  const counter = countSigns(f);
   const signer = f.accounts.plcSigner;
   const original = signer.signManagedMove.bind(signer);
   let faulted = false;
@@ -3625,8 +3646,9 @@ test("repeating an interrupted drain move resumes the same move: one journal, on
     "authorized",
   );
   const result = await f.migration.moveForDrain(drainMove(f));
-  assert.equal(result.status, "complete");
+  assert.deepEqual(result, completedDrainMove(f));
   assert.equal(createAccountCalls(f), 1);
+  await assertOnePlcOperation(f, predecessor, counter);
   assert.equal((await f.db.list("migration:history")).length, 1);
   assert.equal((await f.db.read("pds_placement_reservations")).length, 1);
   assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds2");
@@ -3800,6 +3822,8 @@ for (const [name, options, interrupt, stopped, needsRecovery] of [
 ])
   test(`a drain move interrupted ${name} is finished by reconcile with one PLC operation`, async (t) => {
     const f = await fixture(t, options);
+    const predecessor = f.getCurrent();
+    const counter = countSigns(f);
     interrupt(f);
     await assert.rejects(
       f.migration.moveForDrain(drainMove(f)),
@@ -3816,6 +3840,11 @@ for (const [name, options, interrupt, stopped, needsRecovery] of [
     assert.equal(finished.status, "complete");
     assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds2");
     assert.equal(createAccountCalls(f), 1);
+    await assertOnePlcOperation(f, predecessor, counter);
+    assert.deepEqual(
+      await f.migration.moveForDrain(drainMove(f)),
+      completedDrainMove(f),
+    );
     assert.equal((await f.db.list("migration:history")).length, 1);
     assert.equal((await f.db.read("pds_placement_reservations")).length, 1);
     assert.deepEqual(
@@ -3875,4 +3904,152 @@ test("the owner's move still needs the owner and a valid proof for an account a 
     (await f.migration.moveForDrain(drainMove(f))).status,
     "complete",
   );
+});
+
+const destinationRefusal = {
+  error: "PdsLifecycleIneligible",
+  status: 409,
+  message: "The destination cannot accept a new migration",
+};
+
+test("a drain move refused at admission is refused again on replay and the spent id is never re-admitted; a new id completes", async (t) => {
+  const f = await fixture(t);
+  await f.registryLifecycle.transition(
+    "pds2",
+    "drain",
+    1,
+    1,
+    "drain-before-drain-move",
+  );
+  await assert.rejects(
+    f.migration.moveForDrain(drainMove(f)),
+    destinationRefusal,
+  );
+  const refused = await f.db.get("migration:history", "transfer-1");
+  assert.equal(refused.phase, "refused");
+  assert.equal(refused.placementRefused, true);
+  assert.equal(
+    (await f.migration.transferStatus("transfer-1")).phase,
+    "refused",
+  );
+  assert.deepEqual(await f.db.read("active_did_transfers"), []);
+  assert.equal(
+    f.state.calls.filter((call) => call.startsWith("pds2/")).length,
+    0,
+  );
+  const before = await effects(f);
+  await assert.rejects(
+    f.migration.moveForDrain(drainMove(f)),
+    destinationRefusal,
+  );
+  assert.equal(await effects(f), before);
+
+  await f.registryLifecycle.transition(
+    "pds2",
+    "enable",
+    1,
+    2,
+    "reenable-for-drain-move",
+  );
+  const enabled = await effects(f);
+  await assert.rejects(
+    f.migration.moveForDrain(drainMove(f)),
+    destinationRefusal,
+  );
+  assert.equal(await effects(f), enabled, "the spent id stays refused");
+
+  const result = await f.migration.moveForDrain(
+    drainMove(f, { transferId: "transfer-2" }),
+  );
+  assert.deepEqual(result, completedDrainMove(f, "transfer-2"));
+  assert.equal((await f.db.list("migration:history")).length, 2);
+  assert.deepEqual(
+    await f.db.get("migration:history", "transfer-1"),
+    refused,
+    "the refused record is kept unchanged",
+  );
+  assert.equal(
+    (await f.db.get("migration:history", "transfer-2")).phase,
+    "complete",
+  );
+  assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds2");
+});
+
+for (const state of ["complete", "unfinished"])
+  for (const [name, overrides] of [
+    ["another source host", { sourcePdsId: "pds3" }],
+    ["another destination", { targetPdsId: "pds3" }],
+    ["another DID", { did: "did:plc:other" }],
+  ])
+    test(`a ${state} drain move's id used for ${name} is a conflict with no effect`, async (t) => {
+      const f = await fixture(t);
+      if (state === "unfinished") {
+        f.state.failures.set("pds2/com.atproto.server.createAccount", true);
+        await assert.rejects(
+          f.migration.moveForDrain(drainMove(f)),
+          /connection loss/,
+        );
+      } else await f.migration.moveForDrain(drainMove(f));
+      const before = await effects(f);
+      await assert.rejects(f.migration.moveForDrain(drainMove(f, overrides)), {
+        error: "OperationConflict",
+        status: 409,
+      });
+      assert.equal(await effects(f), before);
+    });
+
+test("a saved unfinished drain move that is no longer the account's current move is a conflict with no effect", async (t) => {
+  const f = await fixture(t);
+  f.state.failures.set("pds2/com.atproto.server.createAccount", true);
+  await assert.rejects(
+    f.migration.moveForDrain(drainMove(f)),
+    /connection loss/,
+  );
+  await f.db.delete("migration:operations", `migrate:${f.row.did}`);
+  const before = await effects(f);
+  await assert.rejects(f.migration.moveForDrain(drainMove(f)), {
+    error: "OperationConflict",
+    message: "Saved migration changed",
+  });
+  assert.equal(await effects(f), before);
+});
+
+test("a drain move whose source and destination are the same host is refused with no effect", async (t) => {
+  const f = await fixture(t);
+  const before = await effects(f);
+  await assert.rejects(
+    f.migration.moveForDrain(
+      drainMove(f, { sourcePdsId: "pds1", targetPdsId: "pds1" }),
+    ),
+    { error: "InvalidPds", status: 400 },
+  );
+  assert.equal(await effects(f), before);
+  assert.deepEqual(f.state.calls, []);
+});
+
+test("a drain move for an account with another account operation pending is refused with no effect", async (t) => {
+  const f = await fixture(t);
+  await assert.rejects(
+    f.accounts.ownership.run(
+      f.row.did,
+      { kind: "status", request: { status: "deactivated" } },
+      async () => {
+        await f.accounts.ownership.checkpoint(
+          "status-pending",
+          { status: "deactivated" },
+          true,
+        );
+        throw new Error("interrupted status change");
+      },
+    ),
+    /interrupted status change/,
+  );
+  const before = await effects(f);
+  await assert.rejects(f.migration.moveForDrain(drainMove(f)), {
+    error: "OperationPending",
+    status: 409,
+  });
+  assert.equal(await effects(f), before);
+  assert.deepEqual(f.state.calls, []);
+  assert.deepEqual(await f.db.list("migration:history"), []);
 });

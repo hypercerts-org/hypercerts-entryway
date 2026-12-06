@@ -2084,14 +2084,15 @@ export async function createAccountMigration({
       return { saved, refused };
     });
     if (admission.failure) throw admission.failure;
-    if (admission.refused)
-      throw error(
-        "PdsLifecycleIneligible",
-        "The destination cannot accept a new migration",
-        409,
-      );
+    if (admission.refused) throw destinationRefused();
     return await resume(admission.saved);
   };
+  const destinationRefused = () =>
+    error(
+      "PdsLifecycleIneligible",
+      "The destination cannot accept a new migration",
+      409,
+    );
   const releaseUnadmitted = async (did) => {
     const saved = await read(did);
     if (
@@ -2113,20 +2114,42 @@ export async function createAccountMigration({
       );
     return row;
   };
-  /** What a drain move for this id must do: report a finished move, resume the
-   * saved one, or admit a new one for an account that is active on its source. */
-  const planDrainMove = async ({ did, sourcePdsId, transferId }) => {
+  /** What a drain move for this id must do. One id names one move for good: a
+   * replay answers that move's saved outcome and never admits a second move. */
+  const planDrainMove = async ({
+    did,
+    sourcePdsId,
+    targetPdsId,
+    transferId,
+  }) => {
     const prior = await db.get("migration:history", transferId);
-    if (prior && (prior.did !== did || prior.phase === "refused"))
-      throw error("OperationConflict", "The transfer id was already used", 409);
-    if (prior?.phase === "complete") return { complete: prior };
-    const current = await read(did);
     if (prior) {
+      if (
+        prior.did !== did ||
+        prior.sourcePdsId !== sourcePdsId ||
+        prior.targetPdsId !== targetPdsId
+      )
+        throw error(
+          "OperationConflict",
+          "The transfer id names a different move",
+          409,
+        );
+      if (prior.phase === "complete") return { complete: prior };
+      if (prior.phase === "refused") {
+        if (prior.placementRefused === true) throw destinationRefused();
+        throw error(
+          "OperationConflict",
+          "The transfer id was already used",
+          409,
+        );
+      }
+      const current = await read(did);
       if (current?.id !== transferId)
         throw error("OperationConflict", "Saved migration changed", 409);
       await managedAccount(did);
       return { resume: current };
     }
+    const current = await read(did);
     if (current && !["complete", "refused"].includes(current.phase))
       throw error(
         "OperationPending",
@@ -2142,13 +2165,11 @@ export async function createAccountMigration({
       );
     return { admit: row };
   };
-  const completedDrainResult = async (operation) => ({
+  const drainResult = (operation) => ({
     did: operation.did,
-    handle: operation.handle,
+    transferId: operation.id,
     pdsId: operation.targetPdsId,
-    pdsUrl: (await placement.resolve(operation.targetPdsId))?.url,
     status: "complete",
-    reauthenticationRequired: true,
   });
   return {
     pendingRecovery: (did) => ownership.pendingExternal(did),
@@ -2283,40 +2304,47 @@ export async function createAccountMigration({
           );
       if (sourcePdsId === targetPdsId)
         throw error("InvalidPds", "Choose another configured PDS");
-      const early = await planDrainMove({ did, sourcePdsId, transferId });
-      if (early.complete) return await completedDrainResult(early.complete);
+      const early = await planDrainMove({
+        did,
+        sourcePdsId,
+        targetPdsId,
+        transferId,
+      });
+      if (early.complete) return drainResult(early.complete);
       return serial(did, targetPdsId, async () => {
         try {
-          const plan = await planDrainMove({ did, sourcePdsId, transferId });
-          if (plan.complete) return await completedDrainResult(plan.complete);
-          const savedReservation = await placement.read(ownership.currentClaim);
-          const target = await chooseTarget(
+          const plan = await planDrainMove({
+            did,
+            sourcePdsId,
             targetPdsId,
-            savedReservation?.revision,
-          );
-          if (plan.resume) {
-            if (plan.resume.targetPdsId !== target.id)
-              throw error(
-                "OperationPending",
-                "Retry the original migration target",
-                409,
-              );
-            return await resume(plan.resume);
+            transferId,
+          });
+          if (plan.complete) return drainResult(plan.complete);
+          if (plan.resume) await resume(plan.resume);
+          else {
+            const savedReservation = await placement.read(
+              ownership.currentClaim,
+            );
+            const target = await chooseTarget(
+              targetPdsId,
+              savedReservation?.revision,
+            );
+            const sourceHost = await chooseSource({
+              sourcePdsId: plan.admit.pdsId,
+              sourcePdsRevision: plan.admit.pdsRevision,
+              sourcePdsUrl: plan.admit.pdsUrl,
+            });
+            await admit({
+              row: plan.admit,
+              target,
+              sourceHost,
+              authorize: async () => ({
+                id: transferId,
+                fields: { authorization: { kind: "host-drain", drainId } },
+              }),
+            });
           }
-          const sourceHost = await chooseSource({
-            sourcePdsId: plan.admit.pdsId,
-            sourcePdsRevision: plan.admit.pdsRevision,
-            sourcePdsUrl: plan.admit.pdsUrl,
-          });
-          return await admit({
-            row: plan.admit,
-            target,
-            sourceHost,
-            authorize: async () => ({
-              id: transferId,
-              fields: { authorization: { kind: "host-drain", drainId } },
-            }),
-          });
+          return drainResult(await db.get("migration:history", transferId));
         } catch (error_) {
           await releaseUnadmitted(did);
           throw error_;
