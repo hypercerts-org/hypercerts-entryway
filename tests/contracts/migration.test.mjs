@@ -4082,3 +4082,41 @@ test("replaying a completed drain move after the account moved on under another 
     "no account operation was admitted",
   );
 });
+
+test("the retirement report reads the journal a real drain move writes", async (t) => {
+  const { createAccountStorage } =
+    await import("../../dist/src/database/drizzle/account-storage.js");
+  const { readRetirementBlockers } =
+    await import("../../dist/src/database/drizzle/pds-retirement-blockers.js");
+  const f = await fixture(t);
+  // This fixture keeps its account in a key-value double. The report reads the
+  // `accounts` table that the product's storage writes, so the move reads and
+  // saves its account through that storage. Placement admission is not what
+  // is under test here.
+  const storage = createAccountStorage(f.db, async () => true);
+  await storage.insertAccount(f.row);
+  f.accounts.get = (did) => storage.getByDid(did);
+  f.accounts.save = (row) => storage.saveAccount(row);
+  assert.deepEqual(
+    await f.migration.moveForDrain(drainMove(f)),
+    completedDrainMove(f),
+  );
+  const source = await readRetirementBlockers(f.db, "pds1");
+  // The journal says the move left pds1 and completed.
+  assert.equal(source.retention.retainedSources, 1);
+  assert.deepEqual(source.samples.retainedSources, [f.row.did]);
+  assert.equal(source.operations.outboundMoves, 0);
+  assert.deepEqual(source.placements, {
+    active: 0,
+    deactivated: 0,
+    provisioning: 0,
+  });
+  const target = await readRetirementBlockers(f.db, "pds2");
+  assert.equal(target.retention.retainedSources, 0);
+  assert.deepEqual(target.placements, {
+    active: 1,
+    deactivated: 0,
+    provisioning: 0,
+  });
+  assert.deepEqual(target.samples.placements, [f.row.did]);
+});

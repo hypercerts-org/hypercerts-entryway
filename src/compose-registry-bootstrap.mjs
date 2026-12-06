@@ -17,6 +17,7 @@ import { createAuthorityPhase } from "./database/drizzle/authority-phase.js";
 import { snapshotPdsRegistryVerifier } from "./pds/registry-targets.mjs";
 import { createPdsEnrollment } from "./database/drizzle/pds-registry-enrollment.js";
 import { createPdsRegistry } from "./database/drizzle/pds-registry.js";
+import { readRetirementBlockers } from "./database/drizzle/pds-retirement-blockers.js";
 import { createPdsOutboundCheckStore } from "./database/drizzle/pds-registry-checks.js";
 import { pdsRegistryKeyStatus } from "./database/pds-registry-bootstrap.js";
 import { pdsPublicTrust } from "./features/pds-registry/trust.mjs";
@@ -118,6 +119,9 @@ export function createRegistryBootstrap({
       registryTargets,
     ),
   );
+  // Only the serving app passes this to `show`. Before activation, retirement
+  // follows the bootstrap rule, which this report does not describe.
+  const retirement = (hostId) => readRetirementBlockers(db, hostId);
   const sweep = createPdsHealthSweep(db, incidents);
   const sweepHealth = () => sweep.run();
   sweepHealth.stop = () => sweep.stop();
@@ -184,6 +188,7 @@ export function createRegistryBootstrap({
     placement,
     phase,
     pdsLifecycle,
+    retirement,
     registryTargets,
   };
 }
