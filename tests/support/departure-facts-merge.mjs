@@ -170,8 +170,9 @@ export function mergeReceipts({ receiptsDir, sealPath }) {
   return { rows, text };
 }
 
-// `node departure-facts-merge.mjs <receipts-directory>`: the receipts phase of the
-// runner. A refusal prints the merge error (counts only) and exits non-zero.
+// `node departure-facts-merge.mjs <receipts-directory> [<seal.json>]`: the receipts
+// phase of the runner; the spare passes the seal, which the banked build rows must
+// match. A refusal prints the merge error (counts only) and exits non-zero.
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href

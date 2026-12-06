@@ -56,14 +56,13 @@ trap 'stop_legs; conclude 130' INT
 trap 'stop_legs; conclude 143' TERM
 fail_phase() { printf 'departure-facts spare phase=%s status=failed\n' "$1"; conclude 1; }
 
-mkdir -p "$spare_report/receipts"
+# From here the spare is consumed, so every step that can fail ends through
+# fail_phase and therefore through conclude (teardown, or held per the switch).
+mkdir -p "$spare_report/receipts" || fail_phase stop
 phase stop
-# Evidence separation: what the main attempt wrote keeps its name; the spare's
-# own outputs are named apart.
-for name in observed gate; do
-  [[ ! -e "$bundle/$name.json" ]] || mv -- "$bundle/$name.json" "$bundle/$name.main.json"
-done
-cp -- "$ACCEPTANCE_REPORT_DIR/receipts/rows-build.json" "$spare_report/receipts/rows-build.json"
+# Evidence separation (decision §3.8): the spare writes only under
+# <report>/spare/; the main attempt's files keep their names and bytes.
+cp -- "$ACCEPTANCE_REPORT_DIR/receipts/rows-build.json" "$spare_report/receipts/rows-build.json" || fail_phase stop
 snapshot stop || fail_phase stop
 finished stop
 
@@ -87,7 +86,15 @@ fi
 finished restore
 
 phase gate
-node "$build_slot" observe "$bundle" || fail_phase gate
+# The observe slot writes <bundle>/observed.json. The main attempt's copy is set
+# aside for the call and put back, and the spare's copy goes to <report>/spare/.
+observed_stash="$owner/main-observed.stash"
+[[ ! -e "$bundle/observed.json" ]] || mv -- "$bundle/observed.json" "$observed_stash" || fail_phase gate
+observe_status=0
+node "$build_slot" observe "$bundle" || observe_status=$?
+[[ ! -e "$bundle/observed.json" ]] || mv -- "$bundle/observed.json" "$spare_report/observed.json" || fail_phase gate
+[[ ! -e "$observed_stash" ]] || mv -- "$observed_stash" "$bundle/observed.json" || fail_phase gate
+(( observe_status == 0 )) || fail_phase gate
 snapshot gate || fail_phase gate
 finished gate
 

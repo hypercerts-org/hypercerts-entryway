@@ -49,8 +49,8 @@ if [[ ${1:-} == departure-facts-release ]]; then
 fi
 # The harness-only spare (decision 2026-12-06-b0-spare-head-rule): everything
 # derives from the held run directory exactly as the release does. It never goes
-# through fresh-group. The owner guard runs inside the admission, after the head
-# rule, because spare.json does not exist yet.
+# through fresh-group. The spare script runs the owner guard in admission mode
+# (no head check) before the head rule, because spare.json does not exist yet.
 if [[ ${1:-} == departure-facts-spare ]]; then
   [[ -n ${2:-} && -z ${3:-} ]] || { echo 'usage: departure-facts-spare <owner-directory>' >&2; exit 2; }
   spare_owner=$2

@@ -67,6 +67,7 @@ try {
     // and the head rule still true); owner.json itself is never rewritten.
     // `admission` is passed only by the spare's own admission step, which
     // applies the head rule itself before spare.json exists.
+    // departure-facts-spare.sh is the sole caller of `admission`.
     (mode !== "admission" &&
       data.worktreeHead !== git("rev-parse", "HEAD") &&
       !spareHeadAdmitted(git, owner, data.worktreeHead))

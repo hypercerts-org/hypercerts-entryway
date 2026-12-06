@@ -1042,7 +1042,8 @@ slug, a changed image, and any change to a build-only file. A failed capture end
 round; it is never repaired by the spare, pending the owner's answer. When the repair
 touches `departure-facts-transport.mjs` or `departure-facts-departure.mjs`, the
 root-cause record must name that file and say why the spare's observation is
-unaffected.
+unaffected. A root-cause record that finds the bundle's content wrong ends the
+round: the remedy would be a rebuild, which the spare is not, so no spare is run.
 
 Development: the owner guard is `tests/support/departure-facts-owner-guard.mjs`
 (pattern of `incoming-owner-guard.mjs`; it re-checks the manifest, the allocation

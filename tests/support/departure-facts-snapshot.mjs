@@ -72,14 +72,21 @@ const context = env("DOCKER_CONTEXT");
 const token = env("DEPARTURE_FACTS_ALLOCATION_TOKEN");
 const bundle = join(dirname(env("DEPARTURE_FACTS_OWNER_MANIFEST")), "bundle");
 const archives = join(bundle, "archives");
+// The harness-only spare writes its own observation and gate under
+// <report>/spare/, so the main attempt's copies stay untouched (decision §3.8).
+const spareReport = existsSync(
+  join(dirname(env("DEPARTURE_FACTS_OWNER_MANIFEST")), "spare.json"),
+)
+  ? join(env("ACCEPTANCE_REPORT_DIR"), "spare")
+  : null;
 const files = {
   manifest: join(bundle, "manifest.json"),
   index: join(bundle, "index.json"),
   facts: join(bundle, "facts.json"),
-  observed: join(bundle, "observed.json"),
+  observed: join(spareReport ?? bundle, "observed.json"),
   sidecar: join(bundle, "sidecar.json"),
   summary: join(bundle, "build-summary.json"),
-  gate: join(bundle, "gate.json"),
+  gate: join(spareReport ?? bundle, "gate.json"),
 };
 const projectFilter = `label=com.docker.compose.project=${project}`;
 const helperFilter = `label=${HELPER_LABEL}=${token}`;
