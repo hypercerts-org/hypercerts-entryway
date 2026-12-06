@@ -28,6 +28,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { requireExecutable } from "./executable-path.mjs";
+import { spareHeadAdmitted } from "./departure-facts-spare-head.mjs";
 import {
   ACCOUNT_STAGES,
   BundleManifestError,
@@ -482,6 +483,79 @@ function capture() {
   );
 }
 
+// Read-only admission checks of the harness-only spare that need Docker or the
+// bundle's contents (decision 2026-12-06-b0-spare-head-rule §4). Nothing here
+// changes state; each refusal is one fixed code, run before spare.json exists.
+function admitSpare() {
+  const refuse = (reason) => fail(`SPARE_${reason}`);
+  const attempt = (reason, check) => {
+    try {
+      return check();
+    } catch (error) {
+      if (error instanceof FactsError && error.code.startsWith("SPARE_"))
+        throw error;
+      return refuse(reason);
+    }
+  };
+  // Bundle held: the project's containers, volumes and network are still there.
+  if (allIds().length === 0) refuse("NOT_HELD");
+  if (
+    lines(docker("volume", "ls", "--quiet", "--filter", projectFilter))
+      .length === 0
+  )
+    refuse("NOT_HELD");
+  if (
+    lines(docker("network", "ls", "--quiet", "--filter", projectFilter))
+      .length === 0
+  )
+    refuse("NOT_HELD");
+  const manifest = attempt("CAPTURE_INCOMPLETE", loadManifest);
+  const index = attempt("CAPTURE_INCOMPLETE", () =>
+    readJson(files.index, "INDEX"),
+  );
+  const digestOf = (name) =>
+    manifest.volumes.find((volume) => volume.name === name)?.digest;
+  // Same bundle: the labelled volume set equals the manifest's.
+  const volumes = attempt("NOT_SAME_BUNDLE", projectVolumes);
+  const expected = manifest.volumes
+    .map((volume) => volume.name)
+    .filter((name) => name !== HOST_STATE && name !== HOST_COMPOSE)
+    .sort();
+  if (
+    JSON.stringify(volumes.map((volume) => volume.short).sort()) !==
+    JSON.stringify(expected)
+  )
+    refuse("NOT_SAME_BUNDLE");
+  // Project moved: network and subnet, host state and the generated compose file.
+  const networks = attempt("PROJECT_MOVED", projectNetworks);
+  if (JSON.stringify(networks) !== JSON.stringify(index.networks))
+    refuse("PROJECT_MOVED");
+  attempt("PROJECT_MOVED", () => {
+    if (
+      !existsSync(statePath) ||
+      treeDigest(statePath) !== digestOf(HOST_STATE) ||
+      !existsSync(composePath) ||
+      fileDigest(composePath) !== digestOf(HOST_COMPOSE)
+    )
+      refuse("PROJECT_MOVED");
+  });
+  // Image identity: every non-local image, and the browser image (GLM C2),
+  // equals the manifest. A local image may be rebuilt (F-2, §3.6).
+  const current = attempt("IMAGE_IDENTITY", collectImages);
+  const referenceId = attempt("IMAGE_IDENTITY", recordedPdsImageId);
+  for (const recorded of manifest.images) {
+    const now = current.get(recorded.name);
+    const mustMatch =
+      recorded.class !== "local" || recorded.name === "browser-image";
+    if (!mustMatch) continue;
+    if (!now || now.class !== recorded.class || now.id !== recorded.id)
+      refuse("IMAGE_IDENTITY");
+    if (recorded.class === "reference-pds" && now.id !== referenceId)
+      refuse("IMAGE_IDENTITY");
+  }
+  console.log("departure-facts spare-admission docker=checked");
+}
+
 function restore() {
   const manifest = loadManifest();
   const index = readJson(files.index, "INDEX");
@@ -540,11 +614,22 @@ function gate() {
     console.log(`restore-gate ${text}`);
     if (!ok) failures.push(text);
   };
-  report.head =
-    git("rev-parse", "HEAD").trim() === manifest.worktreeHead
-      ? "same"
-      : "different";
-  say(`head=${report.head}`, report.head === "same");
+  // `spare` only for the harness-only spare: a valid spare.json and the head
+  // rule still true (decision 2026-12-06-b0-spare-head-rule §3.5).
+  const ownerDirectory = dirname(env("DEPARTURE_FACTS_OWNER_MANIFEST"));
+  const allocationHead = readJson(
+    env("DEPARTURE_FACTS_OWNER_MANIFEST"),
+    "GATE",
+  ).worktreeHead;
+  const currentHead = git("rev-parse", "HEAD").trim();
+  if (currentHead === manifest.worktreeHead) report.head = "same";
+  else if (
+    manifest.worktreeHead === allocationHead &&
+    spareHeadAdmitted(git, ownerDirectory, allocationHead)
+  )
+    report.head = "spare";
+  else report.head = "different";
+  say(`head=${report.head}`, report.head !== "different");
   report.tree = git("status", "--porcelain").trim() === "" ? "clean" : "dirty";
   say(`tree=${report.tree}`, report.tree === "clean");
   const current = collectImages();
@@ -651,6 +736,9 @@ try {
       break;
     case "restore":
       restore();
+      break;
+    case "admit-spare":
+      admitSpare();
       break;
     case "gate":
       gate();

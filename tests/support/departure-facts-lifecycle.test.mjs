@@ -52,10 +52,21 @@ function stubs(bin) {
 fi
 if [[ "$*" == *'checkout --quiet --detach'* ]]; then exit 0; fi
 if [[ "$*" == "-C $MOCK_ROOT rev-parse HEAD" ]]; then
+  if [[ -f "$MOCK_DIR/spare-head" ]]; then cat "$MOCK_DIR/spare-head"; exit 0; fi
   if [[ "$MODE" == head-drift && -f "$MOCK_DIR/restored" ]]; then printf '%s\\n' ${"b".repeat(40)}; else printf '%s\\n' ${HEAD}; fi
   exit 0
 fi
+if [[ "$*" == "-C $MOCK_ROOT merge-base --is-ancestor "* ]]; then
+  [[ "$MODE" != not-descendant ]]; exit
+fi
+if [[ "$*" == "-C $MOCK_ROOT show "*"tests/support/spare-may-differ.json" ]]; then
+  cat "$MOCK_ROOT/tests/support/spare-may-differ.json"; exit 0
+fi
+if [[ "$*" == "-C $MOCK_ROOT diff --name-only"* ]]; then
+  [[ ! -f "$MOCK_DIR/spare-diff" ]] || cat "$MOCK_DIR/spare-diff"; exit 0
+fi
 if [[ "$*" == "-C $MOCK_ROOT status --porcelain"* ]]; then
+  if [[ -f "$MOCK_DIR/spare-dirty" ]]; then echo ' M tests/local.sh'; fi
   if [[ "$MODE" == dirty-tree && -f "$MOCK_DIR/restored" ]]; then echo ' M tests/local.sh'; fi
   exit 0
 fi
@@ -120,7 +131,12 @@ case "$*" in
  *'context inspect'*) echo unix:///run/user/1000/docker.sock; exit 0;;
  *'info --format'*) echo '["name=rootless"]'; exit 0;;
  *'container ls --all'*) [[ "$MODE" != collision ]] || echo stopped-container; exit 0;;
- *' stop '*) [[ "$MODE" == running-at-capture ]] || rm -f "$MOCK_DIR/running"; exit 0;;
+ *' stop '*)
+   case "$MODE" in
+     spare-head-moves) printf '%s\\n' ${"d".repeat(40)} > "$MOCK_DIR/spare-head";;
+     spare-dirty-after) touch "$MOCK_DIR/spare-dirty";;
+   esac
+   [[ "$MODE" == running-at-capture ]] || rm -f "$MOCK_DIR/running"; exit 0;;
  *'ps --all --quiet --filter label=${TOKEN_LABEL}='*)
    [[ -f "$MOCK_DIR/helper-left" ]] && echo helper-left-container; exit 0;;
  *' rm --force helper-left-container'*) rm -f "$MOCK_DIR/helper-left"; exit 0;;
@@ -177,7 +193,7 @@ ${serviceCase}
  *'image inspect'*'{{json .Id}}'*)
    case "\${@: -1}" in
      ${pdsRelease.image}) echo '"sha256:${hex64("1")}"';;
-     *-browser:local) echo '"sha256:${hex64("6")}"';;
+     *-browser:local) if [[ "$MODE" == browser-drift && "$restored" == 1 ]]; then echo '"sha256:${hex64("7")}"'; else echo '"sha256:${hex64("6")}"'; fi;;
      *) exit 1;;
    esac; exit 0;;
  *'image ls'*) [[ ! -f "$MOCK_DIR/started" || -f "$MOCK_DIR/removed" ]] || echo image-id; exit 0;;
@@ -1088,5 +1104,364 @@ test("a leftover Compose resource of the derived project refuses the run without
       assert.equal(existsSync(owner), false);
   } finally {
     finish(ctx);
+  }
+});
+
+// --- the harness-only spare (decision 2026-12-06-b0-spare-head-rule, B1-B5) ---
+
+const ROOT_CAUSE = "b0-spare-rca";
+const SPARE_HEAD = "e".repeat(40);
+const STATE_CHANGING =
+  /^--context \S+ (stop|rm|run|up|down|create|cp|restart|start|kill|exec|build|compose|container (rm|stop)|volume (rm|create|prune)|network (rm|create)|image (rm|build))\b/m;
+
+// A held bundle: the main attempt failed a leg with the hold switch set.
+function heldBundle(mode = "success") {
+  const held = run(mode, {
+    env: {
+      DEPARTURE_FACTS_STUB_LEG_FAIL: "A",
+      DEPARTURE_FACTS_HOLD_BUNDLE: "1",
+    },
+  });
+  const [owner] = held.state.owners;
+  assert.ok(existsSync(join(owner, "seal.json")), held.state.out);
+  return { held, owner };
+}
+
+function spare(
+  held,
+  owner,
+  { mode = "success", head = HEAD, rootCause = ROOT_CAUSE, env = {} } = {},
+) {
+  const before = readFileSync(held.harness.log, "utf8").length;
+  const result = spawnSync(
+    "bash",
+    [join(root, "tests/local.sh"), "departure-facts-spare", owner],
+    {
+      encoding: "utf8",
+      timeout: 120000,
+      env: {
+        ...held.harness.env,
+        MODE: mode,
+        DEPARTURE_FACTS_STUB_LEG_FAIL: "",
+        DEPARTURE_FACTS_SPARE_HEAD: head,
+        ...(rootCause === null
+          ? {}
+          : { DEPARTURE_FACTS_SPARE_ROOT_CAUSE: rootCause }),
+        ...env,
+      },
+    },
+  );
+  const calls = readFileSync(held.harness.log, "utf8").slice(before);
+  return { result, calls, out: `${result.stdout}${result.stderr}` };
+}
+
+const refusedCleanly = (attempt, owner, code) => {
+  assert.notEqual(attempt.result.status, 0, attempt.out);
+  assert.match(attempt.out, new RegExp(`code=DEPARTURE_FACTS_${code}\\b`));
+  assert.equal(existsSync(join(owner, "spare.json")), false);
+  assert.doesNotMatch(attempt.calls, STATE_CHANGING);
+  assert.doesNotMatch(attempt.calls, /^deno /m);
+};
+
+test("B2 every inadmissible spare is refused with its fixed code, before spare.json and with no state-changing Docker call", () => {
+  const { held, owner } = heldBundle();
+  const bundle = join(owner, "bundle");
+  const touch = (name, content = "") =>
+    writeFileSync(join(held.harness.dir, name), content);
+  const untouch = (name) =>
+    rmSync(join(held.harness.dir, name), { force: true });
+  const tamper = (path) => {
+    const original = readFileSync(path);
+    writeFileSync(path, Buffer.concat([original, Buffer.from("x")]));
+    return () => writeFileSync(path, original);
+  };
+  const cases = [
+    [
+      "SPARE_NOT_HELD",
+      {},
+      () => {
+        touch("down");
+        return () => untouch("down");
+      },
+    ],
+    [
+      "SPARE_CAPTURE_INCOMPLETE",
+      {},
+      () => {
+        const seal = readFileSync(join(owner, "seal.json"));
+        rmSync(join(owner, "seal.json"));
+        return () =>
+          writeFileSync(join(owner, "seal.json"), seal, { mode: 0o600 });
+      },
+    ],
+    ["SPARE_NOT_SAME_BUNDLE", {}, () => tamper(join(bundle, "sidecar.json"))],
+    [
+      "SPARE_NOT_SAME_BUNDLE",
+      {},
+      () => tamper(join(bundle, "archives/volume-cluster1-data.tar")),
+    ],
+    [
+      "SPARE_NOT_SAME_BUNDLE",
+      {},
+      () => {
+        touch("extra");
+        return () => untouch("extra");
+      },
+    ],
+    ["SPARE_PROJECT_MOVED", { mode: "subnet-changed" }, () => () => {}],
+    [
+      "SPARE_PROJECT_MOVED",
+      {},
+      () => tamper(join(owner, "atmosphereinabox/state/pds3.secrets.json")),
+    ],
+    ["SPARE_HEAD_RULE", { head: "b".repeat(40) }, () => () => {}],
+    ["SPARE_HEAD_RULE", { mode: "not-descendant" }, () => () => {}],
+    [
+      "SPARE_HEAD_RULE",
+      {},
+      () => {
+        touch("spare-dirty");
+        return () => untouch("spare-dirty");
+      },
+    ],
+    [
+      "SPARE_HEAD_RULE",
+      {},
+      () => {
+        touch("spare-diff", "src/server.ts\0");
+        return () => untouch("spare-diff");
+      },
+    ],
+    [
+      "SPARE_REBUILD_NEEDED",
+      {},
+      () => {
+        touch("spare-diff", "tests/support/departure-facts-build-run.mjs\0");
+        return () => untouch("spare-diff");
+      },
+    ],
+    ["SPARE_ROOT_CAUSE", { rootCause: null }, () => () => {}],
+    ["SPARE_ROOT_CAUSE", { rootCause: "Not A Slug" }, () => () => {}],
+    ["SPARE_IMAGE_IDENTITY", { mode: "pds-drift" }, () => () => {}],
+    ["SPARE_IMAGE_IDENTITY", { mode: "plc-drift" }, () => () => {}],
+    ["SPARE_IMAGE_IDENTITY", { mode: "db-drift" }, () => () => {}],
+    ["SPARE_IMAGE_IDENTITY", { mode: "browser-drift" }, () => () => {}],
+  ];
+  try {
+    for (const [code, options, arrange] of cases) {
+      const undo = arrange();
+      try {
+        const attempt = spare(held, owner, options);
+        refusedCleanly(attempt, owner, code);
+      } finally {
+        undo();
+      }
+    }
+    // A refusal does not consume the spare: nothing was written and the same
+    // held run is still admissible. A listed-path diff is admitted.
+    touch("spare-diff", "tests/support/departure-facts-legs.mjs\0");
+    writeFileSync(join(held.harness.dir, "spare-head"), `${SPARE_HEAD}\n`);
+    const admitted = spare(held, owner, {
+      head: SPARE_HEAD,
+      env: { DEPARTURE_FACTS_STUB_LEG_FAIL: "A" },
+    });
+    assert.ok(existsSync(join(owner, "spare.json")), admitted.out);
+    // B3: spare.json is private, exclusive, and written before the first
+    // state-changing call; a second invocation is refused as already used.
+    const record = JSON.parse(readFileSync(join(owner, "spare.json"), "utf8"));
+    assert.equal(statSync(join(owner, "spare.json")).mode & 0o777, 0o600);
+    assert.deepEqual(Object.keys(record).sort(), [
+      "admittedAt",
+      "allocationHead",
+      "changed",
+      "rootCause",
+      "sealDigest",
+      "spareHead",
+    ]);
+    assert.equal(record.allocationHead, HEAD);
+    assert.equal(record.spareHead, SPARE_HEAD);
+    assert.equal(record.rootCause, ROOT_CAUSE);
+    assert.deepEqual(record.changed, [
+      "tests/support/departure-facts-legs.mjs",
+    ]);
+    assert.equal(
+      record.sealDigest,
+      `sha256:${createHash("sha256")
+        .update(readFileSync(join(owner, "seal.json")))
+        .digest("hex")}`,
+    );
+    order(
+      admitted.out,
+      "departure-facts spare=consumed",
+      "departure-facts spare phase=stop status=started",
+    );
+    const firstStop = admitted.calls.search(/^--context \S+ stop /m);
+    assert.ok(firstStop > 0);
+    assert.doesNotMatch(admitted.calls.slice(0, firstStop), STATE_CHANGING);
+    // A leg failed (the main attempt's knob), so the run is held, not torn down.
+    assert.notEqual(admitted.result.status, 0);
+    assert.ok(existsSync(join(owner, "bundle/manifest.json")));
+    const again = spare(held, owner, { head: SPARE_HEAD });
+    assert.notEqual(again.result.status, 0);
+    assert.match(again.out, /code=DEPARTURE_FACTS_SPARE_ALREADY_USED\b/);
+    assert.doesNotMatch(again.calls, STATE_CHANGING);
+    assert.doesNotMatch(again.calls, /^deno /m);
+    assert.equal(held.state.leaked, false);
+    assert.equal(
+      readFileSync(join(owner, "spare.json"), "utf8"),
+      JSON.stringify(record, null, 2),
+    );
+    // B8 in part: the release works at the admitted spare head.
+    const released = release(held, owner);
+    assert.equal(released.status, 0, released.stderr + released.stdout);
+  } finally {
+    finish(held);
+  }
+});
+
+test("B1 B4 B5 the spare at an admitted head runs stop, restore, up, gate, legs, receipts and teardown in order and records head=spare", () => {
+  const { held, owner } = heldBundle();
+  try {
+    writeFileSync(join(held.harness.dir, "spare-head"), `${SPARE_HEAD}\n`);
+    writeFileSync(
+      join(held.harness.dir, "spare-diff"),
+      "tests/support/departure-facts-legs.mjs\0",
+    );
+    const ran = spare(held, owner, { head: SPARE_HEAD, mode: "local-rebuilt" });
+    assert.equal(ran.result.status, 0, ran.out);
+    order(
+      ran.out,
+      "departure-facts spare=consumed",
+      "departure-facts spare phase=stop status=started",
+      "departure-facts spare phase=restore status=started",
+      "restore-gate head=spare",
+      "restore-gate result=passed",
+      "departure-facts spare phase=legs status=started",
+      "departure-facts leg=A exit=0",
+      "departure-facts spare phase=receipts status=started",
+      "departure-facts spare phase=teardown status=started",
+      "bundle=absent",
+    );
+    assert.match(
+      ran.out,
+      /restore-gate image name=entryway class=local result=rebuilt/,
+    );
+    for (const leg of ["A", "B", "X"])
+      assert.match(ran.out, new RegExp(`departure-facts leg=${leg} exit=0`));
+    order(
+      ran.calls,
+      " stop ",
+      " run --rm --pull never ",
+      "sandbox up --build",
+      "compose",
+      " down ",
+    );
+    const beforeDown = ran.calls.slice(0, ran.calls.search(/compose .* down /));
+    assert.doesNotMatch(
+      beforeDown,
+      /^--context \S+ (rm|container rm|network rm|volume rm) |tar -cpf|sandbox create|deno task install/m,
+    );
+    assert.equal((ran.calls.match(/sandbox up --build/g) ?? []).length, 1);
+    // The spare's identity file: head=spare with a clean tree, rebuilt image recorded.
+    const identity = readFileSync(
+      join(held.state.reports[0], "spare/departure-facts-restore-gate.txt"),
+      "utf8",
+    );
+    assert.match(identity, /restore-gate head=spare tree=clean /);
+    assert.match(
+      identity,
+      /restore-gate image name=entryway class=local result=rebuilt/,
+    );
+    assert.equal(existsSync(owner), false);
+    // The main attempt's own receipts are untouched; the spare wrote apart.
+    assert.ok(
+      existsSync(join(held.state.reports[0], "spare/receipts/rows-build.json")),
+    );
+    assert.equal(held.state.leaked, false);
+  } finally {
+    finish(held);
+  }
+});
+
+test("B5 a spare at the allocation head itself passes with head=same", () => {
+  const { held, owner } = heldBundle();
+  try {
+    const ran = spare(held, owner);
+    assert.equal(ran.result.status, 0, ran.out);
+    assert.match(ran.out, /restore-gate head=same\b/);
+    assert.doesNotMatch(ran.out, /head=spare/);
+  } finally {
+    finish(held);
+  }
+});
+
+test("B5 a head that moves or a tree that turns dirty after spare.json fails the run and never records head=spare", () => {
+  for (const mode of ["spare-head-moves", "spare-dirty-after"]) {
+    const { held, owner } = heldBundle();
+    try {
+      writeFileSync(join(held.harness.dir, "spare-head"), `${SPARE_HEAD}\n`);
+      const ran = spare(held, owner, {
+        head: SPARE_HEAD,
+        mode,
+        env: { DEPARTURE_FACTS_HOLD_BUNDLE: "0" },
+      });
+      assert.notEqual(ran.result.status, 0, mode);
+      assert.doesNotMatch(
+        ran.out,
+        /restore-gate result=passed|head=spare/,
+        mode,
+      );
+    } finally {
+      finish(held);
+    }
+  }
+});
+
+test("B4 changed registry targets after the spare's restore still fail the run", () => {
+  for (const mode of ["targets-updated", "targets-changed-code"]) {
+    const { held, owner } = heldBundle();
+    try {
+      const ran = spare(held, owner, {
+        mode,
+        env: { DEPARTURE_FACTS_HOLD_BUNDLE: "0" },
+      });
+      assert.notEqual(ran.result.status, 0, mode);
+      assert.doesNotMatch(ran.out, /restore-gate result=passed/, mode);
+      assert.doesNotMatch(ran.out, /spare phase=legs status=started/, mode);
+    } finally {
+      finish(held);
+    }
+  }
+});
+
+test("B1 the spare entry derives everything from the run directory and refuses an unusable argument", () => {
+  const harness = newHarness("success");
+  try {
+    for (const args of [
+      [],
+      ["/tmp/not-a-run"],
+      [join(root, "tests/.runtime/departure-facts-aaaaaaaaaaaaaaaaaaaaaaaa")],
+    ]) {
+      const result = spawnSync(
+        "bash",
+        [join(root, "tests/local.sh"), "departure-facts-spare", ...args],
+        {
+          encoding: "utf8",
+          timeout: 60000,
+          env: {
+            ...harness.env,
+            DEPARTURE_FACTS_SPARE_HEAD: HEAD,
+            DEPARTURE_FACTS_SPARE_ROOT_CAUSE: ROOT_CAUSE,
+          },
+        },
+      );
+      assert.notEqual(result.status, 0);
+      assert.doesNotMatch(
+        existsSync(harness.log) ? readFileSync(harness.log, "utf8") : "",
+        STATE_CHANGING,
+      );
+    }
+  } finally {
+    rmSync(harness.dir, { recursive: true, force: true });
   }
 });

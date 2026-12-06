@@ -11,7 +11,7 @@ import { requireExecutable } from "./executable-path.mjs";
 import { spareHeadAdmitted } from "./departure-facts-spare-head.mjs";
 
 try {
-  const [root, marker, project, checkout, context, state = ""] =
+  const [root, marker, project, checkout, context, state = "", mode = ""] =
     process.argv.slice(2);
   const token = process.env.DEPARTURE_FACTS_ALLOCATION_TOKEN ?? "";
   const gitBinary = requireExecutable(process.env.ENTRYWAY_GIT_BIN);
@@ -65,7 +65,10 @@ try {
     data.bundle !== join(owner, "bundle") ||
     // The allocation head, or the one admitted spare head (spare.json valid
     // and the head rule still true); owner.json itself is never rewritten.
-    (data.worktreeHead !== git("rev-parse", "HEAD") &&
+    // `admission` is passed only by the spare's own admission step, which
+    // applies the head rule itself before spare.json exists.
+    (mode !== "admission" &&
+      data.worktreeHead !== git("rev-parse", "HEAD") &&
       !spareHeadAdmitted(git, owner, data.worktreeHead))
   )
     throw new Error("Guard check failed");

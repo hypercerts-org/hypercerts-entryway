@@ -14,7 +14,7 @@ if [[ ${1:-} == incoming-before-signed-submit || ${1:-} == incoming-after-signed
 fi
 # The departure-facts group allocates its own project, checkout and report
 # directory; nothing inherited may select them. The stock profile only.
-if [[ ${1:-} == departure-facts || ${1:-} == departure-facts-release || ( ${1:-} == fresh-group && ${2:-} == _departure-facts-run ) ]]; then
+if [[ ${1:-} == departure-facts || ${1:-} == departure-facts-release || ${1:-} == departure-facts-spare || ( ${1:-} == fresh-group && ${2:-} == _departure-facts-run ) ]]; then
   unset SANDBOX_CHECKOUT SANDBOX_PROJECT ACCEPTANCE_REPORT_DIR KEEP_FAILED_SANDBOX DEPARTURE_FACTS_OWNER_MANIFEST DEPARTURE_FACTS_ALLOCATION_TOKEN ENTRYWAY_LATE_CUTOVER ENTRYWAY_TRANSFER_HISTORY ENTRYWAY_INCOMING_RESTART DATABASE_URL ENTRYWAY_PROFILE_NODE_COUNT
 fi
 # Internal execution is permitted only through the private controller manifest.
@@ -46,6 +46,23 @@ if [[ ${1:-} == departure-facts-release ]]; then
   ENTRYWAY_GIT_BIN=$(command -v git || true)
   export ENTRYWAY_GIT_BIN
   node "$root/tests/support/departure-facts-owner-guard.mjs" "$root" "$DEPARTURE_FACTS_OWNER_MANIFEST" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT" "${ENTRYWAY_DOCKER_CONTEXT:-rootless}" || exit 75
+fi
+# The harness-only spare (decision 2026-12-06-b0-spare-head-rule): everything
+# derives from the held run directory exactly as the release does. It never goes
+# through fresh-group. The owner guard runs inside the admission, after the head
+# rule, because spare.json does not exist yet.
+if [[ ${1:-} == departure-facts-spare ]]; then
+  [[ -n ${2:-} && -z ${3:-} ]] || { echo 'usage: departure-facts-spare <owner-directory>' >&2; exit 2; }
+  spare_owner=$2
+  [[ "$spare_owner" == "$root"/tests/.runtime/departure-facts-* && -f "$spare_owner/owner.json" && -d "$spare_owner/atmosphereinabox" ]] || { echo 'code=DEPARTURE_FACTS_SPARE_NOT_HELD' >&2; exit 1; }
+  export SANDBOX_CHECKOUT="$spare_owner/atmosphereinabox"
+  export SANDBOX_PROJECT="hypercerts-entryway-$(basename "$spare_owner" | sha256sum | cut -c1-32)"
+  export ACCEPTANCE_REPORT_DIR="$root/tests/artifacts/$SANDBOX_PROJECT"
+  export DEPARTURE_FACTS_OWNER_MANIFEST="$spare_owner/owner.json"
+  DEPARTURE_FACTS_ALLOCATION_TOKEN=$(node -e 'try{process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).token))}catch{}' "$DEPARTURE_FACTS_OWNER_MANIFEST")
+  export DEPARTURE_FACTS_ALLOCATION_TOKEN
+  ENTRYWAY_GIT_BIN=$(command -v git || true)
+  export ENTRYWAY_GIT_BIN
 fi
 sandbox=${SANDBOX_CHECKOUT:-"$root/tests/.runtime/atmosphereinabox"}
 project=${SANDBOX_PROJECT:-hypercerts-entryway}
@@ -85,7 +102,7 @@ export SANDBOX_CHECKOUT="$sandbox"
 mkdir -p "$artifacts"
 # Phase identity comes from the controller, never from a command or request body.
 case "$command" in
-  fresh|departure-facts|_departure-facts-run|departure-facts-release|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|managed-create-barrier|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change) ;;
+  fresh|departure-facts|_departure-facts-run|departure-facts-release|departure-facts-spare|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|managed-create-barrier|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change) ;;
   *) echo 'code=UNKNOWN_PHASE'; exit 2 ;;
 esac
 printf 'phase=%s status=started\n' "$command"
@@ -331,6 +348,10 @@ case "$command" in
     # exec: a signal sent to this step's process group reaches the runner itself,
     # which stops its legs before this step ends.
     exec bash "$root/tests/support/run-departure-facts.sh"
+    ;;
+  departure-facts-spare)
+    # One re-restore of the held bundle; the logic is in the script.
+    exec bash "$root/tests/support/departure-facts-spare.sh"
     ;;
   departure-facts-release)
     # Closes a root-cause pass: scoped teardown, then the bundle is destroyed
