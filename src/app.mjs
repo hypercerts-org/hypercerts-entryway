@@ -173,17 +173,20 @@ export async function createApp({
   }
   // The operator's view of a host's drain: its latest run, and for an active
   // run whether moves can start right now. The gate is asked when the status
-  // is read; nothing about it is stored.
-  async function drainStatus(hostId) {
-    const run = await drains.read(hostId);
-    if (run?.state !== "active") return { drain: run, gate: null };
-    return {
-      drain: run,
-      gate: {
-        sourceReadable: await sourceReadable(hostId),
-        destinationEligible: await destinationEligible(run.targetHostId),
-      },
-    };
+  // is read; nothing about it is stored. The run and the gate are read in one
+  // transaction, so the authority lock is taken once.
+  function drainStatus(hostId) {
+    return db.transact(async () => {
+      const run = await drains.read(hostId);
+      if (run?.state !== "active") return { drain: run, gate: null };
+      return {
+        drain: run,
+        gate: {
+          sourceReadable: await sourceReadable(hostId),
+          destinationEligible: await destinationEligible(run.targetHostId),
+        },
+      };
+    });
   }
   const drainHosts = createHostDrainer({
     hosts: () => registryRuntime.registry.listHosts(),
