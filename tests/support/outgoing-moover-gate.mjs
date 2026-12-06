@@ -10,6 +10,9 @@ export const departureRunnerLifetimeSeconds = 3600;
 // Keep time for dispatch startup and the bounded passive reads on failure.
 const departureRunnerMarginMs = 120_000;
 
+// Exact code-unit order, as the default sort, without an implicit comparator.
+export const byCodeUnit = (a, b) => Number(a > b) - Number(a < b);
+
 export const forkRevision = "6272819b01f64516d4eded9dbe6cfeda69bb1171";
 // The upstream main commit the two fork commits sit on (keep-current check).
 export const forkUpstreamBase = "3a99cb8b6f7b5ab2bc149b1307392d4077401b09";
@@ -244,8 +247,8 @@ export function fingerprintRuntime(
   assert.equal(network.Driver, "bridge");
   assert.match(network.Id, hex);
   assert.deepEqual(
-    Object.keys(network.Containers).sort(),
-    rows.map(({ Id }) => Id).sort(),
+    Object.keys(network.Containers).sort(byCodeUnit),
+    rows.map(({ Id }) => Id).sort(byCodeUnit),
   );
   const roles = new Set();
   const containers = rows

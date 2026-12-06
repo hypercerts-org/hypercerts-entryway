@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   assertDepartureProject,
+  byCodeUnit,
   departureTestTimeoutMs,
   forkRevision,
   routes as expectedRoutes,
@@ -504,7 +505,7 @@ export const preflightEnvelopeKeys = [
   "forkRevision",
   "schemaVersion",
   "sandboxRevision",
-].sort();
+].sort(byCodeUnit);
 
 export function preflightEnvelope({
   access,
@@ -522,7 +523,7 @@ export function preflightEnvelope({
     sandboxRevision,
   };
   assert.deepEqual(
-    Object.keys(envelope).sort(),
+    Object.keys(envelope).sort(byCodeUnit),
     preflightEnvelopeKeys,
     "preflight envelope key set is fixed",
   );
@@ -544,7 +545,7 @@ export function consumeRunnerPreflight(env = process.env) {
   assert.ok(encoded && encoded.length < 4096);
   const plan = JSON.parse(Buffer.from(encoded, "base64url").toString());
   assert.deepEqual(
-    Object.keys(plan).sort(),
+    Object.keys(plan).sort(byCodeUnit),
     preflightEnvelopeKeys,
     "preflight envelope key set is fixed",
   );

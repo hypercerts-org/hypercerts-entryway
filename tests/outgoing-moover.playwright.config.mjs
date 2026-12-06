@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "@playwright/test";
 import { departureTestTimeoutMs } from "./support/outgoing-moover-gate.mjs";
 
@@ -11,7 +12,10 @@ export default defineConfig({
   retries: 0,
   repeatEach: 1,
   timeout: departureTestTimeoutMs,
-  outputDir: "/dev/shm/outgoing-moover-output",
+  // Repository-owned scratch (ignored `.runtime/`), not a shared directory.
+  outputDir: fileURLToPath(
+    new URL("./.runtime/outgoing-moover-output", import.meta.url),
+  ),
   use: {
     ignoreHTTPSErrors: false,
     screenshot: "off",

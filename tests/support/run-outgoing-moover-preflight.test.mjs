@@ -1336,8 +1336,9 @@ test("the control spec's wrong origin is the gate's, and no production origin is
   const origins = [
     ...controlSpecSource.matchAll(/"(https:\/\/[a-z.-]+)"/g),
   ].map((match) => match[1]);
-  assert.ok(origins.includes("https://cloudflare-dns.com"));
-  assert.ok(origins.includes("https://plc.directory"));
+  const hosts = origins.map((origin) => new URL(origin).host);
+  assert.ok(hosts.includes("cloudflare-dns.com"));
+  assert.ok(hosts.includes("plc.directory"));
   for (const origin of origins)
     assert.ok(!Object.values(expectedRoutes).includes(origin), origin);
 });

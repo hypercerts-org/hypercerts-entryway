@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -34,6 +43,8 @@ const run = (command, args, options = {}) =>
   });
 const text = (command, args, options) =>
   run(command, args, options).toString().trim();
+// Fixed, root-owned executable: no PATH lookup.
+const dockerBinary = "/usr/bin/docker";
 const docker = (...args) => text("docker", ["--context", "rootless", ...args]);
 const hostGuard = (sandbox) =>
   join(dirname(sandbox), `${basename(sandbox)}.departure-spent`);
@@ -75,16 +86,30 @@ export function consumeRunnerDeparture() {
         row[0] === "0".repeat(32) && row[1] === "00" && row.at(-1) !== "lo",
     ),
   );
-  spendDepartureGuard("/dev/shm/tech690-departure-spent", plan.access.project);
+  // Repository-owned, owner-only scratch inside the browser container.
+  const scratch = join(root, "tests/.runtime");
+  mkdirSync(scratch, { recursive: true, mode: 0o700 });
+  spendDepartureGuard(
+    join(scratch, "tech690-departure-spent"),
+    plan.access.project,
+  );
   return plan;
 }
 
 function privateReview(path) {
-  const stat = lstatSync(path);
-  assert.ok(
-    stat.isFile() && stat.uid === process.getuid() && (stat.mode & 0o077) === 0,
-  );
-  return JSON.parse(readFileSync(path, "utf8"));
+  // Validate and read the same opened file; never follow a final symlink.
+  const descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = fstatSync(descriptor);
+    assert.ok(
+      stat.isFile() &&
+        stat.uid === process.getuid() &&
+        (stat.mode & 0o077) === 0,
+    );
+    return JSON.parse(readFileSync(descriptor, "utf8"));
+  } finally {
+    closeSync(descriptor);
+  }
 }
 
 function inspect(sandbox, project, variant = "main") {
@@ -342,7 +367,7 @@ function launch() {
   spendHostDepartureGuard(hostGuard(sandbox), project, started);
   // No arbitrary Playwright flags, no output of raw Docker/browser errors.
   const result = spawnSync(
-    "docker",
+    dockerBinary,
     [
       "--context",
       "rootless",

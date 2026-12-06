@@ -64,6 +64,8 @@ const run = (command, args, options = {}) =>
   });
 const text = (command, args, options) =>
   run(command, args, options).toString().trim();
+// Fixed, root-owned executable: no PATH lookup.
+const dockerBinary = "/usr/bin/docker";
 const docker = (...args) => text("docker", ["--context", "rootless", ...args]);
 
 // Paths the departure inspector already byte-binds in the browser image: the
@@ -141,7 +143,7 @@ function defaultContainerFileDigest(browserId, path) {
 // second envelope, bounded output and a bounded wall clock.
 function defaultDispatch(envelope, browserId, config) {
   return spawnSync(
-    "docker",
+    dockerBinary,
     [
       "--context",
       "rootless",
