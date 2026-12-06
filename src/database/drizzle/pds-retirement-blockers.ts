@@ -23,7 +23,9 @@ function sample(dids: Iterable<unknown>): string[] {
   const shown = [];
   for (const did of dids)
     if (typeof did === "string" && isValidDid(did)) shown.push(did);
-  return [...new Set(shown)].sort().slice(0, maxSample);
+  return [...new Set(shown)]
+    .sort((a, b) => Number(a > b) - Number(a < b))
+    .slice(0, maxSample);
 }
 
 /** A row of the managed move's journal in `migration:history`, or undefined
@@ -101,7 +103,7 @@ export async function readRetirementBlockers(
     let outboundMoves = 0;
     for (const row of journal) {
       const move = storedMove(row.value);
-      if (!move || move.sourcePdsId !== hostId) continue;
+      if (move?.sourcePdsId !== hostId) continue;
       const did = move.did,
         targetPdsId = move.targetPdsId,
         phase = move.phase;
