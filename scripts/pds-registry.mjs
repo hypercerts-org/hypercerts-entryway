@@ -36,12 +36,14 @@ const requestFileCommands = new Set([
   "withdraw",
   "activate",
   "lifecycle",
+  "drain-start",
 ]);
 const postCommands = new Set([
   "stage",
   "stage-successor",
   "activate",
   "lifecycle",
+  "drain-start",
   "check",
   "policy",
   "attest",
@@ -81,6 +83,70 @@ function stableCode(value) {
     return "";
   return value.replaceAll(/[^A-Za-z0-9]/g, "");
 }
+const drainItemStates = [
+  "pending",
+  "admitted",
+  "complete",
+  "cancelled",
+  "abandoned",
+];
+/** The run a drain command answers, reduced to the fields printed. */
+function drainRun(result) {
+  const { hostId, id, state, targetHostId, version, counts } = result ?? {};
+  if (
+    typeof hostId !== "string" ||
+    typeof id !== "string" ||
+    !["active", "cancelled", "complete"].includes(state) ||
+    (targetHostId !== null && typeof targetHostId !== "string") ||
+    !Number.isSafeInteger(version) ||
+    !counts ||
+    typeof counts !== "object" ||
+    !drainItemStates.every((name) => Number.isSafeInteger(counts[name]))
+  )
+    throw new Error("UnexpectedDrainResult");
+  return {
+    hostId,
+    id,
+    state,
+    targetHostId,
+    version,
+    counts: Object.fromEntries(
+      drainItemStates.map((name) => [name, counts[name]]),
+    ),
+  };
+}
+/** What `drain-status` prints: no run, or the run with the items that carry
+ * an error code and the answers that decide whether a move can start now. */
+function drainStatus(result, host) {
+  const { drain, gate } = result ?? {};
+  if (drain === null) return { drain: null };
+  const run = drainRun(drain);
+  const { errors } = drain;
+  const isListedError = (item) =>
+    typeof item?.did === "string" && typeof item?.errorCode === "string";
+  const isGate = (value) =>
+    value === null ||
+    (typeof value?.sourceReadable === "boolean" &&
+      typeof value?.destinationEligible === "boolean");
+  if (
+    run.hostId !== host ||
+    !Array.isArray(errors) ||
+    !errors.every(isListedError) ||
+    !isGate(gate)
+  )
+    throw new Error("UnexpectedDrainStatusResult");
+  return {
+    ...run,
+    errors: errors.map(({ did, errorCode }) => ({ did, errorCode })),
+    gate:
+      gate === null
+        ? null
+        : {
+            sourceReadable: gate.sourceReadable,
+            destinationEligible: gate.destinationEligible,
+          },
+  };
+}
 function requestBody(command, options, requestFileText) {
   if (requestFileText !== undefined) return JSON.parse(requestFileText);
   if (command === "check")
@@ -105,6 +171,8 @@ const fixedPaths = {
 };
 const hostSuffixes = {
   lifecycle: "/lifecycle",
+  "drain-start": "/drain",
+  "drain-status": "/drain",
   "revoke-callback": "/callback/revoke",
   check: "/check",
   policy: "/policy",
@@ -135,6 +203,8 @@ function argumentsFor(argv) {
       "phase",
       "activate",
       "lifecycle",
+      "drain-start",
+      "drain-status",
       "status",
       "list",
       "check",
@@ -181,6 +251,8 @@ function argumentsFor(argv) {
     "reauthorize",
     "revoke-callback",
     "lifecycle",
+    "drain-start",
+    "drain-status",
     "promote",
     "withdraw",
   ].includes(command);
@@ -289,6 +361,13 @@ try {
           activeRevision: result.activeRevision,
         }),
       );
+    } else if (command === "drain-start") {
+      const run = drainRun(result);
+      if (run.hostId !== options["--host"])
+        throw new Error("UnexpectedDrainStartResult");
+      printLine(JSON.stringify(run));
+    } else if (command === "drain-status") {
+      printLine(JSON.stringify(drainStatus(result, options["--host"])));
     } else if (command === "revoke-callback") {
       if (result.revoked !== true)
         throw new Error("UnexpectedRevocationResult");
