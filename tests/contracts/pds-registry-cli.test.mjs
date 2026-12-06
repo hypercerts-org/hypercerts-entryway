@@ -330,7 +330,11 @@ test(
       body: drainRequest,
     });
     cli.respond(200, {
-      drain: { ...drainRun, errors: [{ ...listed, attempt: 1 }] },
+      drain: {
+        ...drainRun,
+        errors: [{ ...listed, attempt: 1 }],
+        finishing: 0,
+      },
       gate: {
         sourceReadable: true,
         destinationEligible: false,
@@ -342,6 +346,7 @@ test(
     assert.equal(status.code, 0);
     assert.deepEqual(JSON.parse(status.stdout), {
       ...drainRun,
+      finishing: 0,
       errors: [listed],
       gate: { sourceReadable: true, destinationEligible: false },
     });
@@ -353,12 +358,13 @@ test(
     });
     // A run that is over has no gate. A host with no run has neither.
     cli.respond(200, {
-      drain: { ...drainRun, state: "cancelled", errors: [] },
+      drain: { ...drainRun, state: "cancelled", errors: [], finishing: 1 },
       gate: null,
     });
     assert.deepEqual(JSON.parse((await cli.run(drainStatus)).stdout), {
       ...drainRun,
       state: "cancelled",
+      finishing: 1,
       errors: [],
       gate: null,
     });
@@ -376,7 +382,11 @@ test(
     const cli = await cliFixture(t);
     const forged = "Code\r\nForged: line\u0085next\u2028last\u0007bell";
     cli.respond(200, {
-      drain: { ...drainRun, errors: [{ did: listed.did, errorCode: forged }] },
+      drain: {
+        ...drainRun,
+        errors: [{ did: listed.did, errorCode: forged }],
+        finishing: 0,
+      },
       gate: { sourceReadable: true, destinationEligible: true },
     });
     const shown = await cli.run(drainStatus);
@@ -436,5 +446,106 @@ test(
       },
     ])
       await refused(drainStatus, body);
+  },
+);
+
+const drainCancel = ["drain-cancel", "--host", "host"];
+const cancelledRun = { ...drainRun, state: "cancelled", version: 2 };
+
+test(
+  "drain-cancel needs its request file, posts it to the cancel route and prints the selected fields only",
+  { skip: skipWithoutOpenssl },
+  async (t) => {
+    const cli = await cliFixture(t);
+    const file = cli.requestOption;
+    for (const args of [
+      ["drain-cancel", "--host", "host"],
+      ["drain-cancel", ...file],
+      ["drain-cancel", "--host", "bad host", ...file],
+      ["drain-cancel", "--host", "host", ...file, "--revision", "1"],
+    ]) {
+      const result = await cli.run(args, {});
+      assert.equal(result.code, 1, args.join(" "));
+      assert.equal(result.stderr.trim(), generic);
+    }
+    assert.equal(cli.requests.length, 0);
+    // A field the server adds is not printed, at the top or inside a field.
+    cli.respond(200, {
+      ...cancelledRun,
+      counts: { ...drainRun.counts, extra: 9 },
+      finishing: 1,
+      createdAt: 1,
+      secret: "must-not-print",
+    });
+    const cancelled = await cli.run([...drainCancel, ...file], {
+      expectedVersion: 1,
+    });
+    assert.equal(cancelled.code, 0);
+    assert.deepEqual(JSON.parse(cancelled.stdout), {
+      ...cancelledRun,
+      counts: drainRun.counts,
+    });
+    assert.equal(cancelled.stdout.includes("must-not-print"), false);
+    assert.deepEqual(cli.requests.at(-1), {
+      method: "POST",
+      path: "/admin/pds-registry/hosts/host/drain/cancel",
+      body: { expectedVersion: 1 },
+    });
+    // A cancel the server refuses prints the status and the stable code only.
+    cli.respond(409, {
+      error: "PdsDrainConflict",
+      message: "operator-secret leaked here",
+    });
+    const stale = await cli.run([...drainCancel, ...file], {
+      expectedVersion: 2,
+    });
+    assert.equal(stale.code, 1);
+    assert.equal(
+      stale.stderr.trim(),
+      "Registry request failed (409 PdsDrainConflict)",
+    );
+    // An answer of the wrong shape prints the fixed error and nothing from it.
+    for (const body of [
+      null,
+      "run",
+      { id: "run" },
+      { ...cancelledRun, hostId: "another" },
+      { ...cancelledRun, state: "paused" },
+      { ...cancelledRun, version: "2" },
+    ]) {
+      cli.respond(
+        200,
+        body && typeof body === "object"
+          ? { ...body, note: "must-not-print" }
+          : body,
+      );
+      const wrong = await cli.run([...drainCancel, ...file], {
+        expectedVersion: 1,
+      });
+      assert.equal(wrong.code, 1, JSON.stringify(body));
+      assert.equal(wrong.stderr, `${generic}\n`);
+      assert.equal(wrong.stdout, "");
+    }
+  },
+);
+
+test(
+  "a drain status answer without a safe-integer finishing prints the fixed error and nothing from it",
+  { skip: skipWithoutOpenssl },
+  async (t) => {
+    const cli = await cliFixture(t);
+    const gate = { sourceReadable: true, destinationEligible: true };
+    for (const drain of [
+      { ...drainRun, errors: [] },
+      { ...drainRun, errors: [], finishing: "0" },
+      { ...drainRun, errors: [], finishing: null },
+      { ...drainRun, errors: [], finishing: 1.5 },
+    ]) {
+      cli.respond(200, { drain, gate, note: "must-not-print" });
+      const result = await cli.run(drainStatus);
+      assert.equal(result.code, 1, JSON.stringify(drain));
+      assert.equal(result.stderr, `${generic}\n`);
+      assert.equal(result.stdout, "");
+    }
   },
 );
