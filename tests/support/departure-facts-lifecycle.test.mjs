@@ -655,7 +655,6 @@ test("a failed departure is still captured, restored and gated; only leg X runs 
     assert.match(state.out, /departure-facts departure=failed/);
     assert.match(state.out, /departure-facts captured volumes=/);
     assert.match(state.out, /restore-gate result=passed/);
-    assert.match(state.out);
     assert.match(state.out, /departure-facts leg=X exit=0/);
     assert.doesNotMatch(state.out, /departure-facts leg=[AB] /);
     assert.ok(existsSync(join(harness.marks, "done-X")));
