@@ -27,12 +27,12 @@ export interface HostDrainerDeps {
   drains: PdsDrainStore;
   move(input: DrainMoveInput): Promise<unknown>;
   transferStatus(transferId: string): Promise<DrainMoveStatus | null>;
-  /** Whether a move may read from this host now (DR-3). */
+  /** Whether a move may read from this host now. */
   sourceReadable(hostId: string): Promise<boolean>;
   /** Whether a move may be placed on this host now. */
   destinationEligible(hostId: string): Promise<boolean>;
   newTransferId?(): string;
-  /** Moves started per pass and run. One at a time (DR-5). */
+  /** Moves started per pass and run. One at a time by default. */
   limit?: number;
   /** Open items read per pass and run. */
   window?: number;
@@ -71,6 +71,12 @@ function collect(failures: unknown[], error: unknown): void {
  * outcome. An item keeps its transfer id while its move is `null` or
  * unfinished, and takes a new one only after the move was refused, so one id
  * always names one move.
+ *
+ * A call that leaves no move may belong to an account that is no longer a
+ * live account on the host, because it was deleted or placed elsewhere. The
+ * store closes that item as `cancelled`. The worker asks for that only when
+ * no move exists under the id, so a move that exists is left to
+ * reconciliation.
  */
 export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
   const { drains } = deps;
@@ -78,17 +84,19 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
   const window = deps.window ?? 200;
   const newTransferId = deps.newTransferId ?? randomUUID;
 
-  /** Writes what a move's saved state means for its item. `thrown` is the
-   * code of a call that has just failed; without it the item is only asked
-   * what became of its move, which then exists. */
+  /** Writes what a move's saved state means for its item, under the id that
+   * move was called with or asked about. `thrown` is the code of a call that
+   * has just failed; without it the item is only asked what became of its
+   * move, which then exists. */
   async function settle(
     run: PdsDrain,
     item: PdsDrainOpenItem,
+    transferId: string,
     status: DrainMoveStatus | null,
     thrown: string | null,
   ): Promise<"complete" | "open"> {
     if (status?.phase === "complete") {
-      await drains.recordOutcome(run.id, item.did, {
+      await drains.recordOutcome(run.id, item.did, transferId, {
         state: "complete",
         errorCode: null,
       });
@@ -96,7 +104,7 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     }
     if (status?.phase === "refused") {
       // The id is spent. The item takes a new one when it is started again.
-      await drains.recordOutcome(run.id, item.did, {
+      await drains.recordOutcome(run.id, item.did, transferId, {
         state: "pending",
         errorCode: status.lastError ?? "PdsLifecycleIneligible",
       });
@@ -105,7 +113,7 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
       // id and shows the latest code.
       const code = thrown ?? status?.lastError ?? null;
       if (thrown !== null || code !== item.lastErrorCode)
-        await drains.recordOutcome(run.id, item.did, {
+        await drains.recordOutcome(run.id, item.did, transferId, {
           state: "admitted",
           errorCode: code,
         });
@@ -113,8 +121,28 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     return "open";
   }
 
-  /** Asks every admitted item's move what became of it and records that. An
-   * item whose move does not exist yet is returned to be started. */
+  /** Asks one open item what became of its move and records that. `start` is
+   * returned for a pending item, and for one whose move does not exist yet. */
+  async function inspect(
+    run: PdsDrain,
+    item: PdsDrainOpenItem,
+    failures: unknown[],
+  ): Promise<"start" | "complete" | "open"> {
+    const { transferId } = item;
+    if (item.state === "pending" || transferId === null) return "start";
+    try {
+      const status = await deps.transferStatus(transferId);
+      if (status === null) return "start";
+      const settled = await settle(run, item, transferId, status, null);
+      return settled;
+    } catch (error) {
+      collect(failures, error);
+      return "open";
+    }
+  }
+
+  /** Settles the open items of a run. Returns those that may be started, and
+   * how many are still open afterwards. */
   async function settleOpen(
     run: PdsDrain,
     open: PdsDrainOpenItem[],
@@ -123,34 +151,23 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     const candidates: PdsDrainOpenItem[] = [];
     let openLeft = open.length;
     for (const item of open) {
-      if (item.state === "pending") candidates.push(item);
-      else {
-        try {
-          // An admitted item carries the id saved before its move was called.
-          const status =
-            item.transferId === null
-              ? null
-              : await deps.transferStatus(item.transferId);
-          if (status === null) candidates.push(item);
-          else if ((await settle(run, item, status, null)) === "complete")
-            openLeft--;
-        } catch (error) {
-          collect(failures, error);
-        }
-      }
+      const found = await inspect(run, item, failures);
+      if (found === "start") candidates.push(item);
+      else if (found === "complete") openLeft--;
     }
     return { candidates, openLeft };
   }
 
-  /** Starts an item's move and records what the call left. `started` runs
-   * when the move is called, whatever happens to it next. */
+  /** Starts an item's move and records what the call left. Returns whether
+   * the item is closed now. `called` runs when the move is called, whatever
+   * happens to it next. */
   async function start(
     run: PdsDrain,
     hostId: string,
     targetHostId: string,
     item: PdsDrainOpenItem,
-    started: () => void,
-  ): Promise<"complete" | "open"> {
+    called: () => void,
+  ): Promise<boolean> {
     // A pending item takes a new id, saved here before the call. An item whose
     // move does not exist yet keeps the id it saved.
     const savedId = item.state === "admitted" ? item.transferId : null;
@@ -158,7 +175,7 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     if (savedId === null)
       await drains.recordAdmitted(run.id, item.did, transferId);
     let thrown: string | null = null;
-    started();
+    called();
     try {
       await deps.move({
         did: item.did,
@@ -171,15 +188,48 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
       thrown = failureCode(error);
     }
     if (thrown === null) {
-      await drains.recordOutcome(run.id, item.did, {
+      await drains.recordOutcome(run.id, item.did, transferId, {
         state: "complete",
         errorCode: null,
       });
-      return "complete";
+      return true;
     }
     // The code is for display only. What happens to the item comes from the
     // move's saved state.
-    return settle(run, item, await deps.transferStatus(transferId), thrown);
+    const status = await deps.transferStatus(transferId);
+    // No move was left. The account may have left the host since the item was
+    // made; the store closes the item when it has.
+    if (
+      status === null &&
+      (await drains.releaseDeparted(run.id, item.did, transferId))
+    )
+      return true;
+    return (await settle(run, item, transferId, status, thrown)) === "complete";
+  }
+
+  /** Starts the candidates' moves in order, at most `limit` of them, and
+   * returns how many items are closed now. */
+  async function startMoves(
+    run: PdsDrain,
+    hostId: string,
+    targetHostId: string,
+    candidates: PdsDrainOpenItem[],
+    failures: unknown[],
+  ): Promise<number> {
+    let started = 0;
+    let closed = 0;
+    for (const item of candidates) {
+      if (started === limit) break;
+      try {
+        const isClosed = await start(run, hostId, targetHostId, item, () => {
+          started++;
+        });
+        if (isClosed) closed++;
+      } catch (error) {
+        collect(failures, error);
+      }
+    }
+    return closed;
   }
 
   /** One pass over one host's active run. No transaction is held across a
@@ -197,30 +247,20 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     );
     let leftOpen = openLeft;
     const { targetHostId } = run;
-    // DR-3: a move starts only while the source is readable and the
-    // destination is eligible. Nothing is written to the items for that.
+    // A move starts only while the source is readable and the destination is
+    // eligible. Nothing is written to the items for that.
     if (
       targetHostId !== null &&
       (await deps.sourceReadable(hostId)) &&
       (await deps.destinationEligible(targetHostId))
-    ) {
-      let started = 0;
-      for (const item of candidates) {
-        if (started === limit) break;
-        try {
-          const outcome = await start(
-            run,
-            hostId,
-            targetHostId,
-            item,
-            () => started++,
-          );
-          if (outcome === "complete") leftOpen--;
-        } catch (error) {
-          collect(failures, error);
-        }
-      }
-    }
+    )
+      leftOpen -= await startMoves(
+        run,
+        hostId,
+        targetHostId,
+        candidates,
+        failures,
+      );
     // Nothing is left to move and nothing new landed on the host: the run is
     // complete. The store refuses while another node finished it or an item
     // arrived meanwhile; that refusal is a lost race.

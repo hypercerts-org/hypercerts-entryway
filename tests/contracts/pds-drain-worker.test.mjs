@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { eq } from "drizzle-orm";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
@@ -119,6 +120,10 @@ async function fixture(t) {
       });
       return didFor(name);
     },
+    /** A later account operation's write to an account row: deactivated, deleted, or placed on another host. */
+    async updateAccount(did, values) {
+      await db.update("accounts", values, eq(db.tables.accounts.did, did));
+    },
     report: (hostId = "source") => drains.read(hostId),
     /** Every stored item (by DID) and run, as the worker leaves them. */
     rows: async () => ({
@@ -177,10 +182,11 @@ function moves() {
   };
 }
 
-/** A worker on one connection. The gates are switches that record what was
- * asked of them. */
+/** A worker on one connection. The gates are switches per host that record
+ * what was asked of them: `unreadable` holds the hosts a move may not be
+ * read from, `ineligible` the hosts it may not be placed on. */
 function worker(f, m, { drains = f.drains, hosts = ["source"] } = {}) {
-  const gate = { source: true, destination: true, asked: [] };
+  const gate = { unreadable: new Set(), ineligible: new Set(), asked: [] };
   const drainHosts = createHostDrainer({
     hosts: async () => hosts.map((hostId) => ({ hostId })),
     drains,
@@ -188,11 +194,11 @@ function worker(f, m, { drains = f.drains, hosts = ["source"] } = {}) {
     transferStatus: m.transferStatus,
     sourceReadable: async (hostId) => {
       gate.asked.push(`source:${hostId}`);
-      return gate.source;
+      return !gate.unreadable.has(hostId);
     },
     destinationEligible: async (hostId) => {
       gate.asked.push(`destination:${hostId}`);
-      return gate.destination;
+      return !gate.ineligible.has(hostId);
     },
   });
   return { drainHosts, gate };
@@ -208,6 +214,23 @@ async function placeThree(f, hostId = "source") {
   for (const name of ["alice", "bob", "carol"])
     placed.push(await f.place(hostId, name));
   return placed;
+}
+
+/** The move answers `did` as the real move answers an account that is not
+ * active on the source: `DrainAccountIneligible`, and no move is left behind.
+ * Every other account's move completes. */
+function refuseMoveFor(m, did) {
+  m.behave(async (input) =>
+    input.did === did
+      ? {
+          error: new HttpError(
+            409,
+            "DrainAccountIneligible",
+            "Only an active account on the drained host can be moved",
+          ),
+        }
+      : { phase: "complete" },
+  );
 }
 
 test("three passes move three accounts one per pass in a stable order, and the run completes", async (t) => {
@@ -267,24 +290,15 @@ test("a worker restarted on the same database continues where the last one stopp
   assert.deepEqual(done.errors, []);
 });
 
-test("an account whose move is refused with DrainAccountIneligible keeps its transfer id, is retried under it, and does not hold up the others", async (t) => {
+test("a deactivated account keeps its transfer id: the item stays admitted with DrainAccountIneligible, the run stays open, and the others still move", async (t) => {
   const f = await fixture(t);
   const [alice, bob, carol] = await placeThree(f);
   await f.drains.start("source", start());
   await betweenPasses();
+  // A deactivated account still has a live row on the host.
+  await f.updateAccount(alice, { status: "deactivated" });
   const m = moves();
-  let refusals = 2;
-  m.behave(async (input) =>
-    input.did === alice && refusals-- > 0
-      ? {
-          error: new HttpError(
-            409,
-            "DrainAccountIneligible",
-            "Only an active account on the drained host can be moved",
-          ),
-        }
-      : { phase: "complete" },
-  );
+  refuseMoveFor(m, alice);
   const { drainHosts } = worker(f, m);
 
   await drainHosts();
@@ -302,24 +316,23 @@ test("an account whose move is refused with DrainAccountIneligible keeps its tra
   await drainHosts();
   await drainHosts();
   assert.deepEqual(moved(m), [alice, bob, carol]);
-  assert.deepEqual(await f.stored(alice), [
-    "admitted",
-    id,
-    "DrainAccountIneligible",
-  ]);
-  assert.equal((await f.report()).state, "active", "one account still to move");
-
-  // Tried again under the same id. It fails once more, then completes.
+  // Tried again under the same id, for as long as the account cannot move.
   await drainHosts();
-  assert.deepEqual(
-    [m.calls.at(-1).did, m.calls.at(-1).transferId],
-    [alice, id],
-  );
+  await drainHosts();
+  assert.deepEqual(moved(m), [alice, bob, carol, alice, alice]);
+  assert.ok(m.calls.slice(3).every((call) => call.transferId === id));
   assert.deepEqual(await f.stored(alice), [
     "admitted",
     id,
     "DrainAccountIneligible",
   ]);
+  let report = await f.report();
+  assert.equal(report.state, "active", "a blocked account keeps the run open");
+  assert.deepEqual(report.counts, tally(0, 1, 2));
+
+  // The account can move again. Its move is started under the same id.
+  await f.updateAccount(alice, { status: "active" });
+  m.behave(async () => ({ phase: "complete" }));
   await drainHosts();
   assert.deepEqual(
     [m.calls.at(-1).did, m.calls.at(-1).transferId],
@@ -327,9 +340,9 @@ test("an account whose move is refused with DrainAccountIneligible keeps its tra
   );
   assert.deepEqual(await f.stored(alice), ["complete", id, null]);
   assert.equal(m.phases.size, 3, "one move per account");
-  const done = await f.report();
-  assert.equal(done.state, "complete");
-  assert.deepEqual(done.counts, tally(0, 0, 3));
+  report = await f.report();
+  assert.equal(report.state, "complete");
+  assert.deepEqual(report.counts, tally(0, 0, 3));
 });
 
 test("an account whose move is left unfinished is left to reconciliation, shows the move's error, and completes when the move does", async (t) => {
@@ -442,12 +455,15 @@ test("nothing starts and no item changes while the source is unreadable, the des
   const m = moves();
   const { drainHosts, gate } = worker(f, m, { hosts: ["source", "other"] });
   const before = await f.rows();
-  for (const closed of ["source", "destination"]) {
-    gate[closed] = false;
+  for (const [closed, hostId] of [
+    ["unreadable", "source"],
+    ["ineligible", "target"],
+  ]) {
+    gate[closed].add(hostId);
     await drainHosts();
     assert.deepEqual(m.calls, [], closed);
     assert.deepEqual(await f.rows(), before, closed);
-    gate[closed] = true;
+    gate[closed].clear();
   }
 
   await drainHosts();
@@ -490,14 +506,13 @@ test("an account that lands on the host while a pass is moving another account i
 
 test("hosts without an active run are left alone: nothing is moved, no item changes and no gate is asked", async (t) => {
   const f = await fixture(t);
-  const { eq } = await import("drizzle-orm");
   // A host with an account and no run.
   await f.place("target", "gina");
   // A finished run.
   const alice = await f.place("source", "alice");
   const finished = await f.drains.start("source", start());
   await f.drains.recordAdmitted(finished.id, alice, "transfer-done");
-  await f.drains.recordOutcome(finished.id, alice, {
+  await f.drains.recordOutcome(finished.id, alice, "transfer-done", {
     state: "complete",
     errorCode: null,
   });
@@ -599,4 +614,216 @@ test("a store failure on one host's run is reported once the pass is over and do
     null,
   ]);
   assert.deepEqual(await f.item(alice), untouched);
+});
+
+for (const [left, change] of [
+  ["deleted", { status: "deleted" }],
+  ["placed on another host", { pds_id: "other" }],
+])
+  test(`an account ${left} after its item existed is released: its item is cancelled with no error code and no longer holds the run open`, async (t) => {
+    const f = await fixture(t);
+    const [alice, bob, carol] = await placeThree(f);
+    await f.drains.start("source", start());
+    await f.updateAccount(alice, change);
+    const m = moves();
+    refuseMoveFor(m, alice);
+    const { drainHosts } = worker(f, m);
+
+    await drainHosts();
+    const id = (await f.item(alice)).transfer_id;
+    assert.ok(id, "the id was saved before the call");
+    assert.equal(await m.transferStatus(id), null, "no move was left behind");
+    assert.deepEqual(await f.stored(alice), ["cancelled", id, null]);
+    let report = await f.report();
+    assert.equal(report.state, "active", "two accounts still to move");
+    assert.deepEqual(report.counts, { ...tally(2, 0, 0), cancelled: 1 });
+    assert.deepEqual(report.errors, []);
+
+    await drainHosts();
+    await drainHosts();
+    assert.deepEqual(moved(m), [alice, bob, carol], "not tried again");
+    assert.deepEqual(await f.stored(alice), ["cancelled", id, null]);
+    report = await f.report();
+    assert.equal(report.state, "complete");
+    assert.deepEqual(report.counts, { ...tally(0, 0, 2), cancelled: 1 });
+  });
+
+test("an unfinished move is never released, also when its account is already on the destination; the item completes with the move", async (t) => {
+  const f = await fixture(t);
+  const [alice, bob, carol] = await placeThree(f);
+  await f.drains.start("source", start());
+  const m = moves();
+  m.behave(async (input) => {
+    if (input.did !== carol) return { phase: "complete" };
+    await f.updateAccount(carol, { pds_id: "target" });
+    return {
+      phase: "target-created",
+      lastError: "OperationRecoveryRequired",
+      error: new HttpError(409, "OperationRecoveryRequired", "Paused"),
+    };
+  });
+  const released = [];
+  const { drainHosts } = worker(f, m, {
+    drains: {
+      ...f.drains,
+      releaseDeparted: (...args) => {
+        released.push(args);
+        return f.drains.releaseDeparted(...args);
+      },
+    },
+  });
+  for (let pass = 0; pass < 3; pass++) await drainHosts();
+  assert.deepEqual(moved(m), [alice, bob, carol]);
+  const id = (await f.item(carol)).transfer_id;
+  assert.deepEqual(await f.stored(carol), [
+    "admitted",
+    id,
+    "OperationRecoveryRequired",
+  ]);
+  assert.deepEqual((await f.report()).counts, tally(0, 1, 2));
+
+  await drainHosts();
+  await drainHosts();
+  assert.deepEqual(
+    released,
+    [],
+    "a move that exists is left to reconciliation",
+  );
+  assert.equal(m.calls.length, 3);
+  assert.deepEqual(await f.stored(carol), [
+    "admitted",
+    id,
+    "OperationRecoveryRequired",
+  ]);
+  assert.equal((await f.report()).state, "active");
+
+  Object.assign(m.phases.get(id), { phase: "complete", lastError: null });
+  await drainHosts();
+  assert.deepEqual(await f.stored(carol), ["complete", id, null]);
+  assert.deepEqual(released, []);
+  const done = await f.report();
+  assert.equal(done.state, "complete");
+  assert.deepEqual(done.counts, tally(0, 0, 3));
+});
+
+test("the saved state of a move decides, never the thrown code: PdsLifecycleIneligible over an unfinished move keeps the item admitted under the same id", async (t) => {
+  const f = await fixture(t);
+  const [alice, bob, carol] = await placeThree(f);
+  await f.drains.start("source", start());
+  const m = moves();
+  // The destination refused after admission. The move stays unfinished, and
+  // every call under its id answers the refusal.
+  m.behave(async (input) =>
+    input.did === carol
+      ? {
+          phase: "authorized",
+          lastError: "PdsLifecycleIneligible",
+          error: new HttpError(
+            409,
+            "PdsLifecycleIneligible",
+            "The destination cannot accept a new migration",
+          ),
+        }
+      : { phase: "complete" },
+  );
+  const { drainHosts } = worker(f, m);
+  for (let pass = 0; pass < 5; pass++) await drainHosts();
+  const id = (await f.item(carol)).transfer_id;
+  assert.deepEqual(
+    moved(m),
+    [alice, bob, carol],
+    "the unfinished move is not started again under any id",
+  );
+  assert.deepEqual(await f.stored(carol), [
+    "admitted",
+    id,
+    "PdsLifecycleIneligible",
+  ]);
+  assert.equal(m.phases.size, 3, "no second move under a new id");
+  const report = await f.report();
+  assert.equal(report.state, "active", "a blocked account keeps the run open");
+  assert.deepEqual(report.counts, tally(0, 1, 2));
+});
+
+test("each run with an open gate starts its own move in a pass, and a closed gate holds only its own host", async (t) => {
+  const f = await fixture(t);
+  const here = [
+    await f.place("source", "alice"),
+    await f.place("source", "carol"),
+  ];
+  const there = [await f.place("other", "bob"), await f.place("other", "dave")];
+  await f.drains.start("source", start());
+  await f.drains.start("other", start());
+  const m = moves();
+  const { drainHosts, gate } = worker(f, m, { hosts: ["source", "other"] });
+
+  await drainHosts();
+  assert.deepEqual(
+    moved(m),
+    [there[0], here[0]],
+    "one move per run, hosts in id order",
+  );
+
+  gate.unreadable.add("source");
+  await drainHosts();
+  assert.deepEqual(
+    moved(m),
+    [there[0], here[0], there[1]],
+    "the other host's run goes on",
+  );
+  assert.deepEqual(await f.stored(here[1]), ["pending", null, null]);
+  assert.equal((await f.report("other")).state, "complete");
+  assert.equal((await f.report("source")).state, "active");
+
+  gate.unreadable.clear();
+  await drainHosts();
+  assert.deepEqual(moved(m), [there[0], here[0], there[1], here[1]]);
+  assert.equal((await f.report("source")).state, "complete");
+});
+
+test("a store write that was refused because the row changed first is dropped: the item is left alone and does not use the limit, and the pass resolves", async (t) => {
+  const f = await fixture(t);
+  const alice = await f.place("source", "alice");
+  const bob = await f.place("source", "bob");
+  await f.drains.start("source", start());
+  const m = moves();
+  // Another node takes the first item between the worker's read and its
+  // write, and finishes the run before the worker can.
+  let taken = true;
+  const { drainHosts } = worker(f, m, {
+    drains: {
+      ...f.drains,
+      async recordAdmitted(...args) {
+        if (taken) {
+          taken = false;
+          throw new Error("PdsDrainConflict");
+        }
+        return f.drains.recordAdmitted(...args);
+      },
+      async complete() {
+        throw new Error("PdsDrainConflict");
+      },
+    },
+  });
+  const before = await f.item(alice);
+  await drainHosts();
+  assert.deepEqual(
+    moved(m),
+    [bob],
+    "the next item is started in the same pass",
+  );
+  assert.deepEqual(await f.item(alice), before, "the taken item is left alone");
+
+  await drainHosts();
+  assert.deepEqual(moved(m), [bob, alice]);
+  assert.deepEqual(await f.stored(alice), [
+    "complete",
+    m.calls[1].transferId,
+    null,
+  ]);
+  assert.equal(
+    (await f.report()).state,
+    "active",
+    "the store refused to complete the run; a later pass asks again",
+  );
 });

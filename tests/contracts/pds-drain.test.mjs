@@ -668,14 +668,16 @@ test("listOpen lists pending and admitted items, least recently updated first, a
   // A store write puts its item last, after every stamped one. A finished item
   // leaves. Writes are made in DID order, so a tie of the clock's resolution
   // cannot change the order.
-  await drains.recordOutcome(run.id, alice, {
+  await drains.recordAdmitted(run.id, alice, "transfer-a");
+  await drains.recordOutcome(run.id, alice, "transfer-a", {
     state: "pending",
     errorCode: "TransferRejected",
   });
   assert.deepEqual(await listed(), [dora, carol, bob, alice]);
   await drains.recordAdmitted(run.id, carol, "transfer-c");
   assert.deepEqual(await listed(), [dora, bob, alice, carol]);
-  await drains.recordOutcome(run.id, dora, {
+  await drains.recordAdmitted(run.id, dora, "transfer-d");
+  await drains.recordOutcome(run.id, dora, "transfer-d", {
     state: "complete",
     errorCode: null,
   });
@@ -696,7 +698,7 @@ test("listOpen lists pending and admitted items, least recently updated first, a
       {
         did: alice,
         state: "pending",
-        transferId: null,
+        transferId: "transfer-a",
         lastErrorCode: "TransferRejected",
         written: true,
       },
@@ -791,4 +793,109 @@ test("readable asks for an associated, trusted host that is not retired and has 
     "still observed healthy",
   );
   assert.equal(await lifecycle.readable("gone"), false, "retired");
+});
+
+test("releaseDeparted closes an item whose account is no longer live on the host, leaves a live account's item alone, and is fenced by the transfer id", async (t) => {
+  const { db, drains, place } = await fixture(t);
+  const { eq } = await import("drizzle-orm");
+  const accounts = db.tables.accounts;
+  const [alice, bob, carol] = [
+    await place("source", "alice"),
+    await place("source", "bob"),
+    await place("source", "carol"),
+  ];
+  const run = await drains.start("source", start());
+  const items = () => db.read("pds_host_drain_items");
+  const stored = async (did) => {
+    const { state, transfer_id, last_error_code } = (await items()).find(
+      (item) => item.did === did,
+    );
+    return [state, transfer_id, last_error_code];
+  };
+  // An item that was never admitted has no transfer to release under.
+  await assert.rejects(
+    drains.releaseDeparted(run.id, alice, "transfer-a"),
+    /PdsDrainConflict/,
+  );
+  for (const [did, transferId] of [
+    [alice, "transfer-a"],
+    [bob, "transfer-b"],
+    [carol, "transfer-c"],
+  ])
+    await drains.recordAdmitted(run.id, did, transferId);
+  await drains.recordOutcome(run.id, alice, "transfer-a", {
+    state: "admitted",
+    errorCode: "TransferRejected",
+  });
+  // A live account, whatever its status: nothing changes.
+  const before = await items();
+  assert.equal(
+    await drains.releaseDeparted(run.id, alice, "transfer-a"),
+    false,
+  );
+  await db.update(
+    "accounts",
+    { status: "deactivated" },
+    eq(accounts.did, alice),
+  );
+  assert.equal(
+    await drains.releaseDeparted(run.id, alice, "transfer-a"),
+    false,
+  );
+  assert.deepEqual(await items(), before);
+  // A superseded transfer may not release, also while the account is live.
+  await assert.rejects(
+    drains.releaseDeparted(run.id, alice, "transfer-old"),
+    /PdsDrainConflict/,
+  );
+
+  // Deleted, and placed on another host. The error code goes with the item.
+  await db.update("accounts", { status: "deleted" }, eq(accounts.did, alice));
+  await db.update("accounts", { pds_id: "other" }, eq(accounts.did, bob));
+  assert.equal(await drains.releaseDeparted(run.id, alice, "transfer-a"), true);
+  assert.deepEqual(await stored(alice), ["cancelled", "transfer-a", null]);
+  assert.equal(await drains.releaseDeparted(run.id, bob, "transfer-b"), true);
+  assert.deepEqual(await stored(bob), ["cancelled", "transfer-b", null]);
+
+  // A superseded transfer is refused. Releasing again changes nothing.
+  const closed = await items();
+  await assert.rejects(
+    drains.releaseDeparted(run.id, alice, "transfer-old"),
+    /PdsDrainConflict/,
+  );
+  assert.equal(await drains.releaseDeparted(run.id, alice, "transfer-a"), true);
+  assert.equal(await drains.releaseDeparted(run.id, bob, "transfer-b"), true);
+  assert.deepEqual(await items(), closed);
+
+  // Released items no longer hold the run open.
+  await assert.rejects(
+    drains.complete(run.id, 1),
+    /PdsDrainConflict/,
+    "carol is still open",
+  );
+  await drains.recordOutcome(run.id, carol, "transfer-c", {
+    state: "complete",
+    errorCode: null,
+  });
+  const done = await drains.complete(run.id, 1);
+  assert.deepEqual(done.counts, {
+    pending: 0,
+    admitted: 0,
+    complete: 1,
+    cancelled: 2,
+    abandoned: 0,
+  });
+  // The run is no longer active, and the request is checked like the others.
+  await assert.rejects(
+    drains.releaseDeparted(run.id, alice, "transfer-a"),
+    /PdsDrainConflict/,
+  );
+  await assert.rejects(
+    drains.releaseDeparted(run.id, "not-a-did", "transfer-a"),
+    /InvalidPdsDrainRequest/,
+  );
+  await assert.rejects(
+    drains.releaseDeparted(run.id, alice, ""),
+    /InvalidPdsDrainRequest/,
+  );
 });
