@@ -118,7 +118,7 @@ test("OAuth invalid_token follows the InvalidToken expiry rule (DF-3)", () => {
 });
 
 test("a 400 auth-family refusal is refused-auth before expiry and stale after, with its raw status (DF-2)", () => {
-  for (const code of ["InvalidToken", "invalid_token"]) {
+  for (const code of ["InvalidToken", "invalid_token", "invalid_grant"]) {
     assert.deepEqual(classifyOutcome(failure(code, 400)), {
       outcome: "refused-auth",
       status: 400,
@@ -367,6 +367,7 @@ const goodRow = {
   fact: "F1",
   group: "A",
   comparison: null,
+  nonceChallenge: "not-applicable",
   probe: "com.atproto.repo.createRecord",
   origin: "retained-pds",
   credential: "L-old",
@@ -406,6 +407,10 @@ test("the receipt writer refuses any value that is not a fixed token", () => {
     ["group", "X"],
     ["comparison", SECRET],
     ["comparison", { signing: SECRET }],
+    ["nonceChallenge", SECRET],
+    ["nonceChallenge", "DPoP-Nonce: " + SECRET],
+    ["nonceChallenge", true],
+    ["nonceChallenge", undefined],
   ]) {
     assert.throws(
       () => renderReceipt([{ ...goodRow, [field]: value }]),
@@ -617,7 +622,23 @@ test("a cell whose account is not in its group is a violation", () => {
     );
 });
 
-test("an activateAccount cell outside the build group is a violation (D-2d)", () => {
+test("the activateAccount rule governs matrix cells only: every such cell is in build, and C's activation is a runner transition, not a cell (D-2d)", () => {
+  const activations = PROBE_MATRIX.filter((c) =>
+    c.probe.endsWith(".activateAccount"),
+  );
+  assert.ok(activations.length > 0);
+  for (const c of activations) {
+    assert.equal(c.group, "build");
+    assert.equal(c.fact, "F7");
+  }
+  assert.ok(
+    !PROBE_MATRIX.some(
+      (c) =>
+        c.fact === "F6" &&
+        c.account === "C" &&
+        c.probe.endsWith(".activateAccount"),
+    ),
+  );
   const f7 = PROBE_MATRIX.filter((c) => c.fact === "F7");
   assert.equal(f7.length, 3);
   for (const cellF7 of f7) {
@@ -1029,4 +1050,105 @@ test("receipt statements 9 to 13 are present", () => {
     assert.ok(joined.includes(phrase), phrase);
   assert.equal(RECEIPT_STATEMENTS.length, 7);
   assert.match(renderReceipt([]), /staged profile was not run/);
+});
+
+test("F5 on A deactivated through the entryway expects the revoked-credential outcomes (GLM D-2b/D-2d condition 1)", () => {
+  const f5 = (probe, credential, timePoint) =>
+    PROBE_MATRIX.find(
+      (c) =>
+        c.fact === "F5" &&
+        c.account === "A" &&
+        c.probe === probe &&
+        c.credential === credential &&
+        c.timePoint === timePoint,
+    );
+  for (const tp of ["t0", "t+6m"]) {
+    assert.equal(
+      f5("com.atproto.server.refreshSession", "R-old", tp).expected,
+      "stale-token",
+    );
+    assert.equal(
+      f5("com.atproto.server.getSession", "L-old", tp).expected,
+      "stale-token",
+    );
+  }
+  assert.equal(
+    f5("com.atproto.server.getSession", "L-fresh", "t0").expected,
+    "accepted",
+  );
+  assert.equal(f5("oauth.token.refresh", "O", "t0").expected, "refused-auth");
+  assert.equal(f5("oauth.token.refresh", "O", "t+6m").expected, "stale-token");
+  // The outcomes are those the classifier produces for the source's responses.
+  assert.equal(
+    classifyOutcome(failure("ExpiredToken", 400)).outcome,
+    "stale-token",
+  );
+  assert.equal(
+    classifyOutcome(failure("invalid_grant", 400)).outcome,
+    "refused-auth",
+  );
+  assert.equal(
+    classifyOutcome(failure("invalid_grant", 400), { afterExpiry: true })
+      .outcome,
+    "stale-token",
+  );
+});
+
+test("credential R is labelled R-old everywhere, never bare R", () => {
+  assert.ok(CREDENTIALS.includes("R-old"));
+  assert.ok(!CREDENTIALS.includes("R"));
+  assert.ok(PROBE_MATRIX.some((c) => c.credential === "R-old"));
+  assert.ok(!PROBE_MATRIX.some((c) => c.credential === "R"));
+  const refresh = PROBE_MATRIX.find((c) => c.credential === "R-old");
+  const text = renderReceipt([
+    receiptRow(
+      refresh,
+      classifyOutcome(failure("ExpiredToken", 400)),
+      "over-2m",
+    ),
+  ]);
+  assert.match(text, / R-old /);
+  assert.throws(
+    () =>
+      renderReceipt([
+        {
+          ...receiptRow(
+            refresh,
+            classifyOutcome(failure("ExpiredToken", 400)),
+            "over-2m",
+          ),
+          credential: "R",
+        },
+      ]),
+    ReceiptRowError,
+  );
+});
+
+test("a row records whether a DPoP nonce challenge was answered, as a fixed token, never the nonce", () => {
+  const oauthCell = PROBE_MATRIX.find((c) => c.probe === "oauth.token.refresh");
+  const observed = classifyOutcome(failure("invalid_grant", 400));
+  for (const token of ["yes", "no", "not-applicable"]) {
+    const text = renderReceipt([
+      receiptRow(oauthCell, observed, "over-2m", null, token),
+    ]);
+    assert.match(text, new RegExp(`\\| ${token} \\|\n$`));
+  }
+  assert.equal(
+    receiptRow(oauthCell, observed, "over-2m").nonceChallenge,
+    "not-applicable",
+  );
+  assert.equal(
+    notProbedRow(oauthCell, "stage-failed").nonceChallenge,
+    "not-applicable",
+  );
+  assert.throws(
+    () =>
+      renderReceipt([
+        receiptRow(oauthCell, observed, "over-2m", null, "nonce-" + SECRET),
+      ]),
+    (error) =>
+      error instanceof ReceiptRowError &&
+      error.message.includes("nonceChallenge") &&
+      !error.message.includes("s3cr3t"),
+  );
 });

@@ -23,7 +23,7 @@ export const OUTCOMES = Object.freeze([
 export const CREDENTIALS = Object.freeze([
   "L-old",
   "L-fresh",
-  "R",
+  "R-old",
   "O",
   "O+",
   "A",
@@ -58,13 +58,19 @@ export const KNOWN_CODES = Object.freeze([
   "RepoNotFound",
   "RepoTakendown",
   "UpstreamFailure",
+  "invalid_grant",
   "invalid_token",
   "Unlisted",
 ]);
 
 // Codes a refused credential can carry: the PDS's `InvalidToken` (also its
-// 400 "Bad token scope") and the OAuth provider's `invalid_token`.
-const AUTH_FAMILY_CODES = Object.freeze(["InvalidToken", "invalid_token"]);
+// 400 "Bad token scope"), the OAuth provider's `invalid_token` and the token
+// endpoint's 400 `invalid_grant` (a revoked or deleted refresh grant).
+const AUTH_FAMILY_CODES = Object.freeze([
+  "InvalidToken",
+  "invalid_token",
+  "invalid_grant",
+]);
 
 export class UnclassifiedResponseError extends Error {
   constructor() {
@@ -395,28 +401,57 @@ function build() {
       {},
       "accepted",
     );
+    // A was deactivated through the entryway, whose security.revokeAccount
+    // (security-primitives.mjs:348-354) runs authority.revokeLocal
+    // (account-authority.mjs:217-238: deletes the oauth:tokens rows and the
+    // oauth:grants row) and legacy.revokeAccount (legacy-credentials.mjs:116-122:
+    // revokedAt on every session family). A pre-departure refresh family then
+    // fails with 400 ExpiredToken (legacy-credentials.mjs:25-26,450,521), and
+    // the PDS forwards getSession to the entryway, so L-old fails the same way.
+    // Source-derived expectations (GLM D-2b/D-2d condition 1), not policy.
     add(
       "F5",
       NSID("server.refreshSession"),
       "retained-pds",
       "A",
-      "R",
+      "R-old",
       tp,
       {},
-      "accepted",
+      "stale-token",
     );
-    for (const credential of ["L-old", "L-fresh"])
-      add(
-        "F5",
-        NSID("server.getSession"),
-        "retained-pds",
-        "A",
-        credential,
-        tp,
-        {},
-        afterExpiryOutcome(tp, "accepted"),
-      );
-    add("F5", "oauth.token.refresh", "entryway", "A", "O", tp, {}, null);
+    add(
+      "F5",
+      NSID("server.getSession"),
+      "retained-pds",
+      "A",
+      "L-old",
+      tp,
+      {},
+      "stale-token",
+    );
+    add(
+      "F5",
+      NSID("server.getSession"),
+      "retained-pds",
+      "A",
+      "L-fresh",
+      tp,
+      {},
+      afterExpiryOutcome(tp, "accepted"),
+    );
+    // The deleted OAuth grant makes the token endpoint answer 400
+    // `invalid_grant`, an auth-family code (DF-2/DF-3): refused-auth before
+    // expiry, stale-token after it.
+    add(
+      "F5",
+      "oauth.token.refresh",
+      "entryway",
+      "A",
+      "O",
+      tp,
+      {},
+      afterExpiryOutcome(tp, "refused-auth"),
+    );
     add(
       "F5",
       NSID("server.checkAccountStatus"),
@@ -632,6 +667,8 @@ export function matrixViolations(matrix = PROBE_MATRIX) {
       if (c.storeWrite || c.statusChange)
         problems.push(`build cell that changes state in ${key}`);
     } else nonBuildSeen = true;
+    // Scoped to matrix cells: C's activation in F6 is a runner transition, not
+    // a cell, so this rule never sees it.
     if (/\.activateAccount$/.test(c.probe) && c.group !== "build")
       problems.push(`activateAccount outside the build group in ${key}`);
     if (c.storeWrite && !STORE_WRITE_ACCOUNTS.includes(c.account))
@@ -682,6 +719,15 @@ export class ReceiptCoverageError extends Error {
 // A cell that could not be sent is written with this outcome and one of the
 // fixed reasons, never left out.
 export const NOT_PROBED = "not-probed";
+
+// Whether a DPoP nonce challenge was answered with one retry for this cell, so
+// "one request per cell" stays auditable. A fixed token; the nonce value is
+// never recorded.
+export const NONCE_CHALLENGE_RESULTS = Object.freeze([
+  "yes",
+  "no",
+  "not-applicable",
+]);
 export const NOT_PROBED_REASONS = Object.freeze([
   "token-expired-before-send",
   "credential-not-issued",
@@ -728,6 +774,7 @@ function validateRow(row) {
       GROUPS.includes(row?.group) &&
       GROUP_ACCOUNTS[row.group].includes(row?.account),
     comparison: comparisonIsValid(row),
+    nonceChallenge: NONCE_CHALLENGE_RESULTS.includes(row?.nonceChallenge),
     lifetime: LIFETIME_CLASSES.includes(row?.lifetime),
     outcome: notProbed || OUTCOMES.includes(row?.outcome),
     reason: notProbed
@@ -770,18 +817,21 @@ function notComparedFor(matrixCell) {
  * A matrix cell plus a classified observation, as one receipt row.
  * `lifetime` is the credential's class at send time (see `lifetimeClassOf`).
  * `comparison` applies to F8 and F9 (a) cells only (`COMPARISON_FIELDS`); when
- * omitted every field is "not-compared".
+ * omitted every field is "not-compared". `nonceChallenge` is yes, no or
+ * not-applicable (`NONCE_CHALLENGE_RESULTS`).
  */
 export function receiptRow(
   matrixCell,
   observation,
   lifetime,
   comparison = notComparedFor(matrixCell),
+  nonceChallenge = "not-applicable",
 ) {
   return {
     ...rowIdentity(matrixCell),
     lifetime,
     comparison,
+    nonceChallenge,
     outcome: observation.outcome,
     reason: null,
     code: observation.code,
@@ -795,6 +845,7 @@ export function notProbedRow(matrixCell, reason, lifetime = "unknown") {
     ...rowIdentity(matrixCell),
     lifetime,
     comparison: notComparedFor(matrixCell),
+    nonceChallenge: "not-applicable",
     outcome: NOT_PROBED,
     reason,
     code: null,
@@ -816,6 +867,7 @@ const ROW_FIELDS = Object.freeze([
   "code",
   "status",
   "comparison",
+  "nonceChallenge",
 ]);
 
 /**
