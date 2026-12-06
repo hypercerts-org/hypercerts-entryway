@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
-function origin(value) {
+export function httpsOrigin(value) {
   if (typeof value !== "string") throw new Error("Invalid HTTPS origin");
   let parsed;
   try {
@@ -44,13 +44,13 @@ export function projectIncomingAccess(access, project, routes) {
     throw new Error("Expected two configured destination origins");
   }
   const expected = [
-    ["pds", "pds3", origin(routes.sourceUrl)],
+    ["pds", "pds3", httpsOrigin(routes.sourceUrl)],
     // The CORS ingress serves the Entryway route in every profile.
-    ["application", "entryway-ingress", origin(routes.entrywayUrl)],
-    ["application", "pds1", origin(routes.destinationUrls[0])],
-    ["application", "pds2", origin(routes.destinationUrls[1])],
-    ["plc", "plc", origin(routes.plcUrl)],
-    ["application", "mail-capture", origin(routes.mailpitUrl)],
+    ["application", "entryway-ingress", httpsOrigin(routes.entrywayUrl)],
+    ["application", "pds1", httpsOrigin(routes.destinationUrls[0])],
+    ["application", "pds2", httpsOrigin(routes.destinationUrls[1])],
+    ["plc", "plc", httpsOrigin(routes.plcUrl)],
+    ["application", "mail-capture", httpsOrigin(routes.mailpitUrl)],
   ];
   if (new Set(expected.map((item) => item[2])).size !== expected.length) {
     throw new Error("Configured origins must be distinct");
@@ -65,7 +65,7 @@ export function projectIncomingAccess(access, project, routes) {
       matching[0].serviceType !== serviceType ||
       ![service].flat().includes(matching[0].service) ||
       matching[0].kind !== "exact" ||
-      origin(matching[0].url) !== expectedOrigin
+      httpsOrigin(matching[0].url) !== expectedOrigin
     ) {
       throw new Error("Missing, ambiguous or inconsistent sandbox endpoint");
     }

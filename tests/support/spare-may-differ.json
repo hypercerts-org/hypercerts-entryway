@@ -1,0 +1,24 @@
+{
+  "entries": [
+    "tests/support/departure-facts-build.mjs",
+    "tests/support/departure-facts-compose.mjs",
+    "tests/support/departure-facts-departure.mjs",
+    "tests/support/departure-facts-leg.mjs",
+    "tests/support/departure-facts-legs.mjs",
+    "tests/support/departure-facts-merge.mjs",
+    "tests/support/departure-facts-oauth.mjs",
+    "tests/support/departure-facts-owner-guard.mjs",
+    "tests/support/departure-facts-run.mjs",
+    "tests/support/departure-facts-snapshot.mjs",
+    "tests/support/departure-facts-transport.mjs",
+    "tests/support/run-departure-facts.sh",
+    "tests/support/helpers/departure-facts.mjs",
+    "tests/support/helpers/departure-facts-steps.mjs",
+    "tests/support/departure-facts-fakes.mjs",
+    "tests/support/departure-facts-stubs/**",
+    "tests/support/departure-facts-*.test.mjs",
+    "tests/support/helpers/departure-facts.test.mjs",
+    "tests/support/helpers/departure-facts-steps.test.mjs",
+    "tests/support/departure-facts-spare*"
+  ]
+}

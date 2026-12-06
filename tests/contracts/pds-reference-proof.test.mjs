@@ -49,6 +49,16 @@ const EXISTS = /PdsEnrollmentReferencesExist/;
 const hosts = ["one", "two", "three"];
 
 /**
+ * The PDS double of each test context. A context gets one `https.request`
+ * mock, however many worlds it builds: a second mock of the method in one
+ * context is restored after the test to the first mock, not to Node's
+ * function, which later files in the same process would then call. The world
+ * built last answers, with its own signing key, as when each world installed
+ * its own mock over the others.
+ */
+const pdsDoubles = new WeakMap();
+
+/**
  * Two real, completed and observed signups on hosts `one` and `two`, beside an
  * associated, empty host `three`. Built through the product registration path.
  * With `moves`, the hosts keep real repositories, so accounts can be moved
@@ -112,24 +122,29 @@ async function world(t, { moves, activate = false } = {}) {
     });
   } else {
     const signingKey = await Secp256k1Keypair.create();
-    t.mock.method(https, "request", (url, _options, respond) => {
-      const request = new EventEmitter();
-      request.write = () => true;
-      request.end = () =>
-        queueMicrotask(() => {
-          const response = Readable.from([
-            JSON.stringify(
-              new URL(url).pathname.endsWith("reserveSigningKey")
-                ? { signingKey: signingKey.did() }
-                : {},
-            ),
-          ]);
-          response.statusCode = 200;
-          response.headers = { "content-type": "application/json" };
-          respond(response);
-        });
-      return request;
-    });
+    if (!pdsDoubles.has(t)) {
+      const double = {};
+      pdsDoubles.set(t, double);
+      t.mock.method(https, "request", (url, _options, respond) => {
+        const request = new EventEmitter();
+        request.write = () => true;
+        request.end = () =>
+          queueMicrotask(() => {
+            const response = Readable.from([
+              JSON.stringify(
+                new URL(url).pathname.endsWith("reserveSigningKey")
+                  ? { signingKey: double.signingKey.did() }
+                  : {},
+              ),
+            ]);
+            response.statusCode = 200;
+            response.headers = { "content-type": "application/json" };
+            respond(response);
+          });
+        return request;
+      });
+    }
+    pdsDoubles.get(t).signingKey = signingKey;
   }
   const accounts = await createAccounts({
     db,
