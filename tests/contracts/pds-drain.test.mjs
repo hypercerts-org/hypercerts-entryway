@@ -944,7 +944,7 @@ test("releaseDeparted changes nothing and returns false while the move journal h
 
 // Cancelling a run.
 /** Item counts of a run: pending, admitted, complete and cancelled, in that
- * order. Nothing is `abandoned` in this file. */
+ * order. Nothing is `abandoned` unless the test says so. */
 const tally = (pending, admitted, complete, cancelled) => ({
   pending,
   admitted,
@@ -1291,6 +1291,61 @@ test("on a cancelled run an outcome is stored as given unless it is pending, whi
   assert.equal(after.state, "cancelled");
   assert.equal(after.version, run.version + 1);
   assert.deepEqual(after.counts, tally(0, 1, 1, 3));
+});
+
+test("an abandoned outcome is stored on a cancelled run under the id that holds the item, and is refused on an active run or under another id", async (t) => {
+  const { db, drains, place } = await fixture(t);
+  const [alice, bob] = [
+    await place("source", "alice"),
+    await place("source", "bob"),
+  ];
+  const carol = await place("other", "carol");
+  const stored = itemState(db);
+  const abandoned = { state: "abandoned", errorCode: null };
+  // An active run never has an abandoned item.
+  const active = await drains.start(
+    "other",
+    start(1, { commandKey: "drain-other" }),
+  );
+  await drains.recordAdmitted(active.id, carol, "transfer-carol");
+  await assert.rejects(
+    drains.recordOutcome(active.id, carol, "transfer-carol", abandoned),
+    /PdsDrainConflict/,
+  );
+  assert.deepEqual(await stored(carol), ["admitted", "transfer-carol", null]);
+
+  const run = await drains.start("source", start());
+  await drains.recordAdmitted(run.id, alice, "transfer-a");
+  await drains.recordAdmitted(run.id, bob, "transfer-b");
+  // Both moves have started, so the cancel leaves their items to finish.
+  await startedMove(db, "transfer-a");
+  await startedMove(db, "transfer-b");
+  assert.equal(
+    (await drains.cancel("source", run.id, run.version)).finishing,
+    2,
+  );
+  await drains.recordOutcome(run.id, alice, "transfer-a", abandoned);
+  assert.deepEqual(await stored(alice), ["abandoned", "transfer-a", null]);
+  // The same outcome again is a no-op. Under another id it is refused, and
+  // so is any later outcome for the item it ended.
+  await drains.recordOutcome(run.id, alice, "transfer-a", abandoned);
+  await assert.rejects(
+    drains.recordOutcome(run.id, bob, "transfer-old", abandoned),
+    /PdsDrainConflict/,
+  );
+  await assert.rejects(
+    drains.recordOutcome(run.id, alice, "transfer-a", {
+      state: "complete",
+      errorCode: null,
+    }),
+    /PdsDrainConflict/,
+  );
+  assert.deepEqual(await stored(bob), ["admitted", "transfer-b", null]);
+  const after = await drains.read("source");
+  assert.equal(after.state, "cancelled");
+  assert.equal(after.finishing, 1);
+  assert.deepEqual(after.counts, { ...tally(0, 1, 0, 0), abandoned: 1 });
+  assert.deepEqual(after.errors, []);
 });
 
 test("after a cancel a start with a new command key makes a new run with its own items, and leaves the cancelled run and the lifecycle as they were", async (t) => {

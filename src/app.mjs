@@ -196,6 +196,7 @@ export async function createApp({
     drains,
     move: (input) => migration.moveForDrain(input),
     transferStatus: (id) => migration.transferStatus(id),
+    abandon: (id) => migration.abandonUnstarted(id),
     sourceReadable,
     destinationEligible,
   });

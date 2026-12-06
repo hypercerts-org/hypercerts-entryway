@@ -139,24 +139,33 @@ async function fixture(t) {
   };
 }
 
-/** The two migration operations the worker uses, as one double. Every call is
- * recorded, and each transfer id keeps the phase its move is in. `behave`
- * sets what a call leaves behind: the phase of its move, and an error to
- * throw. A call writes its move to its journal once it is admitted; until
- * then no move exists under the id. `hold` keeps one account's calls at that
- * `arrived` reports the next call. With `authorize`, a call asks it at that
- * point, as the real move asks the drain store inside its admission, and a
- * refusal leaves no move. With `db`, the journal is also the database's, as
- * the real move's is, so the store's cancel can tell which moves exist. */
+/** The three migration operations the worker uses, as one double: `move`,
+ * `transferStatus` and `abandon`. Every call is recorded, and each transfer
+ * id keeps the phase its move is in. `behave` sets what a call leaves behind:
+ * the phase of its move, and an error to throw. A call writes its move to its
+ * journal once it is admitted; until then no move exists under the id.
+ * `hold` keeps one account's calls at that `arrived` reports the next call.
+ * With `authorize`, a call asks it at that point, as the real move asks the
+ * drain store inside its admission, and a refusal leaves no move. With `db`,
+ * the journal is also the database's, as the real move's is, so the store's
+ * cancel can tell which moves exist. `abandon` gives up the moves of the
+ * accounts in `abandonable`, as the real move gives up one that has not
+ * started, and keeps every other move. */
 function moves({ db, authorize } = {}) {
   const phases = new Map();
   const calls = [];
   const arrivals = [];
   const holds = new Map();
+  /** Accounts whose move `abandon` gives up; every other move it keeps. */
+  const abandonable = new Set();
+  /** Every transfer id the worker asked to give up. */
+  const abandons = [];
   let behaviour = async () => ({ phase: "complete" });
   return {
     calls,
     phases,
+    abandonable,
+    abandons,
     behave(next) {
       behaviour = next;
     },
@@ -216,7 +225,20 @@ function moves({ db, authorize } = {}) {
     },
     async transferStatus(transferId) {
       const move = phases.get(transferId);
-      return move ? { id: transferId, ...move } : null;
+      return move ? { id: transferId, abandoned: false, ...move } : null;
+    },
+    /** Answers as the real move does: "abandoned" for a move that has not
+     * started, "kept" for any other. */
+    async abandon(transferId) {
+      abandons.push(transferId);
+      const move = phases.get(transferId);
+      if (!move || !abandonable.has(move.did)) return "kept";
+      Object.assign(move, {
+        phase: "refused",
+        lastError: null,
+        abandoned: true,
+      });
+      return "abandoned";
     },
   };
 }
@@ -231,6 +253,7 @@ function worker(f, m, { drains = f.drains, hosts = ["source"] } = {}) {
     drains,
     move: m.move,
     transferStatus: m.transferStatus,
+    abandon: m.abandon,
     sourceReadable: async (hostId) => {
       gate.asked.push(`source:${hostId}`);
       return !gate.unreadable.has(hostId);
@@ -1104,4 +1127,178 @@ test("the host's run is its active run, whatever the clock says of an earlier on
       .version,
     first.version + 1,
   );
+});
+
+/** A cancelled run with one item `admitted` under a move that stopped
+ * unfinished: what a cancel leaves to finish. */
+async function cancelledWithUnfinishedMove(t) {
+  const f = await fixture(t);
+  const alice = await f.place("source", "alice");
+  const run = await f.drains.start("source", start());
+  const m = moves({ db: f.db });
+  m.behave(async () => ({
+    phase: "source-frozen",
+    lastError: "OperationRecoveryRequired",
+    error: new HttpError(409, "OperationRecoveryRequired", "Paused"),
+  }));
+  await worker(f, m).drainHosts();
+  const id = (await f.item(alice)).transfer_id;
+  const cancelled = await f.drains.cancel("source", run.id, run.version);
+  assert.equal(cancelled.finishing, 1);
+  return { f, m, alice, id, cancelled };
+}
+
+test("on a cancelled run one pass gives up the item whose move has not started: it calls abandon once, the item ends abandoned with no error, and finishing drops by one", async (t) => {
+  const { f, m, alice, id, cancelled } = await cancelledWithUnfinishedMove(t);
+  m.abandonable.add(alice);
+  await worker(f, m).drainHosts();
+  assert.deepEqual(m.abandons, [id]);
+  assert.deepEqual(await f.stored(alice), ["abandoned", id, null]);
+  const after = await f.report();
+  assert.equal(after.state, "cancelled");
+  assert.equal(after.finishing, cancelled.finishing - 1);
+  assert.deepEqual(after.counts, { ...tally(0, 0, 0, 0), abandoned: 1 });
+  assert.deepEqual(after.errors, []);
+  // An item that ended is not asked about again, and nothing is started.
+  await worker(f, m).drainHosts();
+  assert.deepEqual(m.abandons, [id]);
+  assert.deepEqual(moved(m), [alice]);
+});
+
+test("on a cancelled run the item of a move that cannot be given up stays admitted with its error, and completes when the move does", async (t) => {
+  const { f, m, alice, id } = await cancelledWithUnfinishedMove(t);
+  await worker(f, m).drainHosts();
+  assert.deepEqual(m.abandons, [id]);
+  assert.deepEqual(await f.stored(alice), [
+    "admitted",
+    id,
+    "OperationRecoveryRequired",
+  ]);
+  assert.equal((await f.report()).finishing, 1);
+  // Asked again on the next pass, for as long as the move is unfinished.
+  await worker(f, m).drainHosts();
+  assert.deepEqual(m.abandons, [id, id]);
+  assert.deepEqual(await f.stored(alice), [
+    "admitted",
+    id,
+    "OperationRecoveryRequired",
+  ]);
+  Object.assign(m.phases.get(id), { phase: "complete", lastError: null });
+  await worker(f, m).drainHosts();
+  assert.deepEqual(m.abandons, [id, id], "a move that ended is not asked");
+  assert.deepEqual(await f.stored(alice), ["complete", id, null]);
+  assert.equal((await f.report()).finishing, 0);
+});
+
+test(
+  "a worker that dies between the abandon and its record leaves the item admitted; the next worker's pass ends it abandoned from what the move saved, without asking again",
+  // A held pass that a failed assertion leaves pending must fail the test,
+  // not hang the suite, on PostgreSQL as on SQLite.
+  { timeout: 120_000 },
+  async (t) => {
+    const { f, m, alice, id } = await cancelledWithUnfinishedMove(t);
+    m.abandonable.add(alice);
+    // The first worker is told the move was given up and never gets to record
+    // that: its pass does not come back.
+    let gaveUp;
+    const abandoned = new Promise((resolve) => {
+      gaveUp = () => resolve("given up");
+    });
+    const dying = worker(f, {
+      ...m,
+      async abandon(transferId) {
+        await m.abandon(transferId);
+        gaveUp();
+        await new Promise(() => {});
+      },
+    });
+    // A pass that never comes back must not reject unobserved. A pass that
+    // does come back did not give the move up.
+    const pass = dying.drainHosts().catch(() => {});
+    assert.equal(
+      await Promise.race([abandoned, pass.then(() => "ended")]),
+      "given up",
+    );
+    assert.equal((await m.transferStatus(id)).abandoned, true);
+    assert.deepEqual(await f.stored(alice), [
+      "admitted",
+      id,
+      "OperationRecoveryRequired",
+    ]);
+    await worker(f, m).drainHosts();
+    assert.deepEqual(
+      m.abandons,
+      [id],
+      "the move is not asked to be given up twice",
+    );
+    assert.deepEqual(await f.stored(alice), ["abandoned", id, null]);
+    assert.equal((await f.report()).finishing, 0);
+  },
+);
+
+test("what abandon answers is not read: the item ends abandoned only when the move's saved state says so, and stays admitted when the answer says abandoned but the move does not", async (t) => {
+  const { f, m, alice, id } = await cancelledWithUnfinishedMove(t);
+  // The move answers "abandoned", but its saved state, as after a crash, is
+  // still unfinished.
+  const answering = worker(f, {
+    ...m,
+    async abandon(transferId) {
+      m.abandons.push(transferId);
+      return "abandoned";
+    },
+  });
+  await answering.drainHosts();
+  assert.deepEqual(m.abandons, [id]);
+  assert.deepEqual(await f.stored(alice), [
+    "admitted",
+    id,
+    "OperationRecoveryRequired",
+  ]);
+  assert.equal((await f.report()).finishing, 1);
+  // Another node then gives the move up: the saved state ends the item.
+  Object.assign(m.phases.get(id), {
+    phase: "refused",
+    lastError: null,
+    abandoned: true,
+  });
+  await answering.drainHosts();
+  assert.deepEqual(m.abandons, [id], "an ended move is not asked");
+  assert.deepEqual(await f.stored(alice), ["abandoned", id, null]);
+});
+
+test("on an active run abandon is never called, not for an unfinished move nor for an item not started; only the pass after a cancel calls it", async (t) => {
+  const f = await fixture(t);
+  const [alice, bob] = [
+    await f.place("source", "alice"),
+    await f.place("source", "bob"),
+  ];
+  const run = await f.drains.start("source", start());
+  const m = moves({ db: f.db });
+  m.abandonable.add(alice).add(bob);
+  m.behave(async () => ({
+    phase: "source-frozen",
+    lastError: "OperationRecoveryRequired",
+    error: new HttpError(409, "OperationRecoveryRequired", "Paused"),
+  }));
+  const { drainHosts, gate } = worker(f, m);
+  await drainHosts();
+  // The destination then stops taking accounts, so the second account is
+  // never started.
+  gate.ineligible.add("target");
+  await drainHosts();
+  const id = (await f.item(alice)).transfer_id;
+  assert.deepEqual(await f.stored(alice), [
+    "admitted",
+    id,
+    "OperationRecoveryRequired",
+  ]);
+  assert.deepEqual(await f.stored(bob), ["pending", null, null]);
+  assert.deepEqual(m.abandons, []);
+  // The cancel ends the run. Its pass gives up the unfinished move.
+  const cancelled = await f.drains.cancel("source", run.id, run.version);
+  assert.equal(cancelled.finishing, 1);
+  await drainHosts();
+  assert.deepEqual(m.abandons, [id]);
+  assert.deepEqual(await f.stored(alice), ["abandoned", id, null]);
+  assert.deepEqual(await f.stored(bob), ["cancelled", null, null]);
 });

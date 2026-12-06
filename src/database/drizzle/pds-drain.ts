@@ -13,7 +13,12 @@ import type {
 } from "../pds-drain.port.js";
 
 const maxReportedErrors = 50;
-const outcomeStates: readonly string[] = ["pending", "admitted", "complete"];
+const outcomeStates: readonly string[] = [
+  "pending",
+  "admitted",
+  "complete",
+  "abandoned",
+];
 
 const validText = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= 128;
@@ -90,6 +95,21 @@ export function createPdsDrainStore(
     const run = await readRun(drainId);
     if (run?.state !== "active") throw new Error("PdsDrainConflict");
     return run;
+  }
+  /** The state an outcome is stored under. Only `pending` and `abandoned`
+   * depend on the run. A run that is no longer active starts nothing again,
+   * so a pending item ends cancelled. An abandoned move was given up by a
+   * cancel, so an active run refuses that outcome. */
+  async function settledOutcome(
+    drainId: string,
+    state: PdsDrainItemState,
+  ): Promise<PdsDrainItemState> {
+    if (state !== "pending" && state !== "abandoned") return state;
+    const run = await readRun(drainId);
+    if (state === "pending" && run?.state !== "active") return "cancelled";
+    if (state === "abandoned" && run?.state === "active")
+      throw new Error("PdsDrainConflict");
+    return state;
   }
   /** The host's current run: what every question about "the host's run" asks,
    * as the status read and the worker do. It is the host's active run if it
@@ -381,11 +401,7 @@ export function createPdsDrainStore(
       )
         throw new Error("InvalidPdsDrainRequest");
       await db.transact(async () => {
-        // Only a `pending` outcome depends on the run. A run that is no
-        // longer active starts nothing again, so the item ends cancelled.
-        let state: PdsDrainItemState = outcome.state;
-        if (state === "pending" && (await readRun(drainId))?.state !== "active")
-          state = "cancelled";
+        const state = await settledOutcome(drainId, outcome.state);
         // Fenced by the transfer that holds the item: an outcome from a
         // superseded transfer matches nothing.
         const changed = await db.update(

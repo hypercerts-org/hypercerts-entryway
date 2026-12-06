@@ -6,7 +6,11 @@ export type PdsDrainItemState =
   | "cancelled"
   | "abandoned";
 /** States a worker may record for an item it still owns. */
-export type PdsDrainOutcomeState = "pending" | "admitted" | "complete";
+export type PdsDrainOutcomeState =
+  | "pending"
+  | "admitted"
+  | "complete"
+  | "abandoned";
 
 export interface PdsDrainStartRequest {
   revision: number;
@@ -76,7 +80,9 @@ export interface PdsDrainStore {
    * outcome from a superseded transfer is `PdsDrainConflict`. Replaying an
    * outcome the item already has is a no-op.
    * On a run that is no longer active nothing is started again: a `pending`
-   * outcome is stored as `cancelled`.
+   * outcome is stored as `cancelled`. An `abandoned` outcome, the move a
+   * cancel gave up, is stored only on a run that is not active; on an active
+   * run it is `PdsDrainConflict` and changes nothing.
    */
   recordOutcome(
     drainId: string,
