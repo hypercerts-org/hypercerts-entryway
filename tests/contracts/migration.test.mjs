@@ -4053,3 +4053,32 @@ test("a drain move for an account with another account operation pending is refu
   assert.deepEqual(f.state.calls, []);
   assert.deepEqual(await f.db.list("migration:history"), []);
 });
+
+test("replaying a completed drain move after the account moved on under another id answers the saved move with no effect", async (t) => {
+  const f = await fixture(t, { thirdHost: true });
+  const first = await f.migration.moveForDrain(drainMove(f));
+  assert.deepEqual(first, completedDrainMove(f));
+  const onward = await f.migration.moveForDrain(
+    drainMove(f, {
+      sourcePdsId: "pds2",
+      targetPdsId: "pds3",
+      transferId: "transfer-2",
+      drainId: "drain-2",
+    }),
+  );
+  assert.deepEqual(onward, {
+    ...completedDrainMove(f, "transfer-2"),
+    pdsId: "pds3",
+  });
+  assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds3");
+  const before = await effects(f);
+  const operations = JSON.stringify(await f.db.read("authority_operations"));
+  const replay = await f.migration.moveForDrain(drainMove(f));
+  assert.deepEqual(replay, first);
+  assert.equal(await effects(f), before, "no PDS call and no stored change");
+  assert.equal(
+    JSON.stringify(await f.db.read("authority_operations")),
+    operations,
+    "no account operation was admitted",
+  );
+});
