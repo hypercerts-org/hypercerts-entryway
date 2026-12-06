@@ -17,6 +17,12 @@ const outcomeStates: readonly string[] = ["pending", "admitted", "complete"];
 const validText = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= 128;
 
+/** The account write path (`assertAccountShape`, accounts/rules.ts) accepts any
+ * DID that starts with `did:` and bounds its length nowhere; items are copied
+ * from account rows, so the same rule applies here. */
+const validDid = (value: unknown): value is string =>
+  typeof value === "string" && value.startsWith("did:");
+
 function validStart(hostId: unknown, request: PdsDrainStartRequest): boolean {
   return (
     typeof hostId === "string" &&
@@ -242,7 +248,7 @@ export function createPdsDrainStore(
       );
     },
     async recordAdmitted(drainId, did, transferId) {
-      if (!validText(did) || !validText(transferId))
+      if (!validDid(did) || !validText(transferId))
         throw new Error("InvalidPdsDrainRequest");
       await db.transact(async () => {
         const [holder] = await db.read("pds_host_drain_items", {
@@ -271,14 +277,17 @@ export function createPdsDrainStore(
           throw new Error("PdsDrainConflict");
       });
     },
-    async recordOutcome(drainId, did, outcome) {
+    async recordOutcome(drainId, did, transferId, outcome) {
       if (
-        !validText(did) ||
+        !validDid(did) ||
+        !validText(transferId) ||
         !outcomeStates.includes(outcome.state) ||
         (outcome.errorCode !== null && !validText(outcome.errorCode))
       )
         throw new Error("InvalidPdsDrainRequest");
       await db.transact(async () => {
+        // Fenced by the transfer that holds the item: an outcome from a
+        // superseded transfer matches nothing.
         const changed = await db.update(
           "pds_host_drain_items",
           {
@@ -289,10 +298,21 @@ export function createPdsDrainStore(
           and(
             eq(items.drain_id, drainId),
             eq(items.did, did),
+            eq(items.transfer_id, transferId),
             inArray(items.state, ["pending", "admitted"]),
           )!,
         );
-        if (changed !== 1) throw new Error("PdsDrainConflict");
+        if (changed === 1) return;
+        // An exact replay of an outcome already recorded is a no-op.
+        const [item] = await db.read("pds_host_drain_items", {
+          where: and(eq(items.drain_id, drainId), eq(items.did, did)),
+        });
+        if (
+          item?.transfer_id !== transferId ||
+          item.state !== outcome.state ||
+          item.last_error_code !== outcome.errorCode
+        )
+          throw new Error("PdsDrainConflict");
       });
     },
     async complete(drainId, expectedVersion) {
