@@ -31,6 +31,27 @@ function withoutComments(markup) {
   return text + markup.slice(cursor);
 }
 
+// Linear button lookup: locate each opening tag, then slice to the next
+// "</button" with indexOf instead of a regex with a nested comment quantifier.
+function findButton(markup, label) {
+  const lower = markup.toLowerCase();
+  for (const opening of markup.matchAll(
+    /<button\b((?:[^>"']|"[^"]*"|'[^']*')*)>/gi,
+  )) {
+    const start = opening.index + opening[0].length;
+    const end = lower.indexOf("</button", start);
+    if (end === -1) continue;
+    const closing = /\s*>/y;
+    closing.lastIndex = end + 8;
+    if (!closing.test(markup)) continue;
+    const text = markup.slice(start, end);
+    const stripped = withoutComments(text);
+    if (stripped.includes("<")) continue;
+    if (stripped.trim() === label) return { markup: opening[1], label: text };
+  }
+  return undefined;
+}
+
 function callbackResponse(mode, redirect, state) {
   const response = fakeResponse();
   const set = response.set;
@@ -123,13 +144,9 @@ function assertFormPost(response, expected) {
   );
   assert.deepEqual(fields.sort(), Object.entries(expected).sort());
 
-  const button = [
-    ...fieldsMarkup.matchAll(
-      /<button\b((?:[^>"']|"[^"]*"|'[^']*')*)>([^<]*(?:<!--[^]*?-->[^<]*)*)<\/button\s*>/gi,
-    ),
-  ].find(([, , label]) => withoutComments(label).trim() === "Continue");
+  const button = findButton(fieldsMarkup, "Continue");
   assert.ok(button, "missing manual Continue button inside the callback form");
-  const submit = attributes(button[1]);
+  const submit = attributes(button.markup);
   assert.ok(
     !["disabled", "form", "formaction", "formmethod"].some((name) =>
       Object.hasOwn(submit, name),
@@ -261,4 +278,35 @@ test("authorizationRedirect form_post: independent renders bind fresh CSP nonces
       ...outcomes.success,
     });
   assert.ok(render() !== render(), "form_post responses reused a script nonce");
+});
+
+test("button lookup handles hydration comments and adversarial comment runs quickly", () => {
+  const attrsOf = (found) => found?.markup.trim();
+  assert.equal(
+    attrsOf(
+      findButton(
+        '<button type="submit"><!---->Continue<!----></button>',
+        "Continue",
+      ),
+    ),
+    'type="submit"',
+  );
+  assert.equal(
+    attrsOf(findButton("<button>Con<!-- note -->tinue</button >", "Continue")),
+    "",
+  );
+  assert.equal(
+    findButton("<button>Continue<b>x</b></button>", "Continue"),
+    undefined,
+  );
+  assert.equal(findButton("<button>Other</button>", "Continue"), undefined);
+  const runs = "--><!-".repeat(50000);
+  const adversarial = [
+    `<button id="x">${runs}--></button>`,
+    `<button id="x">${runs}-->`,
+  ];
+  const started = performance.now();
+  for (const markup of adversarial)
+    assert.equal(findButton(markup, "Continue"), undefined);
+  assert.ok(performance.now() - started < 1000, "button lookup is not linear");
 });
