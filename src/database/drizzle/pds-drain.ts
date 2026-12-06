@@ -139,6 +139,57 @@ export function createPdsDrainStore(
     return added;
   }
 
+  /** Cancels every item of a run whose move has not started: each `pending`
+   * item, and each `admitted` item that has no move under its id. An admitted
+   * item whose move has started is left to finish. A move exists under an id
+   * once the move journal holds a row for it, as `releaseDeparted` reads it;
+   * only the row is read. An item without an id has no move to look up. */
+  async function closeUnstarted(run: StoredRow<"pds_host_drains">) {
+    const closed = {
+      state: "cancelled",
+      last_error_code: null,
+      updated_at: await db.databaseTime(),
+    };
+    await db.update(
+      "pds_host_drain_items",
+      closed,
+      and(eq(items.drain_id, run.id), eq(items.state, "pending"))!,
+    );
+    const admitted = await db.read("pds_host_drain_items", {
+      where: and(eq(items.drain_id, run.id), eq(items.state, "admitted")),
+    });
+    const withId = admitted
+      .map((item) => item.transfer_id)
+      .filter((id): id is string => id !== null);
+    const started = new Set(
+      withId.length === 0
+        ? []
+        : (
+            await db.read("key_value_state", {
+              where: and(
+                eq(journal.namespace, "migration:history"),
+                inArray(journal.key, withId),
+              ),
+            })
+          ).map((row) => row.key),
+    );
+    const unstarted = admitted.filter(
+      (item) => item.transfer_id === null || !started.has(item.transfer_id),
+    );
+    if (unstarted.length > 0)
+      await db.update(
+        "pds_host_drain_items",
+        closed,
+        and(
+          eq(items.drain_id, run.id),
+          inArray(
+            items.did,
+            unstarted.map((item) => item.did),
+          ),
+        )!,
+      );
+  }
+
   return {
     async start(hostId, request) {
       if (!validStart(hostId, request))
@@ -477,53 +528,7 @@ export function createPdsDrainStore(
           )!,
         );
         if (ended !== 1) throw new Error("PdsDrainConflict");
-        const closed = {
-          state: "cancelled",
-          last_error_code: null,
-          updated_at: now,
-        };
-        await db.update(
-          "pds_host_drain_items",
-          closed,
-          and(eq(items.drain_id, run.id), eq(items.state, "pending"))!,
-        );
-        // An admitted item whose move has started is left to finish. A move
-        // exists under an id once the move journal holds a row for it, as
-        // `releaseDeparted` reads it; only the row is read. An item without
-        // an id has no move to look up.
-        const admitted = await db.read("pds_host_drain_items", {
-          where: and(eq(items.drain_id, run.id), eq(items.state, "admitted")),
-        });
-        const withId = admitted
-          .map((item) => item.transfer_id)
-          .filter((id): id is string => id !== null);
-        const started = new Set(
-          withId.length === 0
-            ? []
-            : (
-                await db.read("key_value_state", {
-                  where: and(
-                    eq(journal.namespace, "migration:history"),
-                    inArray(journal.key, withId),
-                  ),
-                })
-              ).map((row) => row.key),
-        );
-        const unstarted = admitted.filter(
-          (item) => item.transfer_id === null || !started.has(item.transfer_id),
-        );
-        if (unstarted.length > 0)
-          await db.update(
-            "pds_host_drain_items",
-            closed,
-            and(
-              eq(items.drain_id, run.id),
-              inArray(
-                items.did,
-                unstarted.map((item) => item.did),
-              ),
-            )!,
-          );
+        await closeUnstarted(run);
         const updated = await readRun(run.id);
         if (!updated) throw new Error("PdsDrainConflict");
         return summarize(updated);
