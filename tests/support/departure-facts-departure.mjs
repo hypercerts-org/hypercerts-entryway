@@ -6,7 +6,10 @@
 // fixed-token stage errors that carry no response and no identifier.
 import { randomBytes } from "node:crypto";
 import { checked } from "./helpers/departure-facts.mjs";
-import { waitForMailpitCode } from "./helpers/mailpit.mjs";
+import {
+  countMailpitMessages,
+  waitForMailpitCode,
+} from "./helpers/mailpit.mjs";
 import { bearer } from "./departure-facts-transport.mjs";
 
 export class StageFailedError extends Error {
@@ -308,18 +311,29 @@ export async function cutover({
  * managed PDS: it forwards `requestPlcOperationSignature` to Entryway, which
  * mails its own eight-digit code ("Your Entryway verification code") and
  * consumes it as the `token` of `signPlcOperation`. The stock PDS message
- * ("PLC Update Operation Requested") never arrives. The message must be for the
- * recipient, newer than `since`, and not one this reader returned before.
+ * ("PLC Update Operation Requested") never arrives. The message is bound to
+ * the request by uniqueness, not by wording: it must be for the recipient,
+ * newer than `since`, not one this reader returned before, and the only such
+ * message. Otherwise the read is ambiguous and fails without a code, so a
+ * wrong code is never sent to be signed.
  */
 export function createMailboxReader({ transport }) {
   const returned = new Set();
   return async ({ recipient, since }) => {
+    const excludeIds = [...returned];
     const { code, messageId } = await waitForMailpitCode({
       recipient,
       since,
-      excludeIds: [...returned],
+      excludeIds,
       baseUrl: transport.origins.mailpit,
     });
+    const matching = await countMailpitMessages({
+      recipient,
+      since,
+      excludeIds,
+      baseUrl: transport.origins.mailpit,
+    });
+    if (matching !== 1) throw new Error("plc-mail-ambiguous");
     returned.add(messageId);
     return code;
   };
