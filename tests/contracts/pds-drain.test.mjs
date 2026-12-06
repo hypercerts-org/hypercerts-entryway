@@ -969,6 +969,10 @@ const startedMove = (db, transferId) =>
     key: transferId,
     value: "opaque: the drain store does not read the journal",
   });
+/** Lets the database clock move on before another run is started on the same
+ * host. A run's `created_at` counts milliseconds, and two runs of a host made
+ * in the same one are told apart by their random ids. */
+const clockTick = () => new Promise((resolve) => setTimeout(resolve, 5));
 /** State, transfer id and error code of one stored item. */
 const itemState = (db) => async (did) => {
   const { state, transfer_id, last_error_code } = (
@@ -1097,6 +1101,7 @@ test("the same cancel answers the same run; another version, a run that is over 
     );
   assert.deepEqual(await snapshot(), before);
   // A run that completed is not cancelled either.
+  await clockTick();
   const second = await drains.start(
     "source",
     start(2, { commandKey: "drain-2" }),
@@ -1273,6 +1278,7 @@ test("after a cancel a start with a new command key makes a new run with its own
   const draining = await host("source");
   // The host is still draining, so the start names the version the first
   // start left it at.
+  await clockTick();
   const second = await drains.start(
     "source",
     start(draining.lifecycleVersion, { commandKey: "drain-2" }),
@@ -1306,6 +1312,7 @@ test("cancelling a new run leaves an earlier run's item for the same account as 
   await startedMove(db, "transfer-1");
   await drains.cancel("source", first.version);
   // A new run makes its own item for the account. Its move has not started.
+  await clockTick();
   const second = await drains.start(
     "source",
     start(2, { commandKey: "drain-2" }),
