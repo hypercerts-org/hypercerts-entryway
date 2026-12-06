@@ -17,6 +17,20 @@ const outcomes = {
   },
 };
 
+// The renderer emits hydration markers (<!---->) around component text.
+function withoutComments(markup) {
+  let text = "";
+  let cursor = 0;
+  for (let open = markup.indexOf("<!--"); open !== -1; ) {
+    text += markup.slice(cursor, open);
+    const close = markup.indexOf("-->", open + 4);
+    assert.notEqual(close, -1, "unterminated comment in button label");
+    cursor = close + 3;
+    open = markup.indexOf("<!--", cursor);
+  }
+  return text + markup.slice(cursor);
+}
+
 function callbackResponse(mode, redirect, state) {
   const response = fakeResponse();
   const set = response.set;
@@ -44,6 +58,7 @@ function callbackResponse(mode, redirect, state) {
   return response;
 }
 
+// Tag attributes may hold a literal '>' inside quotes, which the renderer leaves unescaped.
 function attributes(markup) {
   return Object.fromEntries(
     Array.from(
@@ -63,7 +78,8 @@ function decodedAttribute(value) {
   const named = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
   const entity = /&(amp|lt|gt|quot|apos|#\d+|#x[\da-f]+);/gi;
   assert.ok(
-    !/[&<>]/.test(value.replace(entity, "")),
+    // A literal ">" is valid inside a quoted attribute value.
+    !/[&<]/.test(value.replace(entity, "")),
     "unescaped HTML attribute",
   );
   return value.replace(entity, (_, reference) => {
@@ -84,7 +100,9 @@ function assertFormPost(response, expected) {
   assert.equal(typeof response.body, "string", "missing HTML response body");
 
   const forms = [
-    ...response.body.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form\s*>/gi),
+    ...response.body.matchAll(
+      /<form\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/form\s*>/gi,
+    ),
   ];
   assert.equal(forms.length, 1, "expected one callback form");
   const [, formMarkup, fieldsMarkup] = forms[0];
@@ -92,7 +110,7 @@ function assertFormPost(response, expected) {
   assert.equal(form.method?.toLowerCase(), "post");
   assert.equal(decodedAttribute(form.action), callback);
   const fields = Array.from(
-    fieldsMarkup.matchAll(/<input\b([^>]*)>/gi),
+    fieldsMarkup.matchAll(/<input\b((?:[^>"']|"[^"]*"|'[^']*')*)>/gi),
     ([, markup]) => {
       const input = attributes(markup);
       assert.equal(input.type?.toLowerCase(), "hidden");
@@ -105,9 +123,11 @@ function assertFormPost(response, expected) {
   );
   assert.deepEqual(fields.sort(), Object.entries(expected).sort());
 
-  const button = fieldsMarkup.match(
-    /<button\b([^>]*)>\s*Continue\s*<\/button\s*>/i,
-  );
+  const button = [
+    ...fieldsMarkup.matchAll(
+      /<button\b((?:[^>"']|"[^"]*"|'[^']*')*)>([^<]*(?:<!--[^]*?-->[^<]*)*)<\/button\s*>/gi,
+    ),
+  ].find(([, , label]) => withoutComments(label).trim() === "Continue");
   assert.ok(button, "missing manual Continue button inside the callback form");
   const submit = attributes(button[1]);
   assert.ok(
@@ -121,7 +141,9 @@ function assertFormPost(response, expected) {
   // Locate script elements by tag boundaries rather than a closing-tag regex:
   // any "</script" prefix ends a script per the HTML tokenizer, whatever follows.
   const lowerBody = response.body.toLowerCase();
-  const scriptOpenings = [...response.body.matchAll(/<script\b([^>]*)>/gi)];
+  const scriptOpenings = [
+    ...response.body.matchAll(/<script\b((?:[^>"']|"[^"]*"|'[^']*')*)>/gi),
+  ];
   assert.equal(scriptOpenings.length, 1, "expected one auto-submit script");
   assert.equal(
     lowerBody.split("</script").length - 1,
