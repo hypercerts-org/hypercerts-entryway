@@ -120,6 +120,24 @@ const allowed = [
     reason:
       "pending note describing behaviour compared with stock 0.5.36 when written; not re-observed on the recorded release",
   },
+  {
+    file: "tests/support/outgoing-moover-fork-surface.mjs",
+    version: "0.10.0",
+    reason:
+      "provenance table: the @atproto/oauth-client version the fork's lockfile or this repository resolves, a different package from @atproto/pds",
+  },
+  {
+    file: "tests/support/outgoing-moover-fork-surface.mjs",
+    version: "0.4.12",
+    reason:
+      "provenance table: the @atproto-labs/handle-resolver version the fork's lockfile or this repository resolves, a different package from @atproto/pds",
+  },
+  {
+    file: "tests/support/outgoing-moover-fork-surface.mjs",
+    version: "0.5.10",
+    reason:
+      "provenance table: the @atproto/oauth-scopes version the fork's lockfile or this repository resolves, a different package from @atproto/pds",
+  },
 ];
 
 const exempt = [
