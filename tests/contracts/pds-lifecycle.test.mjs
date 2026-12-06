@@ -1615,6 +1615,251 @@ test("release rejects source-labelled attempts to either destination alias", asy
   }
 });
 
+test("release of an unstarted move takes a reserved or a refused reservation that holds nothing but settled probes, refuses every other reservation without changing anything, and releaseUnused answers as before", async (t) => {
+  const { createPdsPlacement } =
+    await import("../../dist/src/database/drizzle/pds-placement.js");
+  const { createOperationOwnershipStore } =
+    await import("../../dist/src/database/drizzle/operation-ownership.js");
+  const { db, first, trust } = await fixture(t);
+  await onboard(first, "host");
+  await sample(first, "host", true);
+  await sample(first, "host", true);
+  await first.lifecycle.transition("host", "enable", 1, 0, "enable");
+  const owner = createOperationOwnershipStore(db);
+  const placement = createPdsPlacement(
+    db,
+    () => trust,
+    () => "policy",
+  );
+  let moves = 0;
+  /** A managed move's reservation under an operation of its own, with what
+   * `leave` recorded on it. */
+  const reserved = async (leave) => {
+    const claim = await owner.acquire({
+      resource: `unstarted:${moves++}`,
+      kind: "managed-migration",
+      requestDigest: "a".repeat(64),
+      workerId: "worker",
+      leaseMs: 60000,
+    });
+    const saved = await placement.reserve(
+      claim,
+      "managed-migration",
+      claim.requestDigest,
+      ["managed-migration:v1"],
+      "host",
+    );
+    await leave(claim, saved);
+    return { claim, saved };
+  };
+  const probe = (target) => ({
+    step: "probe-target",
+    target,
+    method: "com.atproto.admin.getAccountInfo",
+    intentDigest: "b".repeat(64),
+  });
+  const reserveKey = (saved) => ({
+    step: "reserve-target-key:head",
+    target: saved.public_target,
+    method: "com.atproto.server.reserveSigningKey",
+    intentDigest: "c".repeat(64),
+  });
+  /** An attempt recorded for the operation, settled unless asked otherwise. */
+  const attempt = async (claim, input, settled = true) => {
+    const begun = await owner.beginExternal(claim, input);
+    if (settled) await owner.acknowledgeExternal(claim, begun, null);
+    return begun;
+  };
+  /** What is left on a move's reservation; whether the destination then
+   * refuses it; and what `releaseUnstarted` and `releaseUnused` answer:
+   * `conflict`, or the word the release resolves with. */
+  const left = [
+    [
+      "an acknowledged probe",
+      (claim, saved) => attempt(claim, probe(saved.public_target)),
+      false,
+      "released",
+      "conflict",
+    ],
+    [
+      "a rejected probe",
+      async (claim, saved) => {
+        const begun = await owner.beginExternal(
+          claim,
+          probe(saved.public_target),
+        );
+        await db.update(
+          "external_operation_attempts",
+          {
+            state: "rejected",
+            result: JSON.stringify({
+              status: 400,
+              error: "InvalidRequest",
+              reason: "invalid-signature",
+            }),
+          },
+          eq(db.tables.external_operation_attempts.id, begun.id),
+        );
+      },
+      false,
+      "released",
+      "conflict",
+    ],
+    ["no attempt", () => {}, false, "released", "released"],
+    [
+      "no attempt, and the destination refuses",
+      () => {},
+      true,
+      "released",
+      "released",
+    ],
+    [
+      "an acknowledged probe, and the destination refuses",
+      (claim, saved) => attempt(claim, probe(saved.public_target)),
+      true,
+      "released",
+      "conflict",
+    ],
+    [
+      "a probe still dispatched",
+      (claim, saved) => attempt(claim, probe(saved.public_target), false),
+      false,
+      "conflict",
+      "conflict",
+    ],
+    [
+      "a probe of another target",
+      (claim) => attempt(claim, probe("https://elsewhere.example/")),
+      false,
+      "conflict",
+      "conflict",
+    ],
+    [
+      "a reserve-target-key attempt",
+      (claim, saved) => attempt(claim, reserveKey(saved)),
+      false,
+      "conflict",
+      "conflict",
+    ],
+    [
+      "a source-freeze attempt",
+      (claim) =>
+        attempt(claim, {
+          step: "source-freeze",
+          target: "https://source.example/",
+          method: "com.atproto.admin.updateSubjectStatus",
+          intentDigest: "d".repeat(64),
+        }),
+      false,
+      "conflict",
+      "released",
+    ],
+    [
+      "a reservation marked dispatched, with only a settled probe",
+      async (claim, saved) => {
+        await attempt(claim, probe(saved.public_target));
+        await db.update(
+          "pds_placement_reservations",
+          { state: "dispatched" },
+          eq(db.tables.pds_placement_reservations.id, saved.id),
+        );
+      },
+      false,
+      "conflict",
+      "conflict",
+    ],
+    [
+      "a dispatched reservation",
+      (claim, saved) =>
+        placement.beginFirstDispatch(claim, saved.id, reserveKey(saved)),
+      false,
+      "conflict",
+      "conflict",
+    ],
+  ];
+  // Every reservation is made while the host can take accounts: two per
+  // kind of move, one for each release.
+  const made = [];
+  for (const [name, leave, refused, unstarted, unused] of left)
+    made.push({
+      name,
+      refused,
+      unstarted,
+      unused,
+      unstartedMove: await reserved(leave),
+      unusedMove: await reserved(leave),
+    });
+  // Another purpose, with the same settled probe.
+  const registration = await owner.acquire({
+    resource: "unstarted:registration",
+    kind: "registration",
+    requestDigest: "a".repeat(64),
+    workerId: "worker",
+    leaseMs: 60000,
+  });
+  const otherPurpose = await placement.reserve(
+    registration,
+    "registration",
+    registration.requestDigest,
+    ["reserve-signing-key"],
+    "host",
+  );
+  await attempt(registration, probe(otherPurpose.public_target));
+  // The destination refuses the reservations marked for it.
+  await first.lifecycle.transition("host", "drain", 1, 1, "drain");
+  for (const { refused, unstartedMove, unusedMove } of made)
+    if (refused)
+      for (const { claim, saved } of [unstartedMove, unusedMove])
+        assert.equal(await placement.preflight(claim, saved.id), "refused");
+
+  const rows = async () =>
+    JSON.stringify([
+      await db.read("pds_placement_reservations"),
+      await db.read("external_operation_attempts"),
+    ]);
+  /** A release's answer: `conflict`, or the word it resolves with. */
+  const answer = async (release, expected) => {
+    if (expected === "conflict")
+      await assert.rejects(release, /PdsPlacementConflict/);
+    else assert.equal(await release, expected);
+  };
+  for (const { name, unstarted, unused, unstartedMove, unusedMove } of made) {
+    const before = await rows();
+    await answer(
+      placement.releaseUnstarted(unstartedMove.claim, unstartedMove.saved.id),
+      unstarted,
+    );
+    if (unstarted === "conflict")
+      assert.equal(await rows(), before, `${name}: nothing changed`);
+    await answer(
+      placement.releaseUnused(unusedMove.claim, unusedMove.saved.id),
+      unused,
+    );
+  }
+  const released = made[0].unstartedMove;
+  assert.equal(
+    await placement.releaseUnstarted(released.claim, released.saved.id),
+    "already-released",
+  );
+  // Neither release lets go of another purpose, or of a reservation that is
+  // not the operation's own.
+  const before = await rows();
+  await assert.rejects(
+    placement.releaseUnstarted(registration, otherPurpose.id),
+    /PdsPlacementConflict/,
+  );
+  const [one, two] = made.map(({ unstartedMove }) => unstartedMove);
+  await assert.rejects(
+    placement.releaseUnstarted(one.claim, two.saved.id),
+    /PdsPlacementConflict/,
+  );
+  await assert.rejects(
+    placement.releaseUnused(one.claim, two.saved.id),
+    /PdsPlacementConflict/,
+  );
+  assert.equal(await rows(), before);
+});
+
 test("standalone signing key refuses a drained registry target before dispatch", async (t) => {
   const { createAccounts } =
     await import("../../dist/src/compose-accounts.mjs");

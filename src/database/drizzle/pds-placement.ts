@@ -599,6 +599,45 @@ export function createPdsPlacement(
         return "released" as const;
       });
     },
+    /** Releases the reservation of a managed move that has not started. Every
+     * attempt recorded for the operation must be a settled `probe-target` read
+     * of the reservation's own target: anything else may have left an
+     * obligation on a PDS, and is a placement conflict that changes nothing. */
+    async releaseUnstarted(claim: OperationClaim, reservationId: string) {
+      return db.transact(async () => {
+        await db.assertOperationFence(claim);
+        const saved = await find(claim.operationId);
+        if (
+          saved?.id !== reservationId ||
+          saved.purpose !== "managed-migration"
+        )
+          throw new Error("PdsPlacementConflict");
+        if (saved.state === "released") return "already-released" as const;
+        if (!["reserved", "refused"].includes(saved.state))
+          throw new Error("PdsPlacementConflict");
+        const attempts = db.tables.external_operation_attempts;
+        const recorded = await db.read("external_operation_attempts", {
+          where: eq(attempts.operation_id, claim.operationId),
+        });
+        if (
+          recorded.some(
+            (attempt) =>
+              attempt.step !== "probe-target" ||
+              attempt.method !== "com.atproto.admin.getAccountInfo" ||
+              !["acknowledged", "rejected"].includes(attempt.state) ||
+              (attempt.target !== saved.target &&
+                attempt.target !== saved.public_target),
+          )
+        )
+          throw new Error("PdsPlacementConflict");
+        await db.update(
+          "pds_placement_reservations",
+          { state: "released" },
+          eq(reservations.id, reservationId),
+        );
+        return "released" as const;
+      });
+    },
     async preflight(claim: OperationClaim, reservationId: string) {
       return db.transact(async () => {
         await db.assertOperationFence(claim);
