@@ -17,7 +17,7 @@ import test from "node:test";
 import { exportJWK, generateKeyPair, jwtVerify } from "jose";
 import * as plc from "@did-plc/lib";
 import { Secp256k1MigrationPlcSigner } from "../../dist/src/plc/signing.js";
-import { Secp256k1Keypair } from "@atproto/crypto";
+import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import { cidForCbor } from "@atproto/common";
 import { eq } from "drizzle-orm";
 import { CID } from "multiformats/cid";
@@ -335,7 +335,18 @@ async function fixture(
       result = {
         signingKey: pds.id === "pds3" ? thirdKey.did() : targetKey.did(),
       };
-    else if (method === "com.atproto.admin.updateSubjectStatus") {
+    else if (method === "com.atproto.server.reserveKemKey") {
+      // 0.5.36-like hosts have no such method; a test sets `state.kem` for a
+      // 0.6.0-like destination or a failing reply.
+      const reply = state.kem?.[pds.id] ?? {
+        status: 400,
+        body: {
+          error: "InvalidRequest",
+          message: "No service configured for com.atproto.server.reserveKemKey",
+        },
+      };
+      return Response.json(reply.body, { status: reply.status ?? 200 });
+    } else if (method === "com.atproto.admin.updateSubjectStatus") {
       assert.equal(
         authorization,
         `Basic ${Buffer.from(`admin:${pds.adminPassword}`).toString("base64")}`,
@@ -353,7 +364,7 @@ async function fixture(
         if (state.failures.get("plc-changed-after-verification"))
           currentOp = await accounts.plcSigner.signManagedMove(
             currentOp,
-            sourceKey.did(),
+            { repositoryKey: sourceKey.did(), kemKey: undefined },
             hosts[0].url,
             async () => {},
           );
@@ -414,7 +425,7 @@ async function fixture(
         state.failures.delete("foreign-plc-before-activation");
         currentOp = await accounts.plcSigner.signManagedMove(
           currentOp,
-          targetKey.did(),
+          { repositoryKey: targetKey.did(), kemKey: undefined },
           hosts[1].url,
           async () => {},
         );
@@ -475,6 +486,10 @@ async function fixture(
               : pds.id === "pds2"
                 ? targetKey.did()
                 : thirdKey.did(),
+          // A host whose account holds a KEM key names it, as a 0.6.0 PDS does.
+          ...(state.credentialsKem?.[pds.id]
+            ? { atproto_kem: state.credentialsKem[pds.id] }
+            : {}),
         },
       };
     } else if (method === "com.atproto.sync.getRepo") {
@@ -953,7 +968,7 @@ for (const outcome of ["success", "lost-response", "foreign-head"]) {
     let saved;
     const signed = await f.accounts.plcSigner.signManagedMove(
       previous,
-      f.targetKey.did(),
+      { repositoryKey: f.targetKey.did(), kemKey: undefined },
       f.hosts[1].url,
       async (operation, _facts, cid) => {
         saved = {
@@ -1011,7 +1026,7 @@ for (const outcome of ["success", "lost-response", "foreign-head"]) {
       if (outcome === "foreign-head") {
         const foreign = await f.accounts.plcSigner.signManagedMove(
           signed,
-          f.sourceKey.did(),
+          { repositoryKey: f.sourceKey.did(), kemKey: undefined },
           f.hosts[0].url,
           async () => {},
         );
@@ -1037,7 +1052,7 @@ for (const boundary of ["send", "recovery", "final-head"]) {
       replaceAt = Infinity;
     await f.accounts.plcSigner.signManagedMove(
       f.getCurrent(),
-      f.targetKey.did(),
+      { repositoryKey: f.targetKey.did(), kemKey: undefined },
       f.hosts[1].url,
       async (op, _facts, cid) => {
         saved = {
@@ -1140,7 +1155,7 @@ for (const fault of [
     let saved;
     await f.accounts.plcSigner.signManagedMove(
       previous,
-      f.targetKey.did(),
+      { repositoryKey: f.targetKey.did(), kemKey: undefined },
       f.hosts[1].url,
       async (op, _facts, cid) => {
         saved = {
@@ -1255,7 +1270,7 @@ test("retained return refuses a successor claim even with an earlier uncertain a
     reads = 0;
   await f.accounts.plcSigner.signManagedMove(
     f.getCurrent(),
-    f.targetKey.did(),
+    { repositoryKey: f.targetKey.did(), kemKey: undefined },
     f.hosts[1].url,
     async (op, _facts, cid) => {
       saved = {
@@ -1440,6 +1455,196 @@ test("same-entryway migration preserves DID, snapshots before cutover, imports d
   assert.deepEqual(await f.db.read("active_did_transfers"), []);
   assert.ok(!f.state.calls.some((call) => call.includes("deleteAccount")));
 });
+
+test("a managed move names the KEM key the destination reserved", async (t) => {
+  const f = await fixture(t);
+  const kemKey = (await P256Keypair.create()).did();
+  f.state.kem = { pds2: { body: { kemKey } } };
+  await f.migration.importAccount(f.actor, {
+    did: f.row.did,
+    pdsId: "pds2",
+    token: "migration-proof",
+  });
+  assert.equal(f.getCurrent().verificationMethods.atproto_kem, kemKey);
+  assert.equal(f.getCurrent().verificationMethods.atproto, f.targetKey.did());
+  const calls = f.state.calls.filter((call) =>
+    call.startsWith("pds2/com.atproto.server.reserve"),
+  );
+  assert.deepEqual(calls.slice(0, 2), [
+    "pds2/com.atproto.server.reserveSigningKey",
+    "pds2/com.atproto.server.reserveKemKey",
+  ]);
+});
+
+test("a retained return names the KEM key the retained host reports, not the destination's", async (t) => {
+  const f = await fixture(t);
+  const destinationKem = (await P256Keypair.create()).did();
+  const retainedKem = (await P256Keypair.create()).did();
+  f.state.kem = { pds2: { body: { kemKey: destinationKem } } };
+  f.state.credentialsKem = { pds1: retainedKem, pds2: destinationKem };
+  await f.migration.importAccount(f.actor, {
+    did: f.row.did,
+    pdsId: "pds2",
+    token: "migration-proof",
+  });
+  assert.equal(f.getCurrent().verificationMethods.atproto_kem, destinationKem);
+  f.newProof("pds1");
+  const result = await f.migration.importAccount(f.actor, {
+    did: f.row.did,
+    pdsId: "pds1",
+    token: "migration-proof",
+  });
+  assert.equal(result.status, "complete");
+  const operation = await f.db.get(
+    "migration:operations",
+    `migrate:${f.row.did}`,
+  );
+  assert.equal(operation.returnIntent.kemKey, retainedKem);
+  assert.equal(f.getCurrent().verificationMethods.atproto, f.sourceKey.did());
+  assert.equal(f.getCurrent().verificationMethods.atproto_kem, retainedKem);
+  assert.equal(String(await cidForCbor(f.getCurrent())), operation.plcOpCid);
+});
+
+for (const [name, reply] of [
+  ["HTTP 501", { status: 501, body: {} }],
+  [
+    "the 0.5.36 catch-all 400 (No service configured)",
+    {
+      status: 400,
+      body: {
+        error: "InvalidRequest",
+        message: "No service configured for com.atproto.server.reserveKemKey",
+      },
+    },
+  ],
+  [
+    "XRPC MethodNotImplemented",
+    { status: 400, body: { error: "MethodNotImplemented" } },
+  ],
+  ["404 for an unknown method", { status: 404, body: {} }],
+])
+  test(`a managed move to a destination answering ${name} names no KEM key`, async (t) => {
+    const f = await fixture(t);
+    f.state.kem = { pds2: reply };
+    await f.migration.importAccount(f.actor, {
+      did: f.row.did,
+      pdsId: "pds2",
+      token: "migration-proof",
+    });
+    assert.equal(f.getCurrent().verificationMethods.atproto_kem, undefined);
+    assert.equal(f.getCurrent().verificationMethods.atproto, f.targetKey.did());
+  });
+
+// These rows pin the managed path's pass-through of a destination's completed
+// error (its HTTP status and code), as on main; they do not map it to a new code.
+for (const [name, reply, status, code] of [
+  [
+    "a 5xx",
+    { status: 503, body: { error: "Unavailable" } },
+    503,
+    "Unavailable",
+  ],
+  [
+    "an authorization refusal",
+    { status: 401, body: { error: "AuthRequired" } },
+    401,
+    "AuthRequired",
+  ],
+  [
+    "a refusal",
+    { status: 400, body: { error: "InvalidRequest" } },
+    400,
+    "InvalidRequest",
+  ],
+  [
+    "the No-service message for a different method",
+    {
+      status: 400,
+      body: {
+        error: "InvalidRequest",
+        message:
+          "No service configured for com.atproto.server.reserveSigningKey",
+      },
+    },
+    400,
+    "InvalidRequest",
+  ],
+  [
+    "a 400 InvalidRequest with another message",
+    {
+      status: 400,
+      body: {
+        error: "InvalidRequest",
+        message: 'Input must have the property "did"',
+      },
+    },
+    400,
+    "InvalidRequest",
+  ],
+  ["a body with no key", { status: 200, body: {} }, 503, "SchemaConflict"],
+  [
+    "a null key",
+    { status: 200, body: { kemKey: null } },
+    503,
+    "SchemaConflict",
+  ],
+  [
+    "a malformed key",
+    { status: 200, body: { kemKey: "not-a-key" } },
+    503,
+    "SchemaConflict",
+  ],
+  [
+    // Matches the did:key shape but does not parse as a supported key.
+    "an unparseable did:key",
+    { status: 200, body: { kemKey: "did:key:z1" } },
+    503,
+    "SchemaConflict",
+  ],
+])
+  test(`a managed move fails closed on ${name} from reserveKemKey and publishes nothing`, async (t) => {
+    const f = await fixture(t);
+    f.state.kem = { pds2: reply };
+    const before = f.getCurrent();
+    let signings = 0;
+    const sign = f.accounts.plcSigner.signManagedMove.bind(
+      f.accounts.plcSigner,
+    );
+    f.accounts.plcSigner.signManagedMove = (...args) => {
+      signings++;
+      return sign(...args);
+    };
+    await assert.rejects(
+      f.migration.importAccount(f.actor, {
+        did: f.row.did,
+        pdsId: "pds2",
+        token: "migration-proof",
+      }),
+      (error) => error.status === status && error.error === code,
+    );
+    assert.equal(f.getCurrent(), before);
+    assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds1");
+    assert.ok(!f.state.target.exists);
+    // Nothing was signed, and no signed operation or PLC intent was journaled.
+    assert.equal(signings, 0);
+    for (const namespace of ["migration:operations", "migration:history"])
+      for (const { value } of await f.db.list(namespace)) {
+        assert.equal(value.plcOp, undefined, namespace);
+        assert.equal(value.plcOpCid, undefined, namespace);
+        assert.equal(value.requestedPlcOp, undefined, namespace);
+      }
+    // Only the pre-signing probe and reservations were ever dispatched.
+    assert.deepEqual(
+      (await f.db.read("external_operation_attempts"))
+        .map((attempt) => attempt.method)
+        .sort(),
+      [
+        "com.atproto.admin.getAccountInfo",
+        "com.atproto.server.reserveKemKey",
+        "com.atproto.server.reserveSigningKey",
+      ],
+    );
+  });
 
 for (const registryMode of [true])
   test(`managed retained return publishes and completes with both histories (registry=${registryMode})`, async (t) => {

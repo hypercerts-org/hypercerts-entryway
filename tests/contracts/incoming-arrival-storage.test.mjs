@@ -1314,6 +1314,56 @@ test("a validated reservation result is conditional and a changed key is recorde
   }
 });
 
+test("the reserved KEM key is stored with the signing key and a changed one is recorded as uncertain", async () => {
+  const { db, arrivals, claim, prepare, registryFixture } = await fixture();
+  try {
+    const prepared = await prepare();
+    await registryFixture.authorizeArrival(claim);
+    const intent = await arrivals.recordAllocationIntent(
+      claim,
+      prepared.version,
+      { operationId: "op-1", did, pdsId: "pds1", endpoint },
+    );
+    const version = intent.version;
+    const reservation = {
+      operationId: "op-1",
+      did,
+      pdsId: "pds1",
+      endpoint,
+      signingKey: reservedKey.did(),
+    };
+    const kemKey = publicKey("k");
+    assert.deepEqual(
+      await arrivals.recordReservationResult(claim, version, {
+        ...reservation,
+        kemKey,
+      }),
+      { kind: "applied", version: version + 1 },
+    );
+    assert.deepEqual(
+      await query(db, "SELECT signing_key, kem_key FROM arrival_reservations"),
+      [{ signing_key: reservedKey.did(), kem_key: kemKey }],
+    );
+    assert.equal((await arrivals.readArrival("op-1", "user-a")).kemKey, kemKey);
+    assert.deepEqual(
+      await arrivals.recordReservationResult(claim, version + 1, {
+        ...reservation,
+        kemKey: publicKey("m"),
+      }),
+      { kind: "reconciliation-required", reason: "saved-key-differs" },
+    );
+    await assert.rejects(
+      arrivals.recordReservationResult(claim, version + 1, {
+        ...reservation,
+        kemKey: "not-a-key",
+      }),
+      { code: "InvalidAccount" },
+    );
+  } finally {
+    await db.close();
+  }
+});
+
 test("an uncertain allocation retains recovery and permits no automatic retry", async () => {
   const { db, accounts, arrivals, claim, prepare, bind } = await fixture();
   try {

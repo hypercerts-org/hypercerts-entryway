@@ -40,6 +40,8 @@ export interface MigrationWorkflow {
   readonly moveOperation?: unknown;
   readonly moveOperationCid?: string;
   readonly targetRepositoryKey?: string;
+  /** The destination's reserved `#atproto_kem` key the move names; absent when none. */
+  readonly targetKemKey?: string;
   readonly snapshotDigest?: string;
   readonly stableErrorCode?: string;
   readonly version: number;

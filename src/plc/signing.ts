@@ -2,20 +2,27 @@ import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
 import { PlcError } from "./errors.js";
-import { publicUpdateCandidate, validateUnsignedOperation } from "./policy.js";
+import {
+  type DestinationKeys,
+  publicUpdateCandidate,
+  relocatedVerificationMethods,
+  validateUnsignedOperation,
+} from "./policy.js";
 
 /** The private rotation key is received only at composition. */
-/** The two facts every PDS move replaces; all other entries are preserved. */
+/** The facts every PDS move replaces; all other entries are preserved. The
+ * destination's `kemKey` is named explicitly or omitted; the previous host's
+ * is never carried. */
 function relocatedPds(
   facts: Readonly<plc.UnsignedOperation>,
-  repositoryKey: string,
+  destination: DestinationKeys,
   endpoint: string,
 ): Pick<plc.UnsignedOperation, "verificationMethods" | "services"> {
   return {
-    verificationMethods: {
-      ...facts.verificationMethods,
-      atproto: repositoryKey,
-    },
+    verificationMethods: relocatedVerificationMethods(
+      facts.verificationMethods,
+      destination,
+    ),
     services: {
       ...facts.services,
       atproto_pds: { type: "AtprotoPersonalDataServer", endpoint },
@@ -151,7 +158,7 @@ export class Secp256k1MigrationPlcSigner {
   }
   public async signManagedMove(
     current: unknown,
-    repositoryKey: string,
+    destination: DestinationKeys,
     pdsUrl: string,
     persist: (
       operation: Readonly<plc.Operation>,
@@ -164,14 +171,14 @@ export class Secp256k1MigrationPlcSigner {
     return this.#signAuthorizedUpdate(
       previous,
       {
-        ...relocatedPds(facts, repositoryKey, pdsUrl),
+        ...relocatedPds(facts, destination, pdsUrl),
       },
       persist,
     );
   }
   public async signManagedRepair(
     current: unknown,
-    repositoryKey: string,
+    destination: DestinationKeys,
     persist: (
       operation: Readonly<plc.Operation>,
       facts: Readonly<plc.UnsignedOperation>,
@@ -182,10 +189,10 @@ export class Secp256k1MigrationPlcSigner {
     return this.#signAuthorizedUpdate(
       previous,
       {
-        verificationMethods: {
-          ...plc.normalizeOp(previous).verificationMethods,
-          atproto: repositoryKey,
-        },
+        verificationMethods: relocatedVerificationMethods(
+          plc.normalizeOp(previous).verificationMethods,
+          destination,
+        ),
       },
       persist,
     );
@@ -197,7 +204,7 @@ export class Secp256k1MigrationPlcSigner {
   public async signArrivalMove(
     input: {
       handoffOperation: unknown;
-      repositoryKey: string;
+      destination: DestinationKeys;
       endpoint: string;
       handle?: string;
       /** Replaces the handoff's ordered list; the caller owns its policy. */
@@ -214,7 +221,7 @@ export class Secp256k1MigrationPlcSigner {
   }> {
     const previous = this.#previous(input.handoffOperation);
     const facts = plc.normalizeOp(previous);
-    const moved = relocatedPds(facts, input.repositoryKey, input.endpoint);
+    const moved = relocatedPds(facts, input.destination, input.endpoint);
     let saved: { operation: plc.Operation; cid: string } | undefined;
     await this.#signAuthorizedUpdate(
       previous,
@@ -250,7 +257,7 @@ export class Secp256k1MigrationPlcSigner {
       did: string;
       handoffOperation: unknown;
       targetPdsUrl: string;
-      targetRepositoryKey: string;
+      target: DestinationKeys;
       handle: string;
     },
     persist: (
@@ -266,11 +273,7 @@ export class Secp256k1MigrationPlcSigner {
       previous,
       {
         alsoKnownAs: [`at://${input.handle}`],
-        ...relocatedPds(
-          normalized,
-          input.targetRepositoryKey,
-          input.targetPdsUrl,
-        ),
+        ...relocatedPds(normalized, input.target, input.targetPdsUrl),
       },
       persist,
     );

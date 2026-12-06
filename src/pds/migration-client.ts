@@ -1,9 +1,15 @@
 import {
+  kemKeyResult,
   noExternalResult,
   signingKeyResult,
   type OperationOwnership,
 } from "../accounts/operation-ownership.js";
 import { verifyRepositorySnapshot } from "./repository-verification.js";
+import {
+  isReservedKemKey,
+  reportsNoKemReservation,
+  reserveKemKeyMethod,
+} from "./xrpc-response.js";
 import { cidForCbor } from "@atproto/common";
 import * as plc from "@did-plc/lib";
 import { MigrationError } from "../features/external-migration/errors.js";
@@ -230,6 +236,45 @@ export class PdsMigrationClient {
       },
     );
     return result.signingKey;
+  }
+  /** The destination's reserved `#atproto_kem` key, which its creation requires
+   * the move to name. Undefined only when it definitively has no such method;
+   * any other failure stops the move rather than omit the key. */
+  public async reserveTargetKemKey(did: string): Promise<string | undefined> {
+    const method = reserveKemKeyMethod;
+    const result = await this.options.ownership.dispatch(
+      {
+        step: "external-target-kem-key",
+        target: this.options.origin,
+        method,
+        intent: { did },
+      },
+      {
+        ...kemKeyResult,
+        send: async () => {
+          const response = await this.request(method, { body: { did } });
+          if (!response.ok) {
+            const body: unknown = await response
+              .json()
+              .catch((): unknown => null);
+            if (
+              reportsNoKemReservation(
+                response.status,
+                isRecord(body) ? body.error : undefined,
+                isRecord(body) ? body.message : undefined,
+              )
+            )
+              return { kemKey: null };
+          }
+          const value = await this.parseResponse(response, method);
+          if (!isRecord(value) || !isReservedKemKey(value.kemKey))
+            return invalid();
+          return { kemKey: value.kemKey };
+        },
+        observe: async () => ({ state: "replay-safe" }),
+      },
+    );
+    return result.kemKey ?? undefined;
   }
   public async createInactiveTarget(input: {
     did: string;

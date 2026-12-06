@@ -5,6 +5,7 @@ import {
   requestDigest,
 } from "../../accounts/operation-ownership.js";
 import { HttpError } from "../../http/http-error.mjs";
+import { relocatedVerificationMethods } from "../../plc/policy.js";
 
 /** Publish a previously journaled return operation under the migration claim.
  * The caller must first verify the inactive target's imported snapshot and the
@@ -102,10 +103,13 @@ export async function publishRetainedReturn({
     const expected = {
       ...facts,
       prev: signed.prev,
-      verificationMethods: {
-        ...facts.verificationMethods,
-        atproto: saved.returnIntent.signingKey,
-      },
+      verificationMethods: relocatedVerificationMethods(
+        facts.verificationMethods,
+        {
+          repositoryKey: saved.returnIntent.signingKey,
+          kemKey: saved.returnIntent.kemKey,
+        },
+      ),
       services: {
         ...facts.services,
         atproto_pds: {
