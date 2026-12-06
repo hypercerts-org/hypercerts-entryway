@@ -1,0 +1,10 @@
+# TECH-690 no-fallback control only; layered after outgoing-moover.compose.yaml.
+# Replaces exactly the fork's two resolution settings with a wrong but valid
+# in-sandbox HTTPS origin (the Mailpit route), which is neither a handle
+# resolver nor a PLC directory. The value must equal controlWrongOrigin in
+# outgoing-moover-gate.mjs (a native test pins that).
+services:
+  pds-moover:
+    environment:
+      PUBLIC_HANDLE_RESOLVER_URL: https://mailpit.atmosbox.test
+      PUBLIC_PLC_DIRECTORY_URL: https://mailpit.atmosbox.test
