@@ -451,13 +451,18 @@ function namesNoHost(group: OperationGroup): boolean {
   );
 }
 
-/** The decoder registered for the kind of an operation without a reservation. */
+/**
+ * The decoder registered for the kind of an operation without a reservation.
+ * An operation that names no host gets none: nothing is read for it, whatever
+ * its kind.
+ */
 function unreservedDecoder(
   group: OperationGroup,
   registry: DecoderRegistry,
 ): UnreservedDecoder | undefined {
   const { operation } = group;
-  return operation && registry.unreservedByKind.get(operation.kind);
+  if (!operation || namesNoHost(group)) return undefined;
+  return registry.unreservedByKind.get(operation.kind);
 }
 
 /** Refuse a candidate that an operation without a reservation names. */
@@ -476,7 +481,7 @@ function assertUnreservedReferences(
 
 /**
  * Evidence of an operation without a reservation: the decoder of its kind
- * reads it, and when the kind has none there must be none.
+ * reads it, and when it has none there must be none.
  */
 function assertUnreservedEvidence(
   group: OperationGroup,

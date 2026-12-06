@@ -885,19 +885,68 @@ test("a completed operation that left no evidence does not block an unrelated ho
   await assert.rejects(f.guard("two"), EXISTS);
 });
 
+test("a status change refused before its journal, or a repeated deletion, leaves an operation that names no host", async (t) => {
+  const f = await world(t);
+  const { one, two } = f.signups;
+  // Refused before the first journal write: an invalid status, and, after a
+  // real deletion, the deleted account. A repeated deletion returns at once.
+  const invalidStatus = await performed(f.db, () =>
+    assert.rejects(f.accounts.setStatus(one.did, "deleted"), {
+      status: 400,
+      error: "InvalidStatus",
+    }),
+  );
+  await performed(f.db, () => f.accounts.deleteAccount(two.did));
+  const deletedAccount = await performed(f.db, () =>
+    assert.rejects(f.accounts.setStatus(two.did, "active"), {
+      status: 404,
+      error: "AccountNotFound",
+    }),
+  );
+  const repeatedDeletion = await performed(f.db, () =>
+    f.accounts.deleteAccount(two.did),
+  );
+  const left = [invalidStatus, deletedAccount, repeatedDeletion];
+  assert.deepEqual(
+    left.map(({ operation }) => [
+      operation.kind,
+      operation.state,
+      operation.pending,
+    ]),
+    [
+      ["status", "complete", false],
+      ["status", "complete", false],
+      ["delete", "complete", false],
+    ],
+  );
+  // Nothing beside the operation row: no attempt and no journal row.
+  for (const { attempt, journal } of left) {
+    assert.equal(attempt, undefined);
+    assert.equal(journal, undefined);
+  }
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(f.guard("one"), EXISTS);
+  await assert.rejects(f.guard("two"), EXISTS);
+});
+
+test("a status change with a deletion deadline is decoded", async (t) => {
+  const f = await world(t);
+  const deleteAfter = new Date(Date.now() + 7 * 86_400_000).toISOString();
+  const status = await performed(f.db, () =>
+    f.accounts.setStatus(f.signups.one.did, "deactivated", { deleteAfter }),
+  );
+  // The writer keeps the deadline in the journal, beside the status.
+  assert.equal(status.journal.value.deleteAfter, deleteAfter);
+  assert.equal(status.journal.value.status, "deactivated");
+  await f.guard("three");
+});
+
 test("a host that a status change called is refused as a reference although no account is placed on it", async (t) => {
   const f = await world(t);
   const { db } = f;
   const { attempt } = await performed(db, () =>
     f.accounts.setStatus(f.signups.one.did, "deactivated"),
-  );
-  // The account's own signup already refuses `one`. A candidate that shares
-  // only the service identity, or only the address, of the host the status
-  // call went to is refused through the call.
-  await assert.rejects(f.proof("candidate", ["did:web:one.example"]), EXISTS);
-  await assert.rejects(
-    f.proof("candidate", [], ["https://one.example/"]),
-    EXISTS,
   );
   const called = (target) =>
     db.update(
@@ -926,6 +975,20 @@ test("a host that a status change called is refused as a reference although no a
       await called("https://three-internal.example/");
     }, EXISTS),
   );
+  // Nothing else names a candidate that is another host but shares only the
+  // service identity, or only the address, of the host the call went to.
+  for (const [name, [dids, endpoints]] of Object.entries({
+    "sharing only its service identity": [["did:web:three.example"], []],
+    "sharing only its address": [[], ["https://three.example/"]],
+  }))
+    await t.test(name, () =>
+      refusedThen(
+        f,
+        () => f.proof("candidate", dids, endpoints),
+        () => called("https://three.example/"),
+        EXISTS,
+      ),
+    );
 });
 
 test("a status change or deletion altered in any piece is unmapped beside a valid signup", async (t) => {
