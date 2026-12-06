@@ -1,10 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import { openDatabase } from "../../dist/src/database/connection.js";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
@@ -14,7 +10,7 @@ import { createPdsLifecycle } from "../../dist/src/database/drizzle/pds-lifecycl
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
 import { readRetirementBlockers } from "../../dist/src/database/drizzle/pds-retirement-blockers.js";
 import { unfinishedModeWork } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
-import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
+import { openTestDatabase } from "../support/database-fixture.mjs";
 import {
   seedRegistry,
   insertPlacedAccount,
@@ -71,14 +67,8 @@ const stableJson = (value) =>
 /** A seeded registry with the enabled hosts `source` and `target`, and the
  * rows a report reads, written the way the product's own writers leave them. */
 async function fixture(t) {
-  const directory = mkdtempSync(join(tmpdir(), "entryway-retirement-"));
-  const db = await openDatabase(
-    await testDatabaseConfiguration(join(directory, "authority.sqlite")),
-  );
-  t.after(async () => {
-    await db.close();
-    rmSync(directory, { recursive: true, force: true });
-  });
+  const db = await openTestDatabase();
+  t.after(() => db.close());
   const seeded = await seedRegistry(db, hosts);
   const placement = seeded.placement(db);
   const ownership = createOperationOwnership({
