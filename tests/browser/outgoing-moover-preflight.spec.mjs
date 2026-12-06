@@ -89,7 +89,9 @@ test("pinned fork preflight maps hosted sign-in, staging, resume and natural ref
       });
       step("await-traffic-snapshot");
       const records = await traffic.snapshot();
-      judge(ledger, step, [zeroMoveLeg(records)]);
+      // The run's closing stage judges the Spaces kinds with `spacesLeg` on
+      // one snapshot, so the zero-move judge leaves them to it here too.
+      judge(ledger, step, [zeroMoveLeg(records, { spacesJudgedByRun: true })]);
     });
 
     await runStage(ledger, "canonical-head-unchanged", async (step) => {
@@ -130,7 +132,7 @@ test("pinned fork preflight maps hosted sign-in, staging, resume and natural ref
         sessionsLeg(records, identity),
         resourceNonceLeg(records),
         spacesLeg(records, traffic.destinationMarks()),
-        zeroMoveLeg(records),
+        zeroMoveLeg(records, { spacesJudgedByRun: true }),
       ]);
     });
   });

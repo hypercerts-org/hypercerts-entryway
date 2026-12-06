@@ -411,6 +411,7 @@ test("a2Risks name the plan's A2 hazards", () => {
       "migrator-production-defaults",
       "spaces-phase",
       "spaces-warning-checkbox",
+      "departure-spaces-admission",
       "handle-blur-lookup",
       "destination-url-spelling",
       "move-steps",

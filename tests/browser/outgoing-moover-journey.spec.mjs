@@ -182,6 +182,13 @@ function browserTraffic(page, access, source, did) {
     async onlyOperations(expected) {
       const length = operationRequests.length;
       const records = await recorder.snapshot();
+      // A write the recorder classes as unexpected (a non-XRPC POST to an
+      // allowed origin that is not an issuer allowlist write) is no operation
+      // the spec may list, so it ends the run.
+      assert.equal(
+        records.filter(({ kind }) => kind === "write-unexpected").length,
+        0,
+      );
       const observed = operationRequests.map((attempt) =>
         describe(attempt, records),
       );
@@ -249,6 +256,11 @@ async function fillWizard(page, destination, destIdentity) {
   });
   const review = page.locator(wizard.reviewForm.selector);
   await review.locator(wizard.confirmation.selector).check();
+  // The platform renders the Spaces warning at this step and the move submit
+  // does nothing until its box is ticked. A missing warning is drift: wait,
+  // do not branch.
+  await page.locator(wizard.spacesLeftBehind.selector).waitFor();
+  await page.locator(wizard.acceptSpacesLeftBehind.selector).check();
   return review.getByRole(wizard.moveSubmit.role, {
     name: `${wizard.moveSubmit.namePrefix}${new URL(destination).hostname}`,
     exact: true,
@@ -668,6 +680,8 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     await traffic.onlyOperations(cutoverOperations);
     await browser.close();
     browser = undefined;
+    // Nothing may have been sent while the browser shut down either.
+    await traffic.onlyOperations(cutoverOperations);
     note("stage=destination-access-and-source-observation status=passed");
   } catch {
     // Stop browser-driven activity before bounded, passive reads. Do not turn

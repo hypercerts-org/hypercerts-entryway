@@ -685,6 +685,14 @@ export const forkSurface = deepFreeze({
       provenance: [pageAt("668-671"), pageAt("1632")],
     },
     {
+      id: "departure-spaces-admission",
+      risk: "the departure has no admission rule for the sign-in's managed Spaces probe or the wizard's destination probe; it refuses both before the move (zeroMoveLeg without spacesJudgedByRun), so it stops at sign-in until the departure's Spaces admission is decided",
+      provenance: [
+        pageAt("566-580"),
+        forkAt("packages/moover/lib/migrator.ts", "570-572"),
+      ],
+    },
+    {
       id: "handle-blur-lookup",
       risk: "blurring #new-handle before the server lookup settles sends unlisted DoH or well-known handle lookups",
       provenance: [pageAt("1067-1078"), pageAt("1458")],

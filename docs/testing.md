@@ -931,7 +931,10 @@ fails there and the question belongs to the Spaces work, not to the harness.
 
 - Any move step. No signing, PLC write, activation or deactivation is exercised,
   and the move control is never pressed.
-- Departure with Spaces data, or the tool's own Spaces phase.
+- Departure with Spaces data, or the tool's own Spaces phase. The departure
+  spec refuses the sign-in's and the wizard's Spaces probes before the move,
+  because no rule admits them for a departure run, so it cannot pass on the
+  managed platform until that admission is decided.
 - The migrator's own destination probe before it creates the account, and its
   production defaults for slingshot, DoH and the public API. The surface table
   records these and the other facts a departure run must re-derive under

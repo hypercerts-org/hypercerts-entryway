@@ -1070,6 +1070,45 @@ test("the departure spec signs in and stages through the shared drivers and read
   assert.match(spec, /account: \{\s*email: destIdentity\.email,/);
 });
 
+test("the departure refuses Spaces probes, ticks the warning through the surface and judges late writes", () => {
+  const read = (name) =>
+    readFileSync(new URL(`../browser/${name}`, import.meta.url), "utf8");
+  const journey = read("outgoing-moover-journey.spec.mjs");
+  const control = read("outgoing-moover-control.spec.mjs");
+  const main = read("outgoing-moover-preflight.spec.mjs");
+  // The Spaces opt-in is run-level: only the preflight's closing stage judges
+  // Spaces, with spacesLeg, on the same snapshot as both legs' zero-move judge.
+  assert.doesNotMatch(journey, /spacesJudgedByRun|spacesLeg/);
+  assert.doesNotMatch(control, /spacesJudgedByRun|spacesLeg/);
+  const optIn = /zeroMoveLeg\(records, \{ spacesJudgedByRun: true \}\)/g;
+  assert.equal(main.match(optIn)?.length, 2);
+  assert.equal(main.match(/zeroMoveLeg\(/g).length, 2);
+  const closing = main.slice(main.indexOf('"natural-token-refresh"'));
+  assert.match(closing, /spacesLeg\(records, traffic\.destinationMarks\(\)\)/);
+  assert.match(
+    closing,
+    /zeroMoveLeg\(records, \{ spacesJudgedByRun: true \}\)/,
+  );
+  assert.equal(closing.match(/traffic\.snapshot\(\)/g).length, 1);
+  // M2: the warning is waited for and ticked through the surface entries.
+  assert.match(journey, /wizard\.spacesLeftBehind\.selector\)\.waitFor\(\)/);
+  assert.match(
+    journey,
+    /wizard\.acceptSpacesLeftBehind\.selector\)\.check\(\)/,
+  );
+  assert.doesNotMatch(
+    journey,
+    /#accept-spaces-left-behind|#spaces-left-behind/,
+  );
+  // m3: the operation check refuses a recorder-classified unexpected write.
+  assert.match(journey, /kind === "write-unexpected"/);
+  // m4: the final check also runs after the browser has closed.
+  assert.match(
+    journey,
+    /await browser\.close\(\);\s*browser = undefined;\s*(\/\/[^\n]*\n\s*)*await traffic\.onlyOperations\(cutoverOperations\);/,
+  );
+});
+
 test("the launcher resolves the recorded image and launcher bytes and keeps managed config separate", () => {
   const launcher = readFileSync(
     new URL("run-outgoing-moover.mjs", import.meta.url),

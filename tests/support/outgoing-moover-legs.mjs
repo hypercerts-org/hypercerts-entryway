@@ -259,7 +259,12 @@ export function sessionsLeg(records, identity) {
 
 // Zero move, one step token per bucket, in the order of the old accounting.
 // Every bucket count is computed before any rule runs.
-export function zeroMoveLeg(records) {
+//
+// The three Spaces kinds belong to no bucket here: a run whose closing stage
+// judges them with `spacesLeg` on the same snapshot says so with
+// `spacesJudgedByRun`. Without it any Spaces request is refused, so a caller
+// no rule admits them for (the departure, the control) fails closed.
+export function zeroMoveLeg(records, { spacesJudgedByRun = false } = {}) {
   const ofKind = (...kinds) =>
     records.filter(({ kind }) => kinds.includes(kind));
   const foreign = records.filter(({ role }) => role === "foreign");
@@ -269,6 +274,11 @@ export function zeroMoveLeg(records) {
   const unexpected = ofKind("write-unexpected");
   const plcOther = ofKind("plc-other");
   const unlistedReads = ofKind("xrpc-unlisted");
+  const spacesRequests = ofKind(
+    "space-managed-post",
+    "space-managed-read",
+    "space-target-post",
+  );
   const counts = {
     "plc-reads": ofKind("plc-document-read").length,
     "foreign-attempts": foreign.length,
@@ -313,6 +323,11 @@ export function zeroMoveLeg(records) {
       unlistedReads.length,
       0,
       "unexpected XRPC read outside the per-origin readable map",
+    );
+    reach("await-zero-move-spaces");
+    assert.ok(
+      spacesJudgedByRun || spacesRequests.length === 0,
+      "a Spaces request with no stated judge: no rule admits it for this caller",
     );
   });
 }

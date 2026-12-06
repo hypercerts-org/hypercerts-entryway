@@ -204,6 +204,7 @@ const legsByName = {
   oauth: (records) => terminalOauthLeg(records, runtime),
   sessions: (records) => sessionsLeg(records, identity),
   zero: (records) => zeroMoveLeg(records),
+  zeroSpaces: (records) => zeroMoveLeg(records, { spacesJudgedByRun: true }),
 };
 
 async function judge({ leg, skip, emit, recorder: options }) {
@@ -522,21 +523,56 @@ zero(
     }),
   fail("await-zero-move-writes"),
 );
+const emitAllSpaceKinds = (ex) => {
+  post(ex, `${runtime.managed}${spacePost}`, {
+    requestBody: "{}",
+    status: 200,
+  });
+  get(ex, `${runtime.managed}/xrpc/com.atproto.space.listSpaces?limit=0`, {
+    status: 200,
+  });
+  post(ex, `${runtime.target}${spacePost}`, { requestBody: "", status: 400 });
+};
+zeroRows.push({
+  id: "admitted-space-kinds-pass-when-the-run-judges-them",
+  from: "moved: with the caller's statement that spacesLeg judges them, the three admitted Space kinds are not counted in a zero-move bucket",
+  leg: "zeroSpaces",
+  emit: emitAllSpaceKinds,
+  expect: pass,
+  counts: zeroCounts,
+});
 zero(
-  "admitted-space-kinds-are-not-bucketed",
-  "moved: the three admitted Space kinds are judged by evaluateSpacesAdmission, not counted in a zero-move bucket",
-  (ex) => {
+  "space-kinds-refused-by-default",
+  "M1/M3: with no statement that a Spaces judge follows, all three admitted Space kinds are refused",
+  emitAllSpaceKinds,
+  fail("await-zero-move-spaces"),
+  { counts: zeroCounts },
+);
+zero(
+  "space-managed-post-refused-by-default",
+  "M1/m2: the sign-in's managed Spaces probe (also a control-shaped run) is refused by default",
+  (ex) =>
     post(ex, `${runtime.managed}${spacePost}`, {
       requestBody: "{}",
       status: 200,
-    });
+    }),
+  fail("await-zero-move-spaces"),
+);
+zero(
+  "space-managed-read-refused-by-default",
+  "M1: the managed listSpaces read is refused by default",
+  (ex) =>
     get(ex, `${runtime.managed}/xrpc/com.atproto.space.listSpaces?limit=0`, {
       status: 200,
-    });
-    post(ex, `${runtime.target}${spacePost}`, { requestBody: "", status: 400 });
-  },
-  pass,
-  { counts: zeroCounts },
+    }),
+  fail("await-zero-move-spaces"),
+);
+zero(
+  "space-target-post-refused-by-default",
+  "M3: the destination probe is refused by default (it reaches the departure otherwise)",
+  (ex) =>
+    post(ex, `${runtime.target}${spacePost}`, { requestBody: "", status: 400 }),
+  fail("await-zero-move-spaces"),
 );
 
 for (const [step, name, emit] of [
@@ -1265,6 +1301,7 @@ test("the rows cover every step token a leg can fail at", () => {
     "await-session-dpop-header",
     "await-zero-move-foreign",
     "await-zero-move-plc",
+    "await-zero-move-spaces",
     "await-zero-move-unexpected",
     "await-zero-move-writes",
     "await-zero-move-xrpc",
@@ -2070,7 +2107,7 @@ async function mainVector(options) {
   const results = [
     terminalOauthLeg(records, runtime),
     sessionsLeg(records, identity),
-    zeroMoveLeg(records),
+    zeroMoveLeg(records, { spacesJudgedByRun: true }),
     refreshLeg(records, runtime),
     resourceNonceLeg(records),
     spacesLeg(records, recorder.destinationMarks()),
