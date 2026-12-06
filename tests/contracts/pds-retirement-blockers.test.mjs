@@ -1,13 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
-import https from "node:https";
-import { EventEmitter } from "node:events";
-import { Readable } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import { Secp256k1Keypair } from "@atproto/crypto";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
@@ -18,7 +14,6 @@ import { createPdsLifecycle } from "../../dist/src/database/drizzle/pds-lifecycl
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
 import { readRetirementBlockers } from "../../dist/src/database/drizzle/pds-retirement-blockers.js";
 import { unfinishedModeWork } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
-import { createAccounts } from "../../dist/src/compose-accounts.mjs";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 import {
   seedRegistry,
@@ -66,7 +61,6 @@ const nothing = {
     drain: "none",
   },
   retention: { retainedSources: 0, reservedKeys: 0 },
-  references: "mapped",
   samples: { placements: [], outboundMoves: [], retainedSources: [] },
 };
 const stableJson = (value) =>
@@ -85,15 +79,7 @@ async function fixture(t) {
     await db.close();
     rmSync(directory, { recursive: true, force: true });
   });
-  const verifier = {
-    targets: new Map(
-      hosts
-        .flatMap((host) => [host.url, host.internalUrl])
-        .map((url) => [new URL(url).origin, ["127.0.0.1"]]),
-    ),
-    ca: Buffer.from("fixture"),
-  };
-  const seeded = await seedRegistry(db, hosts, { verifier });
+  const seeded = await seedRegistry(db, hosts);
   const placement = seeded.placement(db);
   const ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),
@@ -137,10 +123,6 @@ async function fixture(t) {
   });
   return {
     db,
-    seeded,
-    placement,
-    storage,
-    verifier,
     drains,
     report: (hostId) => readRetirementBlockers(db, hostId),
     /** Account placed through the real placement authority. */
@@ -274,6 +256,12 @@ test("a host with no history reports nothing to retire against, and so does the 
   assert.deepEqual(await report("target"), nothing);
 });
 
+test("a host with no stored revision has no report; a seeded host is not affected", async (t) => {
+  const { report } = await fixture(t);
+  await assert.rejects(report("no-such-host"), /PdsEnrollmentIdentityInvalid/);
+  assert.deepEqual(await report("source"), nothing);
+});
+
 test("accounts on a host are counted by status and the live ones listed by DID; the other host counts only its own", async (t) => {
   const { place, report } = await fixture(t);
   await place("source", "alice");
@@ -364,7 +352,7 @@ test("a managed move out of a host counts until it is complete or refused, and n
   assert.deepEqual(theirs.samples.outboundMoves, []);
 });
 
-test("a journal row nobody can read counts for the host it names as source and lends the report no text", async (t) => {
+test("a journal row nobody can read counts for the host it names as source, and a value that is not a DID is never shown", async (t) => {
   const { db, move, report } = await fixture(t);
   // Names the source but lacks the DID and the destination.
   await move("move-damaged", { sourcePdsId: "source", phase: "complete" });
@@ -382,22 +370,29 @@ test("a journal row nobody can read counts for the host it names as source and l
     key: "move-broken",
     value: "{",
   });
-  // A DID field that holds something else.
-  await move("move-leaky", {
-    did: "leaky@example.test",
-    sourcePdsId: "source",
-    targetPdsId: "target",
-    phase: "authorized",
-  });
+  // A DID field that holds something else, on an open move and on a completed one.
+  for (const [id, phase] of [
+    ["move-leaky", "authorized"],
+    ["move-leaky-complete", "complete"],
+  ])
+    await move(id, {
+      did: `${id}@example.test`,
+      sourcePdsId: "source",
+      targetPdsId: "target",
+      phase,
+    });
   const text = JSON.stringify(await report("source"));
   const mine = JSON.parse(text);
   assert.equal(mine.operations.outboundMoves, 2);
   assert.deepEqual(mine.samples.outboundMoves, []);
+  // The completed one still counts as retained: its copy may exist. It is not shown.
+  assert.equal(mine.retention.retainedSources, 1);
+  assert.deepEqual(mine.samples.retainedSources, []);
   for (const value of ["example.test", "https://", "plc"])
     assert.equal(text.includes(value), false, value);
   const theirs = await report("target");
   assert.equal(theirs.operations.outboundMoves, 1);
-  assert.deepEqual(theirs.samples.outboundMoves, []);
+  assert.deepEqual(theirs.samples, nothing.samples);
 });
 
 test("an uncertain attempt aimed at any URL of a host counts there alone, and not once it is settled", async (t) => {
@@ -485,63 +480,6 @@ test("a dispatched standalone key whose operation finished is a reserved key on 
   assert.deepEqual(theirs.operations.reservations, noReservations);
 });
 
-test("a signup-only authority is mapped for the signup host and for a bystander; one unknown state row makes both unmapped", async (t) => {
-  const { db, placement, verifier, report } = await fixture(t);
-  // One real signup: the only history the reference proof reads today.
-  const rotation = await Secp256k1Keypair.create({ exportable: true });
-  const offline = await Secp256k1Keypair.create();
-  const signingKey = await Secp256k1Keypair.create();
-  t.mock.method(https, "request", (url, _options, respond) => {
-    const request = new EventEmitter();
-    request.write = () => true;
-    request.end = () =>
-      queueMicrotask(() => {
-        const result = new URL(url).pathname.endsWith("reserveSigningKey")
-          ? { signingKey: signingKey.did() }
-          : {};
-        const response = Readable.from([JSON.stringify(result)]);
-        response.statusCode = 200;
-        response.headers = { "content-type": "application/json" };
-        respond(response);
-      });
-    return request;
-  });
-  const accounts = await createAccounts({
-    db,
-    config: {
-      plcRecoveryKeyDid: offline.did(),
-      plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
-      plcUrl: "https://plc.example",
-      handleDomains: [".example"],
-    },
-    placement,
-    registryVerifier: verifier,
-  });
-  accounts.plcClient.getAuditableLog = async () => {
-    throw Object.assign(new Error("offline"), { status: 503 });
-  };
-  const created = await accounts.create({
-    email: "alice@example.test",
-    handle: "alice.example",
-    pdsId: "source",
-    pdsSelection: "implicit",
-  });
-  assert.equal(created.status, "active");
-  const mine = await report("source");
-  assert.equal(mine.references, "mapped");
-  assert.deepEqual(mine.placements, {
-    active: 1,
-    deactivated: 0,
-    provisioning: 0,
-  });
-  const theirs = await report("target");
-  assert.equal(theirs.references, "mapped");
-  assert.deepEqual(theirs.placements, nothing.placements);
-  await db.set("unclassified-workflow", "entry", { value: "opaque" });
-  assert.equal((await report("source")).references, "mapped");
-  assert.equal((await report("target")).references, "unmapped");
-});
-
 test("the report writes nothing: every table holds the same rows before and after", async (t) => {
   const f = await fixture(t);
   // Something in every field of the report.
@@ -568,11 +506,10 @@ test("the report writes nothing: every table holds the same rows before and afte
     expectedLifecycleVersion: 1,
     commandKey: "drain-1",
   });
-  await f.db.set("unclassified-workflow", "entry", { value: "opaque" });
   const before = await f.snapshot();
   const mine = await f.report("source");
-  // The bystander's proof runs to the row it cannot read.
-  assert.equal((await f.report("target")).references, "unmapped");
+  // The other host is the destination of the moves above and holds none of it.
+  assert.deepEqual(await f.report("target"), nothing);
   assert.deepEqual(mine, {
     ...nothing,
     placements: { active: 1, deactivated: 0, provisioning: 0 },
@@ -595,7 +532,7 @@ test("the report writes nothing: every table holds the same rows before and afte
   assert.deepEqual(await f.snapshot(), before);
 });
 
-test("samples hold at most 20 DIDs, ordered", async (t) => {
+test("samples hold at most 20 DIDs, ordered, and the other host's stay empty", async (t) => {
   const { place, move, report } = await fixture(t);
   const names = Array.from({ length: 23 }, (_value, index) =>
     String.fromCharCode(97 + index),
@@ -628,4 +565,6 @@ test("samples hold at most 20 DIDs, ordered", async (t) => {
     outboundMoves: dids.slice(0, 20),
     retainedSources: away.slice(0, 20),
   });
+  // The destination of every move above shows none of them.
+  assert.deepEqual(await report("target"), nothing);
 });

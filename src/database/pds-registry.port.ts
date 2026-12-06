@@ -40,8 +40,8 @@ export interface PdsRegistryStore {
 }
 
 /** What stands in the way of retiring one host: accounts still placed there,
- * work still open on it, retained copies and keys, and whether the reference
- * proof can read the authority. Counts and DIDs only. */
+ * work still open on it, and the copies and keys it retains. Counts and DIDs
+ * only. */
 export interface PdsRetirementBlockers {
   placements: { active: number; deactivated: number; provisioning: number };
   deletedAccounts: number;
@@ -56,8 +56,12 @@ export interface PdsRetirementBlockers {
     uncertainAttempts: number;
     drain: "none" | "active";
   };
-  retention: { retainedSources: number; reservedKeys: number };
-  references: "mapped" | "unmapped";
+  retention: {
+    retainedSources: number;
+    /** Standalone `unbound-key` allocations only. A managed move's unused
+     * reserved keys are not counted here. */
+    reservedKeys: number;
+  };
   /** At most 20 DIDs each, ordered, so an operator can act. */
   samples: {
     placements: string[];

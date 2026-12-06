@@ -2,10 +2,7 @@ import { isValidDid } from "@atproto/syntax";
 import { and, eq, inArray } from "drizzle-orm";
 import type { DatabaseExecutor } from "../executor.js";
 import type { PdsRetirementBlockers } from "../pds-registry.port.js";
-import {
-  assertNoPdsHostReferences,
-  unfinishedModeWork,
-} from "./pds-registry-enrollment-guard.js";
+import { unfinishedModeWork } from "./pds-registry-enrollment-guard.js";
 
 const maxSample = 20;
 
@@ -19,16 +16,15 @@ const canonicalUrl = (value: string): string => {
   }
 };
 
-/** A DID an operator may be shown; a stored value that is not a DID is left
- * out, so no handle, address or token can reach the report through a
- * damaged record. */
-function sampleDid(value: unknown): string | undefined {
-  return typeof value === "string" && isValidDid(value) ? value : undefined;
+/** The first DIDs of one class, ordered. A value that is not a DID is left
+ * out, so no handle, address or token can reach the report through a damaged
+ * stored record. Every sample goes through here. */
+function sample(dids: Iterable<unknown>): string[] {
+  const shown = [];
+  for (const did of dids)
+    if (typeof did === "string" && isValidDid(did)) shown.push(did);
+  return [...new Set(shown)].sort().slice(0, maxSample);
 }
-
-/** The first DIDs of one class, ordered. */
-const sample = (dids: Set<string>): string[] =>
-  [...dids].sort().slice(0, maxSample);
 
 /** A row of the managed move's journal in `migration:history`, or undefined
  * when it is not a JSON object. */
@@ -43,35 +39,29 @@ function storedMove(value: string): Record<string, unknown> | undefined {
   }
 }
 
-/** Whether the reference proof can read every stored record that names the
- * host. Records it has decoded but that name the host count as mapped:
- * retirement refuses them by name, not as unreadable. */
-async function referenceState(
-  db: DatabaseExecutor,
-  hostId: string,
-): Promise<PdsRetirementBlockers["references"]> {
-  try {
-    await assertNoPdsHostReferences(db, hostId);
-    return "mapped";
-  } catch (error) {
-    const code = error instanceof Error ? error.message : undefined;
-    if (code === "PdsEnrollmentReferencesUnmapped") return "unmapped";
-    if (code === "PdsEnrollmentReferencesExist") return "mapped";
-    throw error;
-  }
-}
-
 /** What stands in the way of retiring one host: accounts still placed there,
- * work still open on it, retained copies and keys, and whether the reference
- * proof can read the authority. Reads only, in one transaction, so the counts
- * describe one state. It refuses nothing; which of this blocks retirement is
- * the lifecycle's decision. */
+ * work still open on it, and the copies and keys it retains. Reads only, in
+ * one transaction, so the counts describe one state. It refuses nothing;
+ * which of this blocks retirement is the lifecycle's decision. A host with no
+ * stored revision has nothing to report on and throws
+ * `PdsEnrollmentIdentityInvalid`. */
 export async function readRetirementBlockers(
   db: DatabaseExecutor,
   hostId: string,
 ): Promise<PdsRetirementBlockers> {
   const tables = db.tables;
   return db.transact(async () => {
+    const revisions = await db.read("pds_host_revisions", {
+      where: eq(tables.pds_host_revisions.host_id, hostId),
+    });
+    if (!revisions.length) throw new Error("PdsEnrollmentIdentityInvalid");
+    // Every URL a request to this host can name.
+    const urls = new Set(
+      revisions
+        .flatMap((revision) => [revision.public_url, revision.internal_url])
+        .map(canonicalUrl),
+    );
+
     const accounts = await db.read("accounts", {
       where: eq(tables.accounts.pds_id, hostId),
     });
@@ -87,7 +77,6 @@ export async function readRetirementBlockers(
     let deletedAccounts = 0;
     for (const account of accounts) {
       placed.add(account.did);
-      const did = sampleDid(account.did);
       switch (account.status) {
         case "deleted":
           deletedAccounts += 1;
@@ -96,7 +85,7 @@ export async function readRetirementBlockers(
         case "deactivated":
         case "provisioning":
           placements[account.status] += 1;
-          if (did) live.add(did);
+          live.add(account.did);
       }
     }
 
@@ -107,7 +96,7 @@ export async function readRetirementBlockers(
     const journal = await db.read("key_value_state", {
       where: eq(tables.key_value_state.namespace, "migration:history"),
     });
-    const outbound = new Set<string>(),
+    const outbound = new Set<unknown>(),
       departed = new Set<string>();
     let outboundMoves = 0;
     for (const row of journal) {
@@ -125,22 +114,12 @@ export async function readRetirementBlockers(
       // Open, or not readable as a move: both stay on the report. The
       // reference proof is what refuses a record nobody can read.
       outboundMoves += 1;
-      const shown = sampleDid(did);
-      if (shown) outbound.add(shown);
+      outbound.add(did);
     }
     // A source copy left behind by a completed move is retained only while
     // the account is elsewhere; a move away and back leaves none.
     const retained = new Set([...departed].filter((did) => !placed.has(did)));
 
-    const urls = new Set(
-      (
-        await db.read("pds_host_revisions", {
-          where: eq(tables.pds_host_revisions.host_id, hostId),
-        })
-      )
-        .flatMap((revision) => [revision.public_url, revision.internal_url])
-        .map(canonicalUrl),
-    );
     const uncertainAttempts = (
       await db.read("external_operation_attempts", {
         where: inArray(tables.external_operation_attempts.state, [
@@ -201,7 +180,6 @@ export async function readRetirementBlockers(
         drain,
       },
       retention: { retainedSources: retained.size, reservedKeys },
-      references: await referenceState(db, hostId),
       samples: {
         placements: sample(live),
         outboundMoves: sample(outbound),
