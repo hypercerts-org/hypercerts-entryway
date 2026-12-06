@@ -4208,6 +4208,7 @@ test("the drain worker moves a host's account with the real move and store, and 
     drains,
     move: (input) => f.migration.moveForDrain(input),
     transferStatus: (id) => f.migration.transferStatus(id),
+    abandon: (id) => f.migration.abandonUnstarted(id),
     sourceReadable: async () => true,
     destinationEligible: async () => true,
   });
@@ -4398,6 +4399,7 @@ test("with the real drain store a new move is refused once its run is cancelled,
       throw new Error("nothing may be started for a cancelled run");
     },
     transferStatus: (id) => f.migration.transferStatus(id),
+    abandon: (id) => f.migration.abandonUnstarted(id),
     sourceReadable: async () => true,
     destinationEligible: async () => true,
   });
@@ -4523,68 +4525,70 @@ async function everyTable(db) {
   return JSON.stringify(all);
 }
 
-test("a move stopped after its acknowledged probe is abandoned: its reservation and its claim are released, its journal is refused and abandoned, its authority operation is complete, and nothing reaches a PDS or the directory; the DID then moves to the same destination and back", async (t) => {
-  const f = await fixture(t);
-  await stopAfterProbe(f);
-  const account = await f.accounts.get(f.row.did);
-  const calls = f.state.calls.length;
-  const directory = f.accounts.plcClient;
-  let reads = 0;
-  for (const method of ["getLastOp", "getAuditableLog"]) {
-    const read = directory[method];
-    directory[method] = async (...args) => {
-      reads++;
-      return read(...args);
-    };
-  }
-  assert.equal(await f.migration.abandonUnstarted("transfer-1"), "abandoned");
-  assert.equal(f.state.calls.length, calls, "nothing was sent to either PDS");
-  assert.equal(reads, 0, "nothing was sent to the directory");
-  await assertAbandoned(f, "transfer-1");
-  assert.deepEqual(await f.accounts.get(f.row.did), account);
-  // A later ordinary move of that DID to the same destination succeeds, ...
-  f.newProof("pds2");
-  assert.equal(
-    (await f.migration.importAccount(f.actor, userMove(f))).status,
-    "complete",
-  );
-  // ... and so does a later move back to its first host. The abandoned move
-  // is not a departure from it.
-  assert.deepEqual(
-    await f.migration.moveForDrain(
-      drainMove(f, {
-        sourcePdsId: "pds2",
-        targetPdsId: "pds1",
-        transferId: "transfer-2",
-        drainId: "drain-2",
-      }),
+/** The four custody tables, as text. */
+const custodyTables = async (f) =>
+  JSON.stringify(
+    await Promise.all(
+      [
+        "custody_observations",
+        "custody_history",
+        "custody_operations",
+        "migration_custody_inventory",
+      ].map((table) => f.db.read(table)),
     ),
-    { ...completedDrainMove(f, "transfer-2"), pdsId: "pds1" },
   );
-  assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds1");
-});
 
-test("a move that had recorded a custody observation is abandoned, and every custody row stays as it was", async (t) => {
-  const f = await fixture(t, { observeCustody: true });
-  await stopAfterProbe(f);
-  const custody = async () =>
-    JSON.stringify(
-      await Promise.all(
-        [
-          "custody_observations",
-          "custody_history",
-          "custody_operations",
-          "migration_custody_inventory",
-        ].map((table) => f.db.read(table)),
-      ),
+// Once without the custody observation the product's accounts record before
+// a move signs, and once with it. The observation is the one trace an abandon
+// keeps on purpose, and the DID must move again all the same.
+for (const observeCustody of [false, true])
+  test(`a move stopped after its acknowledged probe is abandoned, ${observeCustody ? "with" : "without"} the custody observation the move recorded: its reservation and its claim are released, its journal is refused and abandoned, its authority operation is complete, and nothing reaches a PDS or the directory; the DID then moves to the same destination and back`, async (t) => {
+    const f = await fixture(t, { observeCustody });
+    await stopAfterProbe(f);
+    const account = await f.accounts.get(f.row.did);
+    const calls = f.state.calls.length;
+    const directory = f.accounts.plcClient;
+    let reads = 0;
+    for (const method of ["getLastOp", "getAuditableLog"]) {
+      const read = directory[method];
+      directory[method] = async (...args) => {
+        reads++;
+        return read(...args);
+      };
+    }
+    const custody = await custodyTables(f);
+    assert.equal(
+      JSON.parse(custody)[0].length > 0,
+      observeCustody,
+      "an observation is recorded only when the fixture observes custody",
     );
-  const before = JSON.parse(await custody());
-  assert.ok(before[0].length > 0, "the move recorded an observation");
-  assert.ok(before[1].length > 0, "with its history events");
-  assert.equal(await f.migration.abandonUnstarted("transfer-1"), "abandoned");
-  assert.equal(await custody(), JSON.stringify(before));
-  await assertAbandoned(f, "transfer-1");
-});
+    assert.equal(await f.migration.abandonUnstarted("transfer-1"), "abandoned");
+    assert.equal(f.state.calls.length, calls, "nothing was sent to either PDS");
+    assert.equal(reads, 0, "nothing was sent to the directory");
+    assert.equal(await custodyTables(f), custody);
+    await assertAbandoned(f, "transfer-1");
+    assert.deepEqual(await f.accounts.get(f.row.did), account);
+    // A later ordinary move of that DID to the same destination succeeds, ...
+    f.newProof("pds2");
+    assert.equal(
+      (await f.migration.importAccount(f.actor, userMove(f))).status,
+      "complete",
+    );
+    // ... and so does a later move back to its first host. The abandoned move
+    // is not a departure from it.
+    assert.deepEqual(
+      await f.migration.moveForDrain(
+        drainMove(f, {
+          sourcePdsId: "pds2",
+          targetPdsId: "pds1",
+          transferId: "transfer-2",
+          drainId: "drain-2",
+        }),
+      ),
+      { ...completedDrainMove(f, "transfer-2"), pdsId: "pds1" },
+    );
+    assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds1");
+  });
 
 test("a move back to a retained host that had saved its return intent is abandoned, and a later move back to that host succeeds", async (t) => {
   const f = await fixture(t);
@@ -4858,7 +4862,18 @@ test(
       return getLastOp(...args);
     };
     const resuming = f.migration.reconcile();
-    await Promise.race([parking, resuming]);
+    // The resume must be parked when the abandon runs. One that ended first
+    // would prove nothing: the move would be complete and kept either way.
+    assert.equal(
+      await Promise.race([
+        parking.then(() => "parked"),
+        resuming.then(
+          () => "ended",
+          (error) => `failed: ${error.message}`,
+        ),
+      ]),
+      "parked",
+    );
     try {
       const abandoner = await f.build(
         f.peer,
@@ -5039,6 +5054,85 @@ test("with the real drain store a cancelled run gives up the move that stopped a
     cancelled: 0,
     abandoned: 0,
   });
+  assert.equal((await f.accounts.get(did)).pdsId, "pds3");
+  assert.equal(
+    f.state.calls.filter(
+      (call) => call === "pds3/com.atproto.server.createAccount",
+    ).length,
+    1,
+  );
+});
+
+test("with the real drain store a new run started before the next pass no longer strands the older run: the older cancelled run's unstarted move is given up, and the new run then moves the account", async (t) => {
+  const { createHostDrainer } =
+    await import("../../dist/src/features/pds-registry/drain-hosts.js");
+  const { f, drains, startDrain } = await drainStoreFixture(t, {
+    thirdHost: true,
+  });
+  const did = f.row.did;
+  const worker = (destination) =>
+    createHostDrainer({
+      hosts: async () => [{ hostId: "pds1" }],
+      drains,
+      move: (input) => f.migration.moveForDrain(input),
+      transferStatus: (id) => f.migration.transferStatus(id),
+      abandon: (id) => f.migration.abandonUnstarted(id),
+      sourceReadable: async () => true,
+      destinationEligible: async (hostId) => hostId === destination,
+    });
+  const item = async (drainId) =>
+    (await f.db.read("pds_host_drain_items")).find(
+      (row) => row.drain_id === drainId && row.did === did,
+    );
+  const first = await startDrain("drain-pds1");
+  // The move stops the moment its destination answered the probe.
+  const client = f.accounts.plcClient;
+  const getLastOp = client.getLastOp;
+  client.getLastOp = async () => {
+    throw new Error("crash after the probe");
+  };
+  await worker("pds2")();
+  client.getLastOp = getLastOp;
+  const stopped = await item(first.id);
+  assert.deepEqual(
+    [stopped.state, stopped.last_error_code],
+    ["admitted", "DrainMoveFailed"],
+  );
+  await drains.cancel("pds1", first.id, first.version);
+  // A new run starts before any pass over the cancelled one. From here on it
+  // is the host's current run.
+  const second = await startDrain("drain-pds1-again", "pds3");
+  assert.equal((await drains.read("pds1")).id, second.id);
+  assert.equal((await item(first.id)).state, "admitted");
+  // The first pass works the new run, whose move is refused while the old
+  // move is pending, and then settles the older run.
+  await worker("pds3")();
+  const waiting = await item(second.id);
+  assert.deepEqual(
+    [
+      waiting.state,
+      waiting.transfer_id !== stopped.transfer_id,
+      waiting.last_error_code,
+    ],
+    ["admitted", true, "OperationPending"],
+  );
+  const givenUp = await item(first.id);
+  assert.deepEqual(
+    [givenUp.state, givenUp.transfer_id, givenUp.last_error_code],
+    ["abandoned", stopped.transfer_id, null],
+  );
+  assert.deepEqual(await drains.cancelledWithAdmitted("pds1"), []);
+  await assertAbandoned(f, stopped.transfer_id);
+  // The next pass starts the new run's move under the id it kept, and the
+  // account moves.
+  await worker("pds3")();
+  const moved = await item(second.id);
+  assert.deepEqual(
+    [moved.state, moved.transfer_id, moved.last_error_code],
+    ["complete", waiting.transfer_id, null],
+  );
+  const done = await drains.read("pds1");
+  assert.equal(done.state, "complete");
   assert.equal((await f.accounts.get(did)).pdsId, "pds3");
   assert.equal(
     f.state.calls.filter(

@@ -1479,3 +1479,77 @@ test("a cancel sent again after a new run started answers the run it names and l
   assert.equal(ended.state, "cancelled");
   assert.equal(ended.version, second.version + 1);
 });
+
+test("cancelledWithAdmitted answers the cancelled runs of the host that still hold an admitted item, oldest first: no active run, no run without one, no other host's run", async (t) => {
+  const { db, drains, place } = await fixture(t);
+  const { eq } = await import("drizzle-orm");
+  const [alice, bob] = [
+    await place("source", "alice"),
+    await place("source", "bob"),
+  ];
+  const dave = await place("other", "dave");
+  const runsOf = async (hostId) =>
+    (await drains.cancelledWithAdmitted(hostId)).map((run) => run.id);
+  const first = await drains.start("source", start());
+  // An active run is not answered, with an admitted item or without.
+  await drains.recordAdmitted(first.id, alice, "transfer-a");
+  assert.deepEqual(await runsOf("source"), []);
+  await drains.recordAdmitted(first.id, bob, "transfer-b");
+  // Both moves have started, so the cancel leaves their items admitted.
+  await startedMove(db, "transfer-a");
+  await startedMove(db, "transfer-b");
+  await drains.cancel("source", first.id, first.version);
+  // A cancelled run is answered once, with its counts.
+  assert.deepEqual(
+    (await drains.cancelledWithAdmitted("source")).map((run) => [
+      run.id,
+      run.state,
+      run.finishing,
+    ]),
+    [[first.id, "cancelled", 2]],
+  );
+  // A newer run of the host is answered only once it is cancelled, after the
+  // older one. The clock is made to tell the two apart.
+  const second = await drains.start(
+    "source",
+    start(2, { commandKey: "drain-2" }),
+  );
+  await drains.recordAdmitted(second.id, alice, "transfer-2");
+  await startedMove(db, "transfer-2");
+  assert.deepEqual(await runsOf("source"), [first.id]);
+  await drains.cancel("source", second.id, second.version);
+  const runs = db.tables.pds_host_drains;
+  await db.update(
+    "pds_host_drains",
+    { created_at: first.createdAt - 1 },
+    eq(runs.id, first.id),
+  );
+  assert.deepEqual(await runsOf("source"), [first.id, second.id]);
+  // A run is left out once its last admitted item has ended.
+  await drains.recordOutcome(first.id, alice, "transfer-a", {
+    state: "complete",
+    errorCode: null,
+  });
+  assert.deepEqual(await runsOf("source"), [first.id, second.id]);
+  await drains.recordOutcome(first.id, bob, "transfer-b", {
+    state: "abandoned",
+    errorCode: null,
+  });
+  assert.deepEqual(await runsOf("source"), [second.id]);
+  await drains.recordOutcome(second.id, alice, "transfer-2", {
+    state: "pending",
+    errorCode: null,
+  });
+  assert.deepEqual(await runsOf("source"), []);
+  // Another host's cancelled run is answered for that host only.
+  const other = await drains.start(
+    "other",
+    start(1, { commandKey: "drain-other" }),
+  );
+  await drains.recordAdmitted(other.id, dave, "transfer-d");
+  await startedMove(db, "transfer-d");
+  await drains.cancel("other", other.id, other.version);
+  assert.deepEqual(await runsOf("source"), []);
+  assert.deepEqual(await runsOf("other"), [other.id]);
+  assert.deepEqual(await runsOf("gone"), []);
+});

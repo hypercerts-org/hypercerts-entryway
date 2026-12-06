@@ -86,6 +86,8 @@ function collect(failures: unknown[], error: unknown): void {
  * A cancelled run gives up the moves that have not started and is otherwise
  * only settled. An item whose move had started ends `complete` or `cancelled`
  * with that move; nothing is added or started for the run.
+ * Every cancelled run of a host is settled this way on each pass, also one a
+ * new run has pushed out of the host's current run.
  */
 export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
   const { drains } = deps;
@@ -323,6 +325,17 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     await settleOpen(run, admitted, failures);
   }
 
+  /** One pass over one host: the pass of its active run if it has one, then
+   * the settling of each of its cancelled runs that still holds an `admitted`
+   * item. The run the host made last and older ones are settled alike, so a
+   * new run never leaves an older run's moves behind. */
+  async function workHost(failures: unknown[], hostId: string): Promise<void> {
+    const run = await drains.read(hostId);
+    if (run?.state === "active") await drain(failures, hostId, run);
+    for (const cancelled of await drains.cancelledWithAdmitted(hostId))
+      await settleCancelled(failures, cancelled);
+  }
+
   return async function drainHosts(): Promise<void> {
     const failures: unknown[] = [];
     // Hosts are worked in id order, whatever order the registry lists them.
@@ -331,10 +344,7 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     );
     for (const { hostId } of hosts) {
       try {
-        const run = await drains.read(hostId);
-        if (run?.state === "active") await drain(failures, hostId, run);
-        else if (run?.state === "cancelled")
-          await settleCancelled(failures, run);
+        await workHost(failures, hostId);
       } catch (error) {
         collect(failures, error);
       }

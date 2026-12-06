@@ -1302,3 +1302,77 @@ test("on an active run abandon is never called, not for an unfinished move nor f
   assert.deepEqual(await f.stored(alice), ["abandoned", id, null]);
   assert.deepEqual(await f.stored(bob), ["cancelled", null, null]);
 });
+
+test("an older cancelled run of the host is settled on each pass too: its item that can be given up ends abandoned and its other item ends with its move, while only the newer run starts moves", async (t) => {
+  const f = await fixture(t);
+  const [alice, bob, carol] = await placeThree(f);
+  const first = await f.drains.start("source", start());
+  const m = moves({ db: f.db });
+  m.abandonable.add(alice);
+  // The first two moves stop unfinished; the third completes.
+  const unfinished = {
+    phase: "source-frozen",
+    lastError: "OperationRecoveryRequired",
+    error: new HttpError(409, "OperationRecoveryRequired", "Paused"),
+  };
+  m.behave(async (input) =>
+    input.did === carol ? { phase: "complete" } : unfinished,
+  );
+  const { drainHosts } = worker(f, m);
+  for (let pass = 0; pass < 3; pass++) await drainHosts();
+  const itemOf = async (drainId, did) =>
+    (await f.db.read("pds_host_drain_items")).find(
+      (row) => row.drain_id === drainId && row.did === did,
+    );
+  const stored = async (drainId, did) => {
+    const { state, transfer_id, last_error_code } = await itemOf(drainId, did);
+    return [state, transfer_id, last_error_code];
+  };
+  const [aliceId, bobId] = [
+    (await itemOf(first.id, alice)).transfer_id,
+    (await itemOf(first.id, bob)).transfer_id,
+  ];
+  assert.equal(
+    (await f.drains.cancel("source", first.id, first.version)).finishing,
+    2,
+  );
+  // A new run starts before the next pass. It is the host's current run.
+  const second = await f.drains.start("source", {
+    ...start(),
+    expectedLifecycleVersion: 2,
+    commandKey: "drain-2",
+  });
+  assert.equal((await f.report()).id, second.id);
+  const abandons = m.abandons.length;
+  const started = m.calls.length;
+  await drainHosts();
+  // The newer run is worked: it starts one move, under its own id.
+  assert.equal(m.calls.length, started + 1);
+  assert.equal(m.calls.at(-1).drainId, second.id);
+  // The older run is settled in the same pass. Both its unfinished moves are
+  // asked; one is given up, and nothing is started for it.
+  assert.deepEqual(m.abandons.slice(abandons), [aliceId, bobId]);
+  assert.deepEqual(await stored(first.id, alice), ["abandoned", aliceId, null]);
+  assert.deepEqual(await stored(first.id, bob), [
+    "admitted",
+    bobId,
+    "OperationRecoveryRequired",
+  ]);
+  assert.deepEqual(await stored(first.id, carol), [
+    "complete",
+    (await itemOf(first.id, carol)).transfer_id,
+    null,
+  ]);
+  // The older run's started move ends with it, on a later pass.
+  Object.assign(m.phases.get(bobId), { phase: "complete", lastError: null });
+  await drainHosts();
+  assert.deepEqual(await stored(first.id, bob), ["complete", bobId, null]);
+  assert.deepEqual(
+    await f.drains.cancelledWithAdmitted("source"),
+    [],
+    "nothing of the older run is left to settle",
+  );
+  const again = m.abandons.length;
+  await drainHosts();
+  assert.equal(m.abandons.length, again, "an ended run is not asked again");
+});

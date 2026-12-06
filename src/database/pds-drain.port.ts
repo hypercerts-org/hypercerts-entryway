@@ -133,4 +133,11 @@ export interface PdsDrainStore {
     drainId: string,
     expectedVersion: number,
   ): Promise<PdsDrain>;
+  /**
+   * The cancelled runs of `hostId` that still have an `admitted` item, oldest
+   * first: what the worker settles once it is done with the host's current
+   * run. A cancelled run with no `admitted` item is left out, and so is a run
+   * that is not cancelled.
+   */
+  cancelledWithAdmitted(hostId: string): Promise<PdsDrain[]>;
 }

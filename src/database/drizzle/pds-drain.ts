@@ -324,6 +324,30 @@ export function createPdsDrainStore(
         return { ...(await summarize(run, rows)), errors };
       });
     },
+    async cancelledWithAdmitted(hostId) {
+      return db.transact(async () => {
+        const cancelled = await db.read("pds_host_drains", {
+          where: and(eq(drains.host_id, hostId), eq(drains.state, "cancelled")),
+          orderBy: [asc(drains.created_at), asc(drains.id)],
+        });
+        if (cancelled.length === 0) return [];
+        const admitted = await db.read("pds_host_drain_items", {
+          where: and(
+            inArray(
+              items.drain_id,
+              cancelled.map((run) => run.id),
+            ),
+            eq(items.state, "admitted"),
+          ),
+        });
+        const withAdmitted = new Set(admitted.map((item) => item.drain_id));
+        return Promise.all(
+          cancelled
+            .filter((run) => withAdmitted.has(run.id))
+            .map((run) => summarize(run)),
+        );
+      });
+    },
     async listPending(drainId, limit) {
       if (!Number.isSafeInteger(limit) || limit < 1)
         throw new Error("InvalidPdsDrainRequest");
