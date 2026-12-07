@@ -22,11 +22,12 @@ operations in [shared operations](shared-operations.md).
 
 ## Generate secrets
 
-Build or pull the image, then generate one consistent set of secrets:
+There is no published image. Build it from a checkout, then generate one
+consistent set of secrets:
 
 ```sh
-docker build -t entryway .
-docker run --rm entryway node scripts/generate-secrets.mjs > entryway.env 2> recovery.txt
+docker build -t entryway:local .
+docker run --rm entryway:local node scripts/generate-secrets.mjs > entryway.env 2> recovery.txt
 ```
 
 - `entryway.env` holds the secret variables. Store it in your secret manager.
@@ -64,7 +65,9 @@ file; they have built-in defaults.
 
 A missing or empty required variable, a `JWT_SIGNING_KEY_JWK` that is not a
 JSON object, or another boolean stops startup with `InvalidServiceConfiguration`.
-The message names the variable and never its value.
+Incomplete SMTP settings stop it with `InvalidSmtpConfiguration`, and an empty
+`ADMIN_PASSWORD` with `InvalidAdministratorConfiguration`. Each message names
+the variable and never its value.
 
 ### Database, mail and tuning
 
@@ -85,8 +88,8 @@ The message names the variable and never its value.
 | `BROWSER_CLIENT_METADATA_URL` | no | no | `https://app.example.org/client-metadata.json` | |
 | `PDS_HEALTH_INTERVAL_MS` | no | no | `10000` | 1000–600000; `2 × interval + timeout < 45000`. |
 | `PDS_HEALTH_TIMEOUT_MS` | no | no | `3000` | 100–10000. |
-| `DATABASE_PROBE_TIMEOUT_MS` | no | no | `2000` | |
-| `SHUTDOWN_TIMEOUT_MS` | no | no | `15000` | |
+| `DATABASE_PROBE_TIMEOUT_MS` | no | no | `2000` | At most `10000`. |
+| `SHUTDOWN_TIMEOUT_MS` | no | no | `15000` | At most `60000`. |
 | `OPERATION_LEASE_MS` | no | no | `120000` | 5000–600000. See [shared operations](shared-operations.md). |
 
 ### Documents: content or file
@@ -126,8 +129,10 @@ CREATE ROLE entryway LOGIN PASSWORD '<password>';
 CREATE DATABASE entryway OWNER entryway;
 ```
 
-Add `?sslmode=verify-full` to `DATABASE_URL` for a remote server. Tested with
-PostgreSQL 16.
+For a self-managed remote server, add `?sslmode=verify-full` to `DATABASE_URL`.
+With a private CA, also add `&sslrootcert=<path-to-CA-bundle>` inside the
+service. Tested with PostgreSQL 16. Railway's `${{Postgres.DATABASE_URL}}` needs
+neither.
 
 **Fresh-only schema.** A release that changes the schema needs a new, empty
 database. Startup refuses an old one with `SchemaConflict` before changing it;
@@ -136,13 +141,17 @@ Backup and restore are not covered yet.
 
 ## Run locally
 
-With rootless Docker, start PostgreSQL and Entryway on one network:
+The commands use plain `docker`; with rootless Docker, add `--context rootless`
+to each. Start PostgreSQL, wait until it accepts connections, then start
+Entryway on one network:
 
 ```sh
-docker --context rootless network create entryway
-docker --context rootless run -d --name entryway-postgres --network entryway \
+umask 077
+docker network create entryway
+docker run -d --name entryway-postgres --network entryway \
   -e POSTGRES_USER=entryway -e POSTGRES_PASSWORD=entryway -e POSTGRES_DB=entryway \
   postgres:16.15-alpine3.24
+until docker exec entryway-postgres pg_isready --user entryway --dbname entryway; do sleep 1; done
 { cat entryway.env; cat <<'EOF'
 OAUTH_ISSUER_URL=https://entryway.localhost
 SERVICE_DID=did:web:entryway.localhost
@@ -158,23 +167,23 @@ MAIL_SMTP_HOST=mailpit
 MAIL_SMTP_PORT=1025
 EOF
 } > local.env
-docker --context rootless run -d --name entryway-mailpit --network entryway \
+docker run -d --name entryway-mailpit --network entryway \
   ghcr.io/axllent/mailpit:v1.31.3
-docker --context rootless run -d --name entryway --network entryway \
-  --stop-timeout 20 -p 127.0.0.1:3000:3000 --env-file local.env entryway
-curl -s http://127.0.0.1:3000/_readyz
+docker run -d --name entryway --network entryway \
+  --stop-timeout 20 -p 127.0.0.1:3000:3000 --env-file local.env entryway:local
+curl -fsS --retry 30 --retry-connrefused http://127.0.0.1:3000/_readyz
 ```
 
-`local.env` holds secrets: create it with `umask 077` and delete it afterwards.
+`local.env` holds secrets. Delete it afterwards.
 Mailpit is optional; without it, leave the three `MAIL_SMTP_*` variables out and
 mail delivery fails visibly in `status`.
 
 The optional ingress adds CORS headers for browser clients:
 
 ```sh
-docker build -f ingress/Dockerfile -t entryway-ingress .
-docker --context rootless run -d --name entryway-ingress --network entryway \
-  -e PORT=8080 -e ENTRYWAY_UPSTREAM=entryway:3000 -p 127.0.0.1:8080:8080 entryway-ingress
+docker build -f ingress/Dockerfile -t entryway-ingress:local .
+docker run -d --name entryway-ingress --network entryway \
+  -e PORT=8080 -e ENTRYWAY_UPSTREAM=entryway:3000 -p 127.0.0.1:8080:8080 entryway-ingress:local
 ```
 
 The registry CLI requires an `https` origin, so a local run stops at the
@@ -183,8 +192,17 @@ the deployed issuer.
 
 ## Deploy on Railway
 
-Create a **new** project, so that private DNS resolves to IPv4 as well as IPv6.
-Deploys come automatically from the `main` branch of the repository.
+Create a **new** project, so that private DNS resolves to IPv4 as well as IPv6,
+and select it before any service command. Deploys come automatically from the
+`main` branch of the repository.
+
+```sh
+cd "$(mktemp -d)"
+railway init --name entryway --json
+```
+
+To use a project that exists, run `railway link --project <project>` instead of
+`railway init`.
 
 1. Add a `Postgres` service.
 
@@ -211,15 +229,18 @@ Deploys come automatically from the `main` branch of the repository.
    railway environment edit --service-config entryway deploy.healthcheckPath /_readyz
    ```
 
+   Connecting the repository starts a first deploy at once. It fails until the
+   variables exist; that is expected.
+
 3. Set the `entryway` variables: every required variable in the tables above,
    `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `PORT=3000`, and
-   `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=20`. Pass secrets through stdin and set
-   several variables without a redeploy each:
+   `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=20`. The generated values come straight
+   from `entryway.env` through stdin, so none appears in a shell history. Each
+   `--skip-deploys` holds the redeploy until the end:
 
    ```sh
-   set -a; . ./entryway.env; set +a
-   for name in JWT_SIGNING_KEY_JWK PLC_ROTATION_KEY_HEX OAUTH_DPOP_SECRET BETTER_AUTH_SECRET ADMIN_PASSWORD PDS_REGISTRY_KEYRING; do
-     printf '%s' "${!name}" | railway variable set "$name" --stdin --service entryway --skip-deploys
+   for name in JWT_SIGNING_KEY_JWK JWT_PUBLIC_KEY_HEX PLC_ROTATION_KEY_HEX PLC_ROTATION_KEY_DID PLC_RECOVERY_KEY_DID OAUTH_DPOP_SECRET BETTER_AUTH_SECRET ADMIN_PASSWORD PDS_REGISTRY_KEYRING; do
+     sed -n "s/^$name=//p" entryway.env | railway variable set "$name" --stdin --service entryway --skip-deploys
    done
    railway variable set DATABASE_URL='${{Postgres.DATABASE_URL}}' --service entryway --skip-deploys
    railway variable set OAUTH_ISSUER_URL=https://entryway.example.org --service entryway --skip-deploys
@@ -238,12 +259,8 @@ Deploys come automatically from the `main` branch of the repository.
    printf '%s' "$RESEND_API_KEY" | railway variable set MAIL_SMTP_PASSWORD --stdin --service entryway --skip-deploys
    railway variable set MAIL_FROM='Entryway <login@example.org>' --service entryway --skip-deploys
    printf '%s' '{"fleet":"ops@example.org","hosts":{}}' | railway variable set PDS_HEALTH_CONTACTS --stdin --service entryway --skip-deploys
-
    railway redeploy --service entryway --yes
    ```
-
-   The non-secret values from `entryway.env` (`JWT_PUBLIC_KEY_HEX`,
-   `PLC_ROTATION_KEY_DID`, `PLC_RECOVERY_KEY_DID`) are set the same way.
 
 4. Add an `ingress` service from the same repository, built from
    `ingress/Dockerfile`. It is the only public service.
@@ -399,8 +416,7 @@ A release that changes the schema cannot start on the existing database.
 
 ## Verify a new deployment
 
-Run through these checks once after the first deploy, and record anything that
-differs.
+Run through these checks once after the first deploy.
 
 1. Both builds succeed and each deployment reaches SUCCESS only after
    `/_readyz` returns 200. `entryway` has no public domain: if its healthcheck
@@ -416,13 +432,22 @@ differs.
    `Access-Control-Allow-Origin: *`.
 7. A Resend OTP mail arrives.
 8. **Client address through the ingress.** Point `ENTRYWAY_UPSTREAM` at a
-   temporary `traefik/whoami` service and request `https://entryway.example.org/`.
-   The reported `X-Forwarded-For` must be your public address, as one entry. If it
-   is a Railway-internal address, Railway's edge is outside Caddy's
-   `private_ranges`: change `trusted_proxies` in `ingress/Caddyfile` to
-   `static 0.0.0.0/0 ::/0`, which is safe because the ingress is reachable only
-   through Railway's edge. Then repoint `ENTRYWAY_UPSTREAM` and delete the whoami
-   service.
+   temporary `traefik/whoami` service.
+   - Request `https://entryway.example.org/`. The reported `X-Forwarded-For`
+     must be your public address, as one entry.
+   - Request it again with a forged header:
+
+     ```sh
+     curl -fsS -H 'X-Forwarded-For: 198.51.100.7' https://entryway.example.org/
+     ```
+
+     The reported client address must not be `198.51.100.7`.
+   - If the first request reports a Railway-internal address, Railway's edge is
+     outside Caddy's `private_ranges`. Change `trusted_proxies` in
+     `ingress/Caddyfile` to `static 0.0.0.0/0 ::/0`. With `trusted_proxies_strict`
+     still on, this only degrades the client address to the edge's address; a
+     forged header still cannot choose it. Repeat both requests.
+   - Repoint `ENTRYWAY_UPSTREAM` at `entryway` and delete the whoami service.
 
 ## Limits
 
