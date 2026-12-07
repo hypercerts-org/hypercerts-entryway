@@ -414,10 +414,9 @@ test("a configuration file that is not a JSON object fails without quoting it", 
 });
 
 test("a missing configuration file fails without quoting its path", async (t) => {
-  const path = join(
-    mkdtempSync(join(tmpdir(), "entryway-config-")),
-    "absent.json",
-  );
+  const directory = mkdtempSync(join(tmpdir(), "entryway-config-"));
+  const path = join(directory, "absent.json");
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
   const setEnvironment = serviceEnvironment(t);
   setEnvironment({ SERVICE_CONFIG_PATH: path, ...serviceVariables });
   await assert.rejects(loadConfig(), (error) => {

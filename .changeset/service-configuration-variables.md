@@ -33,4 +33,5 @@ object, or an `INVITE_CODE_REQUIRED` other than `true` or `false` stops startup
 with `InvalidServiceConfiguration`. The message names the variable and never
 includes its value. An empty `ADMIN_PASSWORD` still stops startup with
 `InvalidAdministratorConfiguration`. `OAUTH_ISSUER_URL` must use `https`. A file
-that is not a JSON object fails with `InvalidServiceConfiguration` as well.
+that cannot be read, or is not a JSON object, fails with
+`InvalidServiceConfiguration` as well.
