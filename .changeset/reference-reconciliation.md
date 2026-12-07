@@ -2,7 +2,7 @@
 "hypercerts-entryway": minor
 ---
 
-Associating or retiring a host is no longer refused because of ordinary sign-in, OAuth, password-session, security, invite or queued mail records. Browser sign-in flows, OAuth requests, tokens and grants, password sessions, security challenges, versions and limits, email-change and invite records, rate limits and queued mail of any purpose no longer count as references. A host that an account is placed on is still refused as referenced.
+Once the registry is serving, associating or retiring a host is no longer refused because of ordinary sign-in, OAuth, password-session, security, invite or queued mail records. Browser sign-in flows, OAuth requests, tokens and grants, password sessions, security challenges, versions and limits, email-change and invite records, rate limits and queued mail of any purpose no longer count as references. A host that an account is placed on is still refused as referenced.
 
 Associating or retiring a host is also no longer refused because accounts changed a password or email, or were deactivated, reactivated or deleted on another host. A completed account action that wrote nothing about a host no longer counts as a reference, and a completed status change or account deletion counts as history on the host that served the account. A host that such an operation dealt with is still refused as referenced.
 

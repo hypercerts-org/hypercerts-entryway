@@ -198,7 +198,7 @@ const handleChange: UnreservedDecoder = {
       assertObservation(group, context, entry);
     // History is the signed update, if any, plus one observed event per entry.
     if (history.length !== signed.length + entriesOf(group)) unmapped();
-    assertJournal(group, handleJournal);
+    assertJournal(group, handleJournal, "complete");
     for (const entry of group.refreshPending) assertRefreshPending(entry);
   },
 };
