@@ -2,6 +2,7 @@ import { and, eq, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
 import { isValidDid } from "@atproto/syntax";
 import type { DatabaseExecutor, StoredRow, TableName } from "../executor.js";
 import { assertCompletedSignupReferences } from "./pds-signup-reference-proof.js";
+import type { ReferenceKind } from "./pds-reference-proof.js";
 import { pdsModeWorkPurposes } from "../pds-registry.port.js";
 import type {
   PdsHostConfiguration,
@@ -371,10 +372,13 @@ async function assertNoUndecodedProductRows(db: DatabaseExecutor) {
 /**
  * Conservative host proof. A record whose host authority is not yet decoded
  * blocks the operation; callers must hold the physical authority transaction.
+ * The kinds in `refusing` are the references that refuse the host; every kind
+ * does when the caller names none, as association asks.
  */
 export async function assertNoPdsHostReferences(
   db: DatabaseExecutor,
   hostId: string,
+  refusing?: ReadonlySet<ReferenceKind>,
 ): Promise<void> {
   const revisions = (await db.read("pds_host_revisions")).filter(
     (revision) => revision.host_id === hostId,
@@ -404,6 +408,7 @@ export async function assertNoPdsHostReferences(
     endpoints,
     canonicalDid,
     canonicalEndpoint,
+    refusing,
   );
   await assertNoUndecodedProductRows(db);
 }

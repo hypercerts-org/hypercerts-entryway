@@ -50,8 +50,8 @@ export interface PdsRegistryStore {
  * work still open on it, and the copies and keys it retains. Counts and DIDs
  * only. */
 export interface PdsRetirementBlockers {
-  /** `other` is a row whose status this report does not name; the reference
-   * proof refuses it too. */
+  /** `other` is a row whose status this report does not name; it blocks
+   * retirement like the others, and the reference proof refuses it too. */
   placements: {
     active: number;
     deactivated: number;
@@ -72,8 +72,8 @@ export interface PdsRetirementBlockers {
   };
   retention: {
     retainedSources: number;
-    /** Standalone `unbound-key` allocations only. A managed move's unused
-     * reserved keys are not counted here. */
+    /** DR-1 class R2: the host's standalone `unbound-key` allocations, plus
+     * the unused reserved keys of completed managed moves into it. */
     reservedKeys: number;
   };
   /** At most 20 DIDs each, ordered, so an operator can act. */

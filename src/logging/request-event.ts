@@ -62,6 +62,7 @@ const safeCodes = new Set([
   "PdsLifecycleIneligible",
   "PdsModeChangeBlocked",
   "PdsRegistryKeyringMismatch",
+  "PdsRetirementBlocked",
   "PdsSuccessorIdentityChanged",
   "RateLimitExceeded",
   "ReauthenticationRequired",

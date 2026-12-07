@@ -14,6 +14,9 @@ export type Candidate = {
   endpoints: Set<string>;
   canonicalDid: (value: string) => string;
   canonicalEndpoint: (value: string) => string;
+  /** The kinds of reference that refuse the candidate. Every kind refuses
+   * when absent: associating a host asks it so. */
+  refusing?: ReadonlySet<ReferenceKind> | undefined;
 };
 type Evidence = {
   reservations: Rows<"pds_placement_reservations">;
@@ -93,6 +96,14 @@ export type HostReference = {
   hostId: string;
   revision: HostRevision;
 };
+export type ReferenceKind = HostReference["kind"];
+
+/** Every kind of reference. */
+export const allReferenceKinds: ReadonlySet<ReferenceKind> = new Set([
+  "placement",
+  "retention",
+  "history",
+]);
 
 /**
  * Decodes one kind of authority operation. The phases run at different points
@@ -469,6 +480,8 @@ function referencesCandidate(
   reference: HostReference,
   candidate: Candidate,
 ): boolean {
+  if (!(candidate.refusing ?? allReferenceKinds).has(reference.kind))
+    return false;
   return (
     reference.hostId === candidate.id ||
     candidate.dids.has(

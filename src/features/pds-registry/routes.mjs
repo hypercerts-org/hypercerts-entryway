@@ -82,6 +82,14 @@ const mappedErrors = new Map([
     ],
   ],
   [
+    "PdsRetirementBlocked",
+    [
+      409,
+      "PdsRetirementBlocked",
+      "Something on this host blocks its retirement; show lists what remains",
+    ],
+  ],
+  [
     "PdsEnrollmentReferencesUnmapped",
     [
       409,

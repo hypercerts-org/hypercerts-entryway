@@ -18,6 +18,17 @@ import {
   assertNoPdsAuthorityReferences,
   assertNoPdsHostReferences,
 } from "./pds-registry-enrollment-guard.js";
+import type { ReferenceKind } from "./pds-reference-proof.js";
+import {
+  blocksRetirement,
+  readRetirementBlockers,
+} from "./pds-retirement-blockers.js";
+
+/** The references that keep a host from being retired. */
+const retirementRefusals: ReadonlySet<ReferenceKind> = new Set([
+  "placement",
+  "retention",
+]);
 
 function validTransition(
   hostId: string,
@@ -127,6 +138,26 @@ export function createPdsLifecycle(
     await assertNoReferencesForRetirement(host.id);
     return "retired";
   }
+  /**
+   * Retirement in the serving phase: refused while the report shows anything
+   * the host must keep or finish, and while a `placement` or `retention`
+   * reference names it. A `history` reference, which only says the host was
+   * once called, does not refuse. Runs in the transition's transaction.
+   */
+  async function assertRetirable(hostId: string): Promise<void> {
+    if (blocksRetirement(await readRetirementBlockers(db, hostId)))
+      throw new Error("PdsRetirementBlocked");
+    try {
+      await assertNoPdsHostReferences(db, hostId, retirementRefusals);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message === "PdsEnrollmentReferencesExist"
+      )
+        throw new Error("PdsRetirementBlocked");
+      throw error;
+    }
+  }
   async function assertNoReferencesForRetirement(
     hostId: string,
   ): Promise<void> {
@@ -143,7 +174,7 @@ export function createPdsLifecycle(
       phase.phase === "registry-serving" &&
       phase.generation === 2
     )
-      await assertNoPdsHostReferences(db, hostId);
+      await assertRetirable(hostId);
     else throw new Error("PdsLifecycleModeConflict");
   }
   return {

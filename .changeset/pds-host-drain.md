@@ -16,4 +16,10 @@ After `drain-cancel`, a move that had been admitted but had reserved nothing, si
 
 The schema gained two tables for drain runs and their items. Disposable databases are recreated.
 
-Retiring the host arrives in a later change of this release.
+The `retire` lifecycle command (`POST /admin/pds-registry/hosts/:hostId/lifecycle`) now answers `PdsRetirementBlocked` (HTTP 409) while anything of these remains on the host, and `show.retirement` lists each of them with counts, and with sample DIDs (up to 20) for accounts, moves out and retained copies:
+
+- an account on the host, active, deactivated or still being created (`placements`);
+- unfinished work: a signup, import or arrival that is reserved or claimed and not finished, a move into the host that is not finished, a move out of it that is neither complete nor refused, a standalone signing-key reservation that has not finished, a request to the host whose outcome is unknown, and an active drain run (`operations`);
+- something the host must keep: the inactive copy of an account that moved away (`retention.retainedSources`), a reserved key that no account uses, including the unused key of a finished move into the host (`retention.reservedKeys`), and the row of a deleted account (`deletedAccounts`).
+
+A cancelled drain run does not block by itself; a move it left to finish does. A record that only says the host was once called, such as a completed status change, does not block retirement, and it still blocks associating a host with that identity or address. `retire` still answers `PdsEnrollmentReferencesUnmapped` while a record cannot be recognized, and nothing is sent to a PDS. A host that held an account cannot be retired until the operator has run the retention release of this release. Neither the release nor `retire` erases anything: the inactive copies of moved accounts stay on the PDS, with their backups, and the rows of deleted accounts stay in Entryway. What the PDS holds remains the operator's responsibility.
