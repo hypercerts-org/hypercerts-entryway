@@ -224,8 +224,11 @@ async function readEvidence(db: DatabaseExecutor): Promise<Evidence> {
 
 function indexEvidence(evidence: Evidence): Indexes {
   const custodyByDid = new Map<string, Rows<"custody_operations">>();
-  for (const row of evidence.custody)
-    custodyByDid.set(row.did, [...(custodyByDid.get(row.did) ?? []), row]);
+  for (const row of evidence.custody) {
+    const bucket = custodyByDid.get(row.did);
+    if (bucket === undefined) custodyByDid.set(row.did, [row]);
+    else bucket.push(row);
+  }
   return {
     revisionsByKey: new Map(
       evidence.revisions.map((row) => [
