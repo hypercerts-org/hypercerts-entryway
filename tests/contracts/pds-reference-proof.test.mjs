@@ -471,6 +471,8 @@ test("refusals made after the reservation loop never replace a host reference", 
     () => db.set("unclassified-workflow", "entry", { opaque: true }),
     EXISTS,
   );
+  // Refused in the reservation's own turn, right after its candidate check:
+  // the host reference still wins.
   await refused(
     "target steps of the reservation are wrong",
     () =>
