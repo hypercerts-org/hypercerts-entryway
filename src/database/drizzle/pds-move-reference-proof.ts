@@ -546,25 +546,19 @@ async function signedUpdates(
 }
 
 /**
- * How an update reads the KEM key the journal names. A move that created its
- * account keeps the earlier record's when the journal names none. A return's
- * record names exactly the journal's: the host it returns to holds a KEM key
- * for the account or holds none, and the earlier record's is never carried.
+ * The verification methods an update names: the earlier record's without its
+ * KEM key, with the repository key, and the journal's `kemKey` when it has one.
  */
-type KemRule = "kept" | "named";
-
-/** The verification methods an update names: the earlier record's, with the repository key and the KEM key the journal says. */
 function relocated(
   methods: Record<string, unknown>,
   repository: unknown,
   kemKey: unknown,
-  kem: KemRule,
 ): Record<string, unknown> {
-  const kept: Record<string, unknown> = {};
-  for (const [method, key] of Object.entries(methods))
-    if (kem === "kept" || method !== "atproto_kem") kept[method] = key;
+  // The previous host's KEM key is never carried: the destination's is named
+  // or none is.
+  const { atproto_kem: _earlier, ...rest } = methods;
   return {
-    ...kept,
+    ...rest,
     atproto: repository,
     ...(kemKey === undefined ? {} : { atproto_kem: kemKey }),
   };
@@ -573,8 +567,9 @@ function relocated(
 /**
  * The first update of a completed move against the record it was signed over.
  * It is that record moved to the endpoint published for the destination, with
- * the repository key it was signed with and the KEM key the journal names, and
- * nothing else changed; so it names no other host. The earlier record was
+ * the repository key it was signed with and the KEM key the journal names, or
+ * no KEM key when it names none, and nothing else changed; so it names no
+ * other host. The earlier record was
  * served from the source the journal names, whose repository key the journal
  * names as the source's.
  */
@@ -584,7 +579,6 @@ function assertRelocated(
   source: HostRevision,
   update: Update,
   previous: StoredRow<"custody_operations">,
-  kem: KemRule,
 ): void {
   const before = object(previous.operation);
   const { prev } = update.record;
@@ -600,7 +594,6 @@ function assertRelocated(
       methods,
       repositoryKey(update),
       value.kemKey,
-      kem,
     ),
   };
   if (
@@ -632,7 +625,6 @@ async function assertUpdateChain(
   context: ProofContext,
   { value, did, destination }: MoveFacts,
   ops: unknown[],
-  kem: KemRule,
 ): Promise<{ updates: { cid: string; key: unknown }[]; prev: unknown }> {
   const chain = await signedUpdates(group, context, did, value, ops);
   const [first] = chain;
@@ -648,7 +640,6 @@ async function assertUpdateChain(
     sourceRevision(value, context),
     first,
     previous,
-    kem,
   );
   for (const [index, later] of chain.entries()) {
     const before = chain[index - 1];
@@ -732,13 +723,9 @@ async function assertOrdinaryMove(
   facts: MoveFacts,
 ): Promise<void> {
   const { value } = facts;
-  const { updates, prev } = await assertUpdateChain(
-    group,
-    context,
-    facts,
-    [value.plcOp],
-    "kept",
-  );
+  const { updates, prev } = await assertUpdateChain(group, context, facts, [
+    value.plcOp,
+  ]);
   const [update] = updates;
   if (value.signingKey !== update?.key) unmapped();
   assertKeyedAttempts(
@@ -834,13 +821,9 @@ async function assertReturn(
   facts: MoveFacts,
 ): Promise<void> {
   const { value } = facts;
-  const { updates } = await assertUpdateChain(
-    group,
-    context,
-    facts,
-    [value.plcOp],
-    "named",
-  );
+  const { updates } = await assertUpdateChain(group, context, facts, [
+    value.plcOp,
+  ]);
   if (value.signingKey !== updates[0]?.key) unmapped();
   const publications = group.attempts.filter(
     ({ step }) => parsedStep(step).name === "publish-retained-return",
@@ -870,13 +853,10 @@ async function assertRepairedCreation(
   const { value } = facts;
   const superseded = value.previousPlcOps;
   if (!Array.isArray(superseded) || !superseded.length) unmapped();
-  const { updates, prev } = await assertUpdateChain(
-    group,
-    context,
-    facts,
-    [...superseded, value.plcOp],
-    "kept",
-  );
+  const { updates, prev } = await assertUpdateChain(group, context, facts, [
+    ...superseded,
+    value.plcOp,
+  ]);
   if (value.signingKey !== updates.at(-1)?.key) unmapped();
   assertKeyedAttempts(
     group.attempts,

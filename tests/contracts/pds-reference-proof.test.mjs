@@ -4741,3 +4741,56 @@ test("a repaired destination creation, altered in any piece, is unmapped beside 
   for (const [name, change] of Object.entries(alterations))
     await t.test(name, () => refusedThen(f, f.proof, change, UNMAPPED));
 });
+
+test("a move from a host that holds a KEM key to one that holds none drops the record's KEM key and is accepted", async (t) => {
+  // The account of one is given a KEM key on two, then moves on to three,
+  // which holds none.
+  const f = await returnedWorld(t, ["one", "two", "three"], {
+    kem: { two: true },
+  });
+  const [out] = f.moves.filter(
+    ({ value }) => value.sourcePdsId === "two" && value.targetPdsId === "three",
+  );
+  assert.equal(out.value.kemKey, undefined);
+  assert.equal("returnIntent" in out.value, false);
+  const methodsOf = async (cid) =>
+    JSON.parse(
+      (await f.db.read("custody_operations")).find(
+        (row) => row.did === f.did && row.cid === cid,
+      ).operation,
+    ).verificationMethods;
+  const [into] = f.moves.filter(({ value }) => value.targetPdsId === "two");
+  const predecessorKem = (await methodsOf(into.value.plcOpCid)).atproto_kem;
+  assert.equal(typeof predecessorKem, "string");
+  assert.equal("atproto_kem" in (await methodsOf(out.value.plcOpCid)), false);
+  // Every host holds or kept the account, so no candidate is left for the
+  // guard: the decoders alone are run, for a candidate no reference names.
+  const check = () =>
+    f.db.transact(() =>
+      assertOperationsDecoded(f.db, NOBODY, {
+        byKind: new Map([
+          ["create", signupDecoder],
+          ["managed-migration", moveDecoder],
+        ]),
+        unreservedByKind: new Map(),
+        undecoded: signupDecoder,
+      }),
+    );
+  await check();
+  // The previous host's KEM key is never carried: a record that keeps it
+  // beside a journal without one is unmapped.
+  await refusedThen(
+    f,
+    check,
+    () =>
+      publishedAlike(f.db, f.did, out.value.plcOpCid, (facts) => ({
+        ...facts,
+        verificationMethods: {
+          ...facts.verificationMethods,
+          atproto_kem: predecessorKem,
+        },
+      })),
+    UNMAPPED,
+    "one",
+  );
+});
