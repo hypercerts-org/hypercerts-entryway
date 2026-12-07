@@ -559,3 +559,37 @@ test(
     await assert.rejects(f.retire("host"), BLOCKED);
   },
 );
+
+test(
+  "a retention reference the report does not count refuses the retirement",
+  { timeout },
+  async (t) => {
+    // A completed registration reservation with no account row: no work is
+    // open and nothing is placed, so the report is clean, and the proof reads
+    // the reservation as the copy of a host the account is not on.
+    const refused = await fixture(t);
+    await refused.reservation("registration", "dispatched", "complete", "host");
+    await refused.drainAll();
+    assert.equal(blocksRetirement(await refused.report("host")), false);
+    await assert.rejects(refused.retire("host"), BLOCKED);
+    assert.equal(
+      (await refused.seeded.registry.readHost("host")).lifecycle,
+      "draining",
+    );
+  },
+);
+
+test(
+  "the same retention record on the other host does not refuse the retirement of this one",
+  { timeout },
+  async (t) => {
+    const f = await fixture(t);
+    await f.reservation("registration", "dispatched", "complete", "other");
+    await f.drainAll();
+    const outcome = await f.retire("host").then(
+      () => "retired",
+      (error) => error.message,
+    );
+    assert.notEqual(outcome, "PdsRetirementBlocked");
+  },
+);
