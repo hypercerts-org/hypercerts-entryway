@@ -506,8 +506,8 @@ Run through these checks once after the first deploy.
    - Delete the temporary services:
 
      ```sh
-     railway service delete --service ingress-probe --environment production --yes --json
-     railway service delete --service whoami --environment production --yes --json
+     railway service delete --service ingress-probe --environment <environment> --yes --json
+     railway service delete --service whoami --environment <environment> --yes --json
      ```
 
 ## Limits
