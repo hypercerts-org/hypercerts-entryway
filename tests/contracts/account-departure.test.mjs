@@ -412,10 +412,10 @@ for (const first of ["publication", "inactivity"]) {
       if (observations.size === 2)
         await admit(await f.completeEvidence(expected));
     });
-    assert.deepEqual(Object.keys(settlement).sort(), [
-      "observeAndSettle",
-      "readDeparture",
-    ]);
+    assert.deepEqual(
+      Object.keys(settlement).sort((a, b) => Number(a > b) - Number(a < b)),
+      ["observeAndSettle", "readDeparture"],
+    );
     const initial = await f.snapshot();
     assert.deepEqual(await settlement.observeAndSettle(f.did), unqualified);
     assert.deepEqual(await f.snapshot(), initial);
@@ -982,6 +982,7 @@ test(
         const evidence = await f.completeEvidence(expected);
         const expires = await f.store.renew(expected.claim, 120_000);
         assert.ok(expires > expected.notAfterMs);
+        // Bounded real-time wait: only the database clock can pass the captured deadline.
         await delay(
           Math.max(0, expected.notAfterMs - (await f.db.databaseTime()) + 20),
           undefined,
