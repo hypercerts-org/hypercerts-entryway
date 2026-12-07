@@ -8,7 +8,7 @@ export async function loadConfig() {
   const file =
     process.env.SERVICE_CONFIG_PATH === undefined
       ? {}
-      : JSON.parse(readFileSync(process.env.SERVICE_CONFIG_PATH, "utf8"));
+      : readServiceConfigurationFile(process.env.SERVICE_CONFIG_PATH);
   if (Object.hasOwn(file, "pds")) {
     const error = new Error("StaticPdsConfigurationUnsupported");
     error.code = "StaticPdsConfigurationUnsupported";
@@ -70,7 +70,7 @@ export function loadServiceConfiguration(env, file) {
         "JWT_SIGNING_KEY_JWK must be a JSON object",
       );
     }
-    if (typeof jwk !== "object" || jwk === null || Array.isArray(jwk))
+    if (!isPlainObject(jwk))
       throw invalidServiceConfiguration(
         "JWT_SIGNING_KEY_JWK must be a JSON object",
       );
@@ -95,26 +95,48 @@ export function loadServiceConfiguration(env, file) {
     error.code = "InvalidAdministratorConfiguration";
     throw error;
   }
-  const missing = requiredVariables.filter(
-    (name) =>
-      typeof config[serviceVariables[name]] !== "string" ||
-      !config[serviceVariables[name]],
-  );
+  const missing = [
+    ...requiredVariables.filter(
+      (name) =>
+        typeof config[serviceVariables[name]] !== "string" ||
+        !config[serviceVariables[name]],
+    ),
+    ...(isPlainObject(config.jwtJwk) ? [] : ["JWT_SIGNING_KEY_JWK"]),
+    ...(Array.isArray(config.handleDomains) && config.handleDomains.length
+      ? []
+      : ["SERVICE_HANDLE_DOMAINS"]),
+  ];
   if (missing.length)
     throw invalidServiceConfiguration(
       `Missing or empty required variables: ${missing.join(", ")}`,
     );
-  if (!Array.isArray(config.handleDomains) || !config.handleDomains.length)
-    throw invalidServiceConfiguration(
-      "Missing or empty required variables: SERVICE_HANDLE_DOMAINS",
-    );
   return config;
 }
-
 function invalidServiceConfiguration(message) {
   const error = new Error(message);
   error.code = "InvalidServiceConfiguration";
   return error;
+}
+
+/** A parser message can quote the file, so it never leaves this function. */
+function readServiceConfigurationFile(path) {
+  let file;
+  try {
+    file = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    throw invalidServiceConfiguration(
+      "The file named by SERVICE_CONFIG_PATH must be a JSON object",
+    );
+  }
+  if (!isPlainObject(file))
+    throw invalidServiceConfiguration(
+      "The file named by SERVICE_CONFIG_PATH must be a JSON object",
+    );
+  return file;
+}
+
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**

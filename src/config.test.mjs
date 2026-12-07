@@ -212,25 +212,35 @@ const serviceVariables = {
   ADMIN_PASSWORD: "admin-private",
 };
 const serviceKeys = Object.keys(serviceVariables);
+const withoutJwk = { ...serviceVariables };
+delete withoutJwk.JWT_SIGNING_KEY_JWK;
 
-/** Replace the service variables for one test and restore them afterwards. */
-function useServiceEnvironment(t, env) {
-  const previous = {};
-  for (const name of ["SERVICE_CONFIG_PATH", ...serviceKeys]) {
-    previous[name] = process.env[name];
-    if (env[name] === undefined) delete process.env[name];
-    else process.env[name] = env[name];
-  }
+/**
+ * Let one test swap the service variables as often as it needs; the original
+ * environment returns once, when the test ends.
+ */
+function serviceEnvironment(t) {
+  const names = ["SERVICE_CONFIG_PATH", ...serviceKeys];
+  const previous = Object.fromEntries(
+    names.map((name) => [name, process.env[name]]),
+  );
   t.after(() => {
     for (const [name, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
   });
+  return (env) => {
+    for (const name of names) {
+      if (env[name] === undefined) delete process.env[name];
+      else process.env[name] = env[name];
+    }
+  };
 }
 
 test("service configuration comes from variables alone", async (t) => {
-  useServiceEnvironment(t, serviceVariables);
+  const setEnvironment = serviceEnvironment(t);
+  setEnvironment(serviceVariables);
   const config = await loadConfig();
   assert.equal(config.issuer, "https://entryway.example.org");
   assert.equal(config.serviceDid, "did:web:entryway.example.org");
@@ -332,13 +342,17 @@ test("invalid service variables fail with a stable code that names the variable 
       message,
     );
   }
-  const one = { ...serviceVariables };
-  delete one.PLC_RECOVERY_KEY_DID;
-  const two = { ...serviceVariables, OAUTH_ISSUER_URL: "" };
-  delete two.JWT_PUBLIC_KEY_HEX;
+  const withoutRecovery = { ...serviceVariables };
+  delete withoutRecovery.PLC_RECOVERY_KEY_DID;
+  const withoutPublicKeyAndIssuer = {
+    ...serviceVariables,
+    OAUTH_ISSUER_URL: "",
+  };
+  delete withoutPublicKeyAndIssuer.JWT_PUBLIC_KEY_HEX;
   for (const [env, names] of [
-    [one, "PLC_RECOVERY_KEY_DID"],
-    [two, "OAUTH_ISSUER_URL, JWT_PUBLIC_KEY_HEX"],
+    [withoutRecovery, "PLC_RECOVERY_KEY_DID"],
+    [withoutPublicKeyAndIssuer, "OAUTH_ISSUER_URL, JWT_PUBLIC_KEY_HEX"],
+    [withoutJwk, "JWT_SIGNING_KEY_JWK"],
     [
       { ...serviceVariables, SERVICE_HANDLE_DOMAINS: " , ," },
       "SERVICE_HANDLE_DOMAINS",
@@ -351,12 +365,13 @@ test("invalid service variables fail with a stable code that names the variable 
         error.message === `Missing or empty required variables: ${names}`,
       names,
     );
-    assert.doesNotThrow(() => loadServiceConfiguration(serviceVariables, {}));
   }
+  assert.doesNotThrow(() => loadServiceConfiguration(serviceVariables, {}));
 });
 
-test("startup without a configuration file requires the service variables", async (t) => {
-  useServiceEnvironment(t, {
+test("startup without a configuration file requires every service variable", async (t) => {
+  const setEnvironment = serviceEnvironment(t);
+  setEnvironment({
     ...serviceVariables,
     JWT_SIGNING_KEY_JWK: "{secret-value",
   });
@@ -365,6 +380,35 @@ test("startup without a configuration file requires the service variables", asyn
     assert.ok(!error.message.includes("secret-value"));
     return true;
   });
-  useServiceEnvironment(t, { ADMIN_PASSWORD: "admin-private" });
+  setEnvironment(withoutJwk);
+  await assert.rejects(loadConfig(), {
+    code: "InvalidServiceConfiguration",
+    message: "Missing or empty required variables: JWT_SIGNING_KEY_JWK",
+  });
+  setEnvironment({ ADMIN_PASSWORD: "admin-private" });
   await assert.rejects(loadConfig(), { code: "InvalidServiceConfiguration" });
+});
+test("a configuration file that is not a JSON object fails without quoting it", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "entryway-config-"));
+  const path = join(directory, "config.json");
+  const setEnvironment = serviceEnvironment(t);
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  for (const content of [
+    '{"adminPassword": "file-private-token",',
+    "null",
+    '"file-private-token"',
+  ]) {
+    writeFileSync(path, content);
+    setEnvironment({ SERVICE_CONFIG_PATH: path, ...serviceVariables });
+    await assert.rejects(loadConfig(), (error) => {
+      assert.equal(error.code, "InvalidServiceConfiguration");
+      assert.equal(
+        error.message,
+        "The file named by SERVICE_CONFIG_PATH must be a JSON object",
+      );
+      assert.ok(!error.message.includes("file-private-token"));
+      assert.ok(!error.message.includes(path));
+      return true;
+    });
+  }
 });
