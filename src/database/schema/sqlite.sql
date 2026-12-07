@@ -506,6 +506,19 @@ CREATE TABLE `pds_host_manifests` (
 	CONSTRAINT `fk_pds_host_manifests_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
 );
 --> statement-breakpoint
+CREATE TABLE `pds_host_retention_releases` (
+	`id` text PRIMARY KEY,
+	`host_id` text NOT NULL,
+	`command_key` text NOT NULL,
+	`request` text NOT NULL,
+	`retained_sources` integer NOT NULL,
+	`reserved_keys` integer NOT NULL,
+	`deleted_accounts` integer NOT NULL,
+	`digest` text NOT NULL,
+	`created_at` integer NOT NULL,
+	CONSTRAINT `fk_pds_host_retention_releases_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
+);
+--> statement-breakpoint
 CREATE TABLE `pds_host_revisions` (
 	`host_id` text NOT NULL,
 	`revision` integer NOT NULL,
@@ -636,6 +649,7 @@ CREATE UNIQUE INDEX `pds_host_drain_command` ON `pds_host_drains` (`host_id`,`co
 CREATE UNIQUE INDEX `pds_host_drain_active` ON `pds_host_drains` (`host_id`) WHERE "pds_host_drains"."state" = 'active';--> statement-breakpoint
 CREATE UNIQUE INDEX `pds_host_enrollment_idempotency` ON `pds_host_enrollment_events` (`host_id`,`kind`,`idempotency_key`);--> statement-breakpoint
 CREATE UNIQUE INDEX `pds_host_lifecycle_command` ON `pds_host_lifecycle_events` (`host_id`,`command_key`);--> statement-breakpoint
+CREATE UNIQUE INDEX `pds_host_retention_release_command` ON `pds_host_retention_releases` (`host_id`,`command_key`);--> statement-breakpoint
 CREATE UNIQUE INDEX `pds_placement_operation` ON `pds_placement_reservations` (`operation_id`);--> statement-breakpoint
 CREATE INDEX `session_user_id` ON `session` (`userId`);--> statement-breakpoint
 CREATE UNIQUE INDEX `user_email_ci` ON `user` (lower("email"));--> statement-breakpoint

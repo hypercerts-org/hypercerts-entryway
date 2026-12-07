@@ -46,6 +46,15 @@ export interface PdsRegistryStore {
   ): Promise<PdsHostRevision | undefined>;
 }
 
+/** The three kinds of retained record a host keeps (DR-1 classes R1 to R3), by
+ * count: the DIDs with a retained copy, the reserved keys no account uses, and
+ * the deleted accounts' rows. */
+export interface PdsRetentionCounts {
+  retainedSources: number;
+  reservedKeys: number;
+  deletedAccounts: number;
+}
+
 /** What stands in the way of retiring one host: accounts still placed there,
  * work still open on it, and the copies and keys it retains. Counts and DIDs
  * only. */
@@ -75,6 +84,14 @@ export interface PdsRetirementBlockers {
     /** DR-1 class R2: the host's standalone `unbound-key` allocations, plus
      * the unused reserved keys of completed managed moves into it. */
     reservedKeys: number;
+    /** The host's latest retention release, or null. `current` is whether its
+     * digest is still that of the obligations that exist now. */
+    released: {
+      releasedBy: "operator";
+      releasedAt: number;
+      obligations: PdsRetentionCounts;
+      current: boolean;
+    } | null;
   };
   /** At most 20 DIDs each, ordered, so an operator can act. */
   samples: {

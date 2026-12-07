@@ -18,17 +18,11 @@ import {
   assertNoPdsAuthorityReferences,
   assertNoPdsHostReferences,
 } from "./pds-registry-enrollment-guard.js";
-import type { ReferenceKind } from "./pds-reference-proof.js";
 import {
   blocksRetirement,
-  readRetirementBlockers,
+  readRetirementState,
+  retirementRefusals,
 } from "./pds-retirement-blockers.js";
-
-/** The references that keep a host from being retired. */
-const retirementRefusals: ReadonlySet<ReferenceKind> = new Set([
-  "placement",
-  "retention",
-]);
 
 function validTransition(
   hostId: string,
@@ -119,6 +113,12 @@ export function createPdsLifecycle(
   ): Promise<PdsHost["lifecycle"]> {
     const idle = ["disabled", "draining"].includes(host.lifecycle);
     if (command === "enable") {
+      // A release is the point of no return: the only step after it is retire.
+      const [released] = await db.read("pds_host_retention_releases", {
+        where: eq(db.tables.pds_host_retention_releases.host_id, host.id),
+        limit: 1,
+      });
+      if (released) throw new Error("PdsRetentionConflict");
       // Placement returns only once no drain run is active on the host. A
       // cancelled run does not hold it back, whatever moves it still finishes.
       const [running] = await db.read("pds_host_drains", {
@@ -140,15 +140,16 @@ export function createPdsLifecycle(
   }
   /**
    * Retirement in the serving phase: refused while the report shows anything
-   * the host must keep or finish, and while a `placement` or `retention`
-   * reference names it. A `history` reference, which only says the host was
+   * the host must keep or finish that no current release covers, and while a
+   * `placement` reference, or a `retention` reference a current release does
+   * not cover, names it. A `history` reference, which only says the host was
    * once called, does not refuse. Runs in the transition's transaction.
    */
   async function assertRetirable(hostId: string): Promise<void> {
-    if (blocksRetirement(await readRetirementBlockers(db, hostId)))
-      throw new Error("PdsRetirementBlocked");
+    const { report } = await readRetirementState(db, hostId);
+    if (blocksRetirement(report)) throw new Error("PdsRetirementBlocked");
     try {
-      await assertNoPdsHostReferences(db, hostId, retirementRefusals);
+      await assertNoPdsHostReferences(db, hostId, retirementRefusals(report));
     } catch (error) {
       if (
         error instanceof Error &&

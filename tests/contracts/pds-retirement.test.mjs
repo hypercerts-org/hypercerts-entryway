@@ -13,6 +13,11 @@ import {
   readRetirementBlockers,
 } from "../../dist/src/database/drizzle/pds-retirement-blockers.js";
 import { openTestDatabase } from "../support/database-fixture.mjs";
+import https from "node:https";
+import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
+import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
+import { createPdsRetention } from "../../dist/src/database/drizzle/pds-retention.js";
+import { createPdsHealthSampler } from "../../dist/src/pds/registry-health-sampler.mjs";
 import { seedRegistry } from "../support/registry-fixture.mjs";
 import { retirementFixtureRows } from "../support/retirement-fixture-rows.mjs";
 
@@ -51,6 +56,7 @@ async function fixture(t) {
     Boolean(await seeded.registry.readHost(row.pdsId)),
   );
   const drains = createPdsDrainStore(db, lifecycle);
+  const retention = createPdsRetention(db);
   const now = await db.databaseTime();
   let serial = 0;
   const next = (prefix) => `${prefix}-${++serial}`;
@@ -86,6 +92,47 @@ async function fixture(t) {
     lifecycle,
     drains,
     report: (hostId) => readRetirementBlockers(db, hostId),
+    retention,
+    /** The request a release of the host needs: the host's lifecycle version,
+     * the counts the report shows now, every acknowledgement; `change` alters it. */
+    async releaseRequest(hostId, change = (request) => request) {
+      const report = await readRetirementBlockers(db, hostId);
+      const host = await seeded.registry.readHost(hostId);
+      return change({
+        expectedLifecycleVersion: host.lifecycleVersion,
+        expectedObligations: {
+          retainedSources: report.retention.retainedSources,
+          reservedKeys: report.retention.reservedKeys,
+          deletedAccounts: report.deletedAccounts,
+        },
+        acknowledgements: {
+          returnNoLongerPossible: true,
+          operatorOwnsPdsDataAndBackups: true,
+          spacesDataNotCarried: true,
+        },
+        commandKey: "release",
+      });
+    },
+    release: async (hostId, change) =>
+      retention.release(hostId, await f.releaseRequest(hostId, change)),
+    /** The hosts one pass of the health sampler would claim, ordered. */
+    async sampled() {
+      const claimed = [];
+      const sample = createPdsHealthSampler({
+        registry: seeded.registry,
+        verifier: { policyFor: () => "policy" },
+        intervalMs: 1000,
+        timeoutMs: 500,
+        health: {
+          claim: async (hostId) => {
+            claimed.push(hostId);
+            throw new Error("PdsHealthNotDue");
+          },
+        },
+      });
+      await sample();
+      return claimed.sort((a, b) => Number(a > b) - Number(a < b));
+    },
     retire: (hostId, key = "retire") =>
       lifecycle.transition(hostId, "retire", 1, 2, key),
     async drainAll() {
@@ -202,6 +249,48 @@ async function fixture(t) {
             result: JSON.stringify({ signingKey: key }),
           }),
         );
+    },
+    /** A completed standalone key reservation as the product leaves it: the
+     * operation, the reservation and one acknowledged `reserveSigningKey`
+     * attempt. `shape` changes one record: `operation` and `reservation` are
+     * rows' fields, `attempt` the attempt's, `firstAttempt: false` drops the
+     * reservation's link to it. */
+    async standaloneKey(hostId, shape = {}) {
+      const operationId = next("operation");
+      const attempt = next("attempt");
+      await db.insert("authority_operations", {
+        ...operationRow(operationId, "unbound-key", "complete"),
+        ...shape.operation,
+      });
+      await db.insert("pds_placement_reservations", {
+        id: next("reservation"),
+        operation_id: operationId,
+        purpose: "unbound-key",
+        intent: "d".repeat(64),
+        requested_host_id: null,
+        host_id: hostId,
+        revision: 1,
+        target: internalUrlFor(hostId),
+        public_target: urlFor(hostId),
+        target_steps: JSON.stringify(["reserve-signing-key"]),
+        state: "dispatched",
+        first_attempt_id: shape.firstAttempt === false ? null : attempt,
+        created_at: now,
+        ...shape.reservation,
+      });
+      await db.insert(
+        "external_operation_attempts",
+        attemptRow(operationId, {
+          id: attempt,
+          step: "reserve-signing-key",
+          method: "com.atproto.server.reserveSigningKey",
+          target: urlFor(hostId),
+          state: "acknowledged",
+          result: JSON.stringify({ signingKey: `did:key:${attempt}` }),
+          ...shape.attempt,
+        }),
+      );
+      return operationId;
     },
     /** A run on the host that was started and then cancelled. */
     async cancelledRun(hostId) {
@@ -477,6 +566,7 @@ test(
     assert.deepEqual((await f.report("other")).retention, {
       retainedSources: 0,
       reservedKeys: 0,
+      released: null,
     });
     // With a standalone key beside it, both are the host's reserved keys.
     await f.reservation("unbound-key", "dispatched", "complete", "host");
@@ -594,5 +684,430 @@ test(
       (error) => error.message,
     );
     assert.notEqual(outcome, "PdsRetirementBlocked");
+  },
+);
+
+const CONFLICT = { message: "PdsRetentionConflict" };
+const EXISTS = { message: "PdsEnrollmentReferencesExist" };
+
+/** What a drained host keeps that the reference proof reads, with nobody placed
+ * on it: a completed standalone key and a deleted account's row. */
+async function retainAll(f, hostId) {
+  await f.standaloneKey(hostId);
+  await classes["a deleted account's row"].put(f, hostId);
+}
+
+test(
+  "a drained host that keeps a key and a deleted row retires only after the operator releases them, and the destination keeps resolving",
+  { timeout },
+  async (t) => {
+    const f = await fixture(t);
+    await retainAll(f, "host");
+    await f.account("other");
+    await f.drainAll();
+    await assert.rejects(f.retire("host"), BLOCKED);
+    assert.deepEqual(await f.sampled(), ["host", "other"]);
+    const released = await f.release("host");
+    assert.deepEqual(released, {
+      hostId: "host",
+      releasedBy: "operator",
+      releasedAt: released.releasedAt,
+      obligations: { retainedSources: 0, reservedKeys: 1, deletedAccounts: 1 },
+    });
+    const covered = (await f.report("host")).retention.released;
+    assert.equal(covered.current, true);
+    assert.equal(covered.releasedAt, released.releasedAt);
+    assert.equal((await f.retire("host")).lifecycle, "retired");
+    assert.deepEqual(await f.sampled(), ["other"]);
+    const placement = f.seeded.placement();
+    assert.equal(await placement.resolveCurrent("host", 1), undefined);
+    assert.ok(await placement.resolveCurrent("other", 1));
+  },
+);
+
+test(
+  "a retained copy and an unused move key are released by their counts, and one that appears later is not covered",
+  { timeout },
+  async (t) => {
+    const f = await fixture(t);
+    await classes["a retained source copy after a completed move"].put(
+      f,
+      "host",
+    );
+    await f.unusedMoveKey("host");
+    await f.drainAll();
+    const released = await f.release("host");
+    assert.deepEqual(released.obligations, {
+      retainedSources: 1,
+      reservedKeys: 1,
+      deletedAccounts: 0,
+    });
+    let report = await f.report("host");
+    assert.equal(report.retention.released.current, true);
+    assert.equal(blocksRetirement(report), false);
+    // A second retained copy, then a second unused key: each is a new
+    // obligation the release did not see.
+    for (const [index, appear] of [
+      () =>
+        f.move(didFor("second"), {
+          sourcePdsId: "host",
+          targetPdsId: "origin",
+          phase: "complete",
+        }),
+      () => f.unusedMoveKey("host"),
+    ].entries()) {
+      await appear();
+      report = await f.report("host");
+      assert.equal(report.retention.released.current, false);
+      assert.equal(blocksRetirement(report), true);
+      await f.release("host", (request) => ({
+        ...request,
+        commandKey: `again-${index}`,
+      }));
+      report = await f.report("host");
+      assert.equal(report.retention.released.current, true);
+      assert.equal(blocksRetirement(report), false);
+    }
+  },
+);
+
+const refusals = {
+  "a placement remains": { put: (f) => f.account("host") },
+  "an unfinished move": {
+    put: (f) => classes["an unfinished move out"].put(f, "host"),
+  },
+  "an active drain run": {
+    put: (f) => classes["an active drain run"].put(f, "host"),
+  },
+  "an enabled host": { drain: false },
+  "a stale lifecycle version": {
+    change: (request) => ({ ...request, expectedLifecycleVersion: 1 }),
+  },
+  ...Object.fromEntries(
+    ["retainedSources", "reservedKeys", "deletedAccounts"].map((name) => [
+      `a wrong ${name} count`,
+      {
+        change: (request) => ({
+          ...request,
+          expectedObligations: {
+            ...request.expectedObligations,
+            [name]: request.expectedObligations[name] + 1,
+          },
+        }),
+      },
+    ]),
+  ),
+};
+
+for (const [name, refusal] of Object.entries(refusals))
+  test(
+    `a release is refused and writes nothing when ${name}`,
+    { timeout },
+    async (t) => {
+      const f = await fixture(t);
+      await retainAll(f, "host");
+      await refusal.put?.(f);
+      if (refusal.drain !== false) await f.drainAll();
+      const before = await f.snapshot();
+      await assert.rejects(f.release("host", refusal.change), CONFLICT);
+      assert.deepEqual(await f.snapshot(), before);
+    },
+  );
+
+test(
+  "an exact retry returns the first record, and the same key with another request conflicts, writing nothing",
+  { timeout },
+  async (t) => {
+    const f = await fixture(t);
+    await retainAll(f, "host");
+    await f.drainAll();
+    const first = await f.release("host");
+    const written = await f.snapshot();
+    assert.deepEqual(await f.release("host"), first);
+    assert.deepEqual(await f.snapshot(), written);
+    await assert.rejects(
+      f.release("host", (request) => ({
+        ...request,
+        expectedObligations: {
+          ...request.expectedObligations,
+          reservedKeys: 7,
+        },
+      })),
+      CONFLICT,
+    );
+    assert.deepEqual(await f.snapshot(), written);
+  },
+);
+
+const appearing = {
+  "a newly deleted account's row": (f) => f.account("host", "deleted"),
+  "a new standalone key": (f) => f.standaloneKey("host"),
+};
+
+for (const [name, appear] of Object.entries(appearing))
+  test(
+    `${name} after a release is not released: retire is refused again until a new release`,
+    { timeout },
+    async (t) => {
+      const f = await fixture(t);
+      await retainAll(f, "host");
+      await f.drainAll();
+      await f.release("host");
+      await appear(f);
+      const report = await f.report("host");
+      assert.equal(report.retention.released.current, false);
+      assert.equal(blocksRetirement(report), true);
+      await assert.rejects(f.retire("host"), BLOCKED);
+      await f.release("host", (request) => ({
+        ...request,
+        commandKey: "second",
+      }));
+      assert.equal((await f.report("host")).retention.released.current, true);
+      assert.equal((await f.retire("host")).lifecycle, "retired");
+    },
+  );
+
+test(
+  "after a release the host cannot be enabled again",
+  { timeout },
+  async (t) => {
+    const f = await fixture(t);
+    await retainAll(f, "host");
+    await f.drainAll();
+    await f.release("host");
+    await assert.rejects(
+      f.lifecycle.transition("host", "enable", 1, 2, "enable"),
+      CONFLICT,
+    );
+    assert.equal(
+      (await f.seeded.registry.readHost("host")).lifecycle,
+      "draining",
+    );
+  },
+);
+
+test(
+  "after retire a managed return to the host is refused and no request is made",
+  { timeout },
+  async (t) => {
+    const f = await fixture(t);
+    const requests = [];
+    for (const [target, method] of [
+      [https, "request"],
+      [globalThis, "fetch"],
+    ])
+      t.mock.method(target, method, (...call) => {
+        requests.push(call[0]);
+        throw new Error("UnexpectedRequest");
+      });
+    await retainAll(f, "host");
+    await f.drainAll();
+    await f.release("host");
+    await f.retire("host");
+    const attempts = await f.db.read("external_operation_attempts");
+    const ownership = createOperationOwnership({
+      store: createOperationOwnershipStore(f.db),
+      workerId: "retirement-fixture",
+    });
+    await assert.rejects(
+      ownership.run(
+        "return:did:plc:leaver",
+        { kind: "fixture-return", request: {}, completeOnReturn: true },
+        () =>
+          f.seeded
+            .placement()
+            .reserve(
+              ownership.currentClaim,
+              "managed-migration",
+              "d".repeat(64),
+              ["managed-migration:v1"],
+              "host",
+            ),
+      ),
+      /PdsLifecycleIneligible/,
+    );
+    assert.deepEqual(await f.db.read("external_operation_attempts"), attempts);
+    assert.deepEqual(requests, []);
+  },
+);
+
+test(
+  "a release changes no row of another host, of any account, move or key, or of a drain run",
+  { timeout },
+  async (t) => {
+    const f = await fixture(t);
+    await retainAll(f, "host");
+    await retainAll(f, "other");
+    await f.account("other");
+    await f.drainAll();
+    const { pds_host_retention_releases: none, ...before } = await f.snapshot();
+    assert.deepEqual(none, []);
+    await f.release("host");
+    const { pds_host_retention_releases: written, ...after } =
+      await f.snapshot();
+    assert.equal(written.length, 1);
+    assert.deepEqual(after, before);
+  },
+);
+
+test(
+  "a history reference to a released host does not stop its retirement",
+  { timeout },
+  async (t) => {
+    const f = await fixture(t);
+    await retainAll(f, "host");
+    await f.statusCall(urlFor("host"));
+    await f.drainAll();
+    await f.release("host");
+    assert.equal((await f.retire("host")).lifecycle, "retired");
+  },
+);
+
+test(
+  "a placement reference to a released host still stops its retirement",
+  { timeout },
+  async (t) => {
+    const f = await fixture(t);
+    await retainAll(f, "host");
+    // An account placed on the other host that records this host's address.
+    await f.account("other", "active", urlFor("host"));
+    await f.drainAll();
+    await f.release("host");
+    await assert.rejects(f.retire("host"), BLOCKED);
+  },
+);
+
+test(
+  "a host whose only rows are deleted accounts retires after a release, is refused before it, and its address stays refused for association",
+  { timeout },
+  async (t) => {
+    const f = await fixture(t);
+    await f.account("host", "deleted");
+    await f.drainAll();
+    const proof = (kinds) =>
+      f.db.transact(() => assertNoPdsHostReferences(f.db, "host", kinds));
+    // The row is a retention reference: refused only where retention refuses.
+    await assert.rejects(proof(new Set(["placement", "retention"])), EXISTS);
+    await proof(new Set(["placement"]));
+    await assert.rejects(f.retire("host"), BLOCKED);
+    await f.release("host");
+    assert.equal((await f.retire("host")).lifecycle, "retired");
+    await assertAddressRefused(f);
+  },
+);
+
+/** Association at the host's address stays refused after its retirement: the
+ * guard asks the proof for every kind of reference, and no other host can be
+ * staged at the address. */
+async function assertAddressRefused(f) {
+  await assert.rejects(
+    f.db.transact(() => assertNoPdsHostReferences(f.db, "host")),
+    EXISTS,
+  );
+  await assert.rejects(
+    f.db.transact(() =>
+      assertFreshPdsEnrollment(f.db, {
+        hostId: "host",
+        serviceDid: "did:web:host.example",
+        publicUrl: urlFor("host"),
+        internalUrl: internalUrlFor("host"),
+        order: 0,
+        revision: 1,
+        stagedIncomingMigration: false,
+      }),
+    ),
+    EXISTS,
+  );
+  await assert.rejects(
+    f.seeded.registry.stageHost(
+      {
+        hostId: "later",
+        serviceDid: "did:web:later.example",
+        publicUrl: urlFor("host"),
+        internalUrl: internalUrlFor("later"),
+        order: 3,
+      },
+      0,
+      "stage-later",
+    ),
+    { message: "PdsEnrollmentAliasConflict" },
+  );
+}
+
+const UNMAPPED_REFERENCES = { message: "PdsEnrollmentReferencesUnmapped" };
+const retirementKinds = new Set(["placement"]);
+const proofOfHost = (f, kinds = retirementKinds) =>
+  f.db.transact(() => assertNoPdsHostReferences(f.db, "host", kinds));
+
+test(
+  "a host whose only retained record is a completed standalone key retires after a release, is refused without one, and its address stays refused",
+  { timeout },
+  async (t) => {
+    const f = await fixture(t);
+    await f.standaloneKey("host");
+    await f.drainAll();
+    assert.equal((await f.report("host")).retention.reservedKeys, 1);
+    // The key is a retention reference: refused where retention refuses, read
+    // and passed where it does not.
+    await assert.rejects(
+      proofOfHost(f, new Set(["placement", "retention"])),
+      EXISTS,
+    );
+    await proofOfHost(f);
+    await assert.rejects(f.retire("host"), BLOCKED);
+    await f.release("host");
+    assert.equal((await f.retire("host")).lifecycle, "retired");
+    await assertAddressRefused(f);
+  },
+);
+
+const unreadKeys = {
+  "an unfinished operation": {
+    operation: { state: "running", pending: true },
+  },
+  "a reservation that was not dispatched": {
+    reservation: { state: "reserved" },
+  },
+  "a reservation without its first attempt": { firstAttempt: false },
+  "an attempt whose outcome is not known": { attempt: { state: "dispatched" } },
+  "an attempt of another method": {
+    attempt: { method: "com.atproto.server.createAccount" },
+  },
+  "an attempt to another host": { attempt: { target: urlFor("other") } },
+  "an attempt whose result names no key": {
+    attempt: { result: JSON.stringify({}) },
+  },
+  "an attempt with no result": { attempt: { result: null } },
+  "a reservation bound to an account's DID": {
+    operation: { kind: "plc-reserve" },
+  },
+};
+
+for (const [name, shape] of Object.entries(unreadKeys))
+  test(
+    `${name} is not a decoded standalone key: the proof answers unmapped`,
+    { timeout },
+    async (t) => {
+      const f = await fixture(t);
+      await f.standaloneKey("host", shape);
+      await assert.rejects(proofOfHost(f), UNMAPPED_REFERENCES);
+    },
+  );
+
+test(
+  "a standalone key whose operation has another record is not decoded",
+  { timeout },
+  async (t) => {
+    const f = await fixture(t);
+    const operationId = await f.standaloneKey("host");
+    await proofOfHost(f);
+    await f.db.set("operations", "journal", {
+      id: "journal",
+      did: didFor("other"),
+      kind: "create",
+      phase: "complete",
+      authorityOperationId: operationId,
+    });
+    await assert.rejects(proofOfHost(f), UNMAPPED_REFERENCES);
   },
 );

@@ -12,6 +12,38 @@ const record = (value, keys) =>
 const invalid = () =>
   new HttpError(400, "InvalidRequest", "Invalid registry request");
 
+const releaseCounts = ["retainedSources", "reservedKeys", "deletedAccounts"];
+const releaseAcknowledgements = [
+  "returnNoLongerPossible",
+  "operatorOwnsPdsDataAndBackups",
+  "spacesDataNotCarried",
+];
+const releaseNote =
+  "Released by the operator. Nothing was removed from any PDS; the retained copies and their backups stay with the operator.";
+/** A retention release request: exactly its four fields, the counts safe
+ * integers of at least 0 and each acknowledgement the boolean `true`. */
+const validRelease = (body) =>
+  record(body, [
+    "expectedLifecycleVersion",
+    "expectedObligations",
+    "acknowledgements",
+    "commandKey",
+  ]) &&
+  Number.isSafeInteger(body.expectedLifecycleVersion) &&
+  body.expectedLifecycleVersion >= 0 &&
+  record(body.expectedObligations, releaseCounts) &&
+  releaseCounts.every(
+    (name) =>
+      Number.isSafeInteger(body.expectedObligations[name]) &&
+      body.expectedObligations[name] >= 0,
+  ) &&
+  record(body.acknowledgements, releaseAcknowledgements) &&
+  releaseAcknowledgements.every(
+    (name) => body.acknowledgements[name] === true,
+  ) &&
+  typeof body.commandKey === "string" &&
+  body.commandKey.length > 0 &&
+  body.commandKey.length <= 128;
 const conflictCodes = new Set([
   "RegistrySigningKeyConflict",
   "RegistryServingUnavailable",
@@ -74,6 +106,14 @@ const mappedErrors = new Map([
     ],
   ],
   [
+    "PdsRetentionConflict",
+    [
+      409,
+      "PdsRetentionConflict",
+      "The release conflicts with the host's current state or an earlier release",
+    ],
+  ],
+  [
     "PdsModeChangeBlocked",
     [
       409,
@@ -126,6 +166,7 @@ export function mountPdsRegistryRoutes({
   incidents,
   retirement,
   drain,
+  retention,
   phase,
   admin,
 }) {
@@ -408,6 +449,26 @@ export function mountPdsRegistryRoutes({
             body.expectedVersion,
           ),
         );
+      }),
+    );
+  }
+  if (retention) {
+    app.post(
+      "/admin/pds-registry/hosts/:hostId/retention/release",
+      guarded(async (req, res) => {
+        if (!validRelease(req.body)) throw invalid();
+        res.json({
+          ...(await retention.release(req.params.hostId, req.body)),
+          note: releaseNote,
+        });
+      }),
+    );
+    app.get(
+      "/admin/pds-registry/hosts/:hostId/retirement",
+      guarded(async (req, res) => {
+        if (!(await registry.readHost(req.params.hostId)))
+          throw new HttpError(404, "NotFound", "Host not found");
+        res.json(await retention.status(req.params.hostId));
       }),
     );
   }

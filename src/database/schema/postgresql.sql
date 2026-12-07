@@ -477,6 +477,18 @@ CREATE TABLE "pds_host_manifests" (
 	CONSTRAINT "pds_host_manifests_pkey" PRIMARY KEY("host_id","revision")
 );
 --> statement-breakpoint
+CREATE TABLE "pds_host_retention_releases" (
+	"id" text PRIMARY KEY,
+	"host_id" text NOT NULL,
+	"command_key" text NOT NULL,
+	"request" text NOT NULL,
+	"retained_sources" bigint NOT NULL,
+	"reserved_keys" bigint NOT NULL,
+	"deleted_accounts" bigint NOT NULL,
+	"digest" text NOT NULL,
+	"created_at" bigint NOT NULL
+);
+--> statement-breakpoint
 CREATE TABLE "pds_host_revisions" (
 	"host_id" text,
 	"revision" bigint,
@@ -602,6 +614,7 @@ CREATE UNIQUE INDEX "pds_host_drain_command" ON "pds_host_drains" ("host_id","co
 CREATE UNIQUE INDEX "pds_host_drain_active" ON "pds_host_drains" ("host_id") WHERE "state" = 'active';--> statement-breakpoint
 CREATE UNIQUE INDEX "pds_host_enrollment_idempotency" ON "pds_host_enrollment_events" ("host_id","kind","idempotency_key");--> statement-breakpoint
 CREATE UNIQUE INDEX "pds_host_lifecycle_command" ON "pds_host_lifecycle_events" ("host_id","command_key");--> statement-breakpoint
+CREATE UNIQUE INDEX "pds_host_retention_release_command" ON "pds_host_retention_releases" ("host_id","command_key");--> statement-breakpoint
 CREATE UNIQUE INDEX "pds_placement_operation" ON "pds_placement_reservations" ("operation_id");--> statement-breakpoint
 CREATE INDEX "session_user_id" ON "session" ("userId");--> statement-breakpoint
 CREATE UNIQUE INDEX "user_email_ci" ON "user" (lower("email"));--> statement-breakpoint
@@ -635,6 +648,7 @@ ALTER TABLE "pds_host_enrollment_events" ADD CONSTRAINT "pds_host_enrollment_eve
 ALTER TABLE "pds_host_health" ADD CONSTRAINT "pds_host_health_host_id_pds_hosts_id_fkey" FOREIGN KEY ("host_id") REFERENCES "pds_hosts"("id");--> statement-breakpoint
 ALTER TABLE "pds_host_lifecycle_events" ADD CONSTRAINT "pds_host_lifecycle_events_host_id_pds_hosts_id_fkey" FOREIGN KEY ("host_id") REFERENCES "pds_hosts"("id");--> statement-breakpoint
 ALTER TABLE "pds_host_manifests" ADD CONSTRAINT "pds_host_manifests_host_id_pds_hosts_id_fkey" FOREIGN KEY ("host_id") REFERENCES "pds_hosts"("id");--> statement-breakpoint
+ALTER TABLE "pds_host_retention_releases" ADD CONSTRAINT "pds_host_retention_releases_host_id_pds_hosts_id_fkey" FOREIGN KEY ("host_id") REFERENCES "pds_hosts"("id");--> statement-breakpoint
 ALTER TABLE "pds_host_revisions" ADD CONSTRAINT "pds_host_revisions_host_id_pds_hosts_id_fkey" FOREIGN KEY ("host_id") REFERENCES "pds_hosts"("id");--> statement-breakpoint
 ALTER TABLE "pds_host_stage_requests" ADD CONSTRAINT "pds_host_stage_requests_host_id_pds_hosts_id_fkey" FOREIGN KEY ("host_id") REFERENCES "pds_hosts"("id");--> statement-breakpoint
 ALTER TABLE "pds_host_verifier_policies" ADD CONSTRAINT "pds_host_verifier_policies_host_id_pds_hosts_id_fkey" FOREIGN KEY ("host_id") REFERENCES "pds_hosts"("id");--> statement-breakpoint

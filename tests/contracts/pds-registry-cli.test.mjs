@@ -576,3 +576,178 @@ test(
     }
   },
 );
+
+const obligations = { retainedSources: 2, reservedKeys: 1, deletedAccounts: 3 };
+const releaseRequest = {
+  expectedLifecycleVersion: 2,
+  expectedObligations: obligations,
+  acknowledgements: {
+    returnNoLongerPossible: true,
+    operatorOwnsPdsDataAndBackups: true,
+    spacesDataNotCarried: true,
+  },
+  commandKey: "release-one",
+};
+const releaseRecord = {
+  hostId: "host",
+  releasedBy: "operator",
+  releasedAt: 1_700_000_000_000,
+  obligations,
+};
+const releaseRetention = ["release-retention", "--host", "host"];
+const retirementStatus = ["retirement-status", "--host", "host"];
+const statusReport = {
+  placements: { active: 0, deactivated: 0, provisioning: 0 },
+  deletedAccounts: 3,
+  operations: {
+    claimedArrivals: 0,
+    reservations: {},
+    outboundMoves: 0,
+    uncertainAttempts: 0,
+    drain: "none",
+  },
+  retention: {
+    retainedSources: 2,
+    reservedKeys: 1,
+    released: {
+      releasedBy: "operator",
+      releasedAt: releaseRecord.releasedAt,
+      obligations,
+      current: true,
+    },
+  },
+  samples: {
+    placements: [],
+    outboundMoves: [],
+    retainedSources: ["did:plc:x"],
+  },
+};
+
+test(
+  "release-retention needs a host and a request file, and retirement-status takes a host and no file",
+  { skip: skipWithoutOpenssl },
+  async (t) => {
+    const cli = await cliFixture(t);
+    const file = cli.requestOption;
+    for (const args of [
+      ["release-retention", "--host", "host"],
+      ["release-retention", ...file],
+      ["release-retention", "--host", "bad host", ...file],
+      ["retirement-status", "--host", "host", ...file],
+      ["retirement-status"],
+    ]) {
+      const result = await cli.run(args, {});
+      assert.equal(result.code, 1, args.join(" "));
+      assert.equal(result.stderr.trim(), generic);
+    }
+    assert.equal(cli.requests.length, 0);
+  },
+);
+
+test(
+  "release-retention posts its request file, and both commands print the selected fields and say the operator released and nothing was removed",
+  { skip: skipWithoutOpenssl },
+  async (t) => {
+    const cli = await cliFixture(t);
+    cli.respond(200, {
+      ...releaseRecord,
+      obligations: { ...obligations, extra: 9 },
+      note: "must-not-print",
+      secret: "must-not-print",
+    });
+    const released = await cli.run(
+      [...releaseRetention, ...cli.requestOption],
+      releaseRequest,
+    );
+    assert.equal(released.code, 0);
+    assert.deepEqual(cli.requests.at(-1), {
+      method: "POST",
+      path: "/admin/pds-registry/hosts/host/retention/release",
+      body: releaseRequest,
+    });
+    const record = JSON.parse(released.stdout);
+    assert.deepEqual(record, { ...releaseRecord, note: record.note });
+    assert.match(record.note, /released by the operator/i);
+    assert.match(record.note, /nothing was removed/i);
+    assert.equal(released.stdout.includes("must-not-print"), false);
+
+    cli.respond(200, {
+      report: { ...statusReport, secret: "must-not-print" },
+      references: "mapped",
+      note: "must-not-print",
+    });
+    const status = await cli.run(retirementStatus);
+    assert.equal(status.code, 0);
+    assert.deepEqual(cli.requests.at(-1), {
+      method: "GET",
+      path: "/admin/pds-registry/hosts/host/retirement",
+      body: undefined,
+    });
+    const shown = JSON.parse(status.stdout);
+    assert.deepEqual(shown, {
+      references: "mapped",
+      placements: statusReport.placements,
+      operations: {
+        claimedArrivals: 0,
+        outboundMoves: 0,
+        uncertainAttempts: 0,
+        drain: "none",
+      },
+      obligations,
+      released: {
+        releasedBy: "operator",
+        releasedAt: releaseRecord.releasedAt,
+        obligations,
+        current: true,
+        note: shown.released.note,
+      },
+    });
+    assert.match(shown.released.note, /released by the operator/i);
+    assert.equal(status.stdout.includes("must-not-print"), false);
+    for (const text of [released.stdout, status.stdout])
+      assert.doesNotMatch(
+        text.replace(/"deletedAccounts"/g, ""),
+        /deleted|erased|purged/i,
+      );
+
+    // Before any release there is none.
+    cli.respond(200, {
+      report: {
+        ...statusReport,
+        retention: { ...statusReport.retention, released: null },
+      },
+      references: "blocked",
+    });
+    assert.equal(
+      JSON.parse((await cli.run(retirementStatus)).stdout).released,
+      null,
+    );
+  },
+);
+
+test(
+  "a release or status answer that is not the expected shape prints the fixed error and nothing from it",
+  { skip: skipWithoutOpenssl },
+  async (t) => {
+    const cli = await cliFixture(t);
+    for (const [args, body] of [
+      [releaseRetention, { ...releaseRecord, hostId: "other" }],
+      [releaseRetention, { ...releaseRecord, releasedBy: "someone" }],
+      [
+        releaseRetention,
+        { ...releaseRecord, obligations: { reservedKeys: 1 } },
+      ],
+      [retirementStatus, { report: statusReport, references: "fine" }],
+      [retirementStatus, { references: "mapped" }],
+    ]) {
+      cli.respond(200, { ...body, note: "must-not-print" });
+      const result = await cli.run(
+        args === releaseRetention ? [...args, ...cli.requestOption] : args,
+        releaseRequest,
+      );
+      assert.equal(result.code, 1, JSON.stringify(body));
+      assert.equal(result.stderr, `${generic}\n`);
+      assert.equal(result.stdout, "");
+    }
+  },
+);

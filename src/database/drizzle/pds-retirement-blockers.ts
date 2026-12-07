@@ -1,8 +1,13 @@
+import { createHash } from "node:crypto";
 import { isValidDid } from "@atproto/syntax";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
-import type { PdsRetirementBlockers } from "../pds-registry.port.js";
+import type {
+  PdsRetentionCounts,
+  PdsRetirementBlockers,
+} from "../pds-registry.port.js";
 import { unfinishedModeWork } from "./pds-registry-enrollment-guard.js";
+import type { ReferenceKind } from "./pds-reference-proof.js";
 import { unusedMoveKeys } from "./pds-unused-move-keys.js";
 
 const maxSample = 20;
@@ -17,6 +22,8 @@ const canonicalUrl = (value: string): string => {
   }
 };
 
+const byOrder = (a: string, b: string): number => Number(a > b) - Number(a < b);
+
 /** The first DIDs of one class, ordered. A value that is not a DID is left
  * out, so no handle, address or token can reach the report through a damaged
  * stored record. Every sample goes through here. */
@@ -24,9 +31,7 @@ function sample(dids: Iterable<unknown>): string[] {
   const shown = [];
   for (const did of dids)
     if (typeof did === "string" && isValidDid(did)) shown.push(did);
-  return [...new Set(shown)]
-    .sort((a, b) => Number(a > b) - Number(a < b))
-    .slice(0, maxSample);
+  return [...new Set(shown)].sort(byOrder).slice(0, maxSample);
 }
 
 /** A row of the managed move's journal in `migration:history`, or undefined
@@ -61,12 +66,12 @@ async function readAccounts(db: DatabaseExecutor, hostId: string) {
   // operator can still move off it.
   const placed = new Set<string>(),
     live = new Set<string>();
-  let deleted = 0;
+  const deleted: string[] = [];
   for (const account of accounts) {
     placed.add(account.did);
     switch (account.status) {
       case "deleted":
-        deleted += 1;
+        deleted.push(account.did);
         break;
       case "active":
       case "deactivated":
@@ -145,13 +150,13 @@ async function readDrain(
 }
 
 /**
- * DR-1 class R2: the standalone keys of the host and the unused keys of the
- * completed moves into it.
+ * DR-1 class R2: the attempt ids of the standalone keys of the host and of the
+ * unused keys of the completed moves into it.
  */
-async function countReservedKeys(
+async function readReservedKeys(
   db: DatabaseExecutor,
   hostId: string,
-): Promise<number> {
+): Promise<string[]> {
   const reservations = db.tables.pds_placement_reservations;
   const keys = await db.read("pds_placement_reservations", {
     where: and(
@@ -178,22 +183,83 @@ async function countReservedKeys(
       )
       .map((operation) => operation.id),
   );
-  const standalone = keys.filter((key) =>
-    allocated.has(key.operation_id),
-  ).length;
-  return standalone + (await unusedMoveKeys(db, hostId)).length;
+  const standalone = keys
+    .filter((key) => allocated.has(key.operation_id))
+    .map((key) => key.first_attempt_id ?? key.id);
+  return [...standalone, ...(await unusedMoveKeys(db, hostId))];
+}
+
+/**
+ * The obligations a host keeps (DR-1 classes R1 to R3): their counts and one
+ * SHA-256 digest over their identities, each class sorted. The report, the
+ * release and `retire` all take them from here. `retained` is the DIDs with a
+ * source copy left by a completed move: retained only while the account is
+ * elsewhere, since a move away and back leaves none.
+ */
+async function retentionObligations(
+  db: DatabaseExecutor,
+  hostId: string,
+  accounts: Awaited<ReturnType<typeof readAccounts>>,
+  moves: Awaited<ReturnType<typeof readOutboundMoves>>,
+) {
+  const retained = [...moves.departed]
+    .filter((did) => !accounts.placed.has(did))
+    .sort(byOrder);
+  const reservedKeys = (await readReservedKeys(db, hostId)).sort(byOrder);
+  const deletedAccounts = accounts.deleted.sort(byOrder);
+  const digest = createHash("sha256")
+    .update(
+      JSON.stringify({
+        retainedSources: retained,
+        reservedKeys,
+        deletedAccounts,
+      }),
+    )
+    .digest("hex");
+  const counts: PdsRetentionCounts = {
+    retainedSources: retained.length,
+    reservedKeys: reservedKeys.length,
+    deletedAccounts: deletedAccounts.length,
+  };
+  return { retained, counts, digest };
+}
+
+/** The host's latest release, and whether it covers the obligations that exist
+ * now. Releases of one host are created in strictly increasing time. */
+async function readRelease(
+  db: DatabaseExecutor,
+  hostId: string,
+  digest: string,
+): Promise<PdsRetirementBlockers["retention"]["released"]> {
+  const releases = db.tables.pds_host_retention_releases;
+  const [latest] = await db.read("pds_host_retention_releases", {
+    where: eq(releases.host_id, hostId),
+    orderBy: [desc(releases.created_at)],
+    limit: 1,
+  });
+  if (!latest) return null;
+  return {
+    releasedBy: "operator",
+    releasedAt: latest.created_at,
+    obligations: {
+      retainedSources: latest.retained_sources,
+      reservedKeys: latest.reserved_keys,
+      deletedAccounts: latest.deleted_accounts,
+    },
+    current: latest.digest === digest,
+  };
 }
 
 /** What stands in the way of retiring one host: accounts still placed there,
  * work still open on it, and the copies and keys it retains. Reads only, in
  * one transaction, so the counts describe one state. It refuses nothing;
- * which of this blocks retirement is `blocksRetirement`. A host with no
- * stored revision has nothing to report on and throws
- * `PdsEnrollmentIdentityInvalid`. */
-export async function readRetirementBlockers(
+ * which of this blocks retirement is `blocksRetirement`. `digest` identifies
+ * the retained obligations a release covers. A host with no stored revision
+ * has nothing to report on and throws `PdsEnrollmentIdentityInvalid`. */
+export async function readRetirementState(
   db: DatabaseExecutor,
   hostId: string,
-): Promise<PdsRetirementBlockers> {
+): Promise<{ report: PdsRetirementBlockers; digest: string }> {
   return db.transact(async () => {
     const revisions = await db.read("pds_host_revisions", {
       where: eq(db.tables.pds_host_revisions.host_id, hostId),
@@ -202,52 +268,93 @@ export async function readRetirementBlockers(
     const accounts = await readAccounts(db, hostId);
     const work = await unfinishedModeWork(db, hostId);
     const moves = await readOutboundMoves(db, hostId);
-    // A source copy left behind by a completed move is retained only while
-    // the account is elsewhere; a move away and back leaves none.
-    const retained = new Set(
-      [...moves.departed].filter((did) => !accounts.placed.has(did)),
+    const { retained, counts, digest } = await retentionObligations(
+      db,
+      hostId,
+      accounts,
+      moves,
     );
     return {
-      placements: accounts.placements,
-      deletedAccounts: accounts.deleted,
-      operations: {
-        claimedArrivals: work.claimedArrivals,
-        reservations: work.reservations,
-        outboundMoves: moves.open,
-        uncertainAttempts: await countUncertainAttempts(db, revisions),
-        drain: await readDrain(db, hostId),
-      },
-      retention: {
-        retainedSources: retained.size,
-        reservedKeys: await countReservedKeys(db, hostId),
-      },
-      samples: {
-        placements: sample(accounts.live),
-        outboundMoves: sample(moves.outbound),
-        retainedSources: sample(retained),
+      digest,
+      report: {
+        placements: accounts.placements,
+        deletedAccounts: counts.deletedAccounts,
+        operations: {
+          claimedArrivals: work.claimedArrivals,
+          reservations: work.reservations,
+          outboundMoves: moves.open,
+          uncertainAttempts: await countUncertainAttempts(db, revisions),
+          drain: await readDrain(db, hostId),
+        },
+        retention: {
+          retainedSources: counts.retainedSources,
+          reservedKeys: counts.reservedKeys,
+          released: await readRelease(db, hostId, digest),
+        },
+        samples: {
+          placements: sample(accounts.live),
+          outboundMoves: sample(moves.outbound),
+          retainedSources: sample(retained),
+        },
       },
     };
   });
 }
 
+export async function readRetirementBlockers(
+  db: DatabaseExecutor,
+  hostId: string,
+): Promise<PdsRetirementBlockers> {
+  return (await readRetirementState(db, hostId)).report;
+}
+
 /**
- * Whether anything in the report keeps the host from being retired: an
- * account or a deleted account's row, unfinished work, an active drain run, a
- * retained copy or a reserved key. The one list of the fields that block.
+ * Whether anything the operator must settle first stands on the host: a placed
+ * account, unfinished work or an active drain run. No release covers these.
  */
-export function blocksRetirement(report: PdsRetirementBlockers): boolean {
+export function hasOpenWork(report: PdsRetirementBlockers): boolean {
   const { operations } = report;
   return (
     operations.drain !== "none" ||
     [
       ...Object.values(report.placements),
-      report.deletedAccounts,
       operations.claimedArrivals,
       ...Object.values(operations.reservations),
       operations.outboundMoves,
       operations.uncertainAttempts,
-      report.retention.retainedSources,
-      report.retention.reservedKeys,
     ].some((count) => count > 0)
   );
+}
+
+/**
+ * Whether anything in the report keeps the host from being retired: open work,
+ * or a deleted account's row, a retained copy or a reserved key that no
+ * current release covers. The one list of the fields that block.
+ */
+export function blocksRetirement(report: PdsRetirementBlockers): boolean {
+  return (
+    hasOpenWork(report) ||
+    (report.retention.released?.current !== true &&
+      [
+        report.deletedAccounts,
+        report.retention.retainedSources,
+        report.retention.reservedKeys,
+      ].some((count) => count > 0))
+  );
+}
+
+const placementOnly: ReadonlySet<ReferenceKind> = new Set(["placement"]);
+const placementOrRetention: ReadonlySet<ReferenceKind> = new Set([
+  "placement",
+  "retention",
+]);
+
+/** The references that keep a host from being retired. A current release
+ * covers the retention references. */
+export function retirementRefusals(
+  report: PdsRetirementBlockers,
+): ReadonlySet<ReferenceKind> {
+  return report.retention.released?.current === true
+    ? placementOnly
+    : placementOrRetention;
 }
