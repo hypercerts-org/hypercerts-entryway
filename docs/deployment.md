@@ -448,13 +448,12 @@ Run through these checks once after the first deploy.
      ```
 
      The reported client address must not be `198.51.100.7`.
-   - If the first request reports a Railway-internal address, Railway's edge is
-     outside Caddy's `private_ranges`. Change `trusted_proxies` in
-     `ingress/Caddyfile` to `static 0.0.0.0/0 ::/0`. With `trusted_proxies_strict`
-     still on, this only degrades the client address to the edge's address; a
-     forged header still cannot choose it. With the fallback, every client
-     shares the per-address request budget of the edge address. Repeat both
-     requests.
+   - If the probe reports the edge's own address as the client, the platform's
+     proxy is outside Caddy's `private_ranges`. Until that proxy's range is
+     trusted, every client shares the per-address request budgets of the edge
+     address. Add the edge's observed source range to `trusted_proxies` in
+     `ingress/Caddyfile` (keep `trusted_proxies_strict`), redeploy the ingress,
+     and repeat both requests.
    - Repoint `ENTRYWAY_UPSTREAM` at `entryway` and delete the whoami service.
 
 ## Limits
