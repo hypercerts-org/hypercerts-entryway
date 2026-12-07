@@ -116,10 +116,12 @@ interface Context {
     >;
     read(claim: OperationClaim): Promise<
       | {
+          id: string;
           host_id: string;
           target: string;
           public_target: string;
           revision: number;
+          state: string;
         }
       | undefined
     >;
@@ -146,6 +148,10 @@ interface Context {
       | { kind: "refused" }
       | { kind: "prior-dispatch" }
     >;
+    /** Ends a refused signup: the refused reservation (when one was made) is
+     * released and the operation stops being pending. The owner's own release
+     * then completes the operation and retires its admission. */
+    settleRefused(claim: OperationClaim, reservationId?: string): Promise<void>;
   };
 }
 /** A resumed registration only continues on the host reserved for it. */
@@ -459,25 +465,9 @@ export function createRegistration({
             error.message !== "PdsLifecycleIneligible"
           )
             throw error;
-          const intent = (await db.get(
-            "registration:intents",
-            email,
-          )) as Record<string, unknown>;
-          await db.set("registration:intents", email, {
-            ...intent,
-            placementRefused: true,
-          });
-          await ownership.checkpoint(
-            "placement-refused",
-            {
-              email,
-              handle,
-              pdsId,
-              ...(pdsSelection ? { pdsSelection } : {}),
-              recoveryKey: recoveryKey ?? null,
-            },
-            true,
-          );
+          // Nothing was reserved or sent: the refusal ends the signup here.
+          await db.delete("registration:intents", email);
+          await placement.settleRefused(ownership.currentClaim!);
           return true;
         }
       });
@@ -489,15 +479,23 @@ export function createRegistration({
         );
     }
     if (ownership.currentClaim!.resumed) {
+      const claim = ownership.currentClaim!;
       const previous = (await db.get("registration:intents", email)) as {
         placementRefused?: boolean;
       } | null;
-      if (previous?.placementRefused)
+      const reservation = await placement.read(claim);
+      if (previous?.placementRefused || reservation?.state === "refused") {
+        // A refusal saved before it settled itself ends the same way.
+        await db.transact(async () => {
+          await db.delete("registration:intents", email);
+          await placement.settleRefused(claim, reservation?.id);
+        });
         throw new HttpError(
           409,
           "PdsLifecycleIneligible",
           "The selected PDS cannot accept a new account",
         );
+      }
       await reserve();
     }
     // Recovery reuses custody selected before allocation, not deployment defaults.
@@ -548,6 +546,11 @@ export function createRegistration({
             );
             if (outcome.kind === "dispatched")
               await provisionPolicy?.reserve(inviteCode, email);
+            // A refusal sent nothing: it ends the signup in this transaction.
+            if (outcome.kind === "refused") {
+              await db.delete("registration:intents", email);
+              await placement.settleRefused(claim, placed.id);
+            }
             return outcome;
           }),
       },

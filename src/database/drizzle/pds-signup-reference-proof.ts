@@ -40,16 +40,22 @@ const attemptMethods = new Map([
   ["create-account", "com.atproto.server.createAccount"],
 ]);
 
-/** A registration reservation, dispatched, on an associated stock revision. */
+/** A registration reservation on an associated stock revision: dispatched,
+ * or released by a refusal that sent nothing to the host. */
 function signupPlacement(
   { reservation, journals }: ReservedGroup,
   context: ProofContext,
 ): HostReference[] {
-  if (
-    reservation.purpose !== "registration" ||
-    reservation.state !== "dispatched"
-  )
-    unmapped();
+  if (reservation.purpose !== "registration") unmapped();
+  if (reservation.state === "released")
+    return [
+      {
+        kind: "history" as const,
+        hostId: reservation.host_id,
+        revision: associatedRevision(context, reservation),
+      },
+    ];
+  if (reservation.state !== "dispatched") unmapped();
   return [
     {
       kind: hostRole(context, journals[0]?.value.did, reservation.host_id),
@@ -104,9 +110,45 @@ function assertCompletedOperation(group: ReservedGroup): void {
   }
 }
 
+/** The operation of a signup refused at its first dispatch: complete, with
+ * no attempt and no first attempt on the reservation. */
+function assertRefusedOperation({
+  operation,
+  reservation,
+  attempts,
+}: ReservedGroup): void {
+  if (
+    !operation ||
+    operation.kind !== "create" ||
+    operation.state !== "complete" ||
+    operation.phase !== "placement-refused" ||
+    operation.pending ||
+    attempts.length !== 0 ||
+    reservation.first_attempt_id !== null
+  )
+    unmapped();
+}
+
+/** The refusal wrote nothing: no journal, host reference or custody row. */
+function assertRefusalLeftNothing(group: ReservedGroup): void {
+  if (
+    [
+      group.journals,
+      group.hostReferences,
+      group.history,
+      group.custody,
+      group.observations,
+      group.inventories,
+      group.refreshPending,
+    ].some((rows) => rows.length !== 0)
+  )
+    unmapped();
+}
+
 function assertSignupOperation(group: ReservedGroup): void {
   assertTargetSteps(group.reservation);
-  assertCompletedOperation(group);
+  if (group.reservation.state === "released") assertRefusedOperation(group);
+  else assertCompletedOperation(group);
 }
 
 function assertRegistrationIdentity(identity: unknown): void {
@@ -292,6 +334,8 @@ async function assertSignupEvidence(
   group: ReservedGroup,
   context: ProofContext,
 ): Promise<void> {
+  if (group.reservation.state === "released")
+    return assertRefusalLeftNothing(group);
   const did = assertJournal(group, context);
   await assertHostReference(group, context, did);
   const signed = assertSignedHistory(group, context, did);
