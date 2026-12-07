@@ -5,12 +5,13 @@ import { registryProtectedResource } from "../../pds/registry-resource.js";
 import { canonicalJson } from "../../plc/canonical.js";
 import {
   assertOperationsDecoded,
+  associatedRevision,
   custodyKey,
   encodedDate,
   isRecord,
+  managedMoveKind,
   object,
   only,
-  revisionKey,
   unmapped,
   type DecoderRegistry,
   type HostReference,
@@ -21,10 +22,13 @@ import {
   type ReservedGroup,
 } from "./pds-reference-proof.js";
 import { accountOperationDecoders } from "./pds-account-operation-proof.js";
+import { moveDecoder } from "./pds-move-reference-proof.js";
 import {
+  assertAccountPlaced,
   assertObservation,
   assertRefreshPending,
   custodyOperationDecoders,
+  hostRole,
 } from "./pds-custody-proof.js";
 
 type CustodyEvent = StoredRow<"custody_history">;
@@ -34,27 +38,9 @@ const attemptMethods = new Map([
   ["create-account", "com.atproto.server.createAccount"],
 ]);
 
-/** The reservation's host revision is an associated, non-staged stock revision. */
-function associatedRevision(context: ProofContext, reservation: Reservation) {
-  const { canonicalEndpoint } = context;
-  const key = revisionKey(reservation.host_id, reservation.revision);
-  const revision = context.revisionsByKey.get(key);
-  if (
-    !revision ||
-    !context.associated.has(key) ||
-    revision.staged_incoming_migration ||
-    canonicalEndpoint(revision.public_url) !==
-      canonicalEndpoint(reservation.public_target) ||
-    canonicalEndpoint(revision.internal_url) !==
-      canonicalEndpoint(reservation.target)
-  )
-    unmapped();
-  return revision;
-}
-
 /** A registration reservation, dispatched, on an associated stock revision. */
 function signupPlacement(
-  { reservation }: ReservedGroup,
+  { reservation, journals }: ReservedGroup,
   context: ProofContext,
 ): HostReference[] {
   if (
@@ -64,7 +50,7 @@ function signupPlacement(
     unmapped();
   return [
     {
-      kind: "placement",
+      kind: hostRole(context, journals[0]?.value.did, reservation.host_id),
       hostId: reservation.host_id,
       revision: associatedRevision(context, reservation),
     },
@@ -167,9 +153,7 @@ function assertReferenceMatches(
   operationId: string,
   did: string,
   reservation: Reservation,
-  account: StoredRow<"accounts">,
-): Record<string, unknown> {
-  const data = object(account.data);
+): void {
   if (
     !only(reference, [
       "operationId",
@@ -185,15 +169,9 @@ function assertReferenceMatches(
     reference.hostId !== reservation.host_id ||
     reference.revision !== reservation.revision ||
     reference.publicTarget !== reservation.public_target ||
-    reference.internalTarget !== reservation.target ||
-    account.pds_id !== reservation.host_id ||
-    data.did !== did ||
-    data.pdsId !== reservation.host_id ||
-    data.pdsRevision !== reservation.revision ||
-    data.pdsUrl !== reservation.public_target
+    reference.internalTarget !== reservation.target
   )
     unmapped();
-  return data;
 }
 
 async function parseSignedGenesis(signedGenesis: unknown, did: string) {
@@ -223,13 +201,9 @@ async function assertHostReference(
   )
     return unmapped();
   const reference = entry.value;
-  const data = assertReferenceMatches(
-    reference,
-    group.id,
-    did,
-    group.reservation,
-    account,
-  );
+  assertReferenceMatches(reference, group.id, did, group.reservation);
+  assertAccountPlaced(context, did);
+  const data = object(account.data);
   const genesis = await parseSignedGenesis(reference.signedGenesis, did);
   const cid = String(await cidForCbor(genesis));
   const hasSignedEvent = group.history.some(
@@ -330,19 +304,22 @@ async function assertSignupEvidence(
   }
 }
 
-const signupDecoder: OperationDecoder = {
+export const signupDecoder: OperationDecoder = {
   placement: signupPlacement,
   operation: assertSignupOperation,
   evidence: assertSignupEvidence,
 };
 
 /**
- * A completed registration is decoded by its reservation. Status changes,
- * deletions, handle changes and custody refreshes reserve nothing, so they are
- * decoded by their kind.
+ * A completed registration or managed move is decoded by its reservation.
+ * Status changes, deletions, handle changes and custody refreshes reserve
+ * nothing, so they are decoded by their kind.
  */
 const decoders: DecoderRegistry = {
-  byKind: new Map([["create", signupDecoder]]),
+  byKind: new Map([
+    ["create", signupDecoder],
+    [managedMoveKind, moveDecoder],
+  ]),
   unreservedByKind: new Map([
     ...accountOperationDecoders,
     ...custodyOperationDecoders,

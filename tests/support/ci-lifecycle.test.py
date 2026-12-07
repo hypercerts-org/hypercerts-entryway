@@ -695,6 +695,11 @@ test('fresh batch', async () => {
         self.assertEqual(out, "test=typed failure title status=failed\ntest=typed failure title status=passed\n"
                               "test=known title status=passed\ntest=known title status=failed\n")
 
+    def test_summary_names_integration_declared_failure(self):
+        out = self.summarize({"tests/contracts/live.test.mjs": 'const integration = test;\nintegration(\n  "live title",\n  async () => {},\n);\n'},
+                             "✖ live title (3ms)\n")
+        self.assertEqual(out, "test=live title status=failed\n")
+
     def test_summary_names_failed_test_file_by_path(self):
         out = self.summarize({"src/broken/load.test.mjs": "import './missing.mjs';\n"},
                              "✖ src/broken/load.test.mjs (4ms)\n")

@@ -11,6 +11,7 @@ import {
   type ProofContext,
   type StateEntry,
   type UnreservedDecoder,
+  type Reservation,
 } from "./pds-reference-proof.js";
 import {
   assertJournal,
@@ -59,7 +60,7 @@ export function assertObservation(
 }
 
 /** The entries of every observation of the group, counted. */
-const entriesOf = (group: OperationGroup): number =>
+export const entriesOf = (group: OperationGroup): number =>
   group.observations.reduce(
     (count, { observation }) => count + observation.entries.length,
     0,
@@ -70,7 +71,7 @@ const entriesOf = (group: OperationGroup): number =>
  * group is about one account. A change that only called its host is about
  * none.
  */
-function assertOneAccount(group: OperationGroup): void {
+export function assertOneAccount(group: OperationGroup): void {
   const accounts = new Set<unknown>([
     ...group.history.map((event) => event.did),
     ...group.observations.map(({ row }) => row.did),
@@ -81,8 +82,8 @@ function assertOneAccount(group: OperationGroup): void {
 }
 
 /**
- * A pending-refresh row in the shape the signup and the handle decoder accept:
- * it only says custody evidence was unavailable.
+ * A pending-refresh row in the shape the signup, handle and move decoders
+ * accept: it only says custody evidence was unavailable.
  */
 export function assertRefreshPending({ value }: StateEntry): void {
   if (
@@ -90,6 +91,94 @@ export function assertRefreshPending({ value }: StateEntry): void {
     value.error !== "CustodyEvidenceUnavailable"
   )
     unmapped();
+}
+
+/**
+ * Following `prev` from a custody record of an account meets every record
+ * once and ends at a record whose `prev` is null, the genesis.
+ */
+export function assertLeadsToGenesis(
+  context: ProofContext,
+  did: string,
+  start: StoredRow<"custody_operations">,
+): void {
+  const seen = new Set([start.cid]);
+  let facts = object(start.operation);
+  while (facts.prev !== null) {
+    const cid = facts.prev;
+    if (typeof cid !== "string" || seen.has(cid)) unmapped();
+    const earlier = context.custodyByKey.get(custodyKey(did, cid));
+    if (!earlier) unmapped();
+    seen.add(cid);
+    facts = object(earlier.operation);
+  }
+}
+
+/**
+ * The reservation of the operation that placed an account, read from the
+ * account's custody records and from no clock. The records form one line back
+ * to the genesis, so the head is the one record no other record of the account
+ * names as `prev`. Walking back from the head, the first record that a signup
+ * or a managed move signed names the operation: its reservation is the host
+ * the account is placed on. Several heads, or no such record, are unmapped.
+ */
+function placingReservation(context: ProofContext, did: string): Reservation {
+  const records = context.custodyByDid.get(did) ?? [];
+  const named = new Set(records.map((record) => object(record.operation).prev));
+  const heads = records.filter((record) => !named.has(record.cid));
+  const seen = new Set<string>();
+  let record = heads.length === 1 ? heads[0] : undefined;
+  while (record && !seen.has(record.cid)) {
+    seen.add(record.cid);
+    const operationId = context.signedByKey.get(
+      custodyKey(did, record.cid),
+    )?.operation_id;
+    const reservation =
+      operationId == null
+        ? undefined
+        : context.reservationsByOperation.get(operationId);
+    if (reservation) return reservation;
+    const { prev } = object(record.operation);
+    record =
+      typeof prev === "string"
+        ? context.custodyByKey.get(custodyKey(did, prev))
+        : undefined;
+  }
+  return unmapped();
+}
+
+/**
+ * The account row is on the host of the operation that placed the account,
+ * with the revision and public target that operation reserved.
+ */
+export function assertAccountPlaced(context: ProofContext, did: string): void {
+  const reservation = placingReservation(context, did);
+  const account = context.accountsByDid.get(did);
+  const data = account && object(account.data);
+  if (
+    !account ||
+    !data ||
+    account.pds_id !== reservation.host_id ||
+    data.did !== did ||
+    data.pdsId !== reservation.host_id ||
+    data.pdsRevision !== reservation.revision ||
+    data.pdsUrl !== reservation.public_target
+  )
+    unmapped();
+}
+
+/**
+ * A host's role for an account: `placement` when the account row is on it,
+ * otherwise it keeps the account's inactive copy, `retention`.
+ */
+export function hostRole(
+  context: ProofContext,
+  did: unknown,
+  hostId: string,
+): "placement" | "retention" {
+  const account =
+    typeof did === "string" ? context.accountsByDid.get(did) : undefined;
+  return account?.pds_id === hostId ? "placement" : "retention";
 }
 
 const PUBLISH_HANDLE = "publish-handle";
@@ -140,16 +229,7 @@ function assertHandleUpdate(
     return canonicalJson(rest);
   };
   if (apart(update) !== apart(object(previous.operation))) unmapped();
-  const seen = new Set([event.cid, update.prev]);
-  let facts = object(previous.operation);
-  while (facts.prev !== null) {
-    const cid = facts.prev;
-    if (typeof cid !== "string" || seen.has(cid)) unmapped();
-    const earlier = context.custodyByKey.get(custodyKey(event.did, cid));
-    if (!earlier) unmapped();
-    seen.add(cid);
-    facts = object(earlier.operation);
-  }
+  assertLeadsToGenesis(context, event.did, previous);
 }
 
 /**

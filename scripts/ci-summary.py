@@ -18,7 +18,7 @@ for directory in (root / "tests", root / "src"):
             if name.endswith(test_sources):
                 path = Path(current) / name
                 test_files.add(path.relative_to(root).as_posix())
-                titles.update(match[1] for match in re.findall(r'\b(?:test|it|describe)\(\s*(["\'])([^\n]*?)\1', path.read_text()))
+                titles.update(match[1] for match in re.findall(r'\b(?:test|it|describe|integration)\(\s*(["\'])([^\n]*?)\1', path.read_text()))
 # A failure that matches no declared title is identified by an existing
 # repository test source collected by the title walk above, taken from the line or the preceding "test at" line.
 file_reference = re.compile(r"(?:^|[\s(])((?:tests|src)/[\w.@+/-]+?)(?::[0-9]+:[0-9]+)?(?=$|[\s):])")
