@@ -64,7 +64,10 @@ step "build $image"
 docker build --quiet --tag "$image" "$root" >/dev/null
 
 step "generate secrets"
-docker run --rm "$image" node scripts/generate-secrets.mjs > "$work/entryway.env" 2>/dev/null
+if ! docker run --rm "$image" node scripts/generate-secrets.mjs > "$work/entryway.env" 2>/dev/null; then
+  echo "entryway-smoke: generate-secrets failed" >&2
+  exit 1
+fi
 cat >> "$work/entryway.env" <<EOF
 OAUTH_ISSUER_URL=https://entryway.localhost
 SERVICE_DID=did:web:entryway.localhost
