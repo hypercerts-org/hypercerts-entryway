@@ -169,7 +169,7 @@ through_ingress() {
   local arguments=("$@") path
   path="${arguments[-1]}"
   unset 'arguments[-1]'
-  docker run --rm --network "$network" "$curl_image" --silent --show-error --dump-header - "${arguments[@]}" "http://$ingress_host:8080$path" | tr -d '\r'
+  docker run --rm --network "$network" "$curl_image" --silent --show-error --dump-header - "${arguments[@]}" "http://$ingress_host:8080$path" | tr -d '\r' # NOSONAR: container-internal test network, no TLS endpoint
 }
 ingress_deadline=$((SECONDS + 60))
 until through_ingress / >/dev/null 2>&1; do
@@ -178,6 +178,7 @@ until through_ingress / >/dev/null 2>&1; do
 done
 
 step "13 the ingress answers preflights, forwards one client address and leaves other paths alone"
+[[ "$(docker exec "$ingress" id -u)" == 10001 ]] || { echo "entryway-smoke: the ingress does not run as the unprivileged user" >&2; exit 1; }
 preflight=$(through_ingress --request OPTIONS --header 'Origin: https://app.example.org' \
   --header 'Access-Control-Request-Method: GET' --header 'Access-Control-Request-Headers: DPoP' \
   --output /dev/null /xrpc/x)
