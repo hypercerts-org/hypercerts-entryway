@@ -28,8 +28,11 @@ import {
   assertOperationsDecoded,
   hostFreeState,
 } from "../../dist/src/database/drizzle/pds-reference-proof.js";
-import { moveDecoder } from "../../dist/src/database/drizzle/pds-move-reference-proof.js";
-import { assertAccountPlaced } from "../../dist/src/database/drizzle/pds-custody-proof.js";
+import * as moveProof from "../../dist/src/database/drizzle/pds-move-reference-proof.js";
+import {
+  assertAccountPlaced,
+  custodyOperationDecoders,
+} from "../../dist/src/database/drizzle/pds-custody-proof.js";
 import { canonicalJson } from "../../dist/src/plc/canonical.js";
 import { approvalVersion } from "../../dist/src/database/oauth-approval.mjs";
 import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
@@ -43,6 +46,11 @@ import { seedRegistry } from "../support/registry-fixture.mjs";
 import { createAccountMigration } from "../../dist/src/features/pds-migration/move-between-pds.mjs";
 import { createActiveDidTransferStore } from "../../dist/src/database/drizzle/active-did-transfer.js";
 import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.js";
+import { createHostDrainer } from "../../dist/src/features/pds-registry/drain-hosts.js";
+
+// Read through the namespace: a build without the decoder of a move refused at
+// admission still loads this file, and its tests then fail one by one.
+const { moveDecoder, refusedMove } = moveProof;
 
 const UNMAPPED = /PdsEnrollmentReferencesUnmapped/;
 const EXISTS = /PdsEnrollmentReferencesExist/;
@@ -217,6 +225,7 @@ async function world(t, { moves, activate = false } = {}) {
  * contract fixture's do, and answers the registry transport with a `Response`.
  * `kem` names the hosts that hold a KEM key (a 0.6.0-like PDS); a request in
  * `failures` is lost once, after the host served it.
+ * `afterProbe` runs once a host answered a move's probe.
  */
 async function referenceHosts({
   credentials,
@@ -224,6 +233,7 @@ async function referenceHosts({
   head,
   kem = {},
   failures = new Set(),
+  afterProbe,
 }) {
   const keyOf = new Map();
   const kemOf = new Map();
@@ -342,6 +352,8 @@ async function referenceHosts({
     } else if (method === "com.atproto.repo.describeRepo")
       result = { handle: node()?.handle, did, didDoc: {} };
     else if (method === "com.atproto.admin.getAccountInfo") {
+      // Asked once the destination answered, whether or not it holds the actor.
+      await afterProbe?.(id);
       if (!node()) return json({ error: "NotFound" }, 400);
       result = { did, handle: node().handle };
     } else if (method === "com.atproto.admin.updateSubjectStatus") {
@@ -420,10 +432,34 @@ async function movement({ db, accounts, signups }, seeded, config, transport) {
       drains.assertAdmitted(input.drainId, input.did, input.transferId),
   });
   const owner = (did) => ({ did, kind: "legacy", authenticatedAt: new Date() });
+  /** A drain run on `from` that admits its account's move to `to`, and that move's input. */
+  const drain = async (from, to) => {
+    const { did } = signups[from];
+    const run = await drains.start(from, {
+      revision: 1,
+      expectedLifecycleVersion: (await seeded.registry.readHost(from))
+        .lifecycleVersion,
+      targetHostId: to,
+      commandKey: `drain-${from}`,
+    });
+    await drains.recordAdmitted(run.id, did, "transfer-1");
+    return {
+      did,
+      run,
+      input: {
+        did,
+        sourcePdsId: from,
+        targetPdsId: to,
+        transferId: "transfer-1",
+        drainId: run.id,
+      },
+    };
+  };
   return {
     migration,
     seeded,
     owner,
+    drains,
     moveOwned: (from, to) => {
       const { did } = signups[from];
       return migration.importAccount(owner(did), {
@@ -432,24 +468,23 @@ async function movement({ db, accounts, signups }, seeded, config, transport) {
         token: "migration-proof",
       });
     },
-    moveDrained: async (from, to) => {
-      const { did } = signups[from];
-      const run = await drains.start(from, {
-        revision: 1,
-        expectedLifecycleVersion: (await seeded.registry.readHost(from))
-          .lifecycleVersion,
-        targetHostId: to,
-        commandKey: `drain-${from}`,
-      });
-      await drains.recordAdmitted(run.id, did, "transfer-1");
-      return migration.moveForDrain({
-        did,
-        sourcePdsId: from,
-        targetPdsId: to,
-        transferId: "transfer-1",
-        drainId: run.id,
-      });
-    },
+    drain,
+    moveDrained: async (from, to) =>
+      migration.moveForDrain((await drain(from, to)).input),
+    /** One pass of the drain worker over `host`. It gives up the moves that a
+     * cancelled run left unstarted, and starts nothing. */
+    workerPass: (host) =>
+      createHostDrainer({
+        hosts: async () => [{ hostId: host }],
+        drains,
+        move: async () => {
+          throw new Error("a pass over a cancelled run starts no move");
+        },
+        transferStatus: (id) => migration.transferStatus(id),
+        abandon: (id) => migration.abandonUnstarted(id),
+        sourceReadable: async () => false,
+        destinationEligible: async () => false,
+      })(),
   };
 }
 
@@ -2749,6 +2784,15 @@ function moveAlterations(f, { did, history, operationId }, to) {
       authorityOperationId: "another-operation",
     }),
     "the reservation is not dispatched": reservation({ state: "reserved" }),
+    "the reservation is on a revision that was never stored": reservation({
+      revision: 2,
+    }),
+    "the reservation is on a staged revision": () =>
+      db.update(
+        "pds_host_revisions",
+        { staged_incoming_migration: true },
+        sql`host_id = ${to}`,
+      ),
     "the reservation is not for a move": reservation({
       purpose: "registration",
     }),
@@ -3254,21 +3298,13 @@ test("the signup decoder is as strict as before for an account that has not move
     );
 });
 
-test("a move that is unfinished, and one that ended refused, are still unmapped", async (t) => {
+test("a move that is unfinished is still unmapped", async (t) => {
   await t.test("the destination's reply to the import is lost", async (sub) => {
     const failures = new Set(["two/com.atproto.repo.importRepo"]);
     const f = await world(sub, { moves: { failures } });
     await assert.rejects(f.moveOwned("one", "two"));
     const [history] = await f.db.list("migration:history");
     assert.notEqual(history.value.phase, "complete");
-    await assert.rejects(f.guard("three"), UNMAPPED);
-  });
-  await t.test("the destination was draining at admission", async (sub) => {
-    const f = await world(sub, { moves: {} });
-    await f.seeded.lifecycle.transition("two", "drain", 1, 1, "drain-two");
-    await assert.rejects(f.moveOwned("one", "two"));
-    const [history] = await f.db.list("migration:history");
-    assert.equal(history.value.placementRefused, true);
     await assert.rejects(f.guard("three"), UNMAPPED);
   });
 });
@@ -3385,3 +3421,839 @@ test("where an account is placed is read from its custody records and compared w
     ),
   );
 });
+
+// A move that ended without moving the account: refused at admission, or
+// abandoned before it started.
+
+/** The journal rows of an account's moves. */
+const movesOf = async (db, did) =>
+  (await db.list("migration:history")).filter(({ value }) => value.did === did);
+
+/**
+ * Stops a move the moment its destination answered its probe, as a failure
+ * between that answer and the next step would. The move's call refuses, and
+ * nothing but the probe ran.
+ */
+async function stoppedAfterProbe(f, move) {
+  const client = f.accounts.plcClient;
+  const getLastOp = client.getLastOp;
+  client.getLastOp = async () => {
+    throw new Error("failure after the probe");
+  };
+  try {
+    await assert.rejects(move(), /failure after the probe/);
+  } finally {
+    client.getLastOp = getLastOp;
+  }
+}
+
+/**
+ * A world where the owner's move of the account of `from` to `to` was refused
+ * at admission: the destination was draining.
+ */
+async function refusedWorld(t, from, to) {
+  const f = await world(t, { moves: {} });
+  await f.seeded.lifecycle.transition(to, "drain", 1, 1, `drain-${to}`);
+  await assert.rejects(f.moveOwned(from, to), {
+    error: "PdsLifecycleIneligible",
+  });
+  assert.equal((await movesOf(f.db, f.signups[from].did)).length, 1);
+  return { ...f, ...(await movedFacts(f.db, f.signups[from].did)) };
+}
+
+/**
+ * A world where the owner's move of the account of `from` to `to` stopped
+ * after its acknowledged probe and was then abandoned. The custody observation
+ * the move recorded before it would have reserved a key stays, and so does the
+ * trace of its failure.
+ */
+async function abandonedWorld(t, from, to) {
+  const f = await world(t, { moves: {} });
+  const { did } = f.signups[from];
+  await stoppedAfterProbe(f, () => f.moveOwned(from, to));
+  const { history } = await movedFacts(f.db, did);
+  assert.equal(await f.migration.abandonUnstarted(history.key), "abandoned");
+  const facts = await movedFacts(f.db, did);
+  assert.equal(facts.history.value.abandoned, true);
+  assert.equal(typeof facts.history.value.lastErrorMessage, "string");
+  const recorded = (await f.db.read("custody_observations")).filter(
+    (row) =>
+      row.did === did &&
+      JSON.parse(row.value).operationId === facts.operationId,
+  );
+  assert.equal(recorded.length, 1);
+  return { ...f, ...facts };
+}
+
+/**
+ * The dead end: the owner's move of `one`'s account to `two` is refused after
+ * its admission. The destination is drained the moment the move reserved it
+ * (`reserve`) or the moment it answered the move's probe (`probe`). The move
+ * is left unfinished, its reservation refused.
+ */
+async function deadEnd(t, when) {
+  const f = await world(t, {
+    moves: {
+      afterProbe: async (id) => {
+        if (when === "probe" && id === "two")
+          await f.seeded.lifecycle.transition("two", "drain", 1, 1, "probe");
+      },
+    },
+  });
+  const placement = f.accounts.placement;
+  const reserve = placement.reserve;
+  placement.reserve = async (...args) => {
+    const saved = await reserve(...args);
+    if (when === "reserve")
+      await f.seeded.lifecycle.transition("two", "drain", 1, 1, "reserve");
+    return saved;
+  };
+  try {
+    await assert.rejects(f.moveOwned("one", "two"), {
+      error: "PdsLifecycleIneligible",
+    });
+  } finally {
+    placement.reserve = reserve;
+  }
+  const facts = await movedFacts(f.db, f.signups.one.did);
+  const reservation = (await f.db.read("pds_placement_reservations")).find(
+    (row) => row.operation_id === facts.operationId,
+  );
+  assert.equal(reservation.state, "refused");
+  assert.notEqual(facts.history.value.phase, "refused");
+  return { ...f, ...facts };
+}
+
+/**
+ * Every reference the real decoders name, by operation, as `kind host`. The
+ * candidate is one that no host reference names.
+ */
+async function referencesOf(f) {
+  const named = {};
+  const through = (decoder, phase) => {
+    const reading = { ...decoder };
+    reading[phase] = (group, context) => {
+      const references = decoder[phase](group, context);
+      named[group.id] = references.map(
+        ({ kind, hostId }) => `${kind} ${hostId}`,
+      );
+      return references;
+    };
+    return reading;
+  };
+  const registry = {
+    byKind: new Map([
+      ["create", through(signupDecoder, "placement")],
+      ["managed-migration", through(moveDecoder, "placement")],
+    ]),
+    unreservedByKind: new Map([
+      ["managed-migration", through(refusedMove, "references")],
+    ]),
+    undecoded: signupDecoder,
+  };
+  await f.db.transact(() => assertOperationsDecoded(f.db, NOBODY, registry));
+  return named;
+}
+
+/**
+ * The journal rows of a move that is still its account's latest: its row in
+ * `migration:history` and the account's row in `migration:operations`. A
+ * change is made to both, so that they still agree.
+ */
+function latestJournal(db, { did, history }) {
+  const write = (edit) => async () => {
+    for (const [namespace, key] of [
+      ["migration:history", history.key],
+      ["migration:operations", `migrate:${did}`],
+    ])
+      await db.set(namespace, key, edit(await db.get(namespace, key)));
+  };
+  return {
+    set: (field, value) => write((row) => ({ ...row, [field]: value })),
+    without: (field) =>
+      write((row) =>
+        Object.fromEntries(
+          Object.entries(row).filter(([key]) => key !== field),
+        ),
+      ),
+  };
+}
+
+/** A custody event of the other account's signup, copied under a move. */
+async function copiedEvent(f, operationId, kind, changes) {
+  await f.db.insert("custody_history", {
+    ...(await historyEventOf(f.db, f.signups.two.operationId, kind)),
+    operation_id: operationId,
+    ...changes,
+  });
+}
+
+/**
+ * The alterations of the journal of a move that ended without moving the
+ * account, both shapes alike: which account and operation it is about, the
+ * source and the destination it names, and the account's row that repeats it.
+ * `other` is a third host.
+ */
+function endedJournalAlterations(f, facts, other) {
+  const { db, signups } = f;
+  const { did, history, operationId } = facts;
+  const { set, without } = latestJournal(db, facts);
+  const { value } = history;
+  const alterations = {
+    "the history row is missing": () =>
+      db.delete("migration:history", history.key),
+    "a second history row names the operation": () =>
+      db.set("migration:history", "second-move", {
+        ...value,
+        id: "second-move",
+      }),
+    "the journal names another operation": set(
+      "authorityOperationId",
+      "another-operation",
+    ),
+    "the journal's id is not its row's key": set("id", "another-id"),
+    "the journal names an account that does not exist": set(
+      "did",
+      OTHER_ACCOUNT,
+    ),
+    "the journal names another account": set("did", signups.two.did),
+    "the journal names another source host": set("sourcePdsId", other),
+    "the journal names another source revision": set("sourcePdsRevision", 2),
+    "the journal's source URL is not the revision's": set(
+      "sourcePdsUrl",
+      ELSEWHERE,
+    ),
+    "the journal's source service DID is not the revision's": set(
+      "sourcePdsDid",
+      "did:web:elsewhere.example",
+    ),
+    "the journal's endpoint names another host": set(
+      "targetPlcEndpoint",
+      `https://${other}.example`,
+    ),
+    "the journal holds a key nobody names": set("unknownField", 1),
+    "the journal's handle is not a string": set("handle", 1),
+    "the journal's original status is not a string": set("originalStatus", 1),
+    "the authorization day is no date": set("authorizedAt", "yesterday"),
+    "the authorization names no drain": set("authorization", {
+      kind: "host-drain",
+    }),
+    "the authorization's drain is not a string": set("authorization", {
+      kind: "host-drain",
+      drainId: 1,
+    }),
+    "the authorization is of another kind": set("authorization", {
+      kind: "owner",
+      drainId: "drain",
+    }),
+    "the authorization holds another key": set("authorization", {
+      kind: "host-drain",
+      drainId: "drain",
+      scope: "all",
+    }),
+    "the authorization is no record": set("authorization", "host-drain"),
+    "the operations row differs from the history row": () =>
+      db.set("migration:operations", `migrate:${did}`, {
+        ...value,
+        handle: "another-handle.example",
+      }),
+    "the operations row is of another key": async () => {
+      await db.delete("migration:operations", `migrate:${did}`);
+      await db.set("migration:operations", `migrate:${OTHER_ACCOUNT}`, value);
+    },
+    "a second operations row names the operation": () =>
+      db.set("migration:operations", `migrate:${OTHER_ACCOUNT}`, value),
+    "a host-reference row names the operation": () =>
+      db.set("registration:host-references", OTHER_ACCOUNT, { operationId }),
+    "an operation journal names the operation": () =>
+      db.set("operations", `status:${OTHER_ACCOUNT}`, {
+        authorityOperationId: operationId,
+      }),
+  };
+  for (const field of [
+    "id",
+    "did",
+    "handle",
+    "sourcePdsId",
+    "sourcePdsUrl",
+    "sourcePdsDid",
+    "sourcePdsRevision",
+    "targetPlcEndpoint",
+    "targetPdsId",
+    "authorizedAt",
+    "originalStatus",
+    "authorityOperationId",
+    "phase",
+    "updatedAt",
+  ])
+    alterations[`the journal has no ${field}`] = without(field);
+  return alterations;
+}
+
+/** The alterations of a move refused at admission, beyond those of its journal. */
+function refusedAlterations(f, facts) {
+  const { db, signups } = f;
+  const { operationId } = facts;
+  const { set, without } = latestJournal(db, facts);
+  const operation = (changes) => () =>
+    db.update("authority_operations", changes, sql`id = ${operationId}`);
+  return {
+    ...endedJournalAlterations(f, facts, "three"),
+    "the operation is pending": operation({ pending: true }),
+    "the operation is not complete": operation({ state: "running" }),
+    "the move's phase is not refused": set("phase", "complete"),
+    "the journal has no placementRefused": without("placementRefused"),
+    "placementRefused is not exactly true": set("placementRefused", "yes"),
+    "the journal holds an update": set("plcOp", { type: "plc_operation" }),
+    "the journal says the move was abandoned": set("abandoned", true),
+    "the journal names a destination that is not a registered host": set(
+      "targetPdsId",
+      "elsewhere",
+    ),
+    "the journal names another registered host as its destination": set(
+      "targetPdsId",
+      "three",
+    ),
+    "an attempt names the move": async () => {
+      const [attempt] = await db.read("external_operation_attempts");
+      await db.insert("external_operation_attempts", {
+        ...attempt,
+        id: "extra-attempt",
+        operation_id: operationId,
+      });
+    },
+    "a custody event names the move": () =>
+      copiedEvent(f, operationId, "observed", { id: "extra-event" }),
+    "a signed event and its custody record name the move": () =>
+      copiedEvent(f, operationId, "signed", { id: "extra-signed" }),
+    "an observation names the move": () =>
+      observationNaming(db, signups.two.did, operationId),
+    "an observation and its inventory name the move": () =>
+      observedWithInventory(
+        db,
+        signups.two.did,
+        "altered-observation",
+        operationId,
+      ),
+    "a pending refresh names the operation": () =>
+      db.set("custody:refresh-pending", OTHER_ACCOUNT, {
+        error: "CustodyEvidenceUnavailable",
+        operationId,
+      }),
+  };
+}
+
+/**
+ * The alterations of a move abandoned before it started, beyond those of its
+ * journal, and the changes it is read with.
+ */
+function abandonedAlterations(f, facts) {
+  const { db, signups } = f;
+  const { did, operationId } = facts;
+  const { set, without } = latestJournal(db, facts);
+  const ofMove = sql`operation_id = ${operationId}`;
+  const update = (table, changes, where) => () =>
+    db.update(table, changes, where);
+  const reservation = (changes) =>
+    update("pds_placement_reservations", changes, ofMove);
+  const operation = (changes) =>
+    update("authority_operations", changes, sql`id = ${operationId}`);
+  const attempt = (changes) =>
+    update(
+      "external_operation_attempts",
+      changes,
+      sql`operation_id = ${operationId} AND step = 'probe-target'`,
+    );
+  // A second attempt: a copy of the probe, with `changes`.
+  const again = async (changes) => {
+    const [probe] = (await db.read("external_operation_attempts")).filter(
+      (row) => row.operation_id === operationId,
+    );
+    await db.insert("external_operation_attempts", {
+      ...probe,
+      id: `again-${probe.id}`,
+      ...changes,
+    });
+  };
+  const observation = async (changes) => {
+    const row = (await db.read("custody_observations")).find(
+      (item) =>
+        item.did === did && JSON.parse(item.value).operationId === operationId,
+    );
+    await db.update(
+      "custody_observations",
+      await changes(row),
+      sql`id = ${row.id}`,
+    );
+  };
+  return {
+    alterations: {
+      ...endedJournalAlterations(f, facts, "three"),
+      "the reservation is not for a move": reservation({
+        purpose: "registration",
+      }),
+      "the reservation is still reserved": reservation({ state: "reserved" }),
+      "the reservation is refused": reservation({ state: "refused" }),
+      "the reservation is on a revision that was never stored": reservation({
+        revision: 2,
+      }),
+      "the journal names another destination": set("targetPdsId", "three"),
+      "the operation is pending": operation({ pending: true }),
+      "the operation is not complete": operation({ state: "running" }),
+      "the reservation's steps are another list": reservation({
+        target_steps: JSON.stringify(["managed-migration:v2"]),
+      }),
+      "the move's phase is not refused": set("phase", "complete"),
+      "the journal has no abandoned": without("abandoned"),
+      "abandoned is not exactly true": set("abandoned", "yes"),
+      "the journal holds an update": set("plcOp", { type: "plc_operation" }),
+      "a key reservation was attempted": () =>
+        again({
+          step: "reserve-target-key:key",
+          method: "com.atproto.server.reserveSigningKey",
+        }),
+      "the probe is still dispatched": attempt({ state: "dispatched" }),
+      "the probe has another method": attempt({ method: STATUS_CHANGE }),
+      "the probe went to a third URL": attempt({ target: ELSEWHERE }),
+      "the probe went to the source": attempt({
+        target: "https://one.example/",
+      }),
+      "the probe's step carries a key": attempt({ step: "probe-target:key" }),
+      "an attempt is of an unknown step": attempt({ step: "unknown-step" }),
+      "a signed event and its custody record name the move": () =>
+        copiedEvent(f, operationId, "signed", { id: "extra-signed" }),
+      "an event names the move without an observation": async () =>
+        db.insert("custody_history", {
+          ...(await historyEventOf(db, operationId, "observed")),
+          id: "extra-observed",
+          supporting_observation_id: null,
+        }),
+      "an observation of another account names the move": () =>
+        observationNaming(db, signups.two.did, operationId),
+      "the move's observation names another operation": () =>
+        observation(async (row) => ({
+          value: JSON.stringify({
+            ...JSON.parse(row.value),
+            operationId: "another-operation",
+          }),
+        })),
+      "an observation's directory is not its row's": () =>
+        observation(() => ({
+          directory: "https://another-directory.example",
+        })),
+      "the move's observed event is missing": () =>
+        db.remove(
+          "custody_history",
+          sql`operation_id = ${operationId} AND kind = 'observed'`,
+        ),
+      "a pending refresh of another shape names the move": () =>
+        db.set("custody:refresh-pending", did, {
+          error: "Other",
+          operationId,
+        }),
+      "a pending refresh of another account names the move": () =>
+        db.set("custody:refresh-pending", OTHER_ACCOUNT, {
+          error: "CustodyEvidenceUnavailable",
+          operationId,
+        }),
+    },
+    // What the move may still hold, and is read with.
+    read: {
+      "a probe the destination turned down": attempt({ state: "rejected" }),
+      "a second settled probe": () => again({}),
+      "a drain's authorization": set("authorization", {
+        kind: "host-drain",
+        drainId: "drain",
+      }),
+      "the trace of a destination refusal and of a retained copy": async () => {
+        await set("placementRefused", true)();
+        await set("returnIntent", { signingKey: OTHER_KEY })();
+      },
+      "a pending refresh of the account": () =>
+        db.set("custody:refresh-pending", did, {
+          error: "CustodyEvidenceUnavailable",
+          operationId,
+        }),
+    },
+  };
+}
+
+test("after a move refused at admission an unrelated host passes, and the source and the destination are refused as history", async (t) => {
+  await t.test("the destination holds an account", async (sub) => {
+    const f = await refusedWorld(sub, "one", "two");
+    assert.equal(f.history.value.placementRefused, true);
+    await f.guard("three");
+    await f.proof("three");
+    await assert.rejects(f.guard("one"), EXISTS);
+    await assert.rejects(f.guard("two"), EXISTS);
+    assert.deepEqual(await referencesOf(f), {
+      [f.signups.one.operationId]: ["placement one"],
+      [f.signups.two.operationId]: ["placement two"],
+      [f.operationId]: ["history two", "history one"],
+    });
+  });
+  await t.test(
+    "the destination holds no account and is refused by the history reference alone",
+    async (sub) => {
+      const f = await world(sub, { moves: {} });
+      await f.proof("three");
+      await f.seeded.lifecycle.transition(
+        "three",
+        "drain",
+        1,
+        1,
+        "drain-three",
+      );
+      await assert.rejects(f.moveOwned("one", "three"), {
+        error: "PdsLifecycleIneligible",
+      });
+      await assert.rejects(f.proof("three"), EXISTS);
+    },
+  );
+  await t.test("a drain's move, with its authorization", async (sub) => {
+    // A drain run starts only in the serving phase.
+    const f = await world(sub, { moves: {}, activate: true });
+    const { run, input } = await f.drain("one", "two");
+    await f.seeded.lifecycle.transition("two", "drain", 1, 1, "drain-two");
+    await assert.rejects(f.migration.moveForDrain(input), {
+      error: "PdsLifecycleIneligible",
+    });
+    assert.equal(
+      (await movesOf(f.db, f.signups.one.did))[0].value.authorization.drainId,
+      run.id,
+    );
+    await f.guard("three");
+    await f.proof("three");
+  });
+});
+
+test("after a drain's move was abandoned following a cancel, with its custody observation, an unrelated host passes", async (t) => {
+  // A drain run starts only in the serving phase.
+  const f = await world(t, { moves: {}, activate: true });
+  const { did, run, input } = await f.drain("one", "two");
+  await stoppedAfterProbe(f, () => f.migration.moveForDrain(input));
+  const { history } = await movedFacts(f.db, did);
+  assert.equal(
+    (await f.drains.cancel("one", run.id, run.version)).finishing,
+    1,
+  );
+  // The worker's pass over the cancelled run gives the move up.
+  await f.workerPass("one");
+  assert.equal(
+    (await f.db.get("migration:history", history.key)).abandoned,
+    true,
+  );
+  assert.equal(
+    (await f.db.read("pds_host_drain_items")).find((row) => row.did === did)
+      .state,
+    "abandoned",
+  );
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(f.guard("one"), EXISTS);
+  await assert.rejects(f.guard("two"), EXISTS);
+});
+
+test("after the dead end was abandoned an unrelated host passes", async (t) => {
+  for (const when of ["reserve", "probe"])
+    await t.test(
+      `the destination refused the move after its admission, ${when === "reserve" ? "before" : "after"} its probe`,
+      async (sub) => {
+        const f = await deadEnd(sub, when);
+        await f.seeded.lifecycle.transition("two", "enable", 1, 2, "again");
+        assert.equal(
+          await f.migration.abandonUnstarted(f.history.key),
+          "abandoned",
+        );
+        await f.guard("three");
+        await f.proof("three");
+      },
+    );
+});
+
+test("after a refused move, an abandoned move and then a completed move of one account, an unrelated host passes and the account is placed where the completed move ended", async (t) => {
+  const f = await world(t, { moves: {} });
+  const { did } = f.signups.one;
+  await f.seeded.lifecycle.transition("two", "drain", 1, 1, "drain-two");
+  await assert.rejects(f.moveOwned("one", "two"), {
+    error: "PdsLifecycleIneligible",
+  });
+  await f.seeded.lifecycle.transition("two", "enable", 1, 2, "again");
+  await stoppedAfterProbe(f, () => f.moveOwned("one", "two"));
+  const stopped = (await movesOf(f.db, did)).find(
+    ({ value }) => value.phase !== "refused",
+  );
+  assert.equal(await f.migration.abandonUnstarted(stopped.key), "abandoned");
+  await f.moveOwned("one", "two");
+  const moves = await movesOf(f.db, did);
+  assert.equal(moves.length, 3);
+  const endedWith = (ended) =>
+    moves.find(({ value }) => ended(value)).value.authorityOperationId;
+  const refused = endedWith(
+    (value) => value.placementRefused === true && value.abandoned === undefined,
+  );
+  const abandoned = endedWith((value) => value.abandoned === true);
+  const completed = endedWith((value) => value.phase === "complete");
+  await f.guard("three");
+  await f.proof("three");
+  // The two moves that moved nothing are history on both hosts; the completed
+  // one places the account on its destination, and the signup's host, also the
+  // abandoned move's source, keeps the inactive copy.
+  assert.deepEqual(await referencesOf(f), {
+    [f.signups.one.operationId]: ["retention one"],
+    [f.signups.two.operationId]: ["placement two"],
+    [refused]: ["history two", "history one"],
+    [abandoned]: ["history two", "history one"],
+    [completed]: ["placement two", "retention one"],
+  });
+  await assert.rejects(f.proof("one"), EXISTS);
+  await assert.rejects(f.proof("two"), EXISTS);
+});
+
+test("a host that a refused or an abandoned move names is answered as a reference before its journal is read", async (t) => {
+  await t.test("a refused move", async (sub) => {
+    const f = await refusedWorld(sub, "one", "three");
+    await assert.rejects(f.proof("three"), EXISTS);
+    const { without } = latestJournal(f.db, f);
+    // The operation row is read before the reference, the journal after it.
+    await sub.test("the operation is pending", () =>
+      refusedThen(
+        f,
+        f.proof,
+        () =>
+          f.db.update(
+            "authority_operations",
+            { pending: true },
+            sql`id = ${f.operationId}`,
+          ),
+        UNMAPPED,
+        "three",
+      ),
+    );
+    await sub.test("the journal has no placementRefused", () =>
+      refusedThen(f, f.proof, without("placementRefused"), EXISTS, "three"),
+    );
+  });
+  await t.test("an abandoned move", async (sub) => {
+    const f = await abandonedWorld(sub, "one", "three");
+    await assert.rejects(f.proof("three"), EXISTS);
+    const { without } = latestJournal(f.db, f);
+    // The reservation is read in its own turn, before the reference.
+    await sub.test("the reservation is still reserved", () =>
+      refusedThen(
+        f,
+        f.proof,
+        () =>
+          f.db.update(
+            "pds_placement_reservations",
+            { state: "reserved" },
+            sql`operation_id = ${f.operationId}`,
+          ),
+        UNMAPPED,
+        "three",
+      ),
+    );
+    // The attempt and the journal are read after the reference.
+    await sub.test("the probe is still dispatched", () =>
+      refusedThen(
+        f,
+        f.proof,
+        () =>
+          f.db.update(
+            "external_operation_attempts",
+            { state: "dispatched" },
+            sql`operation_id = ${f.operationId}`,
+          ),
+        EXISTS,
+        "three",
+      ),
+    );
+    await sub.test("the journal has no abandoned", () =>
+      refusedThen(f, f.proof, without("abandoned"), EXISTS, "three"),
+    );
+  });
+});
+
+test("a move refused at admission, altered in any piece, is unmapped beside a valid signup", async (t) => {
+  const f = await refusedWorld(t, "one", "two");
+  await f.proof("three");
+  for (const [name, change] of Object.entries(refusedAlterations(f, f)))
+    await t.test(name, () => refusedThen(f, f.proof, change, UNMAPPED));
+});
+
+test("an abandoned move, altered in any piece, is unmapped beside a valid signup", async (t) => {
+  const f = await abandonedWorld(t, "one", "two");
+  await f.proof("three");
+  const { alterations } = abandonedAlterations(f, f);
+  for (const [name, change] of Object.entries(alterations))
+    await t.test(name, () => refusedThen(f, f.proof, change, UNMAPPED));
+});
+
+test("a move that ended without moving the account is read with what it may still hold", async (t) => {
+  const f = await abandonedWorld(t, "one", "two");
+  for (const [name, change] of Object.entries(abandonedAlterations(f, f).read))
+    await t.test(name, () => f.accepted(change));
+  await t.test("a refused move's drain authorization", async (sub) => {
+    const g = await refusedWorld(sub, "one", "two");
+    await g.accepted(
+      latestJournal(g.db, g).set("authorization", {
+        kind: "host-drain",
+        drainId: "drain",
+      }),
+    );
+  });
+});
+
+test("the dead end before it is abandoned, and a move stopped after its probe, are still unmapped", async (t) => {
+  for (const when of ["reserve", "probe"])
+    await t.test(
+      `the destination refused the move after its admission, ${when === "reserve" ? "before" : "after"} its probe`,
+      async (sub) => {
+        const f = await deadEnd(sub, when);
+        await assert.rejects(f.guard("three"), UNMAPPED);
+      },
+    );
+  await t.test(
+    "a move stopped after its probe, before it is abandoned",
+    async (sub) => {
+      const f = await world(sub, { moves: {} });
+      await stoppedAfterProbe(f, () => f.moveOwned("one", "two"));
+      await assert.rejects(f.guard("three"), UNMAPPED);
+    },
+  );
+});
+
+test("a move's signed update leads back to the genesis through the move decoder's own walk", async (t) => {
+  const f = await world(t, { moves: {} });
+  const { did } = f.signups.one;
+  // A handle change before the move: the line is the genesis, its update, the move's.
+  await f.accounts.updateHandle(did, "renamed-user.example");
+  await f.moveOwned("one", "two");
+  // Only the move's reading of the line is wanted: the signup's and the handle
+  // change's refuse a broken line by their own walks.
+  const registry = {
+    byKind: new Map([
+      ["create", { ...signupDecoder, evidence: async () => {} }],
+      ["managed-migration", moveDecoder],
+    ]),
+    unreservedByKind: new Map(
+      [...custodyOperationDecoders].map(([kind, decoder]) => [
+        kind,
+        { ...decoder, evidence: async () => {} },
+      ]),
+    ),
+    undecoded: signupDecoder,
+  };
+  const check = () =>
+    f.db.transact(() => assertOperationsDecoded(f.db, NOBODY, registry));
+  await check();
+  const [genesis] = (await f.db.read("custody_operations")).filter(
+    (row) => row.did === did && JSON.parse(row.operation).prev === null,
+  );
+  const { plcOp } = (await movesOf(f.db, did))[0].value;
+  // The genesis names the handle update as its predecessor, as the update names
+  // the genesis, in the record and in every entry observed of it: a cycle under
+  // the move's record, which is the line's one head.
+  await refusedThen(
+    f,
+    check,
+    () =>
+      publishedAlike(f.db, did, genesis.cid, (facts) => ({
+        ...facts,
+        prev: plcOp.prev,
+      })),
+    UNMAPPED,
+  );
+});
+
+test("the record a move's update was signed over was served from the source host the journal names", async (t) => {
+  const f = await moved(t, "one", "two");
+  // The signup would refuse an altered genesis first; only the move's reading is wanted.
+  const registry = {
+    byKind: new Map([
+      ["create", { ...signupDecoder, evidence: async () => {} }],
+      ["managed-migration", moveDecoder],
+    ]),
+    unreservedByKind: new Map(),
+    undecoded: signupDecoder,
+  };
+  const check = () =>
+    f.db.transact(() => assertOperationsDecoded(f.db, NOBODY, registry));
+  await check();
+  // The genesis and every observed entry of it now name a third host.
+  await refusedThen(
+    f,
+    check,
+    () => publishedAlike(f.db, f.did, f.history.value.plcOp.prev, otherHost),
+    UNMAPPED,
+  );
+});
+
+test(
+  "two custody records that name each other as prev, under a move, end the walk to the account's placing reservation",
+  { timeout: 120_000 },
+  async (t) => {
+    const f = await moved(t, "one", "two");
+    // In the evidence phase nothing is read but where the moved account is placed.
+    const registry = {
+      byKind: new Map(
+        [
+          ["create", signupDecoder],
+          ["managed-migration", moveDecoder],
+        ].map(([kind, decoder]) => [
+          kind,
+          {
+            ...decoder,
+            operation: () => {},
+            evidence: async (_group, context) =>
+              assertAccountPlaced(context, f.did),
+          },
+        ]),
+      ),
+      unreservedByKind: new Map(),
+      undecoded: signupDecoder,
+    };
+    const check = () =>
+      f.db.transact(() => assertOperationsDecoded(f.db, NOBODY, registry));
+    await check();
+    const [genesis] = (await f.db.read("custody_operations")).filter(
+      (row) => row.did === f.did && JSON.parse(row.operation).prev === null,
+    );
+    const signed = (await f.db.read("custody_history")).find(
+      (row) => row.did === f.did && row.cid === genesis.cid,
+    );
+    await refusedThen(
+      f,
+      check,
+      async () => {
+        // Every record stays claimed, by an operation that has no reservation,
+        // so that the walk passes the move's record and the genesis.
+        await f.db.update(
+          "custody_history",
+          { operation_id: "no-reservation" },
+          sql`did = ${f.did} AND kind = 'signed'`,
+        );
+        // The genesis and a twin name each other; the move's record above them
+        // is the line's one head.
+        const facts = JSON.parse(genesis.operation);
+        await f.db.insert("custody_operations", {
+          did: f.did,
+          cid: "twin",
+          operation: JSON.stringify({ ...facts, prev: genesis.cid }),
+        });
+        await f.db.insert("custody_history", {
+          ...signed,
+          id: "twin-event",
+          cid: "twin",
+          operation_id: "no-reservation",
+        });
+        await f.db.update(
+          "custody_operations",
+          { operation: JSON.stringify({ ...facts, prev: "twin" }) },
+          sql`did = ${f.did} AND cid = ${genesis.cid}`,
+        );
+      },
+      UNMAPPED,
+    );
+  },
+);

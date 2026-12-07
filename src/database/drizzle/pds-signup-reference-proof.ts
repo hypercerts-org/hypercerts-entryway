@@ -22,7 +22,7 @@ import {
   type ReservedGroup,
 } from "./pds-reference-proof.js";
 import { accountOperationDecoders } from "./pds-account-operation-proof.js";
-import { moveDecoder } from "./pds-move-reference-proof.js";
+import { moveDecoder, refusedMove } from "./pds-move-reference-proof.js";
 import {
   assertAccountPlaced,
   assertObservation,
@@ -311,9 +311,10 @@ export const signupDecoder: OperationDecoder = {
 };
 
 /**
- * A completed registration or managed move is decoded by its reservation.
- * Status changes, deletions, handle changes and custody refreshes reserve
- * nothing, so they are decoded by their kind.
+ * A completed registration or managed move is decoded by its reservation. A
+ * move the destination refused at admission, status changes, deletions, handle
+ * changes and custody refreshes reserve nothing, so they are decoded by their
+ * kind.
  */
 const decoders: DecoderRegistry = {
   byKind: new Map([
@@ -323,6 +324,7 @@ const decoders: DecoderRegistry = {
   unreservedByKind: new Map([
     ...accountOperationDecoders,
     ...custodyOperationDecoders,
+    [managedMoveKind, refusedMove],
   ]),
   undecoded: {
     placement: signupPlacement,
