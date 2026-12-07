@@ -8,16 +8,24 @@ docker() { "$ENTRYWAY_DOCKER_BIN" --context "$DOCKER_CONTEXT" "$@"; }
 
 owned="entryway-smoke-$$"
 image="$owned:local"
+ingress_image="$owned:ingress"
 network="$owned-network"
 postgres="$owned-postgres"
 entryway="$owned-entryway"
+whoami="$owned-whoami"
+ingress="$owned-ingress"
+# Pinned helper images; the ingress proxy is tested against each in turn.
+whoami_image="traefik/whoami:v1.10.2"
+curl_image="curlimages/curl:8.14.1"
 work=$(umask 077 && mktemp -d)
 cleanup() {
-  for container in "$entryway" "$postgres"; do
+  for container in "$entryway" "$postgres" "$whoami" "$ingress"; do
     docker rm --force "$container" >/dev/null 2>&1 || :
   done
   docker network rm "$network" >/dev/null 2>&1 || :
-  docker image rm "$image" >/dev/null 2>&1 || :
+  for owned_image in "$image" "$ingress_image"; do
+    docker image rm "$owned_image" >/dev/null 2>&1 || :
+  done
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -138,5 +146,56 @@ status=0
 docker run --rm --env PDS_REGISTRY_TARGETS='{}' --env PDS_REGISTRY_TARGETS_FILE=/tmp/targets.json "$image" 2> "$work/conflict.err" || status=$?
 [[ "$status" == 1 ]] || { echo "entryway-smoke: unexpected exit $status" >&2; exit 1; }
 grep -qx 'PDS_REGISTRY_TARGETS and PDS_REGISTRY_TARGETS_FILE are both set' "$work/conflict.err" || { echo "entryway-smoke: unexpected conflict message" >&2; exit 1; }
+
+step "11 the ingress CORS snippet is the documented one"
+snippet() { awk '/^\(atproto_cors\) \{$/ { on = 1 } on { print } on && /^\}$/ { exit }' "$1"; }
+[[ -s "$root/ingress/Caddyfile" ]] || { echo "entryway-smoke: missing ingress/Caddyfile" >&2; exit 1; }
+diff <(snippet "$root/docs/deployment-profiles.md") <(snippet "$root/ingress/Caddyfile") || { echo "entryway-smoke: the ingress snippet differs from the docs" >&2; exit 1; }
+
+step "12 build $ingress_image"
+docker build --quiet --file "$root/ingress/Dockerfile" --tag "$ingress_image" "$root" >/dev/null
+docker run --detach --name "$whoami" --network "$network" "$whoami_image" >/dev/null
+docker run --detach --name "$ingress" --network "$network" \
+  --env PORT=8080 --env ENTRYWAY_UPSTREAM="$whoami:80" "$ingress_image" >/dev/null
+# Send a request for a path through the ingress from a curl container on the
+# same network, with any curl options before the path, and print the headers
+# and the body.
+through_ingress() {
+  local arguments=("$@") path
+  path="${arguments[-1]}"
+  unset 'arguments[-1]'
+  docker run --rm --network "$network" "$curl_image" --silent --show-error --dump-header - "${arguments[@]}" "http://$ingress:8080$path" | tr -d '\r'
+}
+ingress_deadline=$((SECONDS + 60))
+until through_ingress / >/dev/null 2>&1; do
+  ((SECONDS < ingress_deadline)) || { echo "entryway-smoke: the ingress did not answer in time" >&2; exit 1; }
+  sleep 1
+done
+
+step "13 the ingress answers preflights, forwards one client address and leaves other paths alone"
+preflight=$(through_ingress --request OPTIONS --header 'Origin: https://app.example.org' \
+  --header 'Access-Control-Request-Method: GET' --header 'Access-Control-Request-Headers: DPoP' \
+  --output /dev/null /xrpc/x)
+grep -q '^HTTP/[^ ]* 204' <<< "$preflight" || { echo "entryway-smoke: unexpected preflight status" >&2; exit 1; }
+grep -qi '^access-control-allow-origin: \*' <<< "$preflight" || { echo "entryway-smoke: preflight lacks the origin" >&2; exit 1; }
+grep -qi '^access-control-allow-headers: DPoP' <<< "$preflight" || { echo "entryway-smoke: preflight does not echo DPoP" >&2; exit 1; }
+proxied=$(through_ingress --header 'X-Forwarded-For: 198.51.100.7' /xrpc/x)
+forwarded=$(grep -i '^X-Forwarded-For:' <<< "$proxied" || :)
+[[ "$forwarded" == $'X-Forwarded-For: 198.51.100.7' ]] || { echo "entryway-smoke: the client address is not a single entry: ${forwarded%$'\n'}" >&2; exit 1; }
+grep -qi '^access-control-expose-headers: ' <<< "$proxied" || { echo "entryway-smoke: /xrpc lacks the expose headers" >&2; exit 1; }
+grep -qi '^access-control-allow-origin: ' <<< "$proxied" || { echo "entryway-smoke: /xrpc lacks the origin" >&2; exit 1; }
+account=$(through_ingress /account)
+grep -q '^HTTP/[^ ]* 200' <<< "$account" || { echo "entryway-smoke: /account was not proxied" >&2; exit 1; }
+! grep -qi '^access-control-allow-origin: ' <<< "$account" || { echo "entryway-smoke: /account must not get CORS" >&2; exit 1; }
+
+step "14 the ingress proxies Entryway's readiness"
+docker rm --force "$ingress" >/dev/null
+docker run --detach --name "$ingress" --network "$network" \
+  --env PORT=8080 --env ENTRYWAY_UPSTREAM="$entryway:3000" "$ingress_image" >/dev/null
+ready_deadline=$((SECONDS + 60))
+until through_ingress /_readyz 2>/dev/null | grep -q '^HTTP/[^ ]* 200'; do
+  ((SECONDS < ready_deadline)) || { echo "entryway-smoke: /_readyz through the ingress is not ready" >&2; exit 1; }
+  sleep 1
+done
 
 step "passed"
