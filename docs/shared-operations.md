@@ -387,4 +387,4 @@ signed operation, its only recorded attempts are settled `probe-target` reads,
 its reservation is `reserved` or `refused`, and its account is on its source
 host with the status it had at admission. Reads of the destination or the
 directory and the custody observation the move recorded do not count; the
-row as it is.
+abandon leaves every custody row as it is.
