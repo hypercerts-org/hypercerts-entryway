@@ -5,10 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   loadConfig,
+  loadServiceConfiguration,
   loadOAuthClientPolicy,
   loadSmtpConfiguration,
   loadOperationLeaseConfiguration,
 } from "../dist/src/config.mjs";
+import { Secp256k1Keypair } from "@atproto/crypto";
 
 test("OAuth client policy keeps file configuration when variables are unset", () => {
   assert.deepEqual(loadOAuthClientPolicy({}), {});
@@ -169,16 +171,55 @@ test("SMTP sender is exactly one supported mailbox", () => {
     );
 });
 
+const serviceVariables = {
+  OAUTH_ISSUER_URL: "https://entryway.example.org",
+  SERVICE_DID: "did:web:entryway.example.org",
+  OAUTH_CLIENT_URL: "https://app.example.org",
+  SERVICE_HANDLE_DOMAINS: ".users.example.org",
+  PLC_DIRECTORY_URL: "https://plc.directory",
+  JWT_SIGNING_KEY_JWK:
+    '{"kty":"EC","crv":"secp256k1","x":"x-coordinate","y":"y-coordinate","d":"private-d","alg":"ES256K"}',
+  JWT_PUBLIC_KEY_HEX: "02public",
+  OAUTH_DPOP_SECRET: "dpop-private",
+  PLC_ROTATION_KEY_HEX: "rotation-private",
+  PLC_ROTATION_KEY_DID: "did:key:rotation",
+  PLC_RECOVERY_KEY_DID: (await Secp256k1Keypair.create()).did(),
+  BETTER_AUTH_SECRET: "auth-private",
+  ADMIN_PASSWORD: "admin-private",
+};
+const serviceKeys = Object.keys(serviceVariables);
+const withoutJwk = { ...serviceVariables };
+delete withoutJwk.JWT_SIGNING_KEY_JWK;
+
+/**
+ * Let one test swap the service variables as often as it needs; the original
+ * environment returns once, when the test ends.
+ */
+function serviceEnvironment(t) {
+  const names = ["SERVICE_CONFIG_PATH", "INVITE_CODE_REQUIRED", ...serviceKeys];
+  const previous = Object.fromEntries(
+    names.map((name) => [name, process.env[name]]),
+  );
+  t.after(() => {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  return (env) => {
+    for (const name of names) {
+      if (env[name] === undefined) delete process.env[name];
+      else process.env[name] = env[name];
+    }
+  };
+}
+
 test("startup rejects obsolete static hosts and invalid administrator passwords", async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "entryway-config-"));
   const path = join(directory, "config.json");
-  const previous = process.env.SERVICE_CONFIG_PATH;
-  process.env.SERVICE_CONFIG_PATH = path;
-  t.after(() => {
-    if (previous === undefined) delete process.env.SERVICE_CONFIG_PATH;
-    else process.env.SERVICE_CONFIG_PATH = previous;
-    rmSync(directory, { recursive: true, force: true });
-  });
+  const setEnvironment = serviceEnvironment(t);
+  setEnvironment({ SERVICE_CONFIG_PATH: path });
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
   for (const pds of [[], null, [{ id: "obsolete" }]]) {
     writeFileSync(path, JSON.stringify({ pds, adminPassword: "valid" }));
     await assert.rejects(loadConfig(), {
@@ -191,4 +232,197 @@ test("startup rejects obsolete static hosts and invalid administrator passwords"
       code: "InvalidAdministratorConfiguration",
     });
   }
+});
+
+test("service configuration comes from variables alone", async (t) => {
+  const setEnvironment = serviceEnvironment(t);
+  setEnvironment(serviceVariables);
+  const config = await loadConfig();
+  assert.equal(config.issuer, "https://entryway.example.org");
+  assert.equal(config.serviceDid, "did:web:entryway.example.org");
+  assert.equal(config.clientUrl, "https://app.example.org");
+  assert.deepEqual(config.handleDomains, [".users.example.org"]);
+  assert.equal(config.plcUrl, "https://plc.directory");
+  assert.equal(config.jwtJwk.alg, "ES256K");
+  assert.equal(config.jwtPublicHex, "02public");
+  assert.equal(config.plcRotationKeyHex, "rotation-private");
+  assert.equal(config.plcRotationKeyDid, "did:key:rotation");
+  assert.equal(config.plcRecoveryKeyDid, serviceVariables.PLC_RECOVERY_KEY_DID);
+  assert.equal(config.dpopSecret, "dpop-private");
+  assert.equal(config.betterAuthSecret, "auth-private");
+  assert.equal(config.adminPassword, "admin-private");
+  assert.equal(config.inviteCodeRequired, undefined);
+  assert.equal(
+    loadServiceConfiguration(
+      { ...serviceVariables, INVITE_CODE_REQUIRED: "false" },
+      { inviteCodeRequired: true },
+    ).inviteCodeRequired,
+    false,
+  );
+  assert.deepEqual(
+    loadServiceConfiguration(
+      {
+        ...serviceVariables,
+        SERVICE_HANDLE_DOMAINS: " , .a.example, ,.b.example,",
+      },
+      {},
+    ).handleDomains,
+    [".a.example", ".b.example"],
+  );
+});
+
+test("a set variable replaces its file key and an unset one keeps it", () => {
+  const file = {
+    issuer: "https://file.example.org",
+    serviceDid: "did:web:entryway.example.org",
+    clientUrl: "https://app.example.org",
+    handleDomains: [".file.example.org"],
+    plcUrl: "https://plc.directory",
+    jwtJwk: { kty: "file" },
+    jwtPublicHex: "02public",
+    plcRotationKeyHex: "rotation-private",
+    plcRotationKeyDid: "did:key:rotation",
+    plcRecoveryKeyDid: "did:key:recovery",
+    dpopSecret: "dpop-private",
+    betterAuthSecret: "auth-private",
+    adminPassword: "admin-private",
+    inviteCodeRequired: true,
+    publicHandles: ["file.example.org"],
+  };
+  const merged = loadServiceConfiguration({}, file);
+  assert.deepEqual(merged, file);
+  assert.notEqual(merged, file);
+  assert.deepEqual(
+    loadServiceConfiguration(
+      { OAUTH_ISSUER_URL: "https://variable.example.org" },
+      file,
+    ),
+    { ...file, issuer: "https://variable.example.org" },
+  );
+  assert.deepEqual(loadServiceConfiguration({}, file), file);
+});
+
+test("invalid service variables fail with a stable code that names the variable and never the value", () => {
+  const failures = [
+    [
+      { ...serviceVariables, JWT_SIGNING_KEY_JWK: "{not-json-private" },
+      "JWT_SIGNING_KEY_JWK must be a JSON object",
+    ],
+    [
+      { ...serviceVariables, JWT_SIGNING_KEY_JWK: '["array-private"]' },
+      "JWT_SIGNING_KEY_JWK must be a JSON object",
+    ],
+    [
+      { ...serviceVariables, JWT_SIGNING_KEY_JWK: "null" },
+      "JWT_SIGNING_KEY_JWK must be a JSON object",
+    ],
+    [
+      { ...serviceVariables, INVITE_CODE_REQUIRED: "yes-private" },
+      "INVITE_CODE_REQUIRED must be exactly true or false",
+    ],
+    [
+      { ...serviceVariables, INVITE_CODE_REQUIRED: "TRUE" },
+      "INVITE_CODE_REQUIRED must be exactly true or false",
+    ],
+    [
+      { ...serviceVariables, INVITE_CODE_REQUIRED: "" },
+      "INVITE_CODE_REQUIRED must be exactly true or false",
+    ],
+  ];
+  for (const [env, message] of failures) {
+    assert.throws(
+      () => loadServiceConfiguration(env, {}),
+      (error) =>
+        error.code === "InvalidServiceConfiguration" &&
+        error.message === message,
+      message,
+    );
+  }
+  const withoutRecovery = { ...serviceVariables };
+  delete withoutRecovery.PLC_RECOVERY_KEY_DID;
+  const withoutPublicKeyAndIssuer = {
+    ...serviceVariables,
+    OAUTH_ISSUER_URL: "",
+  };
+  delete withoutPublicKeyAndIssuer.JWT_PUBLIC_KEY_HEX;
+  for (const [env, names] of [
+    [withoutRecovery, "PLC_RECOVERY_KEY_DID"],
+    [withoutPublicKeyAndIssuer, "OAUTH_ISSUER_URL, JWT_PUBLIC_KEY_HEX"],
+    [withoutJwk, "JWT_SIGNING_KEY_JWK"],
+    [
+      { ...serviceVariables, SERVICE_HANDLE_DOMAINS: " , ," },
+      "SERVICE_HANDLE_DOMAINS",
+    ],
+  ]) {
+    assert.throws(
+      () => loadServiceConfiguration(env, {}),
+      (error) =>
+        error.code === "InvalidServiceConfiguration" &&
+        error.message === `Missing or empty required variables: ${names}`,
+      names,
+    );
+  }
+  assert.doesNotThrow(() => loadServiceConfiguration(serviceVariables, {}));
+});
+
+test("startup without a configuration file requires every service variable", async (t) => {
+  const setEnvironment = serviceEnvironment(t);
+  setEnvironment({
+    ...serviceVariables,
+    JWT_SIGNING_KEY_JWK: "{secret-value",
+  });
+  await assert.rejects(loadConfig(), (error) => {
+    assert.equal(error.code, "InvalidServiceConfiguration");
+    assert.ok(!error.message.includes("secret-value"));
+    return true;
+  });
+  setEnvironment(withoutJwk);
+  await assert.rejects(loadConfig(), {
+    code: "InvalidServiceConfiguration",
+    message: "Missing or empty required variables: JWT_SIGNING_KEY_JWK",
+  });
+  setEnvironment({ ADMIN_PASSWORD: "admin-private" });
+  await assert.rejects(loadConfig(), { code: "InvalidServiceConfiguration" });
+});
+test("a configuration file that is not a JSON object fails without quoting it", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "entryway-config-"));
+  const path = join(directory, "config.json");
+  const setEnvironment = serviceEnvironment(t);
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  for (const content of [
+    '{"adminPassword": "file-private-token",',
+    "null",
+    '"file-private-token"',
+  ]) {
+    writeFileSync(path, content);
+    setEnvironment({ SERVICE_CONFIG_PATH: path, ...serviceVariables });
+    await assert.rejects(loadConfig(), (error) => {
+      assert.equal(error.code, "InvalidServiceConfiguration");
+      assert.equal(
+        error.message,
+        "The file named by SERVICE_CONFIG_PATH must be a JSON object",
+      );
+      assert.ok(!error.message.includes("file-private-token"));
+      assert.ok(!error.message.includes(path));
+      return true;
+    });
+  }
+});
+
+test("a missing configuration file fails without quoting its path", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "entryway-config-"));
+  const path = join(directory, "absent.json");
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const setEnvironment = serviceEnvironment(t);
+  setEnvironment({ SERVICE_CONFIG_PATH: path, ...serviceVariables });
+  await assert.rejects(loadConfig(), (error) => {
+    assert.equal(error.code, "InvalidServiceConfiguration");
+    assert.equal(
+      error.message,
+      "The file named by SERVICE_CONFIG_PATH cannot be read",
+    );
+    assert.ok(!error.message.includes(path));
+    assert.ok(!error.message.includes("ENOENT"));
+    return true;
+  });
 });

@@ -1,0 +1,38 @@
+# CORS ingress for a deployment whose platform terminates TLS at its edge.
+# This plain-HTTP site adds the documented browser-access proxy
+# (docs/deployment-profiles.md, "Browser access to XRPC") and forwards the
+# client address to Entryway.
+{
+	admin off
+	servers {
+		# Proxies outside private ranges are added with TRUSTED_PROXIES.
+		trusted_proxies static {$TRUSTED_PROXIES:private_ranges}
+		trusted_proxies_strict
+	}
+}
+
+(atproto_cors) {
+	@preflight {
+		method OPTIONS
+		path /xrpc/* /.well-known/atproto-did
+	}
+	handle @preflight {
+		header Access-Control-Allow-Origin "*"
+		header Access-Control-Allow-Methods "GET, HEAD, PUT, PATCH, POST, DELETE"
+		header Access-Control-Allow-Headers "{http.request.header.Access-Control-Request-Headers}"
+		header Access-Control-Max-Age "86400"
+		header Vary "Access-Control-Request-Headers"
+		respond 204
+	}
+	header /xrpc/* >Access-Control-Allow-Origin "*"
+	header /xrpc/* >Access-Control-Expose-Headers "DPoP-Nonce, WWW-Authenticate, Retry-After"
+	header /.well-known/atproto-did >Access-Control-Allow-Origin "*"
+}
+
+:{$PORT:8080} {
+	import atproto_cors
+	reverse_proxy {$ENTRYWAY_UPSTREAM} {
+		# Entryway trusts one proxy hop and reads one client address.
+		header_up X-Forwarded-For {client_ip}
+	}
+}

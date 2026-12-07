@@ -18,6 +18,7 @@ links repeatable checks and the maintained project acceptance inventory.
 | [Testing](testing.md)                                     | Local Atmosphere in a Box commands, repeatable flows and evidence limits                                              |
 | [Database configuration](database.md)                     | Drizzle adapters, deployment selection, transactions and single-node profile checks                                   |
 | [Deployment lifecycle](deployment-profiles.md)            | Bounded readiness/draining, three-profile harness and limits                                                          |
+| [Deployment](deployment.md)                                 | Container image, variables, PostgreSQL, Railway, first run and schema reset                                  |
 | [Source mapping](source-map.json)                         | Original spike modules, imported locations and current ownership                                                      |
 
 See [release preparation](../RELEASING.md) for named Changesets and the managed

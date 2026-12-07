@@ -39,6 +39,8 @@ Supply keys through your secret manager. Retain every referenced encryption and
 request-replay key on every node, including after changing the active key;
 startup refuses to serve if a stored reference is unavailable. To change the active
 key and retire an old one, follow [Rotating the registry keyring](#rotating-the-registry-keyring).
+In the container image, `PDS_REGISTRY_KEYRING` takes the file contents instead;
+see [Deploying Entryway](deployment.md).
 
 Use the global Entryway administrator password in a protected file with mode
 `0600`. Prepare a second protected file containing the stage request as JSON:
@@ -96,7 +98,9 @@ The first check initializes generation 1. A changed verifier policy, or a restag
 host that is not yet associated, requires an explicit transition. A successor of an
 associated host is checked under the serving revision's policy without a transition.
 Each transition invalidates pending and
-previous checks, including when returning to an older fingerprint.
+previous checks, including when returning to an older fingerprint. In the
+container image, `PDS_REGISTRY_TARGETS` and `PDS_REGISTRY_CA` take the file
+contents instead; see [Deploying Entryway](deployment.md).
 
 Export the public Entryway trust settings for the PDS operator, then check the
 exact staged revision after the operator applies them and restarts the PDS:

@@ -97,6 +97,9 @@ Contributors run dependency installation, formatting, lint, syntax, type checks,
 builds, unit tests, schema and architecture checks natively with Node.js 24.
 Live integration and E2E tests needing PDS, Entryway or other services run through
 Atmosphere in a Box; do not start live application servers on the host.
+The image smoke check (`tests/support/container-smoke.sh`, CI job `image`) is the one
+live check outside Atmosphere in a Box: it runs the shipped image alone in containers
+with plain Docker, with no PDS and nothing on the host.
 Follow `docs/testing.md`. Use a pinned disposable Atmosphere in a Box checkout
 and repository-owned stack templates. Keep installation and runtime phases explicit.
 Obtain connection information through `sandbox access --json`; reports must exclude

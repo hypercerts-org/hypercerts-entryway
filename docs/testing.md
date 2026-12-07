@@ -779,7 +779,9 @@ receipts.
 
 Use the owned-project cleanup procedure below, including after failures.
 
-Runtime configuration uses `SERVICE_CONFIG_PATH` (default `./.runtime/config.json`).
+Runtime configuration comes from environment variables. `SERVICE_CONFIG_PATH` is
+optional and has no default; it names a JSON file whose keys an unset variable
+keeps.
 `DATABASE_BACKEND` selects SQLite or PostgreSQL and `DEPLOYMENT_MODE` selects the
 single-node or multi-node profile. SQLite uses `account-authority.sqlite` under
 `STATE_DIRECTORY` (default `/data`); PostgreSQL requires `DATABASE_URL`. See
@@ -1276,6 +1278,10 @@ Keep design rationale in the existing domain guides and operator-facing release
 notes in [Changesets](../RELEASING.md), not routine test or scanner output.
 
 ## Development: automated CI checks
+
+The image smoke check (`tests/support/container-smoke.sh`, CI job `image`) runs the
+shipped image alone in containers with plain Docker, with no PDS and nothing on the
+host. It is the one live check outside Atmosphere in a Box.
 
 Contributors maintain the actual job commands in `.github/workflows/ci.yml`.
 Formatting, lint, syntax, types, architecture, schema, build, unit and lifecycle

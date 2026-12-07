@@ -27,3 +27,7 @@
 docs/linear-issues.md
 docs/linear-mapping.md
 matrices/
+# Local agent material is not needed by container builds.
+.worktrees/
+plans/
+.claude/
