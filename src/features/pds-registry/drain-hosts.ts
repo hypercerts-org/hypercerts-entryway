@@ -32,7 +32,9 @@ export interface HostDrainerDeps {
   /** Whether a move may be placed on this host now. */
   destinationEligible(hostId: string): Promise<boolean>;
   newTransferId?(): string;
-  /** Moves started per pass and run. One at a time by default. */
+  /** Moves started per pass and run. One at a time by default. The store
+   * also keeps a run to one progressing move across the deployment: it
+   * refuses a second admission, and the worker drops that refusal. */
   limit?: number;
   /** Open items read per pass and run. */
   window?: number;
@@ -71,6 +73,12 @@ function collect(failures: unknown[], error: unknown): void {
  * outcome. An item keeps its transfer id while its move is `null` or
  * unfinished, and takes a new one only after the move was refused, so one id
  * always names one move.
+ *
+ * A run has one progressing move at a time across the deployment. The store
+ * refuses the admission of a second item while one is under a move that has
+ * not failed, and the pass goes on without counting it. An item whose move
+ * failed and waits for reconciliation or an operator does not hold the
+ * others back.
  *
  * A call that leaves no move may belong to an account that is no longer a
  * live account on the host, because it was deleted or placed elsewhere. The
@@ -133,8 +141,7 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     try {
       const status = await deps.transferStatus(transferId);
       if (status === null) return "start";
-      const settled = await settle(run, item, transferId, status, null);
-      return settled;
+      return await settle(run, item, transferId, status, null);
     } catch (error) {
       collect(failures, error);
       return "open";

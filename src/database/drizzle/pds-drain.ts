@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, ne } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne } from "drizzle-orm";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import type { PdsLifecycleStore } from "../pds-lifecycle.port.js";
 import type {
@@ -279,6 +279,21 @@ export function createPdsDrainStore(
         });
         if (holder && (holder.drain_id !== drainId || holder.did !== did))
           throw new Error("PdsDrainConflict");
+        // One move at a time per run, across the deployment: the authority
+        // lock serializes this read with every other admission. A new item is
+        // admitted only while no other item of the run is under a move that
+        // is progressing. An item that carries an error code waits for
+        // reconciliation or an operator and does not hold the run.
+        const [progressing] = await db.read("pds_host_drain_items", {
+          where: and(
+            eq(items.drain_id, drainId),
+            eq(items.state, "admitted"),
+            isNull(items.last_error_code),
+            ne(items.did, did),
+          ),
+          limit: 1,
+        });
+        if (progressing) throw new Error("PdsDrainConflict");
         const changed = await db.update(
           "pds_host_drain_items",
           {

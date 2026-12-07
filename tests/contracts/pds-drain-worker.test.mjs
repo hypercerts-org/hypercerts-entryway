@@ -36,7 +36,7 @@ const tally = (pending, admitted, complete) => ({
   cancelled: 0,
   abandoned: 0,
 });
-const byDid = (a, b) => (a.did < b.did ? -1 : a.did > b.did ? 1 : 0);
+const byDid = (a, b) => a.did.localeCompare(b.did);
 
 /** A seeded registry with enabled hosts `source`, `target` and `other`, and a
  * drain store on each connection. PostgreSQL gets a second connection for
@@ -144,7 +144,7 @@ async function fixture(t) {
  * sets what a call leaves behind: the phase of its move, and an error to
  * throw. A call writes its move to its journal once it is admitted; until
  * then no move exists under the id. `hold` keeps one account's calls at that
- * `arrived` reports the next call. */
+ * point until released, and `arrived` reports the next call. */
 function moves() {
   const phases = new Map();
   const calls = [];
@@ -549,8 +549,20 @@ test("hosts without an active run are left alone: nothing is moved, no item chan
     eq(f.db.tables.pds_host_drains.id, cancelled.id),
   );
   const m = moves();
+  const asked = [];
   const { drainHosts, gate } = worker(f, m, {
     hosts: ["target", "source", "other"],
+    drains: {
+      ...f.drains,
+      async topUp(...args) {
+        asked.push("topUp");
+        return f.drains.topUp(...args);
+      },
+      async listOpen(...args) {
+        asked.push("listOpen");
+        return f.drains.listOpen(...args);
+      },
+    },
   });
   const before = await f.rows();
   assert.deepEqual(
@@ -560,6 +572,7 @@ test("hosts without an active run are left alone: nothing is moved, no item chan
   await drainHosts();
   assert.deepEqual(m.calls, []);
   assert.deepEqual(gate.asked, []);
+  assert.deepEqual(asked, []);
   assert.deepEqual(await f.rows(), before);
 });
 
@@ -572,9 +585,15 @@ test(
     accounts.push(await f.place("source", "dave"));
     await f.drains.start("source", start());
     const m = moves();
+    // The moves of the run that are in flight at once, and the most seen.
+    const flying = new Set();
+    let mostInFlight = 0;
     // A move stays in flight long enough for the other worker to read its item.
-    m.behave(async () => {
+    m.behave(async (input) => {
+      flying.add(input.transferId);
+      mostInFlight = Math.max(mostInFlight, flying.size);
       await new Promise((resolve) => setTimeout(resolve, 20));
+      flying.delete(input.transferId);
       return { phase: "complete" };
     });
     const workers = [worker(f, m), worker(f, m, { drains: f.peerDrains })];
@@ -588,6 +607,7 @@ test(
     const { items } = await f.rows();
     assert.equal(items.length, 4);
     assert.ok(items.every((item) => item.state === "complete"));
+    assert.equal(mostInFlight, 1, "one move of the run is in flight at a time");
     for (const did of accounts) {
       const ids = new Set(
         m.calls
@@ -633,19 +653,24 @@ test(
     const id = (await f.item(alice)).transfer_id;
     assert.deepEqual(await f.stored(alice), ["admitted", id, null]);
     assert.equal(await m.transferStatus(id), null);
-    // The other accounts come first for the second worker.
-    await second.drainHosts();
-    await second.drainHosts();
-    assert.deepEqual(moved(m), [alice, bob, carol]);
-    // No move exists under the saved id, so the second worker starts that same
-    // move. It does not take a new id.
+    // The other accounts come first for the second worker, and are not
+    // admitted while alice's move is in flight. No move exists under the
+    // saved id, so the second worker starts that same move. It does not take
+    // a new id.
     const again = m.arrived();
     const secondPass = second.drainHosts();
     unobserved(secondPass);
     assert.deepEqual(await again, m.calls[0]);
+    assert.deepEqual(await f.stored(bob), ["pending", null, null]);
+    assert.deepEqual(await f.stored(carol), ["pending", null, null]);
     admit();
     await Promise.all([firstPass, secondPass]);
     assert.deepEqual(await f.stored(alice), ["complete", id, null]);
+    assert.equal(m.phases.size, 1, "one move for alice");
+    // The run goes on with the others once that move has ended.
+    await first.drainHosts();
+    await first.drainHosts();
+    assert.deepEqual(moved(m), [alice, alice, bob, carol]);
     assert.equal(m.phases.size, 3, "one move per account");
     const done = await f.report();
     assert.equal(done.state, "complete");

@@ -461,6 +461,30 @@ test("item and run transitions refuse a wrong prior state and change nothing", a
     [[bob, carol].sort()[0]],
   );
 
+  // A second item is not admitted while the first is under a progressing
+  // move.
+  await assert.rejects(
+    drains.recordAdmitted(run.id, bob, "transfer-b"),
+    /PdsDrainConflict/,
+  );
+  // The first item's move ends; the second is admitted after it.
+  await drains.recordOutcome(run.id, alice, "transfer-a", {
+    state: "complete",
+    errorCode: null,
+  });
+  const settled = await items();
+  await assert.rejects(
+    drains.recordOutcome(run.id, alice, "transfer-a", {
+      state: "pending",
+      errorCode: null,
+    }),
+    /PdsDrainConflict/,
+  );
+  await assert.rejects(
+    drains.recordAdmitted(run.id, alice, "transfer-again"),
+    /PdsDrainConflict/,
+  );
+  assert.deepEqual(await items(), settled);
   await drains.recordAdmitted(run.id, bob, "transfer-b");
   await drains.recordOutcome(run.id, bob, "transfer-b", {
     state: "pending",
@@ -482,24 +506,6 @@ test("item and run transitions refuse a wrong prior state and change nothing", a
     }),
     /InvalidPdsDrainRequest/,
   );
-
-  await drains.recordOutcome(run.id, alice, "transfer-a", {
-    state: "complete",
-    errorCode: null,
-  });
-  const settled = await items();
-  await assert.rejects(
-    drains.recordOutcome(run.id, alice, "transfer-a", {
-      state: "pending",
-      errorCode: null,
-    }),
-    /PdsDrainConflict/,
-  );
-  await assert.rejects(
-    drains.recordAdmitted(run.id, alice, "transfer-again"),
-    /PdsDrainConflict/,
-  );
-  assert.deepEqual(await items(), settled);
 
   await assert.rejects(drains.complete(run.id, 1), /PdsDrainConflict/);
   assert.equal((await drains.read("source")).state, "active");
@@ -574,6 +580,58 @@ test("an outcome from a superseded transfer changes nothing", async (t) => {
     /PdsDrainConflict/,
   );
   assert.equal((await drains.complete(run.id, 1)).state, "complete");
+});
+
+test("a run admits one progressing move at a time: a second item is refused until the first carries an error code or has ended", async (t) => {
+  const { drains, place, db } = await fixture(t);
+  const [alice, bob, carol] = [
+    await place("source", "alice"),
+    await place("source", "bob"),
+    await place("source", "carol"),
+  ];
+  const run = await drains.start("source", start());
+  const stored = async (did) => {
+    const { state, transfer_id, last_error_code } = (
+      await db.read("pds_host_drain_items")
+    ).find((item) => item.did === did);
+    return [state, transfer_id, last_error_code];
+  };
+
+  await drains.recordAdmitted(run.id, alice, "transfer-a");
+  // Alice's move is in flight and has not failed.
+  await assert.rejects(
+    drains.recordAdmitted(run.id, bob, "transfer-b"),
+    /PdsDrainConflict/,
+  );
+  assert.deepEqual(await stored(bob), ["pending", null, null]);
+  // The item itself is admitted again under its own id.
+  await drains.recordAdmitted(run.id, alice, "transfer-a");
+  assert.deepEqual(await stored(alice), ["admitted", "transfer-a", null]);
+
+  // Alice's move failed and waits: it no longer holds the run.
+  await drains.recordOutcome(run.id, alice, "transfer-a", {
+    state: "admitted",
+    errorCode: "OperationRecoveryRequired",
+  });
+  await drains.recordAdmitted(run.id, bob, "transfer-b");
+  // Bob's move is the one progressing now.
+  await assert.rejects(
+    drains.recordAdmitted(run.id, carol, "transfer-c"),
+    /PdsDrainConflict/,
+  );
+  assert.deepEqual(await stored(carol), ["pending", null, null]);
+  // Bob's move ended.
+  await drains.recordOutcome(run.id, bob, "transfer-b", {
+    state: "complete",
+    errorCode: null,
+  });
+  await drains.recordAdmitted(run.id, carol, "transfer-c");
+  assert.deepEqual(await stored(carol), ["admitted", "transfer-c", null]);
+  assert.deepEqual(await stored(alice), [
+    "admitted",
+    "transfer-a",
+    "OperationRecoveryRequired",
+  ]);
 });
 
 test("an item whose DID is far longer than a command key can be admitted and finished", async (t) => {
@@ -674,13 +732,16 @@ test("listOpen lists pending and admitted items, least recently updated first, a
     errorCode: "TransferRejected",
   });
   assert.deepEqual(await listed(), [dora, carol, bob, alice]);
-  await drains.recordAdmitted(run.id, carol, "transfer-c");
-  assert.deepEqual(await listed(), [dora, bob, alice, carol]);
+  // Dora leaves before carol is written: a second item is not admitted while
+  // one is under a progressing move.
   await drains.recordAdmitted(run.id, dora, "transfer-d");
+  assert.deepEqual(await listed(), [carol, bob, alice, dora]);
   await drains.recordOutcome(run.id, dora, "transfer-d", {
     state: "complete",
     errorCode: null,
   });
+  assert.deepEqual(await listed(), [carol, bob, alice]);
+  await drains.recordAdmitted(run.id, carol, "transfer-c");
   assert.deepEqual(await listed(), [bob, alice, carol]);
   assert.deepEqual(
     (await open()).map(({ updatedAt, ...item }) => ({
@@ -821,12 +882,15 @@ test("releaseDeparted closes an item whose account is no longer live on the host
     [alice, "transfer-a"],
     [bob, "transfer-b"],
     [carol, "transfer-c"],
-  ])
+  ]) {
+    // Each is given its code before the next is admitted: an item under a
+    // progressing move holds the run.
     await drains.recordAdmitted(run.id, did, transferId);
-  await drains.recordOutcome(run.id, alice, "transfer-a", {
-    state: "admitted",
-    errorCode: "TransferRejected",
-  });
+    await drains.recordOutcome(run.id, did, transferId, {
+      state: "admitted",
+      errorCode: "TransferRejected",
+    });
+  }
   // A live account, whatever its status: nothing changes.
   const before = await items();
   assert.equal(
