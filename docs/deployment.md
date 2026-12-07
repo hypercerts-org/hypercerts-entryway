@@ -23,9 +23,11 @@ operations in [shared operations](shared-operations.md).
 ## Generate secrets
 
 There is no published image. Build it from a checkout, then generate one
-consistent set of secrets:
+consistent set of secrets. With rootless Docker, add `--context rootless` to
+each `docker` command in this guide.
 
 ```sh
+umask 077
 docker build -t entryway:local .
 docker run --rm entryway:local node scripts/generate-secrets.mjs > entryway.env 2> recovery.txt
 ```
@@ -66,8 +68,9 @@ file; they have built-in defaults.
 A missing or empty required variable, a `JWT_SIGNING_KEY_JWK` that is not a
 JSON object, or another boolean stops startup with `InvalidServiceConfiguration`.
 Incomplete SMTP settings stop it with `InvalidSmtpConfiguration`, and an empty
-`ADMIN_PASSWORD` with `InvalidAdministratorConfiguration`. Each message names
-the variable and never its value.
+`ADMIN_PASSWORD` with `InvalidAdministratorConfiguration`. The
+`InvalidServiceConfiguration` messages name the variable and never its value;
+the other two carry fixed text.
 
 ### Database, mail and tuning
 
@@ -141,9 +144,8 @@ Backup and restore are not covered yet.
 
 ## Run locally
 
-The commands use plain `docker`; with rootless Docker, add `--context rootless`
-to each. Start PostgreSQL, wait until it accepts connections, then start
-Entryway on one network:
+Start PostgreSQL, wait until it accepts connections, then start Entryway on one
+network:
 
 ```sh
 umask 077
@@ -151,7 +153,7 @@ docker network create entryway
 docker run -d --name entryway-postgres --network entryway \
   -e POSTGRES_USER=entryway -e POSTGRES_PASSWORD=entryway -e POSTGRES_DB=entryway \
   postgres:16.15-alpine3.24
-until docker exec entryway-postgres pg_isready --user entryway --dbname entryway; do sleep 1; done
+until docker exec entryway-postgres pg_isready -h 127.0.0.1 --user entryway --dbname entryway; do sleep 1; done
 { cat entryway.env; cat <<'EOF'
 OAUTH_ISSUER_URL=https://entryway.localhost
 SERVICE_DID=did:web:entryway.localhost
@@ -192,17 +194,21 @@ the deployed issuer.
 
 ## Deploy on Railway
 
+Every `railway` command in this guide runs from the root of this checkout.
+
 Create a **new** project, so that private DNS resolves to IPv4 as well as IPv6,
 and select it before any service command. Deploys come automatically from the
 `main` branch of the repository.
 
 ```sh
-cd "$(mktemp -d)"
-railway init --name entryway --json
+railway init --name entryway
 ```
 
-To use a project that exists, run `railway link --project <project>` instead of
-`railway init`.
+To add an existing project instead, link it with its environment:
+
+```sh
+railway link --project <project> --environment <environment>
+```
 
 1. Add a `Postgres` service.
 
@@ -239,6 +245,7 @@ To use a project that exists, run `railway link --project <project>` instead of
    `--skip-deploys` holds the redeploy until the end:
 
    ```sh
+   read -rs RESEND_API_KEY
    for name in JWT_SIGNING_KEY_JWK JWT_PUBLIC_KEY_HEX PLC_ROTATION_KEY_HEX PLC_ROTATION_KEY_DID PLC_RECOVERY_KEY_DID OAUTH_DPOP_SECRET BETTER_AUTH_SECRET ADMIN_PASSWORD PDS_REGISTRY_KEYRING; do
      sed -n "s/^$name=//p" entryway.env | railway variable set "$name" --stdin --service entryway --skip-deploys
    done
@@ -420,8 +427,7 @@ Run through these checks once after the first deploy.
 
 1. Both builds succeed and each deployment reaches SUCCESS only after
    `/_readyz` returns 200. `entryway` has no public domain: if its healthcheck
-   cannot run for that reason, record it and give `entryway` a Railway domain as
-   the fallback.
+   cannot run for that reason, give `entryway` a Railway domain as the fallback.
 2. `railway logs --service entryway --lines 50 --json` shows `entryway.started`.
 3. `curl -i -u admin:wrong https://entryway.example.org/admin/pds-registry/phase`
    returns 401. The logs show a `request.failed` line with `"code":"AuthRequired"`
@@ -446,7 +452,9 @@ Run through these checks once after the first deploy.
      outside Caddy's `private_ranges`. Change `trusted_proxies` in
      `ingress/Caddyfile` to `static 0.0.0.0/0 ::/0`. With `trusted_proxies_strict`
      still on, this only degrades the client address to the edge's address; a
-     forged header still cannot choose it. Repeat both requests.
+     forged header still cannot choose it. With the fallback, every client
+     shares the per-address request budget of the edge address. Repeat both
+     requests.
    - Repoint `ENTRYWAY_UPSTREAM` at `entryway` and delete the whoami service.
 
 ## Limits
