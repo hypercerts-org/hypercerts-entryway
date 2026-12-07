@@ -629,6 +629,12 @@ test(
   async (t) => {
     const cli = await cliFixture(t);
     const file = cli.requestOption;
+    // With both, the command is sent.
+    cli.respond(200, releaseRecord);
+    assert.equal(
+      (await cli.run([...releaseRetention, ...file], releaseRequest)).code,
+      0,
+    );
     for (const args of [
       ["release-retention", "--host", "host"],
       ["release-retention", ...file],
@@ -640,7 +646,7 @@ test(
       assert.equal(result.code, 1, args.join(" "));
       assert.equal(result.stderr.trim(), generic);
     }
-    assert.equal(cli.requests.length, 0);
+    assert.equal(cli.requests.length, 1);
   },
 );
 
@@ -730,6 +736,15 @@ test(
   { skip: skipWithoutOpenssl },
   async (t) => {
     const cli = await cliFixture(t);
+    // The same commands with a well-formed answer succeed.
+    cli.respond(200, releaseRecord);
+    const control = await cli.run(
+      [...releaseRetention, ...cli.requestOption],
+      releaseRequest,
+    );
+    assert.equal(control.code, 0);
+    cli.respond(200, { report: statusReport, references: "mapped" });
+    assert.equal((await cli.run(retirementStatus)).code, 0);
     for (const [args, body] of [
       [releaseRetention, { ...releaseRecord, hostId: "other" }],
       [releaseRetention, { ...releaseRecord, releasedBy: "someone" }],
