@@ -13,6 +13,14 @@ export interface PdsDrainStartRequest {
   expectedLifecycleVersion: number;
   /** Named destination. Optional at the store; the caller decides whether to require it. */
   targetHostId?: string;
+  /**
+   * Identifies this start for replay. On an `enabled` host it is also recorded
+   * as the host's lifecycle command key for the `drain` transition, so drain
+   * starts and lifecycle commands share one key space per host: a drain start
+   * whose key an earlier lifecycle command used, or a lifecycle command that
+   * reuses a drain start's key, is refused as `PdsLifecycleConflict` and
+   * writes nothing.
+   */
   commandKey: string;
 }
 
@@ -43,12 +51,23 @@ export interface PdsDrainReport extends PdsDrain {
 
 /** Internal storage only. Callers must authenticate the operator separately. */
 export interface PdsDrainStore {
+  /**
+   * A replay (same host, same key, same request) returns that run as it is
+   * now: its current state, counts and completion, not the first response.
+   */
   start(hostId: string, request: PdsDrainStartRequest): Promise<PdsDrain>;
   /** Adds a pending item for each account now on the host that has none. Returns how many. */
   topUp(drainId: string): Promise<number>;
   /** The latest run of the host, or null. */
   read(hostId: string): Promise<PdsDrainReport | null>;
   listPending(drainId: string, limit: number): Promise<PdsDrainItem[]>;
+  /**
+   * Moves a `pending` item to `admitted` under `transferId` and clears the
+   * error code left by the transfer that held it before, so `read` does not
+   * list a newly admitted item as blocked on a superseded transfer's error.
+   * Repeating the call for an item already admitted by the same transfer
+   * changes nothing.
+   */
   recordAdmitted(
     drainId: string,
     did: string,
