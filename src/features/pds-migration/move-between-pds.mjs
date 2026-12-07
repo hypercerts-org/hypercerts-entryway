@@ -2123,12 +2123,12 @@ export async function createAccountMigration({
     transferId,
   }) => {
     const prior = await db.get("migration:history", transferId);
+    const savedMove = (saved) =>
+      saved.did === did &&
+      saved.sourcePdsId === sourcePdsId &&
+      saved.targetPdsId === targetPdsId;
     if (prior) {
-      if (
-        prior.did !== did ||
-        prior.sourcePdsId !== sourcePdsId ||
-        prior.targetPdsId !== targetPdsId
-      )
+      if (!savedMove(prior))
         throw error(
           "OperationConflict",
           "The transfer id names a different move",
@@ -2157,12 +2157,18 @@ export async function createAccountMigration({
         409,
       );
     const row = await managedAccount(did);
-    if (row.pdsId !== sourcePdsId || row.status !== "active")
+    if (row.pdsId !== sourcePdsId || row.status !== "active") {
+      // The account may have completed this very move since the history
+      // was read.
+      const saved = await db.get("migration:history", transferId);
+      if (saved?.phase === "complete" && savedMove(saved))
+        return { complete: saved };
       throw error(
         "DrainAccountIneligible",
         "Only an active account on the drained host can be moved",
         409,
       );
+    }
     return { admit: row };
   };
   const drainResult = (operation) => ({
@@ -2338,10 +2344,22 @@ export async function createAccountMigration({
               row: plan.admit,
               target,
               sourceHost,
-              authorize: async () => ({
-                id: transferId,
-                fields: { authorization: { kind: "host-drain", drainId } },
-              }),
+              authorize: async () => {
+                // The id was free when the plan was read; another account's
+                // move may have taken it since.
+                if (await db.get("migration:history", transferId))
+                  return {
+                    failure: error(
+                      "OperationConflict",
+                      "The transfer id was already used",
+                      409,
+                    ),
+                  };
+                return {
+                  id: transferId,
+                  fields: { authorization: { kind: "host-drain", drainId } },
+                };
+              },
             });
           }
           return drainResult(await db.get("migration:history", transferId));

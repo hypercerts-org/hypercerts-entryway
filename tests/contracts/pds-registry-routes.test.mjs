@@ -1025,6 +1025,7 @@ test("`show` gives an administrator the retirement report in the serving app, nu
     active: 1,
     deactivated: 0,
     provisioning: 0,
+    other: 0,
   });
   assert.deepEqual(report.samples.placements, [did]);
   const other = JSON.parse(
@@ -1034,6 +1035,7 @@ test("`show` gives an administrator the retirement report in the serving app, nu
     active: 0,
     deactivated: 0,
     provisioning: 0,
+    other: 0,
   });
 
   // A host callback credential and a wrong password are not the administrator's.

@@ -47,7 +47,7 @@ const noReservations = Object.fromEntries(
 );
 /** The report of a host that has nothing to retire against. */
 const nothing = {
-  placements: { active: 0, deactivated: 0, provisioning: 0 },
+  placements: { active: 0, deactivated: 0, provisioning: 0, other: 0 },
   deletedAccounts: 0,
   operations: {
     claimedArrivals: 0,
@@ -264,6 +264,7 @@ test("accounts on a host are counted by status and the live ones listed by DID; 
     active: 1,
     deactivated: 1,
     provisioning: 1,
+    other: 0,
   });
   assert.equal(mine.deletedAccounts, 1);
   // A deleted row is a count to release, not an account to move.
@@ -277,9 +278,46 @@ test("accounts on a host are counted by status and the live ones listed by DID; 
     active: 1,
     deactivated: 0,
     provisioning: 0,
+    other: 0,
   });
   assert.equal(theirs.deletedAccounts, 0);
   assert.deepEqual(theirs.samples.placements, [didFor("erin")]);
+});
+
+test("an account row of a status the report does not name is counted as other and its DID shown; a value that is not a DID is counted and not shown; the other host counts only its own", async (t) => {
+  const { db, place, report } = await fixture(t);
+  // Written past the storage, whose own check refuses the status.
+  let sequence = 1_000_000;
+  const stray = async (hostId, name, did, status) =>
+    db.insert("accounts", {
+      did,
+      email: `${name}@example.test`,
+      handle: `${name}.example.test`,
+      pds_id: hostId,
+      status,
+      data: "{}",
+      sequence: ++sequence,
+    });
+  await place("source", "alice");
+  await stray("source", "stray", didFor("stray"), "lost");
+  await stray("source", "broken", "handle.broken.example.test", "mystery");
+  await stray("target", "theirs", didFor("theirs"), "lost");
+  const mine = await report("source");
+  assert.deepEqual(mine.placements, {
+    active: 1,
+    deactivated: 0,
+    provisioning: 0,
+    other: 2,
+  });
+  assert.deepEqual(mine.samples.placements, [didFor("alice"), didFor("stray")]);
+  const theirs = await report("target");
+  assert.deepEqual(theirs.placements, {
+    active: 0,
+    deactivated: 0,
+    provisioning: 0,
+    other: 1,
+  });
+  assert.deepEqual(theirs.samples.placements, [didFor("theirs")]);
 });
 
 test("open work on a host is its unfinished mode work, however that counts it, and no other host's", async (t) => {
@@ -502,7 +540,7 @@ test("the report writes nothing: every table holds the same rows before and afte
   assert.deepEqual(await f.report("target"), nothing);
   assert.deepEqual(mine, {
     ...nothing,
-    placements: { active: 1, deactivated: 0, provisioning: 0 },
+    placements: { active: 1, deactivated: 0, provisioning: 0, other: 0 },
     deletedAccounts: 1,
     operations: {
       ...nothing.operations,
