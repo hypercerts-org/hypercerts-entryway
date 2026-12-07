@@ -423,6 +423,8 @@ test(
       { ...drainRun, state: "paused" },
       { ...drainRun, targetHostId: 7 },
       { ...drainRun, version: "1" },
+      { ...drainRun, finishing: undefined },
+      { ...drainRun, finishing: "0" },
       { ...drainRun, counts: { pending: 1 } },
       { ...drainRun, counts: "2" },
     ])
