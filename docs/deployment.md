@@ -245,7 +245,7 @@ railway link --project <project> --environment <environment>
    `--skip-deploys` holds the redeploy until the end:
 
    ```sh
-   read -rs RESEND_API_KEY
+   read -rsp 'Resend API key: ' RESEND_API_KEY; echo
    for name in JWT_SIGNING_KEY_JWK JWT_PUBLIC_KEY_HEX PLC_ROTATION_KEY_HEX PLC_ROTATION_KEY_DID PLC_RECOVERY_KEY_DID OAUTH_DPOP_SECRET BETTER_AUTH_SECRET ADMIN_PASSWORD PDS_REGISTRY_KEYRING; do
      sed -n "s/^$name=//p" entryway.env | railway variable set "$name" --stdin --service entryway --skip-deploys
    done
@@ -280,6 +280,12 @@ railway link --project <project> --environment <environment>
    railway variable set ENTRYWAY_UPSTREAM='${{entryway.RAILWAY_PRIVATE_DOMAIN}}:3000' --service ingress --skip-deploys
    railway redeploy --service ingress --yes
    ```
+
+   | Variable | Required | Example | Note |
+   | --- | --- | --- | --- |
+   | `PORT` | yes | `8080` | |
+   | `ENTRYWAY_UPSTREAM` | yes | `${{entryway.RAILWAY_PRIVATE_DOMAIN}}:3000` | `host:port` of `entryway`. |
+   | `TRUSTED_PROXIES` | no | `203.0.113.10/32` | Trusted proxy ranges, space-separated. Default: the private ranges. |
 
    Add the issuer domain and the wildcard handle domain, and add the DNS records
    the command returns exactly: a CNAME, an `_acme-challenge` CNAME and a TXT
@@ -449,11 +455,18 @@ Run through these checks once after the first deploy.
 
      The reported client address must not be `198.51.100.7`.
    - If the probe reports the edge's own address as the client, the platform's
-     proxy is outside Caddy's `private_ranges`. Until that proxy's range is
-     trusted, every client shares the per-address request budgets of the edge
-     address. Add the edge's observed source range to `trusted_proxies` in
-     `ingress/Caddyfile` (keep `trusted_proxies_strict`), redeploy the ingress,
-     and repeat both requests.
+     proxy is outside the private ranges. Until it is trusted, every client
+     shares the per-address request budgets of the edge address. Set
+     `TRUSTED_PROXIES` on `ingress` to that address as a `/32` (or `/128`), or
+     to the platform's documented proxy range, then redeploy:
+
+     ```sh
+     railway variable set TRUSTED_PROXIES=<range> --service ingress
+     railway redeploy --service ingress --yes
+     ```
+
+     Repeat both requests. If `198.51.100.7` now appears as the client, the
+     proxy does not append the client address: unset `TRUSTED_PROXIES` again.
    - Repoint `ENTRYWAY_UPSTREAM` at `entryway` and delete the whoami service.
 
 ## Limits

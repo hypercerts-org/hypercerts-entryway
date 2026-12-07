@@ -5,7 +5,8 @@
 {
 	admin off
 	servers {
-		trusted_proxies static private_ranges
+		# Proxies outside private ranges are added with TRUSTED_PROXIES.
+		trusted_proxies static {$TRUSTED_PROXIES:private_ranges}
 		trusted_proxies_strict
 	}
 }

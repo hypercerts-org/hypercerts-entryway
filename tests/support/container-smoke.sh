@@ -14,12 +14,14 @@ postgres="$owned-postgres"
 entryway="$owned-entryway"
 whoami="$owned-whoami"
 ingress="$owned-ingress"
+ingress_range="$owned-ingress-range"
+ingress_host="$ingress"
 # Pinned helper images; the ingress proxy is tested against each in turn.
 whoami_image="traefik/whoami:v1.10.2"
 curl_image="curlimages/curl:8.14.1"
 work=$(umask 077 && mktemp -d)
 cleanup() {
-  for container in "$entryway" "$postgres" "$whoami" "$ingress"; do
+  for container in "$entryway" "$postgres" "$whoami" "$ingress" "$ingress_range"; do
     docker rm --force "$container" >/dev/null 2>&1 || :
   done
   docker network rm "$network" >/dev/null 2>&1 || :
@@ -167,7 +169,7 @@ through_ingress() {
   local arguments=("$@") path
   path="${arguments[-1]}"
   unset 'arguments[-1]'
-  docker run --rm --network "$network" "$curl_image" --silent --show-error --dump-header - "${arguments[@]}" "http://$ingress:8080$path" | tr -d '\r'
+  docker run --rm --network "$network" "$curl_image" --silent --show-error --dump-header - "${arguments[@]}" "http://$ingress_host:8080$path" | tr -d '\r'
 }
 ingress_deadline=$((SECONDS + 60))
 until through_ingress / >/dev/null 2>&1; do
@@ -193,6 +195,19 @@ grep -qi '^access-control-allow-origin: ' <<< "$proxied" || { echo "entryway-smo
 account=$(through_ingress /account)
 grep -q '^HTTP/[^ ]* 200' <<< "$account" || { echo "entryway-smoke: /account was not proxied" >&2; exit 1; }
 ! grep -qi '^access-control-allow-origin: ' <<< "$account" || { echo "entryway-smoke: /account must not get CORS" >&2; exit 1; }
+
+step "13b TRUSTED_PROXIES selects the trusted proxies"
+docker run --detach --name "$ingress_range" --network "$network" \
+  --env PORT=8080 --env ENTRYWAY_UPSTREAM="$whoami:80" --env TRUSTED_PROXIES=203.0.113.0/24 "$ingress_image" >/dev/null
+ingress_host="$ingress_range"
+until response=$(through_ingress / 2>/dev/null) && grep -q '^HTTP/[^ ]* 200' <<< "$response"; do
+  ((SECONDS < ingress_deadline)) || { echo "entryway-smoke: the ingress did not answer in time" >&2; exit 1; }
+  sleep 1
+done
+untrusted=$(through_ingress --header 'X-Forwarded-For: 198.51.100.7, 203.0.113.9' /xrpc/x)
+forwarded=$(grep -i '^X-Forwarded-For:' <<< "$untrusted" || :)
+[[ "$forwarded" == 'X-Forwarded-For: '* && "$forwarded" != *198.51.100.7* && "$forwarded" != *203.0.113.9* && "$forwarded" != *,* ]] || { echo "entryway-smoke: an untrusted client chose the forwarded address: ${forwarded%$'\n'}" >&2; exit 1; }
+ingress_host="$ingress"
 
 step "14 the ingress proxies Entryway's readiness"
 docker rm --force "$ingress" >/dev/null
