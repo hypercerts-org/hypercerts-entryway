@@ -796,6 +796,38 @@ test("an item whose move failed is not restarted while another move of the run p
   assert.deepEqual(await f.stored(alice), ["complete", id, null]);
 });
 
+test("a pass in which the only admitted item is found refused still starts the next item in the same pass", async (t) => {
+  const f = await fixture(t);
+  const alice = await f.place("source", "alice");
+  const bob = await f.place("source", "bob");
+  const run = await f.drains.start("source", start());
+  const m = moves();
+  // Alice's item is listed admitted with no error code, under an id whose
+  // move exists.
+  const id = "transfer-a";
+  await f.drains.recordAdmitted(run.id, alice, id);
+  m.phases.set(id, {
+    did: alice,
+    phase: "refused",
+    lastError: "PdsLifecycleIneligible",
+  });
+  const { drainHosts } = worker(f, m);
+  // The move is found refused: the item goes back to pending with the
+  // move's error, and is not a move in progress.
+  await drainHosts();
+  assert.deepEqual(moved(m), [bob]);
+  assert.deepEqual(await f.stored(alice), [
+    "pending",
+    id,
+    "PdsLifecycleIneligible",
+  ]);
+  assert.deepEqual(await f.stored(bob), [
+    "complete",
+    m.calls[0].transferId,
+    null,
+  ]);
+});
+
 test("a pass in which a move of the run is progressing makes no admission and starts nothing for that run", async (t) => {
   const f = await fixture(t);
   const alice = await f.place("source", "alice");

@@ -70,9 +70,10 @@ export interface PdsDrainStore {
    * error code does not hold its run.
    *
    * A pending item becomes `admitted`. Calling again for an item already
-   * `admitted` under the same id is a no-op while it has no error code (it is
-   * the progressing move itself), and restarts it when it has one: the code
-   * is cleared and the move is called again under the saved id.
+   * `admitted` under the same id is a no-op while it has no error code and
+   * no other move of the run is progressing (it is the progressing move
+   * itself), and restarts it when it has one: the code is cleared and the
+   * move is called again under the saved id.
    */
   recordAdmitted(
     drainId: string,

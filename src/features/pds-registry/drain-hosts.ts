@@ -92,17 +92,19 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
   const window = deps.window ?? 200;
   const newTransferId = deps.newTransferId ?? randomUUID;
 
-  /** Writes what a move's saved state means for its item, under the id that
-   * move was called with or asked about. `thrown` is the code of a call that
-   * has just failed; without it the item is only asked what became of its
-   * move, which then exists. */
+  /** Settles an item's open move and writes what its saved state means for
+   * the item, under the id that move was called with or asked about. `thrown`
+   * is the code of a call that has just failed; without it the item is only
+   * asked what became of its move, which then exists. Returns `progressing`
+   * when the item is left `admitted` under an unfinished move with no error
+   * code. */
   async function settle(
     run: PdsDrain,
     item: PdsDrainOpenItem,
     transferId: string,
     status: DrainMoveStatus | null,
     thrown: string | null,
-  ): Promise<"complete" | "open"> {
+  ): Promise<"complete" | "open" | "progressing"> {
     if (status?.phase === "complete") {
       await drains.recordOutcome(run.id, item.did, transferId, {
         state: "complete",
@@ -125,6 +127,7 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
           state: "admitted",
           errorCode: code,
         });
+      return code === null ? "progressing" : "open";
     }
     return "open";
   }
@@ -135,7 +138,7 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     run: PdsDrain,
     item: PdsDrainOpenItem,
     failures: unknown[],
-  ): Promise<"start" | "complete" | "open"> {
+  ): Promise<"start" | "complete" | "open" | "progressing"> {
     const { transferId } = item;
     if (item.state === "pending" || transferId === null) return "start";
     try {
@@ -150,7 +153,8 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
 
   /** Settles the open items of a run. Returns those that may be started, how
    * many are still open afterwards, and whether a move of the run is
-   * progressing: an admitted item with no error code whose move exists. */
+   * progressing once they are settled: an item left `admitted` under an
+   * unfinished move with no error code. */
   async function settleOpen(
     run: PdsDrain,
     open: PdsDrainOpenItem[],
@@ -168,8 +172,7 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
       if (found === "start") candidates.push(item);
       else {
         if (found === "complete") openLeft--;
-        else if (item.state === "admitted" && item.lastErrorCode === null)
-          progressing = true;
+        else if (found === "progressing") progressing = true;
       }
     }
     return { candidates, openLeft, progressing };
