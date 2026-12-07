@@ -3,26 +3,18 @@ import { publicRotationKey } from "./plc/policy.js";
 import { loadLifecycleConfiguration } from "./http/lifecycle.js";
 
 export async function loadConfig() {
-  const config = JSON.parse(
-    readFileSync(
-      process.env.SERVICE_CONFIG_PATH ?? "./.runtime/config.json",
-      "utf8",
-    ),
-  );
-  if (Object.hasOwn(config, "pds")) {
+  // The file is optional: without SERVICE_CONFIG_PATH every setting comes from
+  // variables.
+  const file =
+    process.env.SERVICE_CONFIG_PATH === undefined
+      ? {}
+      : JSON.parse(readFileSync(process.env.SERVICE_CONFIG_PATH, "utf8"));
+  if (Object.hasOwn(file, "pds")) {
     const error = new Error("StaticPdsConfigurationUnsupported");
     error.code = "StaticPdsConfigurationUnsupported";
     throw error;
   }
-  if (
-    typeof config.adminPassword !== "string" ||
-    !config.adminPassword.trim() ||
-    !config.adminPassword.isWellFormed()
-  ) {
-    const error = new Error("Invalid administrator password configuration");
-    error.code = "InvalidAdministratorConfiguration";
-    throw error;
-  }
+  const config = loadServiceConfiguration(process.env, file);
   if (process.env.BROWSER_CLIENT_METADATA_URL) {
     config.browserClientMetadataUrl = process.env.BROWSER_CLIENT_METADATA_URL;
   }
@@ -36,6 +28,93 @@ export async function loadConfig() {
   config.operationLease = loadOperationLeaseConfiguration(process.env);
   config.pdsHealth = loadPdsHealthConfiguration(process.env);
   return config;
+}
+
+/** Variables that map one-to-one onto service configuration keys. */
+const serviceVariables = {
+  OAUTH_ISSUER_URL: "issuer",
+  SERVICE_DID: "serviceDid",
+  OAUTH_CLIENT_URL: "clientUrl",
+  PLC_DIRECTORY_URL: "plcUrl",
+  JWT_PUBLIC_KEY_HEX: "jwtPublicHex",
+  PLC_ROTATION_KEY_HEX: "plcRotationKeyHex",
+  PLC_ROTATION_KEY_DID: "plcRotationKeyDid",
+  PLC_RECOVERY_KEY_DID: "plcRecoveryKeyDid",
+  OAUTH_DPOP_SECRET: "dpopSecret",
+  BETTER_AUTH_SECRET: "betterAuthSecret",
+  ADMIN_PASSWORD: "adminPassword",
+};
+const requiredVariables = Object.keys(serviceVariables).filter(
+  (name) => name !== "ADMIN_PASSWORD",
+);
+
+/**
+ * Merge service configuration variables over the optional configuration
+ * file. A set variable replaces its key; an unset one keeps the file value.
+ * Errors use stable codes, name the variable and never include its value.
+ */
+export function loadServiceConfiguration(env, file) {
+  const config = { ...file };
+  for (const [name, key] of Object.entries(serviceVariables))
+    if (env[name] !== undefined) config[key] = env[name];
+  if (env.SERVICE_HANDLE_DOMAINS !== undefined)
+    config.handleDomains = env.SERVICE_HANDLE_DOMAINS.split(",")
+      .map((domain) => domain.trim())
+      .filter(Boolean);
+  if (env.JWT_SIGNING_KEY_JWK !== undefined) {
+    let jwk;
+    try {
+      jwk = JSON.parse(env.JWT_SIGNING_KEY_JWK);
+    } catch {
+      throw invalidServiceConfiguration(
+        "JWT_SIGNING_KEY_JWK must be a JSON object",
+      );
+    }
+    if (typeof jwk !== "object" || jwk === null || Array.isArray(jwk))
+      throw invalidServiceConfiguration(
+        "JWT_SIGNING_KEY_JWK must be a JSON object",
+      );
+    config.jwtJwk = jwk;
+  }
+  if (env.INVITE_CODE_REQUIRED !== undefined) {
+    if (
+      env.INVITE_CODE_REQUIRED !== "true" &&
+      env.INVITE_CODE_REQUIRED !== "false"
+    )
+      throw invalidServiceConfiguration(
+        "INVITE_CODE_REQUIRED must be exactly true or false",
+      );
+    config.inviteCodeRequired = env.INVITE_CODE_REQUIRED === "true";
+  }
+  if (
+    typeof config.adminPassword !== "string" ||
+    !config.adminPassword.trim() ||
+    !config.adminPassword.isWellFormed()
+  ) {
+    const error = new Error("Invalid administrator password configuration");
+    error.code = "InvalidAdministratorConfiguration";
+    throw error;
+  }
+  const missing = requiredVariables.filter(
+    (name) =>
+      typeof config[serviceVariables[name]] !== "string" ||
+      !config[serviceVariables[name]],
+  );
+  if (missing.length)
+    throw invalidServiceConfiguration(
+      `Missing or empty required variables: ${missing.join(", ")}`,
+    );
+  if (!Array.isArray(config.handleDomains) || !config.handleDomains.length)
+    throw invalidServiceConfiguration(
+      "Missing or empty required variables: SERVICE_HANDLE_DOMAINS",
+    );
+  return config;
+}
+
+function invalidServiceConfiguration(message) {
+  const error = new Error(message);
+  error.code = "InvalidServiceConfiguration";
+  return error;
 }
 
 /**

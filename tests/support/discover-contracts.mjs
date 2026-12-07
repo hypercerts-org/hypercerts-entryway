@@ -42,6 +42,7 @@ const unitContracts = new Set([
   "pds-stage.test.mjs",
   "pds-version-mentions.test.mjs",
   "dependency-graph.test.mjs",
+  "generate-secrets.test.mjs",
 ]);
 
 /** One discovery path for local commands and managed JUnit runs. */

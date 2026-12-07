@@ -736,7 +736,9 @@ receipts.
 
 Use the owned-project cleanup procedure below, including after failures.
 
-Runtime configuration uses `SERVICE_CONFIG_PATH` (default `./.runtime/config.json`).
+Runtime configuration comes from environment variables. `SERVICE_CONFIG_PATH` is
+optional and has no default; it names a JSON file whose keys an unset variable
+keeps.
 `DATABASE_BACKEND` selects SQLite or PostgreSQL and `DEPLOYMENT_MODE` selects the
 single-node or multi-node profile. SQLite uses `account-authority.sqlite` under
 `STATE_DIRECTORY` (default `/data`); PostgreSQL requires `DATABASE_URL`. See
