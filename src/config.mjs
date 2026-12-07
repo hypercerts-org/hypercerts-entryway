@@ -118,11 +118,19 @@ function invalidServiceConfiguration(message) {
   return error;
 }
 
-/** A parser message can quote the file, so it never leaves this function. */
+/** An OS or parser message can quote the file, so it never leaves this function. */
 function readServiceConfigurationFile(path) {
+  let content;
+  try {
+    content = readFileSync(path, "utf8");
+  } catch {
+    throw invalidServiceConfiguration(
+      "The file named by SERVICE_CONFIG_PATH cannot be read",
+    );
+  }
   let file;
   try {
-    file = JSON.parse(readFileSync(path, "utf8"));
+    file = JSON.parse(content);
   } catch {
     throw invalidServiceConfiguration(
       "The file named by SERVICE_CONFIG_PATH must be a JSON object",

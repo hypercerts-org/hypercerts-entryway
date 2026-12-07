@@ -412,3 +412,22 @@ test("a configuration file that is not a JSON object fails without quoting it", 
     });
   }
 });
+
+test("a missing configuration file fails without quoting its path", async (t) => {
+  const path = join(
+    mkdtempSync(join(tmpdir(), "entryway-config-")),
+    "absent.json",
+  );
+  const setEnvironment = serviceEnvironment(t);
+  setEnvironment({ SERVICE_CONFIG_PATH: path, ...serviceVariables });
+  await assert.rejects(loadConfig(), (error) => {
+    assert.equal(error.code, "InvalidServiceConfiguration");
+    assert.equal(
+      error.message,
+      "The file named by SERVICE_CONFIG_PATH cannot be read",
+    );
+    assert.ok(!error.message.includes(path));
+    assert.ok(!error.message.includes("ENOENT"));
+    return true;
+  });
+});
