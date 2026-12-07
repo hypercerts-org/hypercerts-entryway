@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { eq } from "drizzle-orm";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.js";
 import {
@@ -13,6 +14,7 @@ import {
 } from "../../dist/src/database/drizzle/pds-retirement-blockers.js";
 import { openTestDatabase } from "../support/database-fixture.mjs";
 import { seedRegistry } from "../support/registry-fixture.mjs";
+import { retirementFixtureRows } from "../support/retirement-fixture-rows.mjs";
 
 const BLOCKED = { message: "PdsRetirementBlocked" };
 const UNMAPPED = { message: "PdsEnrollmentReferencesUnmapped" };
@@ -54,21 +56,15 @@ async function fixture(t) {
   const next = (prefix) => `${prefix}-${++serial}`;
   // A DID holds base32 letters and the digits 2 to 7; a name is letters only.
   const letters = (prefix) => `${prefix}${String.fromCharCode(97 + ++serial)}`;
-  const operationRow = (id, kind, state) => ({
-    id,
-    kind,
-    request_digest: "d".repeat(64),
-    state: state === "complete" ? "complete" : "running",
-    worker_id: null,
-    attempt_id: null,
-    fence: 1,
-    attempt_count: 1,
-    lease_expires_at: null,
-    pending: state === "pending",
-    phase: state === "complete" ? "complete" : "admitted",
-    created_at: now,
-    updated_at: now,
+  const rows = retirementFixtureRows({
+    db,
+    now,
+    next,
+    nextArrivalDid: () => didFor(letters("arrival")),
+    urlFor,
+    internalUrlFor,
   });
+  const { operationRow } = rows;
   const attemptRow = (operationId, fields) => ({
     id: next("attempt"),
     operation_id: operationId,
@@ -110,59 +106,29 @@ async function fixture(t) {
         status,
       });
     },
-    async claimedArrival(hostId) {
-      const id = next("arrival");
-      const did = didFor(letters("arrival"));
-      await db.insert("arrivals", {
-        operation_id: id,
+    /** An account row of a status the report does not name. No product
+     * writer leaves one and the storage refuses the status, so the row is
+     * placed through the storage and its status changed past it. */
+    async strayAccount(hostId) {
+      const name = letters("account");
+      const did = didFor(name);
+      await storage.insertAccount({
         did,
-        did_root: did,
-        claim_operation_id: next("claim"),
-        active: 1,
-        user_id: `user-${id}`,
-        email: `${id}@example.test`,
-        handle: `${id}.example.test`,
-        pds_id: hostId,
-        pds_revision: 1,
-        staged_incoming_migration: false,
-        endpoint: urlFor(hostId),
-        plc_endpoint: null,
-        source_plc_head: "head",
-        source_endpoint: null,
-        source_predecessor: "{}",
-        source_facts: "{}",
-        approved_rotation_keys: "[]",
-        version: 1,
-        generation: 1,
-        created_at: now,
-        updated_at: now,
+        email: `${name}@example.test`,
+        handle: `${name}.example.test`,
+        pdsId: hostId,
+        pdsUrl: `${urlFor(hostId)}/`,
+        pdsRevision: 1,
+        status: "active",
       });
+      await db.update(
+        "accounts",
+        { status: "lost" },
+        eq(db.tables.accounts.did, did),
+      );
     },
-    /** A placement reservation on the host; `operation` is the state of its
-     * authority operation: missing, running, pending or complete. */
-    async reservation(purpose, state, operation, hostId) {
-      const operationId = next("operation");
-      if (operation !== "missing")
-        await db.insert(
-          "authority_operations",
-          operationRow(operationId, purpose, operation),
-        );
-      await db.insert("pds_placement_reservations", {
-        id: next("reservation"),
-        operation_id: operationId,
-        purpose,
-        intent: "d".repeat(64),
-        requested_host_id: null,
-        host_id: hostId,
-        revision: 1,
-        target: internalUrlFor(hostId),
-        public_target: urlFor(hostId),
-        target_steps: "[]",
-        state,
-        created_at: now,
-      });
-      return operationId;
-    },
+    claimedArrival: rows.claimedArrival,
+    reservation: rows.reservation,
     /** A row of the managed move's journal, as the report reads it. */
     move: (did, fields) => {
       const id = next("move");
@@ -370,6 +336,43 @@ for (const [name, kind] of Object.entries(classes)) {
     },
   );
 }
+
+test(
+  "an account row of a status the report does not name is counted as other, and the report alone refuses the retirement",
+  { timeout },
+  async (t) => {
+    const f = await fixture(t);
+    await f.strayAccount("host");
+    await f.drainAll();
+    const report = await f.report("host");
+    assert.deepEqual(report.placements, {
+      active: 0,
+      deactivated: 0,
+      provisioning: 0,
+      other: 1,
+    });
+    assert.equal(blocksRetirement(report), true);
+    await assert.rejects(f.retire("host"), BLOCKED);
+    assert.equal(
+      (await f.seeded.registry.readHost("host")).lifecycle,
+      "draining",
+    );
+  },
+);
+
+test(
+  "an account row of a status the report does not name on another host does not refuse the retirement of this one",
+  { timeout },
+  async (t) => {
+    const f = await fixture(t);
+    await f.strayAccount("other");
+    await f.drainAll();
+    assert.equal((await f.report("other")).placements.other, 1);
+    assert.equal(blocksRetirement(await f.report("host")), false);
+    // The row records its own host, so the proof finds no reference to this one.
+    assert.equal((await f.retire("host")).lifecycle, "retired");
+  },
+);
 
 test(
   "a cancelled run with no move left does not block; one with a move still finishing blocks through the move",
