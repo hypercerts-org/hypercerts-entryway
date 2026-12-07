@@ -36,7 +36,7 @@ const tally = (pending, admitted, complete) => ({
   cancelled: 0,
   abandoned: 0,
 });
-const byDid = (a, b) => (a.did < b.did ? -1 : a.did > b.did ? 1 : 0);
+const byDid = (a, b) => Number(a.did > b.did) - Number(a.did < b.did);
 
 /** A seeded registry with enabled hosts `source`, `target` and `other`, and a
  * drain store on each connection. PostgreSQL gets a second connection for
@@ -144,10 +144,11 @@ async function fixture(t) {
  * sets what a call leaves behind: the phase of its move, and an error to
  * throw. A call writes its move to its journal once it is admitted; until
  * then no move exists under the id. `hold` keeps one account's calls at that
- * `arrived` reports the next call. With `authorize`, a call asks it at that
- * point, as the real move asks the drain store inside its admission, and a
- * refusal leaves no move. With `db`, the journal is also the database's, as
- * the real move's is, so the store's cancel can tell which moves exist. */
+ * point until released, and `arrived` reports the next call. With
+ * `authorize`, a call asks it at that point, as the real move asks the drain
+ * store inside its admission, and a refusal leaves no move. With `db`, the
+ * journal is also the database's, as the real move's is, so the store's
+ * cancel can tell which moves exist. */
 function moves({ db, authorize } = {}) {
   const phases = new Map();
   const calls = [];
@@ -565,8 +566,20 @@ test("hosts without an active run are left alone: nothing is moved, no item chan
     eq(f.db.tables.pds_host_drains.id, cancelled.id),
   );
   const m = moves();
+  const asked = [];
   const { drainHosts, gate } = worker(f, m, {
     hosts: ["target", "source", "other"],
+    drains: {
+      ...f.drains,
+      async topUp(...args) {
+        asked.push("topUp");
+        return f.drains.topUp(...args);
+      },
+      async listOpen(...args) {
+        asked.push("listOpen");
+        return f.drains.listOpen(...args);
+      },
+    },
   });
   const before = await f.rows();
   assert.deepEqual(
@@ -576,6 +589,10 @@ test("hosts without an active run are left alone: nothing is moved, no item chan
   await drainHosts();
   assert.deepEqual(m.calls, []);
   assert.deepEqual(gate.asked, []);
+  // The cancelled run is settled, which reads its open items once. Nothing
+  // is added to any run, and a host with no run or a finished run is not
+  // asked at all.
+  assert.deepEqual(asked, ["listOpen"]);
   assert.deepEqual(await f.rows(), before);
 });
 
@@ -588,9 +605,15 @@ test(
     accounts.push(await f.place("source", "dave"));
     await f.drains.start("source", start());
     const m = moves();
+    // The moves of the run that are in flight at once, and the most seen.
+    const flying = new Set();
+    let mostInFlight = 0;
     // A move stays in flight long enough for the other worker to read its item.
-    m.behave(async () => {
+    m.behave(async (input) => {
+      flying.add(input.transferId);
+      mostInFlight = Math.max(mostInFlight, flying.size);
       await new Promise((resolve) => setTimeout(resolve, 20));
+      flying.delete(input.transferId);
       return { phase: "complete" };
     });
     const workers = [worker(f, m), worker(f, m, { drains: f.peerDrains })];
@@ -604,6 +627,7 @@ test(
     const { items } = await f.rows();
     assert.equal(items.length, 4);
     assert.ok(items.every((item) => item.state === "complete"));
+    assert.equal(mostInFlight, 1, "one move of the run is in flight at a time");
     for (const did of accounts) {
       const ids = new Set(
         m.calls
@@ -649,19 +673,24 @@ test(
     const id = (await f.item(alice)).transfer_id;
     assert.deepEqual(await f.stored(alice), ["admitted", id, null]);
     assert.equal(await m.transferStatus(id), null);
-    // The other accounts come first for the second worker.
-    await second.drainHosts();
-    await second.drainHosts();
-    assert.deepEqual(moved(m), [alice, bob, carol]);
-    // No move exists under the saved id, so the second worker starts that same
-    // move. It does not take a new id.
+    // The other accounts come first for the second worker, and are not
+    // admitted while alice's move is in flight. No move exists under the
+    // saved id, so the second worker starts that same move. It does not take
+    // a new id.
     const again = m.arrived();
     const secondPass = second.drainHosts();
     unobserved(secondPass);
     assert.deepEqual(await again, m.calls[0]);
+    assert.deepEqual(await f.stored(bob), ["pending", null, null]);
+    assert.deepEqual(await f.stored(carol), ["pending", null, null]);
     admit();
     await Promise.all([firstPass, secondPass]);
     assert.deepEqual(await f.stored(alice), ["complete", id, null]);
+    assert.equal(m.phases.size, 1, "one move for alice");
+    // The run goes on with the others once that move has ended.
+    await first.drainHosts();
+    await first.drainHosts();
+    assert.deepEqual(moved(m), [alice, alice, bob, carol]);
     assert.equal(m.phases.size, 3, "one move per account");
     const done = await f.report();
     assert.equal(done.state, "complete");
@@ -735,6 +764,120 @@ for (const [left, change] of [
     assert.equal(report.state, "complete");
     assert.deepEqual(report.counts, { ...tally(0, 0, 2), cancelled: 1 });
   });
+
+test("an item whose move failed is not restarted while another move of the run progresses, and is restarted under its saved id once that one has ended", async (t) => {
+  const f = await fixture(t);
+  const [alice, bob, carol] = await placeThree(f);
+  await f.drains.start("source", start());
+  const m = moves();
+  refuseMoveFor(m, alice);
+  const first = worker(f, m);
+  const second = worker(f, m);
+  await first.drainHosts();
+  const id = m.calls[0].transferId;
+  assert.deepEqual(await f.stored(alice), [
+    "admitted",
+    id,
+    "DrainAccountIneligible",
+  ]);
+  // The account can move again. Another worker holds bob's move in flight,
+  // before it writes its journal.
+  await f.updateAccount(alice, { status: "active" });
+  m.behave(async () => ({ phase: "complete" }));
+  const release = m.hold(bob);
+  t.after(release);
+  // A pass that a failed assertion leaves pending must not reject unobserved.
+  const unobserved = (pass) => void pass.catch(() => {});
+  const held = m.arrived();
+  const passA = first.drainHosts();
+  unobserved(passA);
+  await held;
+  // For the second worker the items list carol, alice, then bob. The store
+  // refuses the admission of the first two: bob's item is progressing.
+  const again = m.arrived();
+  const passB = second.drainHosts();
+  unobserved(passB);
+  await again;
+  assert.deepEqual(moved(m), [alice, bob, bob], "alice is not restarted");
+  release();
+  await Promise.all([passA, passB]);
+  assert.deepEqual(await f.stored(alice), [
+    "admitted",
+    id,
+    "DrainAccountIneligible",
+  ]);
+  assert.deepEqual(await f.stored(carol), ["pending", null, null]);
+  // Nothing else is in flight: the move is started again under the same id,
+  // after the one pending account before it.
+  await first.drainHosts();
+  await first.drainHosts();
+  assert.deepEqual(moved(m), [alice, bob, bob, carol, alice]);
+  assert.equal(m.calls.at(-1).transferId, id);
+  assert.deepEqual(await f.stored(alice), ["complete", id, null]);
+});
+
+test("a pass in which the only admitted item is found refused still starts the next item in the same pass", async (t) => {
+  const f = await fixture(t);
+  const alice = await f.place("source", "alice");
+  const bob = await f.place("source", "bob");
+  const run = await f.drains.start("source", start());
+  const m = moves();
+  // Alice's item is listed admitted with no error code, under an id whose
+  // move exists.
+  const id = "transfer-a";
+  await f.drains.recordAdmitted(run.id, alice, id);
+  m.phases.set(id, {
+    did: alice,
+    phase: "refused",
+    lastError: "PdsLifecycleIneligible",
+  });
+  const { drainHosts } = worker(f, m);
+  // The move is found refused: the item goes back to pending with the
+  // move's error, and is not a move in progress.
+  await drainHosts();
+  assert.deepEqual(moved(m), [bob]);
+  assert.deepEqual(await f.stored(alice), [
+    "pending",
+    id,
+    "PdsLifecycleIneligible",
+  ]);
+  assert.deepEqual(await f.stored(bob), [
+    "complete",
+    m.calls[0].transferId,
+    null,
+  ]);
+});
+
+test("a pass in which a move of the run is progressing makes no admission and starts nothing for that run", async (t) => {
+  const f = await fixture(t);
+  const alice = await f.place("source", "alice");
+  await f.place("source", "bob");
+  await f.drains.start("source", start());
+  // Another node's move of alice is in flight: its item is admitted with no
+  // error code and its move exists.
+  await f.drains.recordAdmitted((await f.report()).id, alice, "transfer-a");
+  const m = moves();
+  m.phases.set("transfer-a", {
+    did: alice,
+    phase: "source-frozen",
+    lastError: null,
+  });
+  const admissions = [];
+  const { drainHosts } = worker(f, m, {
+    drains: {
+      ...f.drains,
+      async recordAdmitted(...args) {
+        admissions.push(args[1]);
+        return f.drains.recordAdmitted(...args);
+      },
+    },
+  });
+  const before = await f.rows();
+  await drainHosts();
+  assert.deepEqual(admissions, []);
+  assert.deepEqual(m.calls, []);
+  assert.deepEqual(await f.rows(), before);
+});
 
 test("an unfinished move is never released, also when its account is already on the destination; the item completes with the move", async (t) => {
   const f = await fixture(t);

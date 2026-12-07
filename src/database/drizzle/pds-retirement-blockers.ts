@@ -71,6 +71,9 @@ export async function readRetirementBlockers(
       active: 0,
       deactivated: 0,
       provisioning: 0,
+      /** Rows of a status this report does not name: a damaged or foreign
+       * write. The reference proof still refuses them, so they stay visible. */
+      other: 0,
     };
     // Every DID with a row on the host, whatever its status, and the DIDs an
     // operator can still move off it.
@@ -87,6 +90,10 @@ export async function readRetirementBlockers(
         case "deactivated":
         case "provisioning":
           placements[account.status] += 1;
+          live.add(account.did);
+          break;
+        default:
+          placements.other += 1;
           live.add(account.did);
       }
     }

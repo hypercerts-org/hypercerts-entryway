@@ -4118,6 +4118,7 @@ test("the retirement report reads the journal a real drain move writes", async (
     active: 0,
     deactivated: 0,
     provisioning: 0,
+    other: 0,
   });
   const target = await readRetirementBlockers(f.db, "pds2");
   assert.equal(target.retention.retainedSources, 0);
@@ -4125,6 +4126,7 @@ test("the retirement report reads the journal a real drain move writes", async (
     active: 1,
     deactivated: 0,
     provisioning: 0,
+    other: 0,
   });
   assert.deepEqual(target.samples.placements, [f.row.did]);
 });
@@ -4379,5 +4381,75 @@ test("with the real drain store a new move is refused once its run is cancelled,
     ["complete", "transfer-2", null],
   );
   assert.equal(createAccountCalls(f), 1);
+});
+
+// Pauses the nth read of one account until released; the earlier reads pass.
+// The account row is read after the pause, as a caller would see it then.
+const holdAccountRead = (t, f, did, readNumber) => {
+  const held = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let reads = 0;
+  t.mock.method(f.accounts, "get", async (queried) => {
+    if (queried === did && ++reads === readNumber) {
+      held.resolve();
+      await release.promise;
+    }
+    return await f.db.get("accounts", queried);
+  });
+  return { held: held.promise, release: () => release.resolve() };
+};
+
+test("a transfer id taken by another account between planning and admission is a conflict and keeps the first record", async (t) => {
+  const f = await fixture(t);
+  const other = {
+    ...f.row,
+    did: "did:plc:other",
+    handle: "bob.entryway.atmosbox.test",
+    email: "bob@example.com",
+  };
+  await f.db.set("accounts", other.did, other);
+  const hold = holdAccountRead(t, f, other.did, 2);
+  // The second account plans with a free id, then stops before its admission.
+  const second = f.migration.moveForDrain(drainMove(f, { did: other.did }));
+  await hold.held;
+  const first = await f.migration.moveForDrain(drainMove(f));
+  assert.deepEqual(first, completedDrainMove(f));
+  const record = await f.db.get("migration:history", "transfer-1");
+  const before = await effects(f);
+  hold.release();
+  await assert.rejects(second, {
+    error: "OperationConflict",
+    message: "The transfer id was already used",
+    status: 409,
+  });
+  assert.deepEqual(
+    await f.db.get("migration:history", "transfer-1"),
+    record,
+    "the first move's record is kept",
+  );
+  assert.deepEqual(
+    (await f.db.list("migration:history")).map(({ value }) => value.id),
+    ["transfer-1"],
+  );
+  assert.equal((await f.migration.transferStatus("transfer-1")).did, f.row.did);
+  assert.deepEqual(await f.db.get("accounts", other.did), other);
+  assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds2");
+  await f.migration.moveForDrain(drainMove(f));
+  assert.equal(await effects(f), before, "the first move still replays");
+});
+
+test("a repeated drain move whose account completed it after the history was read answers the saved move", async (t) => {
+  const f = await fixture(t);
+  const hold = holdAccountRead(t, f, f.row.did, 1);
+  const input = drainMove(f, { transferId: "transfer-2" });
+  // This call reads no history for the id, then stops before planning.
+  const late = f.migration.moveForDrain(input);
+  await hold.held;
+  const first = await f.migration.moveForDrain(input);
+  assert.deepEqual(first, completedDrainMove(f, "transfer-2"));
+  const before = await effects(f);
+  hold.release();
+  assert.deepEqual(await late, first);
+  assert.equal(await effects(f), before, "no PDS call and no stored change");
   assert.equal((await f.db.list("migration:history")).length, 1);
 });

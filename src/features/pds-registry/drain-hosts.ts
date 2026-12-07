@@ -33,7 +33,9 @@ export interface HostDrainerDeps {
   /** Whether a move may be placed on this host now. */
   destinationEligible(hostId: string): Promise<boolean>;
   newTransferId?(): string;
-  /** Moves started per pass and run. One at a time by default. */
+  /** Moves started per pass and run. One at a time by default. The store
+   * also keeps a run to one progressing move across the deployment: it
+   * refuses a second admission, and the worker drops that refusal. */
   limit?: number;
   /** Open items read per pass and run. */
   window?: number;
@@ -73,6 +75,12 @@ function collect(failures: unknown[], error: unknown): void {
  * unfinished, and takes a new one only after the move was refused, so one id
  * always names one move.
  *
+ * A run has one progressing move at a time across the deployment. The store
+ * refuses the admission of a second item while one is under a move that has
+ * not failed, and the pass goes on without counting it. An item whose move
+ * failed and waits for reconciliation or an operator does not hold the
+ * others back.
+ *
  * A call that leaves no move may belong to an account that is no longer a
  * live account on the host, because it was deleted or placed elsewhere. The
  * store closes that item as `cancelled`. The worker asks for that only when
@@ -89,17 +97,19 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
   const window = deps.window ?? 200;
   const newTransferId = deps.newTransferId ?? randomUUID;
 
-  /** Writes what a move's saved state means for its item, under the id that
-   * move was called with or asked about. `thrown` is the code of a call that
-   * has just failed; without it the item is only asked what became of its
-   * move, which then exists. */
+  /** Settles an item's open move and writes what its saved state means for
+   * the item, under the id that move was called with or asked about. `thrown`
+   * is the code of a call that has just failed; without it the item is only
+   * asked what became of its move, which then exists. Returns `progressing`
+   * when the item is left `admitted` under an unfinished move with no error
+   * code. */
   async function settle(
     run: PdsDrain,
     item: PdsDrainOpenItem,
     transferId: string,
     status: DrainMoveStatus | null,
     thrown: string | null,
-  ): Promise<"complete" | "open"> {
+  ): Promise<"complete" | "open" | "progressing"> {
     if (status?.phase === "complete") {
       await drains.recordOutcome(run.id, item.did, transferId, {
         state: "complete",
@@ -122,6 +132,7 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
           state: "admitted",
           errorCode: code,
         });
+      return code === null ? "progressing" : "open";
     }
     return "open";
   }
@@ -132,35 +143,44 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     run: PdsDrain,
     item: PdsDrainOpenItem,
     failures: unknown[],
-  ): Promise<"start" | "complete" | "open"> {
+  ): Promise<"start" | "complete" | "open" | "progressing"> {
     const { transferId } = item;
     if (item.state === "pending" || transferId === null) return "start";
     try {
       const status = await deps.transferStatus(transferId);
       if (status === null) return "start";
-      const settled = await settle(run, item, transferId, status, null);
-      return settled;
+      return await settle(run, item, transferId, status, null);
     } catch (error) {
       collect(failures, error);
       return "open";
     }
   }
 
-  /** Settles the open items of a run. Returns those that may be started, and
-   * how many are still open afterwards. */
+  /** Settles the open items of a run. Returns those that may be started, how
+   * many are still open afterwards, and whether a move of the run is
+   * progressing once they are settled: an item left `admitted` under an
+   * unfinished move with no error code. */
   async function settleOpen(
     run: PdsDrain,
     open: PdsDrainOpenItem[],
     failures: unknown[],
-  ): Promise<{ candidates: PdsDrainOpenItem[]; openLeft: number }> {
+  ): Promise<{
+    candidates: PdsDrainOpenItem[];
+    openLeft: number;
+    progressing: boolean;
+  }> {
     const candidates: PdsDrainOpenItem[] = [];
     let openLeft = open.length;
+    let progressing = false;
     for (const item of open) {
       const found = await inspect(run, item, failures);
       if (found === "start") candidates.push(item);
-      else if (found === "complete") openLeft--;
+      else {
+        if (found === "complete") openLeft--;
+        else if (found === "progressing") progressing = true;
+      }
     }
-    return { candidates, openLeft };
+    return { candidates, openLeft, progressing };
   }
 
   /** Starts an item's move and records what the call left. Returns whether
@@ -174,11 +194,12 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     called: () => void,
   ): Promise<boolean> {
     // A pending item takes a new id, saved here before the call. An item whose
-    // move does not exist yet keeps the id it saved.
+    // move does not exist yet keeps the id it saved. Both are admitted first:
+    // the store refuses while another move of the run is progressing, and
+    // the refusal is dropped without counting as a start.
     const savedId = item.state === "admitted" ? item.transferId : null;
     const transferId = savedId ?? newTransferId();
-    if (savedId === null)
-      await drains.recordAdmitted(run.id, item.did, transferId);
+    await drains.recordAdmitted(run.id, item.did, transferId);
     let thrown: string | null = null;
     called();
     try {
@@ -245,16 +266,19 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     run: PdsDrain,
   ): Promise<void> {
     await drains.topUp(run.id);
-    const { candidates, openLeft } = await settleOpen(
+    const { candidates, openLeft, progressing } = await settleOpen(
       run,
       await drains.listOpen(run.id, window),
       failures,
     );
     let leftOpen = openLeft;
     const { targetHostId } = run;
-    // A move starts only while the source is readable and the destination is
-    // eligible. Nothing is written to the items for that.
+    // Nothing is started while a move of the run is progressing: the store
+    // would refuse the admission. A move starts only while the source is
+    // readable and the destination is eligible. Nothing is written to the
+    // items for a closed gate.
     if (
+      !progressing &&
       targetHostId !== null &&
       (await deps.sourceReadable(hostId)) &&
       (await deps.destinationEligible(targetHostId))
