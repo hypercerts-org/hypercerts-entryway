@@ -14,12 +14,13 @@ export interface PdsDrainStartRequest {
   /** Named destination. Optional at the store; the caller decides whether to require it. */
   targetHostId?: string;
   /**
-   * Identifies this start for replay. On an `enabled` host it is also recorded
-   * as the host's lifecycle command key for the `drain` transition, so drain
-   * starts and lifecycle commands share one key space per host: a drain start
-   * whose key an earlier lifecycle command used, or a lifecycle command that
-   * reuses a drain start's key, is refused as `PdsLifecycleConflict` and
-   * writes nothing.
+   * Identifies this start for replay; scoped to the host. On an `enabled`
+   * host the start also performs the lifecycle `drain` transition under this
+   * key. A different lifecycle command that later reuses it is refused as
+   * `PdsLifecycleConflict`. An identical `drain` replays that transition. A
+   * start on a host already `draining` records the key on the run only.
+   * Lifecycle commands and starts are otherwise separate commands, each
+   * idempotent in its own journal.
    */
   commandKey: string;
 }
@@ -85,5 +86,7 @@ export interface PdsDrainStore {
     transferId: string,
     outcome: { state: PdsDrainOutcomeState; errorCode: string | null },
   ): Promise<void>;
+  /** Refused with `PdsDrainConflict` while an item is open or a live account on
+   * the host has no item; that refusal writes nothing. */
   complete(drainId: string, expectedVersion: number): Promise<PdsDrain>;
 }
