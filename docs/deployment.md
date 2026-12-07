@@ -13,8 +13,8 @@ operations in [shared operations](shared-operations.md).
 
 - An issuer domain (`entryway.example.org`) and a wildcard handle domain
   (`*.users.example.org`).
-- A first-party client origin on a different host (`https://app.example.org`). The
-  issuer host is sent to the client router and returns 404 for it.
+- A first-party client application on a different host (`https://app.example.org`),
+  served outside Entryway. Entryway answers 404 on that host.
 - [Resend](https://resend.com) with a verified sending domain and an API key.
 - Railway **Pro**, because SMTP egress is only available there. Below Pro, no
   mail transport is available in this release.
@@ -40,11 +40,11 @@ docker run --rm entryway:local node scripts/generate-secrets.mjs > entryway.env 
 
 ## Variables
 
-Entryway reads every setting from variables. `SERVICE_CONFIG_PATH` is optional
-and has no default: it names a JSON file whose keys an unset variable keeps, and
-a set variable overrides. Only the tuning keys (`publicHandles`, `invites`,
-`accessTokenMaxAge`, `migrationMaxBytes`, `migrationMaxBlobs`) can come from that
-file; they have built-in defaults.
+Entryway reads settings from variables or from the JSON file named by
+`SERVICE_CONFIG_PATH`. `SERVICE_CONFIG_PATH` is optional and has no default. The
+file uses configuration keys such as `issuer`, `adminPassword` and
+`publicHandles`, not variable names. A set variable overrides the same setting in
+that file; an unset variable keeps the file value.
 
 ### Service settings
 
@@ -108,8 +108,9 @@ file, never both; the image entrypoint exits 1 when both are set.
 | `PDS_HEALTH_CONTACTS` | `PDS_HEALTH_CONTACTS_FILE` | `{"fleet":"ops@example.org","hosts":{}}` |
 
 In the image, a content variable is written to a `0600` file under
-`/run/entryway` before the service starts. A file variable must name a file that
-is unreadable and unwritable by group and others. `PDS_REGISTRY_TARGETS` and
+`/run/entryway` before the service starts. A keyring, targets or health-contacts
+file variable must name a file that is unreadable and unwritable by group and
+others; the CA file variable has no permission check. `PDS_REGISTRY_TARGETS` and
 `PDS_REGISTRY_CA` go together: set both or neither. In the image the system
 bundle is already present, so `PDS_REGISTRY_CA_FILE=/etc/ssl/certs/ca-certificates.crt`
 is enough for the CA.
@@ -165,7 +166,7 @@ DEPLOYMENT_MODE=single-node
 DATABASE_URL=postgresql://entryway:entryway@entryway-postgres:5432/entryway
 PDS_HEALTH_CONTACTS={"fleet":"ops@example.test","hosts":{}}
 MAIL_SMTP_MODE=private
-MAIL_SMTP_HOST=mailpit
+MAIL_SMTP_HOST=entryway-mailpit
 MAIL_SMTP_PORT=1025
 EOF
 } > local.env
@@ -233,6 +234,8 @@ railway link --project <project> --environment <environment>
 
    ```sh
    railway environment edit --service-config entryway deploy.healthcheckPath /_readyz
+   railway environment edit --service-config entryway source.repo hypercerts-org/hypercerts-entryway
+   railway environment edit --service-config entryway source.branch main
    ```
 
    Connecting the repository starts a first deploy at once. It fails until the
@@ -278,14 +281,22 @@ railway link --project <project> --environment <environment>
    railway environment edit --service-config ingress deploy.healthcheckPath /_readyz
    railway variable set PORT=8080 --service ingress --skip-deploys
    railway variable set ENTRYWAY_UPSTREAM='${{entryway.RAILWAY_PRIVATE_DOMAIN}}:3000' --service ingress --skip-deploys
-   railway redeploy --service ingress --yes
+   railway environment edit --service-config ingress source.repo hypercerts-org/hypercerts-entryway
+   railway environment edit --service-config ingress source.branch main
    ```
+
+   Connecting the repository starts the first `ingress` deploy, after its build
+   settings and variables are in place.
 
    | Variable | Required | Example | Note |
    | --- | --- | --- | --- |
    | `PORT` | yes | `8080` | |
    | `ENTRYWAY_UPSTREAM` | yes | `${{entryway.RAILWAY_PRIVATE_DOMAIN}}:3000` | `host:port` of `entryway`. |
    | `TRUSTED_PROXIES` | no | `203.0.113.10/32` | Replaces the private-range default: include the private ranges too if a private hop also sits in front. Space-separated. |
+
+   The ingress believes the `X-Forwarded-For` of every peer in its trusted ranges.
+   Keep the other services in the project ones you control, and give only
+   `ingress` a public domain.
 
    Add the issuer domain and the wildcard handle domain, and add the DNS records
    the command returns exactly: a CNAME, an `_acme-challenge` CNAME and a TXT
@@ -328,12 +339,22 @@ registry() { node scripts/pds-registry.mjs "$@" --url https://entryway.example.o
 3. Set `PDS_REGISTRY_TARGETS` on `entryway` to the approved addresses of the
    host's public and internal origins, from `dig +short A <pds-host>`, and set
    `PDS_REGISTRY_CA_FILE=/etc/ssl/certs/ca-certificates.crt`. Redeploy.
-4. Stage, check, show, attest and associate the host. Each request file is
+4. Stage the host, then have the PDS operator apply it. Each request file is
    described in [Staging a PDS configuration](database.md#staging-a-pds-configuration)
    and [Associating an empty stock PDS](database.md#associating-an-empty-stock-pds):
 
    ```sh
    registry stage --request-file stage.json
+   registry show --host pds-new
+   ```
+
+   Send the PDS operator the staged manifest from `show` and the inbound token
+   from `stage.json` through a protected channel. Wait for their confirmation
+   that the host is empty, that the exact manifest and inbound credential version
+   are applied, and that the PDS was restarted. Then check, attest and associate
+   the host:
+
+   ```sh
    registry check --host pds-new --revision 1
    registry show --host pds-new
    registry attest --host pds-new --request-file attest.json
@@ -443,31 +464,51 @@ Run through these checks once after the first deploy.
 6. `https://alice.users.example.org/.well-known/atproto-did` returns the DID with
    `Access-Control-Allow-Origin: *`.
 7. A Resend OTP mail arrives.
-8. **Client address through the ingress.** Point `ENTRYWAY_UPSTREAM` at a
-   temporary `traefik/whoami` service.
-   - Request `https://entryway.example.org/`. The reported `X-Forwarded-For`
-     must be your public address, as one entry.
+8. **Client address through the ingress.** Probe a temporary second ingress, so
+   `ingress` keeps serving Entryway. It points at a temporary `traefik/whoami`
+   service and has a generated Railway domain:
+
+   ```sh
+   railway add --image traefik/whoami:v1.10.2 --service whoami --json
+   railway add --service ingress-probe --json
+   railway environment edit --service-config ingress-probe build.dockerfilePath ingress/Dockerfile
+   railway variable set PORT=8080 --service ingress-probe --skip-deploys
+   railway variable set ENTRYWAY_UPSTREAM='${{whoami.RAILWAY_PRIVATE_DOMAIN}}:80' --service ingress-probe --skip-deploys
+   railway environment edit --service-config ingress-probe source.repo hypercerts-org/hypercerts-entryway
+   railway environment edit --service-config ingress-probe source.branch main
+   railway domain --service ingress-probe --json
+   ```
+
+   Below, `<probe-domain>` is the domain the last command returns.
+   - Request `https://<probe-domain>/`. The reported `X-Forwarded-For` must be
+     your public address, as one entry.
    - Request it again with a forged header:
 
      ```sh
-     curl -fsS -H 'X-Forwarded-For: 198.51.100.7' https://entryway.example.org/
+     curl -fsS -H 'X-Forwarded-For: 198.51.100.7' https://<probe-domain>/
      ```
 
      The reported client address must not be `198.51.100.7`.
    - If the probe reports the edge's own address as the client, the platform's
      proxy is outside the private ranges. Until it is trusted, every client
      shares the per-address request budgets of the edge address. Set
-     `TRUSTED_PROXIES` on `ingress` to that address as a `/32` (or `/128`), or
-     to the platform's documented proxy range. A variable change redeploys
-     `ingress`:
+     `TRUSTED_PROXIES` on `ingress-probe` to that address as a `/32` (or `/128`),
+     or to the platform's documented proxy range. A variable change redeploys
+     `ingress-probe`:
 
      ```sh
-     railway variable set "TRUSTED_PROXIES=<range> <range>" --service ingress
+     railway variable set "TRUSTED_PROXIES=<range> <range>" --service ingress-probe
      ```
 
      Repeat both requests. If `198.51.100.7` now appears as the client, the
-     proxy does not append the client address: unset `TRUSTED_PROXIES` again.
-   - Repoint `ENTRYWAY_UPSTREAM` at `entryway` and delete the whoami service.
+     proxy does not append the client address: unset `TRUSTED_PROXIES` again and
+     do not set it on `ingress`. Otherwise set the same value on `ingress`.
+   - Delete the temporary services:
+
+     ```sh
+     railway service delete --service ingress-probe --environment production --yes --json
+     railway service delete --service whoami --environment production --yes --json
+     ```
 
 ## Limits
 
