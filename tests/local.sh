@@ -102,7 +102,7 @@ export SANDBOX_CHECKOUT="$sandbox"
 mkdir -p "$artifacts"
 # Phase identity comes from the controller, never from a command or request body.
 case "$command" in
-  fresh|departure-facts|_departure-facts-run|departure-facts-release|departure-facts-spare|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|managed-create-barrier|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change) ;;
+  fresh|departure-facts|_departure-facts-run|departure-facts-release|departure-facts-spare|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|managed-create-barrier|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change) ;;
   *) echo 'code=UNKNOWN_PHASE'; exit 2 ;;
 esac
 printf 'phase=%s status=started\n' "$command"
@@ -340,6 +340,47 @@ promote_staged_incoming_host() {
   registry_admin wait-healthy pds1
   registry_admin show pds1 activeRevision=2 staged=true lifecycle=enabled candidate=none
 }
+# Restarts every Entryway node and proves each one started again.
+restart_entryway_nodes() {
+  local node i after
+  local -a nodes=(entryway) ids=() starts=()
+  [[ "${ENTRYWAY_PROFILE_NODE_COUNT:-1}" != 2 ]] || nodes+=(entryway-replica)
+  for node in "${nodes[@]}"; do
+    ids+=("$(compose ps --quiet "$node")")
+    [[ -n "${ids[-1]}" && "${ids[-1]}" != *$'\n'* ]] || { echo "Expected exactly one $node container" >&2; return 1; }
+    starts+=("$(docker --context "$DOCKER_CONTEXT" inspect --format '{{.State.StartedAt}}' "${ids[-1]}")")
+  done
+  compose restart "${nodes[@]}" && compose up -d --wait "${nodes[@]}" || return
+  for i in "${!ids[@]}"; do
+    after=$(docker --context "$DOCKER_CONTEXT" inspect --format '{{.State.StartedAt}}' "${ids[i]}") || return 1
+    [[ -n "${starts[i]}" && "$after" != "${starts[i]}" ]] || { echo 'code=RESTART_NOT_OBSERVED' >&2; return 1; }
+  done
+  echo "entryway-restart=observed nodes=${#nodes[@]}"
+}
+# These targets retire or cancel for good: only the project fresh-group created
+# for this run, which the run's ownership record names with its token. The
+# record is opened once without following links and checked on that descriptor.
+require_fresh_project() {
+  node -e '
+const fs = require("node:fs"), path = require("node:path");
+const [manifest, project, checkout, runtime] = process.argv.slice(1);
+const fd = fs.openSync(manifest, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+const stat = fs.fstatSync(fd);
+const owner = JSON.parse(fs.readFileSync(fd, "utf8"));
+const dir = path.dirname(manifest);
+if (!stat.isFile() || (stat.mode & 0o777) !== 0o600 || stat.uid !== process.getuid()
+  || path.dirname(dir) !== runtime || !path.basename(dir).startsWith("hypercerts-entryway-e2e.")
+  || !project.startsWith("hypercerts-entryway-group-") || checkout !== path.join(dir, "atmosphereinabox")
+  || owner.project !== project || owner.checkout !== checkout
+  || !owner.token || owner.token !== process.env.REGISTRY_DRAIN_TOKEN) process.exit(1)
+' "${REGISTRY_DRAIN_OWNER:-/nonexistent}" "$project" "$sandbox" "$root/tests/.runtime" 2> /dev/null \
+    || { echo "$command retires or cancels for good; run ./tests/local.sh fresh-group $command" >&2; exit 2; }
+}
+# One browser run of a drain phase; the specs read and write only $drain_state.
+drain_phase() {
+  printf 'drain-phase=%s status=started\n' "$1"
+  compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$drain_state:/run/registry-drain" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_DRAIN=1 -e "REGISTRY_DRAIN_PHASE=$1" -e REGISTRY_DRAIN_STATE=/run/registry-drain browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/registry-drain-$1.log" | python3 "$root/scripts/ci-summary.py"
+}
 case "$command" in
   departure-facts)
     # Departure facts (plan 013a): one build, one capture, one in-place restore
@@ -550,7 +591,7 @@ JS
     (( $# > 0 )) || { echo 'fresh-group needs at least one step' >&2; exit 2; }
     for step in "$@"; do
       case "$step" in
-        _departure-facts-run|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|_managed-return-restart-run|registry-bootstrap|registry-operator|browser|contracts|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|registry-stock-check|registry-enroll|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change) ;;
+        _departure-facts-run|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|_managed-return-restart-run|registry-bootstrap|registry-operator|browser|contracts|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|registry-stock-check|registry-enroll|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change) ;;
         *) echo "Unknown fresh-group step: $step" >&2; exit 2 ;;
       esac
     done
@@ -587,6 +628,14 @@ JS
         export DATABASE_BACKEND=postgresql DEPLOYMENT_MODE=multi-node ENTRYWAY_PROFILE_NODE_COUNT=2
         export DATABASE_URL=postgresql://authority_owner@entryway-postgres/account_authority
       fi
+      if [[ "$step" == registry-drain || "$step" == registry-drain-cancel ]]; then
+        # Retirement and cancellation are final: alone, in a project this run creates.
+        (( $# == 1 )) && [[ "${SANDBOX_PROJECT:-}" == hypercerts-entryway ]] \
+          || { echo "$step runs alone, in a project this run creates; leave SANDBOX_PROJECT unset" >&2; exit 2; }
+        [[ "${ENTRYWAY_PROFILE_NODE_COUNT:-1}" != 2 || ( "${DATABASE_BACKEND:-}" == postgresql && "${DEPLOYMENT_MODE:-}" == multi-node && -n "${DATABASE_URL:-}" ) ]] \
+          || { echo "$step on two nodes needs the two-node PostgreSQL profile settings" >&2; exit 2; }
+        drain_group=1
+      fi
     done
     # A group of only database contracts never runs the browser image.
     database_only=1
@@ -620,6 +669,14 @@ JS
       temp=$(mktemp -d "$root/tests/.runtime/hypercerts-entryway-e2e.XXXXXX")
     fi
     export SANDBOX_CHECKOUT="$temp/atmosphereinabox"
+    if [[ -n "${drain_group:-}" ]]; then
+      # This run's ownership record for the drain targets: a private manifest
+      # with a random token, as the other destructive targets keep.
+      export REGISTRY_DRAIN_OWNER="$temp/registry-drain-owner.json"
+      REGISTRY_DRAIN_TOKEN=$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')
+      export REGISTRY_DRAIN_TOKEN
+      node -e 'require("node:fs").writeFileSync(process.argv[1], JSON.stringify({ project: process.argv[2], checkout: process.argv[3], token: process.env.REGISTRY_DRAIN_TOKEN }), { mode: 0o600, flag: "wx" })' "$REGISTRY_DRAIN_OWNER" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT"
+    fi
     if [[ "$*" == _managed-return-restart-run ]]; then
       # Same derivation as managed-return-owner-guard.mjs: sha256 of the bare name, no newline.
       export SANDBOX_PROJECT="hypercerts-entryway-group-$(printf '%s' "$(basename "$temp")" | sha256sum | cut -c1-32)"
@@ -1028,6 +1085,91 @@ JS
     compose up -d --wait pds1
     registry_admin wait-healthy pds1
     placement recovered
+    ;;
+  registry-drain)
+    require_state
+    require_fresh_project
+    prepare_incoming_access
+    # Drain a host, restart Entryway, then retire it: retirement is final, so
+    # this runs only in a project this run created. The controller drives the
+    # hosts between browser phases; the exit trap removes the private state.
+    drain_state=$(mktemp -d "$sandbox/.registry-drain.XXXXXX")
+    trap 'result=$?; rm -rf -- "$drain_state" || (( result )) || result=1; printf "phase=%s status=finished exit=%s\n" "$command" "$result"; exit "$result"' EXIT
+    exit_on_signals
+    registry_admin show pds1 lifecycle=enabled health=healthy
+    registry_admin show pds2 lifecycle=enabled health=healthy
+    drain_phase accounts
+    registry_admin drain-start pds1 pds2
+    registry_admin drain-status pds1 state=active items=6
+    drain_phase started
+    registry_admin retire-refused pds1 PdsRetirementBlocked
+    registry_admin wait-drain pds1 state=active 'complete>=1'
+    # Refused while the run is active: the status read after it must still say
+    # active. It also gives the run id and the complete count, read just before
+    # the nodes stop; the run must still have items open then.
+    registry_admin retire-refused pds1 PdsRetirementBlocked
+    marked=$(registry_admin drain-status pds1 state=active | tail -n 1)
+    read -r run_id complete_before < <(node -e 'const run = JSON.parse(require("node:fs").readFileSync(0, "utf8")); console.log(run.id, run.complete)' <<< "$marked")
+    restart_entryway_nodes
+    registry_admin drain-resumed pds1 "$run_id" "$complete_before"
+    registry_admin measure-reads pds1
+    drain_phase moved
+    registry_admin retirement-status pds1 references=blocked retainedSources=6 active=0
+    registry_admin retire-refused pds1 PdsRetirementBlocked
+    registry_admin release-retention pds1
+    registry_admin retirement-status pds1 references=mapped released=current
+    registry_admin lifecycle pds1 retire
+    registry_admin show pds1 lifecycle=retired
+    drain_phase guarded
+    ;;
+  registry-drain-cancel)
+    require_state
+    require_fresh_project
+    prepare_incoming_access
+    # A stopped source, a cancel and a second run, in a project of its own
+    # because the other target retires pds1. The exit trap starts pds1 again,
+    # cancels a run left active and enables it, then removes the state.
+    drain_state=$(mktemp -d "$sandbox/.registry-drain.XXXXXX")
+    drain_restore() {
+      compose up -d --wait pds1 || return
+      registry_admin wait-healthy pds1 || return
+      if registry_admin drain-status pds1 state=active > /dev/null 2>&1; then registry_admin drain-cancel pds1 || return; fi
+      registry_admin show pds1 lifecycle=enabled > /dev/null 2>&1 || registry_admin lifecycle pds1 enable
+    }
+    trap 'result=$?; drain_restore || (( result )) || result=1; rm -rf -- "$drain_state" || (( result )) || result=1; printf "phase=%s status=finished exit=%s\n" "$command" "$result"; exit "$result"' EXIT
+    exit_on_signals
+    registry_admin show pds1 lifecycle=enabled health=healthy
+    registry_admin show pds2 lifecycle=enabled health=healthy
+    # Six accounts and a stopped source: the run holds while pds1 is down and
+    # finishes with no command once it is back.
+    drain_phase cancel-accounts
+    registry_admin drain-start pds1 pds2
+    registry_admin wait-drain pds1 state=active 'complete>=1'
+    compose stop pds1
+    registry_admin wait-unhealthy pds1
+    registry_admin wait-drain pds1 state=active sourceReadable=false
+    # Two worker intervals (30 s each) and a margin, sampled every second.
+    registry_admin drain-quiet pds1 70
+    compose up -d --wait pds1
+    registry_admin wait-healthy pds1
+    registry_admin wait-drain pds1 state=complete
+    drain_phase drained
+    registry_admin lifecycle pds1 enable
+    registry_admin show pds1 lifecycle=enabled
+    # Six more accounts, a cancel right after the first completion, enable.
+    drain_phase second-accounts
+    registry_admin drain-start pds1 pds2
+    registry_admin enable-refused pds1 PdsDrainConflict
+    registry_admin wait-drain pds1 state=active 'complete>=1'
+    registry_admin drain-cancel pds1
+    registry_admin wait-drain pds1 state=cancelled admitted=0 finishing=0
+    drain_phase cancelled
+    registry_admin lifecycle pds1 enable
+    registry_admin show pds1 lifecycle=enabled
+    drain_phase reenabled
+    registry_admin drain-start pds1 pds2
+    registry_admin wait-drain pds1 state=complete
+    drain_phase restarted
     ;;
   registry-mode-change)
     require_state
@@ -1477,7 +1619,7 @@ JS
     deno task sandbox status
     ;;
   *)
-    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|transfer-history|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|managed-create-barrier -- <browser driver command...>|registry-enroll|browser|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|incoming-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-empty|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
+    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|transfer-history|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|managed-create-barrier -- <browser driver command...>|registry-enroll|browser|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-empty|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
     echo 'all requires a fresh project fixture; down retains state and volumes. No implicit reset.'
     ;;
 esac

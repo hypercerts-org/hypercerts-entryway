@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   assertSummary,
+  execute,
   healthReached,
   inboundExpectation,
   inboundMismatches,
@@ -313,4 +314,248 @@ test("an inbound rotation's expected verifier answers follow its stages", () => 
   ]);
   assert.throws(() => inboundExpectation("other", [1, 2, 3]), /InvalidStage/);
   assert.throws(() => inboundExpectation("staged", [3]), /InvalidRevisions/);
+});
+
+// The drain commands against a fake CLI answering in the shape of
+// scripts/pds-registry.mjs. Nothing global is replaced.
+function fakeCli(answers) {
+  const calls = [];
+  const answer = async (command, options = {}) => {
+    calls.push({ command, ...options });
+    const value = answers[command];
+    return typeof value === "function" ? value(calls.length) : value;
+  };
+  return { calls, run: answer, runExpectingFailure: answer };
+}
+const go = (cli, line, waits) => execute(cli, line.split(" "), waits);
+const sent = (cli, command) =>
+  cli.calls.find((call) => call.command === command).body;
+const show = (lifecycle = "draining") => ({
+  host: { activeRevision: 2, lifecycleVersion: 5, lifecycle },
+});
+const zero = {
+  pending: 0,
+  admitted: 0,
+  complete: 0,
+  cancelled: 0,
+  abandoned: 0,
+};
+const run = (state, counts) => ({
+  ...{ hostId: "pds1", id: "run-1", state, version: 4 },
+  counts: { ...zero, ...counts },
+});
+const status = (state, counts, sourceReadable = true) => ({
+  ...run(state, counts),
+  finishing: 0,
+  errors: [],
+  gate: { sourceReadable, destinationEligible: true },
+});
+const patient = { timeoutMs: 5_000, pollMs: 1 };
+const expiring = { timeoutMs: 20, pollMs: 1 };
+
+test("drain-start and drain-cancel send exactly their fields, read from the host and the run", async () => {
+  const cli = fakeCli({
+    show: show("enabled"),
+    "drain-start": run("active", { pending: 3 }),
+    "drain-status": status("active", { pending: 3 }),
+    "drain-cancel": run("cancelled", { cancelled: 3 }),
+  });
+  assert.equal((await go(cli, "drain-start pds1 pds2")).items, 3);
+  const start = { ...sent(cli, "drain-start"), commandKey: 0 };
+  assert.deepEqual(start, {
+    ...{ revision: 2, expectedLifecycleVersion: 5, targetHostId: "pds2" },
+    commandKey: 0,
+  });
+  assert.equal((await go(cli, "drain-cancel pds1")).state, "cancelled");
+  assert.deepEqual(sent(cli, "drain-cancel"), {
+    drainId: "run-1",
+    expectedVersion: 4,
+  });
+  const done = fakeCli({ "drain-status": status("complete", { complete: 3 }) });
+  await assert.rejects(go(done, "drain-cancel pds1"), /NoActiveDrain/);
+  assert.equal(done.calls.length, 1);
+  const late = fakeCli({
+    "drain-status": status("active", { pending: 3 }),
+    "drain-cancel": run("cancelled", { complete: 3 }),
+  });
+  await assert.rejects(go(late, "drain-cancel pds1"), /before the cancel/);
+});
+
+test("drain-status asserts state, counts and gate; wait-drain polls only drain-status and times out naming what it waits for", async () => {
+  const cli = fakeCli({
+    "drain-status": status("active", { complete: 1, pending: 2 }, false),
+  });
+  const holds =
+    "drain-status pds1 state=active items=3 complete>=1 sourceReadable=false";
+  assert.equal((await go(cli, holds)).items, 3);
+  await assert.rejects(
+    go(cli, "drain-status pds1 complete>=2"),
+    /complete: expected >=2, got 1/,
+  );
+  await assert.rejects(
+    go(cli, "drain-status pds1 nokey=1"),
+    /InvalidExpectation/,
+  );
+  const none = fakeCli({ "drain-status": { drain: null } });
+  assert.deepEqual(await go(none, "drain-status pds1 state=none"), {
+    state: "none",
+  });
+  const moving = fakeCli({
+    "drain-status": (n) =>
+      status(n < 3 ? "active" : "complete", { complete: n }),
+  });
+  const reached = await go(
+    moving,
+    "wait-drain pds1 complete complete>=3",
+    patient,
+  );
+  assert.equal(reached.waited, "state=complete complete>=3");
+  assert.ok(moving.calls.every((call) => call.command === "drain-status"));
+  await assert.rejects(
+    go(cli, "wait-drain pds1 complete", expiring),
+    /Timed out waiting for state=complete: state: expected =complete, got active/,
+  );
+});
+
+test("drain-quiet fails only when an item leaves pending or the source becomes readable", async () => {
+  const steady = fakeCli({
+    "drain-status": (n) =>
+      status("active", { complete: 1, pending: 2, admitted: n % 2 }, false),
+  });
+  assert.ok(
+    (await go(steady, "drain-quiet pds1 1", { pollMs: 100 })).samples >= 5,
+  );
+  const leaving = fakeCli({
+    "drain-status": (n) =>
+      status(
+        "active",
+        { pending: n < 3 ? 3 : 2, admitted: n < 3 ? 0 : 1 },
+        false,
+      ),
+  });
+  await assert.rejects(
+    go(leaving, "drain-quiet pds1 1", { pollMs: 1 }),
+    /The run changed: pending 3 -> 2/,
+  );
+  const readable = fakeCli({
+    "drain-status": status("active", { pending: 3 }),
+  });
+  await assert.rejects(
+    go(readable, "drain-quiet pds1 1"),
+    /source is readable/,
+  );
+});
+
+test("drain-resumed needs the same run, begun before the restart with items open, and waits for all complete", async () => {
+  const resumed = fakeCli({
+    "drain-status": (n) =>
+      status(n < 3 ? "active" : "complete", {
+        complete: n < 3 ? 2 : 6,
+        pending: n < 3 ? 4 : 0,
+      }),
+  });
+  const result = await go(resumed, "drain-resumed pds1 run-1 1", patient);
+  assert.equal(result.waited, "state=complete complete=6");
+  const mismatch = fakeCli({
+    "drain-status": status("active", { pending: 3 }),
+  });
+  await assert.rejects(
+    go(mismatch, "drain-resumed pds1 run-9 1"),
+    /Another run/,
+  );
+  const early = fakeCli({
+    "drain-status": status("complete", { complete: 6 }),
+  });
+  await assert.rejects(
+    go(early, "drain-resumed pds1 run-1 6"),
+    /proved nothing/,
+  );
+});
+
+test("retire-refused and enable-refused pass only for 409 with the named code on an unchanged host", async () => {
+  const refusing = (code, after = "draining") =>
+    fakeCli({
+      show: (n) => show(n > 2 ? after : "draining"),
+      lifecycle: { status: 409, code },
+    });
+  const retiring = refusing("PdsRetirementBlocked");
+  await go(retiring, "retire-refused pds1 PdsRetirementBlocked");
+  assert.equal(sent(retiring, "lifecycle").command, "retire");
+  const enabling = refusing("PdsDrainConflict");
+  await go(enabling, "enable-refused pds1 PdsDrainConflict");
+  assert.equal(sent(enabling, "lifecycle").command, "enable");
+  const retire = "retire-refused pds1 PdsRetirementBlocked";
+  await assert.rejects(
+    go(refusing("PdsLifecycleConflict"), retire),
+    /PdsLifecycleConflict/,
+  );
+  await assert.rejects(
+    go(refusing("PdsRetirementBlocked", "retired"), retire),
+    /retire changed host/,
+  );
+});
+
+test("release-retention sends the counts just read and all three acknowledgements; retirement-status asserts the report", async () => {
+  const obligations = {
+    retainedSources: 3,
+    reservedKeys: 1,
+    deletedAccounts: 0,
+  };
+  const none = { active: 0, deactivated: 0, provisioning: 0 };
+  const cli = fakeCli({
+    show: show(),
+    "retirement-status": {
+      references: "mapped",
+      placements: none,
+      operations: {
+        claimedArrivals: 0,
+        outboundMoves: 0,
+        uncertainAttempts: 0,
+        drain: "none",
+      },
+      obligations,
+      released: { releasedBy: "operator", current: true },
+    },
+    "release-retention": { releasedBy: "operator", obligations },
+  });
+  await go(cli, "release-retention pds1");
+  const acknowledgements = {
+    returnNoLongerPossible: true,
+    operatorOwnsPdsDataAndBackups: true,
+    spacesDataNotCarried: true,
+  };
+  assert.deepEqual(
+    { ...sent(cli, "release-retention"), commandKey: 0 },
+    {
+      ...{
+        expectedLifecycleVersion: 5,
+        expectedObligations: obligations,
+        acknowledgements,
+      },
+      commandKey: 0,
+    },
+  );
+  const report =
+    "retirement-status pds1 references=mapped retainedSources=3 released=current";
+  assert.equal((await go(cli, report)).active, 0);
+  await assert.rejects(
+    go(cli, `${report} drain=active`),
+    /drain: expected =active, got none/,
+  );
+});
+
+test("measure-reads times one drain-status and one show and reports the item count", async () => {
+  const cli = fakeCli({
+    "drain-status": status("complete", { complete: 3 }),
+    show: show(),
+  });
+  const result = await go(cli, "measure-reads pds1");
+  assert.deepEqual(
+    cli.calls.map((call) => call.command),
+    ["drain-status", "show"],
+  );
+  assert.equal(result.items, 3);
+  assert.ok(
+    Number.isInteger(result.drainStatusMs) && Number.isInteger(result.showMs),
+  );
 });

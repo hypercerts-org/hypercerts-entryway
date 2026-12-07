@@ -17,6 +17,12 @@
 //   stage <host> outbound|inbound
 //   promote <host> [--mode-declared]
 //   revoke-callback <host> <revision> | rewrap <keyId> | status
+// Drain and retirement (the operator's CLI calls; `lifecycle` also retires):
+//   drain-start <host> <target> | drain-cancel <host> | measure-reads <host>
+//   drain-status|retirement-status <host> [key=value|key>=n ...]
+//   wait-drain <host> <state|key=value|key>=n> ... | drain-quiet <host> <secs>
+//   drain-resumed <host> <runId> <completeBefore>   same run, ends complete
+//   retire-refused|enable-refused <host> <code> | release-retention <host>
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -28,6 +34,18 @@ import { readSandboxConfig } from "./sandbox-hosts.mjs";
 const MAX_KEY_LENGTH = 128;
 const HEALTH_WAIT_MS = 60_000;
 const FIXTURE_DECLARATION = "fixture-declaration=configurationApplied";
+// A drain moves one account per 30 s worker pass.
+const DRAIN_WAITS = { timeoutMs: 600_000, pollMs: 1_000 };
+const ITEM_STATES = [
+  "pending",
+  "admitted",
+  "complete",
+  "cancelled",
+  "abandoned",
+];
+// What a held run must keep: no item leaves `pending` while the source is
+// unreadable (admitted moves may finish or fail meanwhile).
+const HELD = ["pending", "sourceReadable"];
 
 /** A unique client key of at most 128 characters. */
 export function uniqueKey(label, hostId) {
@@ -326,7 +344,189 @@ async function promote(cli, hostId, modeDeclared) {
   };
 }
 
-async function execute(cli, [command, ...rest]) {
+/** The non-secret facts of a drain run; `state=none` without one. */
+export function drainSummary(result) {
+  if (result.drain === null) return { state: "none" };
+  const { hostId, id, state, version, counts } = result;
+  const { finishing = 0, errors = [] } = result;
+  return {
+    hostId,
+    id,
+    state,
+    version,
+    items: ITEM_STATES.reduce((sum, name) => sum + counts[name], 0),
+    ...counts,
+    finishing,
+    errors: errors.length,
+    sourceReadable: result.gate?.sourceReadable ?? null,
+  };
+}
+
+/** The non-secret facts of a `retirement-status` result. */
+export function retirementSummary(report) {
+  const { references, placements, operations, obligations, released } = report;
+  const kept = released?.current ? "current" : released ? "stale" : "none";
+  return {
+    references,
+    ...placements,
+    ...operations,
+    ...obligations,
+    released: kept,
+  };
+}
+
+/** Each `key=value` or `key>=n` expectation that does not hold. */
+export function expectationFailures(summary, expectations) {
+  return expectations.flatMap((expectation) => {
+    const [, key, operator, wanted] =
+      /^(\w+)(>=|=)(.+)$/.exec(expectation) ?? [];
+    assert.ok(Object.hasOwn(summary, key), "InvalidExpectation");
+    const holds =
+      operator === "="
+        ? String(summary[key]) === wanted
+        : summary[key] >= Number(wanted);
+    return holds
+      ? []
+      : [`${key}: expected ${operator}${wanted}, got ${summary[key]}`];
+  });
+}
+
+function assertHolds(summary, expectations) {
+  const failed = expectationFailures(summary, expectations);
+  assert.equal(failed.length, 0, failed.join("; "));
+  return summary;
+}
+
+/** A lifecycle command the product must refuse with `code`, leaving the host as it was. */
+async function lifecycleRefused(cli, hostId, action, code) {
+  const { host } = await cli.run("show", { host: hostId });
+  const failure = await cli.runExpectingFailure("lifecycle", {
+    host: hostId,
+    body: lifecycleBody(host, action, uniqueKey(`${action}-refused`, hostId)),
+  });
+  assert.deepEqual(failure, { status: 409, code });
+  const after = await cli.run("show", { host: hostId });
+  assert.equal(after.host.lifecycle, host.lifecycle, `${action} changed host`);
+  return { hostId, action, refused: code, lifecycle: after.host.lifecycle };
+}
+
+async function drainCommand(
+  cli,
+  [command, hostId, ...rest],
+  { timeoutMs, pollMs },
+) {
+  const status = () => cli.run("drain-status", { host: hostId });
+  const summary = async () => drainSummary(await status());
+  const waitFor = async (wanted) => {
+    const started = Date.now();
+    for (;;) {
+      const current = await summary();
+      const failed = expectationFailures(current, wanted);
+      if (failed.length === 0)
+        return {
+          ...current,
+          waited: wanted.join(" "),
+          waitedMs: Date.now() - started,
+        };
+      if (Date.now() - started > timeoutMs)
+        throw new Error(
+          `Timed out waiting for ${wanted.join(" ")}: ${failed.join("; ")}`,
+        );
+      await delay(pollMs);
+    }
+  };
+  switch (command) {
+    case "drain-start": {
+      const { host } = await cli.run("show", { host: hostId });
+      return drainSummary(
+        await cli.run(command, {
+          host: hostId,
+          body: {
+            revision: host.activeRevision,
+            expectedLifecycleVersion: host.lifecycleVersion,
+            targetHostId: rest[0],
+            commandKey: uniqueKey("drain", hostId),
+          },
+        }),
+      );
+    }
+    case "drain-status":
+      return assertHolds(await summary(), rest);
+    case "drain-cancel": {
+      const run = await status();
+      assert.equal(run.state, "active", "NoActiveDrain");
+      const body = { drainId: run.id, expectedVersion: run.version };
+      const result = drainSummary(
+        await cli.run(command, { host: hostId, body }),
+      );
+      assert.ok(
+        result.cancelled >= 1,
+        "The drain finished before the cancel; the phase proved nothing",
+      );
+      return result;
+    }
+    case "wait-drain":
+      return waitFor(
+        rest.map((item) => (/^[a-z]+$/.test(item) ? `state=${item}` : item)),
+      );
+    case "drain-resumed": {
+      // After a restart: the run begun before it, with items still open when
+      // it began, ends complete with no command.
+      const [runId, completeBefore] = rest;
+      const run = await summary();
+      assert.equal(
+        run.id,
+        runId,
+        "Another run is the latest after the restart",
+      );
+      assert.ok(
+        Number(completeBefore) < run.items,
+        "The drain finished before the restart; the phase proved nothing",
+      );
+      return waitFor(["state=complete", `complete=${run.items}`]);
+    }
+    case "drain-quiet": {
+      // The run must stay exactly as it is for the given seconds, sampled each poll.
+      assert.match(rest[0], /^[1-9]\d{0,3}$/, "InvalidArguments");
+      const first = await summary();
+      assert.equal(first.state, "active", "NoActiveDrain");
+      assert.equal(first.sourceReadable, false, "The source is readable");
+      const end = Date.now() + Number(rest[0]) * 1000;
+      let samples = 1;
+      for (; Date.now() < end; samples++) {
+        await delay(pollMs);
+        const next = await summary();
+        for (const key of HELD)
+          assert.equal(
+            next[key],
+            first[key],
+            `The run changed: ${key} ${first[key]} -> ${next[key]}`,
+          );
+      }
+      return { ...first, heldSeconds: Number(rest[0]), samples };
+    }
+    default: {
+      // measure-reads: wall time of one CLI call each, process start included.
+      const time = async (read) => {
+        const start = performance.now();
+        return {
+          value: await read(),
+          ms: Math.round(performance.now() - start),
+        };
+      };
+      const drain = await time(summary);
+      const show = await time(() => cli.run("show", { host: hostId }));
+      return {
+        hostId,
+        items: drain.value.items,
+        drainStatusMs: drain.ms,
+        showMs: show.ms,
+      };
+    }
+  }
+}
+
+export async function execute(cli, [command, ...rest], waits = DRAIN_WAITS) {
   switch (command) {
     case "show": {
       const [hostId, ...expectations] = rest;
@@ -346,7 +546,10 @@ async function execute(cli, [command, ...rest]) {
     }
     case "lifecycle": {
       const [hostId, action] = rest;
-      assert.ok(["enable", "drain"].includes(action), "InvalidLifecycle");
+      assert.ok(
+        ["enable", "drain", "retire"].includes(action),
+        "InvalidLifecycle",
+      );
       const { host } = await cli.run("show", { host: hostId });
       const commandKey = uniqueKey(action, hostId);
       const result = await cli.run("lifecycle", {
@@ -391,6 +594,47 @@ async function execute(cli, [command, ...rest]) {
     }
     case "rewrap":
       return cli.run("rewrap", { args: ["--active-key-id", rest[0]] });
+    case "drain-start":
+    case "drain-status":
+    case "drain-cancel":
+    case "wait-drain":
+    case "drain-resumed":
+    case "drain-quiet":
+    case "measure-reads":
+      return drainCommand(cli, [command, ...rest], waits);
+    case "retirement-status": {
+      const [hostId, ...expectations] = rest;
+      const report = await cli.run(command, { host: hostId });
+      return assertHolds(retirementSummary(report), expectations);
+    }
+    case "retire-refused":
+    case "enable-refused":
+      return lifecycleRefused(cli, rest[0], command.split("-")[0], rest[1]);
+    case "release-retention": {
+      const [hostId] = rest;
+      const { host } = await cli.run("show", { host: hostId });
+      const { obligations } = await cli.run("retirement-status", {
+        host: hostId,
+      });
+      const result = await cli.run(command, {
+        host: hostId,
+        body: {
+          expectedLifecycleVersion: host.lifecycleVersion,
+          expectedObligations: obligations,
+          acknowledgements: {
+            returnNoLongerPossible: true,
+            operatorOwnsPdsDataAndBackups: true,
+            spacesDataNotCarried: true,
+          },
+          commandKey: uniqueKey("release", hostId),
+        },
+      });
+      return {
+        hostId,
+        releasedBy: result.releasedBy,
+        obligations: result.obligations,
+      };
+    }
     case "status":
       return cli.run("status");
     default:
