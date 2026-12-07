@@ -606,12 +606,15 @@ test("an item whose DID is far longer than a command key can be admitted and fin
   );
 });
 
-test("read reports the latest run with at most 50 errored items in a stable order", async (t) => {
+test("read reports the latest run with the 50 lowest errored DIDs in DID order", async (t) => {
   const { drains, place, db } = await fixture(t);
   await place("source", "alice");
   const run = await drains.start("source", start());
   const now = await db.databaseTime();
-  for (let index = 0; index < 55; index++)
+  // Inserted in a shuffled order that is neither ascending nor descending, so
+  // the storage order cannot stand in for the DID order the port promises.
+  for (let step = 0; step < 55; step++) {
+    const index = (step * 17) % 55;
     await db.insert("pds_host_drain_items", {
       drain_id: run.id,
       did: `did:plc:err${String(index).padStart(3, "0")}`,
@@ -620,13 +623,39 @@ test("read reports the latest run with at most 50 errored items in a stable orde
       created_at: now,
       updated_at: now,
     });
+  }
   const report = await drains.read("source");
   assert.equal(report.counts.pending, 56);
-  assert.equal(report.errors.length, 50);
   assert.deepEqual(
-    report.errors.map((entry) => entry.did),
-    report.errors.map((entry) => entry.did).sort(),
+    report.errors,
+    Array.from({ length: 50 }, (_, index) => ({
+      did: `did:plc:err${String(index).padStart(3, "0")}`,
+      errorCode: "Boom",
+    })),
   );
-  assert.ok(report.errors.every((entry) => entry.errorCode === "Boom"));
   assert.equal(await drains.read("target"), null);
+});
+
+test("a re-admitted item carries no error code from the transfer it replaces", async (t) => {
+  const { drains, place } = await fixture(t);
+  await place("source", "alice");
+  const did = didFor("alice");
+  const run = await drains.start("source", start());
+  await drains.recordAdmitted(run.id, did, "transfer-1");
+  await drains.recordOutcome(run.id, did, "transfer-1", {
+    state: "pending",
+    errorCode: "TransferRejected",
+  });
+  assert.deepEqual((await drains.read("source")).errors, [
+    { did, errorCode: "TransferRejected" },
+  ]);
+  await drains.recordAdmitted(run.id, did, "transfer-2");
+  const report = await drains.read("source");
+  assert.equal(report.counts.admitted, 1);
+  assert.deepEqual(report.errors, []);
+  await drains.recordOutcome(run.id, did, "transfer-2", {
+    state: "complete",
+    errorCode: null,
+  });
+  assert.equal((await drains.complete(run.id, 1)).counts.complete, 1);
 });
