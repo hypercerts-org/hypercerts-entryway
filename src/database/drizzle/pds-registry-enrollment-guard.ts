@@ -366,16 +366,6 @@ async function assertNoUndecodedProductRows(db: DatabaseExecutor) {
     )
       throw new Error("PdsEnrollmentReferencesUnmapped");
   }
-  // Sign-in OTP mail belongs to the browser identity, independently of any
-  // PDS. Unknown mail purposes remain a conservative reference blocker.
-  for (const message of await db.read("mail_outbox")) {
-    if (
-      (message.purpose === "pds-health" && message.message_kind === "admin") ||
-      (message.purpose === "sign-in" && message.message_kind === "otp")
-    )
-      continue;
-    throw new Error("PdsEnrollmentReferencesUnmapped");
-  }
 }
 
 /**
