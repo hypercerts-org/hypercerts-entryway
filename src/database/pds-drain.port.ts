@@ -13,6 +13,14 @@ export interface PdsDrainStartRequest {
   expectedLifecycleVersion: number;
   /** Named destination. Optional at the store; the caller decides whether to require it. */
   targetHostId?: string;
+  /**
+   * Identifies this start for replay. On an `enabled` host it is also recorded
+   * as the host's lifecycle command key for the `drain` transition, so drain
+   * starts and lifecycle commands share one key space per host: a drain start
+   * whose key an earlier lifecycle command used, or a lifecycle command that
+   * reuses a drain start's key, is refused as `PdsLifecycleConflict` and
+   * writes nothing.
+   */
   commandKey: string;
 }
 
@@ -54,6 +62,10 @@ export interface PdsDrainReport extends PdsDrain {
 
 /** Internal storage only. Callers must authenticate the operator separately. */
 export interface PdsDrainStore {
+  /**
+   * A replay (same host, same key, same request) returns that run as it is
+   * now: its current state, counts and completion, not the first response.
+   */
   start(hostId: string, request: PdsDrainStartRequest): Promise<PdsDrain>;
   /** Adds a pending item for each account now on the host that has none. Returns how many. */
   topUp(drainId: string): Promise<number>;
@@ -63,17 +75,23 @@ export interface PdsDrainStore {
   /** Open items, least recently updated first: a just-tried item comes last. */
   listOpen(drainId: string, limit: number): Promise<PdsDrainOpenItem[]>;
   /**
-   * Admits an item under `transferId`, before its move is started. A run has
-   * one progressing move at a time, across the deployment: the call is
-   * `PdsDrainConflict` while another item of the run is `admitted` with no
-   * error code, as that item's move is progressing. An item that carries an
-   * error code does not hold its run.
+   * Admits an item under `transferId`, before its move is started. An id
+   * that another item holds is `PdsDrainConflict`, whatever the item's
+   * state. A run has one progressing move at a time, across the deployment:
+   * the call is `PdsDrainConflict` while another item of the run is
+   * `admitted` with no error code, as that item's move is progressing. An
+   * item that carries an error code does not hold its run.
    *
-   * A pending item becomes `admitted`. Calling again for an item already
-   * `admitted` under the same id is a no-op while it has no error code and
-   * no other move of the run is progressing (it is the progressing move
-   * itself), and restarts it when it has one: the code is cleared and the
-   * move is called again under the saved id.
+   * A `pending` item passes that check and becomes `admitted`, the id saved
+   * and the error code cleared, so `read` does not list a newly admitted
+   * item as blocked on the error of the transfer it replaces. Calling again
+   * for an item already `admitted` under the same id is a no-op while it
+   * has no error code and no other move of the run is progressing (it is
+   * the progressing move itself), and restarts it when it has one: the
+   * check runs, then the code is cleared and the move is called again under
+   * the saved id. Both leave the item with no error code. An `admitted`
+   * item under another id, and an item that is neither `pending` nor
+   * `admitted`, are `PdsDrainConflict`.
    */
   recordAdmitted(
     drainId: string,

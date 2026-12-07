@@ -2,9 +2,11 @@ import { and, eq, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
 import { isValidDid } from "@atproto/syntax";
 import type { DatabaseExecutor, StoredRow, TableName } from "../executor.js";
 import { assertCompletedSignupReferences } from "./pds-signup-reference-proof.js";
+import { pdsModeWorkPurposes } from "../pds-registry.port.js";
 import type {
   PdsHostConfiguration,
   PdsHostRevision,
+  PdsModeWorkPurpose,
 } from "../pds-registry.port.js";
 
 /**
@@ -416,15 +418,6 @@ export async function assertNoPdsHostReferences(
   await assertNoUndecodedProductRows(db);
 }
 
-const modeWorkPurposes = [
-  "incoming-arrival",
-  "external-migration",
-  "managed-migration",
-  "registration",
-  "unbound-key",
-] as const;
-export type PdsModeWorkPurpose = (typeof modeWorkPurposes)[number];
-
 export interface PdsUnfinishedModeWork {
   /** Claimed arrivals that are neither completed nor cancelled. */
   claimedArrivals: number;
@@ -459,13 +452,13 @@ export async function unfinishedModeWork(
     })
   ).length;
   const counts = Object.fromEntries(
-    modeWorkPurposes.map((purpose) => [purpose, 0]),
+    pdsModeWorkPurposes.map((purpose) => [purpose, 0]),
   ) as Record<PdsModeWorkPurpose, number>;
   const held = await db.read("pds_placement_reservations", {
     where: and(
       eq(reservations.host_id, hostId),
       inArray(reservations.state, ["reserved", "dispatched"]),
-      inArray(reservations.purpose, [...modeWorkPurposes]),
+      inArray(reservations.purpose, [...pdsModeWorkPurposes]),
     )!,
   });
   const finished = new Set(

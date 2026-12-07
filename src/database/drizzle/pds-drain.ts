@@ -299,6 +299,7 @@ export function createPdsDrainStore(
           {
             state: "admitted",
             transfer_id: transferId,
+            last_error_code: null,
             updated_at: await db.databaseTime(),
           },
           and(
