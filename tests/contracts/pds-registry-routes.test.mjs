@@ -1632,3 +1632,245 @@ test("lifecycle enable is refused while a run is active, and after a cancel brin
   );
   await f.place("host", "late");
 });
+
+const releasePath = (hostId = "host") =>
+  `${showPath(hostId)}/retention/release`;
+const statusPath = (hostId = "host") => `${showPath(hostId)}/retirement`;
+const acknowledged = {
+  returnNoLongerPossible: true,
+  operatorOwnsPdsDataAndBackups: true,
+  spacesDataNotCarried: true,
+};
+/** A serving app whose host `host` was drained with one deleted account's row
+ * left on it (lifecycle version 2); the request that releases it. */
+async function drainedWithDeletedRow(t) {
+  const f = await servingApp(t);
+  const admin = f.basic(f.config.adminPassword);
+  // The row alone, as storage leaves it: no placement record the proof would
+  // have to decode beside it.
+  await createAccountStorage(f.db, async () => true).insertAccount({
+    did: didFor("gone"),
+    email: "gone@example.test",
+    handle: "gone.example.test",
+    pdsId: "host",
+    pdsUrl: "https://host.example/",
+    pdsRevision: 1,
+    status: "deleted",
+  });
+  const drained = await post(f.serving, `${showPath()}/lifecycle`, admin, {
+    command: "drain",
+    revision: 1,
+    expectedLifecycleVersion: 1,
+    commandKey: "drain",
+  });
+  assert.equal(drained.status, 200);
+  return {
+    ...f,
+    admin,
+    request: {
+      expectedLifecycleVersion: 2,
+      expectedObligations: {
+        retainedSources: 0,
+        reservedKeys: 0,
+        deletedAccounts: 1,
+      },
+      acknowledgements: acknowledged,
+      commandKey: "release-one",
+    },
+    releases: () => f.db.read("pds_host_retention_releases"),
+  };
+}
+/** Every string a JSON value holds, not its keys. */
+const stringsOf = (value) =>
+  typeof value === "string"
+    ? [value]
+    : Object.values(value ?? {}).flatMap(stringsOf);
+const tableRows = async (db) =>
+  Object.fromEntries(
+    await Promise.all(
+      Object.keys(db.tables).map(async (name) => [
+        name,
+        (await db.read(name))
+          .map((row) =>
+            JSON.stringify(row, (_key, item) =>
+              typeof item === "bigint" ? String(item) : item,
+            ),
+          )
+          .sort((a, b) => Number(a > b) - Number(a < b)),
+      ]),
+    ),
+  );
+
+test("an administrator releases a drained host's retention and reads its status; nothing says anything was removed", async (t) => {
+  const f = await drainedWithDeletedRow(t);
+  const read = async () => json(await get(f.serving, statusPath(), f.admin));
+  const before = await read();
+  assert.equal(before.references, "blocked");
+  assert.equal(before.report.deletedAccounts, 1);
+  assert.equal(before.report.retention.released, null);
+
+  const released = await post(f.serving, releasePath(), f.admin, f.request);
+  assert.equal(released.status, 200);
+  const record = json(released);
+  assert.deepEqual(record, {
+    hostId: "host",
+    releasedBy: "operator",
+    releasedAt: record.releasedAt,
+    obligations: f.request.expectedObligations,
+    note: record.note,
+  });
+  assert.match(record.note, /released by the operator/i);
+  assert.match(record.note, /nothing was removed/i);
+  assert.equal(Number.isSafeInteger(record.releasedAt), true);
+  assert.deepEqual((await f.releases()).length, 1);
+
+  const after = await read();
+  assert.equal(after.references, "mapped");
+  assert.deepEqual(after.report.retention.released, {
+    releasedBy: "operator",
+    releasedAt: record.releasedAt,
+    obligations: f.request.expectedObligations,
+    current: true,
+  });
+  for (const text of [...stringsOf(record), ...stringsOf(after)])
+    assert.doesNotMatch(text, /deleted|erased|purged/i);
+
+  const retired = await post(f.serving, `${showPath()}/lifecycle`, f.admin, {
+    command: "retire",
+    revision: 1,
+    expectedLifecycleVersion: 2,
+    commandKey: "retire",
+  });
+  assert.equal(retired.status, 200);
+  assert.equal(json(retired).lifecycle, "retired");
+});
+
+test("release and status answer the administrator only, and a refused caller changes nothing", async (t) => {
+  const f = await drainedWithDeletedRow(t);
+  const before = await tableRows(f.db);
+  for (const authorization of [
+    undefined,
+    f.basic("wrong"),
+    f.basic(f.seeded.credentials.host.inboundToken),
+  ]) {
+    const release = await post(
+      f.serving,
+      releasePath(),
+      authorization,
+      f.request,
+    );
+    const status = await get(f.serving, statusPath(), authorization);
+    for (const refused of [release, status]) {
+      assert.equal(refused.status, 401);
+      assert.equal(refused.text.includes(didFor("gone")), false);
+    }
+  }
+  assert.deepEqual(await tableRows(f.db), before);
+});
+
+test("a release takes exactly its four fields, each acknowledgement the boolean true, and writes nothing for another body", async (t) => {
+  const f = await drainedWithDeletedRow(t);
+  const { request } = f;
+  const without = (object, key) => {
+    const { [key]: _omitted, ...rest } = object;
+    return rest;
+  };
+  const bodies = [
+    { ...request, extra: 1 },
+    ...Object.keys(request).map((key) => without(request, key)),
+    ...[-1, 1.5, "2", null].map((value) => ({
+      ...request,
+      expectedLifecycleVersion: value,
+    })),
+    ...["", "k".repeat(129), 5, null].map((value) => ({
+      ...request,
+      commandKey: value,
+    })),
+    ...Object.keys(request.expectedObligations).flatMap((key) => [
+      ...[-1, 1.5, "1", null, Number.MAX_SAFE_INTEGER + 1].map((value) => ({
+        ...request,
+        expectedObligations: { ...request.expectedObligations, [key]: value },
+      })),
+      {
+        ...request,
+        expectedObligations: without(request.expectedObligations, key),
+      },
+    ]),
+    {
+      ...request,
+      expectedObligations: { ...request.expectedObligations, extra: 1 },
+    },
+    ...Object.keys(acknowledged).flatMap((key) => [
+      ...[false, "true", 1, null].map((value) => ({
+        ...request,
+        acknowledgements: { ...acknowledged, [key]: value },
+      })),
+      { ...request, acknowledgements: without(acknowledged, key) },
+    ]),
+    { ...request, acknowledgements: { ...acknowledged, extra: true } },
+    { ...request, acknowledgements: [] },
+    [],
+    "release",
+    null,
+  ];
+  for (const body of bodies) {
+    const refused = await post(f.serving, releasePath(), f.admin, body);
+    assert.equal(refused.status, 400, JSON.stringify(body));
+    assert.equal(json(refused).error, "InvalidRequest");
+  }
+  assert.deepEqual(await f.releases(), []);
+});
+
+test("a release the store refuses is 409 with its own code and writes nothing; a released host cannot be enabled", async (t) => {
+  const f = await drainedWithDeletedRow(t);
+  const before = await tableRows(f.db);
+  const wrong = await post(f.serving, releasePath(), f.admin, {
+    ...f.request,
+    expectedObligations: {
+      ...f.request.expectedObligations,
+      deletedAccounts: 2,
+    },
+  });
+  assert.deepEqual(
+    [wrong.status, json(wrong).error],
+    [409, "PdsRetentionConflict"],
+  );
+  assert.deepEqual(await tableRows(f.db), before);
+
+  assert.equal(
+    (await post(f.serving, releasePath(), f.admin, f.request)).status,
+    200,
+  );
+  const enable = await post(f.serving, `${showPath()}/lifecycle`, f.admin, {
+    command: "enable",
+    revision: 1,
+    expectedLifecycleVersion: 2,
+    commandKey: "enable",
+  });
+  assert.deepEqual(
+    [enable.status, json(enable).error],
+    [409, "PdsRetentionConflict"],
+  );
+});
+
+test("retirement status reads blocked before the release, mapped after it, unmapped with a row the proof cannot read, and changes no row", async (t) => {
+  const f = await drainedWithDeletedRow(t);
+  const references = async () => {
+    const before = await tableRows(f.db);
+    const status = json(await get(f.serving, statusPath(), f.admin));
+    assert.deepEqual(await tableRows(f.db), before);
+    return status.references;
+  };
+  assert.equal(await references(), "blocked");
+  assert.equal(
+    (await post(f.serving, releasePath(), f.admin, f.request)).status,
+    200,
+  );
+  assert.equal(await references(), "mapped");
+  await f.db.set("unrecognized:namespace", "record", { note: "unknown" });
+  assert.equal(await references(), "unmapped");
+  assert.equal(
+    (await get(f.serving, statusPath("nowhere"), f.admin)).status,
+    404,
+  );
+});

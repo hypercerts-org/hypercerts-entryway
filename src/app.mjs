@@ -1,5 +1,6 @@
 import { createActiveDidTransferStore } from "./database/drizzle/active-did-transfer.js";
 import { createPdsDrainStore } from "./database/drizzle/pds-drain.js";
+import { createPdsRetention } from "./database/drizzle/pds-retention.js";
 import { HttpError } from "./http/http-error.mjs";
 import { mountChangePasswordRoute } from "./features/account-settings/change-password-route.js";
 import { mountOperationRecoveryRoutes } from "./features/account-settings/operation-recovery-routes.js";
@@ -310,6 +311,7 @@ export async function createApp({
     phase: registryRuntime.phase,
     keyStatus: () => pdsRegistryKeyStatus(db, registryKeyring),
     checks: registryRuntime.checks,
+    retention: createPdsRetention(db),
     outboundCheck: (revision, password) =>
       checkPdsOutbound(revision, config.issuer, password, registryTargets),
   });

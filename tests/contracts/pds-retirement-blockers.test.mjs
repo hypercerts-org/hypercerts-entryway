@@ -57,7 +57,7 @@ const nothing = {
     uncertainAttempts: 0,
     drain: "none",
   },
-  retention: { retainedSources: 0, reservedKeys: 0 },
+  retention: { retainedSources: 0, reservedKeys: 0, released: null },
   samples: { placements: [], outboundMoves: [], retainedSources: [] },
 };
 const stableJson = (value) =>
@@ -495,7 +495,7 @@ test("the report writes nothing: every table holds the same rows before and afte
       uncertainAttempts: 1,
       drain: "active",
     },
-    retention: { retainedSources: 1, reservedKeys: 1 },
+    retention: { retainedSources: 1, reservedKeys: 1, released: null },
     samples: {
       placements: [didFor("alice")],
       outboundMoves: [didFor("alice")],

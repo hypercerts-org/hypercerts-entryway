@@ -855,6 +855,29 @@ export const pds_host_lifecycle_events = table(
   ],
 );
 
+export const pds_host_retention_releases = table(
+  "pds_host_retention_releases",
+  {
+    id: text("id").primaryKey(),
+    host_id: text("host_id")
+      .notNull()
+      .references(() => pds_hosts.id),
+    command_key: text("command_key").notNull(),
+    request: text("request").notNull(),
+    retained_sources: count("retained_sources").notNull(),
+    reserved_keys: count("reserved_keys").notNull(),
+    deleted_accounts: count("deleted_accounts").notNull(),
+    digest: text("digest").notNull(),
+    created_at: count("created_at").notNull(),
+  },
+  (t) => [
+    uniqueIndex("pds_host_retention_release_command").on(
+      t.host_id,
+      t.command_key,
+    ),
+  ],
+);
+
 export const pds_host_drains = table(
   "pds_host_drains",
   {

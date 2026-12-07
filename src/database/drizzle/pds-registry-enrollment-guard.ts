@@ -2,7 +2,10 @@ import { and, eq, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
 import { isValidDid } from "@atproto/syntax";
 import type { DatabaseExecutor, StoredRow, TableName } from "../executor.js";
 import { assertCompletedSignupReferences } from "./pds-signup-reference-proof.js";
-import type { ReferenceKind } from "./pds-reference-proof.js";
+import {
+  allReferenceKinds,
+  type ReferenceKind,
+} from "./pds-reference-proof.js";
 import { pdsModeWorkPurposes } from "../pds-registry.port.js";
 import type {
   PdsHostConfiguration,
@@ -292,8 +295,16 @@ async function assertAccountHostReference(
   hostId: string,
   identities: Set<string>,
   endpoints: Set<string>,
+  refusing: ReadonlySet<ReferenceKind> | undefined,
 ): Promise<void> {
   const reference = accountHostReference(account);
+  // A deleted account's row on the host is a retention reference (DR-1 class
+  // R3): it refuses only when `retention` refuses.
+  if (account.pds_id === hostId && account.status === "deleted") {
+    if ((refusing ?? allReferenceKinds).has("retention"))
+      throw new Error("PdsEnrollmentReferencesExist");
+    return;
+  }
   const url = canonicalEndpoint(reference.pdsUrl);
   if (
     account.pds_id === hostId ||
@@ -400,6 +411,7 @@ export async function assertNoPdsHostReferences(
       hostId,
       identities,
       endpoints,
+      refusing,
     );
   await assertCompletedSignupReferences(
     db,

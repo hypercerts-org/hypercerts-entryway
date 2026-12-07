@@ -58,6 +58,7 @@ test("registry and arrival refusal codes reach the log event, unknown codes do n
     "PdsDrainConflict",
     "PdsLifecycleIneligible",
     "PdsRetirementBlocked",
+    "PdsRetentionConflict",
     "ArrivalDestinationChanged",
     "AccountSelectionRequired",
     "RequiredSignerUnavailable",

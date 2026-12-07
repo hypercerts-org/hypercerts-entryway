@@ -38,6 +38,7 @@ const requestFileCommands = new Set([
   "lifecycle",
   "drain-start",
   "drain-cancel",
+  "release-retention",
 ]);
 const postCommands = new Set([
   "stage",
@@ -46,6 +47,7 @@ const postCommands = new Set([
   "lifecycle",
   "drain-start",
   "drain-cancel",
+  "release-retention",
   "check",
   "policy",
   "attest",
@@ -153,6 +155,68 @@ function drainStatus(result, host) {
           },
   };
 }
+const retentionNote =
+  "Released by the operator. Nothing was removed from any PDS; the retained copies and their backups stay with the operator.";
+const retentionCounts = ["retainedSources", "reservedKeys", "deletedAccounts"];
+/** The named counts of a result, each a safe integer, and nothing else. */
+function counts(value, names) {
+  if (!names.every((name) => Number.isSafeInteger(value?.[name])))
+    throw new Error("UnexpectedRetentionResult");
+  return Object.fromEntries(names.map((name) => [name, value[name]]));
+}
+/** What `release-retention` prints: the record, and that the operator released
+ * the obligations and nothing was removed. */
+function retentionRelease(result, host) {
+  if (
+    result?.hostId !== host ||
+    result.releasedBy !== "operator" ||
+    !Number.isSafeInteger(result.releasedAt)
+  )
+    throw new Error("UnexpectedRetentionResult");
+  return {
+    hostId: result.hostId,
+    releasedBy: "operator",
+    releasedAt: result.releasedAt,
+    obligations: counts(result.obligations, retentionCounts),
+    note: retentionNote,
+  };
+}
+/** What `retirement-status` prints: what is still placed or open on the host,
+ * the retained obligations, the latest release if any and the reference check. */
+function retirementStatus(result) {
+  const { report, references } = result ?? {};
+  const { placements, operations, retention } = report ?? {};
+  const { released } = retention ?? {};
+  if (
+    !["mapped", "blocked", "unmapped"].includes(references) ||
+    !["none", "active"].includes(operations?.drain) ||
+    (released !== null &&
+      (released?.releasedBy !== "operator" ||
+        typeof released.current !== "boolean" ||
+        !Number.isSafeInteger(released.releasedAt)))
+  )
+    throw new Error("UnexpectedRetirementStatusResult");
+  return {
+    references,
+    placements: counts(placements, ["active", "deactivated", "provisioning"]),
+    operations: {
+      ...counts(operations, [
+        "claimedArrivals",
+        "outboundMoves",
+        "uncertainAttempts",
+      ]),
+      drain: operations.drain,
+    },
+    obligations: counts({ ...retention, ...report }, retentionCounts),
+    released: released && {
+      releasedBy: "operator",
+      releasedAt: released.releasedAt,
+      obligations: counts(released.obligations, retentionCounts),
+      current: released.current,
+      note: retentionNote,
+    },
+  };
+}
 function requestBody(command, options, requestFileText) {
   if (requestFileText !== undefined) return JSON.parse(requestFileText);
   if (command === "check")
@@ -185,6 +249,8 @@ const hostSuffixes = {
   policy: "/policy",
   "policy-status": "/policy",
   show: "",
+  "release-retention": "/retention/release",
+  "retirement-status": "/retirement",
 };
 function requestPath(command, host) {
   if (Object.hasOwn(fixedPaths, command)) return fixedPaths[command];
@@ -213,6 +279,8 @@ function argumentsFor(argv) {
       "drain-start",
       "drain-status",
       "drain-cancel",
+      "release-retention",
+      "retirement-status",
       "status",
       "list",
       "check",
@@ -262,6 +330,8 @@ function argumentsFor(argv) {
     "drain-start",
     "drain-status",
     "drain-cancel",
+    "release-retention",
+    "retirement-status",
     "promote",
     "withdraw",
   ].includes(command);
@@ -381,6 +451,10 @@ try {
       printLine(JSON.stringify(run));
     } else if (command === "drain-status") {
       printLine(JSON.stringify(drainStatus(result, options["--host"])));
+    } else if (command === "release-retention") {
+      printLine(JSON.stringify(retentionRelease(result, options["--host"])));
+    } else if (command === "retirement-status") {
+      printLine(JSON.stringify(retirementStatus(result)));
     } else if (command === "revoke-callback") {
       if (result.revoked !== true)
         throw new Error("UnexpectedRevocationResult");

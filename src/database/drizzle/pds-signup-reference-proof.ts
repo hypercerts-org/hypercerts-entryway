@@ -24,6 +24,7 @@ import {
 } from "./pds-reference-proof.js";
 import { accountOperationDecoders } from "./pds-account-operation-proof.js";
 import { moveDecoder, refusedMove } from "./pds-move-reference-proof.js";
+import { standaloneKeyDecoder } from "./pds-standalone-key-proof.js";
 import {
   assertAccountPlaced,
   assertObservation,
@@ -321,6 +322,7 @@ const decoders: DecoderRegistry = {
   byKind: new Map([
     ["create", signupDecoder],
     [managedMoveKind, moveDecoder],
+    ["unbound-key", standaloneKeyDecoder],
   ]),
   unreservedByKind: new Map([
     ...accountOperationDecoders,
