@@ -225,7 +225,13 @@ async function world(t, { moves, activate = false } = {}) {
  * contract fixture's do, and answers the registry transport with a `Response`.
  * `kem` names the hosts that hold a KEM key (a 0.6.0-like PDS); a request in
  * `failures` is lost once, after the host served it.
- * `afterProbe` runs once a host answered a move's probe.
+ * `afterProbe` runs once a host answered a move's probe. `afterDirectory`
+ * names a destination's `createAccount` requests that it fails after it
+ * published the signed move and before it wrote the account.
+ * Each key reservation allocates a new repository key, and the repository is
+ * signed by the key its document names, as a PDS does; the host answers the
+ * keys it holds for an account, and an import replaces the repository of the
+ * account that asked, as a return needs.
  */
 async function referenceHosts({
   credentials,
@@ -234,11 +240,12 @@ async function referenceHosts({
   kem = {},
   failures = new Set(),
   afterProbe,
+  afterDirectory = new Set(),
 }) {
-  const keyOf = new Map();
+  const reserved = new Map(); // host id: every repository key its reservations allocated
   const kemOf = new Map();
   for (const id of hosts) {
-    keyOf.set(id, await Secp256k1Keypair.create());
+    reserved.set(id, []);
     kemOf.set(id, kem[id] ? await Secp256k1Keypair.create() : null);
   }
   const held = new Map(); // `${host}/${did}`: what the host holds
@@ -305,9 +312,11 @@ async function referenceHosts({
       });
     };
     let result;
-    if (method === "com.atproto.server.reserveSigningKey")
-      result = { signingKey: keyOf.get(id).did() };
-    else if (method === "com.atproto.server.reserveKemKey") {
+    if (method === "com.atproto.server.reserveSigningKey") {
+      const key = await Secp256k1Keypair.create();
+      reserved.get(id).push(key);
+      result = { signingKey: key.did() };
+    } else if (method === "com.atproto.server.reserveKemKey") {
       const key = kemOf.get(id);
       if (!key)
         return json(
@@ -323,6 +332,14 @@ async function referenceHosts({
       // The destination publishes the signed move; the registration's genesis
       // is the directory's first entry.
       if (!signup) await publish(did, body.plcOp);
+      if (afterDirectory.delete(`${id}/${method}`))
+        throw new Error(
+          "Simulated destination failure after the directory write, before its account record",
+        );
+      const key = reserved
+        .get(id)
+        .find((item) => item.did() === body.plcOp.verificationMethods.atproto);
+      if (!key) throw new Error(`No key of ${id} was reserved for ${did}`);
       const storage = new MemoryBlockstore();
       held.set(`${id}/${did}`, {
         handle: body.handle,
@@ -333,7 +350,7 @@ async function referenceHosts({
         repo: await Repo.create(
           storage,
           did,
-          keyOf.get(id),
+          key,
           signup
             ? [
                 {
@@ -346,12 +363,25 @@ async function referenceHosts({
             : [],
         ),
         storage,
+        key,
+        // The KEM key the account was created with, when its document names one.
+        kem: body.plcOp.verificationMethods.atproto_kem,
       });
       if (signup) carried.set(did, new Set([blobCid]));
       result = { accessJwt: "unused", handle: body.handle, did };
-    } else if (method === "com.atproto.repo.describeRepo")
+    } else if (method === "com.atproto.repo.describeRepo") {
       result = { handle: node()?.handle, did, didDoc: {} };
-    else if (method === "com.atproto.admin.getAccountInfo") {
+    } else if (method === "com.atproto.identity.getRecommendedDidCredentials") {
+      // The keys the host holds for the account: its repository's and, when
+      // it was created with one, its KEM key.
+      if (!node()) return json({ error: "AccountNotFound" }, 404);
+      result = {
+        verificationMethods: {
+          atproto: node().key.did(),
+          ...(node().kem ? { atproto_kem: node().kem } : {}),
+        },
+      };
+    } else if (method === "com.atproto.admin.getAccountInfo") {
       // Asked once the destination answered, whether or not it holds the actor.
       await afterProbe?.(id);
       if (!node()) return json({ error: "NotFound" }, 400);
@@ -377,11 +407,9 @@ async function referenceHosts({
         );
       return new Response(bytes, { headers: { "content-type": "text/plain" } });
     } else if (method === "com.atproto.repo.importRepo") {
-      // The one actor of this host that a move created and nothing imported yet.
-      const [pending] = [...held.keys()].filter(
-        (key) => key.startsWith(`${id}/`) && !held.get(key).imported,
-      );
-      const current = held.get(pending);
+      // The authenticated account's repository: a move's new actor, or the
+      // retained actor of a return.
+      const current = node();
       const parsed = await readCarWithRoot(Buffer.from(options.body));
       current.storage = new MemoryBlockstore(parsed.blocks);
       current.repo = await Repo.load(current.storage, parsed.root);
@@ -394,7 +422,7 @@ async function referenceHosts({
     } else if (method === "com.atproto.repo.applyWrites") {
       if (body.swapCommit !== String(node().repo.cid))
         return json({ error: "InvalidSwap" }, 400);
-      node().repo = await node().repo.applyWrites([], keyOf.get(id));
+      node().repo = await node().repo.applyWrites([], node().key);
     } else throw new Error(`Unexpected request ${id}/${method}`);
     if (failures.delete(`${id}/${method}`))
       throw new Error("Simulated connection loss after upstream commit");
@@ -3684,7 +3712,6 @@ function endedJournalAlterations(f, facts, other) {
     "originalStatus",
     "authorityOperationId",
     "phase",
-    "updatedAt",
   ])
     alterations[`the journal has no ${field}`] = without(field);
   return alterations;
@@ -3797,6 +3824,11 @@ function abandonedAlterations(f, facts) {
       "the reservation is on a revision that was never stored": reservation({
         revision: 2,
       }),
+      "the reservation is on a staged revision": update(
+        "pds_host_revisions",
+        { staged_incoming_migration: true },
+        sql`host_id = ${facts.history.value.targetPdsId}`,
+      ),
       "the journal names another destination": set("targetPdsId", "three"),
       "the operation is pending": operation({ pending: true }),
       "the operation is not complete": operation({ state: "running" }),
@@ -3859,6 +3891,7 @@ function abandonedAlterations(f, facts) {
     },
     // What the move may still hold, and is read with.
     read: {
+      "no day of its last update": without("updatedAt"),
       "a probe the destination turned down": attempt({ state: "rejected" }),
       "a second settled probe": () => again({}),
       "a drain's authorization": set("authorization", {
@@ -4093,15 +4126,16 @@ test("a move that ended without moving the account is read with what it may stil
   const f = await abandonedWorld(t, "one", "two");
   for (const [name, change] of Object.entries(abandonedAlterations(f, f).read))
     await t.test(name, () => f.accepted(change));
-  await t.test("a refused move's drain authorization", async (sub) => {
-    const g = await refusedWorld(sub, "one", "two");
-    await g.accepted(
-      latestJournal(g.db, g).set("authorization", {
-        kind: "host-drain",
-        drainId: "drain",
-      }),
-    );
-  });
+  const refused = await refusedWorld(t, "one", "two");
+  await t.test(
+    "a refused move with a drain authorization, and with no day of its last update",
+    async () => {
+      const { set, without } = latestJournal(refused.db, refused);
+      await set("authorization", { kind: "host-drain", drainId: "drain" })();
+      await without("updatedAt")();
+      await refused.guard("three");
+    },
+  );
 });
 
 test("the dead end before it is abandoned, and a move stopped after its probe, are still unmapped", async (t) => {
@@ -4194,6 +4228,11 @@ test(
   { timeout: 120_000 },
   async (t) => {
     const f = await moved(t, "one", "two");
+    const claimant = "no-reservation";
+    const stub = {
+      references: () => [],
+      evidence: async () => {},
+    };
     // In the evidence phase nothing is read but where the moved account is placed.
     const registry = {
       byKind: new Map(
@@ -4210,7 +4249,7 @@ test(
           },
         ]),
       ),
-      unreservedByKind: new Map(),
+      unreservedByKind: new Map([["claimant", stub]]),
       undecoded: signupDecoder,
     };
     const check = () =>
@@ -4222,17 +4261,30 @@ test(
     const signed = (await f.db.read("custody_history")).find(
       (row) => row.did === f.did && row.cid === genesis.cid,
     );
+    const [operation] = (await f.db.read("authority_operations")).filter(
+      (row) => row.id === f.operationId,
+    );
+    // Every record stays claimed, by an operation that has no reservation and
+    // a registered kind: the claimant itself is read without a refusal, and
+    // the walk from the line's head finds no reservation to end at. Without
+    // its `seen` guard the walk would never end in the cycle below.
+    const claimed = async () => {
+      await f.db.insert("authority_operations", {
+        ...operation,
+        id: claimant,
+        kind: "claimant",
+      });
+      await f.db.update(
+        "custody_history",
+        { operation_id: claimant },
+        sql`did = ${f.did} AND kind = 'signed'`,
+      );
+    };
     await refusedThen(
       f,
       check,
       async () => {
-        // Every record stays claimed, by an operation that has no reservation,
-        // so that the walk passes the move's record and the genesis.
-        await f.db.update(
-          "custody_history",
-          { operation_id: "no-reservation" },
-          sql`did = ${f.did} AND kind = 'signed'`,
-        );
+        await claimed();
         // The genesis and a twin name each other; the move's record above them
         // is the line's one head.
         const facts = JSON.parse(genesis.operation);
@@ -4245,7 +4297,7 @@ test(
           ...signed,
           id: "twin-event",
           cid: "twin",
-          operation_id: "no-reservation",
+          operation_id: claimant,
         });
         await f.db.update(
           "custody_operations",
@@ -4257,3 +4309,562 @@ test(
     );
   },
 );
+
+// The irregular completed moves: a return to a former host, and a repaired
+// destination creation.
+
+/** The history row of the account's move from `from` to `to`. */
+async function moveOf(db, did, from, to) {
+  const { key } = (await movesOf(db, did)).find(
+    ({ value }) => value.sourcePdsId === from && value.targetPdsId === to,
+  );
+  return key;
+}
+
+/**
+ * A world where the owner moved the account of `from` along `route`, one
+ * completed move each. A host the account left and moved back to makes that
+ * move a return.
+ */
+async function returnedWorld(t, route, moves = {}) {
+  const f = await world(t, { moves });
+  const did = f.signups[route[0]].did;
+  for (const to of route.slice(1)) {
+    await f.migration.importAccount(f.owner(did), {
+      did,
+      pdsId: to,
+      token: "migration-proof",
+    });
+  }
+  return { ...f, did, moves: await movesOf(f.db, did) };
+}
+
+/**
+ * A return's signed update replaced as `resigned` replaces it, in every row
+ * that holds it, with its publication renamed to match. `move` is the
+ * account's latest move, a history row.
+ */
+async function resignedReturn(f, move, edit) {
+  const { key, value } = move;
+  const operationId = value.authorityOperationId;
+  await resigned(f, { did: f.did, history: move, operationId }, edit);
+  const { plcOpCid: next } = await f.db.get("migration:history", key);
+  await currentJournal(f.db, { did: f.did, key }).set(
+    "retainedPublicationCid",
+    next,
+  )();
+  await f.db.update(
+    "external_operation_attempts",
+    { step: `publish-retained-return:${next}` },
+    sql`operation_id = ${operationId} AND step = ${`publish-retained-return:${value.plcOpCid}`}`,
+  );
+}
+
+/** The operator's recovery authorization of an account's pending destination request. */
+async function authorizeRetry(f, did) {
+  const lost = await f.accounts.ownership.pendingExternal(did);
+  await f.accounts.ownership.approveRecovery({
+    ...(lost.recovery
+      ? {
+          previousAuthorization: {
+            id: lost.recovery.id,
+            version: lost.recovery.version,
+          },
+        }
+      : {}),
+    operationId: lost.operationId,
+    externalAttemptId: lost.id,
+    executionAttemptId: lost.executionAttemptId,
+    target: lost.target,
+    action: "retry-if-safe",
+    dispatcherIsolationReference: "fixture:completed-callback",
+    upstreamDrainReference: "fixture:no-outstanding-transport",
+  });
+}
+
+/**
+ * A world where the owner's move of the account of `from` to `to` had its
+ * destination creation repaired: the destination published the move and
+ * failed before it wrote the account; after the operator's recovery the
+ * owner's retry reserved a second key and created the account with it.
+ */
+async function repairedWorld(t, from = "one", to = "two") {
+  const afterDirectory = new Set();
+  const f = await world(t, { moves: { afterDirectory } });
+  const { did } = f.signups[from];
+  afterDirectory.add(`${to}/com.atproto.server.createAccount`);
+  await assert.rejects(f.moveOwned(from, to), /Simulated destination failure/);
+  await authorizeRetry(f, did);
+  await f.migration.importAccount(f.owner(did), { did, pdsId: to });
+  const key = await moveOf(f.db, did, from, to);
+  return {
+    ...f,
+    did,
+    key,
+    history: { key, value: await f.db.get("migration:history", key) },
+    operationId: (await f.db.get("migration:history", key))
+      .authorityOperationId,
+  };
+}
+
+/**
+ * The rows of a move that is still its account's latest, to be altered so
+ * that they still agree: its history row and the account's operations row.
+ */
+function currentJournal(db, { did, key }) {
+  const rows = [
+    ["migration:history", key],
+    ["migration:operations", `migrate:${did}`],
+  ];
+  const write = (edit) => async () => {
+    for (const [namespace, at] of rows)
+      await db.set(namespace, at, edit(await db.get(namespace, at)));
+  };
+  return {
+    set: (field, value) => write((row) => ({ ...row, [field]: value })),
+    intent: (changes) =>
+      write((row) => ({
+        ...row,
+        returnIntent: { ...row.returnIntent, ...changes },
+      })),
+  };
+}
+
+/** A copy of the move's `base` attempt, under another id, with `changes`. */
+function attemptAgain(f, base, changes) {
+  return async () => {
+    const [row] = (await f.db.read("external_operation_attempts")).filter(
+      (item) => item.operation_id === f.operationId && item.step === base,
+    );
+    await f.db.insert("external_operation_attempts", {
+      ...row,
+      id: `again-${changes.step}`,
+      ...changes,
+    });
+  };
+}
+
+const attemptOf = (f, step, changes) => () =>
+  f.db.update(
+    "external_operation_attempts",
+    changes,
+    sql`operation_id = ${f.operationId} AND step LIKE ${`${step}%`}`,
+  );
+
+test("after a return A→B→A an unrelated host passes; A is the placement and B keeps the inactive copy", async (t) => {
+  const f = await returnedWorld(t, ["one", "two", "one"]);
+  const first = f.moves.find(({ value }) => value.returnIntent === undefined);
+  const back = f.moves.find(({ value }) => value.returnIntent !== undefined);
+  assert.equal(back.value.returnIntent.targetPdsId, "one");
+  assert.equal(back.value.retainedPublicationCid, back.value.plcOpCid);
+  // The move before the return lost the account's operations row to it.
+  assert.equal((await f.db.list("migration:operations")).length, 1);
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(f.guard("one"), EXISTS);
+  await assert.rejects(f.guard("two"), EXISTS);
+  assert.deepEqual(await referencesOf(f), {
+    [f.signups.one.operationId]: ["placement one"],
+    [f.signups.two.operationId]: ["placement two"],
+    [first.value.authorityOperationId]: ["retention two", "placement one"],
+    [back.value.authorityOperationId]: ["placement one", "retention two"],
+  });
+});
+
+test("after a return to a former host that is not the signup's an unrelated host passes", async (t) => {
+  // Host one holds a KEM key: the first move gives the account one, the return
+  // to its signup host drops it, and the return to one names it again.
+  const f = await returnedWorld(t, ["two", "one", "two", "one"], {
+    kem: { one: true },
+  });
+  const again = f.moves.find(
+    ({ value }) => value.sourcePdsId === "two" && value.returnIntent,
+  );
+  const back = f.moves.find(
+    ({ value }) => value.sourcePdsId === "one" && value.returnIntent,
+  );
+  assert.equal(f.moves.length, 3);
+  // No move reserved a key that its journal does not name: neither return
+  // reserved any, and the first move uses its own.
+  const { unusedMoveKeys } =
+    await import("../../dist/src/database/drizzle/pds-unused-move-keys.js");
+  for (const host of hosts)
+    assert.deepEqual(await unusedMoveKeys(f.db, host), []);
+  assert.equal(back.value.returnIntent.targetPdsId, "two");
+  assert.equal(back.value.kemKey, undefined);
+  assert.equal(typeof again.value.returnIntent.kemKey, "string");
+  assert.equal(again.value.returnIntent.priorOperationId, back.key);
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(f.guard("one"), EXISTS);
+  await assert.rejects(f.guard("two"), EXISTS);
+});
+
+test("after a repaired destination creation A→B an unrelated host passes; B is the placement and A keeps the inactive copy", async (t) => {
+  const f = await repairedWorld(t, "one", "two");
+  const { value } = f.history;
+  assert.equal(value.previousPlcOps.length, 1);
+  // The key of the superseded record is the one allocation no record of the
+  // move's journal names: an obligation of the destination, of no other host.
+  const { unusedMoveKeys } =
+    await import("../../dist/src/database/drizzle/pds-unused-move-keys.js");
+  const unused = (await f.db.read("external_operation_attempts")).find(
+    (row) =>
+      row.operation_id === f.operationId &&
+      row.step.startsWith("reserve-target-key:") &&
+      JSON.parse(row.result).signingKey !== value.signingKey,
+  );
+  assert.deepEqual(await unusedMoveKeys(f.db, "two"), [unused.id]);
+  assert.deepEqual(await unusedMoveKeys(f.db, "one"), []);
+  assert.deepEqual(await unusedMoveKeys(f.db, "three"), []);
+  assert.equal(
+    value.plcOp.prev,
+    String(await cidForCbor(value.previousPlcOps[0])),
+  );
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(f.guard("two"), EXISTS);
+  await assert.rejects(f.guard("one"), EXISTS);
+  assert.deepEqual(await referencesOf(f), {
+    [f.signups.one.operationId]: ["retention one"],
+    [f.signups.two.operationId]: ["placement two"],
+    [f.operationId]: ["placement two", "retention one"],
+  });
+});
+
+test("a return, altered in any piece, is unmapped beside a valid signup", async (t) => {
+  await t.test("the world of one → two → one", async (sub) => {
+    const f = await returnedWorld(sub, ["one", "two", "one"]);
+    const back = f.moves.find(({ value }) => value.returnIntent);
+    const journal = currentJournal(f.db, { did: f.did, key: back.key });
+    const facts = {
+      ...f,
+      ...back,
+      operationId: back.value.authorityOperationId,
+    };
+    const alterations = {
+      "a key was reserved": attemptAgain(facts, "probe-target", {
+        step: `reserve-target-key:${back.value.plcOp.prev}`,
+        method: "com.atproto.server.reserveSigningKey",
+        result: JSON.stringify({ signingKey: OTHER_KEY }),
+      }),
+      "an account was created": attemptAgain(facts, "probe-target", {
+        step: `create-target:${back.value.plcOpCid}`,
+        method: "com.atproto.server.createAccount",
+        result: JSON.stringify("created"),
+      }),
+      "the destination was frozen": attemptOf(facts, "source-freeze", {
+        step: "target-freeze",
+        target: "https://one.example/",
+      }),
+      "the publication went to a host's address": attemptOf(
+        facts,
+        "publish-retained-return:",
+        { target: "https://three.example/" },
+      ),
+      "the publication has another method": attemptOf(
+        facts,
+        "publish-retained-return:",
+        { method: "com.atproto.repo.uploadBlob" },
+      ),
+      "the publication names another record": attemptOf(
+        facts,
+        "publish-retained-return:",
+        { step: `publish-retained-return:${back.value.plcOp.prev}` },
+      ),
+      "there is no publication": () =>
+        f.db.remove(
+          "external_operation_attempts",
+          sql`operation_id = ${facts.operationId} AND step LIKE 'publish-retained-return:%'`,
+        ),
+      "the intent names no history row": journal.intent({
+        priorOperationId: "no-such-move",
+      }),
+      "the intent names the destination by another id": journal.intent({
+        targetPdsId: "three",
+      }),
+      "the intent names the destination by another revision": journal.intent({
+        targetPdsRevision: 2,
+      }),
+      "the intent names the destination by another URL": journal.intent({
+        targetPdsUrl: ELSEWHERE,
+      }),
+      "the intent names the destination by another service DID": journal.intent(
+        {
+          targetPdsDid: "did:web:elsewhere.example",
+        },
+      ),
+      "the intent's key is not the journal's": journal.intent({
+        signingKey: OTHER_KEY,
+      }),
+      "the intent's repository commit is not the earlier move's":
+        journal.intent({
+          repoCommit: "bafyanothercommit",
+        }),
+      "the intent holds a key nobody names": journal.intent({ scope: "all" }),
+      "the journal's publication CID is another record's": journal.set(
+        "retainedPublicationCid",
+        back.value.plcOp.prev,
+      ),
+      "the journal has no publication CID": () =>
+        journal.set("retainedPublicationCid", undefined)(),
+      "the journal has no intent": () =>
+        journal.set("returnIntent", undefined)(),
+      "the intent is no record": journal.set("returnIntent", "one"),
+      "the journal holds superseded operations": journal.set(
+        "previousPlcOps",
+        [],
+      ),
+      "the signed update names another host": () =>
+        resignedReturn(f, back, otherHost),
+      "the signed update names a KEM key that the journal does not": () =>
+        resignedReturn(f, back, (facts) => ({
+          ...facts,
+          verificationMethods: {
+            ...facts.verificationMethods,
+            atproto_kem: OTHER_KEY,
+          },
+        })),
+    };
+    for (const [name, change] of Object.entries(alterations))
+      await sub.test(name, () => refusedThen(f, f.proof, change, UNMAPPED));
+    await f.proof("three");
+  });
+  await t.test("the intent names a move of another account", async (sub) => {
+    const f = await returnedWorld(sub, ["one", "two", "one"]);
+    await f.moveOwned("two", "one");
+    const back = f.moves.find(({ value }) => value.returnIntent);
+    const other = await moveOf(f.db, f.signups.two.did, "two", "one");
+    const journal = currentJournal(f.db, { did: f.did, key: back.key });
+    await f.proof("three");
+    await refusedThen(
+      f,
+      f.proof,
+      journal.intent({ priorOperationId: other }),
+      UNMAPPED,
+    );
+  });
+  await t.test(
+    "the intent names a move whose source is not the destination",
+    async (sub) => {
+      // The third move returns to two; the first also ended there, but left one.
+      const f = await returnedWorld(sub, ["one", "two", "one", "two"]);
+      const last = f.moves.find(
+        ({ value }) => value.sourcePdsId === "one" && value.returnIntent,
+      );
+      const departed = f.moves.find(({ value }) => value.sourcePdsId === "two");
+      assert.equal(last.value.returnIntent.priorOperationId, departed.key);
+      const journal = currentJournal(f.db, { did: f.did, key: last.key });
+      await f.proof("three");
+      // The first move also ended on two, but it left one, not two.
+      const first = f.moves.find(
+        ({ value }) =>
+          value.sourcePdsId === "one" && value.returnIntent === undefined,
+      );
+      await refusedThen(
+        f,
+        f.proof,
+        journal.intent({ priorOperationId: first.key }),
+        UNMAPPED,
+      );
+    },
+  );
+  await t.test("the intent's KEM key is not the journal's", async (sub) => {
+    const f = await returnedWorld(sub, ["two", "one", "two", "one"], {
+      kem: { one: true },
+    });
+    const journal = currentJournal(f.db, {
+      did: f.did,
+      key: f.moves.at(-1).key,
+    });
+    await f.proof("three");
+    await refusedThen(
+      f,
+      f.proof,
+      journal.intent({ kemKey: OTHER_KEY }),
+      UNMAPPED,
+    );
+  });
+});
+
+test("a repaired destination creation, altered in any piece, is unmapped beside a valid signup", async (t) => {
+  const f = await repairedWorld(t);
+  const { value } = f.history;
+  const journal = currentJournal(f.db, f);
+  const superseded = String(await cidForCbor(value.previousPlcOps[0]));
+  const [firstKey, lastKey] = (
+    await f.db.read("external_operation_attempts")
+  ).filter(
+    (row) =>
+      row.operation_id === f.operationId &&
+      row.step.startsWith("reserve-target-key:"),
+  );
+  const firstCreation = (await f.db.read("external_operation_attempts")).find(
+    (row) => row.step === `create-target:${superseded}`,
+  );
+  await f.proof("three");
+  const alterations = {
+    "a key reservation is missing": () =>
+      f.db.remove("external_operation_attempts", sql`id = ${lastKey.id}`),
+    "a creation is missing": () =>
+      f.db.remove(
+        "external_operation_attempts",
+        sql`operation_id = ${f.operationId} AND step = ${`create-target:${superseded}`}`,
+      ),
+    "the first creation made the account": () =>
+      f.db.update(
+        "external_operation_attempts",
+        { result: JSON.stringify("created") },
+        sql`id = ${firstCreation.id}`,
+      ),
+    "the last creation was published without an account": () =>
+      f.db.update(
+        "external_operation_attempts",
+        { result: JSON.stringify("plc-published-actor-absent") },
+        sql`operation_id = ${f.operationId} AND step = ${`create-target:${value.plcOpCid}`}`,
+      ),
+    "the reservations' keys are swapped": async () => {
+      for (const [row, other] of [
+        [firstKey, lastKey],
+        [lastKey, firstKey],
+      ])
+        await f.db.update(
+          "external_operation_attempts",
+          { result: other.result },
+          sql`id = ${row.id}`,
+        );
+    },
+    "the KEM reservation names another record": attemptOf(
+      f,
+      "reserve-target-kem-key:",
+      { step: `reserve-target-kem-key:${value.plcOpCid}` },
+    ),
+    "the journal's superseded operations are none": journal.set(
+      "previousPlcOps",
+      [],
+    ),
+    "the journal's superseded operations are no list": journal.set(
+      "previousPlcOps",
+      value.previousPlcOps[0],
+    ),
+    "a superseded operation's record is missing": () =>
+      f.db.remove(
+        "custody_operations",
+        sql`did = ${f.did} AND cid = ${superseded}`,
+      ),
+    "a superseded operation's signed event is missing": () =>
+      f.db.remove(
+        "custody_history",
+        sql`operation_id = ${f.operationId} AND kind = 'signed' AND cid = ${superseded}`,
+      ),
+    "a superseded operation's signed event is not Entryway's": () =>
+      f.db.update(
+        "custody_history",
+        { provenance: "directory-observed-publication" },
+        sql`operation_id = ${f.operationId} AND cid = ${superseded}`,
+      ),
+    // The second record is replaced in every row that holds it, so that only
+    // its comparison with the first record can refuse it.
+    "the second record names another host": () => resigned(f, f, otherHost),
+    "the second record names another KEM key": () =>
+      resigned(f, f, (facts) => ({
+        ...facts,
+        verificationMethods: {
+          ...facts.verificationMethods,
+          atproto_kem: OTHER_KEY,
+        },
+      })),
+    "the journal's key is the superseded record's": journal.set(
+      "signingKey",
+      value.previousPlcOps[0].verificationMethods.atproto,
+    ),
+    "the journal's source key is not the record the first update names":
+      journal.set("sourceSigningKey", OTHER_KEY),
+    "the journal's update is the superseded one": journal.set(
+      "plcOpCid",
+      superseded,
+    ),
+    "the journal holds a return intent": journal.set("returnIntent", {}),
+  };
+  for (const [name, change] of Object.entries(alterations))
+    await t.test(name, () => refusedThen(f, f.proof, change, UNMAPPED));
+});
+
+test("a chain A→B→C where only B holds a KEM key is read to its references, with C the placement and B and A retained", async (t) => {
+  const f = await returnedWorld(t, ["one", "two", "three"], {
+    kem: { two: true },
+  });
+  const [into] = f.moves.filter(({ value }) => value.targetPdsId === "two");
+  const [out] = f.moves.filter(({ value }) => value.targetPdsId === "three");
+  assert.equal(typeof into.value.kemKey, "string");
+  assert.equal(out.value.kemKey, undefined);
+  assert.deepEqual(await referencesOf(f), {
+    [f.signups.one.operationId]: ["retention one"],
+    [f.signups.two.operationId]: ["placement two"],
+    [into.value.authorityOperationId]: ["retention two", "retention one"],
+    [out.value.authorityOperationId]: ["placement three", "retention two"],
+  });
+});
+
+test("a move from a host that holds a KEM key to one that holds none drops the record's KEM key and is accepted", async (t) => {
+  // The account of one is given a KEM key on two, then moves on to three,
+  // which holds none.
+  const f = await returnedWorld(t, ["one", "two", "three"], {
+    kem: { two: true },
+  });
+  const [out] = f.moves.filter(
+    ({ value }) => value.sourcePdsId === "two" && value.targetPdsId === "three",
+  );
+  assert.equal(out.value.kemKey, undefined);
+  assert.equal("returnIntent" in out.value, false);
+  const methodsOf = async (cid) =>
+    JSON.parse(
+      (await f.db.read("custody_operations")).find(
+        (row) => row.did === f.did && row.cid === cid,
+      ).operation,
+    ).verificationMethods;
+  const [into] = f.moves.filter(({ value }) => value.targetPdsId === "two");
+  const predecessorKem = (await methodsOf(into.value.plcOpCid)).atproto_kem;
+  assert.equal(typeof predecessorKem, "string");
+  assert.equal("atproto_kem" in (await methodsOf(out.value.plcOpCid)), false);
+  // Every host holds or kept the account, so no candidate is left for the
+  // guard: the decoders alone are run, for a candidate no reference names.
+  const check = () =>
+    f.db.transact(() =>
+      assertOperationsDecoded(f.db, NOBODY, {
+        byKind: new Map([
+          ["create", signupDecoder],
+          ["managed-migration", moveDecoder],
+        ]),
+        unreservedByKind: new Map(),
+        undecoded: signupDecoder,
+      }),
+    );
+  await check();
+  // The previous host's KEM key is never carried: a record that keeps it
+  // beside a journal without one is unmapped.
+  // The record is replaced in every row that holds it, so that only its KEM
+  // key can refuse it.
+  await refusedThen(
+    f,
+    check,
+    () =>
+      resigned(
+        f,
+        {
+          did: f.did,
+          history: out,
+          operationId: out.value.authorityOperationId,
+        },
+        (facts) => ({
+          ...facts,
+          verificationMethods: {
+            ...facts.verificationMethods,
+            atproto_kem: predecessorKem,
+          },
+        }),
+      ),
+    UNMAPPED,
+    "one",
+  );
+});

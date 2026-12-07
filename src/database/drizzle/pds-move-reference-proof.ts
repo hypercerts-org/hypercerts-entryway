@@ -27,26 +27,44 @@ import {
   assertOneAccount,
   assertRefreshPending,
   entriesOf,
+  hostname,
   hostRole,
 } from "./pds-custody-proof.js";
 
 /** How a move ended, as the phase of its journal says: it moved the account, or it did not. */
 type MoveEnd = "complete" | "refused";
 
+/** How a completed move reached its destination, as its journal says: the
+ * ordinary move, a return to a host the account had left, or a destination
+ * creation that was repaired. */
+type MoveShape = "ordinary" | "return" | "repaired";
+
 type Attempt = StoredRow<"external_operation_attempts">;
 type Journal = Record<string, unknown>;
 
 const STATUS_CHANGE = "com.atproto.admin.updateSubjectStatus";
 
+/** One step of the table, and the shapes of completed move that record it. */
+type Step = {
+  method: string;
+  host: "destination" | "source" | "directory";
+  keyed: boolean;
+  shapes: readonly MoveShape[];
+};
+
+const everyShape: readonly MoveShape[] = ["ordinary", "return", "repaired"];
+/** The shapes that created an account on the destination. */
+const creating: readonly MoveShape[] = ["ordinary", "repaired"];
+
 /**
- * Every step a managed move records, with its method, the host it calls and
- * whether its name carries a `:<key>` suffix. The table is the move's own
- * (`move-between-pds.mjs`) and the placement's (`pds-placement.ts`).
+ * Every step a managed move records, with its method, the host it calls,
+ * whether its name carries a `:<key>` suffix and the shapes of completed move
+ * that record it. The table is the move's own (`move-between-pds.mjs`) and the
+ * placement's (`pds-placement.ts`). A return reserves no key and creates no
+ * account: the host it returns to kept the account's actor. It publishes its
+ * update itself, to the directory, which is no host.
  */
-const steps: ReadonlyMap<
-  string,
-  { method: string; host: "destination" | "source"; keyed: boolean }
-> = new Map(
+const steps: ReadonlyMap<string, Step> = new Map(
   (
     [
       [
@@ -54,45 +72,65 @@ const steps: ReadonlyMap<
         "com.atproto.admin.getAccountInfo",
         "destination",
         false,
+        everyShape,
       ],
       [
         "reserve-target-key",
         "com.atproto.server.reserveSigningKey",
         "destination",
         true,
+        creating,
       ],
       [
         "reserve-target-kem-key",
         "com.atproto.server.reserveKemKey",
         "destination",
         true,
+        creating,
       ],
       [
         "create-target",
         "com.atproto.server.createAccount",
         "destination",
         true,
+        creating,
       ],
       [
         "import-repository",
         "com.atproto.repo.importRepo",
         "destination",
         false,
+        everyShape,
       ],
-      ["import-blob", "com.atproto.repo.uploadBlob", "destination", true],
+      [
+        "import-blob",
+        "com.atproto.repo.uploadBlob",
+        "destination",
+        true,
+        everyShape,
+      ],
+      [
+        "publish-retained-return",
+        "plc.sendOperation",
+        "directory",
+        true,
+        ["return"],
+      ],
       [
         "resign-imported-root",
         "com.atproto.repo.applyWrites",
         "destination",
         false,
+        everyShape,
       ],
-      ["source-freeze", STATUS_CHANGE, "source", false],
-      ["target-freeze", STATUS_CHANGE, "destination", false],
-      ["target-activate", STATUS_CHANGE, "destination", false],
-      ["source-retain", STATUS_CHANGE, "source", false],
+      ["source-freeze", STATUS_CHANGE, "source", false, everyShape],
+      ["target-freeze", STATUS_CHANGE, "destination", false, creating],
+      ["target-activate", STATUS_CHANGE, "destination", false, everyShape],
+      ["source-retain", STATUS_CHANGE, "source", false, everyShape],
     ] as const
   ).map(
-    ([name, method, host, keyed]) => [name, { method, host, keyed }] as const,
+    ([name, method, host, keyed, shapes]) =>
+      [name, { method, host, keyed, shapes }] as const,
   ),
 );
 
@@ -142,6 +180,30 @@ const publishedEndpoint = (revision: HostRevision): string =>
     revision.public_url,
     revision.staged_incoming_migration,
   );
+
+/** The hostnames of every URL a stored revision names. The directory is none of them. */
+const storedHostnames = (context: ProofContext): Set<string> =>
+  new Set(
+    context.revisions.flatMap((revision) =>
+      [revision.public_url, revision.internal_url].map(hostname),
+    ),
+  );
+
+/**
+ * A completed move and its shape, chosen here by its journal: a return intent
+ * makes a return to a host the account had left, superseded operations make a
+ * repaired destination creation, and neither is the ordinary move. A journal
+ * with both takes the return's shape, whose closed keys refuse the other's.
+ */
+function completedMove(group: ReservedGroup): {
+  shape: MoveShape;
+  value: Journal;
+} {
+  const { value } = historyEntry(group, "complete");
+  if (value.returnIntent !== undefined) return { shape: "return", value };
+  if (value.previousPlcOps !== undefined) return { shape: "repaired", value };
+  return { shape: "ordinary", value };
+}
 
 /**
  * A managed-move reservation on an associated stock revision. Dispatched, it
@@ -204,7 +266,8 @@ function assertMoveOperationRow({
 
 /**
  * The operation row, the reservation's steps and every attempt: a step of the
- * table, with its method, settled, to a URL of the host it calls.
+ * table that the move's shape records, with its method, settled, to a URL of
+ * the host it calls, or for the directory to a URL that is no stored host's.
  */
 function assertMoveOperation(
   group: ReservedGroup,
@@ -212,17 +275,24 @@ function assertMoveOperation(
 ): void {
   assertMoveOperationRow(group);
   const { reservation } = group;
-  const source = sourceRevision(historyEntry(group, "complete").value, context);
+  const { shape, value } = completedMove(group);
+  const source = sourceRevision(value, context);
   const urls = {
     destination: [reservation.target, reservation.public_target],
     source: [source.public_url, source.internal_url],
   };
+  const hosts = storedHostnames(context);
   for (const attempt of group.attempts) {
     const { spec } = parsedStep(attempt.step);
+    const aimed =
+      spec.host === "directory"
+        ? !hosts.has(hostname(attempt.target))
+        : urls[spec.host].includes(attempt.target);
     if (
       attempt.method !== spec.method ||
       !settled(attempt) ||
-      !urls[spec.host].includes(attempt.target)
+      !spec.shapes.includes(shape) ||
+      !aimed
     )
       unmapped();
   }
@@ -294,6 +364,42 @@ const completedJournal: JournalShape = {
   dates: ["authorizedAt", "completedAt"],
 };
 
+/**
+ * A return's journal: the completed move's, with the intent it recorded before
+ * it changed anything and the publication it then made itself.
+ */
+const returnJournal: JournalShape = {
+  allowed: [
+    ...completedJournal.allowed,
+    "returnIntent",
+    "retainedPublicationCid",
+  ],
+  required: [
+    ...completedJournal.required,
+    "returnIntent",
+    "retainedPublicationCid",
+  ],
+  dates: completedJournal.dates,
+};
+
+/**
+ * A repaired creation's journal: the completed move's, with the operations its
+ * later creations superseded. Its `plcOp`, `plcOpCid` and `signingKey` are the
+ * last operation's.
+ */
+const repairedJournal: JournalShape = {
+  allowed: [...completedJournal.allowed, "previousPlcOps"],
+  required: [...completedJournal.required, "previousPlcOps"],
+  dates: completedJournal.dates,
+};
+
+/** The closed keys of the journal of each shape of completed move. */
+const completedJournals: Record<MoveShape, JournalShape> = {
+  ordinary: completedJournal,
+  return: returnJournal,
+  repaired: repairedJournal,
+};
+
 /** What a move's journal holds from its admission on, however it ended. */
 const admitted = [
   "id",
@@ -309,12 +415,14 @@ const admitted = [
   "originalStatus",
   "authorityOperationId",
   "phase",
-  "updatedAt",
 ];
 
-/** A move the destination refused at admission: nothing followed the admission. */
+/**
+ * A move the destination refused at admission: nothing followed the admission.
+ * `updatedAt` is bookkeeping, allowed and not read, as for a completed move.
+ */
 const refusedJournal: JournalShape = {
-  allowed: [...admitted, "placementRefused", "authorization"],
+  allowed: [...admitted, "placementRefused", "authorization", "updatedAt"],
   required: [...admitted, "placementRefused"],
   dates: ["authorizedAt"],
 };
@@ -372,111 +480,435 @@ function assertJournalShape(
 const recordOf = (value: unknown): Record<string, unknown> =>
   isRecord(value) ? value : unmapped();
 
+/** One update Entryway signed for a move: the record it published, that record's stored custody row, and its CID. */
+type Update = {
+  record: Record<string, unknown>;
+  stored: StoredRow<"custody_operations">;
+  cid: string;
+};
+
+/** What the evidence of a completed move is read with. */
+type MoveFacts = { value: Journal; did: string; destination: HostRevision };
+
+/** An operation as its record stands: without the signature Entryway put on it. */
+function unsigned(op: Record<string, unknown>): Record<string, unknown> {
+  const { sig: _signature, ...record } = op;
+  return record;
+}
+
+/** The repository key an update's record names. */
+const repositoryKey = (update: Update): unknown =>
+  recordOf(update.record.verificationMethods).atproto;
+
 /**
- * The update Entryway signed. It is the journal's `plcOp` less its signature,
- * and its CID is `plcOpCid`. It equals the record it names as `prev` apart
- * from `prev`, the repository key and the KEM key the journal names, and the
- * PDS endpoint published for the reservation's revision; so it names no other
- * host, and it leads back to the genesis. That `prev` record was served from
- * the source the journal names. Returns the CID of that `prev`.
+ * The updates Entryway signed for a completed move, in the order it signed
+ * them: `ops`, of which the last is the journal's `plcOp`. Each has one signed
+ * event, `entryway-authorized`, without a supporting observation, about the
+ * journal's account, and the stored custody record of that event is the
+ * operation less its signature. The journal's requested update, when it kept
+ * one, is its update.
  */
-async function assertSignedUpdate(
+async function signedUpdates(
   group: ReservedGroup,
   context: ProofContext,
-  journal: Journal,
   did: string,
-): Promise<string> {
-  const signed = group.history.filter((event) => event.kind === "signed");
-  const [event] = signed;
-  const stored = event && context.custodyByKey.get(custodyKey(did, event.cid));
-  const { plcOp, plcOpCid } = journal;
+  value: Journal,
+  ops: unknown[],
+): Promise<Update[]> {
+  const events = group.history.filter((event) => event.kind === "signed");
+  if (!ops.length || events.length !== ops.length) unmapped();
+  const updates: Update[] = [];
+  for (const op of ops) {
+    if (!isRecord(op)) unmapped();
+    const cid = String(await cidForCbor(op));
+    const ofOperation = events.filter((event) => event.cid === cid);
+    const stored = context.custodyByKey.get(custodyKey(did, cid));
+    const [event] = ofOperation;
+    if (
+      !stored ||
+      ofOperation.length !== 1 ||
+      !event ||
+      event.provenance !== "entryway-authorized" ||
+      event.supporting_observation_id !== null ||
+      event.did !== did ||
+      canonicalJson(unsigned(op)) !== stored.operation
+    )
+      unmapped();
+    updates.push({ record: unsigned(op), stored, cid });
+  }
+  if (updates.at(-1)?.cid !== value.plcOpCid) unmapped();
   if (
-    signed.length !== 1 ||
-    !event ||
-    !stored ||
-    event.provenance !== "entryway-authorized" ||
-    event.supporting_observation_id !== null ||
-    event.did !== did ||
-    event.cid !== plcOpCid ||
-    !isRecord(plcOp) ||
-    String(await cidForCbor(plcOp)) !== plcOpCid
+    value.requestedPlcOp !== undefined &&
+    canonicalJson(value.requestedPlcOp) !== canonicalJson(value.plcOp)
   )
-    return unmapped();
-  const { sig: _signature, ...unsigned } = plcOp;
-  const update = object(stored.operation);
-  const { prev } = update;
-  const previous =
-    typeof prev === "string"
-      ? context.custodyByKey.get(custodyKey(did, prev))
-      : undefined;
-  if (
-    !previous ||
-    canonicalJson(unsigned) !== stored.operation ||
-    (journal.requestedPlcOp !== undefined &&
-      canonicalJson(journal.requestedPlcOp) !== canonicalJson(plcOp))
-  )
-    return unmapped();
-  assertLeadsToGenesis(context, did, stored);
+    unmapped();
+  return updates;
+}
+
+/**
+ * The verification methods an update names: the earlier record's without its
+ * KEM key, with the repository key, and the journal's `kemKey` when it has one.
+ */
+function relocated(
+  methods: Record<string, unknown>,
+  repository: unknown,
+  kemKey: unknown,
+): Record<string, unknown> {
+  // The previous host's KEM key is never carried: the destination's is named
+  // or none is.
+  const { atproto_kem: _earlier, ...rest } = methods;
+  return {
+    ...rest,
+    atproto: repository,
+    ...(kemKey === undefined ? {} : { atproto_kem: kemKey }),
+  };
+}
+
+/**
+ * The first update of a completed move against the record it was signed over.
+ * It is that record moved to the endpoint published for the destination, with
+ * the repository key it was signed with and the KEM key the journal names, or
+ * no KEM key when it names none, and nothing else changed; so it names no
+ * other host. The earlier record was
+ * served from the source the journal names, whose repository key the journal
+ * names as the source's.
+ */
+function assertRelocated(
+  value: Journal,
+  destination: HostRevision,
+  source: HostRevision,
+  update: Update,
+  previous: StoredRow<"custody_operations">,
+): void {
   const before = object(previous.operation);
-  const endpoint = registryProtectedResource(
-    group.reservation.public_target,
-    false,
-  );
+  const { prev } = update.record;
   const methods = recordOf(before.verificationMethods);
   const services = recordOf(before.services);
   const served = recordOf(services.atproto_pds);
+  const endpoint = publishedEndpoint(destination);
   const expected = {
     ...before,
     prev,
     services: { ...services, atproto_pds: { ...served, endpoint } },
-    verificationMethods: {
-      ...methods,
-      atproto: journal.signingKey,
-      ...(journal.kemKey === undefined ? {} : { atproto_kem: journal.kemKey }),
-    },
+    verificationMethods: relocated(
+      methods,
+      repositoryKey(update),
+      value.kemKey,
+    ),
   };
   if (
-    canonicalJson(update) !== canonicalJson(expected) ||
-    journal.targetPlcEndpoint !== endpoint ||
-    journal.sourceSigningKey !== methods.atproto ||
-    served.endpoint !== publishedEndpoint(sourceRevision(journal, context))
+    canonicalJson(update.record) !== canonicalJson(expected) ||
+    value.targetPlcEndpoint !== endpoint ||
+    value.sourceSigningKey !== methods.atproto ||
+    served.endpoint !== publishedEndpoint(source)
   )
     unmapped();
-  return previous.cid;
 }
 
+/** An update without the two things a repair changes: its `prev` and its repository key. */
+const apartFromRepair = (update: Update): string => {
+  const { prev: _previous, verificationMethods, ...rest } = update.record;
+  const { atproto: _repository, ...methods } = recordOf(verificationMethods);
+  return canonicalJson({ ...rest, verificationMethods: methods });
+};
+
 /**
- * The keyed steps are read where a stored row confirms their key: the key
- * reservations name the record the update was signed over, the creation names
- * the update. More than one reservation or creation is a repaired move, which
- * is not decoded here. A blob's key names no host, and no row confirms it.
+ * The updates of a completed move, read as one chain. Each was signed over the
+ * one before it, and the first over the account's earlier record, which the
+ * source the journal names served. A later update, which only a repair signs,
+ * changed nothing but its `prev` and its repository key. Following `prev` from
+ * the last leads back to the genesis. Returns each update's CID and repository
+ * key, and the CID of the record the first was signed over.
+ */
+async function assertUpdateChain(
+  group: ReservedGroup,
+  context: ProofContext,
+  { value, did, destination }: MoveFacts,
+  ops: unknown[],
+): Promise<{ updates: { cid: string; key: unknown }[]; prev: unknown }> {
+  const chain = await signedUpdates(group, context, did, value, ops);
+  const [first] = chain;
+  const { prev } = first?.record ?? {};
+  const previous =
+    typeof prev === "string"
+      ? context.custodyByKey.get(custodyKey(did, prev))
+      : undefined;
+  if (!first || !previous) unmapped();
+  assertRelocated(
+    value,
+    destination,
+    sourceRevision(value, context),
+    first,
+    previous,
+  );
+  for (const [index, later] of chain.entries()) {
+    const before = chain[index - 1];
+    if (!index || !before) continue;
+    // A later update names the one before it, and is that record under another key.
+    if (
+      later.record.prev !== before.cid ||
+      apartFromRepair(later) !== apartFromRepair(before)
+    )
+      unmapped();
+  }
+  assertLeadsToGenesis(context, did, chain.at(-1)?.stored ?? unmapped());
+  return {
+    updates: chain.map((update) => ({
+      cid: update.cid,
+      key: repositoryKey(update),
+    })),
+    prev,
+  };
+}
+
+/** An operation of the move: the record it was signed over and the key its record names. */
+type Operation = { cid: string; prev: unknown; key: unknown };
+
+/**
+ * The keyed steps are read where a stored row confirms their key. For each
+ * operation the move signed, a key reservation names the record that operation
+ * was signed over and holds the repository key its record names, and a
+ * creation names the operation. A creation that made the account is
+ * acknowledged as `created`; the ones a repair superseded, as published
+ * without an account. The KEM key reservation names the first operation's
+ * `prev` and holds the journal's KEM key, or null. A blob's key names no host,
+ * and no row confirms it.
  */
 function assertKeyedAttempts(
   attempts: Attempt[],
-  journal: Journal,
-  prev: string,
+  operations: Operation[],
+  kemKey: unknown,
 ): void {
-  const named = (step: string) =>
+  const of = (step: string) =>
     attempts
       .map(({ step: name, result }) => ({ ...parsedStep(name), result }))
       .filter(({ name }) => name === step);
-  const [reserved, ...extraKeys] = named("reserve-target-key");
-  const [created, ...extraCreations] = named("create-target");
-  const kemKeys = named("reserve-target-kem-key");
+  const [kem, ...moreKem] = of("reserve-target-kem-key");
+  const reserved = of("reserve-target-key");
+  const created = of("create-target");
   if (
-    !reserved ||
-    !created ||
-    extraKeys.length ||
-    extraCreations.length ||
-    kemKeys.length > 1 ||
-    [reserved, ...kemKeys].some(({ key }) => key !== prev) ||
-    created.key !== journal.plcOpCid ||
-    object(reserved.result ?? "").signingKey !== journal.signingKey ||
-    kemKeys.some(
-      ({ result }) => object(result ?? "").kemKey !== (journal.kemKey ?? null),
-    )
+    moreKem.length ||
+    reserved.length !== operations.length ||
+    created.length !== operations.length ||
+    (kem &&
+      (kem.key !== operations[0]?.prev ||
+        object(kem.result ?? "").kemKey !== (kemKey ?? null)))
   )
     unmapped();
+  for (const [index, { cid, prev, key }] of operations.entries()) {
+    const [reservation, ...again] = reserved.filter(
+      ({ key: suffix }) => suffix === prev,
+    );
+    const [creation, ...twice] = created.filter(
+      ({ key: suffix }) => suffix === cid,
+    );
+    const last = index === operations.length - 1;
+    if (
+      again.length ||
+      twice.length ||
+      !reservation ||
+      !creation ||
+      object(reservation.result ?? "").signingKey !== key ||
+      creation.result !==
+        JSON.stringify(last ? "created" : "plc-published-actor-absent")
+    )
+      unmapped();
+  }
+}
+
+/** An ordinary move: one update, for which a key was reserved and an account created. */
+async function assertOrdinaryMove(
+  group: ReservedGroup,
+  context: ProofContext,
+  facts: MoveFacts,
+): Promise<void> {
+  const { value } = facts;
+  const { updates, prev } = await assertUpdateChain(group, context, facts, [
+    value.plcOp,
+  ]);
+  const [update] = updates;
+  if (value.signingKey !== update?.key) unmapped();
+  assertKeyedAttempts(
+    group.attempts,
+    [{ cid: String(value.plcOpCid), prev, key: update?.key }],
+    value.kemKey,
+  );
+}
+
+/** The fields of a return's intent; the last is there only when the former host holds a KEM key. */
+const intentKeys = [
+  "priorOperationId",
+  "targetPdsId",
+  "targetPdsUrl",
+  "targetPdsDid",
+  "targetPdsRevision",
+  "repoCommit",
+  "signingKey",
+  "kemKey",
+];
+
+/** The object a JSON row holds, or undefined when it holds none. */
+function parsedObject(text: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(text);
+    return isRecord(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The intent a return recorded before it changed anything, confirmed field by
+ * field. The host it names is the reservation's stored revision. The move it
+ * departed by is the `migration:history` row its id keys: a completed move of
+ * the same account, with a dispatched move reservation, whose source is that
+ * host. Its key is the one the return was signed with and the one the account
+ * left the host with; its repository commit is the one the earlier move kept
+ * there, and its KEM key the journal's.
+ */
+function assertReturnIntent(
+  context: ProofContext,
+  { value, did, destination }: MoveFacts,
+): void {
+  const intent = recordOf(value.returnIntent);
+  const departed = context.states.find(
+    (row) =>
+      row.namespace === "migration:history" &&
+      row.key === intent.priorOperationId,
+  );
+  const prior = departed && parsedObject(departed.value);
+  const reservation =
+    prior && typeof prior.authorityOperationId === "string"
+      ? context.reservationsByOperation.get(prior.authorityOperationId)
+      : undefined;
+  const retained =
+    prior && isRecord(prior.retainedSource) ? prior.retainedSource : {};
+  if (
+    !only(intent, intentKeys) ||
+    !intentKeys.slice(0, -1).every((key) => Object.hasOwn(intent, key)) ||
+    typeof intent.repoCommit !== "string" ||
+    intent.targetPdsId !== destination.host_id ||
+    intent.targetPdsRevision !== destination.revision ||
+    intent.targetPdsUrl !== destination.public_url ||
+    intent.targetPdsDid !== destination.service_did ||
+    intent.signingKey !== value.signingKey ||
+    intent.kemKey !== value.kemKey ||
+    !prior ||
+    prior.id !== departed?.key ||
+    prior.phase !== "complete" ||
+    prior.did !== did ||
+    !reservation ||
+    reservation.purpose !== "managed-migration" ||
+    reservation.state !== "dispatched" ||
+    prior.sourcePdsId !== destination.host_id ||
+    prior.sourcePdsRevision !== destination.revision ||
+    prior.sourcePdsUrl !== destination.public_url ||
+    prior.sourcePdsDid !== destination.service_did ||
+    prior.sourceSigningKey !== intent.signingKey ||
+    retained.repoCommit !== intent.repoCommit
+  )
+    unmapped();
+}
+
+/**
+ * A return to a host the account had left. That host kept the account's actor
+ * with its keys, so the move reserved no key and created no account, and it
+ * published its update to the directory itself: once, and the journal says so.
+ */
+async function assertReturn(
+  group: ReservedGroup,
+  context: ProofContext,
+  facts: MoveFacts,
+): Promise<void> {
+  const { value } = facts;
+  const { updates } = await assertUpdateChain(group, context, facts, [
+    value.plcOp,
+  ]);
+  if (value.signingKey !== updates[0]?.key) unmapped();
+  const publications = group.attempts.filter(
+    ({ step }) => parsedStep(step).name === "publish-retained-return",
+  );
+  if (
+    publications.length !== 1 ||
+    publications[0]?.step !==
+      `publish-retained-return:${String(value.plcOpCid)}` ||
+    value.retainedPublicationCid !== value.plcOpCid
+  )
+    unmapped();
+  assertReturnIntent(context, facts);
+}
+
+/**
+ * A repaired destination creation: the destination published the move's update
+ * and then failed to create the account, so the move reserved a second key,
+ * signed a second update over its own and created the account with that. The
+ * journal's `plcOp`, `plcOpCid` and `signingKey` are the last operation's; for
+ * each operation a key reservation and a creation are read by their keys.
+ */
+async function assertRepairedCreation(
+  group: ReservedGroup,
+  context: ProofContext,
+  facts: MoveFacts,
+): Promise<void> {
+  const { value } = facts;
+  const superseded = value.previousPlcOps;
+  if (!Array.isArray(superseded) || !superseded.length) unmapped();
+  const { updates, prev } = await assertUpdateChain(group, context, facts, [
+    ...superseded,
+    value.plcOp,
+  ]);
+  if (value.signingKey !== updates.at(-1)?.key) unmapped();
+  assertKeyedAttempts(
+    group.attempts,
+    updates.map((update, index) => ({
+      ...update,
+      prev: index ? updates[index - 1]?.cid : prev,
+    })),
+    value.kemKey,
+  );
+}
+
+/** The evidence of each shape of completed move: its updates, and the attempts whose key a stored row confirms. */
+const evidenceOf: Record<
+  MoveShape,
+  (
+    group: ReservedGroup,
+    context: ProofContext,
+    facts: MoveFacts,
+  ) => Promise<void>
+> = {
+  ordinary: assertOrdinaryMove,
+  return: assertReturn,
+  repaired: assertRepairedCreation,
+};
+
+async function assertMoveEvidence(
+  group: ReservedGroup,
+  context: ProofContext,
+): Promise<void> {
+  const entry = historyEntry(group, "complete");
+  const { shape, value } = completedMove(group);
+  const did = assertJournalShape(context, entry, completedJournals[shape]);
+  await evidenceOf[shape](group, context, {
+    value,
+    did,
+    destination: associatedRevision(context, group.reservation),
+  });
+  assertCurrentMove(group, entry);
+  for (const observation of group.observations)
+    assertObservation(group, context, observation);
+  // History is the signed updates plus one observed event per entry.
+  const signed = group.history.filter(
+    (event) => event.kind === "signed",
+  ).length;
+  if (group.history.length !== signed + entriesOf(group)) unmapped();
+  assertOneAccount(group);
+  if (group.hostReferences.length || group.journals.length) unmapped();
+  for (const entry of group.refreshPending) {
+    if (entry.row.key !== did) unmapped();
+    assertRefreshPending(entry);
+  }
+  assertAccountPlaced(context, did);
 }
 
 /** The account's current move, when it is this one, is the journal's row. */
@@ -489,28 +921,6 @@ function assertCurrentMove(group: OperationGroup, { value }: StateEntry): void {
       canonicalJson(entry.value) !== canonicalJson(value))
   )
     unmapped();
-}
-
-async function assertMoveEvidence(
-  group: ReservedGroup,
-  context: ProofContext,
-): Promise<void> {
-  const entry = historyEntry(group, "complete");
-  const did = assertJournalShape(context, entry, completedJournal);
-  const prev = await assertSignedUpdate(group, context, entry.value, did);
-  assertKeyedAttempts(group.attempts, entry.value, prev);
-  assertCurrentMove(group, entry);
-  for (const observation of group.observations)
-    assertObservation(group, context, observation);
-  // History is the signed update plus one observed event per entry.
-  if (group.history.length !== 1 + entriesOf(group)) unmapped();
-  assertOneAccount(group);
-  if (group.hostReferences.length || group.journals.length) unmapped();
-  for (const entry of group.refreshPending) {
-    if (entry.row.key !== did) unmapped();
-    assertRefreshPending(entry);
-  }
-  assertAccountPlaced(context, did);
 }
 
 /**

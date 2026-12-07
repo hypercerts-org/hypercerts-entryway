@@ -84,6 +84,12 @@ export interface PdsRetirementBlockers {
   };
 }
 
+/** The key allocations of a host that no account uses because a completed
+ * managed move into the host reserved them and no record of the move names
+ * them, as a repaired destination creation's superseded key. The attempt ids
+ * of the allocations, ordered. */
+export type PdsUnusedMoveKeys = string[];
+
 export interface PdsCredentialRegistryStore {
   readManifest(
     hostId: string,

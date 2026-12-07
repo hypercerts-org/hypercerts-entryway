@@ -192,7 +192,7 @@ const handleJournal = {
  * The hostname a URL names, without the one trailing dot that DNS ignores.
  * A target that is no URL is not read.
  */
-function hostname(url: string): string {
+export function hostname(url: string): string {
   try {
     return new URL(url).hostname.replace(/\.$/, "");
   } catch {
