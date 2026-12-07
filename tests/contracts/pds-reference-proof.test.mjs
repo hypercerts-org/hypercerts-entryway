@@ -4790,6 +4790,22 @@ test("a repaired destination creation, altered in any piece, is unmapped beside 
     await t.test(name, () => refusedThen(f, f.proof, change, UNMAPPED));
 });
 
+test("a chain A→B→C where only B holds a KEM key is read to its references, with C the placement and B and A retained", async (t) => {
+  const f = await returnedWorld(t, ["one", "two", "three"], {
+    kem: { two: true },
+  });
+  const [into] = f.moves.filter(({ value }) => value.targetPdsId === "two");
+  const [out] = f.moves.filter(({ value }) => value.targetPdsId === "three");
+  assert.equal(typeof into.value.kemKey, "string");
+  assert.equal(out.value.kemKey, undefined);
+  assert.deepEqual(await referencesOf(f), {
+    [f.signups.one.operationId]: ["retention one"],
+    [f.signups.two.operationId]: ["placement two"],
+    [into.value.authorityOperationId]: ["retention two", "retention one"],
+    [out.value.authorityOperationId]: ["placement three", "retention two"],
+  });
+});
+
 test("a move from a host that holds a KEM key to one that holds none drops the record's KEM key and is accepted", async (t) => {
   // The account of one is given a KEM key on two, then moves on to three,
   // which holds none.
