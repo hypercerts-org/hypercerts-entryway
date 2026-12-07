@@ -11,7 +11,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { eq } from "drizzle-orm";
 import { createOperationOwnershipStore } from "../../../dist/src/database/drizzle/operation-ownership.js";
-import { requestDigest } from "../../../dist/src/accounts/operation-ownership.js";
 import {
   fixture,
   alice,
@@ -1299,7 +1298,13 @@ test("placement authorizes the first key allocation before target requests", asy
  * wrapped by `wrap`, so a test can move a host between its reservation and
  * the first dispatch. `hosts` are fixture hosts; the first is `pds1`.
  */
-async function seedingFixture(t, reply, hosts, wrap = (real) => real) {
+async function seedingFixture(
+  t,
+  reply,
+  hosts,
+  wrap = (real) => real,
+  { ownershipFactory } = {},
+) {
   const verifier = {
     targets: new Map(
       hosts
@@ -1313,6 +1318,7 @@ async function seedingFixture(t, reply, hosts, wrap = (real) => real) {
     registryVerifier: verifier,
     // The fixture composes the accounts before this helper seeds, so the
     // wrapped placement is resolved at each call.
+    ...(ownershipFactory ? { ownershipFactory } : {}),
     placementFactory: (db) =>
       new Proxy(
         {},
@@ -1455,8 +1461,6 @@ test("a first-dispatch refusal releases the reservation and settles the signup",
 test("reconciliation settles a refusal saved before it settled itself, without a request", async (t) => {
   const { createOperationOwnershipStore } =
     await import("../../../dist/src/database/drizzle/operation-ownership.js");
-  const { requestDigest } =
-    await import("../../../dist/src/accounts/operation-ownership.js");
   const host = {
     id: "pds1",
     url: "https://pds1.entryway.atmosbox.test/",
@@ -1474,6 +1478,8 @@ test("reconciliation settles a refusal saved before it settled itself, without a
     pdsSelection: "implicit",
     recoveryKey: null,
   };
+  const { requestDigest } =
+    await import("../../../dist/src/accounts/operation-ownership.js");
   const store = createOperationOwnershipStore(f.db);
   const claim = await store.acquire({
     resource: `email:${alice.email}`,
@@ -1512,6 +1518,8 @@ test("reconciliation settles a refusal saved before it settled itself, without a
 test("a refusal interrupted before its owner's release is taken over by the next signup on that email", async (t) => {
   const { assertNoPdsHostReferences } =
     await import("../../../dist/src/database/drizzle/pds-registry-enrollment-guard.js");
+  const { createOperationOwnership } =
+    await import("../../../dist/src/accounts/operation-ownership.js");
   const host = {
     id: "pds1",
     url: "https://pds1.entryway.atmosbox.test/",
@@ -1519,24 +1527,51 @@ test("a refusal interrupted before its owner's release is taken over by the next
     did: "did:web:pds1.entryway.atmosbox.test",
     adminPassword: "test-admin",
   };
-  const f = await seedingFixture(t, undefined, [host]);
-  const store = createOperationOwnershipStore(f.db);
-  const resource = `email:${alice.email}`;
-  // The shape a crash leaves between the refusal's transaction and the
-  // owner's release: running, not pending, admitted, with nothing saved.
-  const claim = await store.acquire({
-    resource,
-    kind: "create",
-    requestDigest: requestDigest({ email: alice.email }),
-    workerId: "crashed-worker",
-    leaseMs: 60_000,
+  let eligible = false;
+  let dropped = false;
+  const f = await seedingFixture(
+    t,
+    undefined,
+    [host],
+    (real) => ({
+      ...real,
+      async reserve(...args) {
+        if (!eligible) throw new Error("PdsLifecycleIneligible");
+        return real.reserve(...args);
+      },
+    }),
+    {
+      // The owner's release after the refusal fails and is dropped, as it is
+      // when a lease was lost: the refusal is committed, the operation is not
+      // completed.
+      ownershipFactory: (db) => {
+        const store = createOperationOwnershipStore(db);
+        return createOperationOwnership({
+          store: {
+            ...store,
+            async release(...args) {
+              if (!dropped) {
+                dropped = true;
+                throw new Error("Simulated lost lease");
+              }
+              return store.release(...args);
+            },
+          },
+        });
+      },
+    },
+  );
+  await assert.rejects(f.accounts.create(alice), {
+    error: "PdsLifecycleIneligible",
   });
-  await store.checkpoint(claim, {
-    phase: "placement-refused",
-    expected: null,
-    pending: false,
-  });
+  assert.equal(dropped, true);
   assert.equal(await f.db.get("registration:intents", alice.email), null);
+  // What is left: running, not pending, admitted, and nothing else saved.
+  const [left] = await f.db.read("authority_operations");
+  assert.equal(left.state, "running");
+  assert.equal(left.pending, false);
+  assert.equal(left.phase, "placement-refused");
+  assert.equal((await f.db.read("operation_admissions")).length, 1);
   await assert.rejects(
     f.db.transact(() => assertNoPdsHostReferences(f.db, "pds1")),
     /PdsEnrollmentReferencesUnmapped/,
@@ -1548,17 +1583,18 @@ test("a refusal interrupted before its owner's release is taken over by the next
   await f.db.update(
     "authority_operations",
     { lease_expires_at: 1 },
-    eq(f.db.tables.authority_operations.id, claim.operationId),
+    eq(f.db.tables.authority_operations.id, left.id),
   );
+  eligible = true;
   const row = await f.accounts.create({ ...alice, pdsSelection: "implicit" });
   assert.equal(row.status, "active");
   const operations = await f.db.read("authority_operations");
   assert.equal(operations.length, 2);
   assert.equal(
-    operations.find((row) => row.id === claim.operationId)?.state,
+    operations.find((operation) => operation.id === left.id)?.state,
     "complete",
   );
-  assert.equal(operations.filter((row) => row.pending).length, 0);
+  assert.equal(operations.filter((operation) => operation.pending).length, 0);
   assert.equal((await f.db.read("operation_admissions")).length, 0);
   // The account's own host is referenced again; nothing is unmapped.
   await assert.rejects(
