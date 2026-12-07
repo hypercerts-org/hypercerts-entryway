@@ -134,12 +134,11 @@ export function createPdsDrainStore(
     });
     return last;
   }
-  /** Pending item for every live account on the host that has none. The count
-   * is exact: callers run inside a serialized top-level transaction, so no
-   * other writer adds items between the snapshot read and the inserts. */
-  async function addMissingItems(
+  /** Live accounts on the run's host that have no item for the run. Reading
+   * every item and filtering in memory needs no dialect-specific SQL. */
+  async function untrackedAccounts(
     run: StoredRow<"pds_host_drains">,
-  ): Promise<number> {
+  ): Promise<StoredRow<"accounts">[]> {
     const known = new Set(
       (
         await db.read("pds_host_drain_items", {
@@ -147,16 +146,24 @@ export function createPdsDrainStore(
         })
       ).map((item) => item.did),
     );
-    const now = await db.databaseTime();
-    let added = 0;
-    for (const account of await db.read("accounts", {
+    const live = await db.read("accounts", {
       where: and(
         eq(accounts.pds_id, run.host_id),
         ne(accounts.status, "deleted"),
       ),
       orderBy: [asc(accounts.sequence)],
-    })) {
-      if (known.has(account.did)) continue;
+    });
+    return live.filter((account) => !known.has(account.did));
+  }
+  /** Pending item for every live account on the host that has none. The count
+   * is exact: callers run inside a serialized top-level transaction, so no
+   * other writer adds items between the snapshot read and the inserts. */
+  async function addMissingItems(
+    run: StoredRow<"pds_host_drains">,
+  ): Promise<number> {
+    const missing = await untrackedAccounts(run);
+    const now = await db.databaseTime();
+    for (const account of missing) {
       await db.insert(
         "pds_host_drain_items",
         {
@@ -168,9 +175,8 @@ export function createPdsDrainStore(
         },
         { ignoreConflict: true },
       );
-      added++;
     }
-    return added;
+    return missing.length;
   }
 
   /** Cancels every item of a run whose move has not started: each `pending`
@@ -548,7 +554,13 @@ export function createPdsDrainStore(
           ),
           limit: 1,
         });
-        if (open || run.version !== expectedVersion)
+        // Nothing is inserted here: the refusal is a lost race, and the next
+        // top-up gives the account its item.
+        if (
+          open ||
+          run.version !== expectedVersion ||
+          (await untrackedAccounts(run)).length > 0
+        )
           throw new Error("PdsDrainConflict");
         const now = await db.databaseTime();
         const changed = await db.update(
