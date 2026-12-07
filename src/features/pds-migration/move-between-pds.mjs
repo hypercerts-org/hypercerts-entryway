@@ -2416,13 +2416,14 @@ export async function createAccountMigration({
     },
     /** Gives up the managed move that `transferId` names when it has not
      * started: nothing was reserved, signed or written on any PDS or on the
-     * directory, and the account row is as it was at admission. In one
-     * transaction the destination reservation and the DID's transfer claim
-     * are released, the journal ends `refused` with `abandoned`, and the
-     * move's authority operation completes. That operation is taken as
-     * `reconcile` takes it, so an abandon never runs beside a resume. Nothing
-     * is sent to a PDS or the directory. Answers "abandoned", or "kept" when
-     * the move cannot be given up: then nothing has changed. */
+     * directory, and the account is on its source host with the status it
+     * had at admission. In one transaction the destination reservation and
+     * the DID's transfer claim are released, the journal ends `refused` with
+     * `abandoned`, and the move's authority operation completes. That
+     * operation is taken as `reconcile` takes it, so an abandon never runs
+     * beside a resume. Nothing is sent to a PDS or the directory. Answers
+     * "abandoned", or "kept" when the move cannot be given up: then nothing
+     * has changed. */
     async abandonUnstarted(transferId) {
       const saved = await db.get("migration:history", transferId);
       const { did, authorityOperationId, targetPdsId } = saved ?? {};
