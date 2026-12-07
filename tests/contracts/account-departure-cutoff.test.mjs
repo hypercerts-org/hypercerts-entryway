@@ -453,12 +453,17 @@ test("DID cutoff commits only local selected authority and preserves shared stat
   const retained = after.key_value_state.filter(({ namespace, key }) =>
     changedKeys.has(`${namespace}\0${key}`),
   );
-  assert.deepEqual(retained.map(({ namespace }) => namespace).sort(), [
-    "legacy:sessions",
-    "legacy:sessions",
-    "oauth:grant-generations",
-    "security:versions",
-  ]);
+  assert.deepEqual(
+    retained
+      .map(({ namespace }) => namespace)
+      .sort((a, b) => Number(a > b) - Number(a < b)),
+    [
+      "legacy:sessions",
+      "legacy:sessions",
+      "oauth:grant-generations",
+      "security:versions",
+    ],
+  );
   assert.notEqual(
     await db.get("oauth:grant-generations", did),
     `initial/${did}`,
