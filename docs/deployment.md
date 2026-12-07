@@ -285,7 +285,7 @@ railway link --project <project> --environment <environment>
    | --- | --- | --- | --- |
    | `PORT` | yes | `8080` | |
    | `ENTRYWAY_UPSTREAM` | yes | `${{entryway.RAILWAY_PRIVATE_DOMAIN}}:3000` | `host:port` of `entryway`. |
-   | `TRUSTED_PROXIES` | no | `203.0.113.10/32` | Trusted proxy ranges, space-separated. Default: the private ranges. |
+   | `TRUSTED_PROXIES` | no | `203.0.113.10/32` | Replaces the private-range default: include the private ranges too if a private hop also sits in front. Space-separated. |
 
    Add the issuer domain and the wildcard handle domain, and add the DNS records
    the command returns exactly: a CNAME, an `_acme-challenge` CNAME and a TXT
@@ -458,11 +458,11 @@ Run through these checks once after the first deploy.
      proxy is outside the private ranges. Until it is trusted, every client
      shares the per-address request budgets of the edge address. Set
      `TRUSTED_PROXIES` on `ingress` to that address as a `/32` (or `/128`), or
-     to the platform's documented proxy range, then redeploy:
+     to the platform's documented proxy range. A variable change redeploys
+     `ingress`:
 
      ```sh
-     railway variable set TRUSTED_PROXIES=<range> --service ingress
-     railway redeploy --service ingress --yes
+     railway variable set "TRUSTED_PROXIES=<range> <range>" --service ingress
      ```
 
      Repeat both requests. If `198.51.100.7` now appears as the client, the

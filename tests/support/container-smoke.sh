@@ -200,8 +200,9 @@ step "13b TRUSTED_PROXIES selects the trusted proxies"
 docker run --detach --name "$ingress_range" --network "$network" \
   --env PORT=8080 --env ENTRYWAY_UPSTREAM="$whoami:80" --env TRUSTED_PROXIES=203.0.113.0/24 "$ingress_image" >/dev/null
 ingress_host="$ingress_range"
+range_deadline=$((SECONDS + 60))
 until response=$(through_ingress / 2>/dev/null) && grep -q '^HTTP/[^ ]* 200' <<< "$response"; do
-  ((SECONDS < ingress_deadline)) || { echo "entryway-smoke: the ingress did not answer in time" >&2; exit 1; }
+  ((SECONDS < range_deadline)) || { echo "entryway-smoke: the TRUSTED_PROXIES ingress did not answer in time" >&2; exit 1; }
   sleep 1
 done
 untrusted=$(through_ingress --header 'X-Forwarded-For: 198.51.100.7, 203.0.113.9' /xrpc/x)
