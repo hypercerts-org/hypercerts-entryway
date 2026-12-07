@@ -18,6 +18,7 @@ import {
   type ObservationEntry,
   type OperationDecoder,
   type ProofContext,
+  type ReferenceKind,
   type Reservation,
   type ReservedGroup,
 } from "./pds-reference-proof.js";
@@ -341,6 +342,7 @@ export async function assertCompletedSignupReferences(
   candidateEndpoints: Set<string>,
   canonicalDid: (value: string) => string,
   canonicalEndpoint: (value: string) => string,
+  refusing?: ReadonlySet<ReferenceKind>,
 ): Promise<void> {
   await assertOperationsDecoded(
     db,
@@ -350,6 +352,7 @@ export async function assertCompletedSignupReferences(
       endpoints: candidateEndpoints,
       canonicalDid,
       canonicalEndpoint,
+      refusing,
     },
     decoders,
   );

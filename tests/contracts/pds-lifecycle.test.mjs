@@ -2791,7 +2791,7 @@ test("serving authority permits an unrelated mapped account and refuses its host
   await onboard(second, "later");
   await assert.rejects(
     first.lifecycle.transition("other", "retire", 1, 0, "retire-other"),
-    /PdsEnrollmentReferencesExist/,
+    /PdsRetirementBlocked/,
   );
   const retired = await second.lifecycle.transition(
     "later",
@@ -2845,7 +2845,7 @@ test("retirement observes a concurrently committed account writer under the auth
   );
   release();
   await writer;
-  await assert.rejects(retirement, /PdsEnrollmentReferencesExist/);
+  await assert.rejects(retirement, /PdsRetirementBlocked/);
   assert.equal((await second.registry.readHost("host")).lifecycle, "disabled");
 });
 

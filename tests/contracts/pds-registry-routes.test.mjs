@@ -1429,6 +1429,27 @@ test("lifecycle drain stops new placements and starts no run", async (t) => {
   assert.deepEqual(await f.db.read("pds_host_drain_items"), []);
 });
 
+test("retire on a host that holds an account answers 409 PdsRetirementBlocked, and show names the class", async (t) => {
+  const f = await servingApp(t);
+  const admin = f.basic(f.config.adminPassword);
+  await f.place("host", "alice");
+  const lifecycle = (command, version, commandKey) =>
+    post(f.serving, `${showPath()}/lifecycle`, admin, {
+      command,
+      revision: 1,
+      expectedLifecycleVersion: version,
+      commandKey,
+    });
+  assert.equal((await lifecycle("drain", 1, "lifecycle-drain")).status, 200);
+  const refused = await lifecycle("retire", 2, "lifecycle-retire");
+  assert.equal(refused.status, 409);
+  assert.equal(json(refused).error, "PdsRetirementBlocked");
+  assert.equal(refused.text.includes(didFor("alice")), false);
+  const shown = json(await get(f.serving, showPath(), admin));
+  assert.equal(shown.retirement.placements.active, 1);
+  assert.equal(shown.host.lifecycle, "draining");
+});
+
 test("an administrator cancels a drain: the run is answered, its status shows it cancelled with the counts and the move still finishing, and the host stays draining", async (t) => {
   const f = await servingApp(t);
   const admin = f.basic(f.config.adminPassword);
