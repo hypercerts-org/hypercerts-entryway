@@ -151,7 +151,7 @@ const administratorCall = (action: AccountAction): UnreservedDecoder => {
       return unmapped();
     if (!group.attempts.length) {
       // The action ended before it called a host, so it left no history there.
-      if (!group.journals.length) return unmapped();
+      if (!action.canEndUncalled || !group.journals.length) return unmapped();
       return [];
     }
     return [historyReference(group, action.method, context)];

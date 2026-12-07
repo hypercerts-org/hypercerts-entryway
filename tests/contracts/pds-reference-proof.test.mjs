@@ -966,6 +966,19 @@ test("an uncalled status change is unmapped when it is pending", async (t) => {
   );
 });
 
+test("a deletion with no attempt and a pds-pending journal is unmapped", async (t) => {
+  const f = await world(t);
+  const deletion = await performed(f.db, () =>
+    f.accounts.deleteAccount(f.signups.two.did),
+  );
+  await f.rolledBack(async () => {
+    await f.run(
+      sql`DELETE FROM external_operation_attempts WHERE id = ${deletion.attempt.id}`,
+    );
+    await deletion.alter.journal({ phase: "pds-pending" });
+  }, UNMAPPED);
+});
+
 test("a status change with a deletion deadline is decoded", async (t) => {
   const f = await world(t);
   const deleteAfter = new Date(Date.now() + 7 * 86_400_000).toISOString();
