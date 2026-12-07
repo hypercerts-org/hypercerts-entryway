@@ -3824,6 +3824,11 @@ function abandonedAlterations(f, facts) {
       "the reservation is on a revision that was never stored": reservation({
         revision: 2,
       }),
+      "the reservation is on a staged revision": update(
+        "pds_host_revisions",
+        { staged_incoming_migration: true },
+        sql`host_id = ${facts.history.value.targetPdsId}`,
+      ),
       "the journal names another destination": set("targetPdsId", "three"),
       "the operation is pending": operation({ pending: true }),
       "the operation is not complete": operation({ state: "running" }),
@@ -4223,6 +4228,11 @@ test(
   { timeout: 120_000 },
   async (t) => {
     const f = await moved(t, "one", "two");
+    const claimant = "no-reservation";
+    const stub = {
+      references: () => [],
+      evidence: async () => {},
+    };
     // In the evidence phase nothing is read but where the moved account is placed.
     const registry = {
       byKind: new Map(
@@ -4239,7 +4249,7 @@ test(
           },
         ]),
       ),
-      unreservedByKind: new Map(),
+      unreservedByKind: new Map([["claimant", stub]]),
       undecoded: signupDecoder,
     };
     const check = () =>
@@ -4251,17 +4261,30 @@ test(
     const signed = (await f.db.read("custody_history")).find(
       (row) => row.did === f.did && row.cid === genesis.cid,
     );
+    const [operation] = (await f.db.read("authority_operations")).filter(
+      (row) => row.id === f.operationId,
+    );
+    // Every record stays claimed, by an operation that has no reservation and
+    // a registered kind: the claimant itself is read without a refusal, and
+    // the walk from the line's head finds no reservation to end at. Without
+    // its `seen` guard the walk would never end in the cycle below.
+    const claimed = async () => {
+      await f.db.insert("authority_operations", {
+        ...operation,
+        id: claimant,
+        kind: "claimant",
+      });
+      await f.db.update(
+        "custody_history",
+        { operation_id: claimant },
+        sql`did = ${f.did} AND kind = 'signed'`,
+      );
+    };
     await refusedThen(
       f,
       check,
       async () => {
-        // Every record stays claimed, by an operation that has no reservation,
-        // so that the walk passes the move's record and the genesis.
-        await f.db.update(
-          "custody_history",
-          { operation_id: "no-reservation" },
-          sql`did = ${f.did} AND kind = 'signed'`,
-        );
+        await claimed();
         // The genesis and a twin name each other; the move's record above them
         // is the line's one head.
         const facts = JSON.parse(genesis.operation);
@@ -4274,7 +4297,7 @@ test(
           ...signed,
           id: "twin-event",
           cid: "twin",
-          operation_id: "no-reservation",
+          operation_id: claimant,
         });
         await f.db.update(
           "custody_operations",
@@ -4314,6 +4337,27 @@ async function returnedWorld(t, route, moves = {}) {
     });
   }
   return { ...f, did, moves: await movesOf(f.db, did) };
+}
+
+/**
+ * A return's signed update replaced as `resigned` replaces it, in every row
+ * that holds it, with its publication renamed to match. `move` is the
+ * account's latest move, a history row.
+ */
+async function resignedReturn(f, move, edit) {
+  const { key, value } = move;
+  const operationId = value.authorityOperationId;
+  await resigned(f, { did: f.did, history: move, operationId }, edit);
+  const { plcOpCid: next } = await f.db.get("migration:history", key);
+  await currentJournal(f.db, { did: f.did, key }).set(
+    "retainedPublicationCid",
+    next,
+  )();
+  await f.db.update(
+    "external_operation_attempts",
+    { step: `publish-retained-return:${next}` },
+    sql`operation_id = ${operationId} AND step = ${`publish-retained-return:${value.plcOpCid}`}`,
+  );
 }
 
 /** The operator's recovery authorization of an account's pending destination request. */
@@ -4572,9 +4616,9 @@ test("a return, altered in any piece, is unmapped beside a valid signup", async 
         [],
       ),
       "the signed update names another host": () =>
-        publishedAlike(f.db, f.did, back.value.plcOpCid, otherHost),
-      "the signed update keeps the KEM key of the record before it": () =>
-        publishedAlike(f.db, f.did, back.value.plcOpCid, (facts) => ({
+        resignedReturn(f, back, otherHost),
+      "the signed update names a KEM key that the journal does not": () =>
+        resignedReturn(f, back, (facts) => ({
           ...facts,
           verificationMethods: {
             ...facts.verificationMethods,
@@ -4679,11 +4723,14 @@ test("a repaired destination creation, altered in any piece, is unmapped beside 
         { result: JSON.stringify("plc-published-actor-absent") },
         sql`operation_id = ${f.operationId} AND step = ${`create-target:${value.plcOpCid}`}`,
       ),
-    "the reservations are swapped": async () => {
-      for (const row of [firstKey, lastKey])
+    "the reservations' keys are swapped": async () => {
+      for (const [row, other] of [
+        [firstKey, lastKey],
+        [lastKey, firstKey],
+      ])
         await f.db.update(
           "external_operation_attempts",
-          { result: JSON.stringify({ signingKey: value.sourceSigningKey }) },
+          { result: other.result },
           sql`id = ${row.id}`,
         );
     },
@@ -4716,10 +4763,11 @@ test("a repaired destination creation, altered in any piece, is unmapped beside 
         { provenance: "directory-observed-publication" },
         sql`operation_id = ${f.operationId} AND cid = ${superseded}`,
       ),
-    "the second record names another host": () =>
-      publishedAlike(f.db, f.did, value.plcOpCid, otherHost),
+    // The second record is replaced in every row that holds it, so that only
+    // its comparison with the first record can refuse it.
+    "the second record names another host": () => resigned(f, f, otherHost),
     "the second record names another KEM key": () =>
-      publishedAlike(f.db, f.did, value.plcOpCid, (facts) => ({
+      resigned(f, f, (facts) => ({
         ...facts,
         verificationMethods: {
           ...facts.verificationMethods,
@@ -4779,17 +4827,27 @@ test("a move from a host that holds a KEM key to one that holds none drops the r
   await check();
   // The previous host's KEM key is never carried: a record that keeps it
   // beside a journal without one is unmapped.
+  // The record is replaced in every row that holds it, so that only its KEM
+  // key can refuse it.
   await refusedThen(
     f,
     check,
     () =>
-      publishedAlike(f.db, f.did, out.value.plcOpCid, (facts) => ({
-        ...facts,
-        verificationMethods: {
-          ...facts.verificationMethods,
-          atproto_kem: predecessorKem,
+      resigned(
+        f,
+        {
+          did: f.did,
+          history: out,
+          operationId: out.value.authorityOperationId,
         },
-      })),
+        (facts) => ({
+          ...facts,
+          verificationMethods: {
+            ...facts.verificationMethods,
+            atproto_kem: predecessorKem,
+          },
+        }),
+      ),
     UNMAPPED,
     "one",
   );
