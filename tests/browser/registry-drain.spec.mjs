@@ -150,7 +150,7 @@ async function expectImplicitSignup(prefix, hostId) {
 /** Email-code sign-in with no session carried over, then the account's own DID on its home page. */
 async function signIn(page, account) {
   await page.context().clearCookies();
-  expect((await signInByEmail(page, config, account.email)).status).toBe(200);
+  expect((await signInByEmail(page, config, account.email)).status).toBe(303);
   await page.goto(`${config.issuer}/account`);
   await expect(page.getByTestId("account-did")).toHaveText(account.did);
 }
