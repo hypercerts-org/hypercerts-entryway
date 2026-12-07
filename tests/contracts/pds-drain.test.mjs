@@ -432,8 +432,8 @@ test("item and run transitions refuse a wrong prior state and change nothing", a
   ];
   const run = await drains.start("source", start());
   const items = async () =>
-    (await db.read("pds_host_drain_items")).sort((a, b) =>
-      a.did.localeCompare(b.did),
+    (await db.read("pds_host_drain_items")).sort(
+      (a, b) => Number(a.did > b.did) - Number(a.did < b.did),
     );
 
   await drains.recordAdmitted(run.id, alice, "transfer-a");

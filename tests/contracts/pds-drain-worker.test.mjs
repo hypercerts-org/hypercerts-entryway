@@ -36,7 +36,7 @@ const tally = (pending, admitted, complete) => ({
   cancelled: 0,
   abandoned: 0,
 });
-const byDid = (a, b) => a.did.localeCompare(b.did);
+const byDid = (a, b) => Number(a.did > b.did) - Number(a.did < b.did);
 
 /** A seeded registry with enabled hosts `source`, `target` and `other`, and a
  * drain store on each connection. PostgreSQL gets a second connection for
