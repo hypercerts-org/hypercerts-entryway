@@ -23,6 +23,7 @@ import {
 import { accountOperationDecoders } from "./pds-account-operation-proof.js";
 import {
   assertObservation,
+  assertRefreshPending,
   custodyOperationDecoders,
 } from "./pds-custody-proof.js";
 
@@ -323,13 +324,10 @@ async function assertSignupEvidence(
   // History is the signed genesis plus one observed event per observation.
   if (group.history.length !== signed.length + group.observations.length)
     unmapped();
-  for (const { row, value } of group.refreshPending)
-    if (
-      !only(value, ["error", "operationId"]) ||
-      value.error !== "CustodyEvidenceUnavailable" ||
-      row.key !== did
-    )
-      unmapped();
+  for (const entry of group.refreshPending) {
+    if (entry.row.key !== did) unmapped();
+    assertRefreshPending(entry);
+  }
 }
 
 const signupDecoder: OperationDecoder = {

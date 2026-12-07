@@ -9,6 +9,7 @@ import {
   type ObservationEntry,
   type OperationGroup,
   type ProofContext,
+  type StateEntry,
   type UnreservedDecoder,
 } from "./pds-reference-proof.js";
 import {
@@ -77,6 +78,18 @@ function assertOneAccount(group: OperationGroup): void {
     ...group.refreshPending.map(({ row }) => row.key),
   ]);
   if (accounts.size > 1) unmapped();
+}
+
+/**
+ * A pending-refresh row in the shape the signup and the handle decoder accept:
+ * it only says custody evidence was unavailable.
+ */
+export function assertRefreshPending({ value }: StateEntry): void {
+  if (
+    !only(value, ["error", "operationId"]) ||
+    value.error !== "CustodyEvidenceUnavailable"
+  )
+    unmapped();
 }
 
 const PUBLISH_HANDLE = "publish-handle";
@@ -186,12 +199,7 @@ const handleChange: UnreservedDecoder = {
     // History is the signed update, if any, plus one observed event per entry.
     if (history.length !== signed.length + entriesOf(group)) unmapped();
     assertJournal(group, handleJournal);
-    for (const { value } of group.refreshPending)
-      if (
-        !only(value, ["error", "operationId"]) ||
-        value.error !== "CustodyEvidenceUnavailable"
-      )
-        unmapped();
+    for (const entry of group.refreshPending) assertRefreshPending(entry);
   },
 };
 
