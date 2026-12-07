@@ -111,5 +111,23 @@ export interface PdsDrainStore {
     transferId: string,
     outcome: { state: PdsDrainOutcomeState; errorCode: string | null },
   ): Promise<void>;
+  /**
+   * Closes the item of an account that is no longer a live account on the
+   * run's host (deleted, or placed on another host): the item becomes
+   * `cancelled` with no error code and the call returns true. Nothing changes
+   * and it returns false while a live account is on the host, and while the
+   * move journal (`migration:history`) holds a row for `transferId`: a move
+   * that exists is never released, as it may be carrying the account away.
+   * Only for an active run, and fenced by `transferId` as `recordOutcome` is.
+   * Releasing again an item a release already closed is a no-op that returns
+   * true.
+   */
+  releaseDeparted(
+    drainId: string,
+    did: string,
+    transferId: string,
+  ): Promise<boolean>;
+  /** Refused with `PdsDrainConflict` while an item is open or a live account on
+   * the host has no item; that refusal writes nothing. */
   complete(drainId: string, expectedVersion: number): Promise<PdsDrain>;
 }
