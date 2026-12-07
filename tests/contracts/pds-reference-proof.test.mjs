@@ -1261,6 +1261,8 @@ test("refusals made after the reservation loop never replace a host reference", 
     () => db.set("unclassified-workflow", "entry", { opaque: true }),
     EXISTS,
   );
+  // Refused in the reservation's own turn, right after its candidate check:
+  // the host reference still wins.
   await refused(
     "target steps of the reservation are wrong",
     () =>
@@ -1426,6 +1428,55 @@ test("a status change refused before its journal, or a repeated deletion, leaves
   await f.proof("three");
   await assert.rejects(f.guard("one"), EXISTS);
   await assert.rejects(f.guard("two"), EXISTS);
+});
+
+test("a status change that ended before it called its host names no host", async (t) => {
+  const f = await world(t);
+  const { did } = f.signups.one;
+  // The writer journaled `pds-pending`, then refused before any attempt was
+  // recorded, and ended the operation complete. Nothing was sent.
+  const uncalled = await performed(f.db, () =>
+    f.accounts.setStatus(did, "deactivated"),
+  );
+  await f.run(
+    sql`DELETE FROM external_operation_attempts WHERE id = ${uncalled.attempt.id}`,
+  );
+  await uncalled.alter.journal({ phase: "pds-pending" });
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(f.guard("one"), EXISTS);
+  // A later status change takes the journal over; the earlier one still passes.
+  await performed(f.db, () => f.accounts.setStatus(did, "active"));
+  await f.guard("three");
+});
+
+test("an uncalled status change is unmapped when it is pending", async (t) => {
+  const f = await world(t);
+  const { did } = f.signups.two;
+  const uncalled = await performed(f.db, () =>
+    f.accounts.setStatus(did, "deactivated"),
+  );
+  await f.run(
+    sql`DELETE FROM external_operation_attempts WHERE id = ${uncalled.attempt.id}`,
+  );
+  await uncalled.alter.journal({ phase: "pds-pending" });
+  await f.rolledBack(
+    () => uncalled.alter.operation({ pending: true }),
+    UNMAPPED,
+  );
+});
+
+test("a deletion with no attempt and a pds-pending journal is unmapped", async (t) => {
+  const f = await world(t);
+  const deletion = await performed(f.db, () =>
+    f.accounts.deleteAccount(f.signups.two.did),
+  );
+  await f.rolledBack(async () => {
+    await f.run(
+      sql`DELETE FROM external_operation_attempts WHERE id = ${deletion.attempt.id}`,
+    );
+    await deletion.alter.journal({ phase: "pds-pending" });
+  }, UNMAPPED);
 });
 
 test("a status change with a deletion deadline is decoded", async (t) => {
