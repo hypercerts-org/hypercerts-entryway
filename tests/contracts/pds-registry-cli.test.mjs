@@ -266,6 +266,7 @@ const drainRun = {
   targetHostId: "other",
   state: "active",
   version: 1,
+  finishing: 0,
   counts: {
     pending: 2,
     admitted: 1,
@@ -422,6 +423,8 @@ test(
       { ...drainRun, state: "paused" },
       { ...drainRun, targetHostId: 7 },
       { ...drainRun, version: "1" },
+      { ...drainRun, finishing: undefined },
+      { ...drainRun, finishing: "0" },
       { ...drainRun, counts: { pending: 1 } },
       { ...drainRun, counts: "2" },
     ])
@@ -483,6 +486,7 @@ test(
     assert.equal(cancelled.code, 0);
     assert.deepEqual(JSON.parse(cancelled.stdout), {
       ...cancelledRun,
+      finishing: 1,
       counts: drainRun.counts,
     });
     assert.equal(cancelled.stdout.includes("must-not-print"), false);
@@ -535,7 +539,7 @@ test(
     const cli = await cliFixture(t);
     const gate = { sourceReadable: true, destinationEligible: true };
     for (const drain of [
-      { ...drainRun, errors: [] },
+      { ...drainRun, errors: [], finishing: undefined },
       { ...drainRun, errors: [], finishing: "0" },
       { ...drainRun, errors: [], finishing: null },
       { ...drainRun, errors: [], finishing: 1.5 },
@@ -543,6 +547,30 @@ test(
       cli.respond(200, { drain, gate, note: "must-not-print" });
       const result = await cli.run(drainStatus);
       assert.equal(result.code, 1, JSON.stringify(drain));
+      assert.equal(result.stderr, `${generic}\n`);
+      assert.equal(result.stdout, "");
+    }
+  },
+);
+
+test(
+  "a drain-cancel answer without a safe-integer finishing prints the fixed error and nothing from it",
+  { skip: skipWithoutOpenssl },
+  async (t) => {
+    const cli = await cliFixture(t);
+    const { finishing: _, ...unfinishing } = cancelledRun;
+    for (const run of [
+      unfinishing,
+      { ...cancelledRun, finishing: "1" },
+      { ...cancelledRun, finishing: null },
+      { ...cancelledRun, finishing: 1.5 },
+    ]) {
+      cli.respond(200, { ...run, note: "must-not-print" });
+      const result = await cli.run(
+        [...drainCancel, ...cli.requestOption],
+        cancelRequest,
+      );
+      assert.equal(result.code, 1, JSON.stringify(run));
       assert.equal(result.stderr, `${generic}\n`);
       assert.equal(result.stdout, "");
     }
