@@ -1236,6 +1236,10 @@ notes in [Changesets](../RELEASING.md), not routine test or scanner output.
 
 ## Development: automated CI checks
 
+The image smoke check (`tests/support/container-smoke.sh`, CI job `image`) runs the
+shipped image alone in containers with plain Docker, with no PDS and nothing on the
+host. It is the one live check outside Atmosphere in a Box.
+
 Contributors maintain the actual job commands in `.github/workflows/ci.yml`.
 Formatting, lint, syntax, types, architecture, schema, build, unit and lifecycle
 checks each have a visible step. Integration runs browser before contracts,
