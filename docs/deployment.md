@@ -1,0 +1,430 @@
+# Deploying Entryway
+
+This guide takes an operator from an empty machine to a serving registry with the
+container image, on a local Docker host or on Railway. It covers PostgreSQL setup,
+variables, the first run, observation and recovery from a schema mismatch.
+
+Terms follow [the glossary](glossary.md). Registry commands and their request
+files are described in [database configuration](database.md); lifecycle and
+draining limits in [deployment lifecycle](deployment-profiles.md); shared
+operations in [shared operations](shared-operations.md).
+
+## Before you start
+
+- An issuer domain (`entryway.example.org`) and a wildcard handle domain
+  (`*.users.example.org`).
+- A first-party client origin on a different host (`https://app.example.org`). The
+  issuer host is sent to the client router and returns 404 for it.
+- [Resend](https://resend.com) with a verified sending domain and an API key.
+- Railway **Pro**, because SMTP egress is only available there. Below Pro, no
+  mail transport is available in this release.
+- A Node 24 checkout of this repository to run the registry CLI.
+
+## Generate secrets
+
+Build or pull the image, then generate one consistent set of secrets:
+
+```sh
+docker build -t entryway .
+docker run --rm entryway node scripts/generate-secrets.mjs > entryway.env 2> recovery.txt
+```
+
+- `entryway.env` holds the secret variables. Store it in your secret manager.
+- `recovery.txt` holds the PLC recovery private key. Store it offline and never
+  set it on the service.
+- Never regenerate these values after the first account, and never change
+  `OAUTH_ISSUER_URL` or `SERVICE_DID`.
+
+## Variables
+
+Entryway reads every setting from variables. `SERVICE_CONFIG_PATH` is optional
+and has no default: it names a JSON file whose keys an unset variable keeps, and
+a set variable overrides. Only the tuning keys (`publicHandles`, `invites`,
+`accessTokenMaxAge`, `migrationMaxBytes`, `migrationMaxBlobs`) can come from that
+file; they have built-in defaults.
+
+### Service settings
+
+| Variable | Required | Secret | Example | Note |
+| --- | --- | --- | --- | --- |
+| `OAUTH_ISSUER_URL` | yes | no | `https://entryway.example.org` | `https` only. Never change it. |
+| `SERVICE_DID` | yes | no | `did:web:entryway.example.org` | Never change it. |
+| `OAUTH_CLIENT_URL` | yes | no | `https://app.example.org` | A different host from the issuer. |
+| `SERVICE_HANDLE_DOMAINS` | yes | no | `.users.example.org` | Comma-separated. |
+| `PLC_DIRECTORY_URL` | yes | no | `https://plc.directory` | |
+| `JWT_SIGNING_KEY_JWK` | yes | yes | from the generator | One-line secp256k1 JWK. |
+| `JWT_PUBLIC_KEY_HEX` | yes | no | from the generator | |
+| `PLC_ROTATION_KEY_HEX` | yes | yes | from the generator | |
+| `PLC_ROTATION_KEY_DID` | yes | no | from the generator | |
+| `PLC_RECOVERY_KEY_DID` | yes | no | from the generator | The private key stays offline. |
+| `OAUTH_DPOP_SECRET` | yes | yes | from the generator | |
+| `BETTER_AUTH_SECRET` | yes | yes | from the generator | |
+| `ADMIN_PASSWORD` | yes | yes | from the generator | Also the content of the CLI `--auth-file`. |
+| `INVITE_CODE_REQUIRED` | no | no | `false` | Exactly `true` or `false`. |
+
+A missing or empty required variable, a `JWT_SIGNING_KEY_JWK` that is not a
+JSON object, or another boolean stops startup with `InvalidServiceConfiguration`.
+The message names the variable and never its value.
+
+### Database, mail and tuning
+
+| Variable | Required | Secret | Example | Note |
+| --- | --- | --- | --- | --- |
+| `DATABASE_BACKEND` | with PostgreSQL | no | `postgresql` | Default `sqlite`. |
+| `DEPLOYMENT_MODE` | no | no | `single-node` | Default `single-node`. This release runs one node. |
+| `DATABASE_URL` | with PostgreSQL | yes | `postgresql://entryway:…@db:5432/entryway` | Refused with SQLite. |
+| `STATE_DIRECTORY` | no | no | `/data` | Default `/data`. Only SQLite writes there. |
+| `PORT` | no | no | `3000` | Default `3000`. |
+| `MAIL_SMTP_MODE` | yes | no | `tls` | `tls` for Resend. |
+| `MAIL_SMTP_HOST` | yes | no | `smtp.resend.com` | |
+| `MAIL_SMTP_PORT` | yes | no | `465` | Implicit TLS. |
+| `MAIL_SMTP_USER` | yes | no | `resend` | |
+| `MAIL_SMTP_PASSWORD` | yes | yes | the Resend API key | |
+| `MAIL_FROM` | yes | no | `Entryway <login@example.org>` | A mailbox on the verified domain. |
+| `OAUTH_TRUSTED_CLIENTS` | no | no | `https://app.example.org/client-metadata.json` | Comma-separated client metadata URLs. |
+| `BROWSER_CLIENT_METADATA_URL` | no | no | `https://app.example.org/client-metadata.json` | |
+| `PDS_HEALTH_INTERVAL_MS` | no | no | `10000` | 1000–600000; `2 × interval + timeout < 45000`. |
+| `PDS_HEALTH_TIMEOUT_MS` | no | no | `3000` | 100–10000. |
+| `DATABASE_PROBE_TIMEOUT_MS` | no | no | `2000` | |
+| `SHUTDOWN_TIMEOUT_MS` | no | no | `15000` | |
+| `OPERATION_LEASE_MS` | no | no | `120000` | 5000–600000. See [shared operations](shared-operations.md). |
+
+### Documents: content or file
+
+Four settings are JSON or PEM documents. Set each either as content or as a
+file, never both; the image entrypoint exits 1 when both are set.
+
+| Content variable | File variable | Example content |
+| --- | --- | --- |
+| `PDS_REGISTRY_KEYRING` | `PDS_REGISTRY_KEYRING_FILE` | from the generator |
+| `PDS_REGISTRY_TARGETS` | `PDS_REGISTRY_TARGETS_FILE` | `{"https://pds.example.org":["192.0.2.10"]}` |
+| `PDS_REGISTRY_CA` | `PDS_REGISTRY_CA_FILE` | a PEM bundle |
+| `PDS_HEALTH_CONTACTS` | `PDS_HEALTH_CONTACTS_FILE` | `{"fleet":"ops@example.org","hosts":{}}` |
+
+In the image, a content variable is written to a `0600` file under
+`/run/entryway` before the service starts. A file variable must name a file that
+is unreadable and unwritable by group and others. `PDS_REGISTRY_TARGETS` and
+`PDS_REGISTRY_CA` go together: set both or neither. In the image the system
+bundle is already present, so `PDS_REGISTRY_CA_FILE=/etc/ssl/certs/ca-certificates.crt`
+is enough for the CA.
+
+### Never set in a deployment
+
+`ENTRYWAY_TEST_CLIENT`, `SOURCE_FIXTURE_URL`, `SOURCE_FIXTURE_TOKEN_FILE`.
+
+## PostgreSQL
+
+Entryway creates its tables on first start.
+
+**On Railway:** add a `Postgres` service and set
+`DATABASE_URL=${{Postgres.DATABASE_URL}}` on `entryway`.
+
+**Self-managed:** create a dedicated role and database, owned by that role:
+
+```sql
+CREATE ROLE entryway LOGIN PASSWORD '<password>';
+CREATE DATABASE entryway OWNER entryway;
+```
+
+Add `?sslmode=verify-full` to `DATABASE_URL` for a remote server. Tested with
+PostgreSQL 16.
+
+**Fresh-only schema.** A release that changes the schema needs a new, empty
+database. Startup refuses an old one with `SchemaConflict` before changing it;
+see [when a deploy fails with `SchemaConflict`](#when-a-deploy-fails-with-schemaconflict).
+Backup and restore are not covered yet.
+
+## Run locally
+
+With rootless Docker, start PostgreSQL and Entryway on one network:
+
+```sh
+docker --context rootless network create entryway
+docker --context rootless run -d --name entryway-postgres --network entryway \
+  -e POSTGRES_USER=entryway -e POSTGRES_PASSWORD=entryway -e POSTGRES_DB=entryway \
+  postgres:16.15-alpine3.24
+{ cat entryway.env; cat <<'EOF'
+OAUTH_ISSUER_URL=https://entryway.localhost
+SERVICE_DID=did:web:entryway.localhost
+OAUTH_CLIENT_URL=https://app.localhost
+SERVICE_HANDLE_DOMAINS=.users.localhost
+PLC_DIRECTORY_URL=https://plc.directory
+DATABASE_BACKEND=postgresql
+DEPLOYMENT_MODE=single-node
+DATABASE_URL=postgresql://entryway:entryway@entryway-postgres:5432/entryway
+PDS_HEALTH_CONTACTS={"fleet":"ops@example.test","hosts":{}}
+MAIL_SMTP_MODE=private
+MAIL_SMTP_HOST=mailpit
+MAIL_SMTP_PORT=1025
+EOF
+} > local.env
+docker --context rootless run -d --name entryway-mailpit --network entryway \
+  ghcr.io/axllent/mailpit:v1.31.3
+docker --context rootless run -d --name entryway --network entryway \
+  --stop-timeout 20 -p 127.0.0.1:3000:3000 --env-file local.env entryway
+curl -s http://127.0.0.1:3000/_readyz
+```
+
+`local.env` holds secrets: create it with `umask 077` and delete it afterwards.
+Mailpit is optional; without it, leave the three `MAIL_SMTP_*` variables out and
+mail delivery fails visibly in `status`.
+
+The optional ingress adds CORS headers for browser clients:
+
+```sh
+docker build -f ingress/Dockerfile -t entryway-ingress .
+docker --context rootless run -d --name entryway-ingress --network entryway \
+  -e PORT=8080 -e ENTRYWAY_UPSTREAM=entryway:3000 -p 127.0.0.1:8080:8080 entryway-ingress
+```
+
+The registry CLI requires an `https` origin, so a local run stops at the
+bootstrap checks (`phase`, `status`, `stage`, `trust`). The full first run needs
+the deployed issuer.
+
+## Deploy on Railway
+
+Create a **new** project, so that private DNS resolves to IPv4 as well as IPv6.
+Deploys come automatically from the `main` branch of the repository.
+
+1. Add a `Postgres` service.
+
+   ```sh
+   railway add --database postgres --json
+   ```
+
+2. Add an `entryway` service from the repository, built with the root `Dockerfile`.
+
+   ```sh
+   railway add --service entryway --json
+   ```
+
+   In the service settings, set:
+
+   | Setting | Value |
+   | --- | --- |
+   | Source | this repository, branch `main` |
+   | Dockerfile | `Dockerfile` (the default) |
+   | Healthcheck path | `/_readyz` |
+   | Public domain | none |
+
+   ```sh
+   railway environment edit --service-config entryway deploy.healthcheckPath /_readyz
+   ```
+
+3. Set the `entryway` variables: every required variable in the tables above,
+   `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `PORT=3000`, and
+   `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=20`. Pass secrets through stdin and set
+   several variables without a redeploy each:
+
+   ```sh
+   set -a; . ./entryway.env; set +a
+   for name in JWT_SIGNING_KEY_JWK PLC_ROTATION_KEY_HEX OAUTH_DPOP_SECRET BETTER_AUTH_SECRET ADMIN_PASSWORD PDS_REGISTRY_KEYRING; do
+     printf '%s' "${!name}" | railway variable set "$name" --stdin --service entryway --skip-deploys
+   done
+   railway variable set DATABASE_URL='${{Postgres.DATABASE_URL}}' --service entryway --skip-deploys
+   railway variable set OAUTH_ISSUER_URL=https://entryway.example.org --service entryway --skip-deploys
+   railway variable set SERVICE_DID=did:web:entryway.example.org --service entryway --skip-deploys
+   railway variable set OAUTH_CLIENT_URL=https://app.example.org --service entryway --skip-deploys
+   railway variable set SERVICE_HANDLE_DOMAINS=.users.example.org --service entryway --skip-deploys
+   railway variable set PLC_DIRECTORY_URL=https://plc.directory --service entryway --skip-deploys
+   railway variable set DATABASE_BACKEND=postgresql --service entryway --skip-deploys
+   railway variable set DEPLOYMENT_MODE=single-node --service entryway --skip-deploys
+   railway variable set PORT=3000 --service entryway --skip-deploys
+   railway variable set RAILWAY_DEPLOYMENT_DRAINING_SECONDS=20 --service entryway --skip-deploys
+   railway variable set MAIL_SMTP_MODE=tls --service entryway --skip-deploys
+   railway variable set MAIL_SMTP_HOST=smtp.resend.com --service entryway --skip-deploys
+   railway variable set MAIL_SMTP_PORT=465 --service entryway --skip-deploys
+   railway variable set MAIL_SMTP_USER=resend --service entryway --skip-deploys
+   printf '%s' "$RESEND_API_KEY" | railway variable set MAIL_SMTP_PASSWORD --stdin --service entryway --skip-deploys
+   railway variable set MAIL_FROM='Entryway <login@example.org>' --service entryway --skip-deploys
+   printf '%s' '{"fleet":"ops@example.org","hosts":{}}' | railway variable set PDS_HEALTH_CONTACTS --stdin --service entryway --skip-deploys
+
+   railway redeploy --service entryway --yes
+   ```
+
+   The non-secret values from `entryway.env` (`JWT_PUBLIC_KEY_HEX`,
+   `PLC_ROTATION_KEY_DID`, `PLC_RECOVERY_KEY_DID`) are set the same way.
+
+4. Add an `ingress` service from the same repository, built from
+   `ingress/Dockerfile`. It is the only public service.
+
+   ```sh
+   railway add --service ingress --json
+   railway environment edit --service-config ingress build.dockerfilePath ingress/Dockerfile
+   railway environment edit --service-config ingress deploy.healthcheckPath /_readyz
+   railway variable set PORT=8080 --service ingress --skip-deploys
+   railway variable set ENTRYWAY_UPSTREAM='${{entryway.RAILWAY_PRIVATE_DOMAIN}}:3000' --service ingress --skip-deploys
+   railway redeploy --service ingress --yes
+   ```
+
+   Add the issuer domain and the wildcard handle domain, and add the DNS records
+   the command returns exactly: a CNAME, an `_acme-challenge` CNAME and a TXT
+   record.
+
+   ```sh
+   railway domain entryway.example.org --service ingress --port 8080 --json
+   railway domain '*.users.example.org' --service ingress --port 8080 --json
+   railway domain status entryway.example.org --service ingress --json
+   ```
+
+5. Add a failed-deployment notification: an e-mail alert in the project's
+   notification settings, or a project webhook for `Deployment.failed`.
+
+6. Verify:
+
+   ```sh
+   curl -fsS https://entryway.example.org/_readyz
+   railway logs --service entryway --lines 50 --json
+   ```
+
+   The logs contain `entryway.started`. Allow a stop grace period of 20 seconds
+   or more (`RAILWAY_DEPLOYMENT_DRAINING_SECONDS=20`) so a redeploy finishes
+   cleanly.
+
+## First run to a serving registry
+
+Run the CLI from a Node 24 checkout. It reads the administrator password from a
+protected file and never from arguments:
+
+```sh
+umask 077
+sed -n 's/^ADMIN_PASSWORD=//p' entryway.env > admin
+registry() { node scripts/pds-registry.mjs "$@" --url https://entryway.example.org --auth-file admin; }
+```
+
+1. `registry phase` shows `"phase":"bootstrap"`.
+2. `registry trust` prints the public Entryway trust settings. The PDS operator
+   applies them and restarts the PDS.
+3. Set `PDS_REGISTRY_TARGETS` on `entryway` to the approved addresses of the
+   host's public and internal origins, from `dig +short A <pds-host>`, and set
+   `PDS_REGISTRY_CA_FILE=/etc/ssl/certs/ca-certificates.crt`. Redeploy.
+4. Stage, check, show, attest and associate the host. Each request file is
+   described in [Staging a PDS configuration](database.md#staging-a-pds-configuration)
+   and [Associating an empty stock PDS](database.md#associating-an-empty-stock-pds):
+
+   ```sh
+   registry stage --request-file stage.json
+   registry check --host pds-new --revision 1
+   registry show --host pds-new
+   registry attest --host pds-new --request-file attest.json
+   registry associate --host pds-new --request-file associate.json
+   ```
+
+   `attest.json` holds `revision`, the `receiptId` from `show`, a unique
+   `idempotencyKey`, and the four confirmations `emptyStock`,
+   `manifestApplied`, `callbackCredentialApplied` and `restartedBeforeCheck`, each
+   `true`. `associate.json` holds `revision`, the `attestationId`, and a unique
+   `idempotencyKey`.
+5. Activate, then redeploy so the node leaves the bootstrap phase.
+   `activate.json` holds `{"expectedGeneration":1,"commandKey":"<unique-key>"}`.
+
+   ```sh
+   registry activate --request-file activate.json
+   railway redeploy --service entryway --yes
+   curl -fsS https://entryway.example.org/_health
+   ```
+
+   `/_health` now shows `"role":"entryway"`.
+6. Enable the host. `lifecycle.json` holds
+   `{"command":"enable","revision":1,"expectedLifecycleVersion":0,"commandKey":"<unique-key>"}`;
+   take the revision and lifecycle version from `show`.
+
+   ```sh
+   registry lifecycle --host pds-new --request-file lifecycle.json
+   ```
+
+7. Sign up in a browser at `https://entryway.example.org`.
+
+After a PDS address or CA change: update the variable, redeploy, then run
+`policy-status`, `policy`, `check` and `reauthorize` as described in
+[Staging a PDS configuration](database.md#staging-a-pds-configuration) and
+[Changing an associated host](database.md#changing-an-associated-host).
+
+## When a deploy fails with `SchemaConflict`
+
+A release that changes the schema cannot start on the existing database.
+
+- **Symptom.** The deployment shows FAILED, the previous deployment keeps
+  serving, and the deploy logs contain `SchemaConflict` and "Database schema
+  does not match this application". Later deploys fail the same way.
+- **Choice.** Keep the old deployment, or reset the database and lose all
+  accounts.
+- **Reset.**
+
+  ```sh
+  railway connect Postgres
+  ```
+
+  ```sql
+  DROP SCHEMA public CASCADE; CREATE SCHEMA public;
+  ```
+
+  ```sh
+  railway redeploy --service entryway --yes
+  ```
+
+- **Then** redo [the first run](#first-run-to-a-serving-registry) on emptied or
+  new PDS hosts. Association requires empty hosts, so wipe the PDS hosts too, or
+  enrol new ones.
+- **Keep the same secrets.** DIDs created before the reset stay orphaned on PLC.
+
+## Observe
+
+- Liveness: `GET /_health` returns `{"status":"ok","role":…}`; the role is
+  `registry-bootstrap` until activation and `entryway` afterwards.
+- Readiness: `GET /_readyz` returns 200 `ready`, or 503 `unavailable` or
+  `draining`. Railway gates each deploy on it.
+- Operator status: `GET /_ready` with the administrator password:
+
+  ```sh
+  curl -fsS -u admin:"$(cat admin)" https://entryway.example.org/_ready
+  ```
+
+- CLI: `registry status`, `registry show --host <host-id>` and
+  `registry drain-status --host <host-id>`.
+- Logs are JSON lines. `entryway.started` and `entryway.stopped` go to stdout;
+  `worker.failed`, `request.failed`, `pds-health.sample.failed` and
+  `login-hint.lookup-failed` go to stderr. Filter by event and follow a request by
+  its `x-request-id`, which equals `operationId`:
+
+  ```sh
+  railway logs --service entryway --lines 200 --json
+  railway logs --service entryway --lines 200 --filter "request.failed" --json
+  ```
+
+  A failed request logs `{status, code, operationId}`; a redeploy logs
+  `entryway.stopped` with `"outcome":"complete"`.
+- Health incidents mail the contacts in `PDS_HEALTH_CONTACTS`; unresolved
+  notices are visible in `show`.
+
+## Verify a new deployment
+
+Run through these checks once after the first deploy, and record anything that
+differs.
+
+1. Both builds succeed and each deployment reaches SUCCESS only after
+   `/_readyz` returns 200. `entryway` has no public domain: if its healthcheck
+   cannot run for that reason, record it and give `entryway` a Railway domain as
+   the fallback.
+2. `railway logs --service entryway --lines 50 --json` shows `entryway.started`.
+3. `curl -i -u admin:wrong https://entryway.example.org/admin/pds-registry/phase`
+   returns 401. The logs show a `request.failed` line with `"code":"AuthRequired"`
+   whose `operationId` equals the response's `x-request-id`.
+4. A redeploy logs `entryway.stopped` with `"outcome":"complete"`.
+5. `registry phase` shows `bootstrap`, and `registry-serving` after activation.
+6. `https://alice.users.example.org/.well-known/atproto-did` returns the DID with
+   `Access-Control-Allow-Origin: *`.
+7. A Resend OTP mail arrives.
+8. **Client address through the ingress.** Point `ENTRYWAY_UPSTREAM` at a
+   temporary `traefik/whoami` service and request `https://entryway.example.org/`.
+   The reported `X-Forwarded-For` must be your public address, as one entry. If it
+   is a Railway-internal address, Railway's edge is outside Caddy's
+   `private_ranges`: change `trusted_proxies` in `ingress/Caddyfile` to
+   `static 0.0.0.0/0 ::/0`, which is safe because the ingress is reachable only
+   through Railway's edge. Then repoint `ENTRYWAY_UPSTREAM` and delete the whoami
+   service.
+
+## Limits
+
+- One node. Multi-node operation is not part of this deployment.
+- The schema is fresh-only: no upgrade path, and no backup or restore yet.
