@@ -185,6 +185,9 @@ grep -qi '^access-control-allow-headers: DPoP' <<< "$preflight" || { echo "entry
 proxied=$(through_ingress --header 'X-Forwarded-For: 198.51.100.7' /xrpc/x)
 forwarded=$(grep -i '^X-Forwarded-For:' <<< "$proxied" || :)
 [[ "$forwarded" == $'X-Forwarded-For: 198.51.100.7' ]] || { echo "entryway-smoke: the client address is not a single entry: ${forwarded%$'\n'}" >&2; exit 1; }
+chained=$(through_ingress --header 'X-Forwarded-For: 198.51.100.7, 203.0.113.9' /xrpc/x)
+forwarded=$(grep -i '^X-Forwarded-For:' <<< "$chained" || :)
+[[ "$forwarded" == $'X-Forwarded-For: 203.0.113.9' ]] || { echo "entryway-smoke: the client address is not the last untrusted entry: ${forwarded%$'\n'}" >&2; exit 1; }
 grep -qi '^access-control-expose-headers: ' <<< "$proxied" || { echo "entryway-smoke: /xrpc lacks the expose headers" >&2; exit 1; }
 grep -qi '^access-control-allow-origin: ' <<< "$proxied" || { echo "entryway-smoke: /xrpc lacks the origin" >&2; exit 1; }
 account=$(through_ingress /account)
@@ -196,7 +199,7 @@ docker rm --force "$ingress" >/dev/null
 docker run --detach --name "$ingress" --network "$network" \
   --env PORT=8080 --env ENTRYWAY_UPSTREAM="$entryway:3000" "$ingress_image" >/dev/null
 ready_deadline=$((SECONDS + 60))
-until through_ingress /_readyz 2>/dev/null | grep -q '^HTTP/[^ ]* 200'; do
+until response=$(through_ingress /_readyz 2>/dev/null) && grep -q '^HTTP/[^ ]* 200' <<< "$response"; do
   ((SECONDS < ready_deadline)) || { echo "entryway-smoke: /_readyz through the ingress is not ready" >&2; exit 1; }
   sleep 1
 done
