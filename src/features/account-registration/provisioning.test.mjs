@@ -14,6 +14,7 @@ import {
   alice,
   insertPlacedAccount,
 } from "../../../tests/support/account-fixture.mjs";
+import { seedRegistry } from "../../../tests/support/registry-fixture.mjs";
 import { createAccountAccess } from "../../../dist/src/accounts/account-access.mjs";
 import {
   failureTrigger,
@@ -1197,6 +1198,9 @@ test("placement refusal stops before repository key allocation", async (t) => {
     async beginFirstDispatch() {
       return { kind: "refused" };
     },
+    // The stub refuses before any row exists; the real settlement is covered
+    // by the tests of a refused signup below.
+    async settleRefused() {},
   };
   const f = await fixture(t, undefined, { placement });
   await assert.rejects(
@@ -1287,85 +1291,217 @@ test("placement authorizes the first key allocation before target requests", asy
   assert.equal(createAccountCalls(f.calls).length, 1);
 });
 
-test("a refused implicit registration retains its original intent and rejects an explicit retry", async (t) => {
-  const { eq } = await import("drizzle-orm");
-  const placementFactory = (db) => ({
-    ...placementFixtureView,
-    async reserve() {
-      return {
-        id: "reservation",
-        revision: 1,
-        host_id: "pds1",
-        public_target: fixtureRegistryHost.url,
-        target: fixtureRegistryHost.internalUrl,
-      };
-    },
-    async beginFirstDispatch(claim) {
-      await db.update(
-        "authority_operations",
-        { pending: true, phase: "placement-refused" },
-        eq(db.tables.authority_operations.id, claim.operationId),
-      );
-      return { kind: "refused" };
-    },
+/**
+ * The product over a registry this helper seeds, with the real placement
+ * wrapped by `wrap`, so a test can move a host between its reservation and
+ * the first dispatch. `hosts` are fixture hosts; the first is `pds1`.
+ */
+async function seedingFixture(t, reply, hosts, wrap = (real) => real) {
+  const verifier = {
+    targets: new Map(
+      hosts
+        .flatMap((host) => [host.url, host.internalUrl ?? host.url])
+        .map((value) => [new URL(value).origin, ["127.0.0.1"]]),
+    ),
+    ca: Buffer.from("fixture"),
+  };
+  let seeded;
+  const f = await fixture(t, reply, {
+    registryVerifier: verifier,
+    // The fixture composes the accounts before this helper seeds, so the
+    // wrapped placement is resolved at each call.
+    placementFactory: (db) =>
+      new Proxy(
+        {},
+        {
+          get:
+            (_target, method) =>
+            (...args) =>
+              wrap(seeded.placement(db))[method](...args),
+        },
+      ),
   });
-  const f = await fixture(t, undefined, { placementFactory });
+  seeded = await seedRegistry(f.db, hosts, { verifier });
+  return { ...f, lifecycle: seeded.lifecycle };
+}
+
+const reserveKeyCalls = (f) =>
+  f.calls.filter(
+    (call) => call.method === "com.atproto.server.reserveSigningKey",
+  ).length;
+
+/** The refusal settled: the only operation is complete and not pending, and
+ * no admission row and no intent remain. Returns that operation. */
+async function assertSettled(f, email) {
+  const operations = await f.db.read("authority_operations");
+  assert.equal(operations.length, 1);
+  assert.equal(operations[0].state, "complete");
+  assert.equal(operations[0].pending, false);
+  assert.equal((await f.db.read("operation_admissions")).length, 0);
+  assert.equal(await f.db.get("registration:intents", email), null);
+  assert.equal(await f.accounts.pendingRegistration(email), null);
+  return operations[0];
+}
+
+test("a refused implicit registration leaves nothing pending and an explicit retry on another host succeeds", async (t) => {
+  const host = {
+    id: "pds1",
+    url: "https://pds1.entryway.atmosbox.test/",
+    internalUrl: "https://pds1.entryway.atmosbox.test/",
+    did: "did:web:pds1.entryway.atmosbox.test",
+    adminPassword: "test-admin",
+  };
+  const f = await seedingFixture(t, undefined, [
+    host,
+    {
+      ...host,
+      id: "pds2",
+      url: "https://pds2.entryway.atmosbox.test/",
+      internalUrl: "https://pds2.entryway.atmosbox.test/",
+      did: "did:web:pds2.entryway.atmosbox.test",
+    },
+  ]);
+  await f.lifecycle.transition("pds1", "drain", 1, 1, "drain-pds1");
   await assert.rejects(
     f.accounts.create({ ...alice, pdsSelection: "implicit" }),
-    { code: "PdsLifecycleIneligible" },
+    { error: "PdsLifecycleIneligible" },
   );
-  const saved = await f.accounts.pendingRegistration(alice.email);
-  assert.equal(saved.pdsId, "pds1");
-  assert.equal(saved.pdsSelection, "implicit");
-  await assert.rejects(
-    f.accounts.create({ ...alice, pdsSelection: "explicit" }),
-  );
+  assert.equal((await f.db.read("pds_placement_reservations")).length, 0);
   assert.equal(
-    f.calls.filter(
-      (call) => call.method === "com.atproto.server.reserveSigningKey",
-    ).length,
-    0,
+    (await assertSettled(f, alice.email)).phase,
+    "placement-refused",
   );
+  const row = await f.accounts.create({
+    ...alice,
+    pdsId: "pds2",
+    pdsSelection: "explicit",
+  });
+  assert.equal(row.status, "active");
+  assert.equal(row.pdsId, "pds2");
+  assert.equal(createAccountCalls(f.calls).length, 1);
+  assert.equal(reserveKeyCalls(f), 1);
 });
 
-test("reservation-time ineligibility keeps a stable pending refusal", async (t) => {
+test("reservation-time ineligibility settles the signup and the same input succeeds once the host is eligible", async (t) => {
   let eligible = false;
   let reserveCalls = 0;
-  const placement = {
-    ...placementFixtureView,
-    async reserve() {
+  const host = {
+    id: "pds1",
+    url: "https://pds1.entryway.atmosbox.test/",
+    internalUrl: "https://pds1.entryway.atmosbox.test/",
+    did: "did:web:pds1.entryway.atmosbox.test",
+    adminPassword: "test-admin",
+  };
+  const f = await seedingFixture(t, undefined, [host], (real) => ({
+    ...real,
+    async reserve(...args) {
       reserveCalls++;
       if (!eligible) throw new Error("PdsLifecycleIneligible");
-      return {
-        id: "reservation",
-        revision: 1,
-        host_id: "pds1",
-        public_target: fixtureRegistryHost.url,
-        target: fixtureRegistryHost.internalUrl,
-      };
+      return real.reserve(...args);
     },
-    async beginFirstDispatch() {
-      throw new Error("must not dispatch");
-    },
-  };
-  const f = await fixture(t, undefined, { placement });
+  }));
   const input = { ...alice, pdsSelection: "implicit" };
   await assert.rejects(f.accounts.create(input), {
     error: "PdsLifecycleIneligible",
   });
   assert.equal(
-    (await f.db.get("registration:intents", alice.email)).placementRefused,
-    true,
+    (await assertSettled(f, alice.email)).phase,
+    "placement-refused",
   );
+  assert.equal((await f.db.read("pds_placement_reservations")).length, 0);
+  assert.equal(reserveKeyCalls(f), 0);
   eligible = true;
-  await assert.rejects(f.accounts.create(input), {
-    error: "PdsLifecycleIneligible",
-  });
-  assert.equal(reserveCalls, 1);
-  assert.equal(
-    f.calls.filter(
-      (call) => call.method === "com.atproto.server.reserveSigningKey",
-    ).length,
-    0,
+  const row = await f.accounts.create(input);
+  assert.equal(row.status, "active");
+  assert.equal(reserveCalls, 2);
+  assert.equal(reserveKeyCalls(f), 1);
+});
+
+test("a first-dispatch refusal releases the reservation and settles the signup", async (t) => {
+  const host = {
+    id: "pds1",
+    url: "https://pds1.entryway.atmosbox.test/",
+    internalUrl: "https://pds1.entryway.atmosbox.test/",
+    did: "did:web:pds1.entryway.atmosbox.test",
+    adminPassword: "test-admin",
+  };
+  // The host drains after the reservation and before the first dispatch.
+  const f = await seedingFixture(t, undefined, [host], (real) => ({
+    ...real,
+    async reserve(...args) {
+      const reservation = await real.reserve(...args);
+      await f.lifecycle.transition("pds1", "drain", 1, 1, "drain-pds1");
+      return reservation;
+    },
+  }));
+  await assert.rejects(
+    f.accounts.create({ ...alice, pdsSelection: "implicit" }),
+    { error: "PdsLifecycleIneligible" },
   );
+  const [reservation] = await f.db.read("pds_placement_reservations");
+  assert.equal(reservation.state, "released");
+  assert.equal(reservation.first_attempt_id, null);
+  const operation = await assertSettled(f, alice.email);
+  assert.equal(operation.phase, "placement-refused");
+  assert.equal(operation.id, reservation.operation_id);
+  assert.equal((await f.db.read("external_operation_attempts")).length, 0);
+  assert.equal(reserveKeyCalls(f), 0);
+  assertNothingPublished(f);
+});
+
+test("reconciliation settles a refusal saved before it settled itself, without a request", async (t) => {
+  const { createOperationOwnershipStore } =
+    await import("../../../dist/src/database/drizzle/operation-ownership.js");
+  const { requestDigest } =
+    await import("../../../dist/src/accounts/operation-ownership.js");
+  const host = {
+    id: "pds1",
+    url: "https://pds1.entryway.atmosbox.test/",
+    internalUrl: "https://pds1.entryway.atmosbox.test/",
+    did: "did:web:pds1.entryway.atmosbox.test",
+    adminPassword: "test-admin",
+  };
+  const f = await seedingFixture(t, undefined, [host]);
+  // The shape the refusal saved before: a pending operation with its
+  // admission, and an intent marked as refused.
+  const request = {
+    email: alice.email,
+    handle: alice.handle,
+    pdsId: alice.pdsId,
+    pdsSelection: "implicit",
+    recoveryKey: null,
+  };
+  const store = createOperationOwnershipStore(f.db);
+  const claim = await store.acquire({
+    resource: `email:${alice.email}`,
+    kind: "create",
+    requestDigest: requestDigest(request),
+    workerId: "saved-before",
+    leaseMs: 60_000,
+  });
+  await store.checkpoint(claim, {
+    phase: "placement-refused",
+    expected: null,
+    pending: true,
+  });
+  await store.release(claim, "PdsLifecycleIneligible");
+  await f.db.set("registration:intents", alice.email, {
+    authorityOperationId: claim.operationId,
+    ...request,
+    rotationKeys: [],
+    placementRefused: true,
+  });
+  const results = await f.accounts.reconcileRegistrations();
+  assert.equal(results.length, 1);
+  assert.equal(results[0].error, "PdsLifecycleIneligible");
+  const operations = await f.db.read("authority_operations");
+  assert.equal(operations.length, 1);
+  assert.equal(operations[0].id, claim.operationId);
+  assert.equal(operations[0].state, "complete");
+  assert.equal(operations[0].pending, false);
+  assert.equal((await f.db.read("operation_admissions")).length, 0);
+  assert.equal(await f.db.get("registration:intents", alice.email), null);
+  assert.equal(await f.accounts.pendingRegistration(alice.email), null);
+  assert.equal(reserveKeyCalls(f), 0);
+  assertNothingPublished(f);
 });

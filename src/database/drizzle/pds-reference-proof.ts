@@ -564,6 +564,8 @@ export const hostFreeState = {
       "OAuth provider storage; the account's host is read live from placement for every token, never from a row.",
     "legacy:":
       "Password-session storage; a family's service DID is compared with the account's current host on every use.",
+    "client:":
+      "State of the synthetic test client that only the sandbox mounts: its signing keys, browser flows and notes. Entryway never reads it as authority.",
   },
 } as const satisfies {
   exact: Record<string, string>;

@@ -1062,13 +1062,17 @@ test("registration uses the real placement transaction before any target request
   );
   assert.equal(
     (await db.read("pds_placement_reservations"))[0].state,
-    "refused",
+    "released",
   );
   assert.equal((await db.read("external_operation_attempts")).length, 0);
   assert.equal(
-    (await db.get("registration:intents", "alice@example.test")).pdsId,
-    "host",
+    await db.get("registration:intents", "alice@example.test"),
+    null,
   );
+  const [refused] = await db.read("authority_operations");
+  assert.equal(refused.state, "complete");
+  assert.equal(refused.pending, false);
+  assert.equal((await db.read("operation_admissions")).length, 0);
 });
 
 test("registration uses real registry reservation and pinned host for both target effects", async (t) => {
@@ -3014,4 +3018,144 @@ test("enable is refused while a drain run is active, and after a cancel brings p
       (event) => event.command_key === "enable-during-run",
     ),
   );
+});
+
+test("a draining host a signup tried to use and was refused retires once its account is gone and released, and another host is still associated", async (t) => {
+  const { createAccounts } =
+    await import("../../dist/src/compose-accounts.mjs");
+  const { createPdsPlacement } =
+    await import("../../dist/src/database/drizzle/pds-placement.js");
+  const { createPdsRetention } =
+    await import("../../dist/src/database/drizzle/pds-retention.js");
+  const { readRetirementBlockers } =
+    await import("../../dist/src/database/drizzle/pds-retirement-blockers.js");
+  const { assertNoPdsHostReferences } =
+    await import("../../dist/src/database/drizzle/pds-registry-enrollment-guard.js");
+  const { Secp256k1Keypair } = await import("@atproto/crypto");
+  const verifier = {
+    targets: new Map([["https://host.example", ["127.0.0.1"]]]),
+    ca: Buffer.from("fixture"),
+  };
+  const policyFor = (revision) => pdsVerifierPolicy(revision, verifier);
+  const { db, first, second, trust } = await fixture(t, policyFor);
+  await onboard(first, "host");
+  await sample(first, "host", true);
+  await sample(first, "host", true);
+  await first.lifecycle.transition("host", "enable", 1, 0, "enable");
+  const { createAuthorityPhase } =
+    await import("../../dist/src/database/drizzle/authority-phase.js");
+  await createAuthorityPhase(db, first.lifecycle, async () => {}).activate(
+    1,
+    "serve",
+  );
+  const signer = await Secp256k1Keypair.create({ exportable: true });
+  const offline = await Secp256k1Keypair.create();
+  const signingKey = await Secp256k1Keypair.create();
+  const config = {
+    plcRecoveryKeyDid: offline.did(),
+    plcRotationKeyHex: Buffer.from(await signer.export()).toString("hex"),
+    plcUrl: "https://plc.example",
+    handleDomains: [".example"],
+  };
+  const placement = createPdsPlacement(db, () => trust, policyFor);
+  const calls = [];
+  t.mock.method(https, "request", (url, _options, respond) => {
+    const request = new EventEmitter();
+    request.write = () => true;
+    request.end = () =>
+      queueMicrotask(() => {
+        calls.push(new URL(url).pathname);
+        const response = Readable.from([
+          JSON.stringify(
+            new URL(url).pathname.endsWith("reserveSigningKey")
+              ? { signingKey: signingKey.did() }
+              : {},
+          ),
+        ]);
+        response.statusCode = 200;
+        response.headers = { "content-type": "application/json" };
+        respond(response);
+      });
+    return request;
+  });
+  const accounts = await createAccounts({
+    db,
+    config,
+    placement,
+    registryVerifier: verifier,
+  });
+  const { createAccountStorage } =
+    await import("../../dist/src/database/drizzle/account-storage.js");
+  // The account the host held is gone; its deleted row is what it keeps.
+  await createAccountStorage(db, registryHostAdmission(first)).insertAccount({
+    did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+    email: "gone@example.test",
+    handle: "gone.example",
+    pdsId: "host",
+    pdsUrl: "https://host.example/",
+    pdsRevision: 1,
+    status: "deleted",
+  });
+  const keyCalls = () =>
+    calls.filter((path) => path.endsWith("reserveSigningKey")).length;
+  assert.equal(keyCalls(), 0);
+
+  // The host drains between the next signup's reservation and its dispatch.
+  const reserve = placement.reserve;
+  placement.reserve = async (...args) => {
+    const reservation = await reserve(...args);
+    await first.lifecycle.transition("host", "drain", 1, 1, "drain-host");
+    return reservation;
+  };
+  const bob = { email: "bob@example.test", handle: "bob.example" };
+  await assert.rejects(
+    accounts.create({ ...bob, pdsId: "host", pdsSelection: "implicit" }),
+    { code: "PdsLifecycleIneligible" },
+  );
+  assert.deepEqual(
+    (await db.read("pds_placement_reservations")).map((row) => row.state),
+    ["released"],
+  );
+  assert.equal(await db.get("registration:intents", bob.email), null);
+  assert.equal(await accounts.pendingRegistration(bob.email), null);
+
+  // A later signup is refused at its reservation: nothing is reserved.
+  const carol = { email: "carol@example.test", handle: "carol.example" };
+  await assert.rejects(
+    accounts.create({ ...carol, pdsId: "host", pdsSelection: "implicit" }),
+    { error: "PdsLifecycleIneligible" },
+  );
+  assert.equal((await db.read("pds_placement_reservations")).length, 1);
+  assert.equal(await db.get("registration:intents", carol.email), null);
+  assert.equal((await db.read("operation_admissions")).length, 0);
+  assert.equal(keyCalls(), 0);
+
+  // The deleted row keeps the host until the operator releases it.
+  const retired = () =>
+    first.lifecycle.transition("host", "retire", 1, 2, "retire-host");
+  await assert.rejects(
+    retired(),
+    /PdsRetirementBlocked|PdsEnrollmentReferencesExist/,
+  );
+  const report = await readRetirementBlockers(db, "host");
+  await createPdsRetention(db).release("host", {
+    expectedLifecycleVersion: (await first.registry.readHost("host"))
+      .lifecycleVersion,
+    expectedObligations: {
+      retainedSources: report.retention.retainedSources,
+      reservedKeys: report.retention.reservedKeys,
+      deletedAccounts: report.deletedAccounts,
+    },
+    acknowledgements: {
+      returnNoLongerPossible: true,
+      operatorOwnsPdsDataAndBackups: true,
+      spacesDataNotCarried: true,
+    },
+    commandKey: "release-host",
+  });
+  assert.equal((await retired()).lifecycle, "retired");
+  assert.equal(keyCalls(), 0);
+
+  await onboard(second, "later");
+  await db.transact(() => assertNoPdsHostReferences(db, "later"));
 });

@@ -73,7 +73,10 @@ const pdsDoubles = new WeakMap();
  * between them through the product's migration; `moves` names the hosts that
  * hold a KEM key and the requests that are lost after the host served them.
  */
-async function world(t, { moves, activate = false } = {}) {
+async function world(
+  t,
+  { moves, activate = false, wrapPlacement, empty } = {},
+) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-reference-proof-"));
   const db = await openDatabase(
     await testDatabaseConfiguration(join(directory, "authority.sqlite")),
@@ -82,9 +85,10 @@ async function world(t, { moves, activate = false } = {}) {
     await db.close();
     rmSync(directory, { recursive: true, force: true });
   });
+  // With `empty`, a fourth associated host no signup names.
   const seeded = await seedRegistry(
     db,
-    hosts.map((id) => ({
+    (empty ? [...hosts, "four"] : hosts).map((id) => ({
       id,
       did: `did:web:${id}.example`,
       url: `https://${id}.example`,
@@ -157,7 +161,8 @@ async function world(t, { moves, activate = false } = {}) {
   const accounts = await createAccounts({
     db,
     config: moves ? { ...config, issuer: "https://entryway.example" } : config,
-    placement: seeded.placement(db),
+    placement:
+      wrapPlacement?.(seeded.placement(db), seeded) ?? seeded.placement(db),
     registryVerifier: seeded.verifier,
     registryTransport,
   });
@@ -214,7 +219,17 @@ async function world(t, { moves, activate = false } = {}) {
       }),
       /rollback-reference-proof/,
     );
-  const f = { db, accounts, signups, guard, proof, rolledBack, accepted, run };
+  const f = {
+    db,
+    accounts,
+    signups,
+    guard,
+    proof,
+    rolledBack,
+    accepted,
+    run,
+    lifecycle: seeded.lifecycle,
+  };
   return moves
     ? { ...f, ...(await movement(f, seeded, config, registryTransport)) }
     : f;
@@ -2599,6 +2614,98 @@ test("the proof reads no row of a host-free namespace", async (t) => {
     .filter((namespace) => !hostFree.has(namespace));
   assert.ok(stored.length > 0);
   assert.deepEqual(counted(namespaces), counted(stored));
+});
+
+const refusedSignup = {
+  email: "refused@example.test",
+  handle: "refused-user.example",
+  pdsId: "three",
+  pdsSelection: "explicit",
+};
+
+/** The real placement, draining host `three` once a reservation on it is
+ * made and before the first dispatch. */
+const drainedAfterReservation = (real, seeded) => ({
+  ...real,
+  async reserve(...args) {
+    const reservation = await real.reserve(...args);
+    if (args[4] === "three")
+      await seeded.lifecycle.transition("three", "drain", 1, 1, "drain-three");
+    return reservation;
+  },
+});
+
+test("after a signup refused at reservation time an unrelated host passes and the refusing host holds no reference", async (t) => {
+  const f = await world(t);
+  await f.lifecycle.transition("three", "drain", 1, 1, "drain-three");
+  await assert.rejects(f.accounts.create(refusedSignup), {
+    error: "PdsLifecycleIneligible",
+  });
+  assert.equal(await f.accounts.pendingRegistration(refusedSignup.email), null);
+  assert.equal((await f.db.read("pds_placement_reservations")).length, 2);
+  // Nothing names `three`: it is the unrelated host, and no reference to it.
+  await f.guard("three");
+  await f.proof("three");
+});
+
+test("after a signup refused at first dispatch an unrelated host passes and the refusing host is history", async (t) => {
+  const f = await world(t, {
+    empty: true,
+    wrapPlacement: drainedAfterReservation,
+  });
+  await assert.rejects(f.accounts.create(refusedSignup), {
+    error: "PdsLifecycleIneligible",
+  });
+  await f.guard("four");
+  await assert.rejects(f.guard("three"), EXISTS);
+});
+
+test("a released registration reservation is read only as a settled refusal", async (t) => {
+  const f = await world(t, {
+    empty: true,
+    wrapPlacement: drainedAfterReservation,
+  });
+  const { db, guard, rolledBack } = f;
+  await assert.rejects(f.accounts.create(refusedSignup), {
+    error: "PdsLifecycleIneligible",
+  });
+  const [refused] = (await db.read("pds_placement_reservations")).filter(
+    (row) => row.host_id === "three",
+  );
+  assert.equal(refused.state, "released");
+  await guard("four");
+  const verdict = (name, change) =>
+    t.test(name, () => rolledBack(change, UNMAPPED, "four"));
+  await verdict("the reservation is refused", () =>
+    db.update(
+      "pds_placement_reservations",
+      { state: "refused" },
+      sql`id = ${refused.id}`,
+    ),
+  );
+  await verdict("the operation is still pending", () =>
+    db.update(
+      "authority_operations",
+      { pending: true },
+      sql`id = ${refused.operation_id}`,
+    ),
+  );
+  await verdict("the operation holds an attempt", async () => {
+    const [attempt] = await db.read("external_operation_attempts");
+    await db.insert("external_operation_attempts", {
+      ...attempt,
+      id: "refused-attempt",
+      operation_id: refused.operation_id,
+    });
+  });
+});
+
+test("the sandbox client's state is host-free", async (t) => {
+  const { db, accepted, rolledBack } = await world(t);
+  await accepted(() =>
+    db.set("client:keys", "arbitrary", { pdsId: "three", opaque: true }),
+  );
+  await rolledBack(() => db.set("clientx:keys", "arbitrary", {}), UNMAPPED);
 });
 
 test("a namespace near a host-free one, in letter case or in a prefix's length, is unmapped", async (t) => {

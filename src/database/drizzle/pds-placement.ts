@@ -599,6 +599,34 @@ export function createPdsPlacement(
         return "released" as const;
       });
     },
+    /** Ends a registration a refusal stopped before anything was sent: the
+     * reservation, once refused, is released by the unused-reservation rule,
+     * and the operation is completed and loses its admission; the owner's
+     * own release then closes it. The caller removes what it saved for the
+     * signup, in the same transaction. Without a reservation id, the
+     * operation must hold no reservation. */
+    async settleRefused(claim: OperationClaim, reservationId?: string) {
+      await db.transact(async () => {
+        await db.assertOperationFence(claim);
+        if (reservationId === undefined) {
+          if (await find(claim.operationId))
+            throw new Error("PdsPlacementConflict");
+        } else await this.releaseUnused(claim, reservationId);
+        await db.update(
+          "authority_operations",
+          {
+            pending: false,
+            phase: "placement-refused",
+            updated_at: await db.databaseTime(),
+          },
+          eq(db.tables.authority_operations.id, claim.operationId),
+        );
+        await db.remove(
+          "operation_admissions",
+          eq(db.tables.operation_admissions.operation_id, claim.operationId),
+        );
+      });
+    },
     /** Releases the reservation of a managed move that has not started. Every
      * attempt recorded for the operation must be a settled `probe-target` read
      * of the reservation's own target: anything else may have left an
