@@ -4110,6 +4110,7 @@ test("the retirement report reads the journal a real drain move writes", async (
     active: 0,
     deactivated: 0,
     provisioning: 0,
+    other: 0,
   });
   const target = await readRetirementBlockers(f.db, "pds2");
   assert.equal(target.retention.retainedSources, 0);
@@ -4117,6 +4118,7 @@ test("the retirement report reads the journal a real drain move writes", async (
     active: 1,
     deactivated: 0,
     provisioning: 0,
+    other: 0,
   });
   assert.deepEqual(target.samples.placements, [f.row.did]);
 });
