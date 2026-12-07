@@ -20,6 +20,12 @@ type AccountAction = {
   method: string;
   /** Journal fields the writer sets besides `id`, `kind`, `did`, `phase`, `at`. */
   journal: string[];
+  /**
+   * The writer can refuse after its journal write without recording an
+   * attempt, and then ends the operation complete with the journal still at
+   * `pds-pending`. Nothing was sent to a host, so the operation names none.
+   */
+  canEndUncalled: boolean;
 };
 
 /** A journal row's kind and the fields its writer sets. */
@@ -30,8 +36,14 @@ const accountActions: AccountAction[] = [
     kind: "status",
     method: "com.atproto.admin.updateSubjectStatus",
     journal: ["status", "deleteAfter"],
+    canEndUncalled: true,
   },
-  { kind: "delete", method: "com.atproto.admin.deleteAccount", journal: [] },
+  {
+    kind: "delete",
+    method: "com.atproto.admin.deleteAccount",
+    journal: [],
+    canEndUncalled: false,
+  },
 ];
 
 /** The stored host revisions whose public or internal URL is the target. */
@@ -78,13 +90,29 @@ export function historyReference(
 }
 
 /**
+ * The journal phase a complete operation of this kind must show. An operation
+ * without an attempt is read only when its action can end uncalled; the
+ * journal it still holds is then at `pds-pending`.
+ */
+function journalPhase(
+  { attempts }: OperationGroup,
+  action: AccountAction,
+): string | undefined {
+  if (!attempts.length)
+    return action.canEndUncalled ? "pds-pending" : undefined;
+  return "complete";
+}
+
+/**
  * The journal is one row per account and kind, so only the latest operation of
  * that kind for an account has one; an earlier operation has none.
  */
 export function assertJournal(
   { id, journals }: Pick<OperationGroup, "id" | "journals">,
   action: JournalShape,
+  phase: string | undefined,
 ): void {
+  if (phase === undefined) unmapped();
   const [entry] = journals;
   if (!entry) return;
   const { row, value } = entry;
@@ -102,7 +130,7 @@ export function assertJournal(
       "authorityOperationId",
     ]) ||
     value.kind !== kind ||
-    value.phase !== "complete" ||
+    value.phase !== phase ||
     typeof did !== "string" ||
     row.key !== `${kind}:${did}` ||
     value.id !== row.key ||
@@ -124,6 +152,11 @@ const administratorCall = (action: AccountAction): UnreservedDecoder => {
       operation.pending
     )
       return unmapped();
+    if (!group.attempts.length) {
+      // The action ended before it called a host, so it left no history there.
+      if (!action.canEndUncalled || !group.journals.length) return unmapped();
+      return [];
+    }
     return [historyReference(group, action.method, context)];
   };
   const evidence = async (group: OperationGroup): Promise<void> => {
@@ -144,7 +177,8 @@ const administratorCall = (action: AccountAction): UnreservedDecoder => {
       refreshPending.length
     )
       unmapped();
-    assertJournal(group, action);
+    if (!group.attempts.length && !group.journals.length) unmapped();
+    assertJournal(group, action, journalPhase(group, action));
   };
   return { references, evidence };
 };

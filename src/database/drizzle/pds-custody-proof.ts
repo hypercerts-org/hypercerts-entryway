@@ -9,6 +9,7 @@ import {
   type ObservationEntry,
   type OperationGroup,
   type ProofContext,
+  type StateEntry,
   type UnreservedDecoder,
   type Reservation,
 } from "./pds-reference-proof.js";
@@ -81,17 +82,15 @@ export function assertOneAccount(group: OperationGroup): void {
 }
 
 /**
- * Pending custody refreshes of a group: the one shape a refresh that could not
- * observe the directory leaves, keyed by the account.
+ * A pending-refresh row in the shape the signup, handle and move decoders
+ * accept: it only says custody evidence was unavailable.
  */
-export function assertRefreshPending(group: OperationGroup, did: string): void {
-  for (const { row, value } of group.refreshPending)
-    if (
-      !only(value, ["error", "operationId"]) ||
-      value.error !== "CustodyEvidenceUnavailable" ||
-      row.key !== did
-    )
-      unmapped();
+export function assertRefreshPending({ value }: StateEntry): void {
+  if (
+    !only(value, ["error", "operationId"]) ||
+    value.error !== "CustodyEvidenceUnavailable"
+  )
+    unmapped();
 }
 
 /**
@@ -279,13 +278,8 @@ const handleChange: UnreservedDecoder = {
       assertObservation(group, context, entry);
     // History is the signed update, if any, plus one observed event per entry.
     if (history.length !== signed.length + entriesOf(group)) unmapped();
-    assertJournal(group, handleJournal);
-    for (const { value } of group.refreshPending)
-      if (
-        !only(value, ["error", "operationId"]) ||
-        value.error !== "CustodyEvidenceUnavailable"
-      )
-        unmapped();
+    assertJournal(group, handleJournal, "complete");
+    for (const entry of group.refreshPending) assertRefreshPending(entry);
   },
 };
 

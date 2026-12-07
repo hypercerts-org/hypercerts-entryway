@@ -1,5 +1,12 @@
-import type { PdsModeWorkPurpose } from "./drizzle/pds-registry-enrollment-guard.js";
 import type { pdsRegistryManifest } from "./pds-registry-manifest.js";
+export const pdsModeWorkPurposes = [
+  "incoming-arrival",
+  "external-migration",
+  "managed-migration",
+  "registration",
+  "unbound-key",
+] as const;
+export type PdsModeWorkPurpose = (typeof pdsModeWorkPurposes)[number];
 export interface PdsHostConfiguration {
   hostId: string;
   serviceDid: string;
@@ -43,7 +50,14 @@ export interface PdsRegistryStore {
  * work still open on it, and the copies and keys it retains. Counts and DIDs
  * only. */
 export interface PdsRetirementBlockers {
-  placements: { active: number; deactivated: number; provisioning: number };
+  /** `other` is a row whose status this report does not name; the reference
+   * proof refuses it too. */
+  placements: {
+    active: number;
+    deactivated: number;
+    provisioning: number;
+    other: number;
+  };
   deletedAccounts: number;
   operations: {
     claimedArrivals: number;

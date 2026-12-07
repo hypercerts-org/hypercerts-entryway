@@ -402,7 +402,10 @@ async function assertMoveEvidence(
   if (group.history.length !== 1 + entriesOf(group)) unmapped();
   assertOneAccount(group);
   if (group.hostReferences.length || group.journals.length) unmapped();
-  assertRefreshPending(group, did);
+  for (const entry of group.refreshPending) {
+    if (entry.row.key !== did) unmapped();
+    assertRefreshPending(entry);
+  }
   assertAccountPlaced(context, did);
 }
 

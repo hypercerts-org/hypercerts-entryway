@@ -298,7 +298,10 @@ async function assertSignupEvidence(
   // History is the signed genesis plus one observed event per observation.
   if (group.history.length !== signed.length + group.observations.length)
     unmapped();
-  assertRefreshPending(group, did);
+  for (const entry of group.refreshPending) {
+    if (entry.row.key !== did) unmapped();
+    assertRefreshPending(entry);
+  }
 }
 
 export const signupDecoder: OperationDecoder = {
