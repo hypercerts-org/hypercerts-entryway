@@ -2132,12 +2132,12 @@ export async function createAccountMigration({
     transferId,
   }) => {
     const prior = await db.get("migration:history", transferId);
+    const savedMove = (saved) =>
+      saved.did === did &&
+      saved.sourcePdsId === sourcePdsId &&
+      saved.targetPdsId === targetPdsId;
     if (prior) {
-      if (
-        prior.did !== did ||
-        prior.sourcePdsId !== sourcePdsId ||
-        prior.targetPdsId !== targetPdsId
-      )
+      if (!savedMove(prior))
         throw error(
           "OperationConflict",
           "The transfer id names a different move",
@@ -2166,12 +2166,18 @@ export async function createAccountMigration({
         409,
       );
     const row = await managedAccount(did);
-    if (row.pdsId !== sourcePdsId || row.status !== "active")
+    if (row.pdsId !== sourcePdsId || row.status !== "active") {
+      // The account may have completed this very move since the history
+      // was read.
+      const saved = await db.get("migration:history", transferId);
+      if (saved?.phase === "complete" && savedMove(saved))
+        return { complete: saved };
       throw error(
         "DrainAccountIneligible",
         "Only an active account on the drained host can be moved",
         409,
       );
+    }
     return { admit: row };
   };
   /** Whether the move saved under an id may be given up: it is still its
@@ -2381,6 +2387,16 @@ export async function createAccountMigration({
               target,
               sourceHost,
               authorize: async () => {
+                // The id was free when the plan was read; another account's
+                // move may have taken it since.
+                if (await db.get("migration:history", transferId))
+                  return {
+                    failure: error(
+                      "OperationConflict",
+                      "The transfer id was already used",
+                      409,
+                    ),
+                  };
                 // Asked inside the admission transaction, before the
                 // journal's first row: the run must still admit this move.
                 await authorizeDrainMove({ drainId, did, transferId });
