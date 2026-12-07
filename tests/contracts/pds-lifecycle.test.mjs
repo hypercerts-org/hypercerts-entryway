@@ -2499,7 +2499,7 @@ test("unconnected host proof refuses an account whose host mapping is not decode
       ),
     unmapped,
   );
-  // Only the host's own administrative and sign-in codes are decoded mail.
+  // Queued mail never blocks, whatever its purpose and kind.
   const mail = (purpose, kind) => () =>
     db.insert("mail_outbox", {
       id: `mail-${purpose}-${kind}`,
@@ -2512,12 +2512,12 @@ test("unconnected host proof refuses an account whose host mapping is not decode
       attempt_count: 0,
       next_attempt_at: 1,
     });
-  await refuses(mail("sign-in", "admin"), unmapped);
-  await refuses(mail("pds-health", "otp"), unmapped);
-  await refuses(mail("recovery", "otp"), unmapped);
   await db.transact(async () => {
     await mail("sign-in", "otp")();
     await mail("pds-health", "admin")();
+    await mail("sign-in", "admin")();
+    await mail("pds-health", "otp")();
+    await mail("recovery", "otp")();
     await assertNoPdsHostReferences(db, "candidate");
   });
 });
@@ -2673,7 +2673,7 @@ test("retirement rejects a conflicting extra authority phase marker", async (t) 
   assert.equal((await db.read("pds_host_lifecycle_events")).length, 0);
 });
 
-test("host proof ignores only browser sign-in OTP delivery", async (t) => {
+test("no mail row is a host reference", async (t) => {
   const { assertNoPdsHostReferences } =
     await import("../../dist/src/database/drizzle/pds-registry-enrollment-guard.js");
   const { db, first } = await fixture(t);
@@ -2694,10 +2694,7 @@ test("host proof ignores only browser sign-in OTP delivery", async (t) => {
   });
   await db.transact(() => assertNoPdsHostReferences(db, "candidate"));
   await db.update("mail_outbox", { purpose: "unknown" });
-  await assert.rejects(
-    db.transact(() => assertNoPdsHostReferences(db, "candidate")),
-    /PdsEnrollmentReferencesUnmapped/,
-  );
+  await db.transact(() => assertNoPdsHostReferences(db, "candidate"));
 });
 
 test("enable is refused while a drain run is active, and after a cancel brings placement back while a started move is still finishing", async (t) => {
