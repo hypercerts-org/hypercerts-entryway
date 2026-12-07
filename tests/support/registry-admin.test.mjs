@@ -350,7 +350,8 @@ const status = (state, counts, sourceReadable = true) => ({
   errors: [],
   gate: { sourceReadable, destinationEligible: true },
 });
-const fast = { timeoutMs: 20, pollMs: 1 };
+const patient = { timeoutMs: 5_000, pollMs: 1 };
+const expiring = { timeoutMs: 20, pollMs: 1 };
 
 test("drain-start and drain-cancel send exactly their fields, read from the host and the run", async () => {
   const cli = fakeCli({
@@ -373,6 +374,11 @@ test("drain-start and drain-cancel send exactly their fields, read from the host
   const done = fakeCli({ "drain-status": status("complete", { complete: 3 }) });
   await assert.rejects(go(done, "drain-cancel pds1"), /NoActiveDrain/);
   assert.equal(done.calls.length, 1);
+  const late = fakeCli({
+    "drain-status": status("active", { pending: 3 }),
+    "drain-cancel": run("cancelled", { complete: 3 }),
+  });
+  await assert.rejects(go(late, "drain-cancel pds1"), /before the cancel/);
 });
 
 test("drain-status asserts state, counts and gate; wait-drain polls only drain-status and times out naming what it waits for", async () => {
@@ -401,30 +407,68 @@ test("drain-status asserts state, counts and gate; wait-drain polls only drain-s
   const reached = await go(
     moving,
     "wait-drain pds1 complete complete>=3",
-    fast,
+    patient,
   );
   assert.equal(reached.waited, "state=complete complete>=3");
   assert.ok(moving.calls.every((call) => call.command === "drain-status"));
   await assert.rejects(
-    go(cli, "wait-drain pds1 complete", fast),
+    go(cli, "wait-drain pds1 complete", expiring),
     /Timed out waiting for state=complete: state: expected =complete, got active/,
   );
 });
 
-test("drain-quiet holds only while no item changes state", async () => {
+test("drain-quiet fails only when an item leaves pending or the source becomes readable", async () => {
   const steady = fakeCli({
-    "drain-status": status("active", { complete: 1, pending: 2 }, false),
+    "drain-status": (n) =>
+      status("active", { complete: 1, pending: 2, admitted: n % 2 }, false),
   });
   assert.ok(
     (await go(steady, "drain-quiet pds1 1", { pollMs: 100 })).samples >= 5,
   );
-  const admitting = fakeCli({
+  const leaving = fakeCli({
     "drain-status": (n) =>
-      status("active", { pending: n < 3 ? 3 : 2, admitted: n < 3 ? 0 : 1 }),
+      status(
+        "active",
+        { pending: n < 3 ? 3 : 2, admitted: n < 3 ? 0 : 1 },
+        false,
+      ),
   });
   await assert.rejects(
-    go(admitting, "drain-quiet pds1 1", { pollMs: 1 }),
+    go(leaving, "drain-quiet pds1 1", { pollMs: 1 }),
     /The run changed: pending 3 -> 2/,
+  );
+  const readable = fakeCli({
+    "drain-status": status("active", { pending: 3 }),
+  });
+  await assert.rejects(
+    go(readable, "drain-quiet pds1 1"),
+    /source is readable/,
+  );
+});
+
+test("drain-resumed needs the same run, begun before the restart with items open, and waits for all complete", async () => {
+  const resumed = fakeCli({
+    "drain-status": (n) =>
+      status(n < 3 ? "active" : "complete", {
+        complete: n < 3 ? 2 : 6,
+        pending: n < 3 ? 4 : 0,
+      }),
+  });
+  const result = await go(resumed, "drain-resumed pds1 run-1 1", patient);
+  assert.equal(result.waited, "state=complete complete=6");
+  const mismatch = fakeCli({
+    "drain-status": status("active", { pending: 3 }),
+  });
+  await assert.rejects(
+    go(mismatch, "drain-resumed pds1 run-9 1"),
+    /Another run/,
+  );
+  const early = fakeCli({
+    "drain-status": status("complete", { complete: 6 }),
+  });
+  await assert.rejects(
+    go(early, "drain-resumed pds1 run-1 6"),
+    /proved nothing/,
   );
 });
 

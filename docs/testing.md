@@ -261,26 +261,34 @@ DATABASE_URL=postgresql://authority_owner@entryway-postgres/account_authority`
   first, as `fresh-group` does for the other two-node targets.
   - `registry-drain` proves that a drain moves every account of `pds1` to `pds2`
     and survives a restart of every Entryway node, and that retirement is
-    refused until nothing remains. Three accounts on `pds1` each hold a record
-    and a blob; a fourth on `pds2` must keep its repository revision and PLC
+    refused until nothing remains. Six accounts on `pds1` each hold a record
+    and a blob; a seventh on `pds2` must keep its repository revision and PLC
     head. A signup naming `pds1` is refused while it drains; `retire` is
-    refused while the run is active and while retained copies remain. Each
+    refused while the run is active (the run is read as active right after the
+    refusal) and while retained copies remain. When the first account is
+    complete the run id and the complete count are read, every node restarts,
+    and the same run must still have had items open and finish with no
+    command; a run that finished before the restart fails the phase. Each
     moved account signs in by email code, is served by `pds2` and gained
     exactly one PLC operation (counted). After `release-retention` the retire
     succeeds, a new signup lands on `pds2` and the moved accounts still sign
     in. The log also prints the time of one `drain-status` and one `show`
     with the run's item count, the read cost of a run's status.
-  - `registry-drain-cancel` proves cancellation and a stopped source.
-    With `pds1` stopped, the run reports `sourceReadable=false`, admits no
-    item and sends nothing to `pds2` for the waiting accounts over 70 seconds
-    (two worker intervals); after `pds1` returns the run continues with no
-    command. While the run is active `enable` is refused with
-    `PdsDrainConflict`. After `drain-cancel`, unmoved accounts stay on `pds1`
-    and sign in there, moved ones sign in on `pds2`, and `enable` succeeds and
-    placement uses `pds1` again. A new run moves the rest.
-  - A worker pass moves one account every 30 seconds, so expect about ten
-    minutes for `registry-drain` and fifteen for `registry-drain-cancel`
-    after the sandbox is up.
+  - `registry-drain-cancel` proves a stopped source and cancellation, in two
+    runs. With `pds1` stopped once the first account is complete, the run
+    reports `sourceReadable=false` and, over 70 seconds (two worker
+    intervals), no item leaves `pending` (moves already admitted may finish or
+    fail, uncounted); after `pds1` returns every item ends complete with no
+    command. After `enable`, a second batch of six accounts is drained: `enable`
+    is refused with `PdsDrainConflict` while the run is active, and the run is
+    cancelled right after the first completion (at least one item must be
+    cancelled, else the phase fails). Cancelled accounts stay on `pds1` and
+    sign in there, moved ones sign in on `pds2`, `enable` succeeds, a new
+    signup lands on `pds1`, and a new run moves the rest.
+  - A worker pass moves one account every 30 seconds on each node, so with six
+    accounts expect about fifteen minutes for `registry-drain` and about
+    twenty-five for `registry-drain-cancel` after the sandbox is up (an
+    estimate from the pace, not a measurement).
 
 Native checks that belong with these gates: `npm run test:registry-transport`
 runs three registry transport tests that need `openssl` (a pinned TLS target,

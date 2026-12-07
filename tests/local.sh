@@ -358,9 +358,22 @@ restart_entryway_nodes() {
   echo "entryway-restart=observed nodes=${#nodes[@]}"
 }
 # These targets retire or cancel for good: only the project fresh-group created
-# for this run (it marks it) and only its own disposable checkout.
+# for this run, which the run's ownership record names with its token. The
+# record is opened once without following links and checked on that descriptor.
 require_fresh_project() {
-  [[ "${REGISTRY_DRAIN_PROJECT:-}" == "$project" && "$project" == hypercerts-entryway-group-* && "$sandbox" == "$root"/tests/.runtime/hypercerts-entryway-e2e.*/atmosphereinabox ]] \
+  node -e '
+const fs = require("node:fs"), path = require("node:path");
+const [manifest, project, checkout, runtime] = process.argv.slice(1);
+const fd = fs.openSync(manifest, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+const stat = fs.fstatSync(fd);
+const owner = JSON.parse(fs.readFileSync(fd, "utf8"));
+const dir = path.dirname(manifest);
+if (!stat.isFile() || (stat.mode & 0o777) !== 0o600 || stat.uid !== process.getuid()
+  || path.dirname(dir) !== runtime || !path.basename(dir).startsWith("hypercerts-entryway-e2e.")
+  || !project.startsWith("hypercerts-entryway-group-") || checkout !== path.join(dir, "atmosphereinabox")
+  || owner.project !== project || owner.checkout !== checkout
+  || !owner.token || owner.token !== process.env.REGISTRY_DRAIN_TOKEN) process.exit(1)
+' "${REGISTRY_DRAIN_OWNER:-/nonexistent}" "$project" "$sandbox" "$root/tests/.runtime" 2> /dev/null \
     || { echo "$command retires or cancels for good; run ./tests/local.sh fresh-group $command" >&2; exit 2; }
 }
 # One browser run of a drain phase; the specs read and write only $drain_state.
@@ -636,7 +649,6 @@ JS
         mkdir -p "$ACCEPTANCE_REPORT_DIR"
       fi
     fi
-    [[ -z "${drain_group:-}" ]] || export REGISTRY_DRAIN_PROJECT="$SANDBOX_PROJECT"
     mkdir -p "$root/tests/.runtime"
     [[ ! -L "$root/tests/.runtime" && "$(realpath "$root/tests/.runtime")" == "$root/tests/.runtime" ]] || { echo "Invalid runtime directory" >&2; exit 1; }
     incoming_owned=0
@@ -657,6 +669,14 @@ JS
       temp=$(mktemp -d "$root/tests/.runtime/hypercerts-entryway-e2e.XXXXXX")
     fi
     export SANDBOX_CHECKOUT="$temp/atmosphereinabox"
+    if [[ -n "${drain_group:-}" ]]; then
+      # This run's ownership record for the drain targets: a private manifest
+      # with a random token, as the other destructive targets keep.
+      export REGISTRY_DRAIN_OWNER="$temp/registry-drain-owner.json"
+      REGISTRY_DRAIN_TOKEN=$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')
+      export REGISTRY_DRAIN_TOKEN
+      node -e 'require("node:fs").writeFileSync(process.argv[1], JSON.stringify({ project: process.argv[2], checkout: process.argv[3], token: process.env.REGISTRY_DRAIN_TOKEN }), { mode: 0o600, flag: "wx" })' "$REGISTRY_DRAIN_OWNER" "$SANDBOX_PROJECT" "$SANDBOX_CHECKOUT"
+    fi
     if [[ "$*" == _managed-return-restart-run ]]; then
       # Same derivation as managed-return-owner-guard.mjs: sha256 of the bare name, no newline.
       export SANDBOX_PROJECT="hypercerts-entryway-group-$(printf '%s' "$(basename "$temp")" | sha256sum | cut -c1-32)"
@@ -1080,17 +1100,21 @@ JS
     registry_admin show pds2 lifecycle=enabled health=healthy
     drain_phase accounts
     registry_admin drain-start pds1 pds2
-    registry_admin drain-status pds1 state=active items=3
+    registry_admin drain-status pds1 state=active items=6
     drain_phase started
     registry_admin retire-refused pds1 PdsRetirementBlocked
     registry_admin wait-drain pds1 state=active 'complete>=1'
-    restart_entryway_nodes
-    registry_admin drain-status pds1 state=active items=3
+    # Refused while the run is active: the status read after it must still say
+    # active. It also gives the run id and the complete count, read just before
+    # the nodes stop; the run must still have items open then.
     registry_admin retire-refused pds1 PdsRetirementBlocked
-    registry_admin wait-drain pds1 state=complete complete=3
+    marked=$(registry_admin drain-status pds1 state=active | tail -n 1)
+    read -r run_id complete_before < <(node -e 'const run = JSON.parse(require("node:fs").readFileSync(0, "utf8")); console.log(run.id, run.complete)' <<< "$marked")
+    restart_entryway_nodes
+    registry_admin drain-resumed pds1 "$run_id" "$complete_before"
     registry_admin measure-reads pds1
     drain_phase moved
-    registry_admin retirement-status pds1 references=blocked retainedSources=3 active=0
+    registry_admin retirement-status pds1 references=blocked retainedSources=6 active=0
     registry_admin retire-refused pds1 PdsRetirementBlocked
     registry_admin release-retention pds1
     registry_admin retirement-status pds1 references=mapped released=current
@@ -1116,6 +1140,8 @@ JS
     exit_on_signals
     registry_admin show pds1 lifecycle=enabled health=healthy
     registry_admin show pds2 lifecycle=enabled health=healthy
+    # Six accounts and a stopped source: the run holds while pds1 is down and
+    # finishes with no command once it is back.
     drain_phase cancel-accounts
     registry_admin drain-start pds1 pds2
     registry_admin wait-drain pds1 state=active 'complete>=1'
@@ -1124,19 +1150,23 @@ JS
     registry_admin wait-drain pds1 state=active sourceReadable=false
     # Two worker intervals (30 s each) and a margin, sampled every second.
     registry_admin drain-quiet pds1 70
-    registry_admin drain-status pds1 state=active complete=1 admitted=0 pending=2
-    drain_phase source-down
     compose up -d --wait pds1
     registry_admin wait-healthy pds1
-    registry_admin wait-drain pds1 state=active 'complete>=2'
+    registry_admin wait-drain pds1 state=complete
+    drain_phase drained
+    registry_admin lifecycle pds1 enable
+    registry_admin show pds1 lifecycle=enabled
+    # Six more accounts, a cancel right after the first completion, enable.
+    drain_phase second-accounts
+    registry_admin drain-start pds1 pds2
     registry_admin enable-refused pds1 PdsDrainConflict
+    registry_admin wait-drain pds1 state=active 'complete>=1'
     registry_admin drain-cancel pds1
-    registry_admin wait-drain pds1 state=cancelled admitted=0 finishing=0 'cancelled>=1'
+    registry_admin wait-drain pds1 state=cancelled admitted=0 finishing=0
     drain_phase cancelled
     registry_admin lifecycle pds1 enable
     registry_admin show pds1 lifecycle=enabled
     drain_phase reenabled
-    registry_admin lifecycle pds1 drain
     registry_admin drain-start pds1 pds2
     registry_admin wait-drain pds1 state=complete
     drain_phase restarted

@@ -21,6 +21,7 @@
 //   drain-start <host> <target> | drain-cancel <host> | measure-reads <host>
 //   drain-status|retirement-status <host> [key=value|key>=n ...]
 //   wait-drain <host> <state|key=value|key>=n> ... | drain-quiet <host> <secs>
+//   drain-resumed <host> <runId> <completeBefore>   same run, ends complete
 //   retire-refused|enable-refused <host> <code> | release-retention <host>
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -42,8 +43,9 @@ const ITEM_STATES = [
   "cancelled",
   "abandoned",
 ];
-// What a held run must keep exactly as it is.
-const HELD = ["state", "version", "sourceReadable", ...ITEM_STATES];
+// What a held run must keep: no item leaves `pending` while the source is
+// unreadable (admitted moves may finish or fail meanwhile).
+const HELD = ["pending", "sourceReadable"];
 
 /** A unique client key of at most 128 characters. */
 export function uniqueKey(label, hostId) {
@@ -345,9 +347,11 @@ async function promote(cli, hostId, modeDeclared) {
 /** The non-secret facts of a drain run; `state=none` without one. */
 export function drainSummary(result) {
   if (result.drain === null) return { state: "none" };
-  const { hostId, state, version, counts, finishing = 0, errors = [] } = result;
+  const { hostId, id, state, version, counts } = result;
+  const { finishing = 0, errors = [] } = result;
   return {
     hostId,
+    id,
     state,
     version,
     items: ITEM_STATES.reduce((sum, name) => sum + counts[name], 0),
@@ -413,6 +417,24 @@ async function drainCommand(
 ) {
   const status = () => cli.run("drain-status", { host: hostId });
   const summary = async () => drainSummary(await status());
+  const waitFor = async (wanted) => {
+    const started = Date.now();
+    for (;;) {
+      const current = await summary();
+      const failed = expectationFailures(current, wanted);
+      if (failed.length === 0)
+        return {
+          ...current,
+          waited: wanted.join(" "),
+          waitedMs: Date.now() - started,
+        };
+      if (Date.now() - started > timeoutMs)
+        throw new Error(
+          `Timed out waiting for ${wanted.join(" ")}: ${failed.join("; ")}`,
+        );
+      await delay(pollMs);
+    }
+  };
   switch (command) {
     case "drain-start": {
       const { host } = await cli.run("show", { host: hostId });
@@ -434,34 +456,41 @@ async function drainCommand(
       const run = await status();
       assert.equal(run.state, "active", "NoActiveDrain");
       const body = { drainId: run.id, expectedVersion: run.version };
-      return drainSummary(await cli.run(command, { host: hostId, body }));
-    }
-    case "wait-drain": {
-      const wanted = rest.map((item) =>
-        /^[a-z]+$/.test(item) ? `state=${item}` : item,
+      const result = drainSummary(
+        await cli.run(command, { host: hostId, body }),
       );
-      const started = Date.now();
-      for (;;) {
-        const current = await summary();
-        const failed = expectationFailures(current, wanted);
-        if (failed.length === 0)
-          return {
-            ...current,
-            waited: wanted.join(" "),
-            waitedMs: Date.now() - started,
-          };
-        if (Date.now() - started > timeoutMs)
-          throw new Error(
-            `Timed out waiting for ${wanted.join(" ")}: ${failed.join("; ")}`,
-          );
-        await delay(pollMs);
-      }
+      assert.ok(
+        result.cancelled >= 1,
+        "The drain finished before the cancel; the phase proved nothing",
+      );
+      return result;
+    }
+    case "wait-drain":
+      return waitFor(
+        rest.map((item) => (/^[a-z]+$/.test(item) ? `state=${item}` : item)),
+      );
+    case "drain-resumed": {
+      // After a restart: the run begun before it, with items still open when
+      // it began, ends complete with no command.
+      const [runId, completeBefore] = rest;
+      const run = await summary();
+      assert.equal(
+        run.id,
+        runId,
+        "Another run is the latest after the restart",
+      );
+      assert.ok(
+        Number(completeBefore) < run.items,
+        "The drain finished before the restart; the phase proved nothing",
+      );
+      return waitFor(["state=complete", `complete=${run.items}`]);
     }
     case "drain-quiet": {
       // The run must stay exactly as it is for the given seconds, sampled each poll.
       assert.match(rest[0], /^[1-9]\d{0,3}$/, "InvalidArguments");
       const first = await summary();
       assert.equal(first.state, "active", "NoActiveDrain");
+      assert.equal(first.sourceReadable, false, "The source is readable");
       const end = Date.now() + Number(rest[0]) * 1000;
       let samples = 1;
       for (; Date.now() < end; samples++) {
@@ -569,6 +598,7 @@ export async function execute(cli, [command, ...rest], waits = DRAIN_WAITS) {
     case "drain-status":
     case "drain-cancel":
     case "wait-drain":
+    case "drain-resumed":
     case "drain-quiet":
     case "measure-reads":
       return drainCommand(cli, [command, ...rest], waits);

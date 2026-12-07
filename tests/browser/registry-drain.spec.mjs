@@ -56,11 +56,10 @@ async function repoStatus(did, hostId) {
   return { status: response.status, ...json(response) };
 }
 
-async function activeHosts(did, skip = []) {
+async function activeHosts(did) {
   const holding = [];
   for (const { id } of config.pds)
-    if (!skip.includes(id) && (await repoStatus(did, id)).active === true)
-      holding.push(id);
+    if ((await repoStatus(did, id)).active === true) holding.push(id);
   return holding;
 }
 
@@ -155,15 +154,22 @@ async function signIn(page, account) {
   await expect(page.getByTestId("account-did")).toHaveText(account.did);
 }
 
-if (phase === "accounts" || phase === "cancel-accounts") {
-  test("three accounts on pds1 hold a record and a blob each", async () => {
-    test.setTimeout(300_000);
+// Six accounts give the worker's pace (one move per 30 s pass per node) room
+// for the controller's timed steps; the second batch is the cancel's.
+const batch = {
+  accounts: "accounts",
+  "cancel-accounts": "accounts",
+  "second-accounts": "second",
+}[phase];
+if (batch) {
+  test("six accounts on pds1 hold a record and a blob each", async () => {
+    test.setTimeout(900_000);
     const onSource = [];
-    for (const prefix of ["one", "two", "three"])
-      onSource.push(await seed(prefix, "pds1"));
+    for (let index = 0; index < 6; index++)
+      onSource.push(await seed(`d${index}`, "pds1"));
     // The account already on pds2 is what a drain must leave alone.
     const own = phase === "accounts" ? await seed("own", "pds2") : undefined;
-    save("accounts", {
+    save(batch, {
       onSource,
       own: own && { ...own, rev: (await repoStatus(own.did, "pds2")).rev },
     });
@@ -188,7 +194,7 @@ if (phase === "moved") {
   test("each moved account signs in, is served by pds2 and gained exactly one PLC operation", async ({
     page,
   }) => {
-    test.setTimeout(300_000);
+    test.setTimeout(600_000);
     for (const account of load("accounts").onSource) {
       await signIn(page, account);
       await expectServedBy(account, "pds2");
@@ -220,21 +226,10 @@ if (phase === "guarded") {
   });
 }
 
-if (phase === "source-down") {
-  // The controller stopped pds1 and held the run still for two worker intervals.
-  test("the first account moved; the waiting ones are on the stopped source and pds2 never saw them", async () => {
-    const { onSource } = load("accounts");
-    const moved = [];
-    for (const account of onSource) {
-      const hosts = await activeHosts(account.did, ["pds1"]);
-      if (hosts.length) moved.push(...hosts);
-      else
-        expect(await repoStatus(account.did, "pds2")).toMatchObject({
-          status: 400,
-          error: "RepoNotFound",
-        });
-    }
-    expect(moved).toEqual(["pds2"]);
+if (phase === "drained") {
+  test("the run that continued after the source returned moved every account", async () => {
+    for (const account of load("accounts").onSource)
+      await expectServedBy(account, "pds2");
   });
 }
 
@@ -242,8 +237,8 @@ if (phase === "cancelled") {
   test("after the cancel every account is on one host, the moved ones on pds2, and signs in", async ({
     page,
   }) => {
-    test.setTimeout(300_000);
-    const { onSource } = load("accounts");
+    test.setTimeout(600_000);
+    const { onSource } = load("second");
     const homes = [];
     for (const account of onSource) {
       const hosts = await activeHosts(account.did);
@@ -266,7 +261,7 @@ if (phase === "reenabled") {
 
 if (phase === "restarted") {
   test("the new run moved the remaining accounts and the new one", async () => {
-    for (const account of load("accounts").onSource)
+    for (const account of load("second").onSource)
       await expectServedBy(account, "pds2");
     const { did } = load("newcomer");
     expect(await activeHosts(did)).toEqual(["pds2"]);
