@@ -65,6 +65,26 @@ if (
   !["accounts", "drained", "unhealthy", "recovered"].includes(placementPhase)
 )
   throw new Error("Unknown registry placement phase");
+// Host drain is selected only by `./tests/local.sh registry-drain` and
+// `registry-drain-cancel`, which run each phase separately and drive the hosts
+// between them.
+const drain = process.env.REGISTRY_DRAIN === "1";
+const drainPhase = process.env.REGISTRY_DRAIN_PHASE ?? "";
+if (
+  drain &&
+  ![
+    "accounts",
+    "started",
+    "moved",
+    "guarded",
+    "cancel-accounts",
+    "source-down",
+    "cancelled",
+    "reenabled",
+    "restarted",
+  ].includes(drainPhase)
+)
+  throw new Error("Unknown registry drain phase");
 // The mode-change gate is selected only by `./tests/local.sh
 // registry-mode-change`, which runs each phase separately and changes pds1's
 // mode and restarts services between them.
@@ -106,6 +126,7 @@ if (
   mooverJourney ||
   failures ||
   placement ||
+  drain ||
   modeChange ||
   departureFacts
 )
@@ -177,6 +198,7 @@ const selected = [
     "incoming-public-journey.spec.mjs",
   ],
   [publicRun, "public-browser", "public-browser.spec.mjs"],
+  [drain, `registry-drain-${drainPhase}`, "registry-drain.spec.mjs"],
   // Last: every explicit selector above wins, so one suite runs at a time.
   [departureFacts, "departure-facts", "departure-facts.spec.mjs"],
 ].find(([active]) => active);

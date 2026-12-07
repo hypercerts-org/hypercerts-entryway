@@ -80,6 +80,8 @@ and requires no host dependency install:
 | `./tests/local.sh registry-mode-change`        | A real mode change of `pds1` on stock hosts, stock to staged and back, with the refusal and old-offer cases. Per-PR CI job `registry`; see [registry gates](#registry-gates)                                                              |
 | `./tests/local.sh registry-rotation`           | Outbound, inbound and keyring rotation of an associated host. Last step of CI job `registry`; see [registry gates](#registry-gates)                                                                                                       |
 | `./tests/local.sh registry-placement-two-node` | Concurrent placement and a drain race on the two-node PostgreSQL profile; run `fresh-group registry-placement-two-node`. Local acceptance, not a CI gate; see [registry gates](#registry-gates)                                           |
+| `./tests/local.sh registry-drain`              | Drain `pds1` to `pds2`, restart Entryway, then retire it after the retention release; run `fresh-group registry-drain`. Local and release acceptance, not a CI gate; see [registry gates](#registry-gates)                                |
+| `./tests/local.sh registry-drain-cancel`       | A stopped source, `drain-cancel`, `enable` and a second run; run `fresh-group registry-drain-cancel`. Local and release acceptance, not a CI gate; see [registry gates](#registry-gates)                                                  |
 | `./tests/local.sh incoming-mode-change`        | A real mode change of `pds1` in both directions with a staged migration claimed under the staged mode, across an Entryway restart, on the pinned capability build. Local acceptance, not a CI gate; see [registry gates](#registry-gates) |
 | `./tests/local.sh cross-entry-incoming-first`  | Pending incoming arrival followed by managed console refusal on the other node; run as `fresh-group cross-entry-incoming-first`. One-off evidence, not a CI gate; see below                                                               |
 | `./tests/local.sh cross-entry-managed-first`   | Held managed migration followed by incoming refusal on the other node; run as `fresh-group cross-entry-managed-first`. One-off evidence, not a CI gate; see below                                                                         |
@@ -246,6 +248,39 @@ refuses a host whose health row is stale`, run with
   saved staged contract and completes. A stale offer is refused after each
   change, and a fresh stock arrival and an implicit signup succeed after the
   change back.
+- `./tests/local.sh fresh-group registry-drain` and
+  `fresh-group registry-drain-cancel`: host drain and retirement on stock
+  hosts, the [flow](../tests/flows/host-drain.md) with every step. Each is
+  local and release acceptance only; the per-PR `registry` job does not run
+  them. Each retires or cancels for good, so each runs alone in a project
+  `fresh-group` creates for it and refuses any other (leave `SANDBOX_PROJECT`
+  unset). Both run on single-node SQLite; for the two-node PostgreSQL profile
+  export `DATABASE_BACKEND=postgresql DEPLOYMENT_MODE=multi-node
+ENTRYWAY_PROFILE_NODE_COUNT=2
+DATABASE_URL=postgresql://authority_owner@entryway-postgres/account_authority`
+  first, as `fresh-group` does for the other two-node targets.
+  - `registry-drain` proves that a drain moves every account of `pds1` to `pds2`
+    and survives a restart of every Entryway node, and that retirement is
+    refused until nothing remains. Three accounts on `pds1` each hold a record
+    and a blob; a fourth on `pds2` must keep its repository revision and PLC
+    head. A signup naming `pds1` is refused while it drains; `retire` is
+    refused while the run is active and while retained copies remain. Each
+    moved account signs in by email code, is served by `pds2` and gained
+    exactly one PLC operation (counted). After `release-retention` the retire
+    succeeds, a new signup lands on `pds2` and the moved accounts still sign
+    in. The log also prints the time of one `drain-status` and one `show`
+    with the run's item count, the read cost of a run's status.
+  - `registry-drain-cancel` proves cancellation and a stopped source.
+    With `pds1` stopped, the run reports `sourceReadable=false`, admits no
+    item and sends nothing to `pds2` for the waiting accounts over 70 seconds
+    (two worker intervals); after `pds1` returns the run continues with no
+    command. While the run is active `enable` is refused with
+    `PdsDrainConflict`. After `drain-cancel`, unmoved accounts stay on `pds1`
+    and sign in there, moved ones sign in on `pds2`, and `enable` succeeds and
+    placement uses `pds1` again. A new run moves the rest.
+  - A worker pass moves one account every 30 seconds, so expect about ten
+    minutes for `registry-drain` and fifteen for `registry-drain-cancel`
+    after the sandbox is up.
 
 Native checks that belong with these gates: `npm run test:registry-transport`
 runs three registry transport tests that need `openssl` (a pinned TLS target,
