@@ -745,6 +745,88 @@ for (const [left, change] of [
     assert.deepEqual(report.counts, { ...tally(0, 0, 2), cancelled: 1 });
   });
 
+test("an item whose move failed is not restarted while another move of the run progresses, and is restarted under its saved id once that one has ended", async (t) => {
+  const f = await fixture(t);
+  const [alice, bob, carol] = await placeThree(f);
+  await f.drains.start("source", start());
+  const m = moves();
+  refuseMoveFor(m, alice);
+  const first = worker(f, m);
+  const second = worker(f, m);
+  await first.drainHosts();
+  const id = m.calls[0].transferId;
+  assert.deepEqual(await f.stored(alice), [
+    "admitted",
+    id,
+    "DrainAccountIneligible",
+  ]);
+  // The account can move again. Another worker holds bob's move in flight,
+  // before it writes its journal.
+  await f.updateAccount(alice, { status: "active" });
+  m.behave(async () => ({ phase: "complete" }));
+  const release = m.hold(bob);
+  t.after(release);
+  // A pass that a failed assertion leaves pending must not reject unobserved.
+  const unobserved = (pass) => void pass.catch(() => {});
+  const held = m.arrived();
+  const passA = first.drainHosts();
+  unobserved(passA);
+  await held;
+  // For the second worker the items list carol, alice, then bob. The store
+  // refuses the admission of the first two: bob's item is progressing.
+  const again = m.arrived();
+  const passB = second.drainHosts();
+  unobserved(passB);
+  await again;
+  assert.deepEqual(moved(m), [alice, bob, bob], "alice is not restarted");
+  release();
+  await Promise.all([passA, passB]);
+  assert.deepEqual(await f.stored(alice), [
+    "admitted",
+    id,
+    "DrainAccountIneligible",
+  ]);
+  assert.deepEqual(await f.stored(carol), ["pending", null, null]);
+  // Nothing else is in flight: the move is started again under the same id,
+  // after the one pending account before it.
+  await first.drainHosts();
+  await first.drainHosts();
+  assert.deepEqual(moved(m), [alice, bob, bob, carol, alice]);
+  assert.equal(m.calls.at(-1).transferId, id);
+  assert.deepEqual(await f.stored(alice), ["complete", id, null]);
+});
+
+test("a pass in which a move of the run is progressing makes no admission and starts nothing for that run", async (t) => {
+  const f = await fixture(t);
+  const alice = await f.place("source", "alice");
+  await f.place("source", "bob");
+  await f.drains.start("source", start());
+  // Another node's move of alice is in flight: its item is admitted with no
+  // error code and its move exists.
+  await f.drains.recordAdmitted((await f.report()).id, alice, "transfer-a");
+  const m = moves();
+  m.phases.set("transfer-a", {
+    did: alice,
+    phase: "source-frozen",
+    lastError: null,
+  });
+  const admissions = [];
+  const { drainHosts } = worker(f, m, {
+    drains: {
+      ...f.drains,
+      async recordAdmitted(...args) {
+        admissions.push(args[1]);
+        return f.drains.recordAdmitted(...args);
+      },
+    },
+  });
+  const before = await f.rows();
+  await drainHosts();
+  assert.deepEqual(admissions, []);
+  assert.deepEqual(m.calls, []);
+  assert.deepEqual(await f.rows(), before);
+});
+
 test("an unfinished move is never released, also when its account is already on the destination; the item completes with the move", async (t) => {
   const f = await fixture(t);
   const [alice, bob, carol] = await placeThree(f);

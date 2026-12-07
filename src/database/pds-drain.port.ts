@@ -63,12 +63,16 @@ export interface PdsDrainStore {
   /** Open items, least recently updated first: a just-tried item comes last. */
   listOpen(drainId: string, limit: number): Promise<PdsDrainOpenItem[]>;
   /**
-   * Moves a pending item to `admitted` under `transferId`. Only one item of a
-   * run is admitted under a progressing move at a time, across the
-   * deployment: the call is `PdsDrainConflict` while another item of the run
-   * is `admitted` with no error code. An item that carries an error code
-   * does not hold its run. Calling again for an item already admitted under
-   * the same id is a no-op.
+   * Admits an item under `transferId`, before its move is started. A run has
+   * one progressing move at a time, across the deployment: the call is
+   * `PdsDrainConflict` while another item of the run is `admitted` with no
+   * error code, as that item's move is progressing. An item that carries an
+   * error code does not hold its run.
+   *
+   * A pending item becomes `admitted`. Calling again for an item already
+   * `admitted` under the same id is a no-op while it has no error code (it is
+   * the progressing move itself), and restarts it when it has one: the code
+   * is cleared and the move is called again under the saved id.
    */
   recordAdmitted(
     drainId: string,

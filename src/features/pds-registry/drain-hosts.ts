@@ -148,21 +148,31 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     }
   }
 
-  /** Settles the open items of a run. Returns those that may be started, and
-   * how many are still open afterwards. */
+  /** Settles the open items of a run. Returns those that may be started, how
+   * many are still open afterwards, and whether a move of the run is
+   * progressing: an admitted item with no error code whose move exists. */
   async function settleOpen(
     run: PdsDrain,
     open: PdsDrainOpenItem[],
     failures: unknown[],
-  ): Promise<{ candidates: PdsDrainOpenItem[]; openLeft: number }> {
+  ): Promise<{
+    candidates: PdsDrainOpenItem[];
+    openLeft: number;
+    progressing: boolean;
+  }> {
     const candidates: PdsDrainOpenItem[] = [];
     let openLeft = open.length;
+    let progressing = false;
     for (const item of open) {
       const found = await inspect(run, item, failures);
       if (found === "start") candidates.push(item);
-      else if (found === "complete") openLeft--;
+      else {
+        if (found === "complete") openLeft--;
+        else if (item.state === "admitted" && item.lastErrorCode === null)
+          progressing = true;
+      }
     }
-    return { candidates, openLeft };
+    return { candidates, openLeft, progressing };
   }
 
   /** Starts an item's move and records what the call left. Returns whether
@@ -176,11 +186,12 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     called: () => void,
   ): Promise<boolean> {
     // A pending item takes a new id, saved here before the call. An item whose
-    // move does not exist yet keeps the id it saved.
+    // move does not exist yet keeps the id it saved. Both are admitted first:
+    // the store refuses while another move of the run is progressing, and
+    // the refusal is dropped without counting as a start.
     const savedId = item.state === "admitted" ? item.transferId : null;
     const transferId = savedId ?? newTransferId();
-    if (savedId === null)
-      await drains.recordAdmitted(run.id, item.did, transferId);
+    await drains.recordAdmitted(run.id, item.did, transferId);
     let thrown: string | null = null;
     called();
     try {
@@ -247,16 +258,19 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     run: PdsDrain,
   ): Promise<void> {
     await drains.topUp(run.id);
-    const { candidates, openLeft } = await settleOpen(
+    const { candidates, openLeft, progressing } = await settleOpen(
       run,
       await drains.listOpen(run.id, window),
       failures,
     );
     let leftOpen = openLeft;
     const { targetHostId } = run;
-    // A move starts only while the source is readable and the destination is
-    // eligible. Nothing is written to the items for that.
+    // Nothing is started while a move of the run is progressing: the store
+    // would refuse the admission. A move starts only while the source is
+    // readable and the destination is eligible. Nothing is written to the
+    // items for a closed gate.
     if (
+      !progressing &&
       targetHostId !== null &&
       (await deps.sourceReadable(hostId)) &&
       (await deps.destinationEligible(targetHostId))

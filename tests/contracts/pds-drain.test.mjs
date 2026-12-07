@@ -620,18 +620,30 @@ test("a run admits one progressing move at a time: a second item is refused unti
     /PdsDrainConflict/,
   );
   assert.deepEqual(await stored(carol), ["pending", null, null]);
-  // Bob's move ended.
-  await drains.recordOutcome(run.id, bob, "transfer-b", {
-    state: "complete",
-    errorCode: null,
-  });
-  await drains.recordAdmitted(run.id, carol, "transfer-c");
-  assert.deepEqual(await stored(carol), ["admitted", "transfer-c", null]);
+  // Alice's move is not restarted while bob's progresses.
+  await assert.rejects(
+    drains.recordAdmitted(run.id, alice, "transfer-a"),
+    /PdsDrainConflict/,
+  );
   assert.deepEqual(await stored(alice), [
     "admitted",
     "transfer-a",
     "OperationRecoveryRequired",
   ]);
+  // Bob's move ended.
+  await drains.recordOutcome(run.id, bob, "transfer-b", {
+    state: "complete",
+    errorCode: null,
+  });
+  // Alice is restarted under her saved id: the code goes, and her move is
+  // the one progressing now.
+  await drains.recordAdmitted(run.id, alice, "transfer-a");
+  assert.deepEqual(await stored(alice), ["admitted", "transfer-a", null]);
+  await assert.rejects(
+    drains.recordAdmitted(run.id, carol, "transfer-c"),
+    /PdsDrainConflict/,
+  );
+  assert.deepEqual(await stored(carol), ["pending", null, null]);
 });
 
 test("an item whose DID is far longer than a command key can be admitted and finished", async (t) => {

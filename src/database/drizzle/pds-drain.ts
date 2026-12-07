@@ -313,6 +313,20 @@ export function createPdsDrainStore(
         });
         if (item?.state !== "admitted" || item.transfer_id !== transferId)
           throw new Error("PdsDrainConflict");
+        // Called again under the item's own id. An item with no error code is
+        // the progressing move itself: nothing changes. One with a code is
+        // restarted, so the code goes.
+        if (item.last_error_code === null) return;
+        await db.update(
+          "pds_host_drain_items",
+          { last_error_code: null, updated_at: await db.databaseTime() },
+          and(
+            eq(items.drain_id, drainId),
+            eq(items.did, did),
+            eq(items.transfer_id, transferId),
+            eq(items.state, "admitted"),
+          )!,
+        );
       });
     },
     async recordOutcome(drainId, did, transferId, outcome) {
