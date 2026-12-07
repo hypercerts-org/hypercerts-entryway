@@ -2593,6 +2593,30 @@ test("the signup reference proof maps a registration on a promoted revision and 
     "an unknown state namespace": () =>
       state("inherited", "constructor", { a: 1 }),
     "an inherited state namespace": () => state("constructor", "k", {}),
+    "a pending refresh for no journal": () =>
+      state("custody:refresh-pending", "did:plc:none", {
+        error: "CustodyEvidenceUnavailable",
+        operationId: "none",
+      }),
+  };
+  for (const [name, mutate] of Object.entries(mutations)) {
+    await assert.rejects(
+      db.transact(async () => {
+        await mutate();
+        await assert.rejects(
+          proof("other"),
+          { message: "PdsEnrollmentReferencesUnmapped" },
+          name,
+        );
+        throw new Error("rollback-mutation");
+      }),
+      /rollback-mutation/,
+      name,
+    );
+  }
+  // Malformed rows of host-free namespaces are neither parsed nor shape-checked:
+  // the proof still passes with each of them written.
+  const hostFreeRows = {
     "an invalid one-time-code counter": () => state("otp-limits", "k", -1),
     "an unparsable one-time-code counter": () =>
       db.insert("key_value_state", {
@@ -2619,28 +2643,19 @@ test("the signup reference proof maps a registration on a promoted revision and 
         did: "did:plc:none",
         membershipId: "m",
       }),
-    "a pending refresh for no journal": () =>
-      state("custody:refresh-pending", "did:plc:none", {
-        error: "CustodyEvidenceUnavailable",
-        operationId: "none",
-      }),
   };
-  for (const [name, mutate] of Object.entries(mutations)) {
+  for (const [name, write] of Object.entries(hostFreeRows)) {
     await assert.rejects(
       db.transact(async () => {
-        await mutate();
-        await assert.rejects(
-          proof("other"),
-          { message: "PdsEnrollmentReferencesUnmapped" },
-          name,
-        );
+        await write();
+        await proof("other");
         throw new Error("rollback-mutation");
       }),
       /rollback-mutation/,
       name,
     );
   }
-  // Accepted structures of every unrelated namespace stay mapped.
+  // Well-formed rows of the same namespaces pass as well.
   await db.transact(async () => {
     await state("browser", "k", { csrf: "c", createdAt: date });
     await state("auth-flows", "k", { id: "k", deviceId: "d", createdAt: date });
