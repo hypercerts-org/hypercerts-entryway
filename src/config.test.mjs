@@ -171,30 +171,6 @@ test("SMTP sender is exactly one supported mailbox", () => {
     );
 });
 
-test("startup rejects obsolete static hosts and invalid administrator passwords", async (t) => {
-  const directory = mkdtempSync(join(tmpdir(), "entryway-config-"));
-  const path = join(directory, "config.json");
-  const previous = process.env.SERVICE_CONFIG_PATH;
-  process.env.SERVICE_CONFIG_PATH = path;
-  t.after(() => {
-    if (previous === undefined) delete process.env.SERVICE_CONFIG_PATH;
-    else process.env.SERVICE_CONFIG_PATH = previous;
-    rmSync(directory, { recursive: true, force: true });
-  });
-  for (const pds of [[], null, [{ id: "obsolete" }]]) {
-    writeFileSync(path, JSON.stringify({ pds, adminPassword: "valid" }));
-    await assert.rejects(loadConfig(), {
-      code: "StaticPdsConfigurationUnsupported",
-    });
-  }
-  for (const adminPassword of [undefined, "", "  ", "\ud800"]) {
-    writeFileSync(path, JSON.stringify({ adminPassword }));
-    await assert.rejects(loadConfig(), {
-      code: "InvalidAdministratorConfiguration",
-    });
-  }
-});
-
 const serviceVariables = {
   OAUTH_ISSUER_URL: "https://entryway.example.org",
   SERVICE_DID: "did:web:entryway.example.org",
@@ -220,7 +196,7 @@ delete withoutJwk.JWT_SIGNING_KEY_JWK;
  * environment returns once, when the test ends.
  */
 function serviceEnvironment(t) {
-  const names = ["SERVICE_CONFIG_PATH", ...serviceKeys];
+  const names = ["SERVICE_CONFIG_PATH", "INVITE_CODE_REQUIRED", ...serviceKeys];
   const previous = Object.fromEntries(
     names.map((name) => [name, process.env[name]]),
   );
@@ -237,6 +213,26 @@ function serviceEnvironment(t) {
     }
   };
 }
+
+test("startup rejects obsolete static hosts and invalid administrator passwords", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "entryway-config-"));
+  const path = join(directory, "config.json");
+  const setEnvironment = serviceEnvironment(t);
+  setEnvironment({ SERVICE_CONFIG_PATH: path });
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  for (const pds of [[], null, [{ id: "obsolete" }]]) {
+    writeFileSync(path, JSON.stringify({ pds, adminPassword: "valid" }));
+    await assert.rejects(loadConfig(), {
+      code: "StaticPdsConfigurationUnsupported",
+    });
+  }
+  for (const adminPassword of [undefined, "", "  ", "\ud800"]) {
+    writeFileSync(path, JSON.stringify({ adminPassword }));
+    await assert.rejects(loadConfig(), {
+      code: "InvalidAdministratorConfiguration",
+    });
+  }
+});
 
 test("service configuration comes from variables alone", async (t) => {
   const setEnvironment = serviceEnvironment(t);
