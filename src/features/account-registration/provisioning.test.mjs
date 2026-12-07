@@ -9,6 +9,9 @@ import { cidForCbor } from "@atproto/common";
 import { createCustodyInventoryStorage } from "../../../dist/src/database/drizzle/migration-custody.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { eq } from "drizzle-orm";
+import { createOperationOwnershipStore } from "../../../dist/src/database/drizzle/operation-ownership.js";
+import { requestDigest } from "../../../dist/src/accounts/operation-ownership.js";
 import {
   fixture,
   alice,
@@ -1504,4 +1507,62 @@ test("reconciliation settles a refusal saved before it settled itself, without a
   assert.equal(await f.accounts.pendingRegistration(alice.email), null);
   assert.equal(reserveKeyCalls(f), 0);
   assertNothingPublished(f);
+});
+
+test("a refusal interrupted before its owner's release is taken over by the next signup on that email", async (t) => {
+  const { assertNoPdsHostReferences } =
+    await import("../../../dist/src/database/drizzle/pds-registry-enrollment-guard.js");
+  const host = {
+    id: "pds1",
+    url: "https://pds1.entryway.atmosbox.test/",
+    internalUrl: "https://pds1.entryway.atmosbox.test/",
+    did: "did:web:pds1.entryway.atmosbox.test",
+    adminPassword: "test-admin",
+  };
+  const f = await seedingFixture(t, undefined, [host]);
+  const store = createOperationOwnershipStore(f.db);
+  const resource = `email:${alice.email}`;
+  // The shape a crash leaves between the refusal's transaction and the
+  // owner's release: running, not pending, admitted, with nothing saved.
+  const claim = await store.acquire({
+    resource,
+    kind: "create",
+    requestDigest: requestDigest({ email: alice.email }),
+    workerId: "crashed-worker",
+    leaseMs: 60_000,
+  });
+  await store.checkpoint(claim, {
+    phase: "placement-refused",
+    expected: null,
+    pending: false,
+  });
+  assert.equal(await f.db.get("registration:intents", alice.email), null);
+  await assert.rejects(
+    f.db.transact(() => assertNoPdsHostReferences(f.db, "pds1")),
+    /PdsEnrollmentReferencesUnmapped/,
+  );
+  // The lease still holds: the new signup waits.
+  await assert.rejects(f.accounts.create(alice), {
+    error: "OperationPending",
+  });
+  await f.db.update(
+    "authority_operations",
+    { lease_expires_at: 1 },
+    eq(f.db.tables.authority_operations.id, claim.operationId),
+  );
+  const row = await f.accounts.create({ ...alice, pdsSelection: "implicit" });
+  assert.equal(row.status, "active");
+  const operations = await f.db.read("authority_operations");
+  assert.equal(operations.length, 2);
+  assert.equal(
+    operations.find((row) => row.id === claim.operationId)?.state,
+    "complete",
+  );
+  assert.equal(operations.filter((row) => row.pending).length, 0);
+  assert.equal((await f.db.read("operation_admissions")).length, 0);
+  // The account's own host is referenced again; nothing is unmapped.
+  await assert.rejects(
+    f.db.transact(() => assertNoPdsHostReferences(f.db, "pds1")),
+    /PdsEnrollmentReferencesExist/,
+  );
 });

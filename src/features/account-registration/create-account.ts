@@ -149,7 +149,8 @@ interface Context {
       | { kind: "prior-dispatch" }
     >;
     /** Ends a refused signup: the refused reservation (when one was made) is
-     * released, the operation completes and its admission is released. */
+     * released and the operation stops being pending. The owner's own release
+     * then completes the operation and retires its admission. */
     settleRefused(claim: OperationClaim, reservationId?: string): Promise<void>;
   };
 }

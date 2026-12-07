@@ -600,9 +600,11 @@ export function createPdsPlacement(
       });
     },
     /** Ends a registration a refusal stopped before anything was sent: the
-     * reservation, once refused, is released by the unused-reservation rule,
-     * and the operation is completed and loses its admission; the owner's
-     * own release then closes it. The caller removes what it saved for the
+     * reservation, once refused, is released by the unused-reservation rule
+     * and the operation stops being pending. Its admission stays until the
+     * owner's own release completes the operation and retires the admission,
+     * as for every operation; until then a later request for the same email
+     * can find and take it over. The caller removes what it saved for the
      * signup, in the same transaction. Without a reservation id, the
      * operation must hold no reservation. */
     async settleRefused(claim: OperationClaim, reservationId?: string) {
@@ -620,10 +622,6 @@ export function createPdsPlacement(
             updated_at: await db.databaseTime(),
           },
           eq(db.tables.authority_operations.id, claim.operationId),
-        );
-        await db.remove(
-          "operation_admissions",
-          eq(db.tables.operation_admissions.operation_id, claim.operationId),
         );
       });
     },
