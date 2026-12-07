@@ -36,12 +36,16 @@ const requestFileCommands = new Set([
   "withdraw",
   "activate",
   "lifecycle",
+  "drain-start",
+  "drain-cancel",
 ]);
 const postCommands = new Set([
   "stage",
   "stage-successor",
   "activate",
   "lifecycle",
+  "drain-start",
+  "drain-cancel",
   "check",
   "policy",
   "attest",
@@ -81,6 +85,74 @@ function stableCode(value) {
     return "";
   return value.replaceAll(/[^A-Za-z0-9]/g, "");
 }
+const drainItemStates = [
+  "pending",
+  "admitted",
+  "complete",
+  "cancelled",
+  "abandoned",
+];
+/** The run a drain command answers, reduced to the fields printed. */
+function drainRun(result) {
+  const { hostId, id, state, targetHostId, version, counts, finishing } =
+    result ?? {};
+  if (
+    typeof hostId !== "string" ||
+    typeof id !== "string" ||
+    !["active", "cancelled", "complete"].includes(state) ||
+    (targetHostId !== null && typeof targetHostId !== "string") ||
+    !Number.isSafeInteger(version) ||
+    !counts ||
+    typeof counts !== "object" ||
+    !drainItemStates.every((name) => Number.isSafeInteger(counts[name])) ||
+    !Number.isSafeInteger(finishing)
+  )
+    throw new Error("UnexpectedDrainResult");
+  return {
+    hostId,
+    id,
+    state,
+    targetHostId,
+    version,
+    finishing,
+    counts: Object.fromEntries(
+      drainItemStates.map((name) => [name, counts[name]]),
+    ),
+  };
+}
+/** What `drain-status` prints: no run, or the run (which carries the moves a
+ * cancel left to finish) with the items that carry an error code, and the
+ * answers that decide whether a move can start now. */
+function drainStatus(result, host) {
+  const { drain, gate } = result ?? {};
+  if (drain === null) return { drain: null };
+  const run = drainRun(drain);
+  const { errors } = drain;
+  const isListedError = (item) =>
+    typeof item?.did === "string" && typeof item?.errorCode === "string";
+  const isGate = (value) =>
+    value === null ||
+    (typeof value?.sourceReadable === "boolean" &&
+      typeof value?.destinationEligible === "boolean");
+  if (
+    run.hostId !== host ||
+    !Array.isArray(errors) ||
+    !errors.every(isListedError) ||
+    !isGate(gate)
+  )
+    throw new Error("UnexpectedDrainStatusResult");
+  return {
+    ...run,
+    errors: errors.map(({ did, errorCode }) => ({ did, errorCode })),
+    gate:
+      gate === null
+        ? null
+        : {
+            sourceReadable: gate.sourceReadable,
+            destinationEligible: gate.destinationEligible,
+          },
+  };
+}
 function requestBody(command, options, requestFileText) {
   if (requestFileText !== undefined) return JSON.parse(requestFileText);
   if (command === "check")
@@ -105,6 +177,9 @@ const fixedPaths = {
 };
 const hostSuffixes = {
   lifecycle: "/lifecycle",
+  "drain-start": "/drain",
+  "drain-status": "/drain",
+  "drain-cancel": "/drain/cancel",
   "revoke-callback": "/callback/revoke",
   check: "/check",
   policy: "/policy",
@@ -135,6 +210,9 @@ function argumentsFor(argv) {
       "phase",
       "activate",
       "lifecycle",
+      "drain-start",
+      "drain-status",
+      "drain-cancel",
       "status",
       "list",
       "check",
@@ -181,6 +259,9 @@ function argumentsFor(argv) {
     "reauthorize",
     "revoke-callback",
     "lifecycle",
+    "drain-start",
+    "drain-status",
+    "drain-cancel",
     "promote",
     "withdraw",
   ].includes(command);
@@ -289,6 +370,17 @@ try {
           activeRevision: result.activeRevision,
         }),
       );
+    } else if (command === "drain-start" || command === "drain-cancel") {
+      const run = drainRun(result);
+      if (run.hostId !== options["--host"])
+        throw new Error(
+          command === "drain-start"
+            ? "UnexpectedDrainStartResult"
+            : "UnexpectedDrainCancelResult",
+        );
+      printLine(JSON.stringify(run));
+    } else if (command === "drain-status") {
+      printLine(JSON.stringify(drainStatus(result, options["--host"])));
     } else if (command === "revoke-callback") {
       if (result.revoked !== true)
         throw new Error("UnexpectedRevocationResult");

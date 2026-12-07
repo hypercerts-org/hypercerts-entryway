@@ -48,7 +48,8 @@ export function createPdsLifecycle(
 ): PdsLifecycleStore {
   const hosts = db.tables.pds_hosts,
     policies = db.tables.pds_host_verifier_policies,
-    commands = db.tables.pds_host_lifecycle_events;
+    commands = db.tables.pds_host_lifecycle_events,
+    drains = db.tables.pds_host_drains;
   async function trusted(row: StoredRow<"pds_hosts">): Promise<boolean> {
     if (row.association !== "associated" || row.active_revision === null)
       return false;
@@ -107,6 +108,13 @@ export function createPdsLifecycle(
   ): Promise<PdsHost["lifecycle"]> {
     const idle = ["disabled", "draining"].includes(host.lifecycle);
     if (command === "enable") {
+      // Placement returns only once no drain run is active on the host. A
+      // cancelled run does not hold it back, whatever moves it still finishes.
+      const [running] = await db.read("pds_host_drains", {
+        where: and(eq(drains.host_id, host.id), eq(drains.state, "active")),
+        limit: 1,
+      });
+      if (running) throw new Error("PdsDrainConflict");
       if (!idle || !(await eligible(host, true)))
         throw new Error("PdsLifecycleIneligible");
       return "enabled";
@@ -233,6 +241,15 @@ export function createPdsLifecycle(
         if (requestedHostId && !selected.length)
           throw new Error("PdsLifecycleIneligible");
         return selected;
+      });
+    },
+    async readable(hostId) {
+      return db.transact(async () => {
+        const [row] = await db.read("pds_hosts", {
+          where: eq(hosts.id, hostId),
+        });
+        if (!row || row.lifecycle === "retired") return false;
+        return eligible(row, true);
       });
     },
   };

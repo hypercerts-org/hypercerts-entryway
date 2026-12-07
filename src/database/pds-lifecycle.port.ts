@@ -10,4 +10,10 @@ export interface PdsLifecycleStore {
     commandKey: string,
   ): Promise<PdsHost>;
   candidates(requestedHostId?: string): Promise<PdsHost[]>;
+  /**
+   * Whether a move may be read from this host now: it is associated, not
+   * retired, trusted, and its latest health observation is fresh, healthy and
+   * both-pass on its serving revision. The lifecycle is otherwise not asked.
+   */
+  readable(hostId: string): Promise<boolean>;
 }

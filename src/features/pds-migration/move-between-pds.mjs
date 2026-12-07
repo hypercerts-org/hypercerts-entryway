@@ -58,6 +58,9 @@ const isStockBlobAbsent = (failure) =>
  * roll back together under the operation fence. Ownership/custody conflicts reject;
  * uncertain writes require recovery authorization and observation before replay.
  * Source data is retained. PLC publication and PDS imports are not one transaction.
+ * `authorizeDrainMove` is the drain store's answer to a new drain move's
+ * admission ({ drainId, did, transferId }), asked inside the admission
+ * transaction; a drain move is refused without it.
  */
 export async function createAccountMigration({
   db,
@@ -69,6 +72,7 @@ export async function createAccountMigration({
   placement,
   registryVerifier,
   registryTransport = registryPdsFetch,
+  authorizeDrainMove,
 }) {
   registryVerifier = snapshotPdsRegistryVerifier(registryVerifier);
   const signingKey = await importJWK(config.jwtJwk, "ES256K");
@@ -96,7 +100,12 @@ export async function createAccountMigration({
       (item) =>
         item.id !== operation.id &&
         item.sourcePdsId === target.id &&
-        !(item.phase === "refused" && item.placementRefused === true),
+        // A refused move left nothing behind, whether the destination refused
+        // it or a cancel gave it up.
+        !(
+          item.phase === "refused" &&
+          (item.placementRefused === true || item.abandoned === true)
+        ),
     );
     if (
       departures.some(
@@ -2171,6 +2180,29 @@ export async function createAccountMigration({
     }
     return { admit: row };
   };
+  /** Whether the move saved under an id may be given up: it is still its
+   * account's current move, under the authority operation `operationId`; it
+   * has not ended; it signed nothing; its DID's transfer claim is its own;
+   * and the account is on the source host with the status it had at
+   * admission. The reservation and the attempts are the placement's to
+   * judge. */
+  const isUnstarted = async (move, current, account, operationId) =>
+    current?.id === move.id &&
+    current.authorityOperationId === operationId &&
+    !["complete", "refused"].includes(move.phase) &&
+    !move.plcOp &&
+    account?.pdsId === move.sourcePdsId &&
+    account.status === move.originalStatus &&
+    (await transfers.isOwner(transferOwner(move)));
+  /** The refusals that leave a move as it is: the ownership store would not
+   * give its authority operation, or the placement found a trace of a request
+   * to the destination. */
+  const notAbandoned = (failure) =>
+    [
+      "OperationPending",
+      "OperationConflict",
+      "OperationNoLongerPending",
+    ].includes(failure.code) || failure.message === "PdsPlacementConflict";
   const drainResult = (operation) => ({
     did: operation.did,
     transferId: operation.id,
@@ -2298,7 +2330,9 @@ export async function createAccountMigration({
     /** Starts or resumes a managed move on a host drain's authority instead of
      * the owner's. Composition passes this only to the drain worker; it is not
      * a route. The account rule is checked before admission and again inside
-     * the serialized operation. */
+     * the serialized operation. A new move is admitted only while its drain
+     * run admits it under the move's id; a move that already exists is resumed
+     * or replayed without asking. */
     async moveForDrain(input) {
       const { did, sourcePdsId, targetPdsId, transferId, drainId } =
         input ?? {};
@@ -2310,6 +2344,14 @@ export async function createAccountMigration({
           );
       if (sourcePdsId === targetPdsId)
         throw error("InvalidPds", "Choose another configured PDS");
+      // The run is the only authority for a new move, and only the drain
+      // store can say whether it still admits this one.
+      if (typeof authorizeDrainMove !== "function")
+        throw error(
+          "PdsDrainConflict",
+          "A drain move is not admitted without its drain run",
+          409,
+        );
       const early = await planDrainMove({
         did,
         sourcePdsId,
@@ -2355,6 +2397,9 @@ export async function createAccountMigration({
                       409,
                     ),
                   };
+                // Asked inside the admission transaction, before the
+                // journal's first row: the run must still admit this move.
+                await authorizeDrainMove({ drainId, did, transferId });
                 return {
                   id: transferId,
                   fields: { authorization: { kind: "host-drain", drainId } },
@@ -2374,7 +2419,75 @@ export async function createAccountMigration({
       if (!operation) return null;
       const { id, did, phase, sourcePdsId, targetPdsId, lastError, updatedAt } =
         operation;
-      return { id, did, phase, sourcePdsId, targetPdsId, lastError, updatedAt };
+      return {
+        id,
+        did,
+        phase,
+        sourcePdsId,
+        targetPdsId,
+        lastError,
+        updatedAt,
+        abandoned: operation.abandoned === true,
+      };
+    },
+    /** Gives up the managed move that `transferId` names when it has not
+     * started: nothing was reserved, signed or written on any PDS or on the
+     * directory, and the account is on its source host with the status it
+     * had at admission. In one transaction the destination reservation and
+     * the DID's transfer claim are released, the journal ends `refused` with
+     * `abandoned`, and the move's authority operation completes. That
+     * operation is taken as `reconcile` takes it, so an abandon never runs
+     * beside a resume. Nothing is sent to a PDS or the directory. Answers
+     * "abandoned", or "kept" when the move cannot be given up: then nothing
+     * has changed. */
+    async abandonUnstarted(transferId) {
+      const saved = await db.get("migration:history", transferId);
+      const { did, authorityOperationId, targetPdsId } = saved ?? {};
+      if (typeof authorityOperationId !== "string") return "kept";
+      try {
+        const abandoned = await ownership.resumePending(
+          did,
+          authorityOperationId,
+          { kind: "managed-migration", request: { targetPdsId } },
+          () =>
+            db.transact(async () => {
+              const reservation = await placement.read(ownership.currentClaim);
+              const move = await db.get("migration:history", transferId);
+              const current = await read(did);
+              const account = await accounts.get(did);
+              if (
+                !move ||
+                !(await isUnstarted(
+                  move,
+                  current,
+                  account,
+                  authorityOperationId,
+                ))
+              )
+                return false;
+              // The placement judges the reservation and every attempt
+              // recorded for the operation. It refuses, and changes nothing,
+              // when any of them may have left an obligation on a PDS.
+              await placement.releaseUnstarted(
+                ownership.currentClaim,
+                reservation.id,
+              );
+              await journal(move, { phase: "refused", abandoned: true });
+              if (!(await transfers.release(transferOwner(move))))
+                throw error(
+                  "OperationConflict",
+                  "Migration claim changed",
+                  409,
+                );
+              await ownership.checkpoint("migration-abandoned", null, false);
+              return true;
+            }),
+        );
+        return abandoned ? "abandoned" : "kept";
+      } catch (error_) {
+        if (notAbandoned(error_)) return "kept";
+        throw error_;
+      }
     },
     async status(principal, { did = principal?.did } = {}) {
       await requireOwner(principal, did);

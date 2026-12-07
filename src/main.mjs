@@ -39,7 +39,13 @@ const lifecycle = createLifecycle({
   probe: db.probe,
   configuration: config.lifecycle,
 });
-let app, reconcile, mail, sampleHealth, processHealthNotices, sweepHealth;
+let app,
+  reconcile,
+  drainHosts,
+  mail,
+  sampleHealth,
+  processHealthNotices,
+  sweepHealth;
 {
   const runtime = createRegistryBootstrap({
     config,
@@ -58,7 +64,7 @@ let app, reconcile, mail, sampleHealth, processHealthNotices, sweepHealth;
       outbox: createMailOutbox(db),
       transport: createSmtpMailTransport(config.mail),
     });
-    ({ app, reconcile } = await createApp({
+    ({ app, reconcile, drainHosts } = await createApp({
       config,
       db,
       mail,
@@ -95,7 +101,12 @@ const runWorker = (name, work) => {
 };
 // Shared durable claims protect independent processes. Local tracking coalesces
 // scheduling and lets shutdown wait for admitted work, including SMTP delivery.
-let repairTimer, mailTimer, healthTimer, healthNoticeTimer, healthSweepTimer;
+let repairTimer,
+  drainTimer,
+  mailTimer,
+  healthTimer,
+  healthNoticeTimer,
+  healthSweepTimer;
 if (sweepHealth) {
   runWorker("pds-health-sweep", sweepHealth);
   healthSweepTimer = setInterval(
@@ -123,6 +134,11 @@ if (mail) {
     () => runWorker("reconciliation", reconcile),
     30_000,
   ).unref();
+  runWorker("pds-drain", drainHosts);
+  drainTimer = setInterval(
+    () => runWorker("pds-drain", drainHosts),
+    30_000,
+  ).unref();
   mailTimer = setInterval(
     () => runWorker("mail", () => mail.retryPending()),
     30_000,
@@ -135,6 +151,7 @@ for (const signal of ["SIGTERM", "SIGINT"])
     stopping = true;
     lifecycle.beginDrain();
     clearInterval(repairTimer);
+    clearInterval(drainTimer);
     clearInterval(mailTimer);
     clearInterval(healthTimer);
     clearInterval(healthNoticeTimer);

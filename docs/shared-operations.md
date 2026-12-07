@@ -381,4 +381,10 @@ and capacity-plan database storage and backups accordingly; do not delete snapsh
 needed for recovery. A lifecycle refusal at initial admission releases the claim
 before remote work. A later preflight or target-read refusal keeps the claim: an
 earlier source action or recovery obligation may already exist, and placement's
-target-dispatch checks alone do not prove it is safe to release.
+target-dispatch checks alone do not prove it is safe to release. A cancelled
+drain releases it instead when the move has not started: its journal holds no
+signed operation, its only recorded attempts are settled `probe-target` reads,
+its reservation is `reserved` or `refused`, and its account is on its source
+host with the status it had at admission. Reads of the destination or the
+directory and the custody observation the move recorded do not count; the
+abandon leaves every custody row as it is.

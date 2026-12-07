@@ -33,6 +33,7 @@ const conflictCodes = new Set([
 ]);
 const invalidRequestCodes = new Set([
   "InvalidAuthorityPhaseRequest",
+  "InvalidPdsDrainRequest",
   "InvalidPdsLifecycleRequest",
   "InvalidPdsHost",
   "InvalidPdsHostUrl",
@@ -62,6 +63,14 @@ const mappedErrors = new Map([
       409,
       "PdsSuccessorIdentityChanged",
       "A successor revision cannot change the host's identity",
+    ],
+  ],
+  [
+    "PdsDrainConflict",
+    [
+      409,
+      "PdsDrainConflict",
+      "The drain request conflicts with the host's current state",
     ],
   ],
   [
@@ -108,6 +117,7 @@ export function mountPdsRegistryRoutes({
   health,
   incidents,
   retirement,
+  drain,
   phase,
   admin,
 }) {
@@ -319,6 +329,8 @@ export function mountPdsRegistryRoutes({
         // successor and what it changes; `unfinished` is the saved work to
         // review before promoting; `retirement` is what stands in the way of
         // retiring the host, or null where that rule does not apply yet.
+        // `drain` is the host's latest drain run and, while it is active,
+        // whether moves can start now; null where no drain is served.
         active:
           host.activeRevision === null
             ? null
@@ -326,6 +338,7 @@ export function mountPdsRegistryRoutes({
         candidate: successor.candidate,
         unfinished: successor.unfinished,
         retirement: retirement ? await retirement(host.hostId) : null,
+        drain: drain ? await drain.status(host.hostId) : null,
         outbound: checks
           ? await checks.status(host.hostId)
           : { pending: false, last: null },
@@ -337,6 +350,59 @@ export function mountPdsRegistryRoutes({
       });
     }),
   );
+  if (drain) {
+    app.post(
+      "/admin/pds-registry/hosts/:hostId/drain",
+      guarded(async (req, res) => {
+        const body = req.body;
+        if (
+          !record(body, [
+            "revision",
+            "expectedLifecycleVersion",
+            "targetHostId",
+            "commandKey",
+          ]) ||
+          !Number.isSafeInteger(body.revision) ||
+          !Number.isSafeInteger(body.expectedLifecycleVersion) ||
+          typeof body.targetHostId !== "string" ||
+          !body.targetHostId ||
+          typeof body.commandKey !== "string" ||
+          !body.commandKey
+        )
+          throw invalid();
+        res.json(await drain.start(req.params.hostId, body));
+      }),
+    );
+    app.get(
+      "/admin/pds-registry/hosts/:hostId/drain",
+      guarded(async (req, res) => {
+        if (!(await registry.readHost(req.params.hostId)))
+          throw new HttpError(404, "NotFound", "Host not found");
+        res.json(await drain.status(req.params.hostId));
+      }),
+    );
+    app.post(
+      "/admin/pds-registry/hosts/:hostId/drain/cancel",
+      guarded(async (req, res) => {
+        const body = req.body;
+        if (
+          !record(body, ["drainId", "expectedVersion"]) ||
+          typeof body.drainId !== "string" ||
+          !body.drainId ||
+          !Number.isSafeInteger(body.expectedVersion) ||
+          body.expectedVersion < 1
+        )
+          throw invalid();
+        res.json(
+          await drain.cancel(
+            req.params.hostId,
+            body.drainId,
+            body.expectedVersion,
+          ),
+        );
+      }),
+    );
+  }
   for (const kind of ["attest", "associate"]) {
     app.post(
       `/admin/pds-registry/hosts/:hostId/${kind}`,
