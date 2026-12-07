@@ -329,6 +329,29 @@ test("topUp adds one item for an account that appeared after the start, ignores 
   );
 });
 
+test("complete is refused while an account landed after the last top-up, and succeeds once it has an item", async (t) => {
+  const { drains, place, land } = await fixture(t);
+  const alice = await place("source", "alice");
+  const run = await drains.start("source", start());
+  await drains.recordAdmitted(run.id, alice, "transfer-1");
+  await drains.recordOutcome(run.id, alice, "transfer-1", {
+    state: "complete",
+    errorCode: null,
+  });
+  const grace = await land("source", "grace", 1_000_001);
+  await assert.rejects(drains.complete(run.id, 1), /PdsDrainConflict/);
+  assert.equal((await drains.read("source")).state, "active");
+  assert.equal(await drains.topUp(run.id), 1);
+  await drains.recordAdmitted(run.id, grace, "transfer-2");
+  await drains.recordOutcome(run.id, grace, "transfer-2", {
+    state: "complete",
+    errorCode: null,
+  });
+  const done = await drains.complete(run.id, 1);
+  assert.equal(done.state, "complete");
+  assert.equal(done.counts.complete, 2);
+});
+
 test("topUp refuses a run that is not active", async (t) => {
   const { drains } = await fixture(t);
   const run = await drains.start("source", start());

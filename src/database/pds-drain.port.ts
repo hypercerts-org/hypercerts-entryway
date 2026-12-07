@@ -14,12 +14,13 @@ export interface PdsDrainStartRequest {
   /** Named destination. Optional at the store; the caller decides whether to require it. */
   targetHostId?: string;
   /**
-   * Identifies this start for replay. On an `enabled` host it is also recorded
-   * as the host's lifecycle command key for the `drain` transition, so drain
-   * starts and lifecycle commands share one key space per host: a drain start
-   * whose key an earlier lifecycle command used, or a lifecycle command that
-   * reuses a drain start's key, is refused as `PdsLifecycleConflict` and
-   * writes nothing.
+   * Identifies this start for replay; scoped to the host. On an `enabled`
+   * host the start also performs the lifecycle `drain` transition under this
+   * key. A different lifecycle command that later reuses it is refused as
+   * `PdsLifecycleConflict`. An identical `drain` replays that transition. A
+   * start on a host already `draining` records the key on the run only.
+   * Lifecycle commands and starts are otherwise separate commands, each
+   * idempotent in its own journal.
    */
   commandKey: string;
 }
@@ -115,22 +116,6 @@ export interface PdsDrainStore {
     transferId: string,
     outcome: { state: PdsDrainOutcomeState; errorCode: string | null },
   ): Promise<void>;
-  /**
-   * Closes the item of an account that is no longer a live account on the
-   * run's host (deleted, or placed on another host): the item becomes
-   * `cancelled` with no error code and the call returns true. Nothing changes
-   * and it returns false while a live account is on the host, and while the
-   * move journal (`migration:history`) holds a row for `transferId`: a move
-   * that exists is never released, as it may be carrying the account away.
-   * Only for an active run, and fenced by `transferId` as `recordOutcome` is.
-   * Releasing again an item a release already closed is a no-op that returns
-   * true.
-   */
-  releaseDeparted(
-    drainId: string,
-    did: string,
-    transferId: string,
-  ): Promise<boolean>;
   complete(drainId: string, expectedVersion: number): Promise<PdsDrain>;
   /**
    * The one authorization of a new drain move. Called inside the transaction
