@@ -69,6 +69,13 @@ const call = (name, body, auth, options = {}) =>
     ...(noInput.has(name) ? { method: "POST" } : {}),
     ...options,
   });
+// The root `before` runs once when the contracts process starts, long before
+// the late tests; legacy access tokens expire after 300 s
+// (src/oauth/legacy-credentials.mjs), so those tests mint their own session.
+const freshBearer = async (account) =>
+  bearer(
+    await call("server.createSession", { identifier: account.did, password }),
+  );
 async function signup(label, pdsId = "pds1", extra = {}) {
   const email = `api-${unique}-${label}@example.com`;
   const handle = `api-${randomBytes(6).toString("hex")}.entryway.atmosbox.test`;
@@ -231,10 +238,11 @@ integration(
 integration(
   "app-password lifecycle works through stock PDS and cannot escalate to account-password authority",
   async () => {
+    const mainAuth = await freshBearer(main);
     const item = await call(
       "server.createAppPassword",
       { name: "phase2-bot", privileged: false },
-      bearer(main),
+      mainAuth,
       { origin: main.pds.url },
     );
     assert.match(item.password, /^[a-z]{4}(-[a-z]{4}){3}$/);
@@ -272,7 +280,7 @@ integration(
         status: 403,
       },
     );
-    await call("server.revokeAppPassword", { name: item.name }, bearer(main), {
+    await call("server.revokeAppPassword", { name: item.name }, mainAuth, {
       origin: main.pds.url,
     });
     await call("server.refreshSession", {}, `Bearer ${bot.refreshJwt}`, {
@@ -414,6 +422,7 @@ integration(
 integration(
   "PLC signatures require email proof, verify cryptographically, and submit through stock PDS constraints",
   async () => {
+    const identityAuth = await freshBearer(identity);
     const recovery = await Secp256k1Keypair.create();
     const current = await new plc.Client(config.plcUrl).getLastOp(identity.did);
     await call(
@@ -422,11 +431,11 @@ integration(
         rotationKeys: [recovery.did(), ...current.rotationKeys],
         token: "wrong",
       },
-      bearer(identity),
+      identityAuth,
       { origin: identity.pds.url, status: 400 },
     );
     const firstSince = Date.now();
-    await call("identity.requestPlcOperationSignature", {}, bearer(identity), {
+    await call("identity.requestPlcOperationSignature", {}, identityAuth, {
       origin: identity.pds.url,
     });
     const token = (
@@ -435,23 +444,23 @@ integration(
     const { operation } = await call(
       "identity.signPlcOperation",
       { rotationKeys: [recovery.did(), ...current.rotationKeys], token },
-      bearer(identity),
+      identityAuth,
       { origin: identity.pds.url },
     );
     assert.equal(
       await plc.assureValidSig(current.rotationKeys, operation),
       config.plcRotationKeyDid,
     );
-    await call("identity.signPlcOperation", { token }, bearer(identity), {
+    await call("identity.signPlcOperation", { token }, identityAuth, {
       status: 400,
     });
-    await call("identity.submitPlcOperation", { operation }, bearer(identity));
+    await call("identity.submitPlcOperation", { operation }, identityAuth);
     const updated = await new plc.Client(config.plcUrl).getLastOp(identity.did);
     assert.deepEqual(updated.rotationKeys, operation.rotationKeys);
     const duplicate = await call(
       "identity.submitPlcOperation",
       { operation },
-      bearer(identity),
+      identityAuth,
       { status: 400, strictJson: true },
     );
     assert.equal(duplicate.error, "InvalidRequest");
@@ -461,7 +470,7 @@ integration(
       "Duplicate must be refused by the directory's stale-predecessor check",
     );
     const secondSince = Date.now();
-    await call("identity.requestPlcOperationSignature", {}, bearer(identity));
+    await call("identity.requestPlcOperationSignature", {}, identityAuth);
     const migration = await call(
       "identity.signPlcOperation",
       {
@@ -478,7 +487,7 @@ integration(
           },
         },
       },
-      bearer(identity),
+      identityAuth,
     );
     assert.equal(
       migration.operation.services.atproto_pds.endpoint,
@@ -488,7 +497,7 @@ integration(
     const rejectedMigration = await call(
       "identity.submitPlcOperation",
       migration,
-      bearer(identity),
+      identityAuth,
       { status: 400, strictJson: true },
     );
     assert.equal(rejectedMigration.error, "InvalidRequest");
@@ -500,7 +509,7 @@ integration(
     await call(
       "identity.requestPlcOperationSignature",
       undefined,
-      bearer(identity),
+      identityAuth,
     );
     const afterRejections = await new plc.Client(config.plcUrl).getLastOp(
       identity.did,
@@ -515,10 +524,11 @@ integration(
 integration(
   "entryway resource-status and reserve-key APIs return actual PDS state",
   async () => {
+    const identityAuth = await freshBearer(identity);
     const status = await call(
       "server.checkAccountStatus",
       undefined,
-      bearer(identity),
+      identityAuth,
     );
     assert.equal(status.validDid, true);
     assert.equal(status.activated, true);
@@ -629,6 +639,7 @@ integration(
 integration(
   "invite allocation/redemption, signup queue, phone proofs and scope references persist",
   async () => {
+    const mainAuth = await freshBearer(main);
     const { code } = await call(
       "server.createInviteCode",
       { useCount: 1, forAccount: main.did },
@@ -637,7 +648,7 @@ integration(
     const own = await call(
       "server.getAccountInviteCodes",
       undefined,
-      bearer(main),
+      mainAuth,
       {
         origin: main.pds.url,
       },
@@ -653,7 +664,7 @@ integration(
     const used = await call(
       "server.getAccountInviteCodes",
       undefined,
-      bearer(main),
+      mainAuth,
     );
     assert.equal(
       used.codes.find((c) => c.code === code).uses[0].usedBy,
