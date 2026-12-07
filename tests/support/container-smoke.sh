@@ -22,7 +22,7 @@ curl_image="curlimages/curl:8.14.1"
 work=$(umask 077 && mktemp -d)
 cleanup() {
   for container in "$entryway" "$postgres" "$whoami" "$ingress" "$ingress_range"; do
-    docker rm --force "$container" >/dev/null 2>&1 || :
+    docker rm --force --volumes "$container" >/dev/null 2>&1 || :
   done
   docker network rm "$network" >/dev/null 2>&1 || :
   for owned_image in "$image" "$ingress_image"; do
@@ -88,7 +88,7 @@ docker run --detach --name "$postgres" --network "$network" \
   --env POSTGRES_USER=entryway --env POSTGRES_PASSWORD=entryway --env POSTGRES_DB=entryway \
   postgres:16.15-alpine3.24 >/dev/null
 pg_deadline=$((SECONDS + 120))
-until docker exec "$postgres" pg_isready --user entryway --dbname entryway >/dev/null 2>&1; do
+until docker exec "$postgres" pg_isready --host 127.0.0.1 --user entryway --dbname entryway >/dev/null 2>&1; do
   ((SECONDS < pg_deadline)) || { echo "entryway-smoke: PostgreSQL did not become ready" >&2; exit 1; }
   sleep 1
 done
