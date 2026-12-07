@@ -539,7 +539,10 @@ async function assertAbandonedEvidence(
     group.journals.length
   )
     unmapped();
-  assertRefreshPending(group, did);
+  for (const entry of group.refreshPending) {
+    if (entry.row.key !== did) unmapped();
+    assertRefreshPending(entry);
+  }
 }
 
 /**
