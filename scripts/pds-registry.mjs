@@ -94,7 +94,8 @@ const drainItemStates = [
 ];
 /** The run a drain command answers, reduced to the fields printed. */
 function drainRun(result) {
-  const { hostId, id, state, targetHostId, version, counts } = result ?? {};
+  const { hostId, id, state, targetHostId, version, counts, finishing } =
+    result ?? {};
   if (
     typeof hostId !== "string" ||
     typeof id !== "string" ||
@@ -103,7 +104,8 @@ function drainRun(result) {
     !Number.isSafeInteger(version) ||
     !counts ||
     typeof counts !== "object" ||
-    !drainItemStates.every((name) => Number.isSafeInteger(counts[name]))
+    !drainItemStates.every((name) => Number.isSafeInteger(counts[name])) ||
+    !Number.isSafeInteger(finishing)
   )
     throw new Error("UnexpectedDrainResult");
   return {
@@ -112,19 +114,20 @@ function drainRun(result) {
     state,
     targetHostId,
     version,
+    finishing,
     counts: Object.fromEntries(
       drainItemStates.map((name) => [name, counts[name]]),
     ),
   };
 }
-/** What `drain-status` prints: no run, or the run with the items that carry
- * an error code, the moves a cancel left to finish, and the answers that
- * decide whether a move can start now. */
+/** What `drain-status` prints: no run, or the run (which carries the moves a
+ * cancel left to finish) with the items that carry an error code, and the
+ * answers that decide whether a move can start now. */
 function drainStatus(result, host) {
   const { drain, gate } = result ?? {};
   if (drain === null) return { drain: null };
   const run = drainRun(drain);
-  const { errors, finishing } = drain;
+  const { errors } = drain;
   const isListedError = (item) =>
     typeof item?.did === "string" && typeof item?.errorCode === "string";
   const isGate = (value) =>
@@ -134,14 +137,12 @@ function drainStatus(result, host) {
   if (
     run.hostId !== host ||
     !Array.isArray(errors) ||
-    !Number.isSafeInteger(finishing) ||
     !errors.every(isListedError) ||
     !isGate(gate)
   )
     throw new Error("UnexpectedDrainStatusResult");
   return {
     ...run,
-    finishing,
     errors: errors.map(({ did, errorCode }) => ({ did, errorCode })),
     gate:
       gate === null
