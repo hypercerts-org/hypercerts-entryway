@@ -254,6 +254,7 @@ export async function createApp({
     enrollment: registryRuntime.enrollment,
     health: registryRuntime.health,
     incidents: registryRuntime.incidents,
+    retirement: registryRuntime.retirement,
     phase: registryRuntime.phase,
     keyStatus: () => pdsRegistryKeyStatus(db, registryKeyring),
     checks: registryRuntime.checks,

@@ -107,6 +107,7 @@ export function mountPdsRegistryRoutes({
   enrollment,
   health,
   incidents,
+  retirement,
   phase,
   admin,
 }) {
@@ -316,13 +317,15 @@ export function mountPdsRegistryRoutes({
         // `host.revision` is the high-water mark. `active` is the serving
         // revision that lifecycle commands name; `candidate` is a pending
         // successor and what it changes; `unfinished` is the saved work to
-        // review before promoting.
+        // review before promoting; `retirement` is what stands in the way of
+        // retiring the host, or null where that rule does not apply yet.
         active:
           host.activeRevision === null
             ? null
             : await registry.readHostRevision(host.hostId, host.activeRevision),
         candidate: successor.candidate,
         unfinished: successor.unfinished,
+        retirement: retirement ? await retirement(host.hostId) : null,
         outbound: checks
           ? await checks.status(host.hostId)
           : { pending: false, last: null },

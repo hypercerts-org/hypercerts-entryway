@@ -419,6 +419,33 @@ CREATE TABLE `pds_host_credentials` (
 	CONSTRAINT `fk_pds_host_credentials_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
 );
 --> statement-breakpoint
+CREATE TABLE `pds_host_drain_items` (
+	`drain_id` text NOT NULL,
+	`did` text NOT NULL,
+	`state` text NOT NULL,
+	`transfer_id` text,
+	`last_error_code` text,
+	`created_at` integer NOT NULL,
+	`updated_at` integer NOT NULL,
+	CONSTRAINT `pds_host_drain_items_pk` PRIMARY KEY(`drain_id`, `did`),
+	CONSTRAINT `fk_pds_host_drain_items_drain_id_pds_host_drains_id_fk` FOREIGN KEY (`drain_id`) REFERENCES `pds_host_drains`(`id`)
+);
+--> statement-breakpoint
+CREATE TABLE `pds_host_drains` (
+	`id` text PRIMARY KEY,
+	`host_id` text NOT NULL,
+	`target_host_id` text,
+	`state` text NOT NULL,
+	`version` integer NOT NULL,
+	`command_key` text NOT NULL,
+	`request` text NOT NULL,
+	`created_at` integer NOT NULL,
+	`updated_at` integer NOT NULL,
+	`ended_at` integer,
+	CONSTRAINT `fk_pds_host_drains_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`),
+	CONSTRAINT `fk_pds_host_drains_target_host_id_pds_hosts_id_fk` FOREIGN KEY (`target_host_id`) REFERENCES `pds_hosts`(`id`)
+);
+--> statement-breakpoint
 CREATE TABLE `pds_host_enrollment_events` (
 	`id` text PRIMARY KEY,
 	`host_id` text NOT NULL,
@@ -604,6 +631,9 @@ CREATE INDEX `operation_admission_id` ON `operation_admissions` (`operation_id`)
 CREATE UNIQUE INDEX `pds_health_incident_generation` ON `pds_health_incidents` (`host_id`,`generation`);--> statement-breakpoint
 CREATE UNIQUE INDEX `pds_health_open_incident` ON `pds_health_incidents` (`host_id`) WHERE "pds_health_incidents"."state" = 'open';--> statement-breakpoint
 CREATE UNIQUE INDEX `pds_health_notice_role` ON `pds_health_notices` (`incident_id`,`phase`,`role`);--> statement-breakpoint
+CREATE UNIQUE INDEX `pds_host_drain_transfer` ON `pds_host_drain_items` (`transfer_id`) WHERE "pds_host_drain_items"."transfer_id" IS NOT NULL;--> statement-breakpoint
+CREATE UNIQUE INDEX `pds_host_drain_command` ON `pds_host_drains` (`host_id`,`command_key`);--> statement-breakpoint
+CREATE UNIQUE INDEX `pds_host_drain_active` ON `pds_host_drains` (`host_id`) WHERE "pds_host_drains"."state" = 'active';--> statement-breakpoint
 CREATE UNIQUE INDEX `pds_host_enrollment_idempotency` ON `pds_host_enrollment_events` (`host_id`,`kind`,`idempotency_key`);--> statement-breakpoint
 CREATE UNIQUE INDEX `pds_host_lifecycle_command` ON `pds_host_lifecycle_events` (`host_id`,`command_key`);--> statement-breakpoint
 CREATE UNIQUE INDEX `pds_placement_operation` ON `pds_placement_reservations` (`operation_id`);--> statement-breakpoint

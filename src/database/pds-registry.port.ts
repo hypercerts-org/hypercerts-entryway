@@ -1,4 +1,12 @@
 import type { pdsRegistryManifest } from "./pds-registry-manifest.js";
+export const pdsModeWorkPurposes = [
+  "incoming-arrival",
+  "external-migration",
+  "managed-migration",
+  "registration",
+  "unbound-key",
+] as const;
+export type PdsModeWorkPurpose = (typeof pdsModeWorkPurposes)[number];
 export interface PdsHostConfiguration {
   hostId: string;
   serviceDid: string;
@@ -36,6 +44,44 @@ export interface PdsRegistryStore {
     hostId: string,
     revision: number,
   ): Promise<PdsHostRevision | undefined>;
+}
+
+/** What stands in the way of retiring one host: accounts still placed there,
+ * work still open on it, and the copies and keys it retains. Counts and DIDs
+ * only. */
+export interface PdsRetirementBlockers {
+  /** `other` is a row whose status this report does not name; the reference
+   * proof refuses it too. */
+  placements: {
+    active: number;
+    deactivated: number;
+    provisioning: number;
+    other: number;
+  };
+  deletedAccounts: number;
+  operations: {
+    claimedArrivals: number;
+    reservations: Record<PdsModeWorkPurpose, number>;
+    /** Managed moves out of the host that are neither complete nor refused. A
+     * journal record that names the host as source but cannot be read as a
+     * move counts here too. */
+    outboundMoves: number;
+    /** Dispatched or recovery-approved attempts aimed at any URL of the host. */
+    uncertainAttempts: number;
+    drain: "none" | "active";
+  };
+  retention: {
+    retainedSources: number;
+    /** Standalone `unbound-key` allocations only. A managed move's unused
+     * reserved keys are not counted here. */
+    reservedKeys: number;
+  };
+  /** At most 20 DIDs each, ordered, so an operator can act. */
+  samples: {
+    placements: string[];
+    outboundMoves: string[];
+    retainedSources: string[];
+  };
 }
 
 export interface PdsCredentialRegistryStore {

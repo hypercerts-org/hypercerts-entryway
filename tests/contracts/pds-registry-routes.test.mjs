@@ -1,17 +1,29 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createECDH, randomBytes } from "node:crypto";
+import { createECDH, generateKeyPairSync, randomBytes } from "node:crypto";
+import http from "node:http";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import express from "express";
 import { openTestDatabase } from "../support/database-fixture.mjs";
 import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
+import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
+import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
+import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
+import { readRetirementBlockers } from "../../dist/src/database/drizzle/pds-retirement-blockers.js";
 import { pdsRegistryKeyStatus } from "../../dist/src/database/pds-registry-bootstrap.js";
+import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
+import { createLifecycle } from "../../dist/src/http/lifecycle.js";
 import { createProtocolRouting } from "../../dist/src/http/protocol-authentication.mjs";
+import { createRegistryBootstrap } from "../../dist/src/compose-registry-bootstrap.mjs";
+import { createApp } from "../../dist/src/app.mjs";
+import { createMailFeature } from "../../dist/src/mail/create-mail.js";
 import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
 import { mountPdsRegistryRoutes } from "../../dist/src/features/pds-registry/routes.mjs";
 import {
+  insertPlacedAccount,
   passingRegistryObservation,
+  placementClaimVerifier,
   seedRegistry,
 } from "../support/registry-fixture.mjs";
 
@@ -789,5 +801,187 @@ test("store failures without a route of their own map through the shared table",
         error === code,
       );
     }
+  }
+});
+
+/** One GET as an operator sends it. The serving app answers only its own
+ * hostname, which `fetch` will not name, so the Host header is set here. */
+const get = (server, path, authorization) =>
+  new Promise((resolve, reject) => {
+    const request = http.get(
+      {
+        host: "127.0.0.1",
+        port: server.address().port,
+        path,
+        headers: {
+          host: "entryway.example.test",
+          ...(authorization ? { authorization } : {}),
+        },
+      },
+      (response) => {
+        let text = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk) => (text += chunk));
+        response.on("end", () =>
+          resolve({ status: response.statusCode, text }),
+        );
+      },
+    );
+    request.on("error", reject);
+  });
+
+test("`show` gives an administrator the retirement report in the serving app, null before activation, and nothing without credentials", async (t) => {
+  const rotation = await Secp256k1Keypair.create({ exportable: true });
+  const jwtJwk = {
+    ...generateKeyPairSync("ec", { namedCurve: "secp256k1" }).privateKey.export(
+      { format: "jwk" },
+    ),
+    alg: "ES256K",
+  };
+  const config = {
+    issuer: "https://entryway.example.test",
+    serviceDid: "did:web:entryway.example.test",
+    clientUrl: "https://client.example.test",
+    handleDomains: [".example.test"],
+    plcUrl: "https://plc.example.test",
+    jwtJwk,
+    jwtPublicHex: `04${Buffer.from(jwtJwk.x, "base64url").toString("hex")}${Buffer.from(jwtJwk.y, "base64url").toString("hex")}`,
+    plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
+    plcRotationKeyDid: rotation.did(),
+    plcRecoveryKeyDid: (await Secp256k1Keypair.create()).did(),
+    dpopSecret: randomBytes(32).toString("hex"),
+    betterAuthSecret: randomBytes(32).toString("hex"),
+    adminPassword: randomBytes(32).toString("base64url"),
+    mail: { host: "mail.invalid", port: 25 },
+    pdsHealth: { intervalMs: 30000, timeoutMs: 3000 },
+  };
+  const db = await openTestDatabase();
+  const keyring = parsePdsRegistryKeyring({
+    activeKeyId: "test",
+    keys: { test: randomBytes(32).toString("base64") },
+  });
+  const hosts = [
+    { id: "host", did: "did:web:host.example", url: "https://host.example" },
+    { id: "other", did: "did:web:other.example", url: "https://other.example" },
+  ];
+  const verifier = {
+    targets: new Map(hosts.map((host) => [host.url, ["127.0.0.1"]])),
+    ca: Buffer.from("fixture"),
+  };
+  // Associated, enabled hosts on an authority that is not activated yet.
+  const seeded = await seedRegistry(db, hosts, {
+    keyring,
+    verifier,
+    trust: pdsPublicTrust(config),
+    activate: false,
+  });
+  const lifecycle = createLifecycle({
+    probe: db.probe,
+    configuration: { probeTimeoutMs: 100, shutdownTimeoutMs: 1000 },
+  });
+  lifecycle.initialize();
+  const runtime = createRegistryBootstrap({
+    config,
+    db,
+    lifecycle,
+    registryKeyring: keyring,
+    registryTargets: verifier,
+    healthContacts: {},
+    workerId: "test",
+  });
+  const servers = [];
+  const serve = async (app) => {
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise((resolve) => server.once("listening", resolve));
+    servers.push(server);
+    return server;
+  };
+  t.after(async () => {
+    for (const server of servers)
+      await new Promise((resolve) => server.close(resolve));
+    await db.close();
+  });
+  const basic = (password) =>
+    `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`;
+  const admin = basic(config.adminPassword);
+  const path = "/admin/pds-registry/hosts/host";
+
+  const bootstrap = await serve(runtime.app);
+  const before = await get(bootstrap, path, admin);
+  assert.equal(before.status, 200);
+  assert.equal(JSON.parse(before.text).retirement, null);
+
+  await runtime.phase.activate(1, "activate");
+  const { app } = await createApp({
+    config,
+    db,
+    mail: createMailFeature({
+      outbox: createMailOutbox(db),
+      transport: { send: async () => {} },
+    }),
+    lifecycle,
+    registryKeyring: keyring,
+    registryTargets: verifier,
+    registryRuntime: runtime,
+  });
+  const serving = await serve(app);
+  const did = `did:plc:${"a".repeat(24)}`;
+  const placement = runtime.placement;
+  const ownership = createOperationOwnership({
+    store: createOperationOwnershipStore(db),
+    workerId: "routes-fixture",
+  });
+  await insertPlacedAccount(
+    {
+      db,
+      placement,
+      ownership,
+      storage: createAccountStorage(
+        db,
+        placementClaimVerifier(placement, ownership),
+      ),
+    },
+    {
+      did,
+      email: "alice@example.test",
+      handle: "alice.example.test",
+      pdsId: "host",
+      pdsUrl: "https://host.example",
+      status: "active",
+      createdAt: new Date().toISOString(),
+    },
+  );
+
+  const shown = await get(serving, path, admin);
+  assert.equal(shown.status, 200);
+  const report = JSON.parse(shown.text).retirement;
+  assert.deepEqual(report, await readRetirementBlockers(db, "host"));
+  assert.deepEqual(report.placements, {
+    active: 1,
+    deactivated: 0,
+    provisioning: 0,
+    other: 0,
+  });
+  assert.deepEqual(report.samples.placements, [did]);
+  const other = JSON.parse(
+    (await get(serving, "/admin/pds-registry/hosts/other", admin)).text,
+  );
+  assert.deepEqual(other.retirement.placements, {
+    active: 0,
+    deactivated: 0,
+    provisioning: 0,
+    other: 0,
+  });
+
+  // A host callback credential and a wrong password are not the administrator's.
+  for (const authorization of [
+    undefined,
+    basic("wrong"),
+    basic(seeded.credentials.host.inboundToken),
+  ]) {
+    const refused = await get(serving, path, authorization);
+    assert.equal(refused.status, 401);
+    assert.equal(Object.hasOwn(JSON.parse(refused.text), "retirement"), false);
+    assert.equal(refused.text.includes(did), false);
   }
 });
