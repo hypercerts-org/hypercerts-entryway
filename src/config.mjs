@@ -58,59 +58,75 @@ export function loadServiceConfiguration(env, file) {
   for (const [name, key] of Object.entries(serviceVariables))
     if (env[name] !== undefined) config[key] = env[name];
   if (env.SERVICE_HANDLE_DOMAINS !== undefined)
-    config.handleDomains = env.SERVICE_HANDLE_DOMAINS.split(",")
-      .map((domain) => domain.trim())
-      .filter(Boolean);
-  if (env.JWT_SIGNING_KEY_JWK !== undefined) {
-    let jwk;
-    try {
-      jwk = JSON.parse(env.JWT_SIGNING_KEY_JWK);
-    } catch {
-      throw invalidServiceConfiguration(
-        "JWT_SIGNING_KEY_JWK must be a JSON object",
-      );
-    }
-    if (!isPlainObject(jwk))
-      throw invalidServiceConfiguration(
-        "JWT_SIGNING_KEY_JWK must be a JSON object",
-      );
-    config.jwtJwk = jwk;
-  }
-  if (env.INVITE_CODE_REQUIRED !== undefined) {
-    if (
-      env.INVITE_CODE_REQUIRED !== "true" &&
-      env.INVITE_CODE_REQUIRED !== "false"
-    )
-      throw invalidServiceConfiguration(
-        "INVITE_CODE_REQUIRED must be exactly true or false",
-      );
-    config.inviteCodeRequired = env.INVITE_CODE_REQUIRED === "true";
-  }
-  if (
-    typeof config.adminPassword !== "string" ||
-    !config.adminPassword.trim() ||
-    !config.adminPassword.isWellFormed()
-  ) {
-    const error = new Error("Invalid administrator password configuration");
-    error.code = "InvalidAdministratorConfiguration";
-    throw error;
-  }
-  const missing = [
-    ...requiredVariables.filter(
-      (name) =>
-        typeof config[serviceVariables[name]] !== "string" ||
-        !config[serviceVariables[name]],
-    ),
-    ...(isPlainObject(config.jwtJwk) ? [] : ["JWT_SIGNING_KEY_JWK"]),
-    ...(Array.isArray(config.handleDomains) && config.handleDomains.length
-      ? []
-      : ["SERVICE_HANDLE_DOMAINS"]),
-  ];
+    config.handleDomains = parseCommaSeparated(env.SERVICE_HANDLE_DOMAINS);
+  if (env.JWT_SIGNING_KEY_JWK !== undefined)
+    config.jwtJwk = parseJwtSigningKeyJwk(env.JWT_SIGNING_KEY_JWK);
+  if (env.INVITE_CODE_REQUIRED !== undefined)
+    config.inviteCodeRequired = parseInviteCodeRequired(
+      env.INVITE_CODE_REQUIRED,
+    );
+  assertValidAdministratorPassword(config.adminPassword);
+  const missing = findMissingServiceVariables(config);
   if (missing.length)
     throw invalidServiceConfiguration(
       `Missing or empty required variables: ${missing.join(", ")}`,
     );
   return config;
+}
+
+function parseCommaSeparated(value) {
+  return value
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+function parseJwtSigningKeyJwk(raw) {
+  let jwk;
+  try {
+    jwk = JSON.parse(raw);
+  } catch {
+    throw invalidServiceConfiguration(
+      "JWT_SIGNING_KEY_JWK must be a JSON object",
+    );
+  }
+  if (!isPlainObject(jwk))
+    throw invalidServiceConfiguration(
+      "JWT_SIGNING_KEY_JWK must be a JSON object",
+    );
+  return jwk;
+}
+
+function parseInviteCodeRequired(raw) {
+  if (raw !== "true" && raw !== "false")
+    throw invalidServiceConfiguration(
+      "INVITE_CODE_REQUIRED must be exactly true or false",
+    );
+  return raw === "true";
+}
+
+function assertValidAdministratorPassword(adminPassword) {
+  if (
+    typeof adminPassword !== "string" ||
+    !adminPassword.trim() ||
+    !adminPassword.isWellFormed()
+  ) {
+    const error = new Error("Invalid administrator password configuration");
+    error.code = "InvalidAdministratorConfiguration";
+    throw error;
+  }
+}
+
+function findMissingServiceVariables(config) {
+  const missing = requiredVariables.filter(
+    (name) =>
+      typeof config[serviceVariables[name]] !== "string" ||
+      !config[serviceVariables[name]],
+  );
+  if (!isPlainObject(config.jwtJwk)) missing.push("JWT_SIGNING_KEY_JWK");
+  if (!Array.isArray(config.handleDomains) || !config.handleDomains.length)
+    missing.push("SERVICE_HANDLE_DOMAINS");
+  return missing;
 }
 function invalidServiceConfiguration(message) {
   const error = new Error(message);

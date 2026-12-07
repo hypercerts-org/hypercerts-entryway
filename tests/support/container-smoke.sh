@@ -49,7 +49,8 @@ try {
 }
 EOF
 request() {
-  docker exec -i "$entryway" node --input-type=module - "$1" "${2:-}" < "$work/request.mjs"
+  local path=$1 admin=${2:-}
+  docker exec -i "$entryway" node --input-type=module - "$path" "$admin" < "$work/request.mjs"
 }
 # Wait until the path answers with any status.
 await_request() {
@@ -153,7 +154,10 @@ docker run --rm --env PDS_REGISTRY_TARGETS='{}' --env PDS_REGISTRY_TARGETS_FILE=
 grep -qx 'PDS_REGISTRY_TARGETS and PDS_REGISTRY_TARGETS_FILE are both set' "$work/conflict.err" || { echo "entryway-smoke: unexpected conflict message" >&2; exit 1; }
 
 step "11 the ingress CORS snippet is the documented one"
-snippet() { awk '/^\(atproto_cors\) \{$/ { on = 1 } on { print } on && /^\}$/ { exit }' "$1"; }
+snippet() {
+  local file=$1
+  awk '/^\(atproto_cors\) \{$/ { on = 1 } on { print } on && /^\}$/ { exit }' "$file"
+}
 [[ -s "$root/ingress/Caddyfile" ]] || { echo "entryway-smoke: missing ingress/Caddyfile" >&2; exit 1; }
 diff <(snippet "$root/docs/deployment-profiles.md") <(snippet "$root/ingress/Caddyfile") || { echo "entryway-smoke: the ingress snippet differs from the docs" >&2; exit 1; }
 

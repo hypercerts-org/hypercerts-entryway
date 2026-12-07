@@ -40,11 +40,14 @@ docker run --rm entryway:local node scripts/generate-secrets.mjs > entryway.env 
 
 ## Variables
 
-Entryway reads settings from variables or from the JSON file named by
+Entryway reads service settings from variables or from the JSON file named by
 `SERVICE_CONFIG_PATH`. `SERVICE_CONFIG_PATH` is optional and has no default. The
-file uses configuration keys such as `issuer`, `adminPassword` and
-`publicHandles`, not variable names. A set variable overrides the same setting in
-that file; an unset variable keeps the file value.
+file uses configuration keys such as `issuer`, `adminPassword`, `publicHandles`,
+`trustedClientIds` and `browserClientMetadataUrl`, not variable names. For
+those settings, a set variable overrides the same setting in that file and an
+unset variable keeps the file value. `database`, `mail`, `lifecycle`,
+`operationLease` and `pdsHealth` are variable-only: any matching keys in the
+file are ignored.
 
 ### Service settings
 
@@ -65,12 +68,13 @@ that file; an unset variable keeps the file value.
 | `ADMIN_PASSWORD` | yes | yes | from the generator | Also the content of the CLI `--auth-file`. |
 | `INVITE_CODE_REQUIRED` | no | no | `false` | Exactly `true` or `false`. |
 
-A missing or empty required variable, a `JWT_SIGNING_KEY_JWK` that is not a
-JSON object, or another boolean stops startup with `InvalidServiceConfiguration`.
-Incomplete SMTP settings stop it with `InvalidSmtpConfiguration`, and an empty
-`ADMIN_PASSWORD` with `InvalidAdministratorConfiguration`. The
-`InvalidServiceConfiguration` messages name the variable and never its value;
-the other two carry fixed text.
+If a required service setting is missing or empty after merging variables and
+the file, or if `JWT_SIGNING_KEY_JWK` is not a JSON object or
+`INVITE_CODE_REQUIRED` is not `true` or `false`, startup stops with
+`InvalidServiceConfiguration`. Incomplete SMTP settings stop it with
+`InvalidSmtpConfiguration`, and an empty or invalid merged `adminPassword` stops
+it with `InvalidAdministratorConfiguration`. The `InvalidServiceConfiguration`
+messages name the variable and never its value; the other two carry fixed text.
 
 ### Database, mail and tuning
 
@@ -474,6 +478,8 @@ Run through these checks once after the first deploy.
    railway environment edit --service-config ingress-probe build.dockerfilePath ingress/Dockerfile
    railway variable set PORT=8080 --service ingress-probe --skip-deploys
    railway variable set ENTRYWAY_UPSTREAM='${{whoami.RAILWAY_PRIVATE_DOMAIN}}:80' --service ingress-probe --skip-deploys
+   trusted=$(railway variable list --service ingress --json | node -e 'const vars = JSON.parse(require("fs").readFileSync(0, "utf8")); if (typeof vars.TRUSTED_PROXIES === "string" && vars.TRUSTED_PROXIES) process.stdout.write(vars.TRUSTED_PROXIES);')
+   if [ -n "$trusted" ]; then railway variable set "TRUSTED_PROXIES=$trusted" --service ingress-probe --skip-deploys; fi
    railway environment edit --service-config ingress-probe source.repo hypercerts-org/hypercerts-entryway
    railway environment edit --service-config ingress-probe source.branch main
    railway domain --service ingress-probe --json
@@ -500,9 +506,17 @@ Run through these checks once after the first deploy.
      railway variable set "TRUSTED_PROXIES=<range> <range>" --service ingress-probe
      ```
 
-     Repeat both requests. If `198.51.100.7` now appears as the client, the
-     proxy does not append the client address: unset `TRUSTED_PROXIES` again and
-     do not set it on `ingress`. Otherwise set the same value on `ingress`.
+     Repeat both requests:
+     - Only if the first request reports your public address as one entry and
+       the forged request does not report `198.51.100.7`, set the same
+       `TRUSTED_PROXIES` value on `ingress`.
+     - If `198.51.100.7` now appears as the client, the proxy does not append
+       the client address: delete `TRUSTED_PROXIES` from `ingress-probe` and do
+       not set it on `ingress`.
+     - If both requests still report an edge address rather than your public
+       address, the candidate range missed that edge address: do not set it on
+       `ingress`; update `TRUSTED_PROXIES` on `ingress-probe` to include the
+       observed edge address and repeat both requests.
    - Delete the temporary services:
 
      ```sh
