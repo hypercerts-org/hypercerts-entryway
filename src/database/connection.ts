@@ -59,7 +59,10 @@ const sqliteStartup = new Map<string, Promise<void>>();
  * cannot connect now). `severity` is localized by lc_messages, so FATAL/PANIC
  * is only a fallback for servers using English messages. */
 const isFatalPostgresError = (error: unknown): boolean => {
+  const seen = new Set<Error>();
   for (let current = error; current instanceof Error; current = current.cause) {
+    if (seen.has(current)) break;
+    seen.add(current);
     const { code, severity } = current as {
       code?: unknown;
       severity?: unknown;

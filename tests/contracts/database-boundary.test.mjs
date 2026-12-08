@@ -993,3 +993,17 @@ test("transact rolls back queued later sibling when earlier sibling throws befor
   await db.transact(() => db.set("ok", "k", 1));
   assert.equal(await db.get("ok", "k"), 1);
 });
+
+test("transact terminates when thrown error has cyclic .cause", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  const err = new Error("cyclic");
+  err.cause = err;
+  await assert.rejects(
+    () =>
+      db.transact(async () => {
+        throw err;
+      }),
+    /cyclic/,
+  );
+});
