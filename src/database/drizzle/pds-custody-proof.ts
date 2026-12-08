@@ -20,14 +20,17 @@ import {
 
 /**
  * An observation a decoder accepts. Its row and value agree, it holds no
- * nullified entry and no tombstone, every entry it holds is the stored custody
- * record of the same account, and the group holds exactly one observed event
- * per entry that names the observation, and no other event that names it.
+ * tombstone, every entry it holds is the stored custody record of the same
+ * account, and the group holds exactly one event per entry that names the
+ * observation, and no other event that names it. A nullified entry is refused
+ * unless `nullified` is `"read"`: its event is then the directory's
+ * nullification of that entry.
  */
 export function assertObservation(
   group: OperationGroup,
   context: ProofContext,
   { row, observation }: ObservationEntry,
+  { nullified = "refused" }: { nullified?: "refused" | "read" } = {},
 ): void {
   const named = group.history.filter(
     (event) => event.supporting_observation_id === row.id,
@@ -45,13 +48,17 @@ export function assertObservation(
   for (const entry of observation.entries) {
     const record = context.custodyByKey.get(custodyKey(row.did, entry.cid));
     const [event] = named.filter((item) => item.cid === entry.cid);
+    const kind = entry.nullified ? "nullified" : "observed";
+    const provenance = entry.nullified
+      ? "directory-asserted-nullification"
+      : "directory-observed-publication";
     if (
-      entry.nullified ||
+      (entry.nullified && nullified === "refused") ||
       !record ||
       canonicalJson(entry.operation) !== record.operation ||
       !event ||
-      event.kind !== "observed" ||
-      event.provenance !== "directory-observed-publication" ||
+      event.kind !== kind ||
+      event.provenance !== provenance ||
       event.did !== row.did ||
       event.operation_id !== group.id
     )

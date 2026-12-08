@@ -1,5 +1,4 @@
 import type { StoredRow } from "../executor.js";
-import { canonicalJson } from "../../plc/canonical.js";
 import {
   assertLeadsToGenesis,
   assertObservation,
@@ -12,7 +11,6 @@ import {
   revisionKey,
   unmapped,
   type HostReference,
-  type ObservationEntry,
   type OperationGroup,
   type ProofContext,
   type UnreservedDecoder,
@@ -68,8 +66,7 @@ function assertSignedRelease(
 const plcSign: UnreservedDecoder = {
   references: ({ operation }): HostReference[] => {
     if (
-      !operation ||
-      operation.kind !== "plc-sign" ||
+      operation?.kind !== "plc-sign" ||
       operation.state !== "complete" ||
       operation.pending
     )
@@ -94,49 +91,6 @@ const plcSign: UnreservedDecoder = {
 };
 
 /**
- * The custody observed for a settlement. As the shared observation check,
- * except that a nullified entry is read with its nullification: a departure
- * is settled on the entries the directory did not nullify, and the observed
- * lineage may hold a superseded branch.
- */
-function assertObservedLineage(
-  group: OperationGroup,
-  context: ProofContext,
-  { row, observation }: ObservationEntry,
-): void {
-  const named = group.history.filter(
-    (event) => event.supporting_observation_id === row.id,
-  );
-  if (
-    observation.id !== row.id ||
-    observation.did !== row.did ||
-    observation.directory !== row.directory ||
-    observation.operationId !== group.id ||
-    !observation.entries.length ||
-    observation.snapshot.tombstone ||
-    named.length !== observation.entries.length
-  )
-    unmapped();
-  for (const entry of observation.entries) {
-    const record = context.custodyByKey.get(custodyKey(row.did, entry.cid));
-    const [event] = named.filter((item) => item.cid === entry.cid);
-    if (
-      !record ||
-      canonicalJson(entry.operation) !== record.operation ||
-      !event ||
-      event.kind !== (entry.nullified ? "nullified" : "observed") ||
-      event.provenance !==
-        (entry.nullified
-          ? "directory-asserted-nullification"
-          : "directory-observed-publication") ||
-      event.did !== row.did ||
-      event.operation_id !== group.id
-    )
-      unmapped();
-  }
-}
-
-/**
  * A settled public departure. The receipt names the source host, which keeps
  * the account's inactive copy: a retention reference. Its observation is the
  * lineage the departure was settled on, and its move is the update a
@@ -148,8 +102,7 @@ const departureSettlement: UnreservedDecoder = {
   references: (group, context): HostReference[] => {
     const { operation } = group;
     if (
-      !operation ||
-      operation.kind !== "account-departure" ||
+      operation?.kind !== "account-departure" ||
       operation.state !== "complete" ||
       operation.pending
     )
@@ -172,7 +125,9 @@ const departureSettlement: UnreservedDecoder = {
     if (group.observations.length !== 1) unmapped();
     const [entry] = group.observations;
     if (!entry) unmapped();
-    assertObservedLineage(group, context, entry);
+    // A departure is settled on the entries the directory did not nullify, so
+    // its observation may hold a superseded branch.
+    assertObservation(group, context, entry, { nullified: "read" });
     // History is one observed or nullified event per entry of the observation.
     if (group.history.length !== entriesOf(group)) unmapped();
     const { snapshot } = entry.observation;
