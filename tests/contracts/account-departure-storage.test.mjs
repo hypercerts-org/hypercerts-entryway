@@ -7,6 +7,7 @@ import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/o
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { assertNoPdsHostReferences } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
 import { hasFailure, openTestDatabase } from "../support/database-fixture.mjs";
+import { departureReceipt } from "../support/departure-fixture-rows.mjs";
 import {
   passingRegistryObservation,
   placementClaimVerifier,
@@ -331,56 +332,28 @@ test("hosting generation is owned by SQL and advances only on a settled host cha
   assert.deepEqual(await db.read("account_departures"), []);
 });
 
-// Synthetic relational facts exercise DDL only. They are not verified custody,
-// an inactive PDS observation, a settlement, or a return.
+/** The receipt of a synthetic settled departure of the fixture account, and
+ * custody records of another account that no receipt may cite. */
 async function historicalReceipt(db) {
   const now = await db.databaseTime();
-  const did = account.did;
-  const operationIds = ["registration", "signing", "settlement"];
-  for (const id of operationIds)
-    await db.insert("authority_operations", {
-      id,
-      kind: id,
-      request_digest: "fixture",
-      state: "complete",
-      fence: 1,
-      attempt_count: 1,
-      pending: false,
-      phase: "complete",
-      created_at: now,
-      updated_at: now,
-    });
-  for (const id of ["pre-sign", "departure"])
-    await db.insert("custody_observations", {
-      id,
-      did,
-      directory: "https://plc.example/",
-      value: "{}",
-    });
   const foreignDid = `did:plc:${"b".repeat(24)}`;
-  for (const cid of ["genesis", "predecessor", "move"])
-    await db.insert("custody_operations", { did, cid, operation: "{}" });
-  for (const cid of ["genesis", "predecessor", "move", "foreign"])
-    await db.insert("custody_operations", {
-      did: foreignDid,
-      cid,
-      operation: "{}",
-    });
-  for (const id of ["foreign-pre-sign", "foreign-departure"])
-    await db.insert("custody_observations", {
-      id,
-      did: foreignDid,
-      directory: "https://plc.example/",
-      value: "{}",
-    });
-  await db.insert("custody_history", {
-    id: "signed",
-    did,
-    cid: "move",
-    kind: "signed",
-    provenance: "fixture",
-    at: new Date(now).toISOString(),
-  });
+  await Promise.all([
+    ...["genesis", "predecessor", "move", "foreign"].map((cid) =>
+      db.insert("custody_operations", {
+        did: foreignDid,
+        cid,
+        operation: "{}",
+      }),
+    ),
+    ...["foreign-pre-sign", "foreign-departure"].map((id) =>
+      db.insert("custody_observations", {
+        id,
+        did: foreignDid,
+        directory: "https://plc.example/",
+        value: "{}",
+      }),
+    ),
+  ]);
   await db.insert("custody_history", {
     id: "foreign-signed",
     did: foreignDid,
@@ -389,37 +362,7 @@ async function historicalReceipt(db) {
     provenance: "fixture",
     at: new Date(now).toISOString(),
   });
-  return {
-    did,
-    hosting_generation: 1,
-    source_host_id: source.id,
-    source_saved_revision: 1,
-    source_effective_revision: 1,
-    source_service_did: source.did,
-    source_plc_endpoint: source.url,
-    inactive_request_origin: new URL(source.url).origin,
-    verifier_policy_generation: 1,
-    verifier_policy_fingerprint: "fixture",
-    inactive_deactivated_at: new Date(now).toISOString(),
-    placement_anchor_cid: "genesis",
-    predecessor_cid: "predecessor",
-    move_cid: "move",
-    registration_operation_id: "registration",
-    signing_operation_id: "signing",
-    settlement_operation_id: "settlement",
-    signing_event_id: "signed",
-    pre_sign_observation_id: "pre-sign",
-    observation_id: "departure",
-    head_before_cid: "move",
-    head_after_cid: "move",
-    before_read_at_ms: now,
-    inactive_read_at_ms: now,
-    after_read_at_ms: now,
-    cutoff_at_ms: now,
-    settlement_attempt_id: "fixture-attempt",
-    settlement_fence: 1,
-    proof_version: 1,
-  };
+  return departureReceipt(db, { did: account.did, source, now });
 }
 
 async function insertDestinationAccount(db) {
