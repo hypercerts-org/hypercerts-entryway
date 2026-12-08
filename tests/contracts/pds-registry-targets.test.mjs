@@ -6,6 +6,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadPdsRegistryTargets } from "../../dist/src/pds/registry-targets.mjs";
+import { registryPdsFetch } from "../../dist/src/pds/registry-transport.mjs";
 
 test("target policy accepts only canonical HTTPS origins and explicit IP addresses", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "entryway-targets-"));
@@ -275,5 +276,35 @@ test("the stock check reports the first failure and stops before the admin read"
       requested.some((entry) => entry.endsWith("getAccountInfos")),
       adminAttempted,
     );
+  }
+});
+
+test("registryPdsFetch preserves multi-value headers on HEAD regardless of method case", async (t) => {
+  const verifier = {
+    targets: new Map([["https://pds.example", ["192.0.2.1"]]]),
+    ca: Buffer.from("ca"),
+  };
+  t.mock.method(https, "request", (_url, _opts, onResponse) => {
+    const req = new EventEmitter();
+    req.write = () => {};
+    req.destroy = () => {};
+    req.end = () => {
+      const res = new EventEmitter();
+      res.statusCode = 200;
+      res.headers = { "set-cookie": ["a=1", "b=2"] };
+      res.resume = () => {};
+      res.destroy = () => {};
+      onResponse(res);
+    };
+    return req;
+  });
+  for (const method of ["HEAD", "head"]) {
+    const res = await registryPdsFetch(
+      "https://pds.example/xrpc/foo",
+      { method },
+      verifier,
+      1024,
+    );
+    assert.deepEqual(res.headers.getSetCookie(), ["a=1", "b=2"]);
   }
 });
