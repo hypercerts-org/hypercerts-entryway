@@ -17,6 +17,10 @@ import {
   query,
 } from "../support/database-fixture.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
+import {
+  serialize,
+  deserialize,
+} from "../../dist/src/database/serialization.js";
 import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
 import { createConnectedAppsActions } from "../../dist/src/features/connected-apps/actions.mjs";
 import { loadDatabaseConfiguration } from "../../dist/src/config.mjs";
@@ -894,3 +898,13 @@ for (const kind of ["connected-apps", "account-authority"]) {
     assert.ok(await first.findTokenByRefreshToken("fresh-bulk-refresh"));
   });
 }
+
+test("serialization preserves plain objects with $date, $map, or $object keys", () => {
+  for (const input of [
+    { $date: "2025-01-01T00:00:00.000Z" },
+    { $map: [] },
+    { $object: { a: 1 } },
+  ]) {
+    assert.deepEqual(deserialize(serialize(input)), input);
+  }
+});
