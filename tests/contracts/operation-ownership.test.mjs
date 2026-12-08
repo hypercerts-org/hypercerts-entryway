@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { openTestDatabase } from "../support/database-fixture.mjs";
-import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
+import {
+  classifyCutoverReceipt,
+  createOperationOwnershipStore,
+} from "../../dist/src/database/drizzle/operation-ownership.js";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 
 const input = (workerId = "worker-one") => ({
@@ -513,4 +516,53 @@ test("coordinator renews an admitted operation while external work is paused and
   );
   assert.ok(renews >= 1);
   assert.equal((await db.read("operation_admissions")).length, 0);
+});
+
+test("classifyCutoverReceipt handles JSON key order and whitespace in acknowledged results", () => {
+  const digest = "a".repeat(64);
+  const base = {
+    id: "ext-1",
+    operation_id: "op-1",
+    execution_attempt_id: "exec-1",
+    target: "https://pds.example.test",
+    step: "incoming-cutover",
+    method: "com.atproto.identity.submitPlcOperation",
+    intent_digest: digest,
+    state: "acknowledged",
+    recovery: JSON.stringify([
+      {
+        id: "r1",
+        version: 1,
+        authorizedAt: 1,
+        operationId: "op-1",
+        externalAttemptId: "ext-1",
+        executionAttemptId: "exec-1",
+        target: "https://pds.example.test",
+        dispatcherIsolationReference: "iso:1",
+        upstreamDrainReference: "drain:1",
+        action: "retry-if-safe",
+      },
+    ]),
+  };
+  assert.equal(
+    classifyCutoverReceipt({
+      ...base,
+      result: JSON.stringify({ intentDigest: digest, recovery: "superseded" }),
+    }),
+    "superseded",
+  );
+  assert.equal(
+    classifyCutoverReceipt({
+      ...base,
+      result: `{ "recovery": "superseded", "intentDigest": "${digest}" }`,
+    }),
+    "superseded",
+  );
+  assert.equal(
+    classifyCutoverReceipt({
+      ...base,
+      result: '{ "recovery": "replay-safe" }',
+    }),
+    "retry-retired",
+  );
 });
