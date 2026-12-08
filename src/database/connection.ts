@@ -786,7 +786,7 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
             );
         }
         if (!jti) return true;
-        const key = `${did}:${jti}`;
+        const key = JSON.stringify([did, jti]);
         if (await get("service-replay", key)) return false;
         await executor.insert("key_value_state", {
           namespace: "service-replay",
