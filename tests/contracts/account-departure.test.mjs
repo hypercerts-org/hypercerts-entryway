@@ -51,6 +51,8 @@ async function fixture(
     crossRoleAtMove,
     dropRecoveryBeforeMove = false,
     restoreRecoveryAtMove,
+    kemAtMove,
+    managedKem = true,
   } = {},
 ) {
   const configuration = await testDatabaseConfiguration();
@@ -66,9 +68,10 @@ async function fixture(
     placementClaimVerifier(placement, ownership),
   );
   const ledger = createCustodyInventoryStorage(db);
-  const [hot, recovery, oldRepo, newRotation, newRepo] = await Promise.all(
-    Array.from({ length: 5 }, () => Secp256k1Keypair.create()),
-  );
+  const [hot, recovery, oldRepo, newRotation, newRepo, kem, otherKem] =
+    await Promise.all(
+      Array.from({ length: 7 }, () => Secp256k1Keypair.create()),
+    );
   const handle = "account.example.test";
   const { did, op: genesis } = await plc.createOp({
     signingKey: oldRepo.did(),
@@ -111,6 +114,14 @@ async function fixture(
       prev: managedHistory.at(-1).cid,
       ...(dropRecoveryBeforeMove ? { rotationKeys: [hot.did()] } : {}),
       alsoKnownAs: ["at://updated.example.test"],
+      ...(managedKem
+        ? {
+            verificationMethods: {
+              ...facts(genesis).verificationMethods,
+              atproto_kem: kem.did(),
+            },
+          }
+        : {}),
     },
     hot,
   );
@@ -136,6 +147,8 @@ async function fixture(
               : crossRoleAtMove === "repository"
                 ? hot.did()
                 : newRepo.did(),
+          ...(kemAtMove === "retained" ? { atproto_kem: kem.did() } : {}),
+          ...(kemAtMove === "replaced" ? { atproto_kem: otherKem.did() } : {}),
         },
         services: {
           atproto_pds: {
@@ -384,6 +397,7 @@ async function fixture(
     anchor,
     prior,
     move,
+    formerKem: kem.did(),
     preSignObservation,
     signingEventId,
     signingOperationId,
@@ -413,6 +427,18 @@ async function fixture(
         plc.updateAtprotoKeyOp(move.operation, newRotation, hot.did()),
       harmless: () =>
         plc.updateHandleOp(move.operation, newRotation, "outside.example.test"),
+      formerKem: () =>
+        plc.signOperation(
+          {
+            ...facts(move.operation),
+            prev: move.cid,
+            verificationMethods: {
+              ...facts(move.operation).verificationMethods,
+              atproto_kem: kem.did(),
+            },
+          },
+          newRotation,
+        ),
       tombstone: () => plc.tombstoneOp(move.cid, newRotation),
       replacementBranch: () =>
         plc.updateHandleOp(predecessor, recovery, "recovered.example.test"),
@@ -949,6 +975,41 @@ for (const crossRoleAtMove of ["rotation", "repository"]) {
     });
     assert.deepEqual(await settlement.observeAndSettle(f.did), unqualified);
     assert.deepEqual(await f.snapshot(), before);
+  });
+}
+
+for (const [kemAtMove, managedKem] of [
+  ["retained", true],
+  ["replaced", true],
+  ["removed", true],
+  ["retained", false],
+]) {
+  test(`a successor cannot name the former host's KEM key: ${kemAtMove}${managedKem ? "" : " without a former key"}`, async (t) => {
+    const f = await fixture(t, "active", { kemAtMove, managedKem });
+    const before = await f.snapshot();
+    const settlement = f.build(async (expected, admit) => {
+      const evidence = await f.completeEvidence(expected);
+      const kemKey = (entry) => entry.operation.verificationMethods.atproto_kem;
+      const [former, named] = evidence.custody.observation.entries
+        .slice(-2)
+        .map(kemKey);
+      assert.equal(former, managedKem ? f.formerKem : undefined);
+      if (kemAtMove === "retained" && managedKem) {
+        assert.equal(named, f.formerKem);
+        await assert.rejects(admit(evidence), invalidAdmission);
+        return;
+      }
+      assert.notEqual(named, former);
+      await admit(evidence);
+    });
+    const result = await settlement.observeAndSettle(f.did);
+    if (kemAtMove === "retained" && managedKem) {
+      assert.deepEqual(result, unqualified);
+      assert.deepEqual(await f.snapshot(), before);
+      return;
+    }
+    assert.equal(result.kind, "applied");
+    assert.equal(result.record.move_cid, f.move.cid);
   });
 }
 

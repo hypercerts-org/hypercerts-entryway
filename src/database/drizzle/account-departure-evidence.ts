@@ -373,10 +373,19 @@ export async function checkDepartureEvidence(
     repoKey,
     ...lineage.slice(0, moveIndex).flatMap((op) => op.rotationKeys),
   ]);
+  // The former host's KEM key never outlives the move: every successor names
+  // the destination's own key or none.
+  const formerKemKeys = new Set(
+    lineage
+      .slice(0, moveIndex)
+      .map((op) => op.verificationMethods.atproto_kem)
+      .filter((key) => key !== undefined),
+  );
   requireQualification(
     lineage.slice(moveIndex).every((op) => {
       const service = op.services.atproto_pds;
       const activeRepo = op.verificationMethods.atproto;
+      const kem = op.verificationMethods.atproto_kem;
       if (
         service?.type !== "AtprotoPersonalDataServer" ||
         !URL.canParse(service.endpoint)
@@ -393,7 +402,8 @@ export async function checkDepartureEvidence(
         activeRepo &&
         !retired.has(activeRepo) &&
         new Set(op.rotationKeys).size === op.rotationKeys.length &&
-        op.rotationKeys.every((key) => !retired.has(key))
+        op.rotationKeys.every((key) => !retired.has(key)) &&
+        (kem === undefined || !formerKemKeys.has(kem))
       );
     }),
   );
