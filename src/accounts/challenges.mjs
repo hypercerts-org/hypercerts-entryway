@@ -87,12 +87,12 @@ export async function createProtocolChallenges({
           return false;
       }
       const storedHash = Buffer.from(String(row.hash ?? ""), "hex");
-      const candidateHash = Buffer.from(
-        challengeDigest(purpose, subject, code),
-        "hex",
-      );
+      const candidateHash =
+        typeof code === "string"
+          ? Buffer.from(challengeDigest(purpose, subject, code), "hex")
+          : undefined;
       const valid =
-        typeof code === "string" &&
+        candidateHash !== undefined &&
         storedHash.length > 0 &&
         storedHash.length === candidateHash.length &&
         timingSafeEqual(storedHash, candidateHash);

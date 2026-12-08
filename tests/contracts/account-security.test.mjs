@@ -3084,6 +3084,36 @@ test("consumeCode fails closed on mismatched stored hash length", async (t) => {
   );
 });
 
+test("consumeCode rejects a non-string code and counts the attempt", async (t) => {
+  const f = await fixture(t);
+  const challenges = await createProtocolChallenges({
+    db: f.db,
+    config: { betterAuthSecret: "0".repeat(64) },
+    accounts: {
+      storage: f.accounts.storage,
+      get: (d) => f.accounts.storage.getByDid(d),
+    },
+    plcMail: null,
+  });
+  await f.db.set("entryway:challenges", "plc-operation:sub1", {
+    hash: "ab".repeat(32),
+    attempts: 0,
+    expiresAt: Date.now() + 60_000,
+    did: f.alice.did,
+    version: 0,
+  });
+  // A JSON token such as {"toString":1} has no string form.
+  const code = JSON.parse('{"toString":1}');
+  assert.equal(
+    await challenges.consumeCode("plc-operation", "sub1", code),
+    false,
+  );
+  assert.equal(
+    (await f.db.get("entryway:challenges", "plc-operation:sub1")).attempts,
+    1,
+  );
+});
+
 test("consumeChallenge fails closed on mismatched stored hash length", async (t) => {
   const f = await fixture(t);
   await f.db.set("security:challenges", "sec-chal-1", {
