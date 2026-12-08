@@ -18,7 +18,7 @@ operations in [shared operations](shared-operations.md).
 - [Resend](https://resend.com) with a verified sending domain and an API key.
 - Railway **Pro**, because SMTP egress is only available there. Below Pro, no
   mail transport is available in this release.
-- A Node 24 checkout of this repository to run the registry CLI.
+- A Node 24 or newer checkout of this repository to run the registry CLI.
 
 ## Generate secrets
 
@@ -57,7 +57,7 @@ file are ignored.
 | `SERVICE_DID` | yes | no | `did:web:entryway.example.org` | Never change it. |
 | `OAUTH_CLIENT_URL` | yes | no | `https://app.example.org` | A different host from the issuer. |
 | `SERVICE_HANDLE_DOMAINS` | yes | no | `.users.example.org` | Comma-separated. |
-| `PLC_DIRECTORY_URL` | yes | no | `https://plc.directory` | |
+| `PLC_DIRECTORY_URL` | yes | no | `https://plc.directory` | Production PLC creates permanent DIDs; use a test directory for disposable environments. |
 | `JWT_SIGNING_KEY_JWK` | yes | yes | from the generator | One-line secp256k1 JWK. |
 | `JWT_PUBLIC_KEY_HEX` | yes | no | from the generator | |
 | `PLC_ROTATION_KEY_HEX` | yes | yes | from the generator | |
@@ -71,10 +71,13 @@ file are ignored.
 If a required service setting is missing or empty after merging variables and
 the file, or if `JWT_SIGNING_KEY_JWK` is not a JSON object or
 `INVITE_CODE_REQUIRED` is not `true` or `false`, startup stops with
-`InvalidServiceConfiguration`. Incomplete SMTP settings stop it with
+`InvalidServiceConfiguration`. Incomplete or invalid SMTP settings stop it with
 `InvalidSmtpConfiguration`, and an empty or invalid merged `adminPassword` stops
-it with `InvalidAdministratorConfiguration`. The `InvalidServiceConfiguration`
-messages name the variable and never its value; the other two carry fixed text.
+it with `InvalidAdministratorConfiguration`. Leaving all `MAIL_SMTP_*` variables
+unset does **not** fail startup: Entryway falls back to the sandbox default
+`mail-capture:2525`, boots into `ready`, and fails only when mail is sent. The
+`InvalidServiceConfiguration` messages name the variable and never its value;
+the other two carry fixed text.
 
 ### Database, mail and tuning
 
@@ -85,12 +88,12 @@ messages name the variable and never its value; the other two carry fixed text.
 | `DATABASE_URL` | with PostgreSQL | yes | `postgresql://entryway:…@db:5432/entryway` | Refused with SQLite. |
 | `STATE_DIRECTORY` | no | no | `/data` | Default `/data`. Only SQLite writes there. |
 | `PORT` | no | no | `3000` | Default `3000`. |
-| `MAIL_SMTP_MODE` | yes | no | `tls` | `tls` for Resend. |
+| `MAIL_SMTP_MODE` | yes | no | `tls` | `tls` for Resend. Omitting all `MAIL_SMTP_*` vars falls back to `mail-capture:2525`. |
 | `MAIL_SMTP_HOST` | yes | no | `smtp.resend.com` | |
-| `MAIL_SMTP_PORT` | yes | no | `465` | Implicit TLS. |
+| `MAIL_SMTP_PORT` | yes | no | `465` | Implicit TLS only (`secure: true` for `tls`); port 587 STARTTLS fails handshake. |
 | `MAIL_SMTP_USER` | yes | no | `resend` | |
 | `MAIL_SMTP_PASSWORD` | yes | yes | the Resend API key | |
-| `MAIL_FROM` | yes | no | `Entryway <login@example.org>` | A mailbox on the verified domain. |
+| `MAIL_FROM` | yes | no | `Entryway <login@example.org>` | Bare address or `Display Name <addr>` on the Resend-verified domain. |
 | `OAUTH_TRUSTED_CLIENTS` | no | no | `https://app.example.org/client-metadata.json` | Comma-separated client metadata URLs. |
 | `BROWSER_CLIENT_METADATA_URL` | no | no | `https://app.example.org/client-metadata.json` | |
 | `PDS_HEALTH_INTERVAL_MS` | no | no | `10000` | 1000–600000; `2 × interval + timeout < 45000`. |
@@ -199,7 +202,11 @@ the deployed issuer.
 
 ## Deploy on Railway
 
-Every `railway` command in this guide runs from the root of this checkout.
+Every `railway` command in this guide runs from the root of this checkout after
+linking it (`railway init` or `railway link`). `railway add` has no `--project`
+or `--environment` flags; if you run unlinked, export `RAILWAY_PROJECT_ID` and
+the environment's UUID as `RAILWAY_ENVIRONMENT_ID` (the environment name returns
+`Unauthorized`).
 
 Create a **new** project, so that private DNS resolves to IPv4 as well as IPv6,
 and select it before any service command. Deploys come automatically from the
@@ -242,8 +249,14 @@ railway link --project <project> --environment <environment>
    railway environment edit --service-config entryway source.branch main
    ```
 
-   Connecting the repository starts a first deploy at once. It fails until the
-   variables exist; that is expected.
+   **CLI caveat (`railway 5.78.0`):** `railway environment edit --service-config`
+   prints `Environment <env> updated` and exits `0` without applying any change
+   or starting a deploy. Confirm the settings in the Railway dashboard (or apply
+   them via Railway's GraphQL API with `environmentStageChanges` using
+   `{services: {<serviceId>: …}}` and `merge: true`, followed by
+   `environmentPatchCommitStaged`). Connecting the repository starts a first
+   deploy at once; it fails until the variables exist, which is expected.
+   Railway probes `/_readyz` over the private network without a public domain.
 
 3. Set the `entryway` variables: every required variable in the tables above,
    `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `PORT=3000`, and
@@ -285,22 +298,33 @@ railway link --project <project> --environment <environment>
    railway environment edit --service-config ingress deploy.healthcheckPath /_readyz
    railway variable set PORT=8080 --service ingress --skip-deploys
    railway variable set ENTRYWAY_UPSTREAM='${{entryway.RAILWAY_PRIVATE_DOMAIN}}:3000' --service ingress --skip-deploys
+   railway variable set TRUSTED_PROXIES=100.64.0.0/10 --service ingress --skip-deploys
+   railway variable set CLIENT_IP_HEADERS=X-Real-IP --service ingress --skip-deploys
    railway environment edit --service-config ingress source.repo hypercerts-org/hypercerts-entryway
    railway environment edit --service-config ingress source.branch main
    ```
 
-   Connecting the repository starts the first `ingress` deploy, after its build
-   settings and variables are in place.
+   The same `railway environment edit --service-config` caveat from step 2
+   applies: verify or set `build.dockerfilePath`, `deploy.healthcheckPath`, and
+   source repo/branch in the dashboard or via GraphQL. Connecting the repository
+   starts the first `ingress` deploy, after its build settings and variables are
+   in place.
 
    | Variable | Required | Example | Note |
    | --- | --- | --- | --- |
    | `PORT` | yes | `8080` | |
    | `ENTRYWAY_UPSTREAM` | yes | `${{entryway.RAILWAY_PRIVATE_DOMAIN}}:3000` | `host:port` of `entryway`. |
-   | `TRUSTED_PROXIES` | no | `203.0.113.10/32` | Replaces the private-range default: include the private ranges too if a private hop also sits in front. Space-separated. |
+   | `TRUSTED_PROXIES` | no | `100.64.0.0/10` | Replaces Caddy's `private_ranges` default (which excludes `100.64.0.0/10`). List every trusted hop, space-separated. |
+   | `CLIENT_IP_HEADERS` | no | `X-Real-IP` | Default `X-Forwarded-For`. Header Caddy reads from a trusted proxy for `{client_ip}`. Space-separated. |
 
-   The ingress believes the `X-Forwarded-For` of every peer in its trusted ranges.
-   Keep the other services in the project ones you control, and give only
-   `ingress` a public domain.
+   On Railway, traffic reaches `ingress` through two rotating hops: an inner
+   CGNAT proxy (`100.64.0.0/10`, not in Caddy's `private_ranges`) behind
+   undocumented edge PoP addresses. Railway documents `X-Real-IP` for the
+   client's remote IP, so setting `TRUSTED_PROXIES=100.64.0.0/10` and
+   `CLIENT_IP_HEADERS=X-Real-IP` recovers the client address across PoPs without
+   guessing public edge CIDRs. Verify with the forged-header probes in step 8 of
+   [Verify a new deployment](#verify-a-new-deployment). Keep the other services
+   in the project ones you control, and give only `ingress` a public domain.
 
    Add the issuer domain and the wildcard handle domain, and add the DNS records
    the command returns exactly: a CNAME, an `_acme-challenge` CNAME and a TXT
@@ -328,7 +352,7 @@ railway link --project <project> --environment <environment>
 
 ## First run to a serving registry
 
-Run the CLI from a Node 24 checkout. It reads the administrator password from a
+Run the CLI from a Node 24 or newer checkout. It reads the administrator password from a
 protected file and never from arguments:
 
 ```sh
@@ -338,11 +362,30 @@ registry() { node scripts/pds-registry.mjs "$@" --url https://entryway.example.o
 ```
 
 1. `registry phase` shows `"phase":"bootstrap"`.
-2. `registry trust` prints the public Entryway trust settings. The PDS operator
-   applies them and restarts the PDS.
+2. `registry trust` prints the public Entryway trust settings as JSON. The PDS
+   operator applies them to the PDS and restarts it:
+
+   | `registry trust` field | Bluesky reference PDS variable |
+   | --- | --- |
+   | `issuer` | `PDS_ENTRYWAY_URL` |
+   | `serviceDid` | `PDS_ENTRYWAY_DID` |
+   | `jwtPublicKeyHex` | `PDS_ENTRYWAY_JWT_VERIFY_KEY_K256_PUBLIC_KEY_HEX` |
+   | `plcRotationKeyDid` | `PDS_ENTRYWAY_PLC_ROTATION_KEY` |
+
 3. Set `PDS_REGISTRY_TARGETS` on `entryway` to the approved addresses of the
-   host's public and internal origins, from `dig +short A <pds-host>`, and set
+   host's public and internal origins, from `dig +short A <pds-host>` (or
+   `getent ahostsv4 <pds-host>` if `dig` is not installed), and set
    `PDS_REGISTRY_CA_FILE=/etc/ssl/certs/ca-certificates.crt`. Redeploy.
+
+   - **Railway-hosted PDS:** Entryway requires HTTPS on both `publicUrl` and
+     `internalUrl`, whereas Railway's `*.railway.internal` serves plain HTTP
+     only. Set `internalUrl` equal to `publicUrl` so Entryway reaches the PDS
+     over its public HTTPS origin.
+   - **Dynamic edge IPs:** Pinning a Railway edge IP in `PDS_REGISTRY_TARGETS`
+     is fragile because Railway does not guarantee static ingress IPs. If the IP
+     changes, PDS calls and health checks fail until you update
+     `PDS_REGISTRY_TARGETS`, redeploy, and run the policy-transition sequence
+     below (`policy-status`, `policy`, `check`, `reauthorize`).
 4. Stage the host, then have the PDS operator apply it. Each request file is
    described in [Staging a PDS configuration](database.md#staging-a-pds-configuration)
    and [Associating an empty stock PDS](database.md#associating-an-empty-stock-pds):
@@ -352,12 +395,21 @@ registry() { node scripts/pds-registry.mjs "$@" --url https://entryway.example.o
    registry show --host pds-new
    ```
 
+   - Set `"stagedIncomingMigration": false` for initial empty-stock association,
+     even when running the staged `#5831` PDS image. Enable staged incoming
+     migration afterwards via `stage-successor` and `promote` with
+     `"modeDeclared": true` (see
+     [Changing an associated host](database.md#changing-an-associated-host)).
+   - Generate `inboundToken` as 32 random bytes in unpadded base64url, distinct
+     from `ADMIN_PASSWORD`, `outboundPassword`, and every other host's inbound
+     token. On the PDS it maps to `PDS_ENTRYWAY_ADMIN_TOKEN` (unused on stock
+     PDS, still required in `stage.json`).
+
    Send the PDS operator the staged manifest from `show` and the inbound token
    from `stage.json` through a protected channel. Wait for their confirmation
    that the host is empty, that the exact manifest and inbound credential version
    are applied, and that the PDS was restarted. Then check, attest and associate
    the host:
-
    ```sh
    registry check --host pds-new --revision 1
    registry show --host pds-new
@@ -365,11 +417,11 @@ registry() { node scripts/pds-registry.mjs "$@" --url https://entryway.example.o
    registry associate --host pds-new --request-file associate.json
    ```
 
-   `attest.json` holds `revision`, the `receiptId` from `show`, a unique
-   `idempotencyKey`, and the four confirmations `emptyStock`,
-   `manifestApplied`, `callbackCredentialApplied` and `restartedBeforeCheck`, each
-   `true`. `associate.json` holds `revision`, the `attestationId`, and a unique
-   `idempotencyKey`.
+   `attest.json` holds `revision`, the `receiptId` (`.outbound.last.receiptId`
+   from `check` or `show`), a unique `idempotencyKey`, and the four
+   confirmations `emptyStock`, `manifestApplied`, `callbackCredentialApplied`
+   and `restartedBeforeCheck`, each `true`. `associate.json` holds `revision`,
+   the `attestationId`, and a unique `idempotencyKey`.
 5. Activate, then redeploy so the node leaves the bootstrap phase.
    `activate.json` holds `{"expectedGeneration":1,"commandKey":"<unique-key>"}`.
 
@@ -388,12 +440,63 @@ registry() { node scripts/pds-registry.mjs "$@" --url https://entryway.example.o
    registry lifecycle --host pds-new --request-file lifecycle.json
    ```
 
-7. Sign up in a browser at `https://entryway.example.org`.
+7. Sign up in a browser at `https://entryway.example.org`. When
+   `PLC_DIRECTORY_URL` is `https://plc.directory`, this creates a permanent
+   production DID whose rotation keys are both Entryway's keys (the recovery key
+   kept offline and Entryway's active rotation key).
 
 After a PDS address or CA change: update the variable, redeploy, then run
 `policy-status`, `policy`, `check` and `reauthorize` as described in
 [Staging a PDS configuration](database.md#staging-a-pds-configuration) and
 [Changing an associated host](database.md#changing-an-associated-host).
+
+## Add another PDS host
+
+Once the registry is serving (`registry phase` returns `registry-serving`), add
+each additional empty PDS without re-running `activate`:
+
+1. **Configure the PDS and ingress.**
+   - Apply the four public trust variables from `registry trust` (see step 2
+     above), set `PDS_HOSTNAME` and `PDS_SERVICE_DID` (`did:web:<pds-host>`),
+     use a distinct `PDS_ADMIN_PASSWORD` (not equal to Entryway's
+     `ADMIN_PASSWORD` or the host's `inboundToken`), and set a freshly generated
+     32-byte unpadded base64url `PDS_ENTRYWAY_ADMIN_TOKEN` not shared with any
+     other host (reusing another host's inbound token fails with
+     `PdsInboundCredentialConflict`). If you cloned an existing PDS service,
+     also generate fresh `PDS_JWT_SECRET` and
+     `PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX` values so hosts do not share
+     signing material.
+   - If multiple Railway PDS services share one Caddy ingress (for example
+     `pds-ingress`), route by `Host` header to each PDS's private domain
+     (`<service>.railway.internal:3000`) while keeping existing host routes
+     unchanged. Verify `https://<pds-host>/.well-known/oauth-protected-resource`
+     and `https://<pds-host>/xrpc/com.atproto.server.describeServer` both return
+     200 with the new host's DID and Entryway issuer before continuing.
+2. **Merge the new host into `PDS_REGISTRY_TARGETS` and redeploy `entryway`.**
+   Resolve the new host's own IP (`dig +short A <pds-host>` or
+   `getent ahostsv4 <pds-host>` — Railway can assign a different edge IP per
+   custom domain even on a shared ingress), add `"https://<pds-host>":["<ip>"]`
+   alongside every existing host entry in `PDS_REGISTRY_TARGETS` (do not
+   overwrite existing hosts), and wait for the redeploy (`railway variable set`
+   without `--skip-deploys` already triggers one). Verifier policy fingerprints
+   are computed per host from that host's `publicUrl` and `internalUrl` entries
+   plus the CA bundle, so adding a new origin leaves existing associated hosts
+   serving and healthy without reauthorization.
+3. **Stage, check, attest and associate.** Run `stage` (`expectedRevision: 0`,
+   `"stagedIncomingMigration": false`, unique `hostId`, `serviceDid`,
+   `publicUrl`/`internalUrl`, and `order`), `show`, `check` (which returns
+   `.outbound.last.receiptId`), `attest`, and `associate` exactly as in step 4
+   above. Association succeeds after genesis-only signups, but is currently
+   blocked once the authority has served a handle change, migration or
+   standalone `reserveSigningKey` (see
+   [database configuration](database.md#health-incident-notifications)).
+4. **Wait for health and enable.** Wait until `registry show --host <host-id>`
+   reports `"state":"healthy"` and `"fresh":true` (two consecutive passing
+   samples, typically two `PDS_HEALTH_INTERVAL_MS` intervals; the first pass
+   leaves `state` as `unknown`), then run `lifecycle` with
+   `{"command":"enable","revision":1,"expectedLifecycleVersion":0,"commandKey":"<unique-key>"}`.
+5. **Verify.** Confirm `registry list` and `registry show` show both the new and
+   existing hosts as `enabled` and `healthy`, and `/_ready` returns `ready`.
 
 ## When a deploy fails with `SchemaConflict`
 
@@ -439,16 +542,23 @@ A release that changes the schema cannot start on the existing database.
   `registry drain-status --host <host-id>`.
 - Logs are JSON lines. `entryway.started` and `entryway.stopped` go to stdout;
   `worker.failed`, `request.failed`, `pds-health.sample.failed` and
-  `login-hint.lookup-failed` go to stderr. Filter by event and follow a request by
-  its `x-request-id`, which equals `operationId`:
+  `login-hint.lookup-failed` go to stderr. `railway logs --json` flattens the
+  app's JSON line to top-level fields (`.event`, `.code`, `.outcome`,
+  `.operationId`), not nested under `.message`. Filter by event and follow a
+  request by its `x-request-id`, which equals `operationId`:
 
   ```sh
   railway logs --service entryway --lines 200 --json
   railway logs --service entryway --lines 200 --filter "request.failed" --json
   ```
 
-  A failed request logs `{status, code, operationId}`; a redeploy logs
-  `entryway.stopped` with `"outcome":"complete"`.
+  A failed request logs `{status, code, operationId}`. `railway logs` defaults
+  to the current deployment, so to confirm `entryway.stopped` with
+  `"outcome":"complete"` after a redeploy, pass the replaced deployment ID:
+
+  ```sh
+  railway logs <old-deployment-id> --service entryway --lines 50 --json
+  ```
 - Health incidents mail the contacts in `PDS_HEALTH_CONTACTS`; unresolved
   notices are visible in `show`.
 
@@ -457,16 +567,19 @@ A release that changes the schema cannot start on the existing database.
 Run through these checks once after the first deploy.
 
 1. Both builds succeed and each deployment reaches SUCCESS only after
-   `/_readyz` returns 200. `entryway` has no public domain: if its healthcheck
-   cannot run for that reason, give `entryway` a Railway domain as the fallback.
+   `/_readyz` returns 200. `entryway` has no public domain: Railway probes
+   `/_readyz` over the private network. Never add a public domain to `entryway`
+   as a workaround; it bypasses `ingress` CORS and `X-Forwarded-For` stripping.
 2. `railway logs --service entryway --lines 50 --json` shows `entryway.started`.
 3. `curl -i -u admin:wrong https://entryway.example.org/admin/pds-registry/phase`
    returns 401. The logs show a `request.failed` line with `"code":"AuthRequired"`
    whose `operationId` equals the response's `x-request-id`.
-4. A redeploy logs `entryway.stopped` with `"outcome":"complete"`.
+4. After a redeploy, `railway logs <old-deployment-id> --service entryway --lines 50 --json`
+   on the replaced deployment shows `entryway.stopped` with `"outcome":"complete"`.
 5. `registry phase` shows `bootstrap`, and `registry-serving` after activation.
 6. `https://alice.users.example.org/.well-known/atproto-did` returns the DID with
-   `Access-Control-Allow-Origin: *`.
+   `Access-Control-Allow-Origin: *`. (Remember step 7 creates a permanent DID on
+   `plc.directory` unless `PLC_DIRECTORY_URL` points to a test directory.)
 7. A Resend OTP mail arrives.
 8. **Client address through the ingress.** Probe a temporary second ingress, so
    `ingress` keeps serving Entryway. It points at a temporary `traefik/whoami`
@@ -478,50 +591,64 @@ Run through these checks once after the first deploy.
    railway environment edit --service-config ingress-probe build.dockerfilePath ingress/Dockerfile
    railway variable set PORT=8080 --service ingress-probe --skip-deploys
    railway variable set ENTRYWAY_UPSTREAM='${{whoami.RAILWAY_PRIVATE_DOMAIN}}:80' --service ingress-probe --skip-deploys
-   trusted=$(railway variable list --service ingress --json | node -e 'const vars = JSON.parse(require("fs").readFileSync(0, "utf8")); if (typeof vars.TRUSTED_PROXIES === "string" && vars.TRUSTED_PROXIES) process.stdout.write(vars.TRUSTED_PROXIES);')
-   if [ -n "$trusted" ]; then railway variable set "TRUSTED_PROXIES=$trusted" --service ingress-probe --skip-deploys; fi
+   ingress_vars=$(railway variable list --service ingress --json)
+   for var in TRUSTED_PROXIES CLIENT_IP_HEADERS; do
+     val=$(printf '%s' "$ingress_vars" | node -e 'const v = JSON.parse(require("fs").readFileSync(0, "utf8"))[process.argv[1]]; if (typeof v === "string" && v) process.stdout.write(v);' "$var")
+     if [ -n "$val" ]; then railway variable set "$var=$val" --service ingress-probe --skip-deploys; fi
+   done
    railway environment edit --service-config ingress-probe source.repo hypercerts-org/hypercerts-entryway
    railway environment edit --service-config ingress-probe source.branch main
    railway domain --service ingress-probe --json
    ```
 
+   (With `railway 5.78.0`, apply `build.dockerfilePath` and `source.repo`/`source.branch`
+   in the dashboard or via GraphQL because `railway environment edit --service-config`
+   is a no-op.)
+
    Below, `<probe-domain>` is the domain the last command returns.
-   - Request `https://<probe-domain>/`. The reported `X-Forwarded-For` must be
-     your public address, as one entry.
-   - Request it again with a forged header:
+   - Request `https://<probe-domain>/` several times. The reported
+     `X-Forwarded-For` must be your public address, as one entry, on every
+     request.
+   - Request it again with forged headers:
 
      ```sh
      curl -fsS -H 'X-Forwarded-For: 198.51.100.7' https://<probe-domain>/
+     curl -fsS -H 'X-Real-IP: 198.51.100.8' https://<probe-domain>/
      ```
 
-     The reported client address must not be `198.51.100.7`.
-   - If the probe reports the edge's own address as the client, the platform's
-     proxy is outside the private ranges. Until it is trusted, every client
-     shares the per-address request budgets of the edge address. Set
-     `TRUSTED_PROXIES` on `ingress-probe` to that address as a `/32` (or `/128`),
-     or to the platform's documented proxy range. A variable change redeploys
-     `ingress-probe`:
+     The reported `X-Forwarded-For` must still be your public address and must
+     never be `198.51.100.7` or `198.51.100.8`.
+   - If the probe reports an edge or CGNAT address (such as `100.64.0.x` on
+     Railway) as the client, the platform's proxy is outside Caddy's
+     `private_ranges`. Until it is trusted, every client shares that proxy's
+     per-address request budgets:
+     - **On Railway:** both proxy hops rotate across addresses (so a `/32`
+       fails) and Railway publishes no proxy CIDR list. Set
+       `TRUSTED_PROXIES=100.64.0.0/10` and `CLIENT_IP_HEADERS=X-Real-IP` on
+       `ingress-probe` and repeat all three probes above across several requests.
+     - **On other platforms:** set `TRUSTED_PROXIES` on `ingress-probe` to the
+       platform's documented proxy range (plus private ranges if a private hop
+       also sits in front) and repeat the probes.
 
      ```sh
-     railway variable set "TRUSTED_PROXIES=<range> <range>" --service ingress-probe
+     railway variable set TRUSTED_PROXIES=100.64.0.0/10 CLIENT_IP_HEADERS=X-Real-IP --service ingress-probe
      ```
 
-     Repeat both requests:
-     - Only if the first request reports your public address as one entry and
-       the forged request does not report `198.51.100.7`, set the same
-       `TRUSTED_PROXIES` value on `ingress`.
-     - If `198.51.100.7` now appears as the client, the proxy does not append
-       the client address: delete `TRUSTED_PROXIES` from `ingress-probe` and do
-       not set it on `ingress`.
-     - If both requests still report an edge address rather than your public
-       address, the candidate range missed that edge address: do not set it on
-       `ingress`; update `TRUSTED_PROXIES` on `ingress-probe` to include the
-       observed edge address and repeat both requests.
-   - Delete the temporary services:
+     - Only if repeated plain requests consistently report your public address
+       as one entry and neither forged header appears, apply the same variables
+       to `ingress`.
+     - If `198.51.100.7` or `198.51.100.8` appears as the client, the edge did
+       not overwrite or append that header: remove the candidate variable(s)
+       from `ingress-probe` and do not set them on `ingress`.
+     - If requests still report a proxy address instead of your public address,
+       the candidate range missed that proxy hop: do not copy it to `ingress`;
+       widen `TRUSTED_PROXIES` on `ingress-probe` and repeat the probes.
+   - Delete the temporary services (omit `--environment` when linked, or pass
+     `--environment <environment>` when unlinked):
 
      ```sh
-     railway service delete --service ingress-probe --environment <environment> --yes --json
-     railway service delete --service whoami --environment <environment> --yes --json
+     railway service delete --service ingress-probe --yes --json
+     railway service delete --service whoami --yes --json
      ```
 
 ## Limits

@@ -15,13 +15,15 @@ entryway="$owned-entryway"
 whoami="$owned-whoami"
 ingress="$owned-ingress"
 ingress_range="$owned-ingress-range"
+ingress_header="$owned-ingress-header"
+ingress_header_untrusted="$owned-ingress-header-untrusted"
 ingress_host="$ingress"
 # Pinned helper images; the ingress proxy is tested against each in turn.
 whoami_image="traefik/whoami:v1.10.2"
 curl_image="curlimages/curl:8.14.1"
 work=$(umask 077 && mktemp -d)
 cleanup() {
-  for container in "$entryway" "$postgres" "$whoami" "$ingress" "$ingress_range"; do
+  for container in "$entryway" "$postgres" "$whoami" "$ingress" "$ingress_range" "$ingress_header" "$ingress_header_untrusted"; do
     docker rm --force --volumes "$container" >/dev/null 2>&1 || :
   done
   docker network rm "$network" >/dev/null 2>&1 || :
@@ -213,6 +215,31 @@ done
 untrusted=$(through_ingress --header 'X-Forwarded-For: 198.51.100.7, 203.0.113.9' /xrpc/x)
 forwarded=$(grep -i '^X-Forwarded-For:' <<< "$untrusted" || :)
 [[ "$forwarded" == 'X-Forwarded-For: '* && "$forwarded" != *198.51.100.7* && "$forwarded" != *203.0.113.9* && "$forwarded" != *,* ]] || { echo "entryway-smoke: an untrusted client chose the forwarded address: ${forwarded%$'\n'}" >&2; exit 1; }
+ingress_host="$ingress"
+
+step "13c CLIENT_IP_HEADERS selects the client-IP header"
+docker run --detach --name "$ingress_header" --network "$network" \
+  --env PORT=8080 --env ENTRYWAY_UPSTREAM="$whoami:80" --env CLIENT_IP_HEADERS=X-Real-IP "$ingress_image" >/dev/null
+ingress_host="$ingress_header"
+header_deadline=$((SECONDS + 60))
+until response=$(through_ingress / 2>/dev/null) && grep -q '^HTTP/[^ ]* 200' <<< "$response"; do
+  ((SECONDS < header_deadline)) || { echo "entryway-smoke: the CLIENT_IP_HEADERS ingress did not answer in time" >&2; exit 1; }
+  sleep 1
+done
+real_ip=$(through_ingress --header 'X-Real-IP: 198.51.100.8' --header 'X-Forwarded-For: 203.0.113.9' /xrpc/x)
+forwarded=$(grep -i '^X-Forwarded-For:' <<< "$real_ip" || :)
+[[ "$forwarded" == $'X-Forwarded-For: 198.51.100.8' ]] || { echo "entryway-smoke: CLIENT_IP_HEADERS did not select X-Real-IP: ${forwarded%$'\n'}" >&2; exit 1; }
+docker run --detach --name "$ingress_header_untrusted" --network "$network" \
+  --env PORT=8080 --env ENTRYWAY_UPSTREAM="$whoami:80" --env TRUSTED_PROXIES=203.0.113.0/24 --env CLIENT_IP_HEADERS=X-Real-IP "$ingress_image" >/dev/null
+ingress_host="$ingress_header_untrusted"
+header_untrusted_deadline=$((SECONDS + 60))
+until response=$(through_ingress / 2>/dev/null) && grep -q '^HTTP/[^ ]* 200' <<< "$response"; do
+  ((SECONDS < header_untrusted_deadline)) || { echo "entryway-smoke: the untrusted CLIENT_IP_HEADERS ingress did not answer in time" >&2; exit 1; }
+  sleep 1
+done
+untrusted_real=$(through_ingress --header 'X-Real-IP: 198.51.100.8' /xrpc/x)
+forwarded=$(grep -i '^X-Forwarded-For:' <<< "$untrusted_real" || :)
+[[ "$forwarded" == 'X-Forwarded-For: '* && "$forwarded" != *198.51.100.8* && "$forwarded" != *,* ]] || { echo "entryway-smoke: an untrusted client forged X-Real-IP: ${forwarded%$'\n'}" >&2; exit 1; }
 ingress_host="$ingress"
 
 step "14 the ingress proxies Entryway's readiness"
