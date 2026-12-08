@@ -1706,3 +1706,38 @@ test("a re-admitted item carries no error code from the transfer it replaces", a
   });
   assert.equal((await drains.complete(run.id, 1)).counts.complete, 1);
 });
+
+test("recordAdmitted rejects a cancelled drain run", async (t) => {
+  const { db, drains, place } = await fixture(t);
+  await place("source", "alice");
+  const did = didFor("alice");
+  const run = await drains.start("source", start());
+  await drains.recordAdmitted(run.id, did, "t-1");
+  await startedMove(db, "t-1");
+  await drains.recordOutcome(run.id, did, "t-1", {
+    state: "admitted",
+    errorCode: "TransientErr",
+  });
+  await drains.cancel("source", run.id, 1);
+  await assert.rejects(() => drains.recordAdmitted(run.id, did, "t-1"), {
+    message: "PdsDrainConflict",
+  });
+});
+
+test("recordOutcome rejects non-null errorCode for complete and abandoned states", async (t) => {
+  const { drains, place } = await fixture(t);
+  await place("source", "alice");
+  const did = didFor("alice");
+  const run = await drains.start("source", start());
+  await drains.recordAdmitted(run.id, did, "t-1");
+  for (const state of ["complete", "abandoned"]) {
+    await assert.rejects(
+      () =>
+        drains.recordOutcome(run.id, did, "t-1", {
+          state,
+          errorCode: "ShouldBeNull",
+        }),
+      { message: "InvalidPdsDrainRequest" },
+    );
+  }
+});
