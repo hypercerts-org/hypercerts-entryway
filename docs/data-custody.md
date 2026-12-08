@@ -308,9 +308,9 @@ Operators recovering a synthetic external import must note that the first-target
 
 Spaces (permissioned data) is not yet supported behind Entryway. An Entryway-run move between hosts copies repository records and blobs only and does not carry Spaces data. This is a documented limit rather than a refusal: the move proceeds without transferring Spaces data.
 
-### Retained source after public departure (target policy)
+### Retained source after public departure
 
-The rules in this section define approved target policy for retaining source state after an account departs through public migration. This policy is not yet implemented:
+The rules in this section are the approved policy for the source state of an account that departs through public migration. The storage, the credential cutoff and the settlement that applies them exist, but nothing detects a departure or starts a settlement yet: until a producer is mounted, no account becomes `departed`.
 
 - **Verified departure criteria.** A departure is verified only when both conditions hold: a validated canonical PLC update points away from the managed host with approved replacement custody, and the source PDS is independently observed as deactivated. Either fact alone indicates a partial move and is held for operator reconciliation.
 - **Immediate credential revocation.** Once departure is verified, all old credentials—browser sessions, OTPs, app passwords, legacy access and refresh tokens, and OAuth DPoP access and refresh tokens—are revoked immediately with no grace window. Metadata and session reads return HTTP 200 with `active: false`. Side effects (write, sign, activate, app-password issuance, and OTP reclaim) are refused, and old credentials never reactivate the source.
@@ -319,6 +319,15 @@ The rules in this section define approved target policy for retaining source sta
 - **Indefinite hold on partial moves.** Partial or uncertain moves stay held indefinitely for operator reconciliation and are never automatically retried, completed, or reverted.
 - **AppView preferences excluded.** Preferences are AppView state outside this policy. Departure verification must not require, fabricate, bypass, or claim preferences transfer; a client warning about skipped preferences is expected behavior.
 - **Staged return path.** The adopted incoming and return path uses staged deferred cutover: the destination account is created deactivated, the client transfers and verifies data while the DID still points at the source with its original rotation keys, and one source-signed PLC operation moves the DID and retires only explicitly selected keys (see [Stage the transfer before moving the DID](incoming-migration.md#stage-the-transfer-before-moving-the-did)). The staged test profile runs the recorded Atmosphere in a Box PDS image plus the committed port of [upstream PDS PR #5831](https://github.com/bluesky-social/atproto/pull/5831), superseding early PLC cutover for public return.
+
+#### What is implemented
+
+- **Storage.** An account has an internal `departed` status and a hosting generation, a counter that advances when a settled host change moves the account. A settled departure writes one receipt per DID and generation in `account_departures`, with the custody evidence it was settled on. Generic account writes cannot create or change a `departed` row.
+- **Settlement.** One internal, unmounted adapter verifies a departure and applies the cutoff in the same transaction, or leaves everything as it was. It qualifies a departure only against custody Entryway can check: the account was registered on its current host, Entryway signed the move, the source PDS was observed deactivated, and every successor of the move named none of the keys the account held on the managed host, its KEM key included, and no endpoint of the managed fleet.
+- **Cutoff.** A settled departure retires, in the settlement's transaction, the DID's browser binding, backup emails, app passwords and password-session families, OAuth grants, requests, tokens and approvals, sign-in flows and proof challenges, and it withdraws remembered consent. Later issuance and proof consumption are refused for a `departed` account.
+- **Which departures settle.** Only the class above revokes old credentials. Every other departure is held, with credentials not revoked and the account unchanged: accounts previously moved between managed hosts (drained accounts included), incoming arrivals, accounts that returned and departed again, a departure that keeps a user recovery key, and one signed with the user's own key. The last two are approved classes that are not built yet (owner decision of 7 December).
+- **Hosts.** A drain never selects a departed account. Its row and its receipt count as one retained copy of the source host, which blocks retirement until the operator releases that host's retention.
+- **Limits.** Settlement does not invalidate a PDS access token that a stock PDS already verified; it is accepted until it expires. A held departure leaves the account's Entryway credentials working until an operator reconciles it. Settlement does not authorize a return.
 
 ## Decisions and open requirements
 
