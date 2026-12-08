@@ -150,7 +150,7 @@ export function createAccountStorage(
     (
       await one(
         "handle_claims",
-        eq(t.handle_claims.handle, handle.trim().toLowerCase()),
+        eq(sql`lower(${t.handle_claims.handle})`, handle.trim().toLowerCase()),
       )
     )?.did ?? null;
   const getVerifiedBinding = async (did: string) => {
@@ -297,7 +297,7 @@ export function createAccountStorage(
       );
       const existing = await one(
         "handle_claims",
-        eq(t.handle_claims.handle, handle),
+        eq(sql`lower(${t.handle_claims.handle})`, handle),
       );
       if (
         (external && external.did !== did) ||
@@ -733,7 +733,7 @@ export function createAccountStorage(
       await db.remove(
         "email_claims",
         and(
-          eq(t.email_claims.email, email),
+          eq(sql`lower(${t.email_claims.email})`, normalizeEmail(email)),
           eq(t.email_claims.did, did),
           eq(t.email_claims.purpose, purpose),
         )!,
@@ -742,7 +742,13 @@ export function createAccountStorage(
     async releaseHandle(handle, did) {
       await db.remove(
         "handle_claims",
-        and(eq(t.handle_claims.handle, handle), eq(t.handle_claims.did, did))!,
+        and(
+          eq(
+            sql`lower(${t.handle_claims.handle})`,
+            handle.trim().toLowerCase(),
+          ),
+          eq(t.handle_claims.did, did),
+        )!,
       );
     },
     async finalizeImportedAccount(input) {

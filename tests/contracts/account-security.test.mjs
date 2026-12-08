@@ -3025,3 +3025,31 @@ test("password reset accepts a verified binding when the account verification fl
   );
   assert.equal((await f.db.read("mail_outbox")).length, before);
 });
+
+test("releaseEmail, releaseHandle, and backup email operations normalize mixed-case and whitespace inputs", async (t) => {
+  const f = await fixture(t);
+  const authority = createAccountAuthority({ db: f.db, accounts: f.accounts });
+  await authority.addBackupEmail(f.alice.did, " Backup@Example.TEST ");
+  assert.deepEqual(await authority.backupOwner("backup@example.test"), {
+    did: f.alice.did,
+  });
+  await authority.removeBackupEmail(f.alice.did, "backup@example.test ");
+  assert.equal(await authority.backupOwner("backup@example.test"), undefined);
+  assert.deepEqual(
+    await f.accounts.storage.listEmailClaims("backup@example.test"),
+    [],
+  );
+
+  await f.accounts.storage.releaseEmail(
+    ` ${f.alice.email.toUpperCase()} `,
+    f.alice.did,
+    "primary",
+  );
+  assert.deepEqual(await f.accounts.storage.listEmailClaims(f.alice.email), []);
+
+  await f.accounts.storage.releaseHandle(
+    ` ${f.alice.handle.toUpperCase()} `,
+    f.alice.did,
+  );
+  assert.equal(await f.accounts.storage.getHandleClaim(f.alice.handle), null);
+});
