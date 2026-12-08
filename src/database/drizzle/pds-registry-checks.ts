@@ -329,10 +329,48 @@ export function createPdsOutboundCheckStore(
           where: eq(hosts.id, hostId),
         });
         const now = await db.databaseTime();
+        const [policy] = await db.read("pds_host_verifier_policies", {
+          where: eq(policies.host_id, hostId),
+        });
+        const matchesCurrentPolicyAndManifest = async (version: number) => {
+          if (
+            !host ||
+            !state ||
+            host.staged_revision !== version ||
+            !state.manifest_fingerprint ||
+            state.verifier_version !== 1 ||
+            !state.verifier_policy_fingerprint ||
+            state.verifier_policy_generation === null ||
+            !policy ||
+            !policyCoversRevision(host, policy, version) ||
+            policy.generation !== state.verifier_policy_generation ||
+            policy.fingerprint !== state.verifier_policy_fingerprint
+          )
+            return false;
+          try {
+            const current = await currentManifest(hostId, version);
+            return (
+              current.fingerprint === state.manifest_fingerprint &&
+              state.verifier_policy_fingerprint ===
+                verifierPolicy(current.revision)
+            );
+          } catch (error) {
+            if (
+              error instanceof Error &&
+              error.message === "PdsHostRevisionConflict"
+            )
+              return false;
+            throw error;
+          }
+        };
         const pending = Boolean(
           state?.attempt_id &&
+          state.attempt_revision !== null &&
           state.expires_at !== null &&
-          state.expires_at > now,
+          state.started_at !== null &&
+          state.expires_at > now &&
+          state.started_at + RECEIPT_LIFETIME_MS > now &&
+          (await matchesCurrentPolicyAndManifest(state.attempt_revision)),
         );
         if (
           !state ||
@@ -356,32 +394,9 @@ export function createPdsOutboundCheckStore(
           !state.reason
         )
           return { pending, last: null };
-        const [policy] = await db.read("pds_host_verifier_policies", {
-          where: eq(policies.host_id, hostId),
-        });
-        if (
-          !policy ||
-          !policyCoversRevision(host, policy, state.last_revision) ||
-          policy.generation !== state.verifier_policy_generation ||
-          policy.fingerprint !== state.verifier_policy_fingerprint
-        )
-          return { pending: false, last: null };
-        try {
-          const current = await currentManifest(hostId, state.last_revision);
-          if (
-            current.fingerprint !== state.manifest_fingerprint ||
-            state.verifier_policy_fingerprint !==
-              verifierPolicy(current.revision)
-          )
-            return { pending, last: null };
-        } catch (error) {
-          if (
-            error instanceof Error &&
-            error.message === "PdsHostRevisionConflict"
-          )
-            return { pending, last: null };
-          throw error;
-        }
+        if (!(await matchesCurrentPolicyAndManifest(state.last_revision)))
+          return { pending, last: null };
+        if (!policy) return { pending, last: null };
         const allowed: PdsCheckReason[] = [
           "ok",
           "target-not-allowed",

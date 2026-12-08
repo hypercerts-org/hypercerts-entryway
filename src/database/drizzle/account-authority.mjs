@@ -5,6 +5,12 @@ import { HttpError } from "../../http/http-error.mjs";
 import { normalizeEmail } from "../../accounts/rules.js";
 const fail = (status, error, message) => new HttpError(status, error, message);
 
+const constantTimeEqualHex = (left, right) => {
+  const a = Buffer.from(String(left ?? ""), "hex");
+  const b = Buffer.from(String(right ?? ""), "hex");
+  return a.length > 0 && a.length === b.length && timingSafeEqual(a, b);
+};
+
 /** Pinned Better Auth schema and account authority share one physical executor.
  * @returns {import('../authentication-state.port.js').AuthenticationState} */
 export function createAccountAuthority({ db, accounts }) {
@@ -288,6 +294,7 @@ export function createAccountAuthority({ db, accounts }) {
       await tx(() => revokeLocal(did, { preserveBrowserSessions }));
     },
     async commitEmailChange({ did, email, recovery, verified, previousEmail }) {
+      email = normalizeEmail(email);
       await tx(async () => {
         const row = await account(did);
         await assertEmailAvailable(email, did, {
@@ -308,11 +315,17 @@ export function createAccountAuthority({ db, accounts }) {
           await accounts.storage.unbindAccount(did, previousUserId);
         await db.remove(
           "backup_emails",
-          and(eq(t.backup_emails.email, email), eq(t.backup_emails.did, did)),
+          and(
+            eq(sql`lower(${t.backup_emails.email})`, email),
+            eq(t.backup_emails.did, did),
+          ),
         );
         await db.remove(
           "email_claims",
-          and(eq(t.email_claims.email, email), eq(t.email_claims.did, did)),
+          and(
+            eq(sql`lower(${t.email_claims.email})`, email),
+            eq(t.email_claims.did, did),
+          ),
         );
         await db.remove(
           "email_claims",
@@ -363,6 +376,7 @@ export function createAccountAuthority({ db, accounts }) {
       backupEmail,
       expiresAt,
     }) {
+      email = normalizeEmail(email);
       return tx(async () => {
         const row = await account(did);
         const { allowedReservationDids, reservationOwnerUserId } =
@@ -432,10 +446,7 @@ export function createAccountAuthority({ db, accounts }) {
         row.attempts++;
         await db.set("security:challenges", id, row);
         if (
-          !timingSafeEqual(
-            Buffer.from(hash, "hex"),
-            Buffer.from(row.hash, "hex"),
-          ) ||
+          !constantTimeEqualHex(hash, row.hash) ||
           (expected.did && row.did !== expected.did) ||
           (expected.email && row.email !== expected.email)
         )
@@ -467,6 +478,7 @@ export function createAccountAuthority({ db, accounts }) {
     backupCount,
     backupOwner,
     async addBackupEmail(did, email) {
+      email = normalizeEmail(email);
       return tx(async () => {
         if ((await backupCount(did)) >= 3)
           throw fail(
@@ -484,23 +496,29 @@ export function createAccountAuthority({ db, accounts }) {
       });
     },
     async removeBackupEmail(did, email) {
+      email = normalizeEmail(email);
       await tx(async () => {
         await db.remove(
           "backup_emails",
-          and(eq(t.backup_emails.did, did), eq(t.backup_emails.email, email)),
+          and(
+            eq(t.backup_emails.did, did),
+            eq(sql`lower(${t.backup_emails.email})`, email),
+          ),
         );
         await db.remove(
           "email_claims",
           and(
             eq(t.email_claims.did, did),
-            eq(t.email_claims.email, email),
+            eq(sql`lower(${t.email_claims.email})`, email),
             eq(t.email_claims.purpose, "backup"),
           ),
         );
         for (const { key, value } of await db.list("security:challenges"))
-          if (value.did === did && value.email === email)
+          if (value.did === did && value.email?.trim().toLowerCase() === email)
             await db.delete("security:challenges", key);
-        if ((await pendingEmail(did))?.backupEmail === email)
+        if (
+          (await pendingEmail(did))?.backupEmail?.trim().toLowerCase() === email
+        )
           await releasePending(did);
       });
     },

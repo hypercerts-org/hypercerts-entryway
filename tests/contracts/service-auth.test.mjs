@@ -122,3 +122,26 @@ test("entryway verifies real service JWT signature, audience, method, subject an
     await db.close();
   }
 });
+
+test("admitServiceCredential distinguishes (did, jti) pairs across colons", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  assert.equal(
+    await db.admitServiceCredential({
+      did: "did:a",
+      jti: "b:c",
+      expiresAt: 100,
+      now: 50,
+    }),
+    true,
+  );
+  assert.equal(
+    await db.admitServiceCredential({
+      did: "did:a:b",
+      jti: "c",
+      expiresAt: 100,
+      now: 50,
+    }),
+    true,
+  );
+});

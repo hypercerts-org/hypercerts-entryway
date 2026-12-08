@@ -55,8 +55,14 @@ export function registryPdsFetch(input, options, verifier, maxBytes) {
           reject(new Error("PdsRedirectRejected"));
           return;
         }
+        const headers = new Headers();
+        for (const [name, value] of Object.entries(response.headers)) {
+          if (Array.isArray(value))
+            for (const part of value) headers.append(name, part);
+          else if (value !== undefined) headers.set(name, value);
+        }
         if (
-          options.method === "HEAD" ||
+          options.method?.toUpperCase() === "HEAD" ||
           [204, 205, 304].includes(response.statusCode)
         ) {
           response.resume();
@@ -64,7 +70,7 @@ export function registryPdsFetch(input, options, verifier, maxBytes) {
             resolve(
               new Response(null, {
                 status: response.statusCode,
-                headers: response.headers,
+                headers,
               }),
             );
           } catch (error) {
@@ -84,12 +90,6 @@ export function registryPdsFetch(input, options, verifier, maxBytes) {
         });
         response.on("error", (error) => bounded.destroy(error));
         response.pipe(bounded);
-        const headers = new Headers();
-        for (const [name, value] of Object.entries(response.headers)) {
-          if (Array.isArray(value))
-            for (const part of value) headers.append(name, part);
-          else if (value !== undefined) headers.set(name, value);
-        }
         try {
           resolve(
             new Response(Readable.toWeb(bounded), {

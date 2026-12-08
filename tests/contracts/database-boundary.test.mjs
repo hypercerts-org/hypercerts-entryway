@@ -17,6 +17,10 @@ import {
   query,
 } from "../support/database-fixture.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
+import {
+  serialize,
+  deserialize,
+} from "../../dist/src/database/serialization.js";
 import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
 import { createConnectedAppsActions } from "../../dist/src/features/connected-apps/actions.mjs";
 import { loadDatabaseConfiguration } from "../../dist/src/config.mjs";
@@ -894,3 +898,112 @@ for (const kind of ["connected-apps", "account-authority"]) {
     assert.ok(await first.findTokenByRefreshToken("fresh-bulk-refresh"));
   });
 }
+
+test("serialization preserves plain objects with $date, $map, or $object keys", () => {
+  for (const input of [
+    { $date: "2025-01-01T00:00:00.000Z" },
+    { $map: [] },
+    { $object: { a: 1 } },
+  ]) {
+    assert.deepEqual(deserialize(serialize(input)), input);
+  }
+});
+
+test("deleteStateBefore keeps boolean JSON values when cutoff > 0", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  await db.set("ns", "k-false", { ts: false });
+  await db.set("ns", "k-true", { ts: true });
+  await db.set("ns", "k-num", { ts: 0 });
+  await db.deleteStateBefore("ns", "ts", 2);
+  const keys = (await db.list("ns")).map((r) => r.key).sort();
+  assert.deepEqual(keys, ["k-false", "k-true"]);
+});
+
+test("withOperationFence rejects nested claim with different workerId", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  await assert.rejects(
+    async () =>
+      db.withOperationFence(
+        { operationId: "op1", workerId: "w1", attemptId: "a1", fence: 1 },
+        () =>
+          db.withOperationFence(
+            { operationId: "op1", workerId: "w2", attemptId: "a1", fence: 1 },
+            async () => "bad",
+          ),
+      ),
+    (err) => err?.code === "OperationScopeMismatch",
+  );
+});
+
+test("transact serializes concurrent Promise.all nested savepoints", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  await db.transact(async () => {
+    await Promise.all([
+      db.transact(async () => db.set("sp", "a", 1)),
+      db.transact(async () => db.set("sp", "b", 2)),
+    ]);
+  });
+  assert.equal(await db.get("sp", "a"), 1);
+  assert.equal(await db.get("sp", "b"), 2);
+});
+
+test("transact rolls back queued later sibling when earlier sibling throws after writing", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  await assert.rejects(
+    db.transact(async () => {
+      await Promise.all([
+        db.transact(async () => {
+          await db.set("sp", "a", 1);
+          throw new Error("boom");
+        }),
+        db.transact(async () => {
+          await db.set("sp", "b", 2);
+        }),
+      ]);
+    }),
+    { message: "boom" },
+  );
+  assert.equal(await db.get("sp", "a"), null);
+  assert.equal(await db.get("sp", "b"), null);
+  await db.transact(() => db.set("ok", "k", 1));
+  assert.equal(await db.get("ok", "k"), 1);
+});
+
+test("transact rolls back queued later sibling when earlier sibling throws before writing", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  await assert.rejects(
+    db.transact(async () => {
+      await Promise.all([
+        db.transact(async () => {
+          throw new Error("boom");
+        }),
+        db.transact(async () => {
+          await db.set("sp", "b", 2);
+        }),
+      ]);
+    }),
+    { message: "boom" },
+  );
+  assert.equal(await db.get("sp", "b"), null);
+  await db.transact(() => db.set("ok", "k", 1));
+  assert.equal(await db.get("ok", "k"), 1);
+});
+
+test("transact terminates when thrown error has cyclic .cause", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  const err = new Error("cyclic");
+  err.cause = err;
+  await assert.rejects(
+    () =>
+      db.transact(async () => {
+        throw err;
+      }),
+    /cyclic/,
+  );
+});

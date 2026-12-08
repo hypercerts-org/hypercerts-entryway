@@ -396,6 +396,7 @@ export function createPdsDrainStore(
       if (!validDid(did) || !validText(transferId))
         throw new Error("InvalidPdsDrainRequest");
       await db.transact(async () => {
+        await activeRun(drainId);
         const [holder] = await db.read("pds_host_drain_items", {
           where: eq(items.transfer_id, transferId),
         });
@@ -457,7 +458,9 @@ export function createPdsDrainStore(
         !validDid(did) ||
         !validText(transferId) ||
         !outcomeStates.includes(outcome.state) ||
-        (outcome.errorCode !== null && !validText(outcome.errorCode))
+        (outcome.errorCode !== null && !validText(outcome.errorCode)) ||
+        ((outcome.state === "complete" || outcome.state === "abandoned") &&
+          outcome.errorCode !== null)
       )
         throw new Error("InvalidPdsDrainRequest");
       await db.transact(async () => {

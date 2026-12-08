@@ -10,9 +10,20 @@ export function getPdsJson(
   authorization,
   deadlineMs = 3_000,
 ) {
-  const url = new URL(path, origin),
-    approved = verifier?.targets.get(url.origin);
-  if (url.protocol !== "https:" || !approved?.length)
+  let url;
+  try {
+    url = new URL(path, origin);
+  } catch {
+    return Promise.resolve({ reason: "target-not-allowed" });
+  }
+  const approved = verifier?.targets?.get(url.origin);
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    !verifier?.ca ||
+    !approved?.length
+  )
     return Promise.resolve({ reason: "target-not-allowed" });
   const hostname = url.hostname.replace(/^\[|\]$/g, "");
   const address = isIP(hostname) ? hostname : approved[0];

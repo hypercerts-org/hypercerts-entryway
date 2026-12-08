@@ -9,11 +9,11 @@ export function createDeviceAccountMemberships(
   const did =
     db.backend === "sqlite"
       ? sql`json_extract(${table.value},'$.did')`
-      : sql`(${table.value}::jsonb ->> 'did')`;
+      : sql`(CASE WHEN jsonb_typeof(${table.value}::jsonb -> 'did') = 'string' THEN ${table.value}::jsonb ->> 'did' END)`;
   const deviceId =
     db.backend === "sqlite"
       ? sql`json_extract(${table.value},'$.deviceId')`
-      : sql`(${table.value}::jsonb ->> 'deviceId')`;
+      : sql`(CASE WHEN jsonb_typeof(${table.value}::jsonb -> 'deviceId') = 'string' THEN ${table.value}::jsonb ->> 'deviceId' END)`;
   return {
     async remove(device, accountDid) {
       const count = await db.remove(

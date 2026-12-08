@@ -162,17 +162,23 @@ export function classifyCutoverReceipt(row: {
     )
       return "approved";
     if (row.state !== "acknowledged") return "other";
+    if (row.result === null) return "other";
+    const result = parse(row.result);
+    if (!result || typeof result !== "object" || Array.isArray(result))
+      return "other";
+    const keys = Object.keys(result);
     if (
-      row.result === JSON.stringify({ recovery: "replay-safe" }) ||
-      row.result === JSON.stringify({ recovery: "unapplied" })
+      keys.length === 1 &&
+      "recovery" in result &&
+      (result.recovery === "replay-safe" || result.recovery === "unapplied")
     )
       return "retry-retired";
     if (
-      row.result ===
-      JSON.stringify({
-        recovery: "superseded",
-        intentDigest: row.intent_digest,
-      })
+      keys.length === 2 &&
+      "recovery" in result &&
+      "intentDigest" in result &&
+      result.recovery === "superseded" &&
+      result.intentDigest === row.intent_digest
     )
       return "superseded";
   } catch {

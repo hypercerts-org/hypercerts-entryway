@@ -826,3 +826,21 @@ test("a failed reservation release keeps the original authorization error", asyn
   }));
   assert.ok(flow.owner);
 });
+
+test("oauth-device-accounts ignores non-string JSON scalars identically across dialects", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  await db.insert("key_value_state", {
+    namespace: "oauth:device-accounts",
+    key: "dev-num/123",
+    value: JSON.stringify({ deviceId: "dev-num", did: 123 }),
+  });
+  assert.deepEqual(
+    await db.deviceAccountMemberships.findKeys({ did: "123" }),
+    [],
+  );
+  assert.equal(
+    await db.deviceAccountMemberships.remove("dev-num", "123"),
+    false,
+  );
+});
