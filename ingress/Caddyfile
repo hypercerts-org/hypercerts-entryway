@@ -6,8 +6,11 @@
 	admin off
 	servers {
 		# Proxies outside private ranges are added with TRUSTED_PROXIES.
+		# Set CLIENT_IP_HEADERS (e.g. X-Real-IP on Railway) when the edge sets
+		# a single client-IP header behind rotating proxy hops.
 		trusted_proxies static {$TRUSTED_PROXIES:private_ranges}
 		trusted_proxies_strict
+		client_ip_headers {$CLIENT_IP_HEADERS:X-Forwarded-For}
 	}
 }
 
