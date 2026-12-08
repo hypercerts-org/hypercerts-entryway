@@ -201,7 +201,6 @@ jobs:
       ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
       ENTRYWAY_PREBUILT_RUNTIME: "1"
       TEST_IMAGES: browser
-      AIAB_BIN: ${{ runner.temp }}/ci-bundle/aiab
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -215,7 +214,9 @@ jobs:
           path: ${{ runner.temp }}/ci-bundle
       - name: Load shared images and verify standard hosted Docker
         run: &load-shared-runtime |
+          AIAB_BIN="$RUNNER_TEMP/ci-bundle/aiab"
           chmod 0755 "$AIAB_BIN"
+          echo "AIAB_BIN=$AIAB_BIN" >> "$GITHUB_ENV"
           source tests/support/rootless-docker.sh
           test "$DOCKER_CONTEXT" = default
           docker --context default compose version
@@ -257,7 +258,6 @@ jobs:
       ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
       ENTRYWAY_PREBUILT_RUNTIME: "1"
       TEST_IMAGES: browser
-      AIAB_BIN: ${{ runner.temp }}/ci-bundle/aiab
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -310,7 +310,6 @@ jobs:
       ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
       ENTRYWAY_PREBUILT_RUNTIME: "1"
       TEST_IMAGES: browser
-      AIAB_BIN: ${{ runner.temp }}/ci-bundle/aiab
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -357,7 +356,6 @@ jobs:
       ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
       ENTRYWAY_PREBUILT_RUNTIME: "1"
       TEST_IMAGES: browser
-      AIAB_BIN: ${{ runner.temp }}/ci-bundle/aiab
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -408,7 +406,6 @@ jobs:
       ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
       ENTRYWAY_PREBUILT_RUNTIME: "1"
       TEST_IMAGES: browser
-      AIAB_BIN: ${{ runner.temp }}/ci-bundle/aiab
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -455,7 +452,6 @@ jobs:
       ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
       ENTRYWAY_PREBUILT_RUNTIME: "1"
       TEST_IMAGES: browser
-      AIAB_BIN: ${{ runner.temp }}/ci-bundle/aiab
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -506,7 +502,6 @@ jobs:
       ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
       ENTRYWAY_PREBUILT_RUNTIME: "1"
       TEST_IMAGES: browser
-      AIAB_BIN: ${{ runner.temp }}/ci-bundle/aiab
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -553,7 +548,6 @@ jobs:
       ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
       ENTRYWAY_PREBUILT_RUNTIME: "1"
       TEST_IMAGES: browser
-      AIAB_BIN: ${{ runner.temp }}/ci-bundle/aiab
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -611,7 +605,6 @@ jobs:
       ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
       ENTRYWAY_PREBUILT_RUNTIME: "1"
       TEST_IMAGES: browser
-      AIAB_BIN: ${{ runner.temp }}/ci-bundle/aiab
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
