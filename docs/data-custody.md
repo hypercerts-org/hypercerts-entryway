@@ -1,138 +1,60 @@
-# Data model, identity custody and migration
+# Data model, identity custody, and migration
 
-Status: current storage facts plus accepted domain contracts and implementation gaps.
-Incoming migration design updated: 2026-11-11.
-See [architecture](architecture.md) for domain ownership and [delivery reference](delivery-plan.md) for delivery gates.
+This document defines Entryway's account identity model, storage boundaries, PLC key custody rules, and migration pathways. For feature ownership and request flows, see [Entryway architecture](architecture.md).
 
-## 1. Account identity and ownership
+## Account identity and ownership
 
-Use the DID as the account primary key. A separate account UUID is not required by the agreed scope.
-Better Auth user IDs, browser-session IDs, devices, grants and migration-operation IDs remain separate identifiers.
+Entryway uses the DID as the account primary key; no separate account UUID is required. Better Auth user IDs, browser-session IDs, devices, OAuth grants, and migration-operation IDs remain distinct identifiers.
 
-Whole-PDS association import may preserve multiple accounts sharing a primary
-email. Individual incoming DID migration requires a unique destination email,
-which may differ from the source email. Accounts remain separate: access to one
-does not grant access to the others. This accepted individual-arrival policy is
-specified in [public incoming migration](incoming-migration.md); current storage
-support for shared claims is not evidence that its admission checks exist.
+### Shared-email and non-enumeration rules
 
-Email changes, account recovery, and admin repairs cannot move an account to an
-email already used by another account. Moving an account to an unused email leaves
-the others unchanged.
+Accounts remain isolated even when they share an email address:
 
-An email match alone never grants account access. Linking an account to a login
-still requires proof that the user controls that account.
+- **Where email sharing is allowed.** Whole-PDS association import may preserve multiple accounts sharing a primary email. Individual incoming DID migration requires a unique destination email, which may differ from the source email (see [How incoming account migration works](incoming-migration.md)). Current storage support for shared claims does not by itself enforce individual-arrival uniqueness.
+- **No email-based access or merging.** Access to one account never grants access to another sharing its email, and an email match alone never grants access or binds a DID. Linking an account to a login always requires proof of control over that account.
+- **Unique targets for ordinary changes.** Ordinary signup cannot create a second DID for an email that already has an account. Email changes, account recovery, and administrator repairs cannot move an account to an email already claimed by another DID; moving one account to an unused email leaves sibling accounts unchanged.
+- **Non-enumeration behavior.** Flows that start from an email never treat it as a single-account key or disclose whether the email belongs to zero, one, or several DIDs:
+  - Signup and registration retry refuse an email shared by multiple DIDs only after mailbox verification.
+  - Password login and standard-client password reset treat a shared email like an unknown address: login returns the ordinary invalid-credentials error, and password reset answers without sending mail. Each DID can still sign in by handle or DID; password reset for shared emails remains unimplemented.
+  - Lookups expecting a DID or handle reject an email address with `InvalidRequest` based purely on input format, not account existence.
 
-Ordinary signup cannot create another DID for an email that already has an account.
+### Explicit browser bindings and account console selection
 
-An email is never treated as a single-account key. Flows that start from an
-email list its accounts and decide explicitly, without revealing whether the
-email has none, one or several (TECH-733):
+Sign-in verifies the email via OTP before resolving associated DIDs. One associated DID continues directly; multiple associated DIDs display an explicit account chooser before the original authentication or authorization flow resumes and establishes a DID-scoped session. Better Auth's email-level browser session remains separate from the selected-DID session.
 
-- Signup and registration retry refuse an email shared by several DIDs. They
-  run only after mailbox verification.
-- Password login and standard-client password reset treat a shared email like an
-  unknown one: login returns the ordinary invalid-credentials error, and reset
-  answers without sending mail. Each DID still signs in by handle or DID. Reset
-  for shared emails is tracked in TECH-783.
-- Lookups that expect a DID or handle reject an email address with
-  `InvalidRequest`, so the answer depends on the input format, not on whether any
-  account exists.
+The implementation enforces strict binding ownership:
 
-Sign-in verifies the email before resolving its associated DIDs. One associated
-DID continues directly; multiple associated DIDs require an explicit account
-choice. The selected DID then continues the original authentication or
-authorization flow before a session for that DID is established. Better Auth's
-email-level browser session is distinct from this selected-account session.
+- **Established bindings only.** Browser access resolves exclusively through an established `account_bindings` row for the persisted, verified Better Auth user. Startup initializes email claims only and creates no bindings. Existing active rows without a binding are denied browser access and cannot be claimed through signup or retry; restoring access requires an explicit trusted repair (no repair command or automatic backfill currently exists).
+- **Atomic registration binding.** Registration records the verified owner user ID in its durable intent and commits the `account_bindings` row in the same transaction that activates the account. Retries and reconciliation reuse that saved user ID rather than searching by email.
+- **Chooser and mailbox switching.** Storage schemas allow multiple DIDs to share a primary email claim and one Better Auth user to bind multiple DIDs while keeping Better Auth email unique. Existing migration and import adapters still allow sharing; target policy restricts that exception to whole-PDS association import. After OTP verification, the chooser retains the verified user identity and rechecks live bindings when resuming or submitting a choice. Switching mailboxes checks the verified session and current flow, restarts sign-in without carrying the selected DID forward, and requires fresh proof. The chooser never creates bindings, and joining-PDS association import remains unimplemented.
+- **Request-carried console DID.** On `/account`, a single binding opens settings directly while multiple bindings show a chooser. The chosen DID travels in `/account?did=<selected-DID>` and in each action form. Every page read and CSRF-checked `POST` rechecks the live verified user-to-DID binding; stale, foreign, or revoked selections fail rather than falling through to a sibling DID. Forms carry no session ID, so signing in again as the same user on the same device does not invalidate a form for a still-bound DID. Selection is request-carried and adds no storage schema.
 
-The current implementation resolves browser access only through an established
-`account_bindings` row for the persisted, verified Better Auth user. Matching an
-email neither selects an account nor creates a binding. Registration records the
-verified owner user ID in its existing intent and commits the binding in the same
-database transaction that activates the account; retries and reconciliation use
-that saved ID rather than discovering an owner by email. Startup initializes email
-claims only and does not create bindings. Existing active rows without a binding
-are denied browser access and cannot be acquired through signup or retry.
-Restoring access requires an explicit trusted repair. No repair command is
-currently available, and no automatic backfill is performed.
+### Current storage ownership and database layout
 
-Account access is resolved only through explicit DID-to-user bindings. The
-schemas retain support for multiple DIDs sharing a primary email claim and one
-Better Auth user binding multiple DIDs; Better Auth email itself remains unique.
-Ordinary account changes do not add a primary claim to an email already claimed
-by another DID. Existing migration/import adapters still permit sharing; the
-accepted design restricts that exception to whole-PDS association import, not
-individual incoming arrivals. After OTP verification, multiple established
-bindings render an explicit chooser. Its browser flow retains the verified user
-identity. Resuming or submitting an account choice rechecks current bindings
-before continuing with a selected DID. Switching mailboxes checks the verified
-session and current flow, then starts sign-in again without carrying forward the
-selected DID. The new mailbox requires fresh proof. The chooser does not create
-bindings; joining-PDS association import remains unimplemented. No DID is
-selected or bound from an email match alone.
+The following table records current storage ownership across Entryway and hosting PDS instances.
 
-The account console follows the same authority rule. A single binding keeps the
-direct `/account` path; multiple bindings require an explicit choice before
-settings are shown. The chosen DID travels in `/account?did=...` and each action
-form. Both page reads and actions recheck the current verified user-to-DID
-binding; stale, foreign or revoked selections fail rather than switching to a
-remaining sibling. Each POST is checked for CSRF and carries its DID, and the
-live binding is rechecked on every request. A form fails when the current
-session has expired or been revoked, or when its DID's binding was revoked or
-belongs to another user; it never acts on another DID. Forms carry no session
-ID, so signing in again as the same user on the same device does not by itself
-invalidate a form for a still-bound DID. The DID is
-request-carried, not persistent selection state, and adds no storage schema.
+| State | Domain or system owner | Current representation |
+| --- | --- | --- |
+| Account identity and status | Accounts | `accounts`, keyed by DID |
+| Login identity binding | Accounts | `account_bindings`, unique DID and nonunique Better Auth user |
+| Email and handle claims | Accounts | Primary claims may repeat across DIDs and coexist with a pending primary-email change; backup claims cannot overlap primary claims, and backup and pending claims are mutually exclusive |
+| Verified browser identity and sessions | Access / Better Auth adapter | Better Auth-owned tables |
+| Device-to-account membership | Access | Indexed provider membership by DID and device ID |
+| Clients, grants, and protocol state | Access / OAuth provider adapter | Provider stores, partly using namespaced JSON storage |
+| Current placement | PDS fleet, exposed through Accounts | `pds_id` in the account row; the PDS registry supplies hosts |
+| Transfer progress | PDS fleet workflow | Managed move journals (`migration:history`, `migration:operations`) and versioned workflow and checkpoint tables (`migration_workflow`) |
+| Public custody evidence | Identity | Import-time and directory-observed custody inventory; not a complete key lifecycle registry |
+| Repository, blobs, and repository key | Hosting PDS | Reference PDS-managed storage |
 
-The table below records current storage, not the full approved target. Internal
-refactoring does not require upgrading existing databases; public account migration
-and existing ePDS deployment conversion remain separate requirements.
+Entryway stores account authority, browser authentication, OAuth state, mail, and workflow journals in one authority database: `account-authority.sqlite` under `STATE_DIRECTORY` (default `/data`) for SQLite, or the configured PostgreSQL database. Tables use purpose-based names without project prefixes: `accounts` stores DID authority, `account_bindings` links a DID to a verified Better Auth user (distinct from Better Auth's own `account` table), `email_claims`, `handle_claims`, and `backup_emails` hold account claims, `migration_reservations` holds destination reservations, `key_value_state` holds namespaced JSON state, and `schema_identity` records the exact fresh schema asset hash. Upstream PDS configuration keys retain their mandated names.
 
-| State                                  | Domain or system owner              | Current representation                                                                                                                                                                   |
-| -------------------------------------- | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Account identity and status            | Accounts                            | `accounts`, keyed by DID                                                                                                                                                                 |
-| Login identity binding                 | Accounts                            | `account_bindings`, unique DID and nonunique Better Auth user                                                                                                                            |
-| Email and handle claims                | Accounts                            | Primary claims may repeat across DIDs and coexist with a pending primary-email change; backup claims cannot overlap primary claims, and backup and pending claims are mutually exclusive |
-| Verified browser identity and sessions | Access / Better Auth adapter        | Better Auth-owned tables                                                                                                                                                                 |
-| Device-to-account membership           | Access                              | Indexed provider membership by DID and device ID                                                                                                                                         |
-| Clients, grants and protocol state     | Access / OAuth provider adapter     | Provider stores, partly using namespaced JSON storage                                                                                                                                    |
-| Current placement                      | PDS fleet, exposed through Accounts | `pds_id` in the account row; the PDS registry supplies hosts                                                                                                                             |
-| Transfer progress                      | PDS fleet workflow                  | Legacy operation store and newer versioned workflow/checkpoint tables                                                                                                                    |
-| Public custody evidence                | Identity                            | Import-time custody inventory; not a complete key lifecycle registry                                                                                                                     |
-| Repository, blobs and repository key   | Hosting PDS                         | Reference PDS-managed storage                                                                                                                                                            |
+Database access runs through Drizzle ORM `1.0.0-rc.4` on SQLite or PostgreSQL. Single-node deployments support either backend; multi-node deployments require PostgreSQL. Both backends enforce identical identity, uniqueness, and atomicity rules, keeping dialect-specific indexes, JSON queries, timestamps, and error translation inside the database adapter. Fresh schemas initialize directly with no upgrade path or old-name aliases from earlier layouts, and backups must match the same schema generation. Mail payloads stay stored only while queued or claimed; terminal outcomes clear proof tokens and administrative content. For coordination and outage boundaries, see [Database configuration and contracts](database.md), [Shared account operation ownership and recovery](shared-operations.md), and [Deployment lifecycle](deployment-profiles.md). Existing ePDS deployment conversion remains a separate product requirement.
 
-The database boundary stores account authority, browser authentication, OAuth
-state, mail and workflow journals in one selected database: `account-authority.sqlite`
-under `STATE_DIRECTORY` (default `/data`) for SQLite, or the configured PostgreSQL
-database. Table and variable names describe their purpose, without
-project prefixes. `accounts` stores DID authority; `account_bindings` links a DID
-to a verified Better Auth user, while Better Auth owns the distinct `account`
-table. `email_claims`, `handle_claims` and `backup_emails` hold account claims;
-`migration_reservations` holds destination reservations; `key_value_state` holds
-namespaced JSON state; `schema_identity` records the exact fresh schema asset hash.
+## Logical model
 
-This naming change starts from a fresh database. There is no data conversion,
-old-name alias or automatic upgrade from the earlier schema. New installs and
-sandbox runs initialize the renamed schema directly. Backups must come from the
-same schema generation. Upstream PDS configuration keys retain their mandated
-names.
+The following entity-relationship diagram illustrates Entryway's target domain relationships, including multiple DIDs per verified auth user, host placement, repeatable transfer history, and public custody records. It does not prescribe physical tables for upstream OAuth provider data.
 
-The implemented database boundary uses Drizzle ORM `1.0.0-rc.4` for SQLite and
-PostgreSQL. Single-node operation supports either database; multi-node operation
-requires PostgreSQL. Both must preserve the same identity, uniqueness and atomicity rules;
-dialect-specific indexes, JSON queries, timestamps and error translation stay
-inside the database adapter. Fresh schemas replace old layouts without a data
-conversion path. [Shared ownership and recovery](shared-operations.md) defines
-account/mail coordination and operator-verified recovery. Mail payloads are retained only while queued or claimed; terminal outcomes clear proof tokens and administrative content. [Deployment profiles](deployment-profiles.md)
-cover bounded node loss and shared-database refusal/recovery; they do not qualify
-general disaster recovery or change custody. See [database configuration](database.md).
-The existing ePDS deployment-conversion requirement is separate.
-
-## 2. Logical model
-
-This diagram describes the target relationships, including the approved multiple-DID email association.
-It does not prescribe new physical tables for provider-owned data.
-Repeatable transfer history is a target addition; the PDS registry is implemented ([database](database.md#staging-a-pds-configuration)). The current journal limits a DID to one workflow.
+The PDS registry is implemented (see [Stage a PDS configuration](pds-registry.md#stage-a-pds-configuration)). Managed account moves record repeatable transfer history in `migration:history` and support retained-host return (`src/features/pds-migration/publish-retained-return.mjs`), and `migration_workflow` allows multiple completed workflows per DID while enforcing at most one active workflow via a nullable unique `active_did` column.
 
 ```mermaid
 %%{init: {"theme":"base","themeVariables":{"primaryColor":"#EDE9FE","primaryTextColor":"#172B4D","primaryBorderColor":"#65538A","secondaryColor":"#DBEAFE","tertiaryColor":"#F0FDF4","lineColor":"#45556C","textColor":"#172B4D","fontFamily":"Arial"}}}%%
@@ -208,127 +130,69 @@ erDiagram
   }
 ```
 
-The current schema permits repeated account email claims and repeated
-`account_bindings.user_id` values; the DID remains the account primary key and
-permits only one binding per DID. Better Auth email remains unique.
-`BROWSER_SESSION` represents the email-level Better Auth session, not selected-DID
-authentication. Security-revocation flows invalidate every Better Auth session
-for the shared user. Ordinary verified email changes instead retain sessions on
-the previous user while atomically rebinding the selected DID to its verified
-destination user; those sessions are not migrated. OAuth and account data remain
-DID-scoped. The [login sequence](architecture.md#5-login-and-application-authorization)
-keeps those steps separate.
+Key cardinality and session rules in this model:
 
-Device membership requires uniqueness for its device/DID pair.
-Grant/session implementation must retain the provider's real cardinalities and token-family semantics.
-The logical `GRANT` box is not permission to replace the provider's schema.
-The target allows many historical transfers per DID, with at most one active transfer.
+- **DID and user bindings.** Each DID is the account primary key and holds at most one `account_bindings` row, while one Better Auth user (`account_bindings.user_id`) can bind multiple DIDs and primary email claims may repeat across DIDs. Better Auth email stays unique.
+- **Session scope.** `BROWSER_SESSION` represents the email-level Better Auth session, not selected-DID authentication. Security revocations invalidate every Better Auth session for the shared user. Ordinary verified email changes retain sessions on the previous user while atomically rebinding only the selected DID to the verified destination user without migrating sessions. OAuth and account data remain DID-scoped (see [Login and application authorization](architecture.md#login-and-application-authorization)).
+- **Provider and transfer invariants.** Device membership requires uniqueness on `(did, device_id)`. Grant and session persistence retains the upstream OAuth provider's real cardinalities and token-family semantics; the logical `GRANT` entity does not replace the provider's schema. A DID may accumulate many historical transfers while holding at most one active transfer at a time.
 
-## 3. Transaction and storage rules
+## Transaction and storage rules
 
-- Keep identity binding, email authority and claim changes atomic on both databases.
-- Await database operations and carry one transaction context through all authority changes.
+Every feature and database adapter must preserve these storage and concurrency invariants:
+
+- Keep identity binding, email authority, and claim changes atomic on both SQLite and PostgreSQL.
+- Await asynchronous database operations and carry one transaction context through all authority changes.
 - Use database-backed ownership and conditional updates across application instances.
-- Claim mail attempts and workflow execution atomically; reject stale completion.
+- Claim mail attempts and workflow execution atomically, and reject stale completions.
 - Increment rate counters and supersede challenges atomically across instances.
-- Isolate pinned Better Auth table knowledge in an adapter with upgrade contract coverage.
-- Do not distribute the existing transaction across unrelated API calls without equivalent consistency guarantees.
+- Isolate pinned Better Auth table knowledge inside an adapter with upgrade contract coverage.
+- Never split an authority transaction across unrelated provider API calls without equivalent consistency guarantees.
 - Journal an operation before issuing its external side effect.
-- Use stable operation IDs, version checks and idempotent checkpoints.
-- Treat a timeout as an unknown outcome. Observe remote state before retrying a mutation.
-- Reconcile local placement, DID document and PDS state after interruption.
-- Keep snapshot payloads outside account rows; verify their manifest and digests before reuse.
-- Retain history when completing a transfer. Release only its active-operation reservation.
+- Use stable operation IDs, version checks, and idempotent checkpoints.
+- Treat a timeout as an unknown outcome; observe remote state before retrying a mutation.
+- Reconcile local placement, DID document, and PDS state after interruption.
+- Keep snapshot payloads outside account rows and verify their manifest and digests before reuse.
+- Retain history when completing a transfer, releasing only its active-operation reservation.
 
-The database foundation retains the imported account constraints and journal
-invariants in fresh Drizzle schemas and transactional operations. Namespaced JSON
-state and pinned provider-table integration stay inside the database boundary.
-Repeatable transfer history remains separate work. [Durable operation ownership and
-verified recovery](shared-operations.md) do not establish a complete custody or
-repeated-transfer product.
+The database foundation implements these constraints, namespaced JSON state, and pinned provider-table integration inside the database boundary, alongside repeatable transfer history for managed moves. Operational custody key lifecycle management and independent public migration qualification remain open work; see [Shared account operation ownership and recovery](shared-operations.md).
 
-## 4. Custody boundaries
+## Custody boundaries
 
-Hosting location and identity authority are separate concerns. A move between
-managed PDS instances preserves the DID and Entryway relationship. The PDS retains
-its private repository signing key; Entryway uses only the public reference in
-identity operations. Repository signing and PLC rotation are distinct authorities.
+Hosting location and identity authority are independent concerns. Moving an account between managed PDS instances preserves its DID and Entryway relationship. Each PDS keeps its private repository signing key, and Entryway uses only the public reference during identity operations. Repository signing and PLC rotation are separate authorities.
 
-The approved approach follows the [Rust Entryway design reference](reuse-assessment.md#custody-design-reference):
-Entryway holds a hot PLC rotation key and the operator keeps an offline recovery
-key. A user recovery key is optional and may be added during migration or any
-other authorized PLC operation. For new genesis, the priority is the user key if
-supplied, then the operator offline key, then the hot Entryway key. This is not a
-requirement for exactly three rotation keys. When an existing PDS joins, preserve
-its existing PLC rotation authority subject to valid PLC rules and limits; do not
-replace it mechanically with the genesis arrangement or assume that its repository
-signing key is a recovery key.
+### PLC rotation keys and genesis priority
 
-Every Entryway-signed move names the destination's own reserved `#atproto_kem`
-key and never the previous host's: a current PDS refuses a document that names a
-KEM key it does not hold. A fresh-create move (incoming arrival, external import
-or managed move) reads the key from `reserveKemKey` right after
-`reserveSigningKey`; a move to an account that already exists (a staged arrival
-or a retained return) reads it from the destination's
-`getRecommendedDidCredentials`. The move omits `#atproto_kem` only when the
-destination reports none: HTTP 501, HTTP 404, the XRPC `MethodNotImplemented`
-code, the 0.5.x catch-all's HTTP 400 `InvalidRequest` whose message is exactly
-`No service configured for com.atproto.server.reserveKemKey`, or, for an
-existing account, credentials that name no `atproto_kem`. Every other outcome
-(5xx, network failure, authorization refusal, a 200 reply whose key is null,
-missing or not a parseable `did:key`) fails closed with nothing signed, created
-or published. A 0.5.x destination with an app view configured answers 401, so
-fresh-create moves to it fail closed. A client-supplied staged move that names
-any other `#atproto_kem` is refused before it is recorded or published. See
-[public incoming migration](incoming-migration.md) for the persisted arrival
-contract.
+Following the [Rust Entryway custody design reference](reuse-assessment.md#custody-design-reference), Entryway holds a hot PLC rotation key for routine operations, the operator maintains an offline recovery key, and a user may optionally supply an independent recovery key during genesis, migration, or any authorized PLC operation.
 
-New registration now requires the public-only `plcRecoveryKeyDid` operator recovery
-reference. Its ordered genesis list is selected before PDS key allocation and
-retained in the pending intent; changing deployment defaults does not rewrite that
-selection. A saved signed genesis is reused unchanged. If unsigned pending work
-requires a hot signer no longer available, it remains pending with
-`RequiredSignerUnavailable`. Public references do not prove private-key backup,
-independent custody or operational recovery readiness.
+For new account genesis, rotation key priority is:
 
-The concrete PLC signer keeps private material in an ECMAScript private field.
-Public-update authorization receives only unsigned facts and the candidate CID.
-`custody_operations` retains immutable unsigned public facts and `custody_history`
-retains signature-release authorization events. Identical event retries are no-ops;
-changed event identity or operation facts conflict. These fresh-schema tables do
-not implement a historical database upgrade.
+1. Optional user recovery key, if supplied.
+2. Operator offline recovery key.
+3. Entryway hot PLC rotation key.
 
-Directory audit observations retain immutable public operations and append-only
-publication/nullification events with explicit supporting observation IDs. Immutable
-`custody_observations` retain the public evidence and configured directory URL,
-even after a newer snapshot supersedes them. Observation retries with changed
-directory, owner or evidence conflict. These records commit with history and the
-atomically fenced last-observed
-snapshot. Signing events never promote authority. The configured PLC directory is
-trusted for canonical branch selection, historic timestamps and nullification;
-publication provenance is `directory-observed-publication`; nullification provenance
-is `directory-asserted-nullification`, not independently verified historic recovery
-timing. Both require matching immutable supporting observations. Synthetic fixtures
-may record fixture-confirmed publication but cannot assert directory nullification.
-Signed events cannot carry directory evidence. Signed operation CIDs include the
-signature: unsigned history cannot recompute that CID. The concrete signer or
-validated directory observation supplies the binding; storage validates its
-canonical DAG-CBOR SHA-256 CID shape. Envelopes, DIDs, recomputed CIDs, supported keys
-and predecessor-linked surviving signatures are validated with the pinned library.
-An unexplained regression or branch change without explicit nullification of the
-previous head preserves the old snapshot and fails. Tombstone is observed state,
-not an assertion of irreversible finality. No clock patch or custom recovery
-validator is used.
+This priority order does not require exactly three rotation keys. When an existing PDS joins Entryway, Entryway must preserve its existing PLC rotation authority within valid PLC rules and limits rather than mechanically overwriting it or assuming the repository signing key serves as recovery authority.
 
-The internal `refreshCustodyObservation(did)` operation admits `custody-observe`
-through existing ownership. It never grants account access, mutates account
-binding or clears uncertain writes. Conflicting pending admission blocks refresh;
-it is available only to internal operator tooling, not a new public route.
-PLC confirmation alone now reuses durable mail delivery: its challenge and mail
-queue commit together and SMTP runs afterward. Other legacy XRPC mail flows are
-unchanged. Public identity qualification covers optional-key addition and bounded
-departure using destination service authorization and the unchanged stock PDS;
-full repository/blob migration and recovery qualification remain separate requirements.
+New registration requires the public-only `plcRecoveryKeyDid` operator recovery reference. The ordered genesis rotation list is selected before PDS key allocation and stored in the pending intent so later deployment default changes do not alter it. A saved signed genesis operation is reused unchanged. If unsigned pending work requires a hot signer that is no longer available, it stays pending with `RequiredSignerUnavailable`. Public key references alone do not verify private-key backup or operational recovery readiness.
+
+### Destination `#atproto_kem` key rules
+
+Every Entryway-signed move names the destination PDS's own reserved `#atproto_kem` key and never the previous host's key, because a current PDS refuses a DID document naming a KEM key it does not hold:
+
+- **Fresh-create moves** (incoming arrival, external import, and managed moves) read the key from `reserveKemKey` immediately after `reserveSigningKey`.
+- **Existing-account moves** (staged arrivals and retained returns) read the key from the destination's `getRecommendedDidCredentials`.
+- **Allowed omission.** A move omits `#atproto_kem` only when the destination reports none: HTTP 501, HTTP 404, the XRPC `MethodNotImplemented` error code, a 0.5.x catch-all HTTP 400 `InvalidRequest` with the exact message `No service configured for com.atproto.server.reserveKemKey`, or existing-account credentials that omit `atproto_kem`.
+- **Fail-closed outcomes.** Every other response—5xx errors, network failures, authorization refusals, or a 200 reply with a null, missing, or unparseable `did:key`—fails closed with nothing signed, created, or published. A 0.5.x destination configured with an AppView responds 401, so fresh-create moves to it fail closed. Any client-supplied staged move naming a different `#atproto_kem` is refused before recording or publication. For arrival persistence rules, see [How incoming account migration works](incoming-migration.md).
+
+### Signer isolation and directory audit observations
+
+Entryway separates private signing material from durable custody records:
+
+- **Signer and unsigned history.** The concrete PLC signer holds private key material in an ECMAScript private field. Public-update authorization receives only unsigned facts and the candidate CID. `custody_operations` stores immutable unsigned public facts, and `custody_history` stores signature-release authorization events. Identical retries are no-ops; changed event identity or operation facts conflict. These fresh-schema tables provide no historical database upgrade path.
+- **Immutable directory observations.** `custody_observations` retains immutable public evidence and the configured PLC directory URL even after newer snapshots supersede them; retries with a changed directory, owner, or evidence conflict. Observations commit atomically with history and the fenced last-observed snapshot. Signing events never promote authority.
+- **Provenance and validation.** Entryway trusts the configured PLC directory for canonical branch selection, historic timestamps, and nullification. Publication provenance is recorded as `directory-observed-publication`, and nullification provenance is recorded as `directory-asserted-nullification` (not independently verified historic recovery timing); both require matching immutable supporting observations. Synthetic fixtures can record fixture-confirmed publication but cannot assert directory nullification, and signed events cannot carry directory evidence. Because signed operation CIDs cover the signature, unsigned history cannot recompute them; the concrete signer or validated directory observation supplies the binding, and storage verifies canonical DAG-CBOR SHA-256 CID shape. Envelopes, DIDs, recomputed CIDs, supported keys, and predecessor-linked surviving signatures are validated with the pinned library. An unexplained regression or branch change without explicit nullification of the previous head keeps the old snapshot and fails. Tombstone is recorded as observed state rather than irreversible finality, with no clock patch or custom recovery validator.
+- **Operator custody refresh and PLC mail.** The internal `refreshCustodyObservation(did)` helper acquires a `custody-observe` admission, never grants account access, never mutates bindings, and never clears uncertain writes. Conflicting pending admissions block refresh, and the helper is restricted to internal operator tooling rather than a public route. PLC confirmation uses durable mail delivery (challenge and mail queue commit together before SMTP dispatch), while other legacy XRPC mail flows remain unchanged. Public identity qualification covers optional-key addition and bounded departure with destination service auth on the unchanged stock PDS; full repository and blob migration and recovery qualification remain separate.
+
+The following diagram summarizes how account holders, Entryway signing modules, offline and user recovery keys, hosting PDS instances, and the PLC directory interact.
 
 ```mermaid
 %%{init: {"theme":"base","themeVariables":{"primaryTextColor":"#172B4D","lineColor":"#45556C","edgeLabelBackground":"#FFFFFF","fontFamily":"Arial"},"flowchart":{"nodeSpacing":40,"rankSpacing":50,"curve":"linear"}}}%%
@@ -358,112 +222,57 @@ flowchart LR
   class plc peach;
 ```
 
-| Material                            | Custody direction                 | Rule and remaining operational work                                                                      |
-| ----------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| Email proof and browser credentials | Access / Better Auth              | Destination login binding; expiry, revocation, freshness and retention remain separate                   |
-| Hot PLC rotation signing key        | Entryway signing module           | Routine authorized operations; provisioning, backup and rotation need implementation                     |
-| Offline PLC recovery key            | Operator, offline                 | Recovery authority; protection and recovery procedures need qualification                                |
-| User recovery key, when supplied    | User or user-authorized custodian | Optional PLC rotation authority; may be added through an authorized PLC operation                        |
-| Repository signing private key      | Hosting PDS                       | Distinct from PLC rotation; never copy into Entryway account or workflow state                           |
-| Registry keyring                    | Operator, on every node           | Encrypts stored host credentials; distinct from repository signing and PLC rotation keys                 |
-| Outbound PDS admin password         | Operator, per host revision       | Stored encrypted under the registry keyring; distinct from repository signing and PLC rotation authority |
-| Inbound callback verifier           | Operator, per host revision       | Stored as a digest only; distinct from repository signing and PLC rotation authority                     |
-| OAuth issuer key                    | Access / provider adapter         | Lifecycle distinct from PLC and repository keys                                                          |
-| Public custody records              | Identity                          | Public purpose, fingerprint, custodian, lifecycle and change history                                     |
+The following table defines custody ownership and remaining operational work for every key and credential class.
 
-Normal departure uses standard PLC confirmation, signing and publication. A valid
-destination key set may replace former host authority; no separate operator
-approval or equality between source and destination emails is required. A user
-can leave without a refusing operator only when they control or can authorize a
-valid PLC rotation key independently. The operator's offline key alone does not
-provide that independence. Identity control also cannot recover repository or
-blob data that is unavailable; source availability or a usable backup remains a
-separate requirement.
+| Material | Custody direction | Rule and remaining operational work |
+| --- | --- | --- |
+| Email proof and browser credentials | Access / Better Auth | Destination login binding; expiry, revocation, freshness, and retention remain separate |
+| Hot PLC rotation signing key | Entryway signing module | Routine authorized operations; provisioning, backup, and rotation need implementation |
+| Offline PLC recovery key | Operator, offline | Recovery authority; protection and recovery procedures need qualification |
+| User recovery key, when supplied | User or user-authorized custodian | Optional PLC rotation authority; may be added through an authorized PLC operation |
+| Repository signing private key | Hosting PDS | Distinct from PLC rotation; never copy into Entryway account or workflow state |
+| Registry keyring | Operator, on every node | Encrypts stored host credentials; distinct from repository signing and PLC rotation keys |
+| Outbound PDS admin password | Operator, per host revision | Stored encrypted under the registry keyring; distinct from repository signing and PLC rotation authority |
+| Inbound callback verifier | Operator, per host revision | Stored as a digest only; distinct from repository signing and PLC rotation authority |
+| OAuth issuer key | Access / provider adapter | Lifecycle distinct from PLC and repository keys |
+| Public custody records | Identity | Public purpose, fingerprint, custodian, lifecycle, and change history |
 
-Legacy fixture inventory retains its four-purpose validation and explicitly
-fixture-derived provenance. Directory observations accept account-mode inventories
-with any protocol-valid ordered rotation list and unknown custodians; public keys
-alone never establish who possesses their private counterparts. Configured public
-references and unknown directory-observed custody remain distinct assertions.
-A production key-management product, retention periods and detailed provisioning
-procedures are not selected by this policy.
+### Departure and inventory limits
 
-<a id="5-three-migration-cases"></a>
+Normal departure uses standard PLC confirmation, signing, and publication: a valid destination key set can replace former host authority without separate operator approval or matching source and destination emails. However, a user can leave without a refusing operator only if they independently control or can authorize a valid PLC rotation key—the operator's offline key does not provide that independence. Likewise, PLC identity control cannot restore unavailable repository or blob data; source availability or an external backup remains separate.
 
-## 5. Migration and whole-PDS joining
+Legacy fixture inventory retains four-purpose validation and fixture-derived provenance. Directory observations accept account-mode inventories with any protocol-valid ordered rotation list and unknown custodians because public keys alone never prove who holds private keys. Configured public references and unknown directory-observed custody stay distinct assertions. Production key-management tooling, retention periods, and provisioning runbooks are outside this policy.
 
-| Case                                      | Stable state                                                | Changing state                                           | Required behavior                                                                                       |
-| ----------------------------------------- | ----------------------------------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| Individual external account into Entryway | DID and user data                                           | Login binding, host and permitted PLC authority          | Public protocol operations and normal credentials; no operator database edits or private fixture APIs   |
-| PDS A to PDS B within Entryway            | DID, account binding and Entryway relationship              | Placement, repository key reference and hosting endpoint | Resumable move with record/blob integrity and working client access                                     |
-| Individual account leaving Entryway       | DID and user data                                           | Host and permitted PLC authority                         | Valid destination keys may replace former host authority through standard PLC operations                |
-| Whole existing PDS joining Entryway       | DIDs, hosted data and valid existing PLC rotation authority | Entryway integration and login associations              | Import established DID/email associations, including multiple DIDs for one email; do not merge accounts |
+## Migration and whole-PDS joining
 
-For an individual migration, the standard PLC confirmation, signature and
-publication flow authorizes the DID transition. Source and destination email
-addresses may differ. Destination email verification establishes the new login
-binding; it is separate from PLC authority and introduces no bespoke DID-ownership
-proof. Neither email equality nor an email match substitutes for the standard
-PLC flow. Standard endpoint authentication, service-auth credentials, scopes and
-audiences still apply; PLC authorization does not by itself authorize every
-endpoint call.
+The following table contrasts the four account-movement scenarios Entryway supports or targets.
 
-Whole-PDS joining instead imports the established DID/email associations of that
-PDS, as described in the [account model](#1-account-identity-and-ownership). It is
-not an individual email-matching migration and does not require moving each
-repository to a new host.
+| Case | Stable state | Changing state | Required behavior |
+| --- | --- | --- | --- |
+| Individual external account into Entryway | DID and user data | Login binding, host, and permitted PLC authority | Public protocol operations and normal credentials; no operator database edits or private fixture APIs |
+| PDS A to PDS B within Entryway | DID, account binding, and Entryway relationship | Placement, repository key reference, and hosting endpoint | Resumable move with record and blob integrity and working client access |
+| Individual account leaving Entryway | DID and user data | Host and permitted PLC authority | Valid destination keys may replace former host authority through standard PLC operations |
+| Whole existing PDS joining Entryway | DIDs, hosted data, and valid existing PLC rotation authority | Entryway integration and login associations | Import established DID and email associations, including multiple DIDs for one email; do not merge accounts |
 
-Migration acceptance is compliance with public protocol endpoints and normal
-credentials. No particular migration tool or version must be selected. If a tool
-is used, record its version for reproducibility; the client choice does not define
-the acceptance contract.
+For individual migration, standard PLC confirmation, signature, and publication authorize the DID transition. Source and destination emails may differ: destination email verification establishes only the new login binding and adds no bespoke DID-ownership proof. Neither email equality nor email matching substitutes for PLC authorization, and standard endpoint authentication, service-auth credentials, scopes, and audiences still apply.
 
-### Accepted public incoming pathway
+Whole-PDS joining imports established DID-to-email associations from the joining PDS (see [Account identity and ownership](#account-identity-and-ownership)) without moving repositories to a new host or matching accounts by email.
 
-[Public incoming migration](incoming-migration.md) defines the accepted
-client-driven process for an unchanged PDS already behind Entryway. Browser OTP
-produces destination arrival authorization, separate from configurable operator
-invite codes and standard source DID proof. On a staged destination, the source remains canonical during import. One source signature authorizes the final endpoint, installed repository key and approved rotation list. See [staged migration](incoming-migration.md#stage-the-transfer-before-moving-the-did). On the default path, Entryway publishes a source-signed
-authority handoff, then signs the destination operation supplied to stock creation.
-Creation publishes early cutover and creates active; a separate deactivation
-precedes client imports. This exposure is explicit, not atomic inactive creation.
+Migration compliance is measured against public protocol endpoints and normal credentials rather than any specific tool or version; tool versions are recorded only for reproducibility.
 
-The accepted design binds the saved verified user atomically after confirmed
-backend provisioning and deactivation, before transfer, so the tool can receive
-destination credentials. A bound migration-pending account is not active and
-cannot bypass guarded activation or ordinary-access restrictions. This differs
-from the current fixture's post-transfer binding and does not change existing
-signup activation semantics. The routes are mounted (see
-[mounted surfaces](incoming-migration.md#development-mounted-surfaces-and-pending-guard));
-public qualification remains open. Custody facts that hold in the mounted code: a
-source service JWT proves control of the source key for one method and is never
-hosted authority, a pending DID has no hosted account for it to act on, the saved
-user comes from the arrival and its browser proof and never from email alone, and
-the arrival code is shown once and stored only as a hash.
+### Public incoming pathway
 
-The user accepted the [C4 client-managed contract](incoming-migration.md#c4-client-managed-migration-contract-accepted)
-on 2026-11-11, replacing the former Entryway final-source/inventory certification
-and global verification-to-activation write-barrier requirement. The client owns
-record/blob transfer, checks its chosen transferred state and requests activation
-when it chooses; concurrent/later source writes and unavailable blobs may be absent.
-Counts, zero missing blobs and completion flags are diagnostics/intent, never
-source ownership or independent completeness proof. Entryway still checks authorized
-intent, canonical PLC endpoint/key/rotation custody/handle, expected placement,
-saved-user binding, backend state and durable ownership on every pending activation
-path. Uncertain writes retain isolation/drain recovery and idempotent journals.
-Source deactivation follows confirmed destination activation as a client action.
-This decision changes neither early cutover nor the access-JWT revocation gap;
-credential lifecycle, public integration and runtime qualification remain pending.
+[How incoming account migration works](incoming-migration.md) specifies the client-driven incoming flow for an unchanged PDS behind Entryway:
 
-Tools may implement an Entryway-specific public journey; no particular tool is
-mandatory or assumed compatible. Arrival-code expiry does not release uncertain
-operations or reverse published custody. No automatic destructive cleanup or
-source deletion is introduced by this design.
+- **Proof separation and cutover order.** Browser OTP establishes destination arrival authorization separately from configurable invite codes and source DID proof. On a staged destination, the source stays canonical during import and a single source signature authorizes the final endpoint, installed repository key, and approved rotation list (see [Stage the transfer before moving the DID](incoming-migration.md#stage-the-transfer-before-moving-the-did)). On the default stock path, Entryway publishes a source-signed authority handoff, signs the destination operation supplied to stock creation (which publishes early cutover and creates the account active), and then deactivates the account before client imports; this exposure window is explicit rather than atomic inactive creation.
+- **Pre-transfer user binding.** Entryway binds the saved verified user atomically after confirmed backend provisioning and deactivation, before data transfer, so the client can obtain destination credentials. A bound migration-pending account remains inactive and cannot bypass guarded activation or ordinary access checks. This differs from the synthetic fixture's post-transfer binding and leaves signup activation unchanged.
+- **Mounted routes and custody facts.** The incoming routes are mounted (see [Mounted surfaces and pending guard](incoming-migration.md#mounted-surfaces-and-pending-guard)), while public qualification remains open. In mounted code, a source service JWT proves control of the source key for a single method and never grants hosted authority; a pending DID has no hosted account for it to act on; the saved user comes strictly from the arrival and its browser proof, never from email alone; and the arrival code is shown once and stored only as a hash.
+- **Client-managed transfer responsibility.** The client owns record and blob transfer, verifying its chosen transferred state, and requesting activation (see [Repository and blob transfer](incoming-migration.md#repository-and-blob-transfer)). Concurrent or later source writes and unavailable blobs may be absent. Counts, zero missing blobs, and completion flags are client diagnostics and intent, never source ownership or completeness proof. On every pending activation path, Entryway still verifies authorized intent, canonical PLC endpoint, key, rotation custody, and handle, expected placement, saved-user binding, backend state, and durable operation ownership. Uncertain writes retain isolation and drain recovery plus idempotent journals. Source deactivation happens after confirmed destination activation as a client action.
+- **Limits.** Neither early cutover on stock backends nor the five-minute access-JWT revocation gap changes under this contract; credential lifecycle, public integration, and runtime qualification remain open. No specific external tool is mandatory or assumed compatible. Arrival-code expiry does not release uncertain operations or reverse published custody, and the design performs no automatic destructive cleanup or source deletion.
 
-### What the imported external fixture actually does
+### Synthetic external fixture behavior
 
-This diagram records existing synthetic choreography. It does not establish public-protocol migration compliance.
-Each checkpoint must describe observed state, not merely that an HTTP request was sent.
+The following diagram documents the existing synthetic external-import choreography used in deterministic tests. Each checkpoint records observed state rather than merely sending an HTTP request; this private fixture does not prove public-protocol migration compliance.
 
 ```mermaid
 %%{init: {"theme":"base","themeVariables":{"primaryTextColor":"#172B4D","lineColor":"#45556C","edgeLabelBackground":"#FFFFFF","fontFamily":"Arial"},"flowchart":{"nodeSpacing":35,"rankSpacing":45,"curve":"linear"}}}%%
@@ -493,95 +302,42 @@ flowchart LR
   class handoff,bind violet;
 ```
 
-Operators recovering a synthetic external import must account for the first-target-dispatch
-eligibility check occurring **after** the source authority handoff. If the reserved
-host becomes ineligible before that dispatch, placement is refused and the workflow
-remains at `authority-handed-off`. Re-enabling the host does not resume a refused
-reservation, and starting another workflow for that DID is refused too. There is
-no supported automatic replacement destination or recovery for this state; this
-limit does not introduce a drain restriction or a cleanup policy.
+Operators recovering a synthetic external import must note that the first-target-dispatch eligibility check runs **after** the source authority handoff. If the reserved host becomes ineligible before that dispatch, placement is refused and the workflow stays at `authority-handed-off`. Re-enabling the host does not resume the refused reservation, and starting another workflow for that DID is also refused; no automatic replacement destination or recovery exists for this state, and this limit adds no drain restriction or cleanup policy. Target creation on stock PDS is not atomically inactive, so public identity can change before repository import without proposing any PDS modification.
 
-Target creation is not atomically inactive. Public identity can change before repository import.
-Investigate client and relay observations, interruption recovery and public-protocol compatibility around the known PDS contract.
-No PDS modification is proposed.
+### Spaces limitation
 
-Spaces (permissioned data) is not supported behind Entryway yet. An
-Entryway-run move between hosts copies the repository and blobs only and does
-not carry Spaces data. This is a documented limit, not a refusal: the move
-proceeds. TECH-995 tracks Spaces support.
+Spaces (permissioned data) is not yet supported behind Entryway. An Entryway-run move between hosts copies repository records and blobs only and does not carry Spaces data. This is a documented limit rather than a refusal: the move proceeds without transferring Spaces data.
 
-### Retained source after public departure
+### Retained source after public departure (target policy)
 
-This is decided policy from the owner disposition of 2026-12-03 (Linear TECH-690
-comment `8c21fb02-549d-470b-aed7-1fa0c00ae0c2`). This section records decided
-policy. It does not describe current behaviour; its implementation and
-verification are tracked in TECH-690.
+The rules in this section define approved target policy for retaining source state after an account departs through public migration. This policy is not yet implemented:
 
-A departure is verified only when both facts are present: a validated canonical
-PLC update points away from the managed host with approved replacement custody,
-and the source PDS is independently observed as deactivated. One fact alone is a
-partial move, and it is held for the operator.
+- **Verified departure criteria.** A departure is verified only when both conditions hold: a validated canonical PLC update points away from the managed host with approved replacement custody, and the source PDS is independently observed as deactivated. Either fact alone indicates a partial move and is held for operator reconciliation.
+- **Immediate credential revocation.** Once departure is verified, all old credentials—browser sessions, OTPs, app passwords, legacy access and refresh tokens, and OAuth DPoP access and refresh tokens—are revoked immediately with no grace window. Metadata and session reads return HTTP 200 with `active: false`. Side effects (write, sign, activate, app-password issuance, and OTP reclaim) are refused, and old credentials never reactivate the source.
+- **Reserved handle and email claims.** The handle and email claims remain reserved for the same DID and are not released to other accounts. A returning DID reclaims them only through the supported return path; a matching inactive same-DID row is history, never authority.
+- **Data retention and explicit erasure.** Repository data, blobs, and backups are kept by default. Erasure requires an operator-authorized procedure with explicit per-DID authority when no move, retry, return, or conflicting hold is unresolved and the operator explicitly acknowledges which copies will be lost. There is no automatic deletion, timer, or auto-purge of shared bytes.
+- **Indefinite hold on partial moves.** Partial or uncertain moves stay held indefinitely for operator reconciliation and are never automatically retried, completed, or reverted.
+- **AppView preferences excluded.** Preferences are AppView state outside this policy. Departure verification must not require, fabricate, bypass, or claim preferences transfer; a client warning about skipped preferences is expected behavior.
+- **Staged return path.** The adopted incoming and return path uses staged deferred cutover: the destination account is created deactivated, the client transfers and verifies data while the DID still points at the source with its original rotation keys, and one source-signed PLC operation moves the DID and retires only explicitly selected keys (see [Stage the transfer before moving the DID](incoming-migration.md#stage-the-transfer-before-moving-the-did)). The staged test profile runs the recorded Atmosphere in a Box PDS image plus the committed port of [upstream PDS PR #5831](https://github.com/bluesky-social/atproto/pull/5831), superseding early PLC cutover for public return.
 
-Once departure is verified, old credentials (browser session, OTP, app password,
-legacy access and refresh tokens, OAuth DPoP access and refresh tokens) are revoked
-immediately, with no grace window. Metadata and session reads answer 200 with
-`active: false`. Side effects (write, sign, activate, app-password issuance, OTP
-reclaim) are refused. Old credentials never reactivate the source.
+## Decisions and open requirements
 
-The handle and email claims stay reserved for the same DID. They are not released
-to other accounts. A returning DID reclaims them only through the supported return
-path. A matching inactive same-DID row is history, never authority.
+The following table tracks the core migration and custody outcomes required for complete delivery.
 
-The repository, blobs and backups are kept by default. They are erased only by an
-operator-authorized procedure with explicit per-DID authority, when no move, retry,
-return or conflicting hold is unresolved and the operator gives explicit
-acknowledgement of which copies would be lost. There is no automatic deletion,
-timer or auto-purge of shared bytes.
+| Item | Required outcome |
+| --- | --- |
+| Public migration contract | Prove public endpoint and credential compliance; record tool versions only when used |
+| Custody implementation | Implement operational provisioning, rotation, and recovery for the approved key roles and ordinary departure rules |
+| Cutover recovery | Reconcile partial PLC publication, target creation, and import |
+| Repeated moves | Maintain repeatable per-DID move history with one active operation and safe return to an earlier host (implemented for managed moves; public-protocol return qualification remains open) |
+| Empty repositories | Accept valid zero-record and zero-blob accounts |
+| Active client sessions during movement | Define refresh, audience, and reauthorization behavior |
+| Retention and retirement | Retain source data until agreed deletion conditions hold |
 
-A partial or uncertain move is held for operator reconciliation, indefinitely. It
-is never automatically retried, completed or reverted.
-
-Preferences are AppView state, outside this policy. No departure acceptance may
-require, fabricate, bypass or claim preferences transfer. A tool warning about
-skipped preferences is correct behaviour, not a defect.
-
-The adopted incoming and return path is the staged, deferred cutover: the
-destination account is created deactivated, the client transfers and verifies the
-data while the DID still points at the source with its original rotation keys, and
-one source-signed PLC operation then moves the DID and retires only the explicitly
-selected keys (see [staged
-migration](incoming-migration.md#stage-the-transfer-before-moving-the-did)). The
-staged profile is the recorded Atmosphere in a Box PDS image plus the committed
-port of [upstream PDS PR #5831](https://github.com/bluesky-social/atproto/pull/5831).
-Early PLC cutover is superseded for the public return by this staged sequence.
-
-## 6. Decisions and corrections required
-
-| Item                                   | Required outcome                                                               |
-| -------------------------------------- | ------------------------------------------------------------------------------ |
-| Public migration contract              | Prove public endpoint/credential compliance; record tool versions only if used |
-| Custody implementation                 | Implement the approved key roles, valid priority and ordinary departure rules  |
-| Cutover recovery                       | Reconcile partial PLC publication, target creation and import                  |
-| Repeated moves                         | Many operations per DID; one active operation; safe return to an earlier host  |
-| Empty repositories                     | Accept valid zero-record and zero-blob accounts                                |
-| Active client sessions during movement | Define refresh, audience and reauthorization behaviour                         |
-| Retention and retirement               | Keep source data until the agreed deletion conditions hold                     |
-
-Public-protocol migration remains a release acceptance requirement. Tool selection
-is not a prerequisite. The private source fixture remains valuable for deterministic
-failures, but cannot substitute for public endpoint and credential coverage.
+Public-protocol migration remains a release requirement regardless of tool choice. The private source fixture remains useful for deterministic failure tests, but does not substitute for public endpoint and credential coverage.
 
 ## Required recovery decisions
 
-Any import that associates an existing PDS identity with an Entryway account
-must establish the DID/email association under the account-authority contract.
-Email verification cannot substitute for that authority or merge identities.
+Any import associating an existing PDS identity with an Entryway account must establish its DID-to-email association under the account-authority contract; email verification cannot substitute for that authority or merge identities.
 
-The key roles and normal departure rules are settled above. Remaining work covers
-provisioning, protection, backup/rotation procedures, recovery execution and data
-availability when the old Entryway is offline or refuses assistance. Accounts
-without independently usable rotation authority need explicit exit limitations;
-an operator offline key is not a substitute. Existing ePDS deployment conversion
-also needs its account-authority and key-transition implementation. These are
-later authentication, migration/fleet and operational delivery requirements, not
-new database or deployment foundation work. Decisions and acceptance criteria live in the [Linear project](https://linear.app/hypercerts/project/epds-entryway-888a35a63fe4) and [project document](https://linear.app/hypercerts/document/m1-acceptance-matrices-epds-parity-protocol-and-migration-196f21e01e71).
+While PLC key roles and normal departure rules are settled, operational delivery still requires key provisioning, protection, backup and rotation procedures, recovery execution, and data-availability guidance when an old Entryway is offline or refuses cooperation. Accounts lacking independently usable rotation authority carry explicit exit limits because an operator offline key is not a substitute. Existing ePDS deployment conversion also requires its own account-authority and key-transition implementation.
