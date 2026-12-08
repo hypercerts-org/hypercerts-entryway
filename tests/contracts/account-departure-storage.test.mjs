@@ -413,6 +413,40 @@ test("departure schema retains historical placement and the receipt lookup is sc
   await insertReceipt();
   assert.deepEqual(await db.read("account_departures"), [receipt]);
   await assert.rejects(insertReceipt(), hasFailure("unique"));
+  // The key is the pair: neither column is unique on its own.
+  const second = {
+    did: `did:plc:${"c".repeat(24)}`,
+    email: "second@example.test",
+    handle: "second.example.test",
+    pdsId: destination.id,
+    pdsUrl: destination.url,
+    pdsRevision: 1,
+    status: "active",
+  };
+  await db.insert("accounts", {
+    did: second.did,
+    email: second.email,
+    handle: second.handle,
+    status: second.status,
+    pds_id: second.pdsId,
+    sequence: 2,
+    hosting_generation: 2,
+    data: JSON.stringify(second),
+  });
+  for (const cid of ["genesis", "predecessor", "move"])
+    await db.insert("custody_operations", {
+      did: second.did,
+      cid,
+      operation: "{}",
+    });
+  await insertReceipt({ hosting_generation: 2 });
+  await insertReceipt({ did: second.did });
+  const receipts = [
+    receipt,
+    { ...receipt, hosting_generation: 2 },
+    { ...receipt, did: second.did },
+  ];
+  const keyOf = (row) => `${row.did} ${row.hosting_generation}`;
   await assert.rejects(
     db.remove(
       "custody_observations",
@@ -441,5 +475,10 @@ test("departure schema retains historical placement and the receipt lookup is sc
     );
     assert.deepEqual(receiptReads, [receiptCount]);
   }
-  assert.deepEqual(await db.read("account_departures"), [receipt]);
+  const stored = new Map(
+    (await db.read("account_departures")).map((row) => [keyOf(row), row]),
+  );
+  assert.equal(stored.size, receipts.length);
+  for (const expected of receipts)
+    assert.deepEqual(stored.get(keyOf(expected)), expected);
 });
