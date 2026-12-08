@@ -1,273 +1,129 @@
 # Shared account operation ownership and recovery
 
-Account, registration, security, PLC and both migration orchestrators use shared
-database admissions and fenced execution claims. Mail and supported Better Auth
-OTP operations also coordinate through the [authority database](database.md).
-[Deployment lifecycle](deployment-profiles.md) adds readiness and draining without
-changing the recovery requirements below. Placement reservations use the same authority transactions ([database](database.md)).
+Account, registration, security, PLC, and both migration orchestrators share database-backed admissions and fenced execution claims. Mail delivery, supported Better Auth OTP flows, and placement reservations coordinate through the same authority transactions. For database setup, see [Database configuration and contracts](database.md). Deployment readiness and draining operate alongside these rules without relaxing any recovery requirement; see [Deployment lifecycle](deployment-profiles.md).
 
 ## Authority claim primitives
 
-`authority_operations` separates operation intent and pending external work from
-an execution attempt. `operation_admissions` reserves a resource for that
-operation. Each claim has a worker ID, unique attempt ID, monotonically increasing
-fence and database-clock lease. Registration first admits the normalized email and public handle, target and
-optional recovery key, then binds the reserved DID to that same operation. The
-saved public intent survives an uncertain or acknowledged key allocation before any DID exists.
-The journals used by automatic account, registration, security-deletion and
-managed-migration continuations record their authority operation ID under the
-same fenced transaction. Automatic account, pre-DID, security deletion and managed-migration
-continuations reacquire only that exact pending admission and reread the current
-journal under its fence. An obsolete scheduler snapshot cannot allocate a key or
-start a replacement operation. Scheduled deletion has a separate named admission:
-current deactivated status and the exact nominated deadline must still be due by
-database time in the acquisition transaction, before creating any operation.
-Changed or cancelled schedules create no admission or external attempt. Already
-pending deletion continues through its saved journal; explicit deletion keeps its
-existing authorization rules. Admitted
-reconciliation bypasses the public coalescing map so a matching queued request
-cannot make it await itself.
-Matching local requests coalesce; changed public recovery custody is a conflict.
-Invite codes, passwords and proof secrets are excluded from request digests.
+Entryway separates durable operation intent from transient worker execution so concurrent replicas and crashed processes cannot corrupt account state.
 
-The coordinator defaults to a 120-second execution lease and a 30-second renewal
-interval. `OPERATION_LEASE_MS` (5000 to 600000) overrides the lease; renewal then
-runs every 30 seconds or a quarter of the lease, whichever is shorter. A shorter
-lease lets recovery claim a crashed owner's operation sooner. Local scheduling retains ordered calls within one instance; database
-claims own exclusion between independent instances. Nested work must have the
-same operation, intent and already-bound resource. Named delegated account work
-may reuse its outer operation only for that admitted DID; another DID is rejected. Request digests describe only
-minimal stable public intent; they must never include passwords, proof codes or
-bearer tokens. A digest is not secret storage.
+### Admissions, claims, and journals
 
-Fenced mutations check the current worker, attempt, fence and unexpired lease in
-the same physical transaction as the write, including a check before commit.
-Reads remain available. An expired continuation cannot commit a fenced write.
-Dispatch preflight rejects an observed expired or replaced claim and requires a
-durable pending checkpoint. A process can pause after that check and resume the
-dispatch after expiry: this check does not fence the upstream service. Renewal and release use named store operations; a stale
-release cannot free a successor's admission.
+Two tables coordinate exclusive work:
 
-A pending checkpoint retains admission after an execution failure. Without such
-a checkpoint, expiry retires all admission aliases and allows changed intent to
-start with a fresh operation ID. Already committed local facts remain
-persisted; local mutations involving multiple writes must use one transaction.
-This avoids orphaning an account after a crash before any external obligation.
+- **`authority_operations`** separates durable operation intent and pending external work from individual execution attempts.
+- **`operation_admissions`** reserves a target resource for that operation. Each claim carries a worker ID, a unique attempt ID, a monotonically increasing fence, and a database-clock lease.
 
-No database fence can cancel an HTTP request already sent to an unchanged PDS.
-In particular, observing an active account does not prove an earlier delayed
-activation request has finished: that request could apply after a later
-deactivation. The pinned PDS has no attempt fence or completion receipt for this
-operation. An uncertain attempt retains admission indefinitely until definitive
-reconciliation or authorized operator recovery. A matching status read, lease
-expiry, HTTP cancellation or Entryway process death alone never clears it.
+Operations record their authority identifiers and intent under the following rules:
 
-Each external attempt records the current operation, execution attempt, fence,
-target, method and public intent before dispatch. Acknowledgement stores only an
-explicit public projection; raw tokens, private keys and transport payloads are
-not retained. Resuming an acknowledged step uses its validated projection and
-does not dispatch again. Allocation of another unbound repository key is called
-`replay-safe`, since the first key may already have been allocated; it is never
-misrepresented as proof that the earlier allocation was unapplied.
+- **Registration admission.** Registration first admits the normalized email, public handle, target host, and optional recovery key, then binds the reserved DID to that same operation. Saved public intent survives an uncertain or acknowledged key allocation before any DID exists.
+- **Continuation journals.** Automatic account, pre-DID registration, security deletion, and managed migration continuations record their authority operation ID under the same fenced transaction. They reacquire only that exact pending admission and reread the current journal under its fence, preventing an obsolete scheduler snapshot from allocating keys or starting a replacement operation.
+- **Scheduled deletion.** Scheduled deletion uses a separate named admission. Before creating an operation, the acquisition transaction verifies against database time that the account is still deactivated and the exact nominated deadline is due. Changed or cancelled schedules create no admission or external attempt. Already-pending deletions continue through their saved journal, and explicit deletion keeps its existing authorization rules.
+- **Request coalescing and digests.** Admitted reconciliation bypasses the public coalescing map so a matching queued request cannot block on itself. Matching local requests coalesce, while changed public recovery custody fails with a conflict. Request digests include only minimal stable public intent and exclude invite codes, passwords, proof secrets, proof codes, and bearer tokens.
 
-The one-shot hosted `submitPlcOperation` path also recognizes a narrow completed
-rejection: the response body must be fully consumed and strictly decoded, with
-HTTP 400 `InvalidRequest` and an audited pre-publication PDS invariant message,
-the exact signature-error message bound to the submitted public operation, or the
-exact directory message `If-Match does not match the most recent operation` for a
-submitted operation with a non-empty `prev` (reason `stale-predecessor`). The
-pinned PDS checks operation shape, rotation key, service type/endpoint, signing
-key and handle before publication; the directory rejects that invalid signature
-before its transaction. The `If-Match` refusal is raised before validation and
-before the transaction, so it shows that this request wrote nothing; it does not
-show the operation is absent from the directory, since a duplicate is the head.
-A generic 400 does not establish any of these conditions.
+### Leases, nesting, and fenced writes
 
-This path records `rejected` with only a stable reason, status and error code,
-completes the exact one-shot operation and releases its admission in one fenced
-transaction, then preserves the original 400 response. Prior acknowledged recovery
-attempts and attestations remain intact. Another unfinished obligation, staged
-workflow, stale execution or mismatched attempt prevents settlement. The local
-continuation terminates and its cleanup cannot release a later owner. A crash
-before settlement remains pending; a committed rejection cannot leave an
-acknowledged-but-pending PLC orphan. Unknown errors, malformed or interrupted
-bodies, response loss and errors after publication retain the existing recovery
-requirement. Empty successful replies remain supported. This classification does
-not extend to create, status, migration or other upstream writes.
+The following table summarizes execution lease settings and concurrency boundaries.
 
-Final row/journal changes share transactions. Deletion's feature-owned recovery
-cleanup participates in that final transaction; handle completion also releases
-only the previous handle claim in its transaction. If the process stops after
-local completion but before admission release, reconciliation checks the complete
-journal and exact public intent, nominates the existing acknowledged operation ID,
-then conditionally reacquires that same pending admission. A stale nomination
-cannot create a new operation. It completes local continuation without repeating
-an external effect. Any unresolved external attempt excludes this path.
+| Mechanism | Behavior and limits |
+| --- | --- |
+| Execution lease | Defaults to 120 seconds with a 30-second renewal interval. Set `OPERATION_LEASE_MS` (5000 to 600000 ms) to override the lease; renewal then runs every 30 seconds or one quarter of the lease, whichever is shorter. A shorter lease lets another node recover a crashed owner sooner. |
+| Instance exclusion | Local scheduling keeps ordered calls within one process; database claims enforce exclusion across independent instances. |
+| Nested and delegated work | Nested work must reuse the same operation, intent, and already-bound resource. Named delegated account work may reuse its outer operation only for that admitted DID; any other DID is rejected. |
+| Fenced mutations | Fenced writes verify the current worker, attempt, fence, and unexpired lease inside the same physical transaction, including a check before commit. Reads stay available, and expired continuations cannot commit fenced writes. |
+| Dispatch preflight | Preflight rejects expired or replaced claims and requires a durable pending checkpoint. Because a process can pause after preflight and resume after expiry, preflight does not fence upstream services. Renewal and release use named store operations so a stale release cannot free a successor's admission. |
+| Pending checkpoints | A pending checkpoint retains admission after an execution failure. Without a pending checkpoint, lease expiry retires all admission aliases and lets changed intent start with a new operation ID. Multi-write local mutations use one transaction so a crash before external work cannot orphan an account. |
 
-Ancillary registration evidence outages nominate only durable
-`custody:refresh-pending` markers for the existing account reconciler. Refresh
-uses a separate `custody-observe` admission, so conflicting or uncertain account
-work blocks directory access. Successful observation and marker removal commit
-together; failed refresh retains the marker without activating pending accounts
-or settling external attempts. This is not a new fleet scan.
+### External attempts and upstream fencing limits
+
+No database fence can cancel an HTTP request already sent to an unchanged PDS. Observing an active account does not prove an earlier delayed activation finished, because that delayed request could still apply after a later deactivation. Because the pinned PDS provides no attempt fence or completion receipt for this operation, an uncertain attempt retains admission indefinitely until definitive reconciliation or authorized operator recovery. A matching status read, lease expiry, HTTP cancellation, or Entryway process exit alone never clears an uncertain attempt.
+
+Each external attempt follows strict persistence rules:
+
+- **Pre-dispatch recording.** Before dispatch, Entryway records the operation, execution attempt, fence, target, method, and public intent.
+- **Public-only projections.** Acknowledgement stores only an explicit public projection. Raw tokens, private keys, and full transport payloads are never retained. Resuming an acknowledged step reuses its validated projection without redispatching.
+- **Replay-safe key allocation.** Allocating another unbound repository key is labeled `replay-safe`, because the first key may already exist on the PDS; it is never treated as proof that the earlier allocation did not apply.
+
+### Narrow completed rejections on hosted PLC submission
+
+The one-shot hosted `submitPlcOperation` path recognizes a narrow set of completed rejections when the HTTP response body is fully consumed and strictly decoded as HTTP 400 `InvalidRequest`:
+
+- An audited pre-publication PDS invariant message (the pinned PDS validates operation shape, rotation key, service type and endpoint, signing key, and handle before publication).
+- The exact signature-error message bound to the submitted public operation (the directory rejects that invalid signature before its transaction).
+- The exact directory message `If-Match does not match the most recent operation` for a submitted operation with a non-empty `prev` (recorded with reason `stale-predecessor`). The directory raises this refusal before validation and before its transaction, proving this request wrote nothing without proving the operation is absent from the directory (a duplicate may already be the head).
+
+A generic HTTP 400 response does not meet these conditions. When a rejection matches, Entryway records `rejected` with only a stable reason, status, and error code, completes the exact one-shot operation, releases its admission in one fenced transaction, and returns the original 400 response. Prior acknowledged recovery attempts and attestations remain intact.
+
+This settlement path is excluded if another unfinished obligation, a staged workflow, a stale execution, or a mismatched attempt exists. The local continuation stops, and its cleanup cannot release a later owner. A crash before settlement leaves the operation pending, while a committed rejection cannot leave an acknowledged-but-pending PLC orphan. Unknown errors, malformed or interrupted bodies, response loss, and post-publication errors keep the standard recovery requirement. Empty successful replies remain supported. This classification applies only to one-shot `submitPlcOperation`, not to account creation, status changes, migrations, or other upstream writes.
+
+### Local completion and custody refresh markers
+
+Final row and journal updates share a single transaction. Deletion's feature-owned recovery cleanup runs inside that final transaction, and handle completion releases only the previous handle claim in its transaction.
+
+If a process stops after local completion but before releasing admission, reconciliation verifies the complete journal and exact public intent, nominates the existing acknowledged operation ID, and conditionally reacquires that same pending admission. A stale nomination cannot create a new operation, and reconciliation finishes local cleanup without repeating external work. Any unresolved external attempt excludes this path.
+
+When ancillary registration evidence cannot be read, Entryway writes only durable `custody:refresh-pending` markers for the existing account reconciler rather than scanning the fleet. Refresh acquires a separate `custody-observe` admission, so conflicting or uncertain account work blocks directory access. Successful observation and marker removal commit together; failed refresh retains the marker without activating pending accounts or settling external attempts.
 
 ## Supported operator recovery
 
-The existing Entryway administrator authorization protects `POST
-/_operations/status` and `POST /_operations/recovery`. PDS administrator credentials
-do not authorize these endpoints. Status accepts an affected DID, a normalized
-`email:` resource or an `arrival:<did>` resource, and returns the current safe attempt identifiers and target.
-It also returns the current authorization ID, version and action, when present.
-It does not return request payloads, audit history, credentials or private signing
-material.
+Entryway administrator authorization protects `POST /_operations/status` and `POST /_operations/recovery`. PDS administrator credentials do not authorize these endpoints.
 
-Before authorizing recovery, the operator must establish both:
+`POST /_operations/status` accepts an affected DID, a normalized `email:` resource, or an `arrival:<did>` resource. It returns safe attempt identifiers, the target, and the current authorization ID, version, and action when present. It omits request payloads, audit history, credentials, and private signing material.
 
-1. The old dispatch source cannot resume or submit the old request, including a
-   process paused between the final preflight check and network dispatch.
-2. Every potentially submitted old upstream request has completed or can no
-   longer execute. Stopping and verifying termination of the isolated old
-   Entryway process, followed by draining or stopping the affected upstream,
-   is one supported operational procedure. A definitively received original
-   response can establish completion for that exact request. A status read alone
-   cannot establish it.
+### Recovery preconditions and authorization requests
 
-Submit the exact `operationId`, `externalAttemptId`, `executionAttemptId` and
-`target` returned by status, plus nonsecret audit references
-`dispatcherIsolationReference` and `upstreamDrainReference`. The action is
-`observe` or `retry-if-safe`. The application validates the binding, rejects an
-active execution and rejects stale, mismatched or replayed acknowledgements.
-These audit references are **trusted operator attestations**, not machine-proven
-termination. They must refer to actual recorded isolation and completion evidence.
+Before authorizing recovery, the operator must establish both of the following facts:
 
-An initial authorization has version 1. If an `observe` inspection cannot finish
-an unapplied or safely repeatable step, a later `retry-if-safe` authorization may
-upgrade that same unresolved attempt. Submit the same exact attempt binding and
-both audit references, plus `previousAuthorization: { id, version }` from status.
-Only this monotonic transition is supported: active owners, wrong prior versions,
-replays and downgrades are rejected. The original attestation remains unchanged in
-the attempt's validated authorization history; the upgrade gets a new ID and
-version 2. Authorization survives restart and never declares that an earlier
-request was unapplied by itself.
+1. **Dispatcher isolation.** The old dispatch source cannot resume or submit the old request, including a process paused between the final preflight check and network dispatch.
+2. **Upstream completion or drain.** Every potentially submitted old upstream request has completed or can no longer execute. Stopping and verifying termination of the isolated old Entryway process, followed by draining or stopping the affected upstream, is one supported procedure. A definitively received original response also establishes completion for that exact request. A status read alone cannot establish completion.
 
-An acknowledged receipt is final except for steps listed in
-`observedAcknowledgedSteps` (`incoming-activation` and `incoming-cutover`), whose acknowledgement does not
-show the remote state. For them, while the operation is pending and no worker holds
-its lease, the ownership store's `pendingExternal` reports the acknowledged receipt
-and `approveRecovery` takes the same authorizations; an observed result then
-completes or resends the step as above. The HTTP operator routes reach these receipts
-through the `arrival:<did>` resource.
+To authorize recovery, submit the exact `operationId`, `externalAttemptId`, `executionAttemptId`, and `target` returned by status, the nonsecret audit references `dispatcherIsolationReference` and `upstreamDrainReference`, and an action of `observe` or `retry-if-safe`. Entryway validates the binding, rejects active executions, and rejects stale, mismatched, or replayed acknowledgements. These audit references are trusted operator attestations, not machine-proven termination, and must cite real recorded isolation and completion evidence.
 
-For a staged incoming cutover whose source head changed, the operator can authorize
-`retry-if-safe` for the exact cutover attempt after isolating the old dispatcher
-and draining its upstream request as above. The owner can then review the current
-source head and reapprove it with fresh email proof. Entryway independently checks
-the canonical PLC history, verifies that the old move is excluded and cannot win
-against the reviewed source update, and atomically records the supersession while
-retaining the original receipt and authorization. A new signed move requires fresh
-source authorization. An authorization alone does not supersede a receipt.
+### Authorization upgrades and observed acknowledgements
 
-Approval keeps the account pending. A fresh fenced execution observes the saved
-operation's remote state before acknowledging it or recording a new external
-attempt. Interrupted approval survives restart. There is no timeout-based or
-generic force-clear operation. Pending signup and migration pages retain saved
-identity and destination and explain the operator dependency; retry alone cannot
-clear uncertainty. Unrelated accounts remain available.
+Recovery authorizations follow strict version and state rules:
 
-Recovery observations are operation-specific:
+- **Monotonic upgrades.** An initial authorization has version `1`. If an `observe` inspection cannot finish an unapplied or safely repeatable step, a later `retry-if-safe` authorization can upgrade that same unresolved attempt by sending the same attempt binding, both audit references, and `previousAuthorization: { id, version }` from status. Entryway rejects active owners, wrong prior versions, replays, and downgrades. The original attestation stays unchanged in history, and the upgrade receives a new ID and version `2`. Authorizations survive restart and never by themselves declare an earlier request unapplied.
+- **Observed acknowledged steps.** An acknowledged receipt is final except for steps in `observedAcknowledgedSteps` (`incoming-activation` and `incoming-cutover`), whose acknowledgement does not prove remote state. While the operation is pending and unleased, `pendingExternal` reports the acknowledged receipt and `approveRecovery` accepts the same authorizations; observed state then completes or resends the step. HTTP operator routes reach these receipts through `arrival:<did>`.
+- **Staged incoming cutover with a changed source head.** After isolating the old dispatcher and draining its upstream request, the operator authorizes `retry-if-safe` for the exact cutover attempt. The owner then reviews the current source head and reapproves with fresh email proof. Entryway checks canonical PLC history, verifies that the old move is excluded and cannot win against the reviewed update, and atomically records supersession while keeping the original receipt and authorization. A new signed move requires fresh source authorization; operator authorization alone does not supersede a receipt.
+- **Pending account guarantees.** Approval keeps the account pending until a fresh fenced execution observes remote state and either acknowledges it or records a new external attempt. Interrupted approval survives restart, and no timeout-based or generic force-clear exists. Pending signup and migration pages preserve saved identity and destination context while explaining the operator dependency; retry alone cannot clear uncertainty, and unrelated accounts remain available.
 
-- Registration requires the exact saved genesis PLC CID plus matching target
-  DID and handle. Absent actor with absent PLC identity is unapplied; partial
-  publication or a different head remains pending.
-- Handle and PLC publication compare the recorded operation CID and previous
-  head. Signing an operation for an owner to publish later cannot serialize that
-  later third-party publication; the protocol's PLC previous-CID rule remains.
-- Status/deletion observations follow verified old-request drain and compare the
-  affected target account. They do not prove drain themselves.
-- Managed migration retains the original DID, the repository key from the PLC
-  predecessor, the target key and every journaled PLC operation. The source key
-  remains the original even after a partial-create repair changes the PLC head.
-  Only the existing exact-head/absent-target partial-create repair is allowed; a
-  foreign head is divergence. Snapshot recovery verifies the source CAR signature
-  against that retained key, full record-CID inventories and every blob's bytes,
-  not counts alone. Missing source-key evidence requires operator inspection. Empty
-  `applyWrites` uses `swapCommit` against the observed root. A safe repeated empty
-  write may create a new signed commit/revision; it does not mutate records or
-  blobs and is not exactly-once execution.
-- External migration keeps an unresolved concrete transport attempt at its saved
-  resumable phase. Exact successful import can be acknowledged after full snapshot
-  verification. A partial or divergent import with no proven safe continuation
-  remains pending for operator investigation; it is not silently overwritten.
-  The synthetic source fixture still does not establish independent migration
-  with unmodified external tools.
+### Operation-specific recovery observations
 
-Local proof consumption and its resulting authority change commit together;
-expected invalid attempts retain their existing committed counters. For public PLC
-signing, the candidate remains inside the concrete signer until a fenced physical
-transaction rechecks account authority, consumes confirmation and inserts signing
-history. Ordinary wrong guesses return a rejection result inside that transaction
-and throw after commit, retaining their counters. History/database/fence failures
-roll back proof consumption and release no signature. SMTP and upstream HTTP
-remain outside these transactions.
+Each operation type verifies specific remote facts before resuming:
 
-Signing history means release authorization, not successful HTTP delivery or PLC
-publication. Internal handle and managed move/repair methods instead pass the full
-signed operation to a dedicated persistence callback under existing admission.
-The owning feature commits exact signed bytes/CID, pending obligation and unsigned
-custody history in one fenced transaction before the signer returns for dispatch.
-A failure between history and journal rolls back both; a failure after commit
-resumes the retained signed operation without re-signing or a new email proof.
-Supplied managed operations retain their exact signature and signed CID. Synthetic
-external moves use the same atomic signed-journal seam with fixture provenance.
-Public signing never uses this internal persistence capability.
+- **Registration.** Requires the exact saved genesis PLC CID plus matching target DID and handle. An absent actor with an absent PLC identity is unapplied; partial publication or a different head stays pending.
+- **Handle and PLC publication.** Compares the recorded operation CID and previous head. Signing an operation for an owner to publish later cannot serialize that third-party publication; the PLC previous-CID rule applies.
+- **Status and deletion.** Follows verified old-request drain and compares the affected target account. Observation alone does not prove drain.
+- **Managed migration.** Retains the original DID, the repository key from the PLC predecessor, the target key, and every journaled PLC operation. The source key remains the original even after a partial-create repair changes the PLC head. Only the exact-head and absent-target partial-create repair is permitted; a foreign head is divergence. Snapshot recovery verifies the source CAR signature against that retained key, full record-CID inventories, and every blob's bytes (not counts alone). Missing source-key evidence requires operator inspection. Empty `applyWrites` calls use `swapCommit` against the observed root; a safe repeated empty write can create a new signed commit revision without mutating records or blobs and is not exactly-once execution.
+- **External migration.** Keeps an unresolved concrete transport attempt at its saved resumable phase. An exact successful import is acknowledged after full snapshot verification. A partial or divergent import without a proven safe continuation stays pending for operator investigation and is never overwritten. The synthetic source fixture does not establish independent migration with unmodified external tools.
 
-Response loss after public authorization leaves a spent proof and requires
-fresh confirmation; there is no bearer-proof replay retrieval. Independent
-publication after release cannot be serialized by Entryway.
+### Proof consumption and PLC signing atomicity
 
-The account console's primary email-change forms carry the challenge ID separately
-from the emailed eight-digit code and assemble the compound proof on submission.
-The ID is only a selector: consumption still verifies the code and binds the
-proof to its DID, purpose, email, version, expiry and single-use state. XRPC
-callers continue to submit the full compound token.
+Local proof consumption commits in the same transaction as its authority change, while expected invalid attempts keep their committed failure counters.
+
+- **Public PLC signing.** The unsigned candidate stays inside the concrete signer until a fenced physical transaction rechecks account authority, consumes the confirmation proof, and inserts signing history. Ordinary wrong guesses return a rejection inside that transaction and throw after commit so counters persist. History, database, or fence failures roll back proof consumption and release no signature. SMTP and upstream HTTP stay outside these transactions. Signing history records release authorization, not HTTP delivery or PLC publication. Response loss after public authorization leaves a spent proof and requires fresh confirmation; there is no bearer-proof replay retrieval, and Entryway cannot serialize independent publication after release.
+- **Internal signed operations.** Internal handle changes and managed moves or repairs pass the full signed operation to a persistence callback under existing admission. The owning feature commits the exact signed bytes and CID, pending obligation, and unsigned custody history in one fenced transaction before the signer returns for dispatch. A failure between history and journal rolls back both; a failure after commit resumes the retained signed operation without re-signing or requiring new email proof. Supplied managed operations retain their exact signature and signed CID, and synthetic external moves use the same atomic seam with fixture provenance. Public signing never uses this internal persistence path.
+- **Primary email-change proofs.** Browser forms carry the challenge ID separately from the emailed eight-digit code and combine them server-side on submission. The ID is only a selector: consumption verifies the code and binds the proof to its DID, purpose, email, version, expiry, and single-use state. XRPC callers submit the full compound token.
 
 ## Supported email operations
 
-Operators should expect email for browser sign-in and resend, signup, account
-verification and email changes, password reset and recovery, account deletion,
-PLC confirmation, migration proofs, and authorized administrative messages.
-Requests that cannot identify an eligible account retain their neutral response
-and send no message. Password reset and recovery queue eligible mail for the
-worker, so the response does not expose an SMTP outage. Browser forms can retain
-an issued selector and accept the emailed code; protocol clients can use the
-compound proof token included in the email. SMS signup verification remains a
-separate channel.
+Entryway sends email for browser sign-in and resend, signup, account verification and email changes, password reset and recovery, account deletion, PLC confirmation, migration proofs, and authorized administrative messages.
+
+Requests that cannot identify an eligible account return neutral responses and send no email. Password reset and recovery queue eligible messages for the worker so responses do not expose SMTP outages. Browser forms can keep an issued selector and accept the emailed code, while protocol clients use the compound proof token included in the email. SMS signup verification remains a separate channel.
 
 ## Durable mail attempts
 
-Queueing atomically expires/supersedes older proof messages for the same recipient and
-purpose. Administrative messages are independent and do not supersede proofs or each other. A worker changes a
-queued row to `sending` using a unique attempt ID, claim version and a 30-second
-database-clock lease. Another worker cannot claim an active attempt. A replaced
-or superseded attempt cannot mark delivery or change retry state. Completion clears
-private message content from the row.
-The transport itself receives a formed message and runs outside SQL.
+Queueing a proof message atomically expires and supersedes older proof messages for the same recipient and purpose. Administrative messages are independent and do not supersede proofs or each other.
 
-The existing three-attempt budget, 250/750 ms retry delays, ten-minute code
-lifetime and retention windows remain. An expired sending lease can be retried
-within that budget and lifetime, retaining `delivery_uncertain`. A final attempt
-with an expired lease becomes failed with an unknown delivery outcome and clears
-the stored code. Positive SMTP acknowledgement marks delivery; a negative SMTP
-reply records retryable rejection for 4xx and permanent failure for 5xx. Lost replies and connection errors conservatively
-record an unknown outcome. A retry after uncertainty can deliver duplicate mail;
-this is not exactly-once SMTP delivery.
+A mail worker transitions a queued row to `sending` with a unique attempt ID, claim version, and 30-second database-clock lease. Another worker cannot claim an active attempt, and a replaced or superseded attempt cannot mark delivery or change retry state. Completion clears private message content from the row, and SMTP transport runs outside SQL.
 
-Operators can inspect aggregate delivery status without exposing recipients or
-message content. For either supported database, run the following read-only query
-against the selected authority database; `DeliveryUnknown` indicates an uncertain
-acknowledgement, while `TransportRejected` is a terminal 5xx response. Queued or
-sending rows may be retried by the worker; terminal rows are pruned after the
-retention window. SMTP acceptance does not confirm inbox receipt.
+Delivery attempts follow fixed retry and outcome rules:
+
+- **Retry budget and lifetime.** Mail keeps a three-attempt budget, 250 ms and 750 ms retry delays, a ten-minute code lifetime, and post-completion retention windows.
+- **Expired leases.** An expired `sending` lease can be retried within the attempt budget and lifetime while retaining `delivery_uncertain`. A final attempt whose lease expires becomes failed with an unknown delivery outcome and clears the stored code.
+- **SMTP responses.** Positive SMTP acknowledgement marks delivery; 4xx replies record a retryable rejection; 5xx replies record permanent failure (`TransportRejected`). Lost replies and connection errors record an unknown outcome (`DeliveryUnknown`). Retrying after uncertainty can deliver duplicate mail; SMTP delivery is not exactly-once.
+
+To inspect aggregate delivery status without exposing recipients or message content, run the following read-only SQL query against the authority database. Queued or sending rows remain eligible for worker retry, terminal rows are pruned after the retention window, and SMTP acceptance does not confirm inbox receipt.
 
 ```sql
 SELECT state, last_error_code, delivery_uncertain, COUNT(*) AS messages
@@ -277,114 +133,72 @@ GROUP BY state, last_error_code, delivery_uncertain;
 
 ## Authentication ordering
 
-Account challenge replacement and proof-mail queueing share the same transaction.
-Better Auth's supported send-verification API and its OTP queue callback also
-share one transaction. The callback records queue errors for the wrapper to
-rethrow because the pinned provider catches mail callback errors internally.
-Delivery dispatch happens only after commit. The provider and its persistence
-implementation are unchanged.
+Account challenge replacement and proof-mail queueing commit in the same transaction. Better Auth's supported send-verification API and its OTP queue callback also share one transaction; the callback captures queue errors for the wrapper to rethrow because the pinned provider catches mail callback errors internally. Mail dispatch starts only after commit, leaving the provider and its persistence implementation unchanged.
 
-The email-login feature reserves the current persisted flow's count, cooldown and
-email intent together with the normalized-email budget, provider verification
-and queued mail. The limits remain five requests per flow, five per email per
-ten-minute bucket, and a five-second flow cooldown; codes sent for a handle or
-DID `login_hint` instead use a separate two-per-account automatic budget. Delayed delivery cannot enqueue
-again or overwrite a newer flow intent. Resend resolves its destination from that
-current record. The whole supported verification API runs in the same authority
-transaction boundary used by issuance, including wrong-guess recreation. Expected invalid-code
-responses commit the provider's attempt count and preserve the five-guess limit.
+Email login reserves the persisted flow's count, cooldown, and email intent together with the normalized-email budget, provider verification, and queued mail:
 
-A valid proof is applied only if the persisted email, request count and send time
-still match its flow intent. The final flow save and provider device-account
-association share a transaction; proof cookies are committed afterward. A newer
-email request makes the older result return the current code form with its email,
-counters and application context preserved. It offers verification, resend and
-email correction. Signup and consent preparation cannot restore an older snapshot.
+- **Rate limits.** Standard flows enforce five requests per flow, five requests per email per ten-minute bucket, and a five-second flow cooldown. Automatic codes for a handle or DID `login_hint` use a separate two-per-account budget.
+- **Flow consistency.** Delayed delivery cannot enqueue again or overwrite a newer flow intent, and resends resolve their destination from the current record.
+- **Verification atomicity.** The supported verification API runs in the same authority transaction boundary as issuance, including wrong-guess recreation. Expected invalid-code responses commit the provider's attempt count and preserve the five-guess limit.
+- **Proof application.** A valid proof applies only if the persisted email, request count, and send time still match the flow intent. The final flow save and provider device-account association share a transaction, and proof cookies commit afterward. A newer email request causes an older submission to return the current code form with its email, counters, and application context preserved, offering verification, resend, and email correction. Signup and consent preparation cannot restore an older snapshot.
+
+## Managed migration claims, returns, and retention
+
+Managed account moves between registered hosts coordinate through the shared active DID transfer fence and maintain durable move journals and snapshots.
+
+### Active transfer fence and move identity
+
+Managed migration admission claims the shared active DID transfer fence inside the proof and journal transaction, causing incoming migration admissions to conflict with it. The challenge binds a distinct server-side move ID used by snapshots and retained move journals. A pending move retains the claim, and only terminal placement refusal or verified local cutover releases its matching owner. Authenticated retries may select the saved challenge, while an ambiguous tokenless retry is refused.
+
+### Qualifying managed returns to an existing host
+
+A managed return to a host that already holds an inactive copy of the account requires the latest completed departure from that host to record a saved host identity, an inactive repository head, and a signing key matching the live host. Ambiguous or incomplete departure history, older journals without host identity, and other existing accounts are refused.
+
+A qualifying return executes the following sequence:
+
+1. **Freeze and verify.** Freeze the active source account, confirm it remains inactive, and independently verify both its signed snapshot and the retained signed baseline.
+2. **Import full inventory.** Import the complete source inventory, including edits and deletions, onto the inactive host as an owned and recoverable step.
+3. **Publish PLC update.** After verifying the staged root, retained key, inactive source, and saved intent, publish the exact signed PLC operation and checkpoint its canonical CID before activation and guarded re-signing. A lost PLC response requires uncertain-write recovery and observation of the exact canonical head; a different head requires reconciliation.
+4. **Audit and commit placement.** Re-verify the target's signed repository and saved records, then complete an independent validated PLC audit matching the exact saved return operation, key, endpoint, and authority. Commit the custody observation, retained-source history, placement update, and matching claim release together. A conflicting newer observation or unavailable audit leaves the move pending for reconciliation. Directory keys alone do not establish private-key custody.
+
+Blobs use standard owned upload, checkpoint, and account-status checks; return does not independently read back each target blob.
+
+### Failed checks, acknowledged mismatches, and snapshot retention
+
+Operators must observe strict recovery and storage boundaries for managed moves:
+
+- **Never force-activate on check failure.** If verification checks fail, keep the operation pending; do not manually activate both hosts or overwrite either repository.
+- **Distinguish uncertain attempts from acknowledged mismatches.** Use uncertain-write recovery only when an external attempt is actually uncertain. An acknowledged request whose observed state does not match (such as an acknowledged deactivation or re-sign that had no effect) is not eligible for uncertain-write recovery and is not automatically redispatched. Investigate remote state and escalate for operator reconciliation, because ordinary retry cannot repair it. Observations narrow race windows without making PLC, PDS, and local placement atomic.
+- **Plan storage for retained snapshots.** Repository snapshots, blob snapshots, and move journals remain in the database by operation ID with no automatic expiry or garbage collection. Because they can contain account data and grow with transferred data and repeated moves, protect and capacity-plan database storage and backups accordingly, and never delete snapshots needed for recovery.
+
+### Lifecycle refusals and cancelled drain release rules
+
+Claim release depends on how far the move progressed:
+
+- **Initial admission refusal.** A lifecycle refusal at initial admission releases the claim before any remote work starts.
+- **Later preflight or target-read refusal.** A later refusal retains the claim because an earlier source action or recovery obligation may already exist, and target-dispatch placement checks alone do not prove release is safe.
+- **Cancelled drain abandon.** A cancelled host drain releases the claim when the move has not started, provided all four conditions hold:
+  - The move journal holds no signed operation.
+  - Its only recorded external attempts are settled `probe-target` reads.
+  - Its placement reservation is `reserved` or `refused`.
+  - The account remains on its source host with the status it had at admission.
+
+Destination reads, directory reads, and the custody observation recorded by the move do not block abandon. Abandoning the move leaves every custody row unchanged.
 
 ## Verification and limits
 
-The database controller includes account completion, external-attempt recovery,
-full repository verification, ownership, mail, authentication and login-budget
-contracts on both backends. Separate PostgreSQL processes report distinct process
-and backend IDs and wait on a deliberately held authority transaction before
-contending. Cases cover renewal, takeover, stale writes/releases, restart,
-pre-checkpoint expiry, mail supersession, uncertain delivery, challenge replacement,
-shared budgets, one OTP creating only one new session, and wrong verification
-contending with resend without restoring the old code. Flow cases pause valid
-proofs at verification, account lookup, signup and consent preparation, then check
-safe rejection and successful continuation with the current intent. PostgreSQL-only process
-cases are explicitly skipped on SQLite. Additional independent account-worker
-cases hold a real HTTP fixture response or pause before dispatch; they show
-natural lease expiry, conflict exclusion, unrelated progress, actual old-process
-SIGKILL and exact verified recovery. Their declared two-second fixture lease is
-separate from the unchanged 120-second production default. SQLite and PostgreSQL use the same core
-claim and mail outcomes.
+Focused database and live recovery checks exercise these coordination guarantees across both supported database dialects.
 
-Controlled transport responses isolate mail and route ordering in focused tests;
-they are not SMTP conformance or application replica acceptance. Use the
-[managed testing workflow](testing.md) for real browser, Mailpit, migration and
-application checks. The [deployment profiles](deployment-profiles.md) add bounded
-actual replica checks. Complete production recovery qualification remains separate.
+### Database and worker contract coverage
 
-The real SIGKILL/browser harness runs `before-pds` with the default 120-second
-lease (150-second recovery bound) and `after-pds` with `OPERATION_LEASE_MS=15000`
-(45-second bound); only `before-pds` shows default-lease recovery. It verifies
-old Entryway exit/removal and affected unchanged-PDS stop/restart, captures desktop
-and narrow pending context, attempts a retry that remains pending, and retains
-same-DID/operation, sign-in, OAuth and PDS-write assertions after recovery. The
-managed-migration gate included in `fresh`/`all` checks both consumed-success
-recovery and rejected-request observe-to-retry authorization upgrade, preserving
-record/blob and session/write assertions. Desktop/narrow pending and completion
-outputs support visual inspection; focused diagnostics alone do not replace full
-acceptance. See [implementation limits](implementation-assessment.md#known-limits)
-for the unresolved moderation and credential-lifetime defects.
+The database contract suite tests account completion, external-attempt recovery, full repository verification, ownership, mail, authentication, and login budgets on both SQLite and PostgreSQL. Separate PostgreSQL processes report distinct process and backend IDs and contend on a held authority transaction. Cases cover renewal, takeover, stale writes and releases, restart, pre-checkpoint expiry, mail supersession, uncertain delivery, challenge replacement, shared budgets, one OTP creating only one new session, and wrong verification contending with resend without restoring the old code. Flow cases pause valid proofs at verification, account lookup, signup, and consent preparation to verify safe rejection and continuation with current intent. PostgreSQL-only multi-process cases are skipped on SQLite.
 
-Managed migration admission also claims the shared active DID transfer fence in
-the proof and journal transaction. Incoming admissions conflict with this claim.
-The challenge binds a distinct server-side move ID; snapshots and retained move
-journals use that ID. A pending move retains the claim and terminal placement
-refusal or verified local cutover releases only its matching owner. Authenticated
-retries may select the saved challenge; an ambiguous tokenless retry is refused.
-For operators, a managed return to an existing account requires the latest completed
-departure from that host to have a saved identity, inactive repository head and signing
-key matching the live host. Ambiguous or incomplete departure history and older journals
-without host identity cannot qualify. A qualifying return freezes the current source,
-independently verifies its signed snapshot and the retained signed baseline, then imports
-the complete source inventory onto the inactive host, including edits and deletions. The
-exact import is owned and recoverable. After verifying the staged root, retained key,
-inactive source and saved intent, it publishes the exact signed PLC operation and
-checkpoints its canonical CID before activation and guarded re-signing. A lost PLC
-response requires uncertain-write recovery and observation of the exact canonical
-head; a different head requires reconciliation. Before return placement commits, an
-independent validated PLC audit must match the exact saved return operation, key,
-endpoint and authority. Its custody observation, retained-source history, placement
-and matching claim release commit together. A conflicting newer observation or
-unavailable audit leaves the move pending for reconciliation; directory keys alone
-do not establish private-key custody. Other existing accounts are refused.
-Before snapshot and cutover, managed migration requires the source to be
-observed inactive. Before placement commits,
-it verifies the target's signed repository and saved records again. Blobs use the
-standard owned upload, checkpoint and account-status checks; return does not independently
-read back each target blob.
-If these checks fail, keep the operation pending; do not manually activate both
-hosts or overwrite either repository. Use uncertain-write recovery only when an
-external attempt is actually uncertain. An acknowledged request whose observed
-state does not match (for example an acknowledged deactivation or re-sign that
-had no effect) is not eligible for that procedure and is not automatically
-redispatched. Investigate the remote state and escalate for operator reconciliation;
-ordinary retry cannot repair the acknowledged step. These observations narrow
-race windows but do not make PLC, PDS and local placement atomic.
-Repository and blob snapshots and move journals are retained in the database by operation ID;
-there is no automatic expiry or garbage collection. They can contain account data
-and consume storage proportional to transferred data and repeated moves. Protect
-and capacity-plan database storage and backups accordingly; do not delete snapshots
-needed for recovery. A lifecycle refusal at initial admission releases the claim
-before remote work. A later preflight or target-read refusal keeps the claim: an
-earlier source action or recovery obligation may already exist, and placement's
-target-dispatch checks alone do not prove it is safe to release. A cancelled
-drain releases it instead when the move has not started: its journal holds no
-signed operation, its only recorded attempts are settled `probe-target` reads,
-its reservation is `reserved` or `refused`, and its account is on its source
-host with the status it had at admission. Reads of the destination or the
-directory and the custody observation the move recorded do not count; the
-abandon leaves every custody row as it is.
+Independent account-worker tests hold a real HTTP fixture response or pause before dispatch to verify natural lease expiry, conflict exclusion, unrelated progress, old-process `SIGKILL`, and exact verified recovery. Their two-second fixture lease is separate from the 120-second production default. SQLite and PostgreSQL enforce the same core claim and mail outcomes.
+
+### Live recovery harnesses and remaining limits
+
+Controlled transport responses isolate mail and route ordering in focused tests; they do not establish SMTP conformance or multi-replica acceptance. For browser, Mailpit, migration, and replica checks, see [Testing Entryway](testing.md) and [Deployment lifecycle](deployment-profiles.md). Full production recovery qualification remains separate.
+
+The live `SIGKILL` browser harness runs `before-pds` with the default 120-second lease (150-second recovery bound) and `after-pds` with `OPERATION_LEASE_MS=15000` (45-second bound); only `before-pds` exercises default-lease recovery. It verifies old Entryway exit and removal, affected unchanged-PDS stop and restart, desktop and narrow pending states, a retry that stays pending, and post-recovery assertions for the same DID and operation, sign-in, OAuth, and PDS writes.
+
+The managed-migration gate in `fresh` and `all` tests consumed-success recovery and the rejected-request `observe`-to-`retry-if-safe` authorization upgrade while preserving record, blob, session, and write assertions. Desktop and narrow visual outputs aid inspection without replacing full acceptance. For open moderation and credential-lifetime defects, see [Known limits](implementation-assessment.md#known-limits).

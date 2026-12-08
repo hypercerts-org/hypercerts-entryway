@@ -1,104 +1,73 @@
 # Local acceptance plan
 
-These checks cover the current managed sandbox. They do not close every
-[outstanding acceptance requirement](README.md), and the raw moderation failure
-remains explicit.
+Use this plan to run the local acceptance checks against the managed Atmosphere in a Box (AiaB) sandbox. These checks verify the current sandbox behavior, leave the raw moderation failure explicit, and do not cover every outstanding requirement listed in the [acceptance plans](README.md).
 
-## Preparation
+## Prerequisites and sandbox modes
 
-Use Docker with Compose v2 (`up --wait` support), Deno 2.8.3, Node 24, Git, Python 3, Bash and flock.
+Install Docker with Compose v2 (`up --wait` support), Deno 2.8.3, Node 24, Git, Python 3, Bash, and `flock`.
 
-The main repeatable command is `./tests/local.sh fresh`. It clones pinned AiaB
-into a unique temporary directory, uses an automatically selected subnet and
-a unique project name, runs the complete ordered flow, then removes that exact
-project and its volumes. Set `KEEP_FAILED_SANDBOX=1` to retain failed
-state for diagnosis. Reports stay under `tests/artifacts/<project>/`.
+Runtime services and browser clients run inside Atmosphere in a Box with private DNS and TLS, and Mailpit captures sandbox SMTP. No host port or DNS changes are required.
 
-For persistent debugging:
-Run `./tests/local.sh prepare`, then `./tests/local.sh up`. Preparation downloads
-Deno dependencies and image builds install pinned npm packages. Runtime services
-and browser clients run inside Atmosphere in a Box with private DNS/TLS.
+### Disposable runs with `fresh`
 
-The persistent default project is `hypercerts-entryway`; the network is project
-scoped and `prepare` selects the subnet automatically. The manifest contains
-a fallback subnet but the CLI override governs generated state.
-No host port or DNS changes are required. Mailpit captures sandbox SMTP.
+Run `./tests/local.sh fresh` for a clean, repeatable acceptance pass. It launches five parallel disposable sandboxes so groups run without sharing state, while steps inside each group run in order.
 
-## Ordered acceptance
+Each group clones pinned AiaB into a unique temporary directory, selects an automatic subnet and unique project name, runs its steps, and removes its project and volumes on cleanup. Reports and group logs stay under `tests/artifacts/<run>/<group>` (with `<group>.log` alongside each group directory under `tests/artifacts/<run>/`). Set `KEEP_FAILED_SANDBOX=1` to keep a failed sandbox for inspection.
 
-1. `./tests/local.sh browser`: original registration, account, managed-PDS move,
-   experience, public browser OAuth and access lifecycle journeys.
-2. `./tests/local.sh contracts`: imported Node cases, including integration
-   assertions consuming identities created by the browser run.
-3. `./tests/local.sh migration`: fresh synthetic external source, verified
-   destination owner, custody handoff, journal pauses/restarts, target checks
-   and post-migration OAuth.
-4. `./tests/local.sh interop-profile`: record the raw exit 2 and required missing
-   moderation coordination. `all` checks that this is exactly the predeclared
-   inherited gap before continuing; it does not turn it into a product pass.
-5. `./tests/local.sh plc-recovery`: five provisioning reconciliation cases.
-6. `./tests/local.sh process-crash`: actual signup process kills before and after
-   PDS success, followed by same-DID reconciliation.
-7. `./tests/local.sh authority-drills`: bounded local authority backup/restore,
-   issuer-only skew and coordinated key replacement/restoration.
-8. `./tests/local.sh resilience`: explicitly disrupt Entryway, then restart the
-   core stack with volumes retained. Run alone and last; verify token/resource
-   behavior during outage, restore service and check persistent identity/data.
+The following table lists the five parallel groups run by `./tests/local.sh fresh`.
 
-`./tests/local.sh all` performs preparation and that order on fresh fixture state.
-It is not a reset command. A completed fixture is revisited with
-`./tests/local.sh reverify`; a reviewed interrupted migration can use
-`./tests/local.sh migration-resume`. Errors stop the flow; manual recovery is
-never invoked automatically. `./tests/local.sh down` retains state and volumes.
+| Group       | Ordered steps                                                           | Coverage                                                                            |
+| ----------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `incoming`  | `incoming-public-journey`, `incoming-public-failures`                   | Matches the per-pull-request `incoming` CI job                                      |
+| `journeys`  | `browser`, `contracts`, `resilience`                                    | Browser journeys, Node contract integration, and outage resilience                  |
+| `migration` | `migration`, `interop-acceptance`                                       | Synthetic external migration and declared interop gap check                         |
+| `registry`  | `registry-placement`, `registry-mode-change`, `registry-rotation`       | Matches the per-pull-request `registry` CI job                                      |
+| `faults`    | `plc-recovery`, `process-crash`, `managed-recovery`, `authority-drills` | Provisioning reconciliation, crash recovery, managed recovery, and authority drills |
 
-## Incoming migration
+Only the disposable `fresh` and `fresh-group` commands remove their own volumes during cleanup.
 
-`fresh` runs the `incoming` group in its own disposable project:
-`incoming-public-journey`, then `incoming-public-failures`, the same two targets
-the per-PR `incoming` CI job runs. `./tests/local.sh fresh-group
-incoming-public-journey incoming-public-failures` runs that group alone.
+### Persistent debugging sandbox
 
-1. `incoming-public-journey`: one fresh account moves from an independent stock
-   source PDS into Entryway through public endpoints, with integrity, inventory,
-   PLC and hosting checks, then post-move email-code sign-in and OAuth.
-2. `incoming-public-failures`: refused proofs, taken emails, handles and DIDs,
-   source PLC head changes, a lost `createAccount` response, the pending account,
-   and a restart of Entryway between two admitted steps.
+For persistent debugging, run `./tests/local.sh prepare` followed by `./tests/local.sh up`. Preparation downloads Deno dependencies, and image builds install pinned npm packages.
 
-`fresh` also runs a `registry` group: `registry-placement`, `registry-mode-change`
-and `registry-rotation`, the steps of the per-PR `registry` CI job. Four runs
-are local acceptance only and are not in CI, each alone in its own group:
-`./tests/local.sh incoming-late-cutover` (the pinned capability build),
-`./tests/local.sh fresh-group incoming-two-node` (the incoming journey once on
-the two-node PostgreSQL profile in each node order, as one-off evidence),
-`./tests/local.sh fresh-group registry-placement-two-node` and
-`./tests/local.sh fresh-group incoming-mode-change` (a real mode change in both
-directions with a staged migration across an Entryway restart). The
-[registry gates](../../docs/testing.md#registry-gates) say what each proves.
+The default persistent project is `hypercerts-entryway`. Its network is project-scoped, and `prepare` selects the subnet automatically; the manifest holds a fallback subnet, while the CLI override governs generated state.
 
-One further incoming target runs by hand and is not in CI:
-`./tests/local.sh fresh-group incoming-public-shapes` runs the journey for empty,
-blob-free, blob-bearing and multi-collection repositories. See
-[incoming migration targets](../../docs/testing.md#incoming-migration-targets) for
-what each proves, the known defects and what remains outstanding.
+Run `./tests/local.sh down` to stop containers while keeping state and volumes. Persistent lifecycle commands never reset existing accounts implicitly.
+
+## Ordered acceptance in one sandbox
+
+Run `./tests/local.sh all` to execute `prepare`, `up`, and nine ordered steps against fresh fixture state in a single persistent sandbox:
+
+1. `./tests/local.sh browser`: runs registration, account settings, managed-PDS move, experience, public browser OAuth, and access lifecycle journeys.
+2. `./tests/local.sh contracts`: runs imported Node contract cases, including integration assertions that consume identities created during the browser run.
+3. `./tests/local.sh migration`: runs the synthetic external migration workflow with a fresh fixture source, verified destination owner, custody handoff, journal pauses and restarts, target checks, and post-migration OAuth.
+4. `./tests/local.sh interop-acceptance`: runs `interop-profile` (which exits 2 because moderation coordination is missing) and verifies that the output matches that declared gap before continuing. It does not treat the gap as a product pass.
+5. `./tests/local.sh plc-recovery`: runs five provisioning reconciliation cases.
+6. `./tests/local.sh process-crash`: kills the signup process before and after PDS success, then checks same-DID reconciliation.
+7. `./tests/local.sh managed-recovery`: runs both managed migration recovery modes (consumed success and rejected-request observe-to-retry upgrade).
+8. `./tests/local.sh authority-drills`: runs bounded local authority backup and restore, issuer-only skew, and coordinated key replacement and restoration.
+9. `./tests/local.sh resilience`: disrupts Entryway, then restarts the core stack with volumes retained. Run it alone and last to check token and resource behavior during outage, restore service, and verify persistent identity and data.
+
+`./tests/local.sh all` is not a reset command. Revisit a completed fixture with `./tests/local.sh reverify`, or resume a reviewed interrupted migration with `./tests/local.sh migration-resume`. Any failure stops the sequence; manual recovery never runs automatically.
+
+## Incoming migration and local-only targets
+
+Run the `incoming` group alone with `./tests/local.sh fresh-group incoming-public-journey incoming-public-failures`:
+
+- `incoming-public-journey`: moves one fresh account from an independent stock source PDS into Entryway over public endpoints, checking integrity, inventory, PLC state, hosting, post-move email-code sign-in, and OAuth.
+- `incoming-public-failures`: checks refused proofs, taken emails, handles, and DIDs, source PLC head changes, a lost `createAccount` response, the pending account, and an Entryway restart between two admitted steps.
+
+Additional acceptance targets run locally via `./tests/local.sh fresh-group` or dedicated subcommands rather than on every pull request. Examples include `incoming-public-shapes` (empty, blob-free, blob-bearing, and multi-collection repositories), multi-node profiles (`incoming-two-node`, `registry-placement-two-node`), late-cutover and mode-change runs (`incoming-late-cutover`, `incoming-mode-change`), and host drain runs (`registry-drain`, `registry-drain-cancel`). For the authoritative target list, exact invocations, and CI coverage, see the [testing guide](../../docs/testing.md), [registry gates](../../docs/testing.md#registry-gates), and [incoming migration targets](../../docs/testing.md#incoming-migration-targets).
+
+## Deployment-foundation checks
+
+After `./tests/local.sh fresh`, deployment-foundation acceptance also runs `./tests/local.sh fresh-group database-contracts` and `./tests/local.sh resilience-profiles`. The `resilience-profiles` target requires all three fresh profiles and rejects missing or single-process-only replica evidence. See [deployment lifecycle and bounds](../../docs/deployment-profiles.md).
 
 ## Evidence and boundaries
 
-Reports/screenshots are under `tests/artifacts/`. Keep generated configuration,
-private credentials, CA keys and volume data out of commits. The external flow
-uses a privileged synthetic source adapter; it does not prove compatibility
-with goat or PDS MOOver. Earlier browser cases read the test outbox directly;
-newer experience cases use Mailpit. Report actual results in the PR or final
-handoff, distinguishing wrapper equivalence from the failing moderation requirement.
-Historical spike reports establish provenance only.
+Store reports and screenshots under `tests/artifacts/`. Keep generated configuration, private credentials, certificate authority (CA) keys, and volume data out of commits.
 
-Use `fresh` for a clean replay. Persistent lifecycle commands never reset existing
-accounts implicitly. Only the explicitly disposable `fresh` command removes its
-own volumes during cleanup.
-
-Deployment-foundation acceptance additionally runs `./tests/local.sh database-contracts`
-and `./tests/local.sh resilience-profiles` after `fresh`. The latter requires all
-three fresh profiles and rejects missing or single-process-only replica evidence.
-See [deployment lifecycle and bounds](../../docs/deployment-profiles.md). Existing
-raw moderation and [credential-lifetime limits](../../docs/implementation-assessment.md#known-limits)
-remain unresolved.
+- **Synthetic external fixture:** The `migration` flow uses a privileged synthetic source adapter and does not test compatibility with `goat` or PDS MOOver.
+- **Mailbox delivery:** Earlier browser cases read the test outbox directly, while newer experience cases read Mailpit.
+- **Reporting:** Record actual command results in the pull request or final handoff, distinguishing wrapper equivalence from the failing moderation requirement.
+- **Known limits:** Raw moderation coordination and [credential-lifetime limits](../../docs/implementation-assessment.md#known-limits) remain open.

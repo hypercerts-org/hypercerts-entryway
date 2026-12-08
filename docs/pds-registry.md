@@ -1,0 +1,598 @@
+# PDS registry operations
+
+Entryway manages Personal Data Server (PDS) hosts exclusively through its database-backed registry. This guide covers staging, verifier policies, empty-stock association, authority activation, host health monitoring, incident notifications, successor revisions, draining and retirement, and registry keyring rotation.
+
+For database backend configuration and schema details, see [Database configuration](database.md). For container setup, environment variables, and Railway deployment, see [Deploying Entryway](deployment.md).
+
+## Registry authority model
+
+The registry is the only authority mode in Entryway:
+
+- **No static host list.** Service configuration carries no `pds` list, and startup refuses any configuration file containing a `pds` key (`StaticPdsConfigurationUnsupported`). The former mode environment variable is no longer read. Hosts exist only as registry records.
+- **Bootstrap and serving phases.** The schema stores a single authority phase row: `bootstrap` until an operator explicitly activates the authority, and `registry-serving` afterward. A missing, duplicated, or unrecognized phase fails startup. There is no static-to-registry conversion; start any new registry authority from a fresh database.
+- **Bootstrap runtime surface.** Before activation, Entryway starts only health, readiness, and globally authenticated registry administration routes, plus the health notification worker. Account routes, synthetic clients, product mail, and reconciliation workers do not start until the authority enters `registry-serving` and nodes restart.
+- **Global administrator authentication.** Every registry CLI command uses the global Entryway administrator password (`ADMIN_PASSWORD`) via `--auth-file`. There is no narrower credential tier, and host callback credentials never grant administrator access.
+- **Protected CLI inputs.** `scripts/pds-registry.mjs` requires a verified `https` origin, rejects HTTP redirects, and reads secrets and JSON request payloads only from regular files with mode `0600` (unreadable and unwritable by group and others, up to 64 KiB) — never from command-line arguments.
+
+## Stage a PDS configuration
+
+Staging records a host's configuration and credentials without associating the host or enabling account placement. Inbound pairing remains unobserved (`inbound: "unproven"`).
+
+Follow these host identity and URL rules when preparing a stage request:
+
+- Supply a supported `did:plc` or `did:web` service DID and HTTPS `publicUrl` and `internalUrl` values. Unknown DID methods and encoded endpoint paths fail closed.
+- For the stock PDS profile, `publicUrl` must be an HTTPS origin with no path. Entryway uses the canonical URL for transport and OAuth resources and its origin without a trailing slash as the exact PLC service endpoint required by the reference PDS.
+- A staged host nominated by a root URL is identified by its origin; a staged host nominated with a path keeps that exact URL. Previously saved offers and signed operations keep their recorded endpoint.
+- Never restage an already associated host; update it with a successor revision as described in [Change an associated host](#change-an-associated-host).
+
+### Configure the registry keyring
+
+Mount a protected JSON keyring file on every Entryway node and set `PDS_REGISTRY_KEYRING_FILE` to its path before starting the nodes. In the container image, you can set `PDS_REGISTRY_KEYRING` to the JSON contents instead; see [Deploying Entryway](deployment.md).
+
+- The file must be a regular file, readable by the service, and unreadable and unwritable by group and others (`0600`). Symlinks pointing to a protected mount are supported.
+- Supply keys through your secret manager in this format:
+
+  ```json
+  {
+    "activeKeyId": "key-2026",
+    "keys": {
+      "key-2026": "<base64-encoded-32-byte-key>"
+    }
+  }
+  ```
+
+Retain every referenced encryption and request-replay key on every node, including after changing `activeKeyId`. Startup refuses to serve if any stored key reference is unavailable. To retire an older key, see [Rotate the registry keyring](#rotate-the-registry-keyring).
+
+### Stage and inspect the host
+
+Write the global administrator password to a `0600` file, then write the stage request to a second `0600` JSON file:
+
+```json
+{
+  "host": {
+    "hostId": "pds-new",
+    "serviceDid": "did:web:pds.example.org",
+    "publicUrl": "https://pds.example.org",
+    "internalUrl": "https://pds.internal.example.org",
+    "order": 10,
+    "stagedIncomingMigration": false
+  },
+  "credentials": {
+    "outboundPassword": "<PDS-admin-password>",
+    "inboundToken": "<32-random-bytes-as-unpadded-base64url>"
+  },
+  "expectedRevision": 0,
+  "idempotencyKey": "<unique-request-id>"
+}
+```
+
+Observe these rules when populating the stage request:
+
+- **Distinct secrets.** Generate `inboundToken` as 32 random bytes encoded as unpadded base64url and deliver it to the PDS operator through a protected channel. The global administrator password, existing host administrator credentials, `outboundPassword`, and `inboundToken` must all be distinct.
+- **Revisions and idempotency.** Set `expectedRevision` to `0` for a new host. Retrying with the same `idempotencyKey` and identical input returns the original revision; changing the input conflicts. To stage another revision for an unassociated host, pass the current revision and a new `idempotencyKey`. Store these request IDs with your deployment records.
+- **Capability flag.** Omitting `stagedIncomingMigration` defaults to `false`. Setting it to `true` is only an untrusted candidate claim and does not verify staged-migration support.
+- **No authority granted.** Staged credentials grant no callback authority and no global administrator access.
+
+To stage the host and inspect registry status and host listings, run:
+
+```sh
+node scripts/pds-registry.mjs stage --url https://entryway.example.org --auth-file /secure/admin --request-file /secure/stage.json
+node scripts/pds-registry.mjs status --url https://entryway.example.org --auth-file /secure/admin
+node scripts/pds-registry.mjs list --url https://entryway.example.org --auth-file /secure/admin
+```
+
+### Configure the outbound verifier policy
+
+Before running an outbound check, mount a protected JSON target allowlist on every node and set `PDS_REGISTRY_TARGETS_FILE` to its path, and provide an explicit PEM certificate authority (CA) bundle via `PDS_REGISTRY_CA_FILE`. In the container image, `PDS_REGISTRY_TARGETS` and `PDS_REGISTRY_CA` accept the document contents instead; see [Deploying Entryway](deployment.md).
+
+- **Allowlist format and permissions.** Map each exact HTTPS origin to a nonempty ordered list of approved IP addresses, using the same `0600` regular-file protection as the keyring:
+
+  ```json
+  {
+    "https://pds.example.org": ["192.0.2.10"],
+    "https://pds.internal.example.org": ["192.0.2.11"]
+  }
+  ```
+
+- **Strict transport verification.** Outbound checks dial the first approved IP address for each origin, verify the URL hostname against the TLS certificate using the explicit PEM CA bundle (not ambient system roots), reject HTTP redirects, and never fall back to DNS.
+- **Startup snapshot and linearization.** Each process loads a startup snapshot of its target allowlist and CA bytes; edits take effect only after restart. Outbound registry calls authorize the saved host revision against the database verifier-policy generation and consumed association evidence immediately before dispatch. That check is the linearization point: a later policy transition blocks new authorizations without cancelling an already-authorized request.
+- **Policy generations and transitions.** The target allowlist, CA bundle, and fixed verification settings form a fingerprint. The first check initializes generation `1`. Changing verifier policy, or restaging an unassociated host, requires an explicit transition that invalidates pending and previous checks (including returning to an older fingerprint). A successor of an associated host is checked under the serving revision's policy without a transition.
+
+To inspect the current database policy generation and a node's intended fingerprint, then commit a policy transition, run:
+
+```sh
+node scripts/pds-registry.mjs policy-status --url https://entryway.example.org --auth-file /secure/admin --host pds-new
+node scripts/pds-registry.mjs policy --url https://entryway.example.org --auth-file /secure/admin --host pds-new --revision 1 --expected-generation <current-generation> --fingerprint <intended-fingerprint>
+```
+
+### Export trust settings and run the outbound check
+
+Export Entryway's public trust settings for the PDS operator, wait for the operator to apply them and restart the PDS, and then check the exact staged revision:
+
+```sh
+node scripts/pds-registry.mjs trust --url https://entryway.example.org --auth-file /secure/admin
+node scripts/pds-registry.mjs check --url https://entryway.example.org --auth-file /secure/admin --host pds-new --revision 1
+```
+
+The staged revision binds a public manifest fingerprint to both endpoints, the trust settings, the capability claim, and the credential versions.
+
+The outbound check performs these steps:
+
+1. Verifies the service DID and OAuth protected-resource identifier and issuer at both `publicUrl` and `internalUrl`.
+2. Only if both checks pass, calls the stock PDS `com.atproto.admin.getAccountInfos` endpoint with the revision's stored outbound administrator password.
+
+This authenticated Entryway-to-PDS read is the required check for an unchanged stock PDS. It neither sends nor proves receipt of a PDS-to-Entryway callback.
+
+The check records its direction, generation, receipt ID, manifest fingerprint, and verifier policy for that revision, and exits nonzero on failure. Receipts expire 10 minutes after the check starts. Starting a new check immediately invalidates the previous result and supersedes any in-flight attempt so a late response cannot overwrite it.
+
+### Reauthorize after a verifier policy change
+
+After changing the verifier policy (`PDS_REGISTRY_TARGETS` or `PDS_REGISTRY_CA`) for an already associated host:
+
+1. Restart every Entryway node with the updated target allowlist and CA bundle.
+2. Run `policy-status` and `policy` to advance the host's verifier policy generation.
+3. Run `check` against the serving revision to obtain a fresh passing receipt under the new policy generation.
+4. Write a `0600` request file using the revision and policy generation from the receipt:
+
+   ```json
+   {
+     "revision": 1,
+     "policyGeneration": 2,
+     "receiptId": "<check-receipt-id>",
+     "idempotencyKey": "<unique-key>"
+   }
+   ```
+
+5. Run `reauthorize`:
+
+   ```sh
+   node scripts/pds-registry.mjs reauthorize --url https://entryway.example.org --auth-file /secure/admin --host pds-new --request-file /secure/reauthorize.json
+   ```
+
+Reauthorization restores outbound authorization for the existing revision while retaining its association, credentials, account targets, and lifecycle. New account placement also requires fresh passing health samples under the new policy. If another policy transition invalidates the receipt before reauthorization, run a new `check` and use a new `idempotencyKey`.
+
+## Associate an empty stock PDS
+
+Association records host membership in the registry after explicit operator attestation. Attestation alone grants no membership or callback authority, and association leaves account placement disabled.
+
+1. Inspect the staged host to verify its service DID, both endpoints, manifest fingerprint, outbound check results, and receipt expiry:
+
+   ```sh
+   node scripts/pds-registry.mjs show --url https://entryway.example.org --auth-file /secure/admin --host pds-new
+   ```
+
+2. Confirm four facts with the PDS operator through your out-of-band relationship:
+   - The host is empty.
+   - The exact manifest fingerprint was applied.
+   - The inbound credential version was applied.
+   - The PDS was restarted before the outbound check ran.
+
+   The outbound read does not prove emptiness, physical equivalence of the public and internal endpoints, or inbound credential use (`inbound: "unproven"` is expected). For details, see [Limits of the stock check](#limits-of-the-stock-check).
+
+3. Prepare a `0600` JSON attestation file containing `revision`, `receiptId`, a unique `idempotencyKey`, and all four confirmations set to `true`:
+
+   ```json
+   {
+     "revision": 1,
+     "receiptId": "<check-receipt-id>",
+     "idempotencyKey": "<unique-key>",
+     "emptyStock": true,
+     "manifestApplied": true,
+     "callbackCredentialApplied": true,
+     "restartedBeforeCheck": true
+   }
+   ```
+
+4. Record the attestation:
+
+   ```sh
+   node scripts/pds-registry.mjs attest --url https://entryway.example.org --auth-file /secure/admin --host pds-new --request-file /secure/attest.json
+   ```
+
+5. Prepare a separate `0600` JSON association file with `revision`, the returned `attestationId`, and a unique `idempotencyKey`:
+
+   ```json
+   {
+     "revision": 1,
+     "attestationId": "<attestation-id>",
+     "idempotencyKey": "<unique-key>"
+   }
+   ```
+
+6. Associate the host and verify the result:
+
+   ```sh
+   node scripts/pds-registry.mjs associate --url https://entryway.example.org --auth-file /secure/admin --host pds-new --request-file /secure/associate.json
+   node scripts/pds-registry.mjs show --url https://entryway.example.org --auth-file /secure/admin --host pds-new
+   ```
+
+The association transaction verifies the current passing receipt for the exact host and revision, rechecks the manifest, verifier policy, and expiry, and saves the association with placement disabled:
+
+- Missing, failed, expired, superseded, or other-host receipts are rejected even with an operator attestation.
+- In `bootstrap` phase, association requires no product records. In `registry-serving` phase, association checks retained host references (see [Inspect retirement blockers and reference reconciliation](#inspect-retirement-blockers-and-reference-reconciliation)). Both phases reject conflicting historical aliases.
+- Exact retries return their original result; use a new `idempotencyKey` for any new request.
+- Association does not enable account serving or placement.
+
+## Activate a fresh registry authority
+
+Before activating a fresh, empty registry authority, stage, check, attest, and associate at least one empty stock PDS host.
+
+1. Write `{"expectedGeneration":1,"commandKey":"<unique-key>"}` to a `0600` file, then activate the authority and confirm the phase transition:
+
+   ```sh
+   node scripts/pds-registry.mjs activate --url https://entryway.example.org --auth-file /secure/admin --request-file /secure/activate.json
+   node scripts/pds-registry.mjs phase --url https://entryway.example.org --auth-file /secure/admin
+   ```
+
+   `activate` switches the shared authority phase from `bootstrap` to `registry-serving` once.
+
+2. Stop and drain every bootstrap node, then restart every node with the same registry keyring, target allowlist, CA bundle, and public signing configuration. Old bootstrap processes continue exposing only administration and health routes until restarted.
+
+3. Once `show --host pds-new` reports healthy, fresh samples, enable placement on the host. Write a `0600` file using the current `revision` and `lifecycleVersion` from `show`, then run `lifecycle`:
+
+   ```json
+   {
+     "command": "enable",
+     "revision": 1,
+     "expectedLifecycleVersion": 0,
+     "commandKey": "<unique-key>"
+   }
+   ```
+
+   ```sh
+   node scripts/pds-registry.mjs lifecycle --url https://entryway.example.org --auth-file /secure/admin --host pds-new --request-file /secure/lifecycle.json
+   ```
+
+Key serving and placement rules:
+
+- A serving authority can run with zero enabled hosts; new placement requests fail until an operator enables a healthy associated host.
+- `enable` verifies consumed association evidence, current verifier policy, and fresh passing health results on both endpoints.
+- Placement selects eligible enabled, healthy, trusted hosts by configured `order` ascending and then `hostId`, and rejects any ineligible explicit target.
+- A signup targeting an ineligible host (such as a draining host) fails with `PdsLifecycleIneligible` (HTTP 409) and leaves no saved signup, email claim, or host reservation, so the user can sign up again immediately on another host.
+- Lifecycle changes (`enable`, `drain`, `retire`) use an internal lifecycle version and audited transition contract.
+
+## Observe registered host health
+
+Entryway probes each associated host's public and internal `/xrpc/_health` endpoints without credentials. The same approved IP allowlist and explicit CA bundle used for outbound verification apply, and HTTP redirects are rejected.
+
+The following table lists the health-sampler settings to configure identically on every node:
+
+| Variable | Default | Accepted range | Constraint |
+| --- | --- | --- | --- |
+| `PDS_HEALTH_INTERVAL_MS` | `10000` | `1000`–`600000` ms | `2 × interval + timeout < 45000` ms |
+| `PDS_HEALTH_TIMEOUT_MS` | `3000` | `100`–`10000` ms | Must allow a scheduler tick before the 45-second due window |
+
+Plan fleet capacity and interpret health observations using these rules:
+
+- **Concurrency and cycle sizing.** Each Entryway process probes at most 4 hosts concurrently and rotates their starting order. For `N` associated hosts, allow at least `ceil(N / 4) * timeout` plus database and scheduling overhead for a full cycle. If that duration plus twice the interval approaches 45 seconds, observations can go stale; add node capacity or reduce host count and monitor freshness.
+- **Fencing and state transitions.** The database fences duplicate samplers and records sample start time, outcome, and freshness (`show` reports safe health status). Two consecutive passing aggregate observations establish or restore `healthy`; three consecutive failures establish `unhealthy`; observations expire after 45 seconds.
+- **Split failures and lifecycle isolation.** A split observation reports which route (public or internal) failed. Health observations never automatically enable placement or change lifecycle state.
+
+## Health incident notifications
+
+Mount a protected `0600` JSON contacts file on every Entryway node with identical contents and set `PDS_HEALTH_CONTACTS_FILE` to its path (or set `PDS_HEALTH_CONTACTS` in the container image). Restart every node after changing contacts, and configure SMTP delivery as described in [SMTP delivery configuration](deployment-profiles.md#smtp-delivery-configuration).
+
+```json
+{
+  "fleet": "entryway-ops@example.org",
+  "hosts": {
+    "pds-new": "pds-ops@example.org"
+  }
+}
+```
+
+Health incidents follow these notification and freshness rules:
+
+- **Opening and recovery obligations.** The first failed aggregate observation opens an incident and creates a durable notice obligation for each role (`fleet` and the host contact). Additional failures while the incident is open create no extra opening notices. Two passing aggregate observations close the incident and create recovery obligations.
+- **Deduplication and ordering.** If both roles resolve to the same normalized email address, Entryway sends one message per transition. A recovery notice waits until that recipient's opening notice is delivered or permanently failed, and sends to the recorded opening recipient. A missing contact remains an unresolved obligation visible in `show` until contacts are configured and nodes restart.
+- **Outbox retry behavior.** Health notices share the durable mail outbox without OTP expiry or supersession. Transient rejections and unknown outcomes retry with backoff up to 5 minutes; permanent rejections remain visible as `failed` for operator attention (recovery notices may still be attempted to that address). A lost SMTP acknowledgement can cause a duplicate message even though intent is deduplicated; delivery is not exactly once. Status exposes roles and states, never email addresses.
+- **Stale-monitoring sweep.** An independently scheduled database-fenced sweep opens a monitoring-stale incident when an associated host has not produced a completed sample for 45 seconds (a host with no sample uses its association time as the initial deadline). The sweep examines up to 50 hosts per pass and persists its cursor; ensure enough capacity to visit all hosts within the 45-second window. Two later passing samples close the incident.
+- **External monitoring required.** This worker cannot send notices during a complete Entryway or database outage; maintain external outage monitoring.
+
+## Change an associated host
+
+To update an already associated host — rotating its outbound PDS admin password, rotating its inbound callback token, or changing its `stagedIncomingMigration` mode — stage and promote a successor revision. The host keeps its association, accounts, lifecycle, and historical revisions, and serves the new revision only after promotion. All commands require the global administrator password.
+
+### Stage, verify, and promote a successor
+
+1. **Stage a successor.** Write a `0600` request file like a `stage` request with `hostId`, `serviceDid`, `publicUrl`, `internalUrl`, and `order` unchanged (changing any of them fails with `PdsSuccessorIdentityChanged`, HTTP 409). Set `expectedRevision` to the host's current `revision` from `show`, supply a new `idempotencyKey`, include only changed secrets (omitted secrets carry forward from the serving revision, including a revoked inbound token carried forward as revoked), and state `stagedIncomingMigration` explicitly (omitting it sets `false`). A successor that changes nothing is refused as an invalid request. Run:
+
+   ```sh
+   node scripts/pds-registry.mjs stage-successor --url https://entryway.example.org --auth-file /secure/admin --request-file /secure/successor.json
+   ```
+
+   Staging leaves the serving revision, lifecycle, verifier policy, and health untouched.
+
+2. **Apply the change on the PDS and restart it.** Entryway never writes to the PDS. Update the PDS administrator password, callback token, or build on the host and restart it.
+
+3. **Check the candidate revision.** Run `check` on the candidate revision using the serving verifier policy:
+
+   ```sh
+   node scripts/pds-registry.mjs check --url https://entryway.example.org --auth-file /secure/admin --host pds-new --revision <candidate-revision>
+   ```
+
+   Entryway performs no test write. Verifier policy transitions and reauthorization are refused while a candidate revision is pending.
+
+4. **Review in-flight work.** Run `show --host pds-new` and inspect:
+   - `candidate`: lists the candidate revision and which dimensions change (`outbound`, `inbound`, `mode`).
+   - `unfinished`: counts claimed incoming migrations and reservations whose destination is this host.
+   - Managed moves whose **source** is this host: these are not included in `unfinished`, yet promoting the host strands them too.
+
+5. **Promote the candidate.** Write a `0600` request file referencing the candidate's latest passing, unexpired `receiptId`:
+
+   ```json
+   {
+     "revision": 2,
+     "receiptId": "<check-receipt-id>",
+     "idempotencyKey": "<unique-key>",
+     "configurationApplied": true,
+     "restartedBeforeCheck": true
+   }
+   ```
+
+   Add `"modeDeclared": true` if and only if `stagedIncomingMigration` changes; a missing or surplus `modeDeclared` fails as an invalid request. Then run:
+
+   ```sh
+   node scripts/pds-registry.mjs promote --url https://entryway.example.org --auth-file /secure/admin --host pds-new --request-file /secure/promote.json
+   ```
+
+   Promotion updates only the serving revision and the verifier policy's revision. Lifecycle stays unchanged, and health does not carry forward: the host is excluded from new placements until two passing health samples arrive under the new revision (about two health intervals; a single-host fleet refuses signups meanwhile). Between the PDS restart and promotion, administrator calls for existing accounts still use the old credential and may fail.
+
+6. **Optional: Withdraw a pending candidate.** To abandon an unpromoted candidate, write `{"revision":2,"commandKey":"<unique-key>"}` to a `0600` file and run:
+
+   ```sh
+   node scripts/pds-registry.mjs withdraw --url https://entryway.example.org --auth-file /secure/admin --host pds-new --request-file /secure/withdraw.json
+   ```
+
+   Withdrawal is safe to repeat and restores the serving revision as the staged revision. A withdrawn candidate cannot be checked or promoted.
+
+### Change staged incoming migration mode
+
+A mode change is any successor whose `stagedIncomingMigration` differs from the serving revision. Entryway provides no drain specifically for a restart, upgrade, or mode change.
+
+- Both `stage-successor` and `promote` fail with `PdsModeChangeBlocked` (HTTP 409) while any unfinished work targets the host: a claimed incoming migration, a reserved or dispatched incoming-arrival reservation, an external import, a managed move whose destination is this host, a signup, or a standalone signing-key reservation whose operation is incomplete.
+- Managed moves whose source is this host are not counted in this block and are stranded as pinned work upon promotion.
+- Once unfinished work finishes, the mode change succeeds. Any unclaimed incoming offer prepared under the old revision fails with `ArrivalDestinationChanged`; the user prepares the arrival again once the host is healthy under the new revision.
+
+### Saved work and revision pinning
+
+Promotion never updates revision pins on in-progress work; started work remains on its original revision and never switches credentials:
+
+- **Unclaimed and undispatched work.** Unclaimed incoming offers fail with `ArrivalDestinationChanged`, and reserved but undispatched registration, import, or move reservations on the old revision are refused.
+- **Claimed and dispatched work.** Claimed arrivals, dispatched signups, and managed moves (including managed moves where this host is the source) are refused before any further request to the host and stay pending until operator recovery; no CLI command releases them.
+- **External imports.** Only an external import's first dispatch checks the serving revision. Subsequent calls are not refused by promotion alone, but they use the destination client's configured origin and administrator password; rotating the PDS password causes later calls to fail until operator recovery (`OperationRecoveryRequired`). Stranded items in `unfinished` also block later mode changes and host retirement.
+- **Settled accounts.** Settled accounts and account-scoped operations without a saved revision follow the host's serving revision.
+
+### Rotate the outbound PDS admin password
+
+1. Have the PDS operator generate a new administrator password and deliver it through a protected channel.
+2. Wait until `show` reports nothing in `unfinished` and no managed moves out of the host are active.
+3. Stage a successor with the new `outboundPassword`, have the PDS operator update the password and restart the PDS, run `check`, and then run `promote`.
+
+Administrator calls for existing accounts fail during the window between the PDS restart and promotion. Any external import still running fails with `OperationRecoveryRequired` once the password changes unless its client configuration matches.
+
+### Rotate or revoke the inbound callback token
+
+To rotate the inbound callback token:
+
+1. Generate 32 random bytes as unpadded base64url (never reused from another host) and deliver it to the PDS operator through a protected channel.
+2. Stage a successor with the new `inboundToken`, configure and restart the PDS, run `check`, and run `promote`.
+
+The old token verifies until promotion and the new token verifies afterward. Because the stock check does not exercise the inbound token (`inbound: "unproven"`) and the reference PDS does not send it today, rotating updates only Entryway's stored verifier.
+
+Entryway does not automatically revoke the superseded token. Once nothing needs it, permanently revoke it:
+
+```sh
+node scripts/pds-registry.mjs revoke-callback --url https://entryway.example.org --auth-file /secure/admin --host pds-new --revision <revision>
+```
+
+Revocation applies by token across the host:
+
+- Every stored credential row for that host with the same token is revoked across active, pending, and superseded revisions, so the token is never valid again on that host.
+- The command uses global administrator authentication and is safe to repeat to finish a partly revoked host.
+- Staging a successor with a revoked or reused token, or promoting a candidate whose token was revoked on another revision, fails with `OperationConflict` (HTTP 409). Omitting `inboundToken` on a successor carries a revoked token forward as revoked and can be staged and promoted normally.
+- Revocation does not change the outbound PDS password, prove inbound callbacks, or grant administrator routes. Keep the global administrator password separate from every host's inbound and outbound secrets.
+
+### Limits of the stock check
+
+Entryway verifies a host only through the stock check: service DID, OAuth authorization-server metadata on both URLs, and an authenticated administrator read using the stored password. It cannot detect a different backend placed behind the same URLs that returns the same DID and accepts the same password. Plain restarts and upgrades are not re-checked because health sampling is unauthenticated. Operators confirm PDS builds out of band.
+
+## Drain and retire a host
+
+To retire a PDS host cleanly, drain its accounts onto an eligible destination host, confirm that no placements or open operations remain, explicitly release retained obligations, and then run `lifecycle` with `retire`. Neither `release-retention` nor `retire` contacts any PDS or deletes data or backups.
+
+### Stop new placements or start a managed host drain
+
+You have two draining options:
+
+- **Stop new placements only (`lifecycle` with `"command": "drain"`).** Immediately prevents new accounts from landing on the host without moving existing accounts. Existing accounts and operations keep their saved target.
+- **Start an automated host drain (`drain-start`, `POST /admin/pds-registry/hosts/:hostId/drain`).** Transitions the host to `draining` (stopping new placements) and creates a drain run with one item per account on the host.
+
+To start a managed drain, write a `0600` request file containing these exact four fields:
+
+```json
+{
+  "revision": 1,
+  "expectedLifecycleVersion": 1,
+  "targetHostId": "pds-new",
+  "commandKey": "<unique-key>"
+}
+```
+
+Run `drain-start`:
+
+```sh
+node scripts/pds-registry.mjs drain-start --url https://entryway.example.org --auth-file /secure/admin --host pds-old --request-file /secure/drain-start.json
+```
+
+`targetHostId` must name an enabled, eligible destination host that can accept accounts immediately. Sending the exact same request again returns the original run.
+
+- `PdsDrainConflict` (HTTP 409) is returned when `commandKey` is reused with different parameters, `targetHostId` equals the source host, or a second run is started while one is active (when naming the current revision and lifecycle version).
+- `OperationConflict` (HTTP 409) is returned for a stale `revision` or `expectedLifecycleVersion`, an ineligible `targetHostId`, or an unknown host.
+
+After `drain-start`, Entryway moves active accounts one at a time without user action or further commands:
+
+- Inactive accounts (such as deactivated accounts) are not moved and report `DrainAccountIneligible`.
+- A move starts only while the source host is healthy (`sourceReadable`) and the destination can accept accounts (`destinationEligible`). Until both hold, remaining accounts wait without contacting either PDS.
+
+### Monitor or cancel a drain run
+
+Inspect the active run (or the most recent run if none is active) with `drain-status` (`GET /admin/pds-registry/hosts/:hostId/drain`):
+
+```sh
+node scripts/pds-registry.mjs drain-status --url https://entryway.example.org --auth-file /secure/admin --host pds-old
+```
+
+A host with no drain run returns `{"drain":null}`. Otherwise, the response includes:
+
+- Run identity and state: `hostId`, `id`, `state` (`active`, `cancelled`, or `complete`), `targetHostId`, and `version`.
+- Item counts (`counts`): `pending` (waiting to start), `admitted` (started and unfinished), `complete` (moved), `cancelled`, and `abandoned`.
+- `finishing`: `0` unless `state` is `cancelled`, in which case it equals the count of `admitted` moves still finishing (included on `drain-start` and `drain-cancel` responses as well).
+- `errors`: up to 50 accounts carrying an error, each with `did` and `errorCode`.
+- `gate` (for active runs): `sourceReadable` and `destinationEligible`.
+
+`show --host <host-id>` includes the same `drain` status alongside `retirement`.
+
+To cancel an active drain run (`drain-cancel`, `POST /admin/pds-registry/hosts/:hostId/drain/cancel`), write a `0600` file with the run's exact `drainId` and current `expectedVersion`:
+
+```json
+{
+  "drainId": "<run-id>",
+  "expectedVersion": 1
+}
+```
+
+```sh
+node scripts/pds-registry.mjs drain-cancel --url https://entryway.example.org --auth-file /secure/admin --host pds-old --request-file /secure/drain-cancel.json
+```
+
+Cancellation is forward-only and bound to the named run:
+
+- Replaying the exact cancel request returns that cancelled run even after a later `drain-start`, and cannot cancel another run.
+- `PdsDrainConflict` (HTTP 409) is returned for another host's run, an unknown run, a mismatched `expectedVersion`, or a non-active run.
+- Pending accounts remain on the source host. Admitted moves that have reserved, signed, and written nothing (including moves refused by the destination after admission) are marked `abandoned` with nothing sent to either PDS, so a later `drain-start` can move them once the destination is eligible. Moves past reservation finish normally; nothing moves back.
+- The host stays in `draining`. `lifecycle` with `enable` fails with `PdsDrainConflict` while a drain run is active; after cancelling, `enable` restores placement even while `finishing` moves complete, or you can start a new drain run.
+
+### Inspect retirement blockers and reference reconciliation
+
+Before releasing retention or retiring a host, inspect blockers with `retirement-status` (`GET /admin/pds-registry/hosts/:hostId/retirement`):
+
+```sh
+node scripts/pds-registry.mjs retirement-status --url https://entryway.example.org --auth-file /secure/admin --host pds-old
+```
+
+`retirement-status` reports:
+
+- `placements`: counts of `active`, `deactivated`, and `provisioning` accounts on the host.
+- `operations`: counts of `claimedArrivals`, `outboundMoves`, `uncertainAttempts`, and `drain` (`none` or `active`).
+- `obligations`: retained counts for `retainedSources`, `reservedKeys`, and `deletedAccounts`.
+- `released`: the latest retention release record (including `current: true` or `false`), or `null`.
+- `references`: `mapped` (reference check passes), `blocked` (a placement or unreleased retained obligation blocks retirement; flips to `mapped` after `release-retention` if only retained obligations blocked it), or `unmapped` (unrecognized authority records remain).
+
+`show --host <host-id>` includes `retirement` with counts plus up to 20 sample DIDs for placed accounts, outbound moves, and retained copies.
+
+The `retire` lifecycle command fails with `PdsRetirementBlocked` (HTTP 409) while any of the following remain on the host:
+
+- Any placed account (`placements`: active, deactivated, or provisioning).
+- Any unfinished operation (`operations`): reserved or claimed signup, import, or arrival; unfinished move into the host; outbound move neither complete nor refused; unfinished standalone signing-key reservation; request to the host with unknown outcome; or an active drain run. (A cancelled drain run does not block by itself, though any `finishing` move it left does.)
+- Any unreleased retained obligation: inactive source copies of accounts that moved away (`retention.retainedSources`), unused reserved keys including unused keys left by recovered moves into the host and completed standalone signing-key reservations (`retention.reservedKeys`), or rows of deleted accounts (`deletedAccounts`).
+
+Reference reconciliation governs how authority records affect both associating new hosts and retiring existing hosts once the registry is serving:
+
+- **Records that do not block unrelated hosts.** Reference checks skip moved-account repository and blob copy payloads and session state so cost does not scale with moved account data. None of the following block associating or retiring unrelated hosts:
+  - Ordinary sign-in flows, OAuth requests, tokens, and grants, password sessions, security challenges, versions, and limits, email-change and invite records, rate limits, queued mail of any purpose, and sandbox synthetic test-client rows (`client:`).
+  - Completed password or email changes and operator custody refreshes (which write no host reference).
+  - Completed registry signups with signed genesis and linked custody evidence, signups refused by an ineligible host (settled on refusal with no pending operation), completed handle changes, completed account status changes or deletions, completed managed moves (owner-initiated, drain-initiated, return moves, or recovered moves), and managed moves refused at admission or abandoned before starting.
+- **Host history asymmetry.** Completed handle changes, status changes, deletions, post-reservation refused signups, and refused or abandoned moves count as history on the host they involved. They do not block retiring that host, but they keep blocking association of a new host with that historical identity or address.
+- **Completed managed moves.** The destination counts as the account's current host (blocking both association and retirement while the account remains placed), and the source stays blocked until its inactive copy (`retainedSources`) is released. If a destination move recovered with a second key after publishing, the first unused key counts under `retention.reservedKeys` on the destination until released.
+- **Records that still fail closed.** Associating or retiring any host remains blocked (HTTP 409 `OperationConflict`, internally `PdsEnrollmentReferencesUnmapped` when unrecognized) while any of these exist:
+  - An unfinished managed move.
+  - A recorded incoming arrival claim or external import. Entryway-signed moves also call `reserveKemKey` right after `reserveSigningKey` under the same operation (`incoming-kem-reservation`, `external-target-kem-key`, `reserve-target-kem-key:<head>`), and arrivals store the reserved key in `arrival_reservations.kem_key`.
+  - An unfinished standalone `reserveSigningKey` reservation, or one bound to an account's DID. A standalone `reserveSigningKey` without a DID has no protocol correlation ID, so a lost response can leave an uncertain allocation and a retry can allocate another key; draining does not erase them. Once completed, an unbound standalone signing-key reservation counts as a retained obligation (`retention.reservedKeys`) on its host until released, while keeping that address blocked for new association.
+  - Older signup records without signed genesis and linked custody evidence, independent user-authorized PLC signing evidence outside mapped history, or any record the reference proof does not recognize.
+
+### Release retained obligations and retire the host
+
+Before releasing retention, confirm the host is in `draining` or `disabled` state and `retirement-status` shows zero placements, zero unfinished operations, no active drain run, and `references` is not `"unmapped"`. While any retained obligation (`retainedSources`, `reservedKeys`, or `deletedAccounts`) remains unreleased, `retirement-status` reports `references: "blocked"`; releasing retention clears those blocks so `references` becomes `"mapped"` for retirement.
+
+1. Write a `0600` request file containing these exact four top-level fields, copying `expectedLifecycleVersion` from `show` (`host.lifecycleVersion`) and all three `expectedObligations` counts from `retirement-status` or `show`, and setting every acknowledgement to boolean `true`:
+
+   ```json
+   {
+     "expectedLifecycleVersion": 2,
+     "expectedObligations": {
+       "retainedSources": 3,
+       "reservedKeys": 0,
+       "deletedAccounts": 1
+     },
+     "acknowledgements": {
+       "returnNoLongerPossible": true,
+       "operatorOwnsPdsDataAndBackups": true,
+       "spacesDataNotCarried": true
+     },
+     "commandKey": "<unique-key>"
+   }
+   ```
+
+   The three acknowledgements confirm that:
+   - `returnNoLongerPossible`: moved accounts cannot return to this host.
+   - `operatorOwnsPdsDataAndBackups`: retained copies of moved and publicly departed accounts on this host and their backups remain with the operator; nothing is erased by releasing or retiring.
+   - `spacesDataNotCarried`: Spaces data on this host was not carried by the moves.
+
+   Missing fields, extra fields, or non-`true` acknowledgements fail with HTTP 400.
+
+2. Run `release-retention` (`POST /admin/pds-registry/hosts/:hostId/retention/release`):
+
+   ```sh
+   node scripts/pds-registry.mjs release-retention --url https://entryway.example.org --auth-file /secure/admin --host pds-old --request-file /secure/release-retention.json
+   ```
+
+   Exact retries return the first release record. `PdsRetentionConflict` (HTTP 409) is returned (writing nothing) if any count differs from current host state, the host is not `draining` or `disabled`, placements or open operations remain, `expectedLifecycleVersion` is stale, or `commandKey` was reused with another request.
+
+   After a release:
+   - The host cannot be enabled again (`lifecycle` with `enable` fails with `PdsRetentionConflict`); the only next lifecycle step is `retire`.
+   - If a new retained copy, reserved key, or deleted-account row appears after the release, `show.retirement.retention.released.current` becomes `false` and `retire` refuses again until a new release covers the updated counts.
+   - Deleted-account rows continue naming the host after release, so associating a new host at that address stays refused.
+
+3. Re-run `retirement-status` and confirm `released.current: true` and `references: "mapped"` (along with zero placements, zero unfinished operations, no active drain run, and `draining` or `disabled` state).
+
+4. Retire the host with `lifecycle`, using the current `revision` and `lifecycleVersion` from `show`:
+
+   ```json
+   {
+     "command": "retire",
+     "revision": 1,
+     "expectedLifecycleVersion": 2,
+     "commandKey": "<unique-key>"
+   }
+   ```
+
+   ```sh
+   node scripts/pds-registry.mjs lifecycle --url https://entryway.example.org --auth-file /secure/admin --host pds-old --request-file /secure/retire.json
+   ```
+
+Retirement stops new health probes and stale-monitoring sweeps for the host while preserving prior incident records. Neither `release-retention` nor `retire` sends requests to any PDS or deletes data. Inactive copies of moved accounts and their backups stay on the PDS, and deleted-account rows stay in Entryway; managing or deleting PDS data and backups remains the operator's responsibility.
+
+## Rotate the registry keyring
+
+To retire an old registry encryption key without disrupting health, lifecycle, or placement:
+
+1. Add the new 32-byte base64 key to the keyring file (or `PDS_REGISTRY_KEYRING` variable) on every Entryway node, keep the old key in `keys`, set `activeKeyId` to the new key ID, and restart every node. Restart every node before rewrapping; any node still running the old active key encrypts new stage requests with it.
+
+2. Run `rewrap` once against any node (it re-encrypts the shared authority rows across every host and revision):
+
+   ```sh
+   node scripts/pds-registry.mjs rewrap --url https://entryway.example.org --auth-file /secure/admin --active-key-id <new-key-id>
+   ```
+
+   `rewrap` prints `rewrapped`, `alreadyCurrent`, `conflicts`, and `retiredReplays`. It is safe to repeat or run concurrently. If the target node's loaded active key differs from `--active-key-id`, `rewrap` fails with `PdsRegistryKeyringMismatch` (HTTP 409). If `conflicts` is nonzero (a row changed during re-encryption), run `rewrap` again.
+
+3. Inspect `status` until `referencedKeyIds` lists only the new key:
+
+   ```sh
+   node scripts/pds-registry.mjs status --url https://entryway.example.org --auth-file /secure/admin
+   ```
+
+4. Remove the old key from the keyring on every node and restart every node.
+
+After removing the old key, an exact replay of a `stage` request submitted before the rotation fails with `PdsHostIdempotencyConflict`, reported over HTTP as `OperationConflict`.

@@ -1,98 +1,82 @@
 # Hypercerts Entryway
 
-An Entryway for multiple unchanged Bluesky reference PDS instances. It moves
-ePDS email OTP authentication into the PDS's supported Entryway boundary and
-provides account management, authorization and identity operations.
+Hypercerts Entryway is an authentication, account management, authorization, and identity service for multiple Personal Data Server (PDS) instances. It moves ePDS email one-time passcode (OTP) login into the PDS Entryway boundary.
 
-This repository is self-contained. Application source, sandbox orchestration,
-architecture and acceptance documentation live here; no sibling Entryway checkout
-is required. External repositories and [Lexidraw designs](docs/README.md#core-design-references)
-are references, not runtime or documentation dependencies.
+This repository is self-contained. Application source, Atmosphere in a Box (AiaB) sandbox orchestration, architecture guides, and test plans live here without requiring a sibling checkout. External repositories and [published Lexidraw designs](docs/README.md#core-design-references) are references only, not runtime or documentation dependencies.
 
-**Status:** one application organized by vertical features, with ports/adapters
-limited to browser authentication, mail sending and database. Preserved MJS is
-owned by its feature. The [database boundary](docs/database.md) uses Drizzle ORM
-`1.0.0-rc.4` with fresh schemas and asynchronous operations: SQLite or PostgreSQL
-on one node, PostgreSQL on multiple nodes. [Shared operation ownership](docs/shared-operations.md)
-coordinates account/PDS orchestration, verified recovery, mail and authentication.
-[Deployment lifecycle](docs/deployment-profiles.md) supplies bounded readiness and
-draining, with repeatable single-node and replica checks.
+## Start here
 
-Standard-tool migration, moderation coordination, reference reconciliation
-(TECH-689) and complete production qualification remain open; see [implementation limits](docs/implementation-assessment.md).
-Google/GitHub OIDC is roadmap work excluded from initial delivery.
+The following table points each reader to the primary guide for their task:
 
-## Start the sandbox
+| Role | Task | Guide |
+| --- | --- | --- |
+| Operator | Build the container image, configure PostgreSQL and mail, and deploy locally or on Railway | [Deploying Entryway](docs/deployment.md) |
+| Operator | Stage, verify, associate, activate, monitor, update, drain, and retire PDS hosts | [PDS registry operations](docs/pds-registry.md) |
+| Contributor | Run native checks, manage the local Atmosphere in a Box sandbox, and run E2E suites | [Testing](docs/testing.md) |
+| Architect or contributor | Review feature boundaries, port interfaces, authentication flows, and fleet lifecycle | [Architecture](docs/architecture.md) |
 
-Install Docker Compose v2, Node.js 24, Deno 2.8.3, Python 3, Git, Bash and `flock`
-on the host. Application dependencies, builds and tests run in containers. Host
-Node/Python support sandbox orchestration; do not run application npm commands
-on the host.
+## Capabilities and open areas
 
-For a repeatable isolated acceptance run:
+Entryway runs as one application organized by vertical features, with port/adapter boundaries limited to browser authentication, mail transport, and database persistence. Preserved `.mjs` modules remain owned by their respective features.
+
+- **Database boundary.** Entryway uses Drizzle ORM with fresh schemas and asynchronous operations: SQLite or PostgreSQL on a single node, and PostgreSQL on multiple nodes. For configuration and transaction contracts, see [Database configuration](docs/database.md).
+- **Shared operations.** Account and PDS orchestration, operator-verified recovery, mail delivery, and authentication ordering share one coordinated authority boundary. See [Shared operations](docs/shared-operations.md).
+- **Deployment lifecycle.** Entryway provides bounded readiness probes, request and worker draining, and repeatable single-node and two-node profile checks. See [Deployment lifecycle](docs/deployment-profiles.md).
+- **Open areas.** Independent third-party migration tool qualification, moderation coordination, whole-PDS conversion, and complete production qualification remain open. Google and GitHub OIDC login are roadmap items excluded from initial delivery. For current limits, see [Implementation assessment](docs/implementation-assessment.md).
+
+## Prerequisites and quick start
+
+Install Docker Compose v2, Node.js 24, Deno 2.8.3, Python 3, Git, Bash, and `flock` on the host before running local checks or the sandbox.
+
+### Install native dependencies and run checks
+
+Dependency installation, formatting, linting, syntax checks, type checking, builds, unit tests, schema checks, and architecture checks run natively on Node.js 24. Install both the root and `scripts/lint` dependencies first:
+
+```sh
+npm ci --ignore-scripts
+npm rebuild better-sqlite3 esbuild
+npm ci --ignore-scripts --prefix scripts/lint
+```
+
+Then run native checks such as `npm run lint`, `npm run typecheck`, `npm run build`, and `npm run test:unit`. For the full CI check sequence, see [Native checks](docs/testing.md#native-checks).
+
+Never start live Entryway or PDS application servers directly on the host. Run all live integration and end-to-end suites through Atmosphere in a Box.
+
+### Run the local sandbox
+
+To execute a repeatable, isolated live acceptance run inside Atmosphere in a Box, run:
 
 ```sh
 ./tests/local.sh fresh
 ```
 
-`npm run test:e2e:atmosphere` is an optional alias for shell orchestration. It does
-not install or run the application on the host.
+The `npm run test:e2e:atmosphere` script is an optional alias for `bash tests/local.sh fresh`; it runs inside Atmosphere in a Box rather than starting the application on the host.
 
-The harness creates a disposable pinned Atmosphere in a Box checkout, chooses an
-automatic subnet, installs this repository's stack templates, validates access
-metadata, builds images and runs the suites, with disruptive resilience checks
-last. It removes its own project and
-volumes afterward. Keep failed state for investigation with:
+The harness performs these steps automatically:
+
+1. Creates a disposable, pinned Atmosphere in a Box checkout and chooses an automatic subnet.
+2. Installs this repository's stack templates, validates access metadata, and builds the container images.
+3. Runs the test suites with disruptive resilience checks last, then removes its own Compose project and volumes.
+
+To keep a failed sandbox intact for investigation, set `KEEP_FAILED_SANDBOX=1`:
 
 ```sh
 KEEP_FAILED_SANDBOX=1 ./tests/local.sh fresh
 ```
 
-Reports go to `tests/artifacts/<project>`. Migration in this suite exercises a
-private synthetic source helper; it is **not** standard-tool migration acceptance.
-For persistent development and selective commands, read [testing](docs/testing.md).
-The [acceptance plans](tests/plans/README.md) describe the repeatable checks and
-link to current delivery requirements; historical passes are not new acceptance.
+Group reports are written to `tests/artifacts/<run>/<group>` and group logs to `tests/artifacts/<run>`. The `incoming` group runs `incoming-public-journey` and `incoming-public-failures` against an independent stock source over public endpoints, while the separate `migration` group uses a private synthetic source helper; neither group constitutes standard-tool migration qualification. For persistent development sandboxes and selective test commands, see [Testing](docs/testing.md). For repeatable verification plans, see [Acceptance plans](tests/plans/README.md) (historical passes are not current verification).
 
-## Layout
+## Further reading
 
-```text
-src/features/<feature>/   Operation, routes, pages and co-located tests
-src/authentication/       Better Auth browser proof/session boundary
-src/mail/                 SMTP sending boundary and delivery
-src/database/             Persistence ports, Drizzle adapters and fresh schemas
-src/accounts/             Common account facts and proof primitives
-src/pds/, src/plc/         Concrete protocol clients and authorized signing
-src/http/, src/ui/        Shared HTTP and presentation helpers
-src/app.mjs               Explicit composition and route registration
-src/main.mjs              Startup, workers and shutdown
-tests/                    Contracts, browser journeys, fixtures and AiaB harness
-```
-
-Features own their operations end to end. Shared authentication,
-transactions and custody changes are coordinated; features never import each
-other's internals. The source boundary checker enforces this structure.
-
-## Read next
-
-- [Architecture and boundaries](docs/architecture.md)
+- [Documentation index and diagram conventions](docs/README.md)
 - [Data model and identity custody](docs/data-custody.md)
-- [Reusable code, required work and investigations](docs/reuse-assessment.md)
-- [Delivery planning in Linear](docs/delivery-plan.md)
-- [Testing and evidence limits](docs/testing.md)
-- [Deploying Entryway](docs/deployment.md)
-- [Release notes and managed version preparation](RELEASING.md)
-- [Agent and contributor rules](AGENTS.md)
+- [Reuse assessment and source evidence](docs/reuse-assessment.md)
+- [Release notes and version preparation](RELEASING.md)
+- [Contributor and agent rules](AGENTS.md)
 
 ## Provenance
 
-The application and Atmosphere in a Box harness were imported from the Entryway
-spike. The ePDS harness supplied the design pattern for disposable pinned checkouts,
-consumer-owned stacks, access metadata and scoped cleanup. Imported implementation
-and the required templates are now owned by this repository; earlier spike/replay
-trees are historical provenance, not additional runtime packages.
-Reference PDS behaviour is grounded in Bluesky's source and Entryway tests; no PDS
-fork is part of this repository. See the reuse assessment for source evidence.
+Reference PDS behavior is grounded in Bluesky's source and Entryway tests; no PDS fork is part of this repository. For source evidence, see [Reuse assessment](docs/reuse-assessment.md).
 
 ## License
 

@@ -1,50 +1,42 @@
-# Project design and delivery documents
+# Project design and operational documentation
 
-These documents describe current architecture, domain contracts, implementation
-limits and release-note guidance. Linear owns delivery planning and
-acceptance criteria. The repository is self-contained; public design and source
-references do not require a sibling checkout. The [test-plan index](../tests/plans/README.md)
-links repeatable checks and the maintained project acceptance inventory.
+These documents describe Entryway's architecture, domain contracts, operations, implementation limits, and release workflow. The repository is self-contained: public design and source references do not require a sibling checkout. For repeatable verification plans, see the [test-plan index](../tests/plans/README.md).
 
-| Document                                                  | Contents                                                                                                              |
-| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| [Architecture](architecture.md)                           | System overview, vertical feature ownership, three port boundaries, source layout, login sequence and fleet lifecycle |
-| [Delivery planning](delivery-plan.md)                     | Links to the maintained Linear project and document                                                                   |
-| [Terminology](glossary.md)                                | Shared vocabulary and protocol references                                                                             |
-| [Implementation assessment](implementation-assessment.md) | Source-grounded database, coordination and resilience gaps                                                            |
-| [Data model and custody](data-custody.md)                 | DID-based account model, provider boundaries, key custody, transfer cases and observed test migration order           |
-| [Public incoming migration](incoming-migration.md)        | Accepted client-driven arrival, PLC handoff, early cutover, credentials and recovery design; not yet qualification evidence |
-| [Reuse assessment](reuse-assessment.md)                   | Reusable code, required implementation and investigation findings                                                     |
-| [Testing](testing.md)                                     | Local Atmosphere in a Box commands, repeatable flows and evidence limits                                              |
-| [Database configuration](database.md)                     | Drizzle adapters, deployment selection, transactions and single-node profile checks                                   |
-| [Deployment lifecycle](deployment-profiles.md)            | Bounded readiness/draining, three-profile harness and limits                                                          |
-| [Deployment](deployment.md)                                 | Container image, variables, PostgreSQL, Railway, first run and schema reset                                  |
-| [Source mapping](source-map.json)                         | Original spike modules, imported locations and current ownership                                                      |
+The following table lists each repository document, its primary audience, and what it covers:
 
-See [release preparation](../RELEASING.md) for named Changesets and the managed
-version/changelog workflow. Design rationale stays in the domain guides above.
+| Document | Audience | Contents |
+| --- | --- | --- |
+| [Architecture](architecture.md) | Contributors and architects | System overview, vertical feature ownership, three port boundaries, source layout, login sequence, and fleet lifecycle |
+| [Terminology](glossary.md) | All readers | Shared vocabulary and AT Protocol references |
+| [Data model and custody](data-custody.md) | Contributors and operators | DID-based account model, provider boundaries, key custody, transfer cases, and observed test migration order |
+| [Shared operations](shared-operations.md) | Contributors and operators | Durable operation admissions, attempt fences, integrated account and PDS workflows, operator-verified recovery, and mail ordering |
+| [Public incoming migration](incoming-migration.md) | Contributors and operators | Client-driven arrival, PLC handoff, early cutover, credentials, and recovery design |
+| [Database configuration](database.md) | Operators and contributors | Drizzle adapters, backend and deployment selection, fresh schemas, transactions, and database profile checks |
+| [PDS registry operations](pds-registry.md) | Operators | Staging, verifier policies, empty-stock association, authority activation, host health, incident notices, successor revisions, host draining and retirement, and keyring rotation |
+| [Deployment](deployment.md) | Operators | Container image, environment variables, PostgreSQL setup, local Docker and Railway deployment, first run, and schema reset |
+| [Deployment lifecycle](deployment-profiles.md) | Operators and contributors | Bounded readiness and draining, CORS ingress, SMTP configuration, and three-profile verification |
+| [Testing](testing.md) | Contributors and operators | Local Atmosphere in a Box commands, repeatable flows, reference PDS bumps, and verification limits |
+| [Implementation assessment](implementation-assessment.md) | Contributors and operators | Source-grounded database, coordination, resilience, and known limits |
+| [Reuse assessment](reuse-assessment.md) | Contributors | Reusable code, required implementation, import lineage, and investigation findings |
+| [Source mapping](source-map.json) | Contributors | Original imported modules, current locations, and ownership |
+| [Source ownership](source-ownership.json) | Contributors | Inventory of preserved `.mjs` files and their feature owners |
+
+For named Changesets and the managed version and changelog workflow, see [Release preparation](../RELEASING.md). Keep lasting design rationale in the preceding domain guides.
 
 ## Diagram conventions
 
-Process flowcharts run horizontally (`flowchart LR`); sequence diagrams retain
-their normal time axis. Mermaid diagrams use pastel fills, dark text, dark outlines and labeled connectors.
-Blue identifies clients or inputs; violet identifies Entryway policy; green identifies data or hosting;
-peach identifies external authority or a decision-sensitive transition.
-Text labels carry the meaning so readers do not need to distinguish colors.
+Diagrams in this repository use Mermaid source embedded directly in Markdown rather than exported images or new Lexidraw scenes. Use a Markdown viewer with Mermaid support; renderer versions can change layout and spacing.
 
-Diagrams show target responsibilities unless their heading explicitly identifies current test behaviour.
-Dashed adapter arrows mean implementation of a port. Other arrows are labeled with their interaction.
-The data diagram is a logical model; it does not claim all entities have new normalized SQL tables.
-
-Use a Markdown viewer with Mermaid support. Renderer versions can change layout and spacing.
-The documents contain Mermaid source, not exported images or a new Lexidraw scene.
+- **Orientation.** Process flowcharts run horizontally (`flowchart LR`) by default; use top-down (`flowchart TD`) when branching depth or back-edges make a horizontal layout too wide to read. Sequence diagrams retain their standard time axis.
+- **Styling and color accessibility.** Diagrams use pastel fills, dark text, dark outlines, and labeled connectors. Blue marks clients or inputs, violet marks Entryway policy, green marks data or hosting, and peach marks external authority or decision-sensitive transitions. Text labels always carry the meaning so readers do not need to distinguish colors.
+- **Semantics.** Diagrams show target responsibilities unless a heading explicitly labels current test behavior. Dashed adapter arrows indicate implementation of a port; other arrows are labeled with their interaction. The data diagram is a logical model and does not claim every entity has a separate normalized SQL table.
 
 ## Core design references
 
-- [Original architecture: Trust Territories](https://lexidraw.app/s/did%3Aplc%3Alrphxvv25aibthe7xoc2eeyy/3mvrtfvnwu32i).
-- [Original login flow: A Journey](https://lexidraw.app/s/did%3Aplc%3Alrphxvv25aibthe7xoc2eeyy/3mvrthkln3t2i).
-- [Better Auth integration](https://lexidraw.app/s/did%3Aplc%3Alrphxvv25aibthe7xoc2eeyy/3mvrtiqigo32i).
-- [Layered OAuth Provider: Cross-Section](https://lexidraw.app/s/did%3Aplc%3Alrphxvv25aibthe7xoc2eeyy/3mvrtkdnr732i).
-- [Spike architecture, data model and custody](https://lexidraw.app/s/did%3Aplc%3Alrphxvv25aibthe7xoc2eeyy/3mwlv6d5ddp23).
+The following published Lexidraw diagrams capture the original design concepts; current test runs establish implemented behavior. For terminology and supporting AT Protocol documentation, see the [glossary](glossary.md).
 
-Use the [glossary](glossary.md) for terminology and supporting ATProto documentation. The diagrams describe design; current acceptance reports establish what works.
+- [Original architecture: Trust Territories](https://lexidraw.app/s/did%3Aplc%3Alrphxvv25aibthe7xoc2eeyy/3mvrtfvnwu32i)
+- [Original login flow: A Journey](https://lexidraw.app/s/did%3Aplc%3Alrphxvv25aibthe7xoc2eeyy/3mvrthkln3t2i)
+- [Better Auth integration](https://lexidraw.app/s/did%3Aplc%3Alrphxvv25aibthe7xoc2eeyy/3mvrtiqigo32i)
+- [Layered OAuth Provider: Cross-Section](https://lexidraw.app/s/did%3Aplc%3Alrphxvv25aibthe7xoc2eeyy/3mvrtkdnr732i)
+- [Original architecture, data model and custody](https://lexidraw.app/s/did%3Aplc%3Alrphxvv25aibthe7xoc2eeyy/3mwlv6d5ddp23)
