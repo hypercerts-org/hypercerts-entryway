@@ -94,6 +94,7 @@ export async function openDatabase(configuration: DatabaseConfiguration) {
 async function connectDatabase(configuration: DatabaseConfiguration) {
   const backend = configuration.backend;
   const context = new AsyncLocalStorage<Context>();
+  const txScope = new AsyncLocalStorage<{ queue: Promise<void> }>();
   const operationFence = new AsyncLocalStorage<OperationClaim>();
   let queue = Promise.resolve();
   let closing = false;
@@ -325,46 +326,66 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
   };
   const transact = <T>(operation: () => Promise<T>): Promise<T> =>
     connected(async (current) => {
-      const nested = current.transaction;
-      const savepoint = `authority_${++current.savepoint}`;
-      // The advisory-lock waiter must see the preceding commit even when the
-      // connection's configured default isolation is REPEATABLE READ.
-      let begin =
-        backend === "sqlite"
-          ? "BEGIN IMMEDIATE"
-          : "BEGIN ISOLATION LEVEL READ COMMITTED";
-      if (nested) begin = `SAVEPOINT ${savepoint}`;
-      await current.execute(sql.raw(begin), "run");
-      current.transaction = true;
-      try {
-        // All multi-statement authority mutations serialize across independent PG
-        // connections. No HTTP/SMTP is allowed inside this database transaction.
-        if (!nested && backend === "postgresql")
+      const parentScope = txScope.getStore();
+      const runSavepoint = async () => {
+        const nested = current.transaction;
+        const savepoint = `authority_${++current.savepoint}`;
+        // The advisory-lock waiter must see the preceding commit even when the
+        // connection's configured default isolation is REPEATABLE READ.
+        let begin =
+          backend === "sqlite"
+            ? "BEGIN IMMEDIATE"
+            : "BEGIN ISOLATION LEVEL READ COMMITTED";
+        if (nested) begin = `SAVEPOINT ${savepoint}`;
+        await current.execute(sql.raw(begin), "run");
+        current.transaction = true;
+        // Drain in-flight sibling transacts before COMMIT / RELEASE / ROLLBACK.
+        // Every slot is released in `finally`, so awaiting the tail cannot deadlock.
+        const scope = { queue: Promise.resolve() };
+        try {
+          // All multi-statement authority mutations serialize across independent PG
+          // connections. No HTTP/SMTP is allowed inside this database transaction.
+          if (!nested && backend === "postgresql")
+            await current.execute(
+              sql`SELECT pg_advisory_xact_lock(727014682)`,
+              "all",
+            );
+          await checkOperationFence();
+          const result = await txScope.run(scope, operation);
+          await checkOperationFence();
+          await scope.queue;
           await current.execute(
-            sql`SELECT pg_advisory_xact_lock(727014682)`,
-            "all",
-          );
-        await checkOperationFence();
-        const result = await operation();
-        await checkOperationFence();
-        await current.execute(
-          sql.raw(nested ? `RELEASE SAVEPOINT ${savepoint}` : "COMMIT"),
-          "run",
-        );
-        return result;
-      } catch (error) {
-        await current.execute(
-          sql.raw(nested ? `ROLLBACK TO SAVEPOINT ${savepoint}` : "ROLLBACK"),
-          "run",
-        );
-        if (nested)
-          await current.execute(
-            sql.raw(`RELEASE SAVEPOINT ${savepoint}`),
+            sql.raw(nested ? `RELEASE SAVEPOINT ${savepoint}` : "COMMIT"),
             "run",
           );
-        throw error;
+          return result;
+        } catch (error) {
+          await scope.queue;
+          await current.execute(
+            sql.raw(nested ? `ROLLBACK TO SAVEPOINT ${savepoint}` : "ROLLBACK"),
+            "run",
+          );
+          if (nested)
+            await current.execute(
+              sql.raw(`RELEASE SAVEPOINT ${savepoint}`),
+              "run",
+            );
+          throw error;
+        } finally {
+          current.transaction = nested;
+        }
+      };
+      if (!parentScope) return runSavepoint();
+      const previous = parentScope.queue;
+      let release!: () => void;
+      parentScope.queue = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await previous;
+      try {
+        return await runSavepoint();
       } finally {
-        current.transaction = nested;
+        release();
       }
     });
   const mutation = <T>(

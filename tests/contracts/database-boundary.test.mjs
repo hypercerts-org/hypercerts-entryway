@@ -936,3 +936,60 @@ test("withOperationFence rejects nested claim with different workerId", async (t
     (err) => err?.code === "OperationScopeMismatch",
   );
 });
+
+test("transact serializes concurrent Promise.all nested savepoints", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  await db.transact(async () => {
+    await Promise.all([
+      db.transact(async () => db.set("sp", "a", 1)),
+      db.transact(async () => db.set("sp", "b", 2)),
+    ]);
+  });
+  assert.equal(await db.get("sp", "a"), 1);
+  assert.equal(await db.get("sp", "b"), 2);
+});
+
+test("transact rolls back queued later sibling when earlier sibling throws after writing", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  await assert.rejects(
+    db.transact(async () => {
+      await Promise.all([
+        db.transact(async () => {
+          await db.set("sp", "a", 1);
+          throw new Error("boom");
+        }),
+        db.transact(async () => {
+          await db.set("sp", "b", 2);
+        }),
+      ]);
+    }),
+    { message: "boom" },
+  );
+  assert.equal(await db.get("sp", "a"), null);
+  assert.equal(await db.get("sp", "b"), null);
+  await db.transact(() => db.set("ok", "k", 1));
+  assert.equal(await db.get("ok", "k"), 1);
+});
+
+test("transact rolls back queued later sibling when earlier sibling throws before writing", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  await assert.rejects(
+    db.transact(async () => {
+      await Promise.all([
+        db.transact(async () => {
+          throw new Error("boom");
+        }),
+        db.transact(async () => {
+          await db.set("sp", "b", 2);
+        }),
+      ]);
+    }),
+    { message: "boom" },
+  );
+  assert.equal(await db.get("sp", "b"), null);
+  await db.transact(() => db.set("ok", "k", 1));
+  assert.equal(await db.get("ok", "k"), 1);
+});
