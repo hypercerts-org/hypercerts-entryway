@@ -29,6 +29,7 @@ type Evidence = {
   inventories: Rows<"migration_custody_inventory">;
   states: Rows<"key_value_state">;
   accounts: Rows<"accounts">;
+  departures: Rows<"account_departures">;
   revisions: Rows<"pds_host_revisions">;
   associations: Rows<"pds_host_enrollment_events">;
 };
@@ -81,6 +82,8 @@ export type OperationGroup = {
   observations: ObservationEntry[];
   /** Inventories whose snapshot names one of the group's observations. */
   inventories: InventoryEntry[];
+  /** Departure receipts (`settlement_operation_id`), one per settled departure. */
+  departures: StoredRow<"account_departures">[];
 };
 export type ReservedGroup = OperationGroup & { reservation: Reservation };
 
@@ -215,6 +218,7 @@ async function readEvidence(db: DatabaseExecutor): Promise<Evidence> {
     where: outsideHostFreeState(db),
   });
   const accounts = await db.read("accounts");
+  const departures = await db.read("account_departures");
   const revisions = await db.read("pds_host_revisions");
   const associations = await db.read("pds_host_enrollment_events");
   return {
@@ -228,6 +232,7 @@ async function readEvidence(db: DatabaseExecutor): Promise<Evidence> {
     inventories,
     states,
     accounts,
+    departures,
     revisions,
     associations,
   };
@@ -428,6 +433,15 @@ function placeState(
 }
 
 /**
+ * Departure receipts. Each belongs to the operation that settled its
+ * departure, as its `settlement_operation_id` names.
+ */
+function placeDepartures(evidence: Evidence, groupFor: GroupFor): void {
+  for (const row of evidence.departures)
+    groupFor(row.settlement_operation_id).departures.push(row);
+}
+
+/**
  * Group the evidence by authority operation id. Never refuses what it cannot
  * place: a row that belongs to no operation is reported in `stray`, and the
  * caller refuses it only after every reservation was checked, as before.
@@ -457,6 +471,7 @@ function partitionEvidence(evidence: Evidence, indexes: Indexes): Partition {
         moveOperations: [],
         observations: [],
         inventories: [],
+        departures: [],
       };
       groups.set(id, group);
     }
@@ -472,6 +487,7 @@ function partitionEvidence(evidence: Evidence, indexes: Indexes): Partition {
     groupFor,
   );
   const state = placeState(evidence, groupFor);
+  placeDepartures(evidence, groupFor);
   stray = stray || observations.stray || inventoryStray || state.stray;
   return { groups, otherState: state.otherState, stray };
 }
@@ -615,7 +631,8 @@ function namesNoHost(group: OperationGroup): boolean {
     group.hostReferences.length === 0 &&
     group.moveHistory.length === 0 &&
     group.moveOperations.length === 0 &&
-    group.refreshPending.length === 0,
+    group.refreshPending.length === 0 &&
+    group.departures.length === 0,
   );
 }
 

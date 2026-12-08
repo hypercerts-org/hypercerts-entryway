@@ -32,6 +32,7 @@ import {
   custodyOperationDecoders,
   hostRole,
 } from "./pds-custody-proof.js";
+import { departureOperationDecoders } from "./pds-departure-proof.js";
 
 type CustodyEvent = StoredRow<"custody_history">;
 
@@ -359,8 +360,8 @@ export const signupDecoder: OperationDecoder = {
 /**
  * A completed registration or managed move is decoded by its reservation. A
  * move the destination refused at admission, status changes, deletions, handle
- * changes and custody refreshes reserve nothing, so they are decoded by their
- * kind.
+ * changes, custody refreshes, signatures for an account's holder and settled
+ * public departures reserve nothing, so they are decoded by their kind.
  */
 const decoders: DecoderRegistry = {
   byKind: new Map([
@@ -371,6 +372,7 @@ const decoders: DecoderRegistry = {
   unreservedByKind: new Map([
     ...accountOperationDecoders,
     ...custodyOperationDecoders,
+    ...departureOperationDecoders,
     [managedMoveKind, refusedMove],
   ]),
   undecoded: {

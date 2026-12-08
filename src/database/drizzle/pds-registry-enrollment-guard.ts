@@ -299,9 +299,13 @@ async function assertAccountHostReference(
   refusing: ReadonlySet<ReferenceKind> | undefined,
 ): Promise<void> {
   const reference = accountHostReference(account);
-  // A deleted account's row on the host is a retention reference (DR-1 class
-  // R3): it refuses only when `retention` refuses.
-  if (account.pds_id === hostId && account.status === "deleted") {
+  // A deleted or departed account's row on the host is a retention reference
+  // (DR-1 class R3 for a deleted account, R1 for a departed one): it refuses
+  // only when `retention` refuses.
+  if (
+    account.pds_id === hostId &&
+    (account.status === "deleted" || account.status === "departed")
+  ) {
     if ((refusing ?? allReferenceKinds).has("retention"))
       throw new Error("PdsEnrollmentReferencesExist");
     return;
@@ -381,24 +385,6 @@ async function assertNoUndecodedProductRows(db: DatabaseExecutor) {
   }
 }
 
-function departureHostReference(departure: StoredRow<"account_departures">): {
-  sourceHostId: string;
-  serviceDid: string;
-  plcEndpoint: string;
-  inactiveOrigin: string;
-} {
-  try {
-    return {
-      sourceHostId: departure.source_host_id,
-      serviceDid: canonicalDid(departure.source_service_did),
-      plcEndpoint: canonicalEndpoint(departure.source_plc_endpoint),
-      inactiveOrigin: canonicalEndpoint(departure.inactive_request_origin),
-    };
-  } catch {
-    throw new Error("PdsEnrollmentReferencesUnmapped");
-  }
-}
-
 /**
  * Conservative host proof. A record whose host authority is not yet decoded
  * blocks the operation; callers must hold the physical authority transaction.
@@ -432,17 +418,8 @@ export async function assertNoPdsHostReferences(
       endpoints,
       refusing,
     );
-  for (const departure of await db.read("account_departures")) {
-    const reference = departureHostReference(departure);
-    if (
-      (reference.sourceHostId === hostId ||
-        identities.has(reference.serviceDid) ||
-        endpoints.has(reference.plcEndpoint) ||
-        endpoints.has(reference.inactiveOrigin)) &&
-      (refusing ?? allReferenceKinds).has("retention")
-    )
-      throw new Error("PdsEnrollmentReferencesExist");
-  }
+  // Departure receipts are read with their settlement's operation, which
+  // names the source host as a retention reference.
   await assertCompletedSignupReferences(
     db,
     hostId,

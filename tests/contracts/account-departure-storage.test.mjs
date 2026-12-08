@@ -441,7 +441,7 @@ async function insertDestinationAccount(db) {
   });
 }
 
-test("departure schema retains historical placement and the receipt lookup is scoped to the source host", async (t) => {
+test("departure schema retains historical placement, and the reference proof reads each receipt with its settlement", async (t) => {
   const { db } = await fixture(t);
   // Isolate the historical reference from any retained placement reservation.
   await insertDestinationAccount(db);
@@ -621,10 +621,10 @@ test("departure schema retains historical placement and the receipt lookup is sc
     ),
     hasFailure("foreign key"),
   );
-  for (const [host, failure] of [
-    [source, /^PdsEnrollmentReferencesExist$/],
-    [unrelated, /^PdsEnrollmentReferencesUnmapped$/],
-  ]) {
+  // The reference proof reads every receipt together with the operation that
+  // settled its departure. These receipts name an operation of no decoded
+  // kind, so the proof cannot read the authority and clears no host.
+  for (const host of [source, unrelated]) {
     const receiptReads = [];
     const observed = {
       ...db,
@@ -634,11 +634,10 @@ test("departure schema retains historical placement and the receipt lookup is sc
         return rows;
       },
     };
-    // The existing enrollment proof still refuses non-registration supporting
-    // rows. Observe the actual receipt scan without bypassing that proof.
     await assert.rejects(
       db.transact(() => assertNoPdsHostReferences(observed, host.id)),
-      { message: failure },
+      { message: /^PdsEnrollmentReferencesUnmapped$/ },
+      host.id,
     );
     assert.deepEqual(receiptReads, [receipts.length]);
   }
@@ -650,7 +649,7 @@ test("departure schema retains historical placement and the receipt lookup is sc
     assert.deepEqual(stored.get(keyOf(expected)), expected);
 });
 
-test("enrollment guard checks departure aliases, malformed fields, and refusing kinds", async (t) => {
+test("enrollment guard fails closed on undecoded departure receipts regardless of aliases or refusing kinds", async (t) => {
   const { db } = await fixture(t);
   await insertDestinationAccount(db);
   const receipt = await historicalReceipt(db);
@@ -659,46 +658,26 @@ test("enrollment guard checks departure aliases, malformed fields, and refusing 
   const checkHost = (host, refusing) =>
     db.transact(() => assertNoPdsHostReferences(db, host.id, refusing));
 
-  // Matching source_host_id refuses only when retention refuses.
-  await assert.rejects(checkHost(source), {
-    message: /^PdsEnrollmentReferencesExist$/,
-  });
-  await assert.rejects(checkHost(source, new Set(["retention"])), {
-    message: /^PdsEnrollmentReferencesExist$/,
-  });
-  await assert.rejects(checkHost(source, new Set(["placement", "history"])), {
-    message: /^PdsEnrollmentReferencesUnmapped$/,
-  });
-  await assert.rejects(checkHost(unrelated), {
-    message: /^PdsEnrollmentReferencesUnmapped$/,
-  });
+  for (const [host, refusing] of [
+    [source, undefined],
+    [source, new Set(["retention"])],
+    [source, new Set(["placement", "history"])],
+    [unrelated, undefined],
+  ]) {
+    await assert.rejects(checkHost(host, refusing), {
+      message: /^PdsEnrollmentReferencesUnmapped$/,
+    });
+  }
 
-  // Matching candidate identities or endpoints aliases refuses even when source_host_id differs.
-  for (const aliasOverride of [
+  for (const override of [
     { source_service_did: unrelated.did },
     { source_plc_endpoint: unrelated.url },
     { inactive_request_origin: new URL(unrelated.url).origin },
-  ]) {
-    await db.update("account_departures", aliasOverride, whereReceipt);
-    await assert.rejects(checkHost(unrelated), {
-      message: /^PdsEnrollmentReferencesExist$/,
-    });
-    await assert.rejects(checkHost(unrelated, new Set(["retention"])), {
-      message: /^PdsEnrollmentReferencesExist$/,
-    });
-    await assert.rejects(checkHost(unrelated, new Set(["placement"])), {
-      message: /^PdsEnrollmentReferencesUnmapped$/,
-    });
-    await db.update("account_departures", receipt, whereReceipt);
-  }
-
-  // Malformed departure identity/endpoint fields fail closed as unmapped.
-  for (const malformed of [
     { source_service_did: "not-a-did" },
     { source_plc_endpoint: "http://source.example/" },
     { inactive_request_origin: "not-a-url" },
   ]) {
-    await db.update("account_departures", malformed, whereReceipt);
+    await db.update("account_departures", override, whereReceipt);
     await assert.rejects(checkHost(source), {
       message: /^PdsEnrollmentReferencesUnmapped$/,
     });

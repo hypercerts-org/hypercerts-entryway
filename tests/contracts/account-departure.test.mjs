@@ -15,6 +15,7 @@ import { createAccountStorage } from "../../dist/src/database/drizzle/account-st
 import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/migration-custody.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { snapshotPdsRegistryVerifier } from "../../dist/src/pds/registry-targets.mjs";
+import { assertNoPdsHostReferences } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
 import { canonicalJson } from "../../dist/src/plc/canonical.js";
 import { validateAuditObservation } from "../../dist/src/plc/observations.js";
 import {
@@ -32,6 +33,11 @@ const source = {
   did: "did:web:source.example.test",
   url: "https://source.example.test/",
   internalUrl: "https://source-internal.example.test/",
+};
+const unrelated = {
+  id: "unrelated",
+  did: "did:web:unrelated.example.test",
+  url: "https://unrelated.example.test/",
 };
 const directoryUrl = "https://plc.example.test";
 const email = "account@example.test";
@@ -62,7 +68,7 @@ async function fixture(
   const configuration = await testDatabaseConfiguration();
   const db = await openDatabase(configuration);
   t.after(() => db.close());
-  const seeded = await seedRegistry(db, [source]);
+  const seeded = await seedRegistry(db, [source, unrelated]);
   const placement = seeded.placement();
   const store = createOperationOwnershipStore(db);
   const ownership = createOperationOwnership({ store, heartbeatMs: 0 });
@@ -247,7 +253,7 @@ async function fixture(
           did,
           kind: "create",
           phase: "complete",
-          at,
+          at: new Date(at),
           authorityOperationId: claim.operationId,
         });
         await db.set("registration:host-references", did, {
@@ -270,9 +276,49 @@ async function fixture(
           at,
         });
       });
+      // The signup observed the genesis it signed, as the product does.
+      await ledger.recordObservation(
+        await validateAuditObservation(
+          did,
+          [anchor],
+          claim.operationId,
+          directoryUrl,
+        ),
+      );
       return claim.operationId;
     },
   );
+  // Each earlier update of the managed history that Entryway's issuance would
+  // sign was signed for the holder too. An alias edit that leaves no handle is
+  // not issuable, so it stays an entry the directory published alone.
+  for (const [index, entry] of managedHistory.slice(1).entries()) {
+    if (managedEdit === "alias-removal" && index === 0) continue;
+    await ownership.accountStep(
+      did,
+      { kind: "plc-sign", request: facts(entry.operation) },
+      async () => {
+        const operationId = ownership.currentClaim.operationId;
+        await ledger.recordObservation(
+          await validateAuditObservation(
+            did,
+            managedHistory.slice(0, index + 1),
+            operationId,
+            directoryUrl,
+          ),
+        );
+        await ledger.recordSigned({
+          id: `${operationId}:release`,
+          did,
+          cid: entry.cid,
+          operation: facts(entry.operation),
+          kind: "signed",
+          operationId,
+          provenance: "entryway-authorized",
+          at,
+        });
+      },
+    );
+  }
   const { signingEventId, signingOperationId, preSignObservation } =
     await ownership.accountStep(
       did,
@@ -1737,3 +1783,88 @@ test(
     }
   },
 );
+
+/** The reference proof of one host, as association and retirement run it. */
+const referenceProof = (f, hostId, refusing) =>
+  f.db.transact(() => assertNoPdsHostReferences(f.db, hostId, refusing));
+
+test("the signature and the settlement are evidence the reference proof reads", async (t) => {
+  const f = await fixture(t);
+  const refused = { message: /^PdsEnrollmentReferencesExist$/ };
+  // The signed move alone names no host: the account is still placed on its own.
+  await referenceProof(f, unrelated.id);
+  await assert.rejects(referenceProof(f, source.id), refused);
+  const settlement = f.build(async (expected, admit) => {
+    await admit(await f.completeEvidence(expected));
+  });
+  assert.equal((await settlement.observeAndSettle(f.did)).kind, "applied");
+  // The receipt and the departed row name the source host as a retention
+  // reference: refused as every other retained copy, until a release covers it.
+  await referenceProof(f, unrelated.id);
+  await assert.rejects(referenceProof(f, source.id), refused);
+  await referenceProof(f, source.id, new Set(["placement"]));
+});
+
+test("a receipt read without the settlement that wrote it keeps the authority unmapped", async (t) => {
+  const f = await fixture(t);
+  const settlement = f.build(async (expected, admit) => {
+    await admit(await f.completeEvidence(expected));
+  });
+  const { record } = await settlement.observeAndSettle(f.did);
+  const { account_departures, authority_operations, custody_observations } =
+    f.db.tables;
+  const receipt = eq(account_departures.did, f.did);
+  const operation = (id) => eq(authority_operations.id, id);
+  const unmapped = { message: /^PdsEnrollmentReferencesUnmapped$/ };
+  for (const [piece, alter] of Object.entries({
+    "the settlement's observation names another operation": async () => {
+      const where = eq(custody_observations.id, record.observation_id);
+      const [row] = await f.db.read("custody_observations", { where });
+      await f.db.update(
+        "custody_observations",
+        {
+          value: JSON.stringify({
+            ...JSON.parse(row.value),
+            operationId: record.signing_operation_id,
+          }),
+        },
+        where,
+      );
+    },
+    "the receipt names another observation": () =>
+      f.db.update(
+        "account_departures",
+        { observation_id: record.pre_sign_observation_id },
+        receipt,
+      ),
+    "the receipt left the lineage it was settled on": () =>
+      f.db.update(
+        "account_departures",
+        { head_before_cid: record.predecessor_cid },
+        receipt,
+      ),
+    "the receipt's move was released by another kind of operation": () =>
+      f.db.update(
+        "authority_operations",
+        { kind: "status" },
+        operation(record.signing_operation_id),
+      ),
+    "the settlement is not complete": () =>
+      f.db.update(
+        "authority_operations",
+        { state: "running" },
+        operation(record.settlement_operation_id),
+      ),
+  }))
+    await t.test(piece, () =>
+      assert.rejects(
+        f.db.transact(async () => {
+          await alter();
+          await assertNoPdsHostReferences(f.db, unrelated.id);
+        }),
+        unmapped,
+      ),
+    );
+  // Every change was rolled back with its transaction.
+  await referenceProof(f, unrelated.id);
+});
