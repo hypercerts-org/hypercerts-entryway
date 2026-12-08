@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
 import { createPdsOutboundCheckStore } from "../../dist/src/database/drizzle/pds-registry-checks.js";
+import { createPdsPlacement } from "../../dist/src/database/drizzle/pds-placement.js";
 import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
 import {
   testDatabaseConfiguration,
@@ -1026,4 +1027,45 @@ test("checks.status().pending invalidates on policy drift", async (t) => {
     }),
   );
   assert.equal((await checks.status("h0")).pending, false);
+});
+
+test("placement resolve* and registry.readHostRevision return undefined for invalid revisions", async (t) => {
+  const { first: db } = await fixture(t);
+  const keyring = parsePdsRegistryKeyring({
+    activeKeyId: "k1",
+    keys: { k1: Buffer.alloc(32, 11).toString("base64") },
+  });
+  const registry = registryWithTrust(db, keyring);
+  const policyFor = (rev) => `policy:${rev.hostId}:${rev.revision}`;
+  const placement = createPdsPlacement(
+    db,
+    () => TEST_TRUST,
+    policyFor,
+    keyring,
+  );
+  await registry.stageHostWithCredentials(
+    {
+      host: input("pds-1", 1),
+      credentials: {
+        outboundPassword: "out-1",
+        inboundToken: Buffer.alloc(32, 10).toString("base64url"),
+      },
+    },
+    0,
+    "s1",
+  );
+  for (const rev of [0, -1, 1.5, NaN, Infinity, 9007199254740992]) {
+    assert.equal(await registry.readHostRevision("pds-1", rev), undefined);
+    assert.equal(await placement.resolve("pds-1", rev), undefined);
+    assert.equal(await placement.resolveAssociated("pds-1", rev), undefined);
+    assert.equal(
+      await placement.resolveLiveAssociated("pds-1", rev),
+      undefined,
+    );
+    assert.equal(
+      await placement.resolveAuthenticated("pds-1", rev, policyFor),
+      undefined,
+    );
+    assert.equal(await placement.resolveMigration("pds-1", rev), undefined);
+  }
 });

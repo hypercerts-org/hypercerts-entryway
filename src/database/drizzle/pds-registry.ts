@@ -118,6 +118,7 @@ export function createPdsRegistry(
     revisions = db.tables.pds_host_revisions,
     requests = db.tables.pds_host_stage_requests;
   async function readHostRevision(hostId: string, version: number) {
+    if (!Number.isSafeInteger(version) || version < 1) return undefined;
     const rows = await db.read("pds_host_revisions", {
       where: and(
         eq(revisions.host_id, hostId),

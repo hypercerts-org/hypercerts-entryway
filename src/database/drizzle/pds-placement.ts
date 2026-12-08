@@ -206,6 +206,11 @@ export function createPdsPlacement(
       });
     },
     async resolve(hostId: string, revision?: number) {
+      if (
+        revision !== undefined &&
+        (!Number.isSafeInteger(revision) || revision < 1)
+      )
+        return undefined;
       return db.transact(async () => {
         const host = await registry.readHost(hostId);
         const version = revision ?? host?.activeRevision;
@@ -224,6 +229,7 @@ export function createPdsPlacement(
       });
     },
     async resolveAssociated(hostId: string, version: number) {
+      if (!Number.isSafeInteger(version) || version < 1) return undefined;
       return db.transact(async () => {
         const host = await registry.readHost(hostId);
         const revision = await registry.readHostRevision(hostId, version);
@@ -367,8 +373,13 @@ export function createPdsPlacement(
       version: number,
       actualPolicy: (revision: PdsHostRevision) => string | undefined,
     ) {
+      if (
+        typeof actualPolicy !== "function" ||
+        !Number.isSafeInteger(version) ||
+        version < 1
+      )
+        return undefined;
       return db.transact(async () => {
-        if (typeof actualPolicy !== "function") return undefined;
         const host = await registry.readHost(hostId);
         const revision = await registry.readHostRevision(hostId, version);
         const [policy] = await db.read("pds_host_verifier_policies", {
@@ -419,6 +430,7 @@ export function createPdsPlacement(
       }
     },
     async resolveMigration(hostId: string, revision: number) {
+      if (!Number.isSafeInteger(revision) || revision < 1) return undefined;
       return db.transact(async () => {
         const saved = await registry.readHostRevision(hostId, revision);
         if (!saved) return undefined;
