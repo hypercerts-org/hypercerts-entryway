@@ -52,7 +52,9 @@ async function fixture(
     dropRecoveryBeforeMove = false,
     restoreRecoveryAtMove,
     kemAtMove,
+    kemRole,
     managedKem = true,
+    earlierKem,
   } = {},
 ) {
   const configuration = await testDatabaseConfiguration();
@@ -89,7 +91,7 @@ async function fixture(
   });
   const anchor = await envelope(genesis);
   const managedHistory = [anchor];
-  if (managedEdit) {
+  if (managedEdit || earlierKem) {
     const intermediate = {
       ...facts(genesis),
       prev: anchor.cid,
@@ -103,6 +105,11 @@ async function fixture(
           ...intermediate.services.atproto_pds,
           endpoint: "https://different-source.example.test",
         },
+      };
+    if (earlierKem)
+      intermediate.verificationMethods = {
+        ...intermediate.verificationMethods,
+        atproto_kem: kem.did(),
       };
     managedHistory.push(
       await envelope(await plc.signOperation(intermediate, hot)),
@@ -127,28 +134,30 @@ async function fixture(
   );
   const prior = await envelope(predecessor);
   managedHistory.push(prior);
+  // A key the managed host held, which the move names in another role.
+  let moveRepository = newRepo.did();
+  if (crossRoleAtMove === "repository") moveRepository = hot.did();
+  if (kemRole === "repository") moveRepository = kem.did();
+  if (restoreRecoveryAtMove === "repository") moveRepository = recovery.did();
+  const movedKem = {
+    retained: kem.did(),
+    replaced: otherKem.did(),
+    "repository-key-as-kem": oldRepo.did(),
+    "rotation-key-as-kem": hot.did(),
+  }[kemAtMove];
   const move = await envelope(
     await plc.signOperation(
       {
         ...facts(predecessor),
         prev: prior.cid,
-        rotationKeys:
-          restoreRecoveryAtMove === "rotation"
-            ? [newRotation.did(), recovery.did()]
-            : [
-                crossRoleAtMove === "rotation"
-                  ? oldRepo.did()
-                  : newRotation.did(),
-              ],
+        rotationKeys: [
+          crossRoleAtMove === "rotation" ? oldRepo.did() : newRotation.did(),
+          ...(kemRole === "rotation" ? [kem.did()] : []),
+          ...(restoreRecoveryAtMove === "rotation" ? [recovery.did()] : []),
+        ],
         verificationMethods: {
-          atproto:
-            restoreRecoveryAtMove === "repository"
-              ? recovery.did()
-              : crossRoleAtMove === "repository"
-                ? hot.did()
-                : newRepo.did(),
-          ...(kemAtMove === "retained" ? { atproto_kem: kem.did() } : {}),
-          ...(kemAtMove === "replaced" ? { atproto_kem: otherKem.did() } : {}),
+          atproto: moveRepository,
+          ...(movedKem ? { atproto_kem: movedKem } : {}),
         },
         services: {
           atproto_pds: {
@@ -398,6 +407,7 @@ async function fixture(
     prior,
     move,
     formerKem: kem.did(),
+    destinationKem: otherKem.did(),
     preSignObservation,
     signingEventId,
     signingOperationId,
@@ -978,40 +988,101 @@ for (const crossRoleAtMove of ["rotation", "repository"]) {
   });
 }
 
-for (const [kemAtMove, managedKem] of [
-  ["retained", true],
-  ["replaced", true],
-  ["removed", true],
-  ["retained", false],
-]) {
-  test(`a successor cannot name the former host's KEM key: ${kemAtMove}${managedKem ? "" : " without a former key"}`, async (t) => {
-    const f = await fixture(t, "active", { kemAtMove, managedKem });
-    const before = await f.snapshot();
-    const settlement = f.build(async (expected, admit) => {
-      const evidence = await f.completeEvidence(expected);
-      const kemKey = (entry) => entry.operation.verificationMethods.atproto_kem;
-      const [former, named] = evidence.custody.observation.entries
-        .slice(-2)
-        .map(kemKey);
-      assert.equal(former, managedKem ? f.formerKem : undefined);
-      if (kemAtMove === "retained" && managedKem) {
-        assert.equal(named, f.formerKem);
-        await assert.rejects(admit(evidence), invalidAdmission);
-        return;
-      }
-      assert.notEqual(named, former);
-      await admit(evidence);
+/** Settle `options` through a verifier that keeps the keys named by the last
+ * three entries of the lineage: the entry before the predecessor, the
+ * predecessor and the move. Each is read as its verification methods, with its
+ * rotation keys beside them. */
+async function kemSettlement(t, options) {
+  const f = await fixture(t, "active", options);
+  const before = await f.snapshot();
+  const read = {};
+  const settlement = f.build(async (expected, admit) => {
+    const evidence = await f.completeEvidence(expected);
+    const keys = (entry) => ({
+      ...entry.operation.verificationMethods,
+      rotationKeys: entry.operation.rotationKeys,
     });
-    const result = await settlement.observeAndSettle(f.did);
-    if (kemAtMove === "retained" && managedKem) {
-      assert.deepEqual(result, unqualified);
-      assert.deepEqual(await f.snapshot(), before);
-      return;
-    }
-    assert.equal(result.kind, "applied");
-    assert.equal(result.record.move_cid, f.move.cid);
+    const [earlier, former, move] = evidence.custody.observation.entries
+      .slice(-3)
+      .map(keys);
+    Object.assign(read, { earlier, former, move });
+    await admit(evidence);
   });
+  return { f, before, read, result: await settlement.observeAndSettle(f.did) };
 }
+
+test("a departure settles when the move names the destination's KEM key or none", async (t) => {
+  for (const kemAtMove of ["replaced", "removed"]) {
+    const { f, read, result } = await kemSettlement(t, { kemAtMove });
+    assert.equal(read.former.atproto_kem, f.formerKem);
+    assert.equal(
+      read.move.atproto_kem,
+      kemAtMove === "replaced" ? f.destinationKem : undefined,
+    );
+    assert.equal(result.kind, "applied");
+  }
+});
+
+test("a departure settles when the move names a KEM key and the account had none", async (t) => {
+  const { f, read, result } = await kemSettlement(t, {
+    kemAtMove: "retained",
+    managedKem: false,
+  });
+  assert.equal(read.former.atproto_kem, undefined);
+  assert.equal(read.move.atproto_kem, f.formerKem);
+  assert.equal(result.kind, "applied");
+});
+
+test("no key the account held on the managed host outlives the move, in any role", async (t) => {
+  const refused = async (label, options, named) => {
+    const { f, before, read, result } = await kemSettlement(t, options);
+    await named(f, read);
+    assert.deepEqual(result, unqualified, label);
+    assert.deepEqual(await f.snapshot(), before, label);
+  };
+  await refused(
+    "the move keeps the KEM key",
+    { kemAtMove: "retained" },
+    (f, { move }) => assert.equal(move.atproto_kem, f.formerKem),
+  );
+  // The entry before the predecessor named the key and the predecessor
+  // dropped it: the move cannot name it again.
+  await refused(
+    "an earlier update named the KEM key",
+    { earlierKem: true, managedKem: false, kemAtMove: "retained" },
+    (f, { earlier, former, move }) => {
+      assert.equal(earlier.atproto_kem, f.formerKem);
+      assert.equal(former.atproto_kem, undefined);
+      assert.equal(move.atproto_kem, f.formerKem);
+    },
+  );
+  await refused(
+    "the KEM key is the move's repository key",
+    { kemAtMove: "removed", kemRole: "repository" },
+    (f, { move }) => assert.equal(move.atproto, f.formerKem),
+  );
+  await refused(
+    "the KEM key is among the move's rotation keys",
+    { kemAtMove: "removed", kemRole: "rotation" },
+    (f, { move }) => assert.ok(move.rotationKeys.includes(f.formerKem)),
+  );
+  await refused(
+    "the repository key is the move's KEM key",
+    { kemAtMove: "repository-key-as-kem" },
+    (f, { former, move }) => {
+      assert.equal(move.atproto_kem, former.atproto);
+      assert.notEqual(move.atproto_kem, move.atproto);
+    },
+  );
+  await refused(
+    "a rotation key is the move's KEM key",
+    { kemAtMove: "rotation-key-as-kem" },
+    (f, { former, move }) => {
+      assert.ok(former.rotationKeys.includes(move.atproto_kem));
+      assert.ok(!move.rotationKeys.includes(move.atproto_kem));
+    },
+  );
+});
 
 test("a signed suffix may extend but cannot replace the move or restore old authority", async (t) => {
   const f = await fixture(t);

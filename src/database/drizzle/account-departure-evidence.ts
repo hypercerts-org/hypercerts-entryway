@@ -369,18 +369,17 @@ export async function checkDepartureEvidence(
   const move = validateIssuedFacts(lineage[moveIndex]);
   await checkCooperativeMove(db, expected, custody, move);
   const managed = await fleetOrigins(db);
+  // No key the account held on the managed host outlives the move, in any
+  // role: its repository key, its rotation keys and every KEM key named
+  // before the move. A successor names the destination's own keys, or none.
   const retired = new Set<string>([
     repoKey,
     ...lineage.slice(0, moveIndex).flatMap((op) => op.rotationKeys),
-  ]);
-  // The former host's KEM key never outlives the move: every successor names
-  // the destination's own key or none.
-  const formerKemKeys = new Set(
-    lineage
+    ...lineage
       .slice(0, moveIndex)
       .map((op) => op.verificationMethods.atproto_kem)
       .filter((key) => key !== undefined),
-  );
+  ]);
   requireQualification(
     lineage.slice(moveIndex).every((op) => {
       const service = op.services.atproto_pds;
@@ -401,9 +400,9 @@ export async function checkDepartureEvidence(
         !managed.has(endpoint.origin) &&
         activeRepo &&
         !retired.has(activeRepo) &&
+        (kem === undefined || !retired.has(kem)) &&
         new Set(op.rotationKeys).size === op.rotationKeys.length &&
-        op.rotationKeys.every((key) => !retired.has(key)) &&
-        (kem === undefined || !formerKemKeys.has(kem))
+        op.rotationKeys.every((key) => !retired.has(key))
       );
     }),
   );
