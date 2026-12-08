@@ -425,6 +425,7 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
       if (
         current &&
         (current.operationId !== claim.operationId ||
+          current.workerId !== claim.workerId ||
           current.attemptId !== claim.attemptId ||
           current.fence !== claim.fence)
       )

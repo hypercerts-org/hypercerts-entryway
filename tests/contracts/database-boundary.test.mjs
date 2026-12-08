@@ -919,3 +919,20 @@ test("deleteStateBefore keeps boolean JSON values when cutoff > 0", async (t) =>
   const keys = (await db.list("ns")).map((r) => r.key).sort();
   assert.deepEqual(keys, ["k-false", "k-true"]);
 });
+
+test("withOperationFence rejects nested claim with different workerId", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  await assert.rejects(
+    async () =>
+      db.withOperationFence(
+        { operationId: "op1", workerId: "w1", attemptId: "a1", fence: 1 },
+        () =>
+          db.withOperationFence(
+            { operationId: "op1", workerId: "w2", attemptId: "a1", fence: 1 },
+            async () => "bad",
+          ),
+      ),
+    (err) => err?.code === "OperationScopeMismatch",
+  );
+});
