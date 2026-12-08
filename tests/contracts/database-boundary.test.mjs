@@ -908,3 +908,14 @@ test("serialization preserves plain objects with $date, $map, or $object keys", 
     assert.deepEqual(deserialize(serialize(input)), input);
   }
 });
+
+test("deleteStateBefore keeps boolean JSON values when cutoff > 0", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  await db.set("ns", "k-false", { ts: false });
+  await db.set("ns", "k-true", { ts: true });
+  await db.set("ns", "k-num", { ts: 0 });
+  await db.deleteStateBefore("ns", "ts", 2);
+  const keys = (await db.list("ns")).map((r) => r.key).sort();
+  assert.deepEqual(keys, ["k-false", "k-true"]);
+});

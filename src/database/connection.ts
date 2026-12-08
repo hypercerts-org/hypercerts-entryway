@@ -733,7 +733,7 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
       const jsonPath = `$.${field}`;
       const stored =
         backend === "sqlite"
-          ? sql`json_extract(${value}, ${jsonPath})`
+          ? sql`(CASE WHEN json_type(${value}, ${jsonPath}) IN ('integer', 'real') THEN json_extract(${value}, ${jsonPath}) END)`
           : sql`(CASE WHEN jsonb_typeof(${value}::jsonb -> ${field}) = 'number' THEN (${value}::jsonb ->> ${field})::numeric END)`;
       await executor.remove(
         "key_value_state",
