@@ -46,12 +46,14 @@ const oauthBrowserSpecs = [
 const browserGroup = process.env.BROWSER_GROUP ?? "";
 if (browserGroup && !["account", "oauth"].includes(browserGroup))
   throw new Error(`Unknown browser group: ${browserGroup}`);
-const defaultMatch =
-  browserGroup === "account"
-    ? accountBrowserSpecs
-    : browserGroup === "oauth"
-      ? oauthBrowserSpecs
-      : [...oauthBrowserSpecs, ...accountBrowserSpecs];
+const browserGroups = {
+  account: accountBrowserSpecs,
+  oauth: oauthBrowserSpecs,
+};
+const defaultMatch = browserGroups[browserGroup] ?? [
+  ...oauthBrowserSpecs,
+  ...accountBrowserSpecs,
+];
 // The PDS MOOver journey is selected only by `./tests/local.sh incoming-moover-journey`.
 const mooverJourney = process.env.INCOMING_MOOVER_JOURNEY === "1";
 // The incoming failure cases and the two halves of the restart case are

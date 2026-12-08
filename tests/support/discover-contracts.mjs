@@ -22,6 +22,20 @@ const isolatedContracts = new Set([
   "incoming-arrival-reconciliation.test.mjs",
 ]);
 
+function walkFeatureTests(root, directory, files) {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) walkFeatureTests(root, path, files);
+    else if (entry.name.endsWith(".test.mjs")) files.push(relative(root, path));
+  }
+}
+
+function shouldIncludeContract(name, { unit, live }) {
+  if (live) return defaultLiveContracts.has(name);
+  if (unit) return !liveContracts.has(name) && !isolatedContracts.has(name);
+  return true;
+}
+
 /** One discovery path for local commands and managed JUnit runs. */
 export function discoverContracts(
   root = resolve("."),
@@ -29,32 +43,12 @@ export function discoverContracts(
 ) {
   if (unit && live) throw new Error("Cannot combine unit and live discovery");
   const files = [];
-  if (!live) {
-    const walk = (directory) => {
-      for (const entry of readdirSync(directory, { withFileTypes: true })) {
-        const path = join(directory, entry.name);
-        if (entry.isDirectory()) walk(path);
-        else if (entry.name.endsWith(".test.mjs"))
-          files.push(relative(root, path));
-      }
-    };
-    walk(join(root, "src"));
-  }
+  if (!live) walkFeatureTests(root, join(root, "src"), files);
   for (const entry of readdirSync(join(root, "tests/contracts"), {
     withFileTypes: true,
   })) {
     if (!entry.isFile() || !entry.name.endsWith(".test.mjs")) continue;
-    if (live) {
-      if (defaultLiveContracts.has(entry.name))
-        files.push(join("tests/contracts", entry.name));
-    } else if (unit) {
-      if (
-        !liveContracts.has(entry.name) &&
-        !isolatedContracts.has(entry.name)
-      ) {
-        files.push(join("tests/contracts", entry.name));
-      }
-    } else {
+    if (shouldIncludeContract(entry.name, { unit, live })) {
       files.push(join("tests/contracts", entry.name));
     }
   }

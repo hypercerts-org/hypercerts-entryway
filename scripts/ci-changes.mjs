@@ -8,9 +8,29 @@
  * shared-core file, or unrecognized path falls back to running the full suite.
  */
 import { execFileSync } from "node:child_process";
-import { appendFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { accessSync, appendFileSync, constants } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+
+const SYSTEM_BIN_DIRS = ["/usr/bin", "/bin", "/usr/local/bin"];
+
+function resolveSystemBinary(name, envVar) {
+  const override = envVar ? process.env[envVar] : undefined;
+  if (override && isAbsolute(override)) {
+    accessSync(override, constants.X_OK);
+    return override;
+  }
+  for (const dir of SYSTEM_BIN_DIRS) {
+    const candidate = join(dir, name);
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // try next fixed directory
+    }
+  }
+  throw new Error(`Required system binary not found: ${name}`);
+}
 import { databaseDomains } from "../tests/support/database-domains.mjs";
 
 const ALL_DB_DOMAINS = Object.keys(databaseDomains);
@@ -160,6 +180,45 @@ function fullSuite(reason) {
   };
 }
 
+const RULE_FLAG_MAP = [
+  ["build_images", "run_build_images"],
+  ["image_smoke", "run_image_smoke"],
+  ["database_pg", "run_database_pg"],
+  ["browser_account", "run_browser_account"],
+  ["browser_oauth", "run_browser_oauth"],
+  ["migration", "run_migration"],
+  ["faults", "run_faults"],
+  ["crash", "run_crash"],
+  ["registry", "run_registry"],
+  ["incoming", "run_incoming"],
+  ["profiles", "run_profiles"],
+];
+
+function applyRuleEnable(plan, enable) {
+  for (const [sourceKey, targetKey] of RULE_FLAG_MAP) {
+    if (enable[sourceKey]) plan[targetKey] = true;
+  }
+  for (const domain of enable.domains ?? []) {
+    plan.database_domains.add(domain);
+  }
+}
+
+function applyFileToPlan(plan, file) {
+  if (DOCS_ONLY.some((pattern) => pattern.test(file))) return true;
+  if (TRANSFER_HELPER_ONLY.some((pattern) => pattern.test(file))) {
+    plan.run_transfer_helpers = true;
+    return true;
+  }
+  const matchingRules = RULES.filter((rule) =>
+    rule.patterns.some((pattern) => pattern.test(file)),
+  );
+  if (matchingRules.length === 0) return false;
+  for (const rule of matchingRules) {
+    applyRuleEnable(plan, rule.enable);
+  }
+  return true;
+}
+
 export function classifyChanges({ event = "", files = [], labels = [] } = {}) {
   if (event !== "pull_request") {
     return fullSuite(`event:${event || "unknown"}`);
@@ -193,32 +252,7 @@ export function classifyChanges({ event = "", files = [], labels = [] } = {}) {
   };
 
   for (const file of normalized) {
-    if (DOCS_ONLY.some((pattern) => pattern.test(file))) continue;
-    if (TRANSFER_HELPER_ONLY.some((pattern) => pattern.test(file))) {
-      plan.run_transfer_helpers = true;
-      continue;
-    }
-    let matched = false;
-    for (const rule of RULES) {
-      if (!rule.patterns.some((pattern) => pattern.test(file))) continue;
-      matched = true;
-      const e = rule.enable;
-      if (e.build_images) plan.run_build_images = true;
-      if (e.image_smoke) plan.run_image_smoke = true;
-      if (e.database_pg) plan.run_database_pg = true;
-      if (e.domains) {
-        for (const d of e.domains) plan.database_domains.add(d);
-      }
-      if (e.browser_account) plan.run_browser_account = true;
-      if (e.browser_oauth) plan.run_browser_oauth = true;
-      if (e.migration) plan.run_migration = true;
-      if (e.faults) plan.run_faults = true;
-      if (e.crash) plan.run_crash = true;
-      if (e.registry) plan.run_registry = true;
-      if (e.incoming) plan.run_incoming = true;
-      if (e.profiles) plan.run_profiles = true;
-    }
-    if (!matched) {
+    if (!applyFileToPlan(plan, file)) {
       return fullSuite(`shared-or-unmapped:${file}`);
     }
   }
@@ -232,8 +266,9 @@ export function classifyChanges({ event = "", files = [], labels = [] } = {}) {
 }
 
 function readChangedFiles(base, head) {
+  const gitBinary = resolveSystemBinary("git", "ENTRYWAY_GIT_BIN");
   const out = execFileSync(
-    "git",
+    gitBinary,
     ["diff", "--name-only", `${base}...${head}`],
     { encoding: "utf8" },
   );

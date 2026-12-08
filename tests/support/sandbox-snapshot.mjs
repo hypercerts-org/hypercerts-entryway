@@ -10,16 +10,40 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  accessSync,
   chmodSync,
+  constants,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+
+const SYSTEM_BIN_DIRS = ["/usr/bin", "/bin", "/usr/local/bin"];
+const compareCodeUnits = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+function resolveSystemBinary(name, envVar) {
+  const override = envVar ? process.env[envVar] : undefined;
+  if (override && isAbsolute(override)) {
+    accessSync(override, constants.X_OK);
+    return override;
+  }
+  for (const dir of SYSTEM_BIN_DIRS) {
+    const candidate = join(dir, name);
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // try next fixed directory
+    }
+  }
+  throw new Error(`Required system binary not found: ${name}`);
+}
 
 const SNAPSHOT_VERSION = 1;
 const HELPER_LABEL = "com.hypercerts.entryway.snapshot-helper";
@@ -78,9 +102,12 @@ export function snapshotFingerprint(
       : "src/database/schema/sqlite.sql";
   const stacksDir = join(root, "tests/atmosphere/stacks");
   const stackFiles = readdirSync(stacksDir)
-    .sort()
+    .sort(compareCodeUnits)
     .map((name) => `tests/atmosphere/stacks/${name}`);
-  for (const rel of [...HASHED_FILES, schemaPath, ...stackFiles].sort()) {
+  const hashedPaths = [...HASHED_FILES, schemaPath, ...stackFiles].sort(
+    compareCodeUnits,
+  );
+  for (const rel of hashedPaths) {
     const full = join(root, rel);
     if (!existsSync(full)) continue;
     hash.update(`file:${rel}\n`);
@@ -97,11 +124,17 @@ export function snapshotDir(root, fingerprint, env = process.env) {
 }
 
 function docker(context, ...args) {
-  return execFileSync("docker", ["--context", context, ...args], {
+  const dockerBinary = resolveSystemBinary("docker", "ENTRYWAY_DOCKER_BIN");
+  return execFileSync(dockerBinary, ["--context", context, ...args], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: 1 << 26,
   });
+}
+
+function tar(...args) {
+  const tarBinary = resolveSystemBinary("tar", "ENTRYWAY_TAR_BIN");
+  return execFileSync(tarBinary, args);
 }
 
 function lines(text) {
@@ -222,13 +255,7 @@ export function captureSnapshot({
       "stacks",
       "examples",
     ].filter((name) => existsSync(join(sandbox, name)));
-    execFileSync("tar", [
-      "-C",
-      sandbox,
-      "-cpf",
-      join(staging, "workspace.tar"),
-      ...stateItems,
-    ]);
+    tar("-C", sandbox, "-cpf", join(staging, "workspace.tar"), ...stateItems);
     chmodSync(join(staging, "workspace.tar"), 0o600);
 
     for (const vol of volumes) {
@@ -262,7 +289,7 @@ export function captureSnapshot({
       recursive: true,
       mode: 0o700,
     });
-    execFileSync("mv", [staging, target]);
+    renameSync(staging, target);
     console.log(
       `sandbox-snapshot action=captured fingerprint=${fp} volumes=${volumes.length}`,
     );
@@ -325,7 +352,7 @@ export function restoreSnapshot({
   }
 
   mkdirSync(sandbox, { recursive: true });
-  execFileSync("tar", ["-C", sandbox, "-xpf", join(dir, "workspace.tar")]);
+  tar("-C", sandbox, "-xpf", join(dir, "workspace.tar"));
 
   // Create each project-labelled volume cleanly and extract its archive.
   for (const short of meta.volumes) {

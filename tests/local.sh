@@ -905,12 +905,13 @@ JS
     }
     if [[ "$*" == _managed-return-restart-run ]]; then guard_managed_return || exit 1; fi
     if (( departure_owned )); then guard_departure_owner || exit 75; fi
+    snapshot_eligible() {
+      [[ "${SANDBOX_SNAPSHOT:-0}" == 1 && -z "${CI:-}" && -z "${GITHUB_ACTIONS:-}" && "${ENTRYWAY_INCOMING_RESTART:-0}" != 1 && "${departure_owned:-0}" != 1 && "$1" != _managed-return-restart-run ]]
+    }
     snapshot_restored=0
-    if [[ "${SANDBOX_SNAPSHOT:-0}" == 1 && -z "${CI:-}" && -z "${GITHUB_ACTIONS:-}" && "${ENTRYWAY_INCOMING_RESTART:-0}" != 1 && "${departure_owned:-0}" != 1 && "$*" != _managed-return-restart-run ]]; then
-      if SOURCE_CHECKOUT="$run_root" node "$run_root/tests/support/sandbox-snapshot.mjs" exists; then
-        "$run_root/tests/local.sh" snapshot-restore
-        snapshot_restored=1
-      fi
+    if snapshot_eligible "$*" && SOURCE_CHECKOUT="$run_root" node "$run_root/tests/support/sandbox-snapshot.mjs" exists; then
+      "$run_root/tests/local.sh" snapshot-restore
+      snapshot_restored=1
     fi
     if (( ! snapshot_restored )); then
       "$run_root/tests/local.sh" prepare
@@ -921,7 +922,7 @@ JS
         guard_incoming_compose || exit 75
       fi
       "$run_root/tests/local.sh" up
-      if [[ "${SANDBOX_SNAPSHOT:-0}" == 1 && -z "${CI:-}" && -z "${GITHUB_ACTIONS:-}" && "${ENTRYWAY_INCOMING_RESTART:-0}" != 1 && "${departure_owned:-0}" != 1 && "$*" != _managed-return-restart-run ]]; then
+      if snapshot_eligible "$*"; then
         "$run_root/tests/local.sh" snapshot-capture
         "$run_root/tests/local.sh" up
       fi
