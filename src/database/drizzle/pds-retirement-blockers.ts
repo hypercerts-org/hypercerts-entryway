@@ -67,11 +67,15 @@ async function readAccounts(db: DatabaseExecutor, hostId: string) {
   const placed = new Set<string>(),
     live = new Set<string>();
   const deleted: string[] = [];
+  const departed: string[] = [];
   for (const account of accounts) {
     placed.add(account.did);
     switch (account.status) {
       case "deleted":
         deleted.push(account.did);
+        break;
+      case "departed":
+        departed.push(account.did);
         break;
       case "active":
       case "deactivated":
@@ -84,7 +88,7 @@ async function readAccounts(db: DatabaseExecutor, hostId: string) {
         live.add(account.did);
     }
   }
-  return { placements, deleted, placed, live };
+  return { placements, deleted, departed, placed, live };
 }
 
 /**
@@ -192,9 +196,11 @@ async function readReservedKeys(
 /**
  * The obligations a host keeps (DR-1 classes R1 to R3): their counts and one
  * SHA-256 digest over their identities, each class sorted. The report, the
- * release and `retire` all take them from here. `retained` is the DIDs with a
- * source copy left by a completed move: retained only while the account is
- * elsewhere, since a move away and back leaves none.
+ * release and `retire` all take them from here. `retained` is the deduplicated
+ * union of DIDs with a source copy left on the host: completed managed moves
+ * while the account is not placed on the host (a move away and back leaves
+ * none), `departed` account rows on the host, and `account_departures`
+ * receipts naming the host as `source_host_id`.
  */
 async function retentionObligations(
   db: DatabaseExecutor,
@@ -202,9 +208,14 @@ async function retentionObligations(
   accounts: Awaited<ReturnType<typeof readAccounts>>,
   moves: Awaited<ReturnType<typeof readOutboundMoves>>,
 ) {
-  const retained = [...moves.departed]
-    .filter((did) => !accounts.placed.has(did))
-    .sort(byOrder);
+  const departures = await db.read("account_departures", {
+    where: eq(db.tables.account_departures.source_host_id, hostId),
+  });
+  const retainedSet = new Set<string>(accounts.departed);
+  for (const did of moves.departed)
+    if (!accounts.placed.has(did)) retainedSet.add(did);
+  for (const row of departures) retainedSet.add(row.did);
+  const retained = [...retainedSet].sort(byOrder);
   const reservedKeys = (await readReservedKeys(db, hostId)).sort(byOrder);
   const deletedAccounts = accounts.deleted.sort(byOrder);
   const digest = createHash("sha256")

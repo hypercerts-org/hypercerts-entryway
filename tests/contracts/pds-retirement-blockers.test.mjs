@@ -8,7 +8,10 @@ import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.j
 import { createPdsHealthStore } from "../../dist/src/database/drizzle/pds-health.js";
 import { createPdsLifecycle } from "../../dist/src/database/drizzle/pds-lifecycle.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
-import { readRetirementBlockers } from "../../dist/src/database/drizzle/pds-retirement-blockers.js";
+import {
+  blocksRetirement,
+  readRetirementBlockers,
+} from "../../dist/src/database/drizzle/pds-retirement-blockers.js";
 import { unfinishedModeWork } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
 import { openTestDatabase } from "../support/database-fixture.mjs";
 import {
@@ -540,4 +543,132 @@ test("samples hold at most 20 DIDs, ordered, and the other host's stay empty", a
   });
   // The destination of every move above shows none of them.
   assert.deepEqual(await report("target"), nothing);
+});
+
+test("a departed account row and an account_departures receipt count as retained sources, not placements, and block retirement", async (t) => {
+  const { db, report, snapshot } = await fixture(t);
+  const byOrder = (a, b) => Number(a > b) - Number(a < b);
+  const [source] = hosts;
+  const zoe = didFor("zoe");
+  const amy = didFor("amy");
+  // Direct inserts: a departed row on `source` (no receipt) and an active row
+  // on `target` that has a departure receipt naming `source`.
+  await db.insert("accounts", {
+    did: zoe,
+    email: "zoe@example.test",
+    handle: "zoe.example.test",
+    pds_id: "source",
+    status: "departed",
+    data: "{}",
+    sequence: 1_000_001,
+  });
+  await db.insert("accounts", {
+    did: amy,
+    email: "amy@example.test",
+    handle: "amy.example.test",
+    pds_id: "target",
+    status: "active",
+    data: "{}",
+    sequence: 1_000_002,
+  });
+  const now = await db.databaseTime();
+  for (const id of ["registration", "signing", "settlement"])
+    await db.insert("authority_operations", {
+      id,
+      kind: id,
+      request_digest: "fixture",
+      state: "complete",
+      fence: 1,
+      attempt_count: 1,
+      pending: false,
+      phase: "complete",
+      created_at: now,
+      updated_at: now,
+    });
+  for (const id of ["pre-sign", "departure"])
+    await db.insert("custody_observations", {
+      id,
+      did: amy,
+      directory: "https://plc.example/",
+      value: "{}",
+    });
+  for (const cid of ["genesis", "predecessor", "move"])
+    await db.insert("custody_operations", { did: amy, cid, operation: "{}" });
+  await db.insert("custody_history", {
+    id: "signed",
+    did: amy,
+    cid: "move",
+    kind: "signed",
+    provenance: "fixture",
+    at: new Date(now).toISOString(),
+  });
+  const receipt = {
+    did: amy,
+    hosting_generation: 1,
+    source_host_id: source.id,
+    source_saved_revision: 1,
+    source_effective_revision: 1,
+    source_service_did: source.did,
+    source_plc_endpoint: source.url,
+    inactive_request_origin: new URL(source.url).origin,
+    verifier_policy_generation: 1,
+    verifier_policy_fingerprint: "fixture",
+    inactive_deactivated_at: new Date(now).toISOString(),
+    placement_anchor_cid: "genesis",
+    predecessor_cid: "predecessor",
+    move_cid: "move",
+    registration_operation_id: "registration",
+    signing_operation_id: "signing",
+    settlement_operation_id: "settlement",
+    signing_event_id: "signed",
+    pre_sign_observation_id: "pre-sign",
+    observation_id: "departure",
+    head_before_cid: "move",
+    head_after_cid: "move",
+    before_read_at_ms: now,
+    inactive_read_at_ms: now,
+    after_read_at_ms: now,
+    cutoff_at_ms: now,
+    settlement_attempt_id: "fixture-attempt",
+    settlement_fence: 1,
+    proof_version: 1,
+  };
+  await db.insert("account_departures", receipt);
+
+  const before = await snapshot();
+  const mine = await report("source");
+  assert.deepEqual(mine.placements, {
+    active: 0,
+    deactivated: 0,
+    provisioning: 0,
+    other: 0,
+  });
+  assert.equal(mine.deletedAccounts, 0);
+  assert.deepEqual(mine.samples.placements, []);
+  assert.equal(mine.retention.retainedSources, 2);
+  assert.equal(mine.retention.released, null);
+  assert.deepEqual(mine.samples.retainedSources, [zoe, amy].sort(byOrder));
+  assert.equal(blocksRetirement(mine), true);
+  assert.deepEqual(await snapshot(), before);
+
+  const theirs = await report("target");
+  assert.deepEqual(theirs.placements, {
+    active: 1,
+    deactivated: 0,
+    provisioning: 0,
+    other: 0,
+  });
+  assert.deepEqual(theirs.samples.placements, [amy]);
+  assert.equal(theirs.retention.retainedSources, 0);
+  assert.deepEqual(theirs.samples.retainedSources, []);
+
+  // Deduplication: a receipt for the departed row and a second receipt for the
+  // same DID still count each DID once.
+  for (const cid of ["genesis", "predecessor", "move"])
+    await db.insert("custody_operations", { did: zoe, cid, operation: "{}" });
+  await db.insert("account_departures", { ...receipt, did: zoe });
+  await db.insert("account_departures", { ...receipt, hosting_generation: 2 });
+  const deduped = await report("source");
+  assert.equal(deduped.retention.retainedSources, 2);
+  assert.deepEqual(deduped.samples.retainedSources, [zoe, amy].sort(byOrder));
 });

@@ -75,7 +75,7 @@ export interface PdsDrainStore {
    * now: its current state, counts and completion, not the first response.
    */
   start(hostId: string, request: PdsDrainStartRequest): Promise<PdsDrain>;
-  /** Adds a pending item for each account now on the host that has none. Returns how many. */
+  /** Adds a pending item for each live account now on the host (excluding deleted and departed rows) that has none. Returns how many. */
   topUp(drainId: string): Promise<number>;
   /** The host's current run, or null: its active run, else the latest one. */
   read(hostId: string): Promise<PdsDrainReport | null>;
@@ -124,7 +124,7 @@ export interface PdsDrainStore {
   ): Promise<void>;
   /**
    * Closes the item of an account that is no longer a live account on the
-   * run's host (deleted, or placed on another host): the item becomes
+   * run's host (deleted, departed, or placed on another host): the item becomes
    * `cancelled` with no error code and the call returns true. Nothing changes
    * and it returns false while a live account is on the host, and while the
    * move journal (`migration:history`) holds a row for `transferId`: a move

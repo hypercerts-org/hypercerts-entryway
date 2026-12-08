@@ -329,6 +329,62 @@ test("topUp adds one item for an account that appeared after the start, ignores 
   );
 });
 
+test("start, topUp and complete leave out departed accounts while tracking active ones", async (t) => {
+  const { drains, place, land, db } = await fixture(t);
+  const byOrder = (a, b) => Number(a > b) - Number(a < b);
+  const insertDeparted = async (hostId, name, sequence) => {
+    const did = didFor(name);
+    await db.insert("accounts", {
+      did,
+      email: `${name}@example.test`,
+      handle: `${name}.example.test`,
+      pds_id: hostId,
+      status: "departed",
+      data: "{}",
+      sequence,
+    });
+    return did;
+  };
+  const alice = await place("source", "alice");
+  const departedBefore = await insertDeparted("source", "dora", 1_000_001);
+  const run = await drains.start("source", start());
+  assert.equal(run.counts.pending, 1);
+  assert.deepEqual(
+    (await drains.listPending(run.id, 10)).map((item) => item.did),
+    [alice],
+  );
+  const lateActive = await land("source", "frank", 1_000_002);
+  const departedAfter = await insertDeparted("source", "gina", 1_000_003);
+  assert.equal(await drains.topUp(run.id), 1);
+  assert.equal(await drains.topUp(run.id), 0);
+  const items = await db.read("pds_host_drain_items");
+  assert.deepEqual(
+    items.map((item) => item.did).sort(byOrder),
+    [alice, lateActive].sort(byOrder),
+  );
+  assert.ok(
+    items.every(
+      (item) => item.did !== departedBefore && item.did !== departedAfter,
+    ),
+  );
+  for (const [did, transferId] of [
+    [alice, "transfer-1"],
+    [lateActive, "transfer-2"],
+  ]) {
+    await drains.recordAdmitted(run.id, did, transferId);
+    await drains.recordOutcome(run.id, did, transferId, {
+      state: "complete",
+      errorCode: null,
+    });
+  }
+  const done = await drains.complete(run.id, run.version);
+  assert.equal(done.state, "complete");
+  assert.equal(done.counts.complete, 2);
+  const accounts = await db.read("accounts");
+  for (const did of [departedBefore, departedAfter])
+    assert.equal(accounts.find((row) => row.did === did)?.status, "departed");
+});
+
 test("complete is refused while an account landed after the last top-up, and succeeds once it has an item", async (t) => {
   const { drains, place, land } = await fixture(t);
   const alice = await place("source", "alice");
@@ -1043,6 +1099,53 @@ test("releaseDeparted changes nothing and returns false while the move journal h
     (await db.read("pds_host_drain_items")).find((item) => item.did === alice)
       .state,
     "cancelled",
+  );
+});
+
+test("releaseDeparted closes an item whose account row on the host is departed, leaves the account row unchanged, and refuses while a move exists", async (t) => {
+  const { db, drains, place } = await fixture(t);
+  const { eq } = await import("drizzle-orm");
+  const accounts = db.tables.accounts;
+  const alice = await place("source", "alice");
+  const bob = await place("source", "bob");
+  const run = await drains.start("source", start());
+  await drains.recordAdmitted(run.id, alice, "transfer-a");
+  await drains.recordOutcome(run.id, alice, "transfer-a", {
+    state: "admitted",
+    errorCode: "DrainAccountIneligible",
+  });
+  await drains.recordAdmitted(run.id, bob, "transfer-b");
+  await drains.recordOutcome(run.id, bob, "transfer-b", {
+    state: "admitted",
+    errorCode: "DrainAccountIneligible",
+  });
+  await db.update("accounts", { status: "departed" }, eq(accounts.did, alice));
+  await db.update("accounts", { status: "departed" }, eq(accounts.did, bob));
+  await db.insert("key_value_state", {
+    namespace: "migration:history",
+    key: "transfer-b",
+    value: "opaque: the drain store does not read the journal",
+  });
+  const aliceRowBefore = (
+    await db.read("accounts", { where: eq(accounts.did, alice) })
+  )[0];
+  assert.equal(await drains.releaseDeparted(run.id, alice, "transfer-a"), true);
+  assert.equal(await drains.releaseDeparted(run.id, bob, "transfer-b"), false);
+  const items = await db.read("pds_host_drain_items");
+  const itemA = items.find((item) => item.did === alice);
+  const itemB = items.find((item) => item.did === bob);
+  assert.deepEqual(
+    [itemA.state, itemA.transfer_id, itemA.last_error_code],
+    ["cancelled", "transfer-a", null],
+  );
+  assert.deepEqual(
+    [itemB.state, itemB.transfer_id, itemB.last_error_code],
+    ["admitted", "transfer-b", "DrainAccountIneligible"],
+  );
+  assert.equal(await drains.releaseDeparted(run.id, alice, "transfer-a"), true);
+  assert.deepEqual(
+    (await db.read("accounts", { where: eq(accounts.did, alice) }))[0],
+    aliceRowBefore,
   );
 });
 
