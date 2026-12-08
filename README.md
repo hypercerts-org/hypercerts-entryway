@@ -26,15 +26,19 @@ Entryway runs as one application organized by vertical features, with port/adapt
 
 ## Prerequisites and quick start
 
-Install Docker Compose v2, Node.js 24, Deno 2.8.3, Python 3, and `flock` on the host before running local checks or the sandbox.
+Install Docker Compose v2, Node.js 24, Deno 2.8.3, Python 3, Git, Bash, and `flock` on the host before running local checks or the sandbox.
 
-### Run native development checks
+### Install native dependencies and run checks
 
-Dependency installation, formatting, linting, syntax checks, type checking, builds, unit tests, schema checks, and architecture checks run natively with Node.js 24:
+Dependency installation, formatting, linting, syntax checks, type checking, builds, unit tests, schema checks, and architecture checks run natively on Node.js 24. Install both the root and `scripts/lint` dependencies first:
 
 ```sh
-npm ci --ignore-scripts && npm rebuild better-sqlite3 esbuild
+npm ci --ignore-scripts
+npm rebuild better-sqlite3 esbuild
+npm ci --ignore-scripts --prefix scripts/lint
 ```
+
+Then run native checks such as `npm run lint`, `npm run typecheck`, `npm run build`, and `npm run test:unit`. For the full CI check sequence, see [Native checks](docs/testing.md#native-checks).
 
 Never start live Entryway or PDS application servers directly on the host. Run all live integration and end-to-end suites through Atmosphere in a Box.
 
@@ -60,7 +64,7 @@ To keep a failed sandbox intact for investigation, set `KEEP_FAILED_SANDBOX=1`:
 KEEP_FAILED_SANDBOX=1 ./tests/local.sh fresh
 ```
 
-Test reports are written to `tests/artifacts/<project>`. Migration checks in this suite exercise a private synthetic source helper and do not constitute standard-tool migration qualification. For persistent development sandboxes and selective test commands, see [Testing](docs/testing.md). For repeatable verification plans, see [Acceptance plans](tests/plans/README.md) (historical passes are not current verification).
+Group reports are written to `tests/artifacts/<run>/<group>` and group logs to `tests/artifacts/<run>`. The `incoming` group runs `incoming-public-journey` and `incoming-public-failures` against an independent stock source over public endpoints, while the separate `migration` group uses a private synthetic source helper; neither group constitutes standard-tool migration qualification. For persistent development sandboxes and selective test commands, see [Testing](docs/testing.md). For repeatable verification plans, see [Acceptance plans](tests/plans/README.md) (historical passes are not current verification).
 
 ## Further reading
 

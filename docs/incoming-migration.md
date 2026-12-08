@@ -31,8 +31,14 @@ Follow these steps for a staged incoming migration:
 1. Verify the destination email and prepare the arrival at `/incoming`. The response includes `migrationMode: "staged"`, `expectedPlcHead`, `approvedRotationKeys`, the destination endpoint, and the one-time arrival code. Optional: supply public DIDs in `retireRotationKeys` during preparation to remove source keys at cutover; by default, existing keys stay in order with Entryway's rotation key appended.
 2. Call Entryway's `com.atproto.server.createAccount` with the `Entryway-Arrival-Code` header and a source service JWT scoped to `com.atproto.server.createAccount`. Entryway acquires the arrival claim and shared active-transfer claim, creates the destination account already deactivated, and returns tracked migration credentials while the DID and rotation keys remain at the source.
 3. Import the repository and missing blobs to the destination PDS using those migration credentials. Compare the imported commit CID with the latest source commit, copy any newer changes, and confirm required blobs are uploaded before signing cutover. Coordinate the final source write before signing so concurrent writes are not missed.
-4. Read `com.atproto.identity.getRecommendedDidCredentials` at the destination, then open `/incoming?operationId=<id>` and copy its ordered `approvedRotationKeys` (including any `recoveryKey` supplied at creation; a key listed in `retireRotationKeys` cannot serve as `recoveryKey`). Have the source sign the PLC move from `expectedPlcHead` using the staged repository key, destination endpoint, destination handle, carried-forward unrelated identity fields, and Entryway's exact `approvedRotationKeys` list (replacing the destination recommendation's rotation keys, which omit the full approved list). Submit the signed operation to Entryway's `com.atproto.identity.submitPlcOperation` with the arrival code and a fresh source service JWT scoped to that method.
-5. Activate the destination with the migration credentials, verify the transferred data, and deactivate the source. A move abandoned before PLC publication leaves the public DID unchanged at the source.
+4. Collect the destination identity facts before signing:
+   - Call `com.atproto.identity.getRecommendedDidCredentials` at the destination to read the staged repository key (`verificationMethods.atproto`) and, if reported, the destination's KEM key (`verificationMethods.atproto_kem`).
+   - Open `/incoming?operationId=<id>` and copy Entryway's ordered `approvedRotationKeys` list (which includes any `recoveryKey` supplied at creation; a key listed in `retireRotationKeys` cannot serve as `recoveryKey`).
+5. Have the source sign the PLC move from `expectedPlcHead` and submit it to Entryway's `com.atproto.identity.submitPlcOperation` with the arrival code and a fresh source service JWT scoped to that method. Include:
+   - The staged repository key (`verificationMethods.atproto`), destination endpoint, destination handle, and carried-forward unrelated identity fields.
+   - The destination's recommended `verificationMethods.atproto_kem` key when reported (replacing any source KEM key); leave `verificationMethods.atproto_kem` absent when the destination reports none.
+   - Entryway's exact `approvedRotationKeys` list (replacing the destination recommendation's rotation keys, which omit the full approved list).
+6. Activate the destination with the migration credentials, verify the transferred data, and deactivate the source. A move abandoned before PLC publication leaves the public DID unchanged at the source.
 
 Direct PLC submission to the destination PDS works only for clients that independently construct and validate Entryway's full approved identity facts before signing. The destination PDS checks only that its server key is present; submitting its recommendation directly can publish custody that Entryway refuses to activate.
 
@@ -245,7 +251,7 @@ Credential lifecycle rules:
 - First-family issuance runs once per bound arrival; repeating `createAccount` after issuance returns `OperationConflict` (409).
 - Issuance and recovery require observed provisioning, observed deactivation, the saved-user binding, a matching `provisioning` account on the registry host, and no unresolved external attempts.
 - Refresh requires the same bound unfinished state under the ownership fence, remains allowed while an external attempt is unresolved, and invalidates the family on refresh replay.
-- Ordinary sign-in, access verification, and refresh refuse `provisioning` accounts with `AccountUnavailable` without revoking the tracked family. After activation, the same family becomes an ordinary session.
+- Ordinary sign-in, access verification, and refresh refuse `provisioning` accounts with `AccountUnavailable` without revoking the tracked family. On the default path, that family becomes an ordinary session after activation; on the staged path, activation revokes the tracked migration families so clients must sign in for a new session.
 
 ### Repository and blob transfer
 

@@ -135,7 +135,7 @@ The `external-migration` feature owns both the mounted public incoming-arrival s
 
 ## Login and application authorization
 
-The implemented sign-in path serves established account bindings after email OTP verification. Zero or one associated DID continues directly, while multiple bindings display an explicit account chooser. Because joining-PDS association import is not yet implemented, any association absent from Entryway bindings cannot sign in; the resolver returns `selection-required` and never chooses from an email match alone. For identity rules, see [Account identity and ownership](data-custody.md#account-identity-and-ownership).
+The implemented sign-in path serves established account bindings after email OTP verification. Zero associated DIDs (`unbound`) route to the account-creation page, one binding (`single`) continues directly, and multiple bindings (`selection-required`) display an explicit account chooser. Because joining-PDS association import is not yet implemented, any association absent from Entryway bindings cannot sign in; the resolver never chooses an account from an email match alone. For identity rules, see [Account identity and ownership](data-custody.md#account-identity-and-ownership).
 
 Freshness and consent follow explicit policies:
 
@@ -219,7 +219,7 @@ flowchart TD
 
 ### Email-hint sign-on
 
-An email `login_hint` skips the email code when the address belongs to exactly one active account that this browser signed in to recently, matching handle-hint silent sign-on. If the client already holds approval for every requested scope and no `prompt` is set, the user returns directly to the client; otherwise Entryway shows the consent page. In every other case—shared emails (including inactive accounts), non-recent sign-ins, `prompt=login`, `prompt=select_account`, or lookup failure—Entryway sends a code.
+An email `login_hint` skips the email code when the address belongs to exactly one active account that this browser signed in to recently, matching handle-hint silent sign-on. If the client already holds approval for every requested scope and no `prompt` is set, the user returns directly to the client; otherwise Entryway shows the consent page. For an untrusted public client, the provider rejects `prompt=none` and stores every other prompt except `create` as `consent`, so a recent single-account match still shows the consent page without sending a code even when the client sent `prompt=login` or `prompt=select_account`. In every other case—shared emails (including inactive accounts), non-recent sign-ins, `prompt=login`, `prompt=select_account`, or lookup failure—Entryway sends a code.
 
 Both the provider request's `login_hint` and any selected-account hint remain binding across authentication and flow restarts, and live account binding is rechecked before refreshing device membership. Security-revocation flows invalidate all Better Auth sessions for a DID's shared user. Ordinary verified email changes instead keep sessions on the previous user while atomically moving only the selected DID binding to the verified destination user without migrating sessions. OAuth and account data remain DID-scoped.
 
@@ -242,10 +242,10 @@ Confidential clients must also supply client authentication where required. The 
 
 #### Authorization concurrency and fleet upgrades (maintainers)
 
-Entryway coordinates authorization attempts and code exchange across concurrent requests and replicas using two `AsyncLocalStorage` contexts:
+Entryway coordinates authorization attempts and code exchange across concurrent requests and replicas using three `AsyncLocalStorage` contexts (`authorization`, `admission`, and `exchange`):
 
 - **Remembered authorization (`runAuthorization`).** Runs inside the shared authority transaction (SQLite `BEGIN IMMEDIATE` or PostgreSQL transaction advisory lock), pairing device membership and grant reads with account and client approval generations so an older grant cannot bind to a newer version. Before publishing a code, the store rechecks the membership ID, approval generations, and requested grant scopes. Request deletion uses the same lock as update and consumption so a delayed update cannot recreate a deleted request.
-- **Single active attempt per request.** Admission records the entry owner, device, and flow ID. Replacing a flow retires the previous flow and rebinds the same request instead of starting a new attempt. Reopening the authorization URL resumes the bound flow (consent, account choice, or signup) without sending another code. If the bound flow no longer exists (for example, after account revocation), the same browser starts a new attempt. Choosing another mailbox redirects to the same entry and always requires fresh mailbox proof so a reload cannot act on a retired flow ID.
+- **Single active attempt per request (`admitAuthorization`).** Admission records the entry owner and device (clearing any unbound flow ID), and `flows.bindFlow` binds the flow ID once the flow is created. Replacing a flow retires the previous flow and rebinds the same request instead of starting a new attempt. Reopening the authorization URL resumes the bound flow (consent, account choice, or signup) without sending another code. If the bound flow no longer exists (for example, after account revocation), the same browser starts a new attempt. Choosing another mailbox redirects to the same entry and always requires fresh mailbox proof so a reload cannot act on a retired flow ID.
 - **Code exchange (`runExchange`).** Carries the consumed code's DID, client, and approval generations across provider awaits. Token insertion verifies those generations atomically: revoking a grant invalidates any consumed or published code, even after fresh consent. Forgetting a device blocks a pending remembered authorization without invalidating an already-published code. Provider validation stays active, and a failed authorization inside the outer transaction rolls back the provider's request deletion.
 - **Expired requests.** When the browser that started an expired request reopens it, Entryway deletes the row and returns an `access_denied` callback to the client. Any other browser is refused without a callback and the row stays in place, ensuring stored request parameters release only to the originating browser.
 - **Rolling fleet upgrades.** Old authorization codes without an approval version fail closed, requiring clients to restart authorization. Legacy device memberships without an ID match as `null` while present, and un-upgraded nodes can reinsert rows lacking the membership identity guarantee. Upgrade all serving nodes together; during a mixed rollout, clients may receive `invalid_request` at code publication or `invalid_grant` at redemption and need to restart authorization.
@@ -273,7 +273,7 @@ The following table classifies account-console actions by their confirmation rul
 Flows that send their own primary-email code skip the recent-session gate so the user enters one code rather than two, as shown in the following flowchart.
 
 ```mermaid
-flowchart TD
+flowchart LR
   A[User chooses an action] --> B{Sends its own<br/>primary-email code?}
   B -- yes --> F[Enter the flow's code]
   B -- no --> C{Never asks?}
@@ -290,10 +290,10 @@ Changing or removing a password does not ask for the current password because pa
 The console enforces reconfirmation at action time through protected pages (`GET /account/manage/<page>` for `password`, `app-password`, `recovery`, and `status`, registered with `mountProtectedPage(name, { actions, render })`):
 
 - **Page entry.** A recent session loads the form immediately; any other session sees the "Confirm it's you" prompt with a "Send code" button without automatically sending email.
-- **Confirmation endpoints.** `POST /account/confirm/start` emails a one-use eight-digit `reconfirm` code to the primary email and accepts only a mounted page name or `settings` as the return target. `POST /account/confirm` verifies the code, records confirmation, and redirects to the protected page.
+- **Confirmation endpoints.** `POST /account/confirm/start` emails a one-use eight-digit `reconfirm` code to the primary email and accepts only a mounted page name or `settings` as the return target. `POST /account/confirm` verifies the code, records confirmation, and redirects to the protected page, or to the account page when the return target is `settings`.
 - **Expired submissions.** Submitting a gated form after the ten-minute window applies no change and responds `403` with the "Send code" prompt targeting the owning page (`migration-confirm`, which no page declares, returns to account settings). Submitted form values are never stored or replayed.
 - **Session and clock bounds.** Confirmations last ten minutes and belong strictly to their Better Auth session; signing out or revoking the session ends confirmation, and no other proof substitutes for it. Multi-node deployments require synchronized clocks because a timestamp recorded ahead of a checking node does not count and prompts again.
-- **Code limits and errors.** Codes expire after ten minutes and allow five guesses. "Send a new code" replaces the active code, and a newer request from another tab supersedes it. A different session, user, or account receives `InvalidToken` without consuming guesses. Every send and resend shares the five-per-ten-minutes mailbox budget. Challenges carry only session, user, and return page; direct callers of the security primitives receive `403 ReauthenticationRequired`. No new schema, secret, or configuration setting is added.
+- **Code limits and errors.** Codes expire after ten minutes and allow five guesses; "Send a new code" replaces the active code, and a newer request from another tab supersedes it. A different session, user, or account receives `InvalidToken` without consuming guesses, and every send and resend shares the five-per-ten-minutes mailbox budget. Challenges carry only session, user, and return page, and direct callers of security primitives that request the recent-session check (`principal(actor, true)`) receive `403 ReauthenticationRequired`. No new schema, secret, or configuration setting is added.
 
 ## PDS integration and fleet lifecycle
 
@@ -314,7 +314,7 @@ An associated host changes only through a successor revision: stage the successo
 
 ### Registry lifecycle
 
-Operators control each associated host's lifecycle transitions. Putting a host into `Draining` via `lifecycle drain` stops new placements while leaving existing accounts in place; running an active drain (`drain-start`, `drain-cancel`, `drain-status`) moves accounts to a chosen destination, and releasing remaining retention obligations (`release-retention`) clears retirement blockers so the host can move to `Retired`. For runbooks, see [Drain and retire a host](pds-registry.md#drain-and-retire-a-host).
+Operators control each associated host's lifecycle transitions. Putting a host into `Draining` via `lifecycle drain` stops new placements while leaving existing accounts in place; running an active drain (`drain-start`, `drain-cancel`, `drain-status`) moves accounts to a chosen destination. Retiring a host requires zero placements, zero unfinished operations, no active drain run, and no unreleased retained obligations; `release-retention` clears only the retained obligations (retained source copies, unused reserved keys, and deleted-account rows) and prevents re-enabling the host afterward. For runbooks, see [Drain and retire a host](pds-registry.md#drain-and-retire-a-host).
 
 The following diagram illustrates the operator-controlled lifecycle states of a registered PDS host.
 
@@ -329,8 +329,8 @@ flowchart LR
   configured -->|"Verify outbound identity and attest configuration"| registered
   registered -->|"Operator enables healthy host"| enabled
   enabled -->|"Operator runs lifecycle drain"| draining
-  draining -->|"All accounts moved, drain settled, and retention released"| retired
-  draining -->|"Operator re-enables host (after drain-cancel if running)"| enabled
+  draining -->|"Zero placements, open operations, or active drain; retention released"| retired
+  draining -->|"Operator re-enables (no active drain, before retention release)"| enabled
   classDef blue fill:#DBEAFE,stroke:#315582,color:#172B4D,stroke-width:2px;
   classDef mint fill:#DCFCE7,stroke:#32694D,color:#172B4D,stroke-width:2px;
   classDef peach fill:#FFEDD5,stroke:#8A5A2B,color:#172B4D,stroke-width:2px;

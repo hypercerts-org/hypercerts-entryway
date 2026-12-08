@@ -487,7 +487,7 @@ node scripts/pds-registry.mjs retirement-status --url https://entryway.example.o
 - `operations`: counts of `claimedArrivals`, `outboundMoves`, `uncertainAttempts`, and `drain` (`none` or `active`).
 - `obligations`: retained counts for `retainedSources`, `reservedKeys`, and `deletedAccounts`.
 - `released`: the latest retention release record (including `current: true` or `false`), or `null`.
-- `references`: `mapped` (reference check passes), `blocked` (a reference blocks retirement), or `unmapped` (unrecognized authority records remain).
+- `references`: `mapped` (reference check passes), `blocked` (a placement or unreleased retained obligation blocks retirement; flips to `mapped` after `release-retention` if only retained obligations blocked it), or `unmapped` (unrecognized authority records remain).
 
 `show --host <host-id>` includes `retirement` with counts plus up to 20 sample DIDs for placed accounts, outbound moves, and retained copies.
 
@@ -513,9 +513,9 @@ Reference reconciliation governs how authority records affect both associating n
 
 ### Release retained obligations and retire the host
 
-After `retirement-status` confirms zero placements, zero unfinished operations, no active drain run, and `references: "mapped"`, release the host's retained obligations before retiring it. The host must be in `draining` or `disabled` state.
+Before releasing retention, confirm the host is in `draining` or `disabled` state and `retirement-status` shows zero placements, zero unfinished operations, no active drain run, and `references` is not `"unmapped"`. While any retained obligation (`retainedSources`, `reservedKeys`, or `deletedAccounts`) remains unreleased, `retirement-status` reports `references: "blocked"`; releasing retention clears those blocks so `references` becomes `"mapped"` for retirement.
 
-1. Write a `0600` request file containing these exact four top-level fields, copying `expectedLifecycleVersion` and all three `expectedObligations` counts from `show` or `retirement-status`, and setting every acknowledgement to boolean `true`:
+1. Write a `0600` request file containing these exact four top-level fields, copying `expectedLifecycleVersion` from `show` (`host.lifecycleVersion`) and all three `expectedObligations` counts from `retirement-status` or `show`, and setting every acknowledgement to boolean `true`:
 
    ```json
    {
@@ -554,7 +554,9 @@ After `retirement-status` confirms zero placements, zero unfinished operations, 
    - If a new retained copy, reserved key, or deleted-account row appears after the release, `show.retirement.retention.released.current` becomes `false` and `retire` refuses again until a new release covers the updated counts.
    - Deleted-account rows continue naming the host after release, so associating a new host at that address stays refused.
 
-3. Retire the host with `lifecycle`, using the current `revision` and `lifecycleVersion` from `show`:
+3. Re-run `retirement-status` and confirm `released.current: true` and `references: "mapped"` (along with zero placements, zero unfinished operations, no active drain run, and `draining` or `disabled` state).
+
+4. Retire the host with `lifecycle`, using the current `revision` and `lifecycleVersion` from `show`:
 
    ```json
    {

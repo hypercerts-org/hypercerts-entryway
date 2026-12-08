@@ -156,7 +156,7 @@ A managed return to a host that already holds an inactive copy of the account re
 
 A qualifying return executes the following sequence:
 
-1. **Freeze and verify.** Observe the current source inactive, freeze it, and independently verify both its signed snapshot and the retained signed baseline.
+1. **Freeze and verify.** Freeze the active source account, confirm it remains inactive, and independently verify both its signed snapshot and the retained signed baseline.
 2. **Import full inventory.** Import the complete source inventory, including edits and deletions, onto the inactive host as an owned and recoverable step.
 3. **Publish PLC update.** After verifying the staged root, retained key, inactive source, and saved intent, publish the exact signed PLC operation and checkpoint its canonical CID before activation and guarded re-signing. A lost PLC response requires uncertain-write recovery and observation of the exact canonical head; a different head requires reconciliation.
 4. **Audit and commit placement.** Re-verify the target's signed repository and saved records, then complete an independent validated PLC audit matching the exact saved return operation, key, endpoint, and authority. Commit the custody observation, retained-source history, placement update, and matching claim release together. A conflicting newer observation or unavailable audit leaves the move pending for reconciliation. Directory keys alone do not establish private-key custody.

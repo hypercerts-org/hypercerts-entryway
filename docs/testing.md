@@ -218,13 +218,14 @@ The following local targets exercise staged mode, external client stacks, visual
 - **Two-node account lifecycle:** `./tests/local.sh fresh-group account-lifecycle-two-node` tests cross-node grant revocation, refresh refusal, and real DPoP access-token expiry on two-node PostgreSQL (`account-lifecycle-two-node.log`).
 - **Cross-entry transfer refusals:** `./tests/local.sh fresh-group cross-entry-incoming-first` (pending incoming arrival refuses managed move on replica) and `./tests/local.sh fresh-group cross-entry-managed-first` (barrier-held managed move on `pds2` -> `pds1` refuses incoming preparation on replica with 403 `ArrivalProofRequired`; run alone because it temporarily recreates the primary with a test barrier).
 - **Managed transfer history and return:** `./tests/local.sh transfer-history` runs A->B->C (empty and populated) and A->B->A retained-host return across an Entryway restart, verifying original repository key reuse, record/blob integrity, and single PLC extension. `./tests/local.sh managed-return-restart` tests A->B->C->A with a held PLC response, SQLite restart, and observe-only recovery.
-- **Visual gallery:** Capture desktop (1440x900) and mobile (390x844) screenshots of all account and OAuth states into a fresh report directory, verify `visual-gallery/index.html` has no missing pairs, and keep synthetic artifacts private:
+- **Visual gallery:** Start from a clean Git worktree (no uncommitted or untracked files — `browser()` exits if `git status --porcelain` is non-empty when `VISUAL_GALLERY_RUN_ID` is set). Capture desktop (1440x900) and mobile (390x844) screenshots of all account and OAuth states into a fresh report directory, verify `visual-gallery/index.html` has no missing pairs, and keep synthetic artifacts private:
 
 ```sh
 run=visual-$(date +%s)
 report="$PWD/tests/artifacts/$run"
 VISUAL_GALLERY_RUN_ID="$run" ACCEPTANCE_REPORT_DIR="$report" \
   ./tests/local.sh fresh-group browser contracts
+# Optional: re-verify the generated gallery directly (browser() already runs this check):
 node tests/browser/support/visual-gallery.mjs \
   "$report/visual-gallery" "$(git rev-parse HEAD)" "$run"
 ```
@@ -354,9 +355,13 @@ Application images are project-scoped; rebuild images after source edits. AiaB n
 
 ### Internal operator custody observation
 
-To refresh one DID's public custody evidence inside an owned sandbox (no HTTP route exists), rebuild and run inside the `entryway` container:
+To refresh one DID's public custody evidence inside an owned sandbox (no HTTP route exists), set the sandbox variables and target DID in your shell (because `tests/local.sh` exports them only to its own subprocesses), then rebuild and run inside the `entryway` container:
 
 ```sh
+DOCKER_CONTEXT="${ENTRYWAY_DOCKER_CONTEXT:-rootless}"
+SANDBOX_CHECKOUT="${SANDBOX_CHECKOUT:-$PWD/tests/.runtime/atmosphereinabox}"
+SANDBOX_PROJECT="${SANDBOX_PROJECT:-hypercerts-entryway}"
+DID="did:plc:<target-did>"
 docker --context "$DOCKER_CONTEXT" compose -f "$SANDBOX_CHECKOUT/compose.yaml" -p "$SANDBOX_PROJECT" build entryway
 docker --context "$DOCKER_CONTEXT" compose -f "$SANDBOX_CHECKOUT/compose.yaml" -p "$SANDBOX_PROJECT" run --rm --no-deps entryway \
   node tests/support/refresh-custody-observation.mjs "$DID"
@@ -366,9 +371,13 @@ Container access is the operator privilege boundary. The script takes one PLC DI
 
 ### Bounded public PLC qualification
 
-After `up`, rebuild the `browser` image and run the opt-in public PLC identity qualification test against the standalone sandbox PDS (`pds3`):
+After `up`, set the sandbox variables in your shell, rebuild the `browser` image, and run the opt-in public PLC identity qualification test against the standalone sandbox PDS (`pds3`):
 
 ```sh
+DOCKER_CONTEXT="${ENTRYWAY_DOCKER_CONTEXT:-rootless}"
+SANDBOX_CHECKOUT="${SANDBOX_CHECKOUT:-$PWD/tests/.runtime/atmosphereinabox}"
+SANDBOX_PROJECT="${SANDBOX_PROJECT:-hypercerts-entryway}"
+docker --context "$DOCKER_CONTEXT" compose -f "$SANDBOX_CHECKOUT/compose.yaml" -p "$SANDBOX_PROJECT" build browser
 docker --context "$DOCKER_CONTEXT" compose -f "$SANDBOX_CHECKOUT/compose.yaml" -p "$SANDBOX_PROJECT" run --rm --no-deps \
   -e PUBLIC_PLC_QUALIFICATION=1 \
   -e PUBLIC_PLC_DESTINATION=https://pds3.atmosbox.test \
@@ -422,7 +431,14 @@ The launcher emits closed-vocabulary receipts only (no URLs, bodies, or tokens).
 The launcher exits `0` only when `runner-exit=0`, `receipt-set=complete`, `scope=full`, no `failed-step` appears, and all pattern rules in `tests/support/outgoing-moover-preflight.mjs` (`preflightPatterns`) pass:
 
 - **Main run (`verdict=a0-main-pass`):** Requires all 8 stages (`strict-local-services`, `fixture-signup`, `public-identity-baseline`, `fork-oauth-signin`, `wizard-presign-staging`, `canonical-head-unchanged`, `fork-resume`, `natural-token-refresh`) to pass after the 5-minute + 30-second refresh idle. Count rules: `par-requests` and `par-responded` = 2; `par-201`, `par-400`, `code-grants`, `refresh-grants`, and `spaces-target-posts` = 1; `token-nonce-challenges` <= 1; `loads-with-session` >= 1 (3 in the normal run); `pds-nonce-challenges` <= `loads-with-session`; `plc-reads` >= 2; `spaces-managed-posts` and `spaces-managed-reads` = `loads-with-session`; `foreign-responded`, `move-writes`, `unexpected-writes`, `plc-other`, and `xrpc-unlisted` = 0 (`foreign-attempts` is informational).
-- **Control run (`--variant control`, `verdict=a0-control-pass`):** Uses `tests/support/outgoing-moover-control.compose.yaml` to point the fork's handle resolver and PLC directory at the sandbox Mailpit origin and confirms no fallback to production origins (Cloudflare DoH, `public.api.bsky.app`, `bsky.social`, `plc.directory`). Requires all 6 stages (`strict-local-services`, `fixture-signup`, `public-identity-baseline`, `control-resolver-refused`, `control-directory-refused`, `canonical-head-unchanged`) to pass with zero `par-requests`, `code-grants`, `production-resolver-attempts`, `production-directory-attempts`, `sandbox-plc-reads-from-fork`, and zero-bucket counts.
+- **Control run (`--variant control`, `verdict=a0-control-pass`):** Pass `--variant control` to both preparation and dispatch so preparation layers `tests/support/outgoing-moover-control.compose.yaml` (pointing the fork's handle resolver and PLC directory at the sandbox Mailpit origin) and records the control fingerprint:
+
+  ```sh
+  bash tests/support/prepare-outgoing-moover.sh PROJECT SHA --variant control
+  node tests/support/run-outgoing-moover-preflight.mjs tests/.runtime/PROJECT PROJECT --variant control
+  ```
+
+  This confirms no fallback to production origins (Cloudflare DoH, `public.api.bsky.app`, `bsky.social`, `plc.directory`) and requires all 6 stages (`strict-local-services`, `fixture-signup`, `public-identity-baseline`, `control-resolver-refused`, `control-directory-refused`, `canonical-head-unchanged`) to pass with zero `par-requests`, `code-grants`, `production-resolver-attempts`, `production-directory-attempts`, `sandbox-plc-reads-from-fork`, and zero-bucket counts.
 
 #### Recorder admission and scope limits
 

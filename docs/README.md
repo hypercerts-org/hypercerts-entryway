@@ -27,7 +27,7 @@ For named Changesets and the managed version and changelog workflow, see [Releas
 
 Diagrams in this repository use Mermaid source embedded directly in Markdown rather than exported images or new Lexidraw scenes. Use a Markdown viewer with Mermaid support; renderer versions can change layout and spacing.
 
-- **Orientation.** Process flowcharts run horizontally (`flowchart LR`); sequence diagrams retain their standard time axis.
+- **Orientation.** Process flowcharts run horizontally (`flowchart LR`) by default; use top-down (`flowchart TD`) when branching depth or back-edges make a horizontal layout too wide to read. Sequence diagrams retain their standard time axis.
 - **Styling and color accessibility.** Diagrams use pastel fills, dark text, dark outlines, and labeled connectors. Blue marks clients or inputs, violet marks Entryway policy, green marks data or hosting, and peach marks external authority or decision-sensitive transitions. Text labels always carry the meaning so readers do not need to distinguish colors.
 - **Semantics.** Diagrams show target responsibilities unless a heading explicitly labels current test behavior. Dashed adapter arrows indicate implementation of a port; other arrows are labeled with their interaction. The data diagram is a logical model and does not claim every entity has a separate normalized SQL table.
 

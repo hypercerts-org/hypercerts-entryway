@@ -61,7 +61,7 @@ Additional acceptance targets run locally via `./tests/local.sh fresh-group` or 
 
 ## Deployment-foundation checks
 
-After `./tests/local.sh fresh`, deployment-foundation acceptance also runs `./tests/local.sh database-contracts` and `./tests/local.sh resilience-profiles`. The `resilience-profiles` target requires all three fresh profiles and rejects missing or single-process-only replica evidence. See [deployment lifecycle and bounds](../../docs/deployment-profiles.md).
+After `./tests/local.sh fresh`, deployment-foundation acceptance also runs `./tests/local.sh fresh-group database-contracts` and `./tests/local.sh resilience-profiles`. The `resilience-profiles` target requires all three fresh profiles and rejects missing or single-process-only replica evidence. See [deployment lifecycle and bounds](../../docs/deployment-profiles.md).
 
 ## Evidence and boundaries
 
