@@ -640,3 +640,23 @@ test("registry legacy sessions use only the account's associated PDS and recheck
     { error: "AccountUnavailable" },
   );
 });
+
+test("revokeAppPassword trims name to match createAppPassword normalization", async (t) => {
+  const f = await fixture(t);
+  const created = await f.legacy.createAppPassword(f.alice.did, {
+    name: "app  ",
+  });
+  assert.equal(created.name, "app");
+  const session = await f.legacy.createSession({
+    identifier: f.alice.did,
+    password: created.password,
+  });
+  await f.legacy.revokeAppPassword(f.alice.did, "app  ");
+  await assert.rejects(
+    () => f.legacy.authenticate(f.alice.did, created.password),
+    { error: "AuthenticationRequired" },
+  );
+  await assert.rejects(() => f.legacy.refreshSession(session.refreshJwt), {
+    error: "ExpiredToken",
+  });
+});

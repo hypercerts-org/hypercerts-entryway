@@ -623,8 +623,11 @@ export async function createLegacy({ db, config, accounts }) {
         "InvalidRequest",
         "App-password name is required",
       );
+    const normalizedName = name.trim();
     await transaction(async () => {
-      const app = (await appsFor(did)).find(({ value }) => value.name === name);
+      const app = (await appsFor(did)).find(
+        ({ value }) => value.name === normalizedName,
+      );
       if (!app) return;
       await del("apps", app.key);
       await revokeFamilies(did, "app-password-revoked", app.value.id);
