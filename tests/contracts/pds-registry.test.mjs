@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
+import { createPdsOutboundCheckStore } from "../../dist/src/database/drizzle/pds-registry-checks.js";
+import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
 import {
   testDatabaseConfiguration,
   failureTrigger,
@@ -983,4 +985,45 @@ test("inbound revocation is durable, idempotent and leaves outbound credentials 
   } finally {
     await reopened.close();
   }
+});
+
+test("checks.status().pending invalidates on policy drift", async (t) => {
+  const { first: db } = await fixture(t);
+  const keyring = parsePdsRegistryKeyring({
+    activeKeyId: "k1",
+    keys: { k1: Buffer.alloc(32, 11).toString("base64") },
+  });
+  let policyTag = "v1";
+  const registry = registryWithTrust(db, keyring);
+  const checks = createPdsOutboundCheckStore(
+    db,
+    () => TEST_TRUST,
+    (rev) => `${policyTag}:${rev.hostId}`,
+  );
+  await registry.stageHostWithCredentials(
+    {
+      host: input("h0", 1),
+      credentials: {
+        outboundPassword: "out-1",
+        inboundToken: Buffer.alloc(32, 10).toString("base64url"),
+      },
+    },
+    0,
+    "s1",
+  );
+  const begun = await checks.begin("h0", 1);
+  assert.equal((await checks.status("h0")).pending, true);
+  policyTag = "v2";
+  await assert.rejects(
+    checks.complete("h0", 1, begun.attemptId, {
+      publicDidOk: true,
+      internalDidOk: true,
+      publicMetadataOk: true,
+      internalMetadataOk: true,
+      adminAttempted: true,
+      adminOk: true,
+      reason: "ok",
+    }),
+  );
+  assert.equal((await checks.status("h0")).pending, false);
 });
