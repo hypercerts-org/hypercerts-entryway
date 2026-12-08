@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadPdsRegistryTargets } from "../../dist/src/pds/registry-targets.mjs";
 import { registryPdsFetch } from "../../dist/src/pds/registry-transport.mjs";
+import { getPdsJson } from "../../dist/src/pds/registry-http.mjs";
 
 test("target policy accepts only canonical HTTPS origins and explicit IP addresses", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "entryway-targets-"));
@@ -307,4 +308,29 @@ test("registryPdsFetch preserves multi-value headers on HEAD regardless of metho
     );
     assert.deepEqual(res.headers.getSetCookie(), ["a=1", "b=2"]);
   }
+});
+
+test("getPdsJson rejects userinfo URLs, missing CA, and invalid origins", async () => {
+  const verifier = {
+    targets: new Map([["https://pds.example", ["192.0.2.1"]]]),
+    ca: Buffer.from("ca"),
+  };
+  assert.deepEqual(
+    await getPdsJson(
+      "https://user:pass@pds.example",
+      "/xrpc/_health",
+      verifier,
+    ),
+    { reason: "target-not-allowed" },
+  );
+  assert.deepEqual(await getPdsJson("not-a-url", "/xrpc/_health", verifier), {
+    reason: "target-not-allowed",
+  });
+  assert.deepEqual(
+    await getPdsJson("https://pds.example", "/xrpc/_health", {
+      targets: verifier.targets,
+      ca: undefined,
+    }),
+    { reason: "target-not-allowed" },
+  );
 });
