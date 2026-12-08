@@ -29,16 +29,10 @@ docker --context "$context" exec -i "${project}-entryway-1" sh -c 'cd /app && xa
 cmp "$barrier/expected" "$barrier/browser"
 cmp "$barrier/expected" "$barrier/entryway"
 echo 'candidate-source-parity=verified'
-pds_image=$(docker --context "$context" image inspect "$project-late-cutover-pds:local" --format '{{.Id}}')
+staged_image_ref=$(node -p 'require(process.argv[1]).stagedImage' "$root/tests/atmosphere/pds-release.json")
+pds_image=$(docker --context "$context" image inspect "$staged_image_ref" --format '{{.Id}}')
 [[ "$(docker --context "$context" inspect "${project}-pds1-1" --format '{{.Image}}')" == "$pds_image" ]] || { echo 'staged PDS image mismatch' >&2; exit 1; }
-# The receipt carries what the image says it was built from, which live
-# preparation has already compared with pds-release.json and stage.json.
-stage_label() { docker --context "$context" image inspect "$project-late-cutover-pds:local" --format "{{ index .Config.Labels \"io.entryway.pds-stage.$1\" }}"; }
-for label in base-image atproto-revision port-tree patch-sha256; do
-  expected=$(node -p 'const [record, stage, label] = [process.argv[1], process.argv[2], process.argv[3]]; const r = require(record), s = require(stage); ({ "base-image": r.image, "atproto-revision": s.atprotoRevision, "port-tree": s.port.tree, "patch-sha256": s.patch.sha256 })[label]' "$root/tests/atmosphere/pds-release.json" "$root/tests/support/pds-stage/stage.json" "$label")
-  [[ "$(stage_label "$label")" == "$expected" ]] || { echo "staged PDS image label $label mismatch" >&2; exit 1; }
-done
-printf 'staged-pds-image=%s base-image=%s atproto-revision=%s port-tree=%s patch-sha256=%s\n' "$pds_image" "$(stage_label base-image)" "$(stage_label atproto-revision)" "$(stage_label port-tree)" "$(stage_label patch-sha256)"
+printf 'staged-pds-image=%s staged-image-ref=%s\n' "$pds_image" "$staged_image_ref"
 compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" \
   --volume "$barrier:$marker" -e INCOMING_ACCESS_PATH=/run/incoming-access.json \
   -e "INCOMING_PROJECT=$project" -e INCOMING_LATE_CUTOVER=1 -e "$selector=1" \

@@ -45,6 +45,7 @@ const fullScope = "atproto transition:generic transition:email identity:handle";
 function storeIssuedToken(jti, did) {
   const db = new DatabaseSync("/entryway-data/account-authority.sqlite");
   try {
+    db.exec("PRAGMA busy_timeout = 5000");
     db.prepare(
       "INSERT OR REPLACE INTO key_value_state (namespace, key, value) VALUES (?, ?, ?)",
     ).run(
@@ -703,3 +704,78 @@ integration("PDS admin callbacks reject an incorrect credential", async () => {
   );
   assert.equal(response.status, 401);
 });
+
+integration(
+  "the ingress adds CORS to /xrpc and the well-known handle route only",
+  async () => {
+    const origin = "https://client.example.test";
+    const header = (response, name) => response.headers.get(name);
+    const arrivalHeaders =
+      "content-type,entryway-arrival-code,authorization,dpop";
+    for (const path of [
+      "/xrpc/com.atproto.server.createAccount",
+      "/.well-known/atproto-did",
+    ]) {
+      const preflight = await fetch(new URL(path, config.issuer), {
+        method: "OPTIONS",
+        headers: {
+          origin,
+          "access-control-request-method": "POST",
+          "access-control-request-headers": arrivalHeaders,
+        },
+      });
+      assert.equal(preflight.status, 204, `${path} preflight`);
+      assert.equal(header(preflight, "access-control-allow-origin"), "*");
+      assert.equal(
+        header(preflight, "access-control-allow-headers"),
+        arrivalHeaders,
+      );
+      assert.equal(header(preflight, "access-control-max-age"), "86400");
+      assert.equal(header(preflight, "access-control-allow-credentials"), null);
+    }
+    const xrpc = await fetch(
+      new URL("/xrpc/com.atproto.server.describeServer", config.issuer),
+      { headers: { origin } },
+    );
+    assert.equal(xrpc.status, 200);
+    assert.equal(header(xrpc, "access-control-allow-origin"), "*");
+    assert.equal(
+      header(xrpc, "access-control-expose-headers"),
+      "DPoP-Nonce, WWW-Authenticate, Retry-After",
+    );
+    const wellKnown = await fetch(
+      new URL("/.well-known/atproto-did", config.issuer),
+      { headers: { origin }, redirect: "manual" },
+    );
+    assert.equal(header(wellKnown, "access-control-allow-origin"), "*");
+    for (const response of [
+      await fetch(new URL("/oauth/jwks", config.issuer), {
+        headers: { origin },
+      }),
+      await fetch(new URL("/oauth/par", config.issuer), {
+        method: "OPTIONS",
+        headers: {
+          origin,
+          "access-control-request-method": "POST",
+          "access-control-request-headers": "content-type,dpop",
+        },
+      }),
+    ]) {
+      const value = header(response, "access-control-allow-origin");
+      assert.ok(value, `${response.url} allow-origin`);
+      assert.equal(
+        value.includes(","),
+        false,
+        `${response.url} single allow-origin`,
+      );
+    }
+    for (const path of ["/incoming", "/login"]) {
+      const page = await fetch(new URL(path, config.issuer), {
+        headers: { origin },
+        redirect: "manual",
+      });
+      assert.equal(header(page, "access-control-allow-origin"), null, path);
+      assert.equal(header(page, "access-control-expose-headers"), null, path);
+    }
+  },
+);

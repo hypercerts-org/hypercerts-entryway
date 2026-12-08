@@ -47,7 +47,6 @@ Browser assertions live in the following Playwright specs:
 - `tests/browser/consent-map.spec.mjs`
 - `tests/browser/hinted-code-limit.spec.mjs`
 - `tests/browser/oauth-remembered-device.spec.mjs`
-- `tests/browser/oauth-signup-consent-skip.spec.mjs`
 - `tests/browser/oauth-sign-in-hints.spec.mjs`
 - `tests/browser/browser-oauth.spec.mjs`
 - `tests/browser/oauth-lifecycle.spec.mjs`

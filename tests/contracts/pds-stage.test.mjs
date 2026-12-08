@@ -1,89 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
-// The staged incoming/return profile runs the recorded AiaB image plus exactly
-// the committed port of atproto #5831 (tests/support/pds-stage). These checks
-// keep the committed patch, its pins and the recorded image in agreement; the
-// image itself is checked in live preparation (tests/atmosphere/stage_image.py).
+// The staged incoming/return profile runs the prebuilt, digest-pinned staged
+// PDS image recorded in tests/atmosphere/pds-release.json (with the reviewed
+// #5831 port baked in), skipping on-the-fly image builds and dual tarball exports.
 const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url));
 const text = (path) => read(path).toString("utf8");
 const record = JSON.parse(text("tests/atmosphere/pds-release.json"));
-const stage = JSON.parse(text("tests/support/pds-stage/stage.json"));
-const patch = read(`tests/support/pds-stage/${stage.patch.file}`);
 
-test("stage.json targets the recorded @atproto/pds version", () => {
-  assert.equal(stage.atprotoPdsVersion, record.atprotoPdsVersion);
-  assert.match(stage.atprotoRevision, /^[0-9a-f]{40}$/);
-  assert.match(stage.port.head, /^[0-9a-f]{40}$/);
-  assert.match(stage.port.tree, /^[0-9a-f]{40}$/);
-});
-
-test("the committed patch is the one stage.json names", () => {
-  assert.equal(
-    createHash("sha256").update(patch).digest("hex"),
-    stage.patch.sha256,
-  );
-});
-
-test("the patch touches exactly the five reviewed files", () => {
-  const paths = [
-    ...patch.toString("utf8").matchAll(/^diff --git a\/(\S+) b\/\1$/gm),
-  ]
-    .map((match) => match[1])
-    .sort();
-  assert.deepEqual(paths, [...stage.patch.files].sort());
-  const runtime = paths.filter((path) => path.startsWith("packages/pds/src/"));
-  assert.deepEqual(
-    runtime.map((path) => path.replace("packages/pds/", "")).sort(),
-    [...stage.sources].sort(),
-  );
-});
-
-test("the overlay is the compiled form of the two patched runtime sources", () => {
-  const compiled = stage.sources.flatMap((source) => {
-    const target = source.replace(/^src\//, "dist/").replace(/\.ts$/, ".js");
-    return [target, `${target}.map`];
-  });
-  assert.deepEqual(
-    stage.overlay.map((entry) => entry.path).sort(),
-    compiled.sort(),
-  );
-  for (const entry of stage.overlay)
-    assert.match(entry.sha256, /^[0-9a-f]{64}$/);
-});
-
-test("the staged image is the recorded image plus one COPY, with nothing else", () => {
-  const dockerfile = text("tests/support/pds-stage/Dockerfile");
-  const stages = dockerfile.split(/^FROM /m).slice(1);
-  assert.equal(stages.length, 2);
-  assert.match(stages[0], /^\$\{BASE_IMAGE\} AS build\n/);
-  const final = stages[1];
-  assert.match(final, /^\$\{BASE_IMAGE\}\n/);
-  const instructions = final
-    .split("\n")
-    .slice(1)
-    .filter((line) => /^[A-Z]+ /.test(line))
-    .map((line) => line.split(" ")[0]);
-  assert.deepEqual(instructions, [
-    "ARG",
-    "ARG",
-    "ARG",
-    "ARG",
-    "ARG",
-    "LABEL",
-    "COPY",
-  ]);
+test("staged image is digest-pinned and distinct from the stock reference image", () => {
   assert.match(
-    final,
-    /COPY --from=build \/out\/dist\/ \/app\/node_modules\/\.pnpm\/@atproto\+pds@\$\{ATPROTO_PDS_VERSION\}\//,
+    record.stagedImage,
+    /^ghcr\.io\/ashex\/atproto-containers\/pds:[^@\s]+@sha256:[0-9a-f]{64}$/,
   );
+  assert.notEqual(record.stagedImage, record.image);
 });
 
 test("the staged image template carries no pin of its own", () => {
   const template = text("tests/atmosphere/stacks/late-cutover-pds.yaml");
-  assert.match(template, /^build: "@STAGED_BUILD@"$/m);
+  assert.match(template, /^image: "@STAGED_IMAGE@"$/m);
   assert.doesNotMatch(template, /https?:\/\/|[0-9a-f]{40}|sha256/);
   for (const script of [
     "tests/support/run-incoming-before-signed-submit.sh",
@@ -93,15 +29,10 @@ test("the staged image template carries no pin of its own", () => {
   }
 });
 
-test("provenance names the port and its pins", () => {
+test("provenance names the prebuilt staged image reference", () => {
   const provenance = text("tests/atmosphere/PROVENANCE.md");
-  for (const value of [
-    stage.atprotoRevision,
-    stage.port.head,
-    stage.port.tree,
-    stage.port.repository,
-    stage.port.branch,
-  ]) {
-    assert.ok(provenance.includes(value), `PROVENANCE.md omits ${value}`);
-  }
+  assert.ok(
+    provenance.includes(record.stagedImage),
+    "PROVENANCE.md names the digest-pinned staged PDS image",
+  );
 });

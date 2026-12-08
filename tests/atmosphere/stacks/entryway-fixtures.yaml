@@ -1,5 +1,5 @@
 x-runtime: &runtime
-  image: ${SANDBOX_PROJECT:-hypercerts-entryway}:local
+  image: ${ENTRYWAY_RUNTIME_IMAGE:-${SANDBOX_PROJECT:-hypercerts-entryway}:local}
   build:
     context: ../..
     dockerfile: tests/support/Dockerfile

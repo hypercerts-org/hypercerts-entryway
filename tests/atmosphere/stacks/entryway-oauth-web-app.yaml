@@ -1,5 +1,6 @@
 services:
   entryway-oauth-web-app:
+    image: ${ENTRYWAY_OAUTH_APP_IMAGE:-${SANDBOX_PROJECT:-hypercerts-entryway}-entryway-oauth-web-app:latest}
     build:
       context: ./examples/entryway-oauth-web-app
     environment:

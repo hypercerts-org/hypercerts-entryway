@@ -1,7 +1,8 @@
 {
-  "aiabRevision": "79ece7b6a381195cc9d9db51befae1d98f497531",
-  "aiabVersion": "v0.8",
+  "aiabRevision": "e3b32aab6b177b9c6727ba42c9304397a800add4",
+  "aiabVersion": "v1.0.0",
   "image": "ghcr.io/bluesky-social/pds:0.4.600@sha256:56a265473c54e76aa69902f73a6ec6eb44d90b49a40526a725bcf69ec3e22f93",
+  "stagedImage": "ghcr.io/ashex/atproto-containers/pds:20261208T083249Z-fd0f815af7cb@sha256:a2f55e52937848db09ef45729e6936a04939ca7b3cc368f7f87e3155707dc615",
   "atprotoPdsVersion": "0.6.0",
   "imageEnv": {
     "PDS_SPACES_MIGRATION_JITTER_WINDOW_MS": "0"

@@ -63,7 +63,7 @@ The staged incoming and return test profiles run `pds1` on the recorded referenc
 
 - **Upstream.** [bluesky-social/atproto](https://github.com/bluesky-social/atproto), tag `@atproto/pds@0.6.0` (commit `fd0f815af7cbbd4db21301449e1036ae70e2c2ce`), licensed MIT or Apache-2.0.
 - **Port.** [Ashex/atproto](https://github.com/Ashex/atproto), branch `entryway/stage-incoming-pds-0.6.0`, head `647e03ed1e5cc0339c01d6797b620906742241af`.
-- **Build handling.** `tests/support/pds-stage/Dockerfile` applies the committed `entryway-stage-incoming.patch` to the fetched tag, checks the reviewed tree, and overlays four compiled files onto the recorded image. For details, checks, and bump steps, see [Atmosphere provenance](../tests/atmosphere/PROVENANCE.md) and [Bumping the reference PDS](testing.md#bumping-the-reference-pds).
+- **Build handling.** `tests/atmosphere/pds-release.json` pins the prebuilt `stagedImage` by immutable digest (`ghcr.io/ashex/atproto-containers/pds:20261208T083249Z-fd0f815af7cb@sha256:a2f55e52937848db09ef45729e6936a04939ca7b3cc368f7f87e3155707dc615`), avoiding local Dockerfile builds during `prepare`. For details, checks, and bump steps, see [Atmosphere provenance](../tests/atmosphere/PROVENANCE.md) and [Bumping the reference PDS](testing.md#bumping-the-reference-pds).
 
 ### PDS MOOver test client provenance
 
@@ -114,7 +114,7 @@ The sibling ePDS test harness served as a reference for orchestration and isolat
 
 The repository import combined the `next-spike` main and interop application with later operational tooling from its verification snapshot. The spike parent commit was `f7d3572499efc759f0329330a63010464189ba01`, plus uncommitted working changes, so that commit alone is not the complete imported tree. The later operational snapshot supplied test tooling without replacing the newer hosted-handle pre-publication guard, which was retained along with its account, PDS, and service-auth regression tests.
 
-Every sandbox PDS runs the unmodified Atmosphere in a Box image recorded in `tests/atmosphere/pds-release.json` (`@atproto/pds` 0.6.0) with no fork or upstream patch—the sole exception is the staged test profile (`tests/support/pds-stage`), which overlays the committed port of upstream PDS PR #5831 onto the recorded image. The pinned release changes only when a maintainer bumps the record; drift across `pds-release.json`, the pinned Atmosphere in a Box checkout, `package.json`, and running containers fails tests and launcher runs (see [Testing Entryway](testing.md)).
+Every sandbox PDS runs the unmodified Atmosphere in a Box image recorded in `tests/atmosphere/pds-release.json` (`@atproto/pds` 0.6.0) with no fork or upstream patch—the sole exception is the staged test profile, which runs the prebuilt digest-pinned `#5831` `stagedImage` recorded in `tests/atmosphere/pds-release.json`. The pinned release changes only when a maintainer bumps the record; drift across `pds-release.json`, the pinned Atmosphere in a Box release, `package.json`, and running containers fails tests and launcher runs (see [Testing Entryway](testing.md)).
 
 Operational probes enforce consumer-owned guards, locks, and cleanup. The raw interop profile continues to report the inherited moderation requirement as a failure, and local synthetic checks do not qualify production disaster recovery, zero-downtime upgrades, or external mail providers.
 

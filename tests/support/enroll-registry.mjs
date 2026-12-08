@@ -122,25 +122,29 @@ try {
     for (const host of hosts) {
       const deadline = Date.now() + 30_000;
       let lifecycleVersion;
+      let alreadyEnabled = false;
       for (;;) {
         const detail = await run("show", { host: host.id });
         if (detail.health?.state === "healthy" && detail.health.fresh) {
           lifecycleVersion = detail.host.lifecycleVersion;
+          alreadyEnabled = detail.host.lifecycle === "enabled";
           break;
         }
         if (Date.now() > deadline)
           throw new Error(`No fresh healthy sample for ${host.id}`);
         await delay(1_000);
       }
-      await run("lifecycle", {
-        host: host.id,
-        body: {
-          command: "enable",
-          revision: 1,
-          expectedLifecycleVersion: lifecycleVersion,
-          commandKey: `enroll-enable-${host.id}`,
-        },
-      });
+      if (!alreadyEnabled) {
+        await run("lifecycle", {
+          host: host.id,
+          body: {
+            command: "enable",
+            revision: 1,
+            expectedLifecycleVersion: lifecycleVersion,
+            commandKey: `enroll-enable-${host.id}`,
+          },
+        });
+      }
       enabled += 1;
     }
     const list = await run("list");

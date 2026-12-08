@@ -31,7 +31,7 @@ test("database domains partition the complete database contract suite", () => {
   assert.throws(() => databaseFiles("unknown"), /Unknown database domain/);
 });
 
-test("CI matrix is generated from the inventory and aggregate requires complete jobs", () => {
+test("CI database-pg matrix uses changes domains on services: postgres and feeds ci-gate", () => {
   const matrix = spawnSync(
     process.execPath,
     ["tests/support/database-domains.mjs", "--matrix"],
@@ -43,28 +43,19 @@ test("CI matrix is generated from the inventory and aggregate requires complete 
     "postgresql-profile",
   ]);
   const ci = readFileSync(".github/workflows/ci.yml", "utf8");
+  const dbPg = ci.match(/^ {2}database-pg:\n[\s\S]*?(?=^ {2}[\w-]+:)/m)?.[0];
+  const gate = ci.match(/^ {2}ci-gate:\n[\s\S]*$/m)?.[0];
+  assert.ok(dbPg, "database-pg job missing");
+  assert.ok(gate, "ci-gate job missing");
   assert.match(
-    ci,
-    /domain: \$\{\{ fromJSON\(needs\.database-inventory\.outputs\.domains\) \}\}/,
+    dbPg,
+    /domain: \$\{\{ fromJSON\(needs\.changes\.outputs\.database_domains\) \}\}/,
   );
-  const shards = ci.match(
-    /^ {2}database-shards:\n[\s\S]*?(?=^ {2}[\w-]+:)/m,
-  )?.[0];
-  const aggregate = ci.match(/^ {2}databases:\n[\s\S]*?(?=^ {2}[\w-]+:)/m)?.[0];
-  const inventory = ci.match(
-    /^ {2}database-inventory:\n[\s\S]*?(?=^ {2}[\w-]+:)/m,
-  )?.[0];
-  assert.match(
-    inventory,
-    /domains=\$\(node tests\/support\/database-domains\.mjs --matrix\)\n\s+echo "domains=\$domains"/,
-  );
-  assert.match(shards, /fail-fast: false/);
-  assert.match(aggregate, /if: always\(\)/);
-  assert.match(aggregate, /needs: \[database-inventory, database-shards\]/);
-  assert.match(
-    aggregate,
-    /test "\$INVENTORY_RESULT" = success && test "\$SHARDS_RESULT" = success/,
-  );
+  assert.match(dbPg, /fail-fast: false/);
+  assert.match(dbPg, /services:\n\s+postgres:/);
+  assert.match(dbPg, /CONTRACT_DATABASE_BACKEND: postgresql/);
+  assert.match(gate, /if: always\(\)/);
+  assert.match(gate, /database-pg/);
 });
 
 test("inventory CLI works from a checkout path containing #", () => {
@@ -110,7 +101,7 @@ test("shell rejects invalid selectors before creating a sandbox", () => {
       '#!/bin/sh\nprintf "docker called\\n" >> "$DOCKER_CALLS"\nexit 1\n',
       { mode: 0o755 },
     );
-    for (const command of ["git", "deno"]) {
+    for (const command of ["git", "aiab"]) {
       writeFileSync(join(bin, command), "#!/bin/sh\nexit 1\n", {
         mode: 0o755,
       });

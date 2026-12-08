@@ -1,6 +1,6 @@
 // Lifecycle cases for the departure-facts group (plan 013a §4, unit B0-U2a).
 // The real launcher, owner guard, snapshot script and runner run against a
-// stubbed Docker, git, deno and python: no sandbox, daemon or network is used.
+// stubbed Docker, git, aiab and python: no sandbox, daemon or network is used.
 // The build and leg slots are the unit's stubs (tests/support/departure-facts-
 // {build,leg}.mjs), switched on by DEPARTURE_FACTS_SLOT_STUB=1.
 import { test } from "node:test";
@@ -77,12 +77,12 @@ if [[ "$*" == "-C $MOCK_ROOT status --porcelain"* ]]; then
   if [[ "$MODE" == dirty-tree && -f "$MOCK_DIR/restored" ]]; then echo ' M tests/local.sh'; fi
   exit 0
 fi
-if [[ "$*" == *'rev-parse HEAD'* ]]; then echo 79ece7b6a381195cc9d9db51befae1d98f497531; exit 0; fi
+if [[ "$*" == *'rev-parse HEAD'* ]]; then echo e3b32aab6b177b9c6727ba42c9304397a800add4; exit 0; fi
 exec "${realGit}" "$@"`,
   );
   script(
     "python3",
-    `if [[ "$1" == */tests/atmosphere/install.py || "$1" == */tests/atmosphere/stage_image.py ]]; then exit 0; fi
+    `if [[ "$1" == */tests/atmosphere/install.py ]]; then exit 0; fi
 exec "${realPython}" "$@"`,
   );
   script(
@@ -92,9 +92,14 @@ exec "${realPython}" "$@"`,
 exec "${process.execPath}" "$@"`,
   );
   script(
-    "deno",
-    `echo "deno $* db=\${DATABASE_BACKEND-unset} url=\${DATABASE_URL-unset} mode=\${DEPLOYMENT_MODE-unset} late=\${ENTRYWAY_LATE_CUTOVER-unset} history=\${ENTRYWAY_TRANSFER_HISTORY-unset}" >> "$MOCK_LOG"
-if [[ "$*" == *'sandbox create'* ]]; then
+    "aiab",
+    `echo "aiab $* db=\${DATABASE_BACKEND-unset} url=\${DATABASE_URL-unset} mode=\${DEPLOYMENT_MODE-unset} late=\${ENTRYWAY_LATE_CUTOVER-unset} history=\${ENTRYWAY_TRANSFER_HISTORY-unset}" >> "$MOCK_LOG"
+if [[ "$1" == init ]]; then
+  mkdir -p "$2/compose" "$2/stacks"
+  printf 'services:\\n  pds:\\n    image: ${pdsRelease.image}\\n' > "$2/compose/pds.yaml"
+  exit 0
+fi
+if [[ "$1" == create ]]; then
   mkdir -p "$SANDBOX_CHECKOUT/state"
   printf '{"project":"%s"}' "$SANDBOX_PROJECT" > "$SANDBOX_CHECKOUT/state/manifest.json"
   printf 'state-secret-material' > "$SANDBOX_CHECKOUT/state/pds3.secrets.json"
@@ -292,6 +297,7 @@ function newHarness(mode, extraEnv = {}) {
     DEPLOYMENT_MODE: "multi-node",
     ENTRYWAY_LATE_CUTOVER: "1",
     ENTRYWAY_TRANSFER_HISTORY: "1",
+    AIAB_BIN: join(bin, "aiab"),
     ...extraEnv,
   });
   return { dir, marks, foreign, log, env };
@@ -384,13 +390,13 @@ test("a clean run keeps the phase order, the stock profile and an owned teardown
     assert.equal(result.status, 0, state.out);
     order(state.out, ...PHASES);
     // Stock profile, SQLite, no inherited selector reaches the sandbox.
-    assert.match(state.calls, /sandbox create[^\n]*late=unset history=unset/);
+    assert.match(state.calls, /aiab create[^\n]*late=unset history=unset/);
     assert.match(
       state.calls,
-      /sandbox up --build db=sqlite url=unset mode=single-node/,
+      /aiab up --build db=sqlite url=unset mode=single-node/,
     );
     // `up` ran twice: the build's and the restore's, both unchanged.
-    assert.equal((state.calls.match(/sandbox up --build/g) ?? []).length, 2);
+    assert.equal((state.calls.match(/aiab up --build/g) ?? []).length, 2);
     // Capture stopped containers; nothing removed the network or a container.
     const firstDown = state.calls.search(/compose .* down /);
     const stop = state.calls.indexOf(" stop ");
@@ -541,7 +547,7 @@ for (const [mode, code] of [
       assert.notEqual(result.status, 0);
       assert.match(state.out, new RegExp(`code=${code}`));
       assert.doesNotMatch(state.calls, /tar -x/);
-      assert.equal((state.calls.match(/sandbox up --build/g) ?? []).length, 1);
+      assert.equal((state.calls.match(/aiab up --build/g) ?? []).length, 1);
       assert.doesNotMatch(
         state.out,
         /departure-facts phase=gate status=started/,
@@ -1240,7 +1246,7 @@ const refusedCleanly = (attempt, owner, code) => {
   assert.match(attempt.out, new RegExp(`code=DEPARTURE_FACTS_${code}\\b`));
   assert.equal(existsSync(join(owner, "spare.json")), false);
   assert.doesNotMatch(attempt.calls, STATE_CHANGING);
-  assert.doesNotMatch(attempt.calls, /^deno /m);
+  assert.doesNotMatch(attempt.calls, /^aiab /m);
 };
 
 test("B2 every inadmissible spare is refused with its fixed code, before spare.json and with no state-changing Docker call", () => {
@@ -1403,7 +1409,7 @@ test("B2 every inadmissible spare is refused with its fixed code, before spare.j
     assert.notEqual(again.result.status, 0);
     assert.match(again.out, /code=DEPARTURE_FACTS_SPARE_ALREADY_USED\b/);
     assert.doesNotMatch(again.calls, STATE_CHANGING);
-    assert.doesNotMatch(again.calls, /^deno /m);
+    assert.doesNotMatch(again.calls, /^aiab /m);
     assert.equal(held.state.leaked, false);
     assert.equal(
       readFileSync(join(owner, "spare.json"), "utf8"),
@@ -1453,7 +1459,7 @@ test("B1 B4 B5 the spare at an admitted head runs stop, restore, up, gate, legs,
       ran.calls,
       " stop ",
       " run --rm --pull never ",
-      "sandbox up --build",
+      "aiab up --build",
       "compose",
       " down ",
     );
@@ -1462,11 +1468,8 @@ test("B1 B4 B5 the spare at an admitted head runs stop, restore, up, gate, legs,
       beforeDown,
       /^--context \S+ (?:rm|container rm|network rm|volume rm) /m,
     );
-    assert.doesNotMatch(
-      beforeDown,
-      /tar -cpf|sandbox create|deno task install/,
-    );
-    assert.equal((ran.calls.match(/sandbox up --build/g) ?? []).length, 1);
+    assert.doesNotMatch(beforeDown, /tar -cpf|aiab create|aiab init/);
+    assert.equal((ran.calls.match(/aiab up --build/g) ?? []).length, 1);
     // The spare's identity file: head=spare with a clean tree, rebuilt image recorded.
     const identity = readFileSync(
       join(held.state.reports[0], "spare/departure-facts-restore-gate.txt"),
@@ -2614,14 +2617,14 @@ test("CS4 the capture-mode run keeps the order and exclusions of the decision", 
     assert.doesNotMatch(ran.calls, /^--context \S+ stop /m);
     assert.doesNotMatch(
       ran.calls,
-      /sandbox create|deno task install|build-slot stub=written/,
+      /aiab create|aiab init|build-slot stub=written/,
     );
     const beforeDown = ran.calls.slice(0, ran.calls.search(/compose .* down /));
     assert.doesNotMatch(
       beforeDown,
       /^--context \S+ (volume|network) (rm|create)\b/m,
     );
-    order(ran.calls, "tar -cpf", "tar -xpf", "sandbox up --build", " down ");
+    order(ran.calls, "tar -cpf", "tar -xpf", "aiab up --build", " down ");
   } finally {
     finish(held);
   }

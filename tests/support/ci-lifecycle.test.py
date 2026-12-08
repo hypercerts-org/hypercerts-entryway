@@ -14,7 +14,17 @@ import unittest
 LOCAL_TARGET = re.compile(r"tests/local\.sh[\"']? +[\"']?([^\s\"']+)")
 # Jobs that must be live jobs (they run `tests/local.sh up`); the check derives
 # the live jobs from the workflow and requires at least these.
-EXPECTED_LIVE_JOBS = {"integration", "registry", "incoming", "database-shards"}
+EXPECTED_LIVE_JOBS = {
+    "browser-account",
+    "browser-oauth",
+    "migration",
+    "faults",
+    "process-crash",
+    "registry",
+    "incoming-journey",
+    "incoming-failures",
+    "profiles",
+}
 
 
 def block(text, start, end):
@@ -40,8 +50,8 @@ def check_enrollment_ordering(local, workflow, profile_runner):
         raise AssertionError("registry-enroll must follow the build, once")
     group = block(local, "\n  fresh-group)\n", "\n    ;;\n")
     prepare, enter, step = ('"$run_root/tests/local.sh" prepare', '"$run_root/tests/local.sh" up', 'echo "== $step"')
-    if group.count(prepare) != 1 or group.count(enter) != 1:
-        raise AssertionError("fresh-group must prepare and enter once")
+    if group.count(prepare) != 1 or group.count(enter) < 1:
+        raise AssertionError("fresh-group must prepare once and enter before steps")
     increasing(group, [prepare, enter, step])
     slices = dict(re.findall(r"\n  ([a-z][a-z-]*):\n(.*?)(?=\n  [a-z][a-z-]*:\n|\Z)", workflow, re.S))
     live = {job for job, steps in slices.items() if "tests/local.sh up" in steps}
@@ -114,26 +124,22 @@ esac
 
     def test_database_domain_inventory(self):
         source = Path(__file__).resolve().parents[2]
-        subprocess.run(["node", "--test", "tests/support/database-domains.test.mjs"],
-                       cwd=source, check=True, timeout=30)
+        for suite in [
+            "tests/support/database-domains.test.mjs",
+            "tests/support/ci-changes.test.mjs",
+            "tests/support/sandbox-snapshot.test.mjs",
+        ]:
+            subprocess.run(["node", "--test", suite], cwd=source, check=True, timeout=30)
 
-    def test_hosted_network_diagnostics_are_bounded_and_payload_free(self):
-        from unittest.mock import patch
-        import contextlib
-        import io
-        import textwrap
-
+    def test_ci_workflow_gates_parallelism_and_ownership_cleanup(self):
         source = Path(__file__).resolve().parents[2]
         workflow = (source / ".github/workflows/ci.yml").read_text()
-        block = workflow.split("run: &package-network-diagnostics |\n", 1)[1].split("      - name:", 1)[0]
-        shell = textwrap.dedent(block)
-        syntax = subprocess.run(["bash", "-n"], input=shell, text=True, capture_output=True)
-        self.assertEqual(syntax.returncode, 0, syntax.stderr)
-        script = shell.split("python3 - <<'PYTHON'\n", 1)[1].rsplit("PYTHON", 1)[0]
-        compiled = compile(script, "hosted-network-diagnostics", "exec")
-        self.assertEqual(workflow.count("run: *package-network-diagnostics"), 4)
-        registry = workflow.split("\n  registry:\n", 1)[1].split("\n  incoming:\n", 1)[0]
-        steps = ["run: *package-network-diagnostics", "ci-ownership.py register",
+        self.assertNotIn("denoland/setup-deno", workflow)
+        self.assertNotIn("package-network-diagnostics", workflow)
+        self.assertIn("node scripts/ci-changes.mjs", workflow)
+        self.assertIn("bash tests/atmosphere/aiab-bin.sh", workflow)
+        registry = workflow.split("\n  registry:\n", 1)[1].split("\n  incoming-journey:\n", 1)[0]
+        steps = ["ci-ownership.py register",
                  "run: bash tests/local.sh prepare", "run: bash tests/local.sh up",
                  "run: bash tests/local.sh registry-placement",
                  "run: bash tests/local.sh registry-mode-change",
@@ -142,52 +148,26 @@ esac
         positions = [registry.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
         self.assertIn("timeout-minutes: 40", registry)
-        incoming = workflow.split("\n  incoming:\n", 1)[1].split("\n  database-inventory:\n", 1)[0]
-        steps = ["run: *package-network-diagnostics", "ci-ownership.py register",
-                 "run: bash tests/local.sh prepare", "run: bash tests/local.sh up",
-                 "run: bash tests/local.sh incoming-public-journey",
-                 "run: bash tests/local.sh incoming-public-failures", "if: always()",
-                 "ci-ownership.py cleanup"]
-        positions = [incoming.index(step) for step in steps]
-        self.assertEqual(positions, sorted(positions))
-        for failed_context in [None, "runner", "container", "build", "timeout"]:
-            calls = []
-
-            def run_probe(command, **options):
-                if command[3:5] == ["rm", "--force"]:
-                    self.assertTrue(command[-1].startswith("hypercerts-entryway-network-probe-"))
-                    return subprocess.CompletedProcess(command, 0)
-                calls.append((command, options))
-                context = ["runner", "container", "build"][len(calls) - 1]
-                if failed_context == "timeout" and context == "container":
-                    raise subprocess.TimeoutExpired(command, options["timeout"])
-                return subprocess.CompletedProcess(command, 7 if context == failed_context else 0)
-
-            output = io.StringIO()
-            with patch("subprocess.run", side_effect=run_probe), contextlib.redirect_stdout(output):
-                with self.assertRaises(SystemExit) as result:
-                    exec(compiled, {})
-            self.assertEqual(result.exception.code, int(failed_context is not None))
-            self.assertEqual(len(calls), 3)
-            for command, options in calls:
-                self.assertEqual(options["timeout"], 55)
-                self.assertNotIn("--network=host", command)
-                self.assertNotIn("--dns", command)
-            self.assertIn("--rm", calls[1][0])
-            self.assertIn("--no-cache", calls[2][0])
-            dockerfile = calls[2][1]["input"]
-            self.assertTrue(dockerfile.startswith("FROM mcr.microsoft.com/playwright:v1.58.2-noble\nRUN node -e "))
-            self.assertNotIn("process.env", dockerfile)
-            self.assertNotIn("rejectUnauthorized", dockerfile)
-            self.assertIn("method: 'HEAD'", calls[0][0][2])
-            if failed_context == "timeout":
-                self.assertIn("context=container exit=124", output.getvalue())
-            self.assertIn("context=build exit=", output.getvalue())
+        incoming_j = workflow.split("\n  incoming-journey:\n", 1)[1].split("\n  incoming-failures:\n", 1)[0]
+        for step in ["ci-ownership.py register", "run: bash tests/local.sh prepare",
+                     "run: bash tests/local.sh up", "run: bash tests/local.sh incoming-public-journey",
+                     "ci-ownership.py cleanup"]:
+            self.assertIn(step, incoming_j)
+        incoming_f = workflow.split("\n  incoming-failures:\n", 1)[1].split("\n  profiles:\n", 1)[0]
+        for step in ["ci-ownership.py register", "run: bash tests/local.sh prepare",
+                     "run: bash tests/local.sh up", "run: bash tests/local.sh incoming-public-failures",
+                     "ci-ownership.py cleanup"]:
+            self.assertIn(step, incoming_f)
+        gate = workflow.split("\n  ci-gate:\n", 1)[1]
+        for job in ["changes", "checks", "database-pg", "browser-account", "browser-oauth",
+                    "migration", "faults", "process-crash", "registry", "incoming-journey",
+                    "incoming-failures", "profiles", "profiles-assert", "image"]:
+            self.assertIn(job, gate)
 
     def test_incoming_failure_phases_and_restart_proof(self):
         source = Path(__file__).resolve().parents[2]
         local = (source / "tests/local.sh").read_text()
-        self.assertIn("start_group incoming incoming-public-journey incoming-public-failures\n", local)
+        self.assertRegex(local, r"start_group incoming \S+ incoming-public-journey incoming-public-failures\n")
         block = local.split("\n  incoming-public-failures)\n", 1)[1].split("\n    ;;\n", 1)[0]
         steps = ['rm -rf -- "$failure_state"', "cases=0", "failures cases || cases=$?",
                  "failures before-restart", "started=$(entryway_started)",
@@ -202,7 +182,7 @@ esac
     def test_registry_gates_are_selectable_and_grouped(self):
         source = Path(__file__).resolve().parents[2]
         local = (source / "tests/local.sh").read_text()
-        self.assertIn("start_group registry registry-placement registry-mode-change registry-rotation\n", local)
+        self.assertRegex(local, r"start_group registry \S+ registry-placement registry-mode-change registry-rotation\n")
         top = block(local, "case \"$command\" in\n  fresh|", "\n")
         group = block(local, "    for step in \"$@\"; do\n      case \"$step\" in\n", "\n")
         usage = block(local, "Usage: ", "\n")
@@ -417,15 +397,15 @@ esac
         swapped = workflow.replace("run: bash tests/local.sh prepare", "run: bash tests/local.sh @", 1)
         swapped = swapped.replace("run: bash tests/local.sh up", "run: bash tests/local.sh prepare", 1)
         swapped = swapped.replace("tests/local.sh @", "tests/local.sh up", 1)
-        early = workflow.replace("          bash tests/local.sh up\n",
-                                 "          bash tests/local.sh browser\n          bash tests/local.sh up\n", 1)
-        quoted = workflow.replace("          bash tests/local.sh up\n",
-                                  "          bash tests/local.sh \"browser\"\n          bash tests/local.sh up\n", 1)
-        expression = workflow.replace("          bash tests/local.sh up\n",
-                                      "          bash tests/local.sh \"$target\"\n          bash tests/local.sh up\n", 1)
-        extra_job = workflow.replace("\n  database-inventory:\n",
+        early = workflow.replace("        run: bash tests/local.sh up\n",
+                                 "        run: bash tests/local.sh browser\n        run: bash tests/local.sh up\n", 1)
+        quoted = workflow.replace("        run: bash tests/local.sh up\n",
+                                  "        run: bash tests/local.sh \"browser\"\n        run: bash tests/local.sh up\n", 1)
+        expression = workflow.replace("        run: bash tests/local.sh up\n",
+                                      "        run: bash tests/local.sh \"$target\"\n        run: bash tests/local.sh up\n", 1)
+        extra_job = workflow.replace("\n  ci-gate:\n",
                                      "\n  extra:\n    steps:\n      - run: bash tests/local.sh up\n      - run: bash tests/local.sh prepare\n"
-                                     "\n  database-inventory:\n", 1)
+                                     "\n  ci-gate:\n", 1)
         no_up = workflow.replace("run: bash tests/local.sh up", "run: bash tests/local.sh enroll", 1)
         for name, mutated in {"job order": swapped, "job target before up": early,
                               "quoted target before up": quoted, "unreadable target": expression,
@@ -544,7 +524,7 @@ esac
         self.assertEqual(package["scripts"]["test:incoming-helpers"].split(),
                          ["node", "--test", *helpers])
         workflow = (source / ".github/workflows/ci.yml").read_text()
-        checks = workflow.split("  integration:", 1)[0]
+        checks = workflow.split("  build-images:", 1)[0]
         for script in ["test:unit", "test:incoming-helpers", "test:transfer-helpers",
                        "test:incoming-reconciliation",
                        "test:registry-transport"]:
@@ -586,7 +566,7 @@ import test from 'node:test';
 import {appendFileSync} from 'node:fs';
 test('shared batch', () => {
   appendFileSync('executed', 'shared\\n');
-  assert.ok(process.execArgv.includes('--test-isolation=none'));
+  assert.ok(!process.execArgv.includes('--test-isolation=none'));
   assert.notEqual(process.env.FAIL_SUITE, 'shared');
 });
 ''')

@@ -1,5 +1,5 @@
 x-runtime: &runtime
-  image: ${SANDBOX_PROJECT:-hypercerts-entryway}:local
+  image: ${ENTRYWAY_RUNTIME_IMAGE:-${SANDBOX_PROJECT:-hypercerts-entryway}:local}
   build:
     context: ../..
     dockerfile: tests/support/Dockerfile
@@ -37,6 +37,7 @@ services:
       SERVICE_HANDLE_DOMAINS: .entryway.atmosbox.test
       OAUTH_CLIENT_URL: https://client.entryway.example.com
       ENTRYWAY_LATE_CUTOVER: ${ENTRYWAY_LATE_CUTOVER:-0}
+      REGISTRY_TEST_GATEWAY_IP: ${REGISTRY_TEST_GATEWAY_IP:-}
       SOURCE_FIXTURE_PUBLIC_DIR: /run/fixture-public
       SOURCE_FIXTURE_TOKEN_DIR: /run/secrets
     volumes:
@@ -199,7 +200,7 @@ services:
       pds1: { condition: service_healthy }
       pds2: { condition: service_healthy }
   browser:
-    image: ${SANDBOX_PROJECT:-hypercerts-entryway}-browser:local
+    image: ${ENTRYWAY_BROWSER_IMAGE:-${SANDBOX_PROJECT:-hypercerts-entryway}-browser:local}
     build:
       context: ../..
       dockerfile: tests/support/Dockerfile.browser

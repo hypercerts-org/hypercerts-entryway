@@ -25,6 +25,7 @@ const databasePath =
   process.env.TEST_ACCOUNT_DATABASE_PATH ??
   "/entryway-data/account-authority.sqlite";
 const fixtureDb = new DatabaseSync(databasePath);
+fixtureDb.exec("PRAGMA busy_timeout = 5000");
 const runId = Date.now().toString(36);
 
 function updateFlow(flowId, update) {

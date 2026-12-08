@@ -80,10 +80,9 @@ export function assertContainerUsesImage(
   record,
   { name, containerImage, imageId, staged = false },
 ) {
-  const digest = DIGEST_REFERENCE.exec(record.image)?.[1];
-  const accepted = new Set(
-    (staged ? [imageId] : [imageId, digest]).filter(Boolean),
-  );
+  const reference = staged ? record.stagedImage : record.image;
+  const digest = DIGEST_REFERENCE.exec(reference ?? "")?.[1];
+  const accepted = new Set([imageId, digest].filter(Boolean));
   if (!containerImage || !accepted.has(containerImage)) {
     throw new Error(
       staged
