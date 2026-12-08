@@ -5,6 +5,12 @@ import { HttpError } from "../../http/http-error.mjs";
 import { normalizeEmail } from "../../accounts/rules.js";
 const fail = (status, error, message) => new HttpError(status, error, message);
 
+const constantTimeEqualHex = (left, right) => {
+  const a = Buffer.from(String(left ?? ""), "hex");
+  const b = Buffer.from(String(right ?? ""), "hex");
+  return a.length > 0 && a.length === b.length && timingSafeEqual(a, b);
+};
+
 /** Pinned Better Auth schema and account authority share one physical executor.
  * @returns {import('../authentication-state.port.js').AuthenticationState} */
 export function createAccountAuthority({ db, accounts }) {
@@ -440,10 +446,7 @@ export function createAccountAuthority({ db, accounts }) {
         row.attempts++;
         await db.set("security:challenges", id, row);
         if (
-          !timingSafeEqual(
-            Buffer.from(hash, "hex"),
-            Buffer.from(row.hash, "hex"),
-          ) ||
+          !constantTimeEqualHex(hash, row.hash) ||
           (expected.did && row.did !== expected.did) ||
           (expected.email && row.email !== expected.email)
         )

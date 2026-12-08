@@ -18,6 +18,7 @@ import { createAccountAccess } from "../../dist/src/accounts/account-access.mjs"
 import { createArrivalStorage } from "../../dist/src/database/drizzle/migration-arrival.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { createAccountAuthority } from "../../dist/src/database/drizzle/account-authority.mjs";
+import { createProtocolChallenges } from "../../dist/src/accounts/challenges.mjs";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -3052,4 +3053,64 @@ test("releaseEmail, releaseHandle, and backup email operations normalize mixed-c
     f.alice.did,
   );
   assert.equal(await f.accounts.storage.getHandleClaim(f.alice.handle), null);
+});
+
+test("consumeCode fails closed on mismatched stored hash length", async (t) => {
+  const f = await fixture(t);
+  const challenges = await createProtocolChallenges({
+    db: f.db,
+    config: { betterAuthSecret: "0".repeat(64) },
+    accounts: {
+      storage: f.accounts.storage,
+      get: (d) => f.accounts.storage.getByDid(d),
+    },
+    plcMail: null,
+  });
+  await f.db.set("entryway:challenges", "plc-operation:sub1", {
+    hash: "deadbeef",
+    attempts: 0,
+    expiresAt: Date.now() + 60_000,
+    did: f.alice.did,
+    version: 0,
+  });
+  assert.equal(
+    await challenges.consumeCode("plc-operation", "sub1", "12345678"),
+    false,
+  );
+  // The failed attempt is committed, proving the comparison was reached.
+  assert.equal(
+    (await f.db.get("entryway:challenges", "plc-operation:sub1")).attempts,
+    1,
+  );
+});
+
+test("consumeChallenge fails closed on mismatched stored hash length", async (t) => {
+  const f = await fixture(t);
+  await f.db.set("security:challenges", "sec-chal-1", {
+    id: "sec-chal-1",
+    purpose: "email-verify",
+    hash: "deadbeef",
+    attempts: 0,
+    expiresAt: Date.now() + 60_000,
+    did: f.alice.did,
+    email: f.alice.email,
+    version: 0,
+  });
+  const authority = createAccountAuthority({ db: f.db, accounts: f.accounts });
+  await assert.rejects(
+    () =>
+      authority.consumeChallenge({
+        id: "sec-chal-1",
+        purpose: "email-verify",
+        hash: "00".repeat(32),
+        expected: { did: f.alice.did },
+        malformed: false,
+      }),
+    { error: "InvalidToken" },
+  );
+  // The failed attempt is committed, proving the comparison was reached.
+  assert.equal(
+    (await f.db.get("security:challenges", "sec-chal-1")).attempts,
+    1,
+  );
 });

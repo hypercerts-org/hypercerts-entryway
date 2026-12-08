@@ -86,12 +86,16 @@ export async function createProtocolChallenges({
         )
           return false;
       }
+      const storedHash = Buffer.from(String(row.hash ?? ""), "hex");
+      const candidateHash = Buffer.from(
+        challengeDigest(purpose, subject, code),
+        "hex",
+      );
       const valid =
         typeof code === "string" &&
-        timingSafeEqual(
-          Buffer.from(row.hash, "hex"),
-          Buffer.from(challengeDigest(purpose, subject, code), "hex"),
-        );
+        storedHash.length > 0 &&
+        storedHash.length === candidateHash.length &&
+        timingSafeEqual(storedHash, candidateHash);
       if (valid) await db.delete("entryway:challenges", key);
       else
         await db.set("entryway:challenges", key, {
