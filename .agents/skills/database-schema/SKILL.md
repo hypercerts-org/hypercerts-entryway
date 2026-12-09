@@ -1,11 +1,11 @@
 ---
 name: database-schema
-description: Design, modify, migrate, and verify Entryway's dual-dialect (SQLite + PostgreSQL) Drizzle ORM 1.0.0-rc.4 schemas, native Drizzle Kit migrations, persistence ports, and transaction boundaries. Use whenever adding or altering tables, columns, indexes, Drizzle adapters, migration files, or startup database initialization.
+description: Design, modify, migrate, and verify Entryway's dual-dialect (SQLite + PostgreSQL) Drizzle ORM 1.0.0-rc.6 schemas, native Drizzle Kit migrations, persistence ports, and transaction boundaries. Use whenever adding or altering tables, columns, indexes, Drizzle adapters, migration files, or startup database initialization.
 ---
 
 # Entryway Database & Schema Workflow
 
-Entryway targets **both SQLite and PostgreSQL** through Drizzle ORM and Drizzle Kit `1.0.0-rc.4`, with native Drizzle migrations applied on startup and canonical exported SQL snapshots checked in CI. Every schema change must preserve dual-dialect parity, forward-only upgrade safety for live deployments, and Entryway's database boundary.
+Entryway targets **both SQLite and PostgreSQL** through Drizzle ORM and Drizzle Kit `1.0.0-rc.6`, with native Drizzle migrations applied on startup and canonical exported SQL snapshots checked in CI. Every schema change must preserve dual-dialect parity, forward-only upgrade safety for live deployments, and Entryway's database boundary.
 
 ## 1. Mandatory schema change workflow
 

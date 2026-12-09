@@ -34,6 +34,15 @@ try {
     if (check) {
       if (sql !== (await readFile(target, "utf8")))
         throw Error(`SchemaAssetMismatch:${backend}`);
+      const checkEnv = { ...process.env };
+      delete checkEnv.DRIZZLE_EXPORT_DIRECTORY;
+      const checked = spawnSync(
+        "node_modules/.bin/drizzle-kit",
+        ["check", `--config=drizzle.${backend}.config.ts`],
+        { stdio: "inherit", env: checkEnv },
+      );
+      if (checked.status !== 0)
+        throw Error(`SchemaMigrationCheckFailed:${backend}`);
     } else await writeFile(target, sql);
   }
 } finally {

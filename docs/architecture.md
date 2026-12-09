@@ -13,7 +13,7 @@ The service adheres to the following fixed boundaries:
 - **Protocol compliance.** Entryway must meet applicable ATProto, OAuth, and XRPC contracts. Migration compliance requires standard public endpoints and normal account credentials, without operator database edits or private fixture APIs. Existing unmodified tools may exercise those contracts; no specific tool or version is mandatory, and versions are recorded only for reproducibility.
 - **Unchanged PDS and upstream OAuth provider.** Reference PDS hooks, lexicons, and tests define the integration contract. Entryway does not fork or patch the PDS—the sole exception is the staged test profile, which runs the prebuilt `#5831` staged image recorded as `stagedImage` in `tests/atmosphere/pds-release.json`. Better Auth supplies browser authentication and email proof without replacing the upstream ATProto OAuth provider.
 - **Scope boundaries.** Google and GitHub OIDC remain future roadmap items excluded from initial delivery. Scaling, request balancing, failover, recovery, backups, and explicit transaction boundaries are in scope.
-- **Database foundation.** Persistence uses SQLite and PostgreSQL through Drizzle ORM pinned to `1.0.0-rc.4`, with asynchronous operations and shared authority transactions. Single-node deployments accept SQLite or PostgreSQL; multi-node deployments require PostgreSQL. For configuration and schemas, see [Database configuration and contracts](database.md). Shared account, mail, and authentication work coordinates through [Shared account operation ownership and recovery](shared-operations.md), and bounded readiness, draining, and replica checks are defined in [Deployment lifecycle](deployment-profiles.md).
+- **Database foundation.** Persistence uses SQLite and PostgreSQL through Drizzle ORM pinned to `1.0.0-rc.6`, with asynchronous operations and shared authority transactions. Single-node deployments accept SQLite or PostgreSQL; multi-node deployments require PostgreSQL. For configuration and schemas, see [Database configuration and contracts](database.md). Shared account, mail, and authentication work coordinates through [Shared account operation ownership and recovery](shared-operations.md), and bounded readiness, draining, and replica checks are defined in [Deployment lifecycle](deployment-profiles.md).
 - **Fresh-state initialization.** Schema initialization starts from fresh state with no backward-compatibility layer or automatic conversion from older layouts. Public account migration and conversion of an existing ePDS deployment remain separate product requirements.
 
 ## System overview
@@ -37,7 +37,7 @@ flowchart LR
     domains["Vertical features<br/>Accounts · Login · Authorization · Migration"]
     ba["Better Auth<br/>Email proof and browser sessions"]
     oauth["ATProto OAuth provider<br/>Authorization and tokens"]
-    storage["Database boundary<br/>Drizzle ORM 1.0.0-rc.4"]
+    storage["Database boundary<br/>Drizzle ORM 1.0.0-rc.6"]
   end
   store[("Single node: SQLite or PostgreSQL<br/>Multiple nodes: PostgreSQL")]
   pds["Unchanged reference PDS instances<br/>Repositories, blobs and repository keys"]
@@ -108,7 +108,7 @@ Entryway keeps interchangeable port-and-adapter abstractions limited to three bo
 | --- | --- | --- |
 | Browser authentication | Normalized verified identity and session operations | Better Auth |
 | Mail sending | Deliver a fully formed message | SMTP |
-| Database | Focused asynchronous readers and atomic state operations | Drizzle ORM `1.0.0-rc.4` with fresh SQLite and PostgreSQL schemas; single-node accepts either backend, multi-node requires PostgreSQL; production qualification remains separate |
+| Database | Focused asynchronous readers and atomic state operations | Drizzle ORM `1.0.0-rc.6` with fresh SQLite and PostgreSQL schemas; single-node accepts either backend, multi-node requires PostgreSQL; production qualification remains separate |
 
 PDS, PLC, OAuth provider, and signing operations remain concrete modules without parallel port hierarchies. OAuth provider state storage belongs under the database boundary. Mail templates, retries, and expiry stay in concrete delivery logic, backed by persistent outbox contracts in the database layer.
 

@@ -1,6 +1,6 @@
 # Database configuration and contracts
 
-Entryway uses Drizzle ORM and Drizzle Kit `1.0.0-rc.4`, `pg` `8.16.3`, and Better Auth `1.7.3`. Existing account password and app-password APIs remain active.
+Entryway uses Drizzle ORM and Drizzle Kit `1.0.0-rc.6`, `pg` `8.16.3`, and Better Auth `1.7.3`. Existing account password and app-password APIs remain active.
 
 For PDS registry admin procedures — staging, verifier policies, empty-stock association, activation, health monitoring, host updates, draining, retirement, and keyring rotation — see [PDS registry operations](pds-registry.md).
 
@@ -25,7 +25,7 @@ Related operational contracts live in dedicated guides:
 
 ## Schema and transactions
 
-Entryway manages schema changes with native Drizzle Kit `1.0.0-rc.4` migrations under `src/database/migrations/` and runs them on startup with Drizzle ORM `migrate()`. Exported SQL snapshots under `src/database/schema/` verify schema parity and compute `schema_identity`. Public account migration and whole-PDS onboarding remain separate workflows.
+Entryway manages schema changes with native Drizzle Kit `1.0.0-rc.6` migrations under `src/database/migrations/` and runs them on startup with Drizzle ORM `migrate()`. Exported SQL snapshots under `src/database/schema/` verify schema parity and compute `schema_identity`. Public account migration and whole-PDS onboarding remain separate workflows.
 
 ### Migrations and startup verification
 
