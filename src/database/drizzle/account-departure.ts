@@ -1,3 +1,4 @@
+import type * as plc from "@did-plc/lib";
 import { and, eq } from "drizzle-orm";
 import { DomainError } from "../../accounts/errors.js";
 import type { OperationOwnership } from "../../accounts/operation-ownership.js";
@@ -78,20 +79,36 @@ export async function readCurrentDepartureHold(
   return readDepartureHold(db, row.did, row.hosting_generation);
 }
 
+export type CooperativeDepartureCustody = {
+  kind: "cooperative-plc-sign";
+  registrationOperationId: string;
+  placementAnchorCid: string;
+  signingEventId: string;
+  signingOperationId: string;
+  preSignObservationId: string;
+  predecessorCid: string;
+  moveCid: string;
+  observation: CustodyObservation;
+};
+
+export type UserKeySignedDepartureCustody = {
+  kind: "user-key-signed";
+  registrationOperationId: string;
+  placementAnchorCid: string;
+  predecessorCid: string;
+  moveCid: string;
+  signedMove: plc.Operation;
+  observation: CustodyObservation;
+};
+
+export type DepartureCustody =
+  | CooperativeDepartureCustody
+  | UserKeySignedDepartureCustody;
+
 export type DepartureEvidence = {
   did: string;
   hostingGeneration: number;
-  custody: {
-    kind: "cooperative-plc-sign";
-    registrationOperationId: string;
-    placementAnchorCid: string;
-    signingEventId: string;
-    signingOperationId: string;
-    preSignObservationId: string;
-    predecessorCid: string;
-    moveCid: string;
-    observation: CustodyObservation;
-  };
+  custody: DepartureCustody;
   inactive: {
     method: "com.atproto.admin.getAccountInfo";
     did: string;
@@ -116,6 +133,7 @@ export type ReadonlyDepartureExpectation = Readonly<{
   did: string;
   hostingGeneration: number;
   status: "active" | "deactivated";
+  managedRotationKeys: readonly string[];
   accountComparison: Readonly<{
     hostId: string;
     email: string;
@@ -160,6 +178,7 @@ export type DepartureDependencies = {
   directoryUrl: string;
   placement: ReturnType<typeof createPdsPlacement>;
   registryVerifier: ReturnType<typeof snapshotPdsRegistryVerifier>;
+  managedRotationKeys?: readonly string[] | undefined;
 };
 
 type DepartureResult =
@@ -261,7 +280,7 @@ export function createAccountDepartureSettlement(
       requireQualification(
         canonicalJson(current) === canonicalJson({ did, ...facts }),
       );
-      await checkDepartureEvidence(
+      const verified = await checkDepartureEvidence(
         db,
         expected,
         evidence,
@@ -309,6 +328,8 @@ export function createAccountDepartureSettlement(
       const receipt: DepartureRecord = {
         did,
         hosting_generation: facts.hostingGeneration,
+        custody_kind: verified.custodyKind,
+        signer_key: verified.signerKey,
         source_host_id: source.hostId,
         source_saved_revision: source.savedRevision,
         source_effective_revision: source.effectiveRevision,
@@ -322,9 +343,18 @@ export function createAccountDepartureSettlement(
         predecessor_cid: custody.predecessorCid,
         move_cid: custody.moveCid,
         registration_operation_id: custody.registrationOperationId,
-        signing_operation_id: custody.signingOperationId,
-        signing_event_id: custody.signingEventId,
-        pre_sign_observation_id: custody.preSignObservationId,
+        signing_operation_id:
+          custody.kind === "cooperative-plc-sign"
+            ? custody.signingOperationId
+            : null,
+        signing_event_id:
+          custody.kind === "cooperative-plc-sign"
+            ? custody.signingEventId
+            : null,
+        pre_sign_observation_id:
+          custody.kind === "cooperative-plc-sign"
+            ? custody.preSignObservationId
+            : null,
         settlement_operation_id: claim.operationId,
         settlement_attempt_id: claim.attemptId,
         settlement_fence: claim.fence,
@@ -531,6 +561,7 @@ export function createAccountDepartureSettlement(
       return {
         expected: Object.freeze({
           ...facts,
+          managedRotationKeys: Object.freeze([...facts.managedRotationKeys]),
           accountComparison: Object.freeze(facts.accountComparison),
           source: Object.freeze(facts.source),
           custodyBaseline: Object.freeze({

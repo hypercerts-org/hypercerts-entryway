@@ -3,7 +3,8 @@ import { and, asc, eq, ne } from "drizzle-orm";
 import { DomainError } from "../../accounts/errors.js";
 import { requestDigest } from "../../accounts/operation-ownership.js";
 import { canonicalJson } from "../../plc/canonical.js";
-import { registryPlcEndpoint } from "../../plc/policy.js";
+import { publicRotationKey, registryPlcEndpoint } from "../../plc/policy.js";
+import type { CustodyInventory } from "../../plc/types.js";
 import type { AuthorityDatabase } from "../connection.js";
 import type { StoredRow } from "../executor.js";
 import type { OperationClaim } from "../operation-ownership.port.js";
@@ -137,8 +138,70 @@ async function assertNoTransfer(db: AuthorityDatabase, did: string) {
   );
 }
 
+function addValidatedRotationKey(target: Set<string>, key: unknown): void {
+  try {
+    target.add(publicRotationKey(key));
+  } catch {
+    throw new UnqualifiedDeparture();
+  }
+}
+
+function addPayloadManagedGenesisKeys(
+  target: Set<string>,
+  payload: Record<string, unknown>,
+): void {
+  if (!Array.isArray(payload.genesisRotationKeys)) return;
+  const keys = payload.genesisRotationKeys.filter(
+    (entry): entry is string => typeof entry === "string" && entry.length > 0,
+  );
+  // Entryway genesis places [offline, hot] last, after any optional user key.
+  for (const key of keys.slice(-2)) target.add(key);
+  const userKey =
+    typeof payload.recoveryKey === "string" && payload.recoveryKey.length > 0
+      ? payload.recoveryKey
+      : null;
+  for (const key of keys) {
+    if (key !== userKey) target.add(key);
+  }
+}
+
+function addInventoryManagedKeys(
+  target: Set<string>,
+  inventory: CustodyInventory | null,
+): void {
+  if (!inventory) return;
+  for (const item of inventory.keys) {
+    if (
+      item.purpose === "entryway-plc" ||
+      item.purpose === "operator-offline" ||
+      item.custodian === "entryway" ||
+      item.custodian === "operator"
+    ) {
+      target.add(item.keyReference);
+    }
+  }
+}
+
+function collectManagedRotationKeys(
+  configured: readonly string[] | undefined,
+  payload: Record<string, unknown>,
+  inventory: CustodyInventory | null,
+): string[] {
+  const managed = new Set<string>();
+  for (const key of configured ?? []) addValidatedRotationKey(managed, key);
+  addPayloadManagedGenesisKeys(managed, payload);
+  addInventoryManagedKeys(managed, inventory);
+  return [...managed].sort();
+}
+
 export async function departureFacts(
-  { db, placement, directoryUrl, registryVerifier }: DepartureDependencies,
+  {
+    db,
+    placement,
+    directoryUrl,
+    registryVerifier,
+    managedRotationKeys,
+  }: DepartureDependencies,
   row: StoredRow<"accounts">,
 ): Promise<
   Omit<ReadonlyDepartureExpectation, "claim" | "capturedAtMs" | "notAfterMs">
@@ -227,10 +290,16 @@ export async function departureFacts(
         typeof legacyPasswordRevision === "string"),
   );
   const inventory = await createCustodyInventoryStorage(db).getByDid(did);
+  const managedKeys = collectManagedRotationKeys(
+    managedRotationKeys,
+    payload,
+    inventory,
+  );
   return {
     did,
     hostingGeneration,
     status,
+    managedRotationKeys: managedKeys,
     accountComparison: {
       hostId,
       handle: row.handle,

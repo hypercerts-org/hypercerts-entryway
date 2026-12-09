@@ -2250,3 +2250,629 @@ test("departureSettlement checks and emits distinct source_saved_revision aliase
     { message: /^PdsEnrollmentReferencesUnmapped$/ },
   );
 });
+
+async function laneFixture(
+  t,
+  {
+    userKeyAtGenesis = true,
+    userKeyAddedPreMove = false,
+    dropUserKeyBeforeMove = false,
+    userKeyAsPreMoveCustom = false,
+    includeHistoricalManagedKey = false,
+    moveSigner = "hot",
+    moveCustodyKind = "cooperative-plc-sign",
+    moveRotationKeys,
+    moveVerificationMethods,
+    moveEndpoint = "https://outside.example.test",
+  } = {},
+) {
+  const configuration = await testDatabaseConfiguration();
+  const db = await openDatabase(configuration);
+  t.after(() => db.close());
+  const seeded = await seedRegistry(db, [source, unrelated]);
+  const placement = seeded.placement();
+  const store = createOperationOwnershipStore(db);
+  const ownership = createOperationOwnership({ store, heartbeatMs: 0 });
+  const registryVerifier = snapshotPdsRegistryVerifier(seeded.verifier);
+  const storage = createAccountStorage(
+    db,
+    placementClaimVerifier(placement, ownership),
+  );
+  const ledger = createCustodyInventoryStorage(db);
+  const [
+    hot,
+    offline,
+    userRecovery,
+    historicalOffline,
+    oldRepo,
+    newRotation,
+    newRepo,
+    oldKem,
+    newKem,
+    stranger,
+  ] = await Promise.all(
+    Array.from({ length: 10 }, () => Secp256k1Keypair.create()),
+  );
+  const handle = "lane.example.test";
+  const genesisKeys = [
+    ...(userKeyAtGenesis ? [userRecovery.did()] : []),
+    offline.did(),
+    hot.did(),
+  ];
+  const { did, op: genesis } = await plc.createOp({
+    signingKey: oldRepo.did(),
+    rotationKeys: genesisKeys,
+    handle,
+    pds: sourceOrigin,
+    signer: hot,
+  });
+  const envelope = async (operation, nullified = false) => ({
+    did,
+    operation,
+    cid: String(await cidForCbor(operation)),
+    nullified,
+    createdAt: at,
+  });
+  const anchor = await envelope(genesis);
+  const priorRotationKeys = [
+    ...(userKeyAtGenesis && !dropUserKeyBeforeMove ? [userRecovery.did()] : []),
+    ...(userKeyAddedPreMove ? [userRecovery.did()] : []),
+    ...(includeHistoricalManagedKey ? [historicalOffline.did()] : []),
+    offline.did(),
+    hot.did(),
+  ];
+  const predecessorOp = await plc.signOperation(
+    {
+      ...facts(genesis),
+      prev: anchor.cid,
+      rotationKeys: priorRotationKeys,
+      verificationMethods: {
+        atproto: oldRepo.did(),
+        atproto_kem: oldKem.did(),
+        ...(userKeyAsPreMoveCustom ? { custom: userRecovery.did() } : {}),
+      },
+    },
+    hot,
+  );
+  const prior = await envelope(predecessorOp);
+  const managedHistory = [anchor, prior];
+
+  const signers = {
+    hot,
+    offline,
+    user: userRecovery,
+    historicalOffline,
+    stranger,
+  };
+  const keys = {
+    hot: hot.did(),
+    offline: offline.did(),
+    user: userRecovery.did(),
+    historicalOffline: historicalOffline.did(),
+    oldRepo: oldRepo.did(),
+    newRotation: newRotation.did(),
+    newRepo: newRepo.did(),
+    oldKem: oldKem.did(),
+    newKem: newKem.did(),
+  };
+  const moveOp = await plc.signOperation(
+    {
+      ...facts(predecessorOp),
+      prev: prior.cid,
+      rotationKeys: moveRotationKeys
+        ? moveRotationKeys(keys)
+        : [newRotation.did(), userRecovery.did()],
+      verificationMethods: moveVerificationMethods
+        ? moveVerificationMethods(keys)
+        : { atproto: newRepo.did(), atproto_kem: newKem.did() },
+      services: {
+        atproto_pds: {
+          type: "AtprotoPersonalDataServer",
+          endpoint: moveEndpoint,
+        },
+      },
+    },
+    signers[moveSigner],
+  );
+  const move = await envelope(moveOp);
+
+  const registrationOperationId = await ownership.run(
+    `email:${email}`,
+    { kind: "create", request: { email }, completeOnReturn: true },
+    async () => {
+      const claim = ownership.currentClaim;
+      const steps = ["reserve-signing-key", "create-account"];
+      const intent = { did };
+      const intentDigest = requestDigest(intent);
+      const placed = await placement.reserve(
+        claim,
+        "registration",
+        intentDigest,
+        steps,
+        source.id,
+      );
+      const first = await placement.beginFirstDispatch(claim, placed.id, {
+        step: steps[0],
+        target: placed.public_target,
+        method: "com.atproto.server.reserveSigningKey",
+        intent,
+        intentDigest,
+      });
+      assert.equal(first.kind, "dispatched");
+      await store.acknowledgeExternal(claim, first.attempt, null);
+      const second = await store.beginExternal(claim, {
+        step: steps[1],
+        target: placed.public_target,
+        method: "com.atproto.server.createAccount",
+        intentDigest,
+      });
+      await store.acknowledgeExternal(claim, second, null);
+      await db.transact(async () => {
+        await ownership.bindResource(did);
+        await storage.insertAccount({
+          did,
+          email,
+          handle,
+          pdsId: placed.host_id,
+          pdsRevision: placed.revision,
+          pdsUrl: placed.public_target,
+          status: "active",
+          emailVerified: true,
+          genesisRotationKeys: genesisKeys,
+          ...(userKeyAtGenesis ? { recoveryKey: userRecovery.did() } : {}),
+        });
+        await db.set("operations", `create:${did}`, {
+          id: `create:${did}`,
+          did,
+          kind: "create",
+          phase: "complete",
+          at: new Date(at),
+          authorityOperationId: claim.operationId,
+        });
+        await db.set("registration:host-references", did, {
+          operationId: claim.operationId,
+          did,
+          hostId: placed.host_id,
+          revision: placed.revision,
+          publicTarget: placed.public_target,
+          internalTarget: placed.target,
+          signedGenesis: genesis,
+        });
+        await ledger.recordSigned({
+          id: `${claim.operationId}:genesis`,
+          did,
+          cid: anchor.cid,
+          operation: facts(genesis),
+          kind: "signed",
+          operationId: claim.operationId,
+          provenance: "entryway-authorized",
+          at,
+        });
+      });
+      await ledger.recordObservation(
+        await validateAuditObservation(
+          did,
+          [anchor],
+          claim.operationId,
+          directoryUrl,
+        ),
+      );
+      return claim.operationId;
+    },
+  );
+
+  let cooperativeIds = null;
+  if (moveCustodyKind === "cooperative-plc-sign") {
+    cooperativeIds = await ownership.accountStep(
+      did,
+      { kind: "plc-sign", request: facts(move.operation) },
+      async () => {
+        const signingOperationId = ownership.currentClaim.operationId;
+        const preSignObservation = await validateAuditObservation(
+          did,
+          managedHistory,
+          signingOperationId,
+          directoryUrl,
+        );
+        await ledger.recordObservation(preSignObservation);
+        const signingEventId = `${signingOperationId}:release`;
+        await ledger.recordSigned({
+          id: signingEventId,
+          did,
+          cid: move.cid,
+          operation: facts(move.operation),
+          kind: "signed",
+          operationId: signingOperationId,
+          provenance: "entryway-authorized",
+          at,
+        });
+        return { signingEventId, signingOperationId, preSignObservation };
+      },
+    );
+  }
+
+  await db.transact(async () => {
+    await verifiedUser(db, userId, email);
+    await db.insert("account_bindings", { did, user_id: userId });
+    await db.set("security:versions", did, 2);
+  });
+
+  const evidenceFor = async (
+    expected,
+    { audit = [...managedHistory, move], signedMoveOverride } = {},
+  ) => {
+    const beforeReadAtMs = await db.databaseTime();
+    const observation = await validateAuditObservation(
+      did,
+      audit,
+      expected.claim.operationId,
+      directoryUrl,
+    );
+    const inactiveReadAtMs = await db.databaseTime();
+    const afterReadAtMs = await db.databaseTime();
+    return {
+      did,
+      hostingGeneration: expected.hostingGeneration,
+      custody:
+        moveCustodyKind === "cooperative-plc-sign"
+          ? {
+              kind: "cooperative-plc-sign",
+              registrationOperationId,
+              placementAnchorCid: anchor.cid,
+              signingEventId: cooperativeIds.signingEventId,
+              signingOperationId: cooperativeIds.signingOperationId,
+              preSignObservationId: cooperativeIds.preSignObservation.id,
+              predecessorCid: prior.cid,
+              moveCid: move.cid,
+              observation,
+            }
+          : {
+              kind: "user-key-signed",
+              registrationOperationId,
+              placementAnchorCid: anchor.cid,
+              predecessorCid: prior.cid,
+              moveCid: move.cid,
+              signedMove: signedMoveOverride ?? move.operation,
+              observation,
+            },
+      inactive: {
+        method: "com.atproto.admin.getAccountInfo",
+        did,
+        hostId: source.id,
+        effectiveRevision: 1,
+        serviceDid: source.did,
+        requestOrigin: adminOrigin,
+        verifierPolicyGeneration: expected.source.verifierPolicyGeneration,
+        verifierPolicyFingerprint: expected.source.verifierPolicyFingerprint,
+        deactivatedAt: at,
+      },
+      bracket: {
+        headBefore: observation.snapshot.headCid,
+        headAfter: observation.snapshot.headCid,
+        beforeReadAtMs,
+        inactiveReadAtMs,
+        afterReadAtMs,
+      },
+    };
+  };
+
+  const managedRotationKeys = [
+    offline.did(),
+    hot.did(),
+    ...(includeHistoricalManagedKey ? [historicalOffline.did()] : []),
+  ];
+
+  const settle = (verify) =>
+    createAccountDepartureSettlement(
+      {
+        db,
+        ownership,
+        directoryUrl,
+        placement: seeded.placement(db),
+        registryVerifier,
+        managedRotationKeys,
+      },
+      verify,
+    );
+
+  return {
+    db,
+    did,
+    keys,
+    anchor,
+    prior,
+    move,
+    managedHistory,
+    envelope,
+    evidenceFor,
+    settle,
+    signers,
+  };
+}
+
+test("D-8 Lane (a): cooperative departure keeping an attributed user recovery key settles and passes reference proof", async (t) => {
+  for (const [label, options] of [
+    ["genesis user recovery key kept alongside destination key", {}],
+    [
+      "genesis user recovery key kept as sole post-move rotation key",
+      { moveRotationKeys: (k) => [k.user] },
+    ],
+    [
+      "user recovery key added after genesis kept in post-move rotationKeys",
+      { userKeyAtGenesis: false, userKeyAddedPreMove: true },
+    ],
+  ]) {
+    await t.test(label, async (sub) => {
+      const f = await laneFixture(sub, options);
+      const settlement = f.settle(async (expected, admit) => {
+        await admit(await f.evidenceFor(expected));
+      });
+      const result = await settlement.observeAndSettle(f.did);
+      assert.equal(result.kind, "applied");
+      assert.equal(result.record.custody_kind, "cooperative-plc-sign");
+      assert.equal(result.record.signer_key, null);
+      assert.ok(result.record.signing_operation_id);
+      await f.db.transact(() => assertNoPdsHostReferences(f.db, unrelated.id));
+      await f.db.transact(() =>
+        assertNoPdsHostReferences(f.db, source.id, new Set(["placement"])),
+      );
+    });
+  }
+});
+
+test("D-8 Lane (a) negative cases: managed keys, dropped user keys, and verification-method roles are refused", async (t) => {
+  for (const [label, options] of [
+    [
+      "retains operator offline key in rotationKeys",
+      { moveRotationKeys: (k) => [k.newRotation, k.offline] },
+    ],
+    [
+      "retains Entryway hot key in rotationKeys",
+      { moveRotationKeys: (k) => [k.newRotation, k.hot] },
+    ],
+    [
+      "retains historical managed key in rotationKeys",
+      {
+        includeHistoricalManagedKey: true,
+        moveRotationKeys: (k) => [k.newRotation, k.historicalOffline],
+      },
+    ],
+    [
+      "places user recovery key in verificationMethods.atproto",
+      {
+        moveRotationKeys: (k) => [k.newRotation],
+        moveVerificationMethods: (k) => ({ atproto: k.user }),
+      },
+    ],
+    [
+      "places user recovery key in verificationMethods.atproto_kem",
+      {
+        moveRotationKeys: (k) => [k.newRotation],
+        moveVerificationMethods: (k) => ({
+          atproto: k.newRepo,
+          atproto_kem: k.user,
+        }),
+      },
+    ],
+    [
+      "restores a user recovery key dropped before the move",
+      { dropUserKeyBeforeMove: true },
+    ],
+    [
+      "keeps a key that also appeared in pre-move verificationMethods",
+      { userKeyAsPreMoveCustom: true },
+    ],
+    [
+      "retains pre-move KEM key alongside kept user recovery key",
+      {
+        moveVerificationMethods: (k) => ({
+          atproto: k.newRepo,
+          atproto_kem: k.oldKem,
+        }),
+      },
+    ],
+    [
+      "points at an associated fleet host endpoint",
+      { moveEndpoint: new URL(unrelated.url).origin },
+    ],
+  ]) {
+    await t.test(label, async (sub) => {
+      const f = await laneFixture(sub, options);
+      const settlement = f.settle(async (expected, admit) => {
+        await assert.rejects(
+          admit(await f.evidenceFor(expected)),
+          invalidAdmission,
+          label,
+        );
+      });
+      assert.deepEqual(await settlement.observeAndSettle(f.did), unqualified);
+      assert.equal(await settlement.readDeparture(f.did, 1), null);
+    });
+  }
+});
+
+test("D-8 Lane (b): user-key-signed departure settles atomically, passes reference proof, and fails closed on receipt tampering", async (t) => {
+  for (const [label, options] of [
+    [
+      "genesis user recovery key signs move and stays in post-move rotationKeys",
+      { moveSigner: "user", moveCustodyKind: "user-key-signed" },
+    ],
+    [
+      "genesis user recovery key signs move and retires itself for destination key",
+      {
+        moveSigner: "user",
+        moveCustodyKind: "user-key-signed",
+        moveRotationKeys: (k) => [k.newRotation],
+      },
+    ],
+    [
+      "post-genesis added user key signs move under exclusion-based attribution",
+      {
+        userKeyAtGenesis: false,
+        userKeyAddedPreMove: true,
+        moveSigner: "user",
+        moveCustodyKind: "user-key-signed",
+      },
+    ],
+  ]) {
+    await t.test(label, async (sub) => {
+      const f = await laneFixture(sub, options);
+      const settlement = f.settle(async (expected, admit) => {
+        await admit(await f.evidenceFor(expected));
+      });
+      const result = await settlement.observeAndSettle(f.did);
+      assert.equal(result.kind, "applied");
+      assert.equal(result.record.custody_kind, "user-key-signed");
+      assert.equal(result.record.signer_key, f.keys.user);
+      assert.equal(result.record.signing_operation_id, null);
+      assert.equal(result.record.signing_event_id, null);
+      assert.equal(result.record.pre_sign_observation_id, null);
+      assert.deepEqual(await f.db.read("account_bindings"), []);
+      await f.db.transact(() => assertNoPdsHostReferences(f.db, unrelated.id));
+      await assert.rejects(
+        f.db.transact(() => assertNoPdsHostReferences(f.db, source.id)),
+        { message: /^PdsEnrollmentReferencesExist$/ },
+      );
+      await f.db.transact(() =>
+        assertNoPdsHostReferences(f.db, source.id, new Set(["placement"])),
+      );
+    });
+  }
+
+  // Tampering with a settled user-key-signed receipt fails reference proof closed.
+  const f = await laneFixture(t, {
+    moveSigner: "user",
+    moveCustodyKind: "user-key-signed",
+  });
+  const settlement = f.settle(async (expected, admit) => {
+    await admit(await f.evidenceFor(expected));
+  });
+  assert.equal((await settlement.observeAndSettle(f.did)).kind, "applied");
+  const whereReceipt = eq(f.db.tables.account_departures.did, f.did);
+  for (const [label, override] of [
+    ["malformed signer_key", { signer_key: "not-a-did-key" }],
+    [
+      "signer_key not in predecessor rotationKeys",
+      { signer_key: f.keys.newRotation },
+    ],
+    [
+      "signer_key is genesis operator offline key",
+      { signer_key: f.keys.offline },
+    ],
+    ["signer_key is genesis Entryway hot key", { signer_key: f.keys.hot }],
+    [
+      "signer_key is predecessor repository key",
+      { signer_key: f.keys.oldRepo },
+    ],
+  ]) {
+    await t.test(`tampered user-key-signed receipt (${label})`, async () => {
+      await assert.rejects(
+        f.db.transact(async () => {
+          await f.db.update("account_departures", override, whereReceipt);
+          await assertNoPdsHostReferences(f.db, unrelated.id);
+        }),
+        { message: /^PdsEnrollmentReferencesUnmapped$/ },
+        label,
+      );
+    });
+  }
+});
+
+test("D-8 Lane (b) negative cases: operator-offline-signed, hot-signed, forged, or key-retaining moves are refused", async (t) => {
+  for (const [label, options, evidenceOverride] of [
+    [
+      "operator offline key signs move (MUST NOT settle as user-key-signed)",
+      {
+        moveSigner: "offline",
+        moveCustodyKind: "user-key-signed",
+        moveRotationKeys: (k) => [k.newRotation],
+      },
+    ],
+    [
+      "historical managed operator offline key signs move",
+      {
+        includeHistoricalManagedKey: true,
+        moveSigner: "historicalOffline",
+        moveCustodyKind: "user-key-signed",
+        moveRotationKeys: (k) => [k.newRotation],
+      },
+    ],
+    [
+      "Entryway hot key signs move submitted as user-key-signed",
+      {
+        moveSigner: "hot",
+        moveCustodyKind: "user-key-signed",
+        moveRotationKeys: (k) => [k.newRotation],
+      },
+    ],
+    [
+      "user-key-signed move retains operator offline key",
+      {
+        moveSigner: "user",
+        moveCustodyKind: "user-key-signed",
+        moveRotationKeys: (k) => [k.newRotation, k.offline],
+      },
+    ],
+    [
+      "user-key-signed move retains Entryway hot key",
+      {
+        moveSigner: "user",
+        moveCustodyKind: "user-key-signed",
+        moveRotationKeys: (k) => [k.newRotation, k.hot],
+      },
+    ],
+    [
+      "user-key-signed move retains pre-move KEM key",
+      {
+        moveSigner: "user",
+        moveCustodyKind: "user-key-signed",
+        moveVerificationMethods: (k) => ({
+          atproto: k.newRepo,
+          atproto_kem: k.oldKem,
+        }),
+      },
+    ],
+    [
+      "user-key-signed move points to an associated fleet host",
+      {
+        moveSigner: "user",
+        moveCustodyKind: "user-key-signed",
+        moveEndpoint: new URL(unrelated.url).origin,
+      },
+    ],
+    [
+      "signedMove payload tampered (CID mismatch)",
+      { moveSigner: "user", moveCustodyKind: "user-key-signed" },
+      (f) => ({
+        signedMoveOverride: {
+          ...f.move.operation,
+          alsoKnownAs: ["at://tampered.example.test"],
+        },
+      }),
+    ],
+    [
+      "signedMove signed by a key outside predecessor.rotationKeys",
+      { moveSigner: "user", moveCustodyKind: "user-key-signed" },
+      async (f) => ({
+        signedMoveOverride: await plc.signOperation(
+          facts(f.move.operation),
+          f.signers.stranger,
+        ),
+      }),
+    ],
+  ]) {
+    await t.test(label, async (sub) => {
+      const f = await laneFixture(sub, options);
+      const override = evidenceOverride ? await evidenceOverride(f) : {};
+      const settlement = f.settle(async (expected, admit) => {
+        await assert.rejects(
+          admit(await f.evidenceFor(expected, override)),
+          invalidAdmission,
+          label,
+        );
+      });
+      assert.deepEqual(await settlement.observeAndSettle(f.did), unqualified);
+      assert.equal(await settlement.readDeparture(f.did, 1), null);
+    });
+  }
+});

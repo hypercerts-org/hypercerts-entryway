@@ -1,7 +1,9 @@
 import type { StoredRow } from "../executor.js";
 import { validateCustodyObservation } from "../../plc/custody-observation.js";
 import {
+  publicRotationKey,
   registryPlcEndpoint,
+  validateHistoryOperation,
   validateUnsignedOperation,
 } from "../../plc/policy.js";
 import {
@@ -230,31 +232,18 @@ function assertHoldEvidence(
     unmapped();
 }
 
-function assertReceiptProvenance(
+function assertCooperativeProvenance(
   receipt: StoredRow<"account_departures">,
   context: ProofContext,
   snapshotChain: readonly string[],
   moveIndex: number,
 ): void {
   const { did } = receipt;
-  const registration = context.operationsById.get(
-    receipt.registration_operation_id,
-  );
-  const registrationPlacement = context.reservationsByOperation.get(
-    receipt.registration_operation_id,
-  );
-  const anchorSigned = context.signedByKey.get(
-    custodyKey(did, receipt.placement_anchor_cid),
-  );
   if (
-    registration?.kind !== "create" ||
-    registration.state !== "complete" ||
-    registration.phase !== "complete" ||
-    registration.pending ||
-    registrationPlacement?.purpose !== "registration" ||
-    registrationPlacement.state !== "dispatched" ||
-    registrationPlacement.host_id !== receipt.source_host_id ||
-    anchorSigned?.operation_id !== registration.id
+    receipt.signing_operation_id === null ||
+    receipt.signing_event_id === null ||
+    receipt.pre_sign_observation_id === null ||
+    receipt.signer_key !== null
   )
     unmapped();
   const signing = context.operationsById.get(receipt.signing_operation_id);
@@ -289,6 +278,98 @@ function assertReceiptProvenance(
     !preSign.snapshot.chain.every((cid, index) => cid === snapshotChain[index])
   )
     unmapped();
+}
+
+function parseCustodyOperation(
+  context: ProofContext,
+  did: string,
+  cid: string,
+) {
+  const row = context.custodyByKey.get(custodyKey(did, cid));
+  if (!row) unmapped();
+  try {
+    return validateHistoryOperation(object(row.operation));
+  } catch {
+    unmapped();
+  }
+}
+
+function assertUserKeySignedProvenance(
+  receipt: StoredRow<"account_departures">,
+  context: ProofContext,
+): void {
+  if (
+    receipt.signing_operation_id !== null ||
+    receipt.signing_event_id !== null ||
+    receipt.pre_sign_observation_id !== null ||
+    typeof receipt.signer_key !== "string" ||
+    receipt.signer_key.length === 0
+  )
+    unmapped();
+  try {
+    publicRotationKey(receipt.signer_key);
+  } catch {
+    unmapped();
+  }
+  const anchorOp = parseCustodyOperation(
+    context,
+    receipt.did,
+    receipt.placement_anchor_cid,
+  );
+  const predecessorOp = parseCustodyOperation(
+    context,
+    receipt.did,
+    receipt.predecessor_cid,
+  );
+  const moveOp = parseCustodyOperation(context, receipt.did, receipt.move_cid);
+  const genesisManaged = anchorOp.rotationKeys.slice(-2);
+  if (
+    moveOp.prev !== receipt.predecessor_cid ||
+    !predecessorOp.rotationKeys.includes(receipt.signer_key) ||
+    genesisManaged.includes(receipt.signer_key) ||
+    Object.values(predecessorOp.verificationMethods).includes(
+      receipt.signer_key,
+    )
+  )
+    unmapped();
+}
+
+function assertReceiptProvenance(
+  receipt: StoredRow<"account_departures">,
+  context: ProofContext,
+  snapshotChain: readonly string[],
+  moveIndex: number,
+): void {
+  const { did } = receipt;
+  const registration = context.operationsById.get(
+    receipt.registration_operation_id,
+  );
+  const registrationPlacement = context.reservationsByOperation.get(
+    receipt.registration_operation_id,
+  );
+  const anchorSigned = context.signedByKey.get(
+    custodyKey(did, receipt.placement_anchor_cid),
+  );
+  if (
+    registration?.kind !== "create" ||
+    registration.state !== "complete" ||
+    registration.phase !== "complete" ||
+    registration.pending ||
+    registrationPlacement?.purpose !== "registration" ||
+    registrationPlacement.state !== "dispatched" ||
+    registrationPlacement.host_id !== receipt.source_host_id ||
+    anchorSigned?.operation_id !== registration.id
+  )
+    unmapped();
+  if (receipt.custody_kind === "cooperative-plc-sign") {
+    assertCooperativeProvenance(receipt, context, snapshotChain, moveIndex);
+    return;
+  }
+  if (receipt.custody_kind === "user-key-signed") {
+    assertUserKeySignedProvenance(receipt, context);
+    return;
+  }
+  unmapped();
 }
 
 function assertReceiptEvidence(

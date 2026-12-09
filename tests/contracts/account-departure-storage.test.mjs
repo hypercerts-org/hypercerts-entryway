@@ -483,15 +483,117 @@ test("departure schema retains historical placement, and the reference proof rea
           `${column}=${JSON.stringify(nonInteger)}`,
         );
   }
-  for (const column of Object.keys(receipt))
+  const nullableColumns = new Set([
+    "signer_key",
+    "signing_operation_id",
+    "signing_event_id",
+    "pre_sign_observation_id",
+  ]);
+  for (const column of Object.keys(receipt)) {
+    if (nullableColumns.has(column)) continue;
     await assert.rejects(
       insertReceipt({ [column]: null }),
       hasFailure(db.backend === "sqlite" ? "not null" : "not-null"),
       column,
     );
+  }
+  // custody_kind and mutual-exclusivity CHECK constraints are enforced by SQL.
+  for (const invalidKind of ["operator-offline", "unknown", ""])
+    await assert.rejects(
+      insertReceipt({ custody_kind: invalidKind }),
+      hasFailure("departure_custody_kind"),
+      `custody_kind=${JSON.stringify(invalidKind)}`,
+    );
+  const sampleSignerKey =
+    "did:key:zQ3shokFTS3brHcDQrn82RUDfCZESWL1ZdCEJwekUDPQiYBme";
+  for (const [label, invalid] of [
+    [
+      "cooperative missing signing_operation_id",
+      { signing_operation_id: null },
+    ],
+    ["cooperative missing signing_event_id", { signing_event_id: null }],
+    [
+      "cooperative missing pre_sign_observation_id",
+      { pre_sign_observation_id: null },
+    ],
+    ["cooperative with signer_key", { signer_key: sampleSignerKey }],
+    [
+      "user-key-signed missing signer_key",
+      {
+        custody_kind: "user-key-signed",
+        signer_key: null,
+        signing_operation_id: null,
+        signing_event_id: null,
+        pre_sign_observation_id: null,
+      },
+    ],
+    [
+      "user-key-signed empty signer_key",
+      {
+        custody_kind: "user-key-signed",
+        signer_key: "",
+        signing_operation_id: null,
+        signing_event_id: null,
+        pre_sign_observation_id: null,
+      },
+    ],
+    [
+      "user-key-signed with signing_operation_id",
+      {
+        custody_kind: "user-key-signed",
+        signer_key: sampleSignerKey,
+        signing_event_id: null,
+        pre_sign_observation_id: null,
+      },
+    ],
+    [
+      "user-key-signed with signing_event_id",
+      {
+        custody_kind: "user-key-signed",
+        signer_key: sampleSignerKey,
+        signing_operation_id: null,
+        pre_sign_observation_id: null,
+      },
+    ],
+    [
+      "user-key-signed with pre_sign_observation_id",
+      {
+        custody_kind: "user-key-signed",
+        signer_key: sampleSignerKey,
+        signing_operation_id: null,
+        signing_event_id: null,
+      },
+    ],
+  ])
+    await assert.rejects(
+      insertReceipt(invalid),
+      hasFailure("departure_custody_provenance"),
+      label,
+    );
   await insertReceipt();
   assert.deepEqual(await db.read("account_departures"), [receipt]);
   await assert.rejects(insertReceipt(), hasFailure("unique"));
+  // A user-key-signed receipt with null cooperative columns and non-empty signer_key inserts cleanly.
+  const userSignedReceipt = {
+    ...receipt,
+    hosting_generation: 3,
+    custody_kind: "user-key-signed",
+    signer_key: sampleSignerKey,
+    signing_operation_id: null,
+    signing_event_id: null,
+    pre_sign_observation_id: null,
+  };
+  await insertReceipt(userSignedReceipt);
+  assert.deepEqual(
+    (await db.read("account_departures")).find(
+      (row) => row.hosting_generation === 3,
+    ),
+    userSignedReceipt,
+  );
+  await db.remove(
+    "account_departures",
+    eq(db.tables.account_departures.hosting_generation, 3),
+  );
   await assert.rejects(
     db.remove("accounts", eq(db.tables.accounts.did, receipt.did)),
     hasFailure("foreign key"),

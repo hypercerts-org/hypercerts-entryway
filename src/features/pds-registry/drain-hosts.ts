@@ -36,6 +36,10 @@ export interface HostDrainerDeps {
   sourceReadable(hostId: string): Promise<boolean>;
   /** Whether a move may be placed on this host now. */
   destinationEligible(hostId: string): Promise<boolean>;
+  /** Optional bounded departure pre-check run before starting an unstarted
+   * drain move, letting silently departed accounts settle or persist a hold
+   * before a drain tries to move them. */
+  observeDeparture?(did: string): Promise<unknown>;
   newTransferId?(): string;
   /** Moves started per pass and run. One at a time by default. The store
    * also keeps a run to one progressing move across the deployment: it
@@ -217,6 +221,16 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     await drains.recordAdmitted(run.id, item.did, transferId);
     let thrown: string | null = null;
     called();
+    if (deps.observeDeparture) {
+      try {
+        await deps.observeDeparture(item.did);
+      } catch {
+        // Transient PLC or PDS outages during the departure pre-check must not
+        // block the drain worker from proceeding or retrying normally.
+      }
+      if (await drains.releaseDeparted(run.id, item.did, transferId))
+        return true;
+    }
     try {
       await deps.move({
         did: item.did,

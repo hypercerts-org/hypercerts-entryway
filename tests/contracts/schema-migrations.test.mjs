@@ -110,14 +110,28 @@ test("pre-migrator baseline database upgrades via Drizzle migrate() under concur
     readFileSync(`src/database/schema/${backend}.sql`, "utf8"),
   );
 
-  // Simulate an existing pre-migrator database initialized on `main` (no __drizzle_migrations yet).
+  // Simulate an existing pre-migrator database initialized on `main` (no __drizzle_migrations yet),
+  // including a populated cooperative account_departures row that must survive table evolution.
+  const baselineDid = "did:plc:existinguser123456789012";
+  const boolFalse = backend === "postgresql" ? "FALSE" : "0";
   await runRawStatements(upgradedConfig, [
     "CREATE TABLE schema_identity (version INTEGER PRIMARY KEY, identity TEXT NOT NULL)",
     ...splitStatements(baselineDdl),
     "INSERT INTO authority_phase(id, phase, generation) VALUES (1, 'registry-serving', 2)",
     `INSERT INTO schema_identity(version, identity) VALUES (1, '${baseline.hash}')`,
     "INSERT INTO pds_hosts(id, revision, configured_order, association, lifecycle, lifecycle_version, active_revision, staged_revision) VALUES ('pds-legacy', 1, 10, 'associated', 'enabled', 1, 1, 1)",
-    "INSERT INTO accounts(did, email, handle, pds_id, status, data, sequence) VALUES ('did:plc:existinguser123456789012', 'existing@example.test', 'existing.test', 'pds-legacy', 'active', '{}', 1)",
+    `INSERT INTO pds_host_revisions(host_id, revision, service_did, public_url, internal_url, staged_incoming_migration, configured_order) VALUES ('pds-legacy', 1, 'did:web:legacy.example', 'https://legacy.example/', 'https://legacy-internal.example/', ${boolFalse}, 10)`,
+    `INSERT INTO accounts(did, email, handle, pds_id, status, data, sequence) VALUES ('${baselineDid}', 'existing@example.test', 'existing.test', 'pds-legacy', 'departed', '{"status":"departed"}', 1)`,
+    `INSERT INTO authority_operations(id, kind, request_digest, state, fence, attempt_count, pending, phase, created_at, updated_at) VALUES ('reg-1', 'create', 'd', 'complete', 1, 1, ${boolFalse}, 'complete', 1000, 1000)`,
+    `INSERT INTO authority_operations(id, kind, request_digest, state, fence, attempt_count, pending, phase, created_at, updated_at) VALUES ('sign-1', 'plc-sign', 'd', 'complete', 1, 1, ${boolFalse}, 'complete', 1000, 1000)`,
+    `INSERT INTO authority_operations(id, kind, request_digest, state, fence, attempt_count, pending, phase, created_at, updated_at) VALUES ('settle-1', 'account-departure', 'd', 'complete', 1, 1, ${boolFalse}, 'complete', 1000, 1000)`,
+    `INSERT INTO custody_operations(did, cid, operation) VALUES ('${baselineDid}', 'cid-anchor', '{}')`,
+    `INSERT INTO custody_operations(did, cid, operation) VALUES ('${baselineDid}', 'cid-pred', '{}')`,
+    `INSERT INTO custody_operations(did, cid, operation) VALUES ('${baselineDid}', 'cid-move', '{}')`,
+    `INSERT INTO custody_observations(id, did, directory, value) VALUES ('obs-presign', '${baselineDid}', 'https://plc.example/', '{}')`,
+    `INSERT INTO custody_observations(id, did, directory, value) VALUES ('obs-settle', '${baselineDid}', 'https://plc.example/', '{}')`,
+    `INSERT INTO custody_history(id, did, cid, kind, provenance, at) VALUES ('hist-sign', '${baselineDid}', 'cid-move', 'signed', 'entryway-authorized', '2026-01-01T00:00:00.000Z')`,
+    `INSERT INTO account_departures(did, hosting_generation, source_host_id, source_saved_revision, source_effective_revision, source_service_did, source_plc_endpoint, inactive_request_origin, verifier_policy_generation, verifier_policy_fingerprint, inactive_deactivated_at, placement_anchor_cid, predecessor_cid, move_cid, registration_operation_id, signing_operation_id, settlement_operation_id, signing_event_id, pre_sign_observation_id, observation_id, head_before_cid, head_after_cid, before_read_at_ms, inactive_read_at_ms, after_read_at_ms, settlement_attempt_id, settlement_fence, cutoff_at_ms, proof_version) VALUES ('${baselineDid}', 1, 'pds-legacy', 1, 1, 'did:web:legacy.example', 'https://legacy.example', 'https://legacy-internal.example', 1, 'fp', '2026-01-01T00:00:00.000Z', 'cid-anchor', 'cid-pred', 'cid-move', 'reg-1', 'sign-1', 'settle-1', 'hist-sign', 'obs-presign', 'obs-settle', 'cid-move', 'cid-move', 1000, 1001, 1002, 'attempt-1', 1, 1003, 1)`,
   ]);
 
   // Two replicas boot concurrently against the pre-migration database.
@@ -156,6 +170,23 @@ test("pre-migrator baseline database upgrades via Drizzle migrate() under concur
   );
   assert.equal((await first.read("pds_hosts")).length, 1);
   assert.equal((await first.read("accounts")).length, 1);
+  const migratedDepartures = await first.read("account_departures");
+  assert.equal(migratedDepartures.length, 1);
+  assert.equal(migratedDepartures[0].did, baselineDid);
+  assert.equal(migratedDepartures[0].custody_kind, "cooperative-plc-sign");
+  assert.equal(migratedDepartures[0].signer_key, null);
+  assert.equal(migratedDepartures[0].signing_operation_id, "sign-1");
+  // User-key-signed departure receipts work immediately on the upgraded schema.
+  await first.insert("account_departures", {
+    ...migratedDepartures[0],
+    hosting_generation: 2,
+    custody_kind: "user-key-signed",
+    signer_key: "did:key:zQ3shokFTS3brHcDQrn82RUDfCZESWL1ZdCEJwekUDPQiYBme",
+    signing_operation_id: null,
+    signing_event_id: null,
+    pre_sign_observation_id: null,
+  });
+  assert.equal((await first.read("account_departures")).length, 2);
 
   // New admin tables work immediately.
   const adminStore = createAdminStore(first);

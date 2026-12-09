@@ -9,6 +9,7 @@ import {
   requestDigest,
 } from "../../dist/src/accounts/operation-ownership.js";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
+import { createProtocolRouting } from "../../dist/src/http/protocol-authentication.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/migration-custody.js";
@@ -55,6 +56,11 @@ async function fixture(
     includePlcSign = true,
     retainKemAtMove = false,
     retainRotationAtMove = false,
+    userRecoveryAtGenesis = false,
+    keepUserRecoveryAtMove = false,
+    moveSigner = "hot",
+    opportunisticDepartureCooldownMs = 60_000,
+    opportunisticDepartureClock,
   } = {},
 ) {
   const configuration = await testDatabaseConfiguration();
@@ -71,16 +77,25 @@ async function fixture(
   );
   const ledger = createCustodyInventoryStorage(db);
 
-  const [hot, recovery, oldRepo, newRotation, newRepo, kem, otherKem] =
-    await Promise.all([
-      Secp256k1Keypair.create({ exportable: true }),
-      Secp256k1Keypair.create(),
-      Secp256k1Keypair.create(),
-      Secp256k1Keypair.create(),
-      Secp256k1Keypair.create(),
-      Secp256k1Keypair.create(),
-      Secp256k1Keypair.create(),
-    ]);
+  const [
+    hot,
+    recovery,
+    userRecovery,
+    oldRepo,
+    newRotation,
+    newRepo,
+    kem,
+    otherKem,
+  ] = await Promise.all([
+    Secp256k1Keypair.create({ exportable: true }),
+    Secp256k1Keypair.create(),
+    Secp256k1Keypair.create(),
+    Secp256k1Keypair.create(),
+    Secp256k1Keypair.create(),
+    Secp256k1Keypair.create(),
+    Secp256k1Keypair.create(),
+    Secp256k1Keypair.create(),
+  ]);
 
   const config = {
     plcRecoveryKeyDid: recovery.did(),
@@ -91,9 +106,14 @@ async function fixture(
   };
 
   const handle = "account.example.test";
+  const genesisRotationKeys = [
+    ...(userRecoveryAtGenesis ? [userRecovery.did()] : []),
+    recovery.did(),
+    hot.did(),
+  ];
   const { did, op: genesis } = await plc.createOp({
     signingKey: oldRepo.did(),
-    rotationKeys: [recovery.did(), hot.did()],
+    rotationKeys: genesisRotationKeys,
     handle,
     pds: sourceOrigin,
     signer: hot,
@@ -122,6 +142,8 @@ async function fixture(
   const prior = await envelope(predecessor);
   const managedHistory = [anchor, prior];
 
+  const signerKeypair =
+    { hot, offline: recovery, user: userRecovery }[moveSigner] ?? hot;
   const move = await envelope(
     await plc.signOperation(
       {
@@ -129,6 +151,7 @@ async function fixture(
         prev: prior.cid,
         rotationKeys: [
           newRotation.did(),
+          ...(keepUserRecoveryAtMove ? [userRecovery.did()] : []),
           ...(retainRotationAtMove ? [hot.did()] : []),
         ],
         verificationMethods: {
@@ -142,7 +165,7 @@ async function fixture(
           },
         },
       },
-      hot,
+      signerKeypair,
     ),
   );
   const postMoveHandleUpdate = await envelope(
@@ -338,6 +361,8 @@ async function fixture(
     ownership,
     placement,
     registryVerifier: seeded.verifier,
+    opportunisticDepartureCooldownMs,
+    ...(opportunisticDepartureClock ? { opportunisticDepartureClock } : {}),
     registryTransport: async (url, options, verifier, maxBytes) => {
       const parsed = new URL(url);
       pdsCalls.push({
@@ -401,6 +426,9 @@ async function fixture(
     postMoveHandleUpdate,
     pdsCalls,
     plcCalls,
+    userRecoveryDid: userRecovery.did(),
+    offlineDid: recovery.did(),
+    hotDid: hot.did(),
     snapshot,
     setPdsReply(fn) {
       activePdsReply = fn;
@@ -736,15 +764,35 @@ test("non-qualifying account classes (moved/returned, incoming arrival, user-sig
   });
 
   await t.test(
-    "user-signed departure (no Entryway plc-sign release)",
+    "unrecorded hot-key move (no Entryway plc-sign release)",
     async (st) => {
-      const f = await fixture(st, { includePlcSign: false });
+      const f = await fixture(st, { includePlcSign: false, moveSigner: "hot" });
       const before = await f.snapshot();
 
       const result = await f.accounts.observeDeparture(f.did);
       assert.equal(result.kind, "held");
-      assert.equal(result.hold.reason, "unverified-cooperative-release");
+      assert.equal(result.hold.reason, "unqualified-departure-signer");
       assert.equal(result.hold.observed_head_cid, f.move.cid);
+      const after = await f.snapshot();
+      assert.deepEqual({ ...after, account_departure_holds: [] }, before);
+    },
+  );
+
+  await t.test(
+    "operator-offline-key-signed departure stays held (never settles as user-key-signed)",
+    async (st) => {
+      const f = await fixture(st, {
+        includePlcSign: false,
+        userRecoveryAtGenesis: true,
+        moveSigner: "offline",
+      });
+      const before = await f.snapshot();
+
+      const result = await f.accounts.observeDeparture(f.did);
+      assert.equal(result.kind, "held");
+      assert.equal(result.hold.reason, "unqualified-departure-signer");
+      assert.equal(result.hold.observed_head_cid, f.move.cid);
+      assert.equal(f.pdsCalls.length, 0);
       const after = await f.snapshot();
       assert.deepEqual({ ...after, account_departure_holds: [] }, before);
     },
@@ -960,4 +1008,187 @@ test("account without a plc-sign operation is not nominated by listCooperativeDe
   assert.equal(f.plcCalls.length, 0);
   assert.equal(f.pdsCalls.length, 0);
   assert.deepEqual(await f.snapshot(), before);
+});
+
+test("D-8 Lane (a) verifier: cooperative departure keeping user recovery key settles via observeDeparture and passes reference proof", async (t) => {
+  const f = await fixture(t, {
+    userRecoveryAtGenesis: true,
+    keepUserRecoveryAtMove: true,
+    includePlcSign: true,
+    moveSigner: "hot",
+  });
+  const result = await f.accounts.observeDeparture(f.did);
+  assert.equal(result.kind, "applied");
+  assert.equal(result.record.custody_kind, "cooperative-plc-sign");
+  assert.equal(result.record.signer_key, null);
+  assert.ok(result.record.signing_operation_id);
+  assert.equal((await f.db.read("accounts"))[0].status, "departed");
+  assert.deepEqual(await f.db.read("account_bindings"), []);
+  await f.db.transact(() => assertNoPdsHostReferences(f.db, unrelated.id));
+  await f.db.transact(() =>
+    assertNoPdsHostReferences(f.db, source.id, new Set(["placement"])),
+  );
+});
+
+test("D-8 Lane (b) verifier: user-key-signed departure settles atomically on demand, revokes credentials, and is idempotent", async (t) => {
+  const f = await fixture(t, {
+    userRecoveryAtGenesis: true,
+    keepUserRecoveryAtMove: true,
+    includePlcSign: false,
+    moveSigner: "user",
+  });
+  const result = await f.accounts.observeDeparture(f.did);
+  assert.equal(result.kind, "applied");
+  assert.equal(result.record.custody_kind, "user-key-signed");
+  assert.equal(result.record.signer_key, f.userRecoveryDid);
+  assert.equal(result.record.signing_operation_id, null);
+  assert.equal(result.record.signing_event_id, null);
+  assert.equal(result.record.pre_sign_observation_id, null);
+  assert.equal(f.plcCalls.length, 2);
+  assert.equal(f.pdsCalls.length, 1);
+
+  const [account] = await f.db.read("accounts");
+  assert.equal(account.status, "departed");
+  assert.deepEqual(await f.db.read("account_bindings"), []);
+  assert.equal(await f.db.get("legacy:passwords", f.did), null);
+
+  await f.db.transact(() => assertNoPdsHostReferences(f.db, unrelated.id));
+  await assert.rejects(
+    f.db.transact(() => assertNoPdsHostReferences(f.db, source.id)),
+    { message: /^PdsEnrollmentReferencesExist$/ },
+  );
+  await f.db.transact(() =>
+    assertNoPdsHostReferences(f.db, source.id, new Set(["placement"])),
+  );
+
+  // Second call returns already-settled with zero additional PLC/PDS calls.
+  assert.deepEqual(await f.accounts.observeDeparture(f.did), {
+    kind: "already-settled",
+    record: result.record,
+  });
+  assert.equal(f.plcCalls.length, 2);
+  assert.equal(f.pdsCalls.length, 1);
+});
+
+test("D-8 Lane (b) verifier: partial user-key-signed move and non-initial generation stay held", async (t) => {
+  await t.test("source PDS still active holds cleanly", async (st) => {
+    const f = await fixture(st, {
+      userRecoveryAtGenesis: true,
+      includePlcSign: false,
+      moveSigner: "user",
+    });
+    f.setPdsReply(() =>
+      Response.json({
+        did: f.did,
+        handle: "account.example.test",
+        indexedAt: at,
+      }),
+    );
+    const before = await f.snapshot();
+    const result = await f.accounts.observeDeparture(f.did);
+    assert.equal(result.kind, "held");
+    assert.equal(result.hold.reason, "source-pds-not-deactivated");
+    assert.deepEqual(
+      { ...(await f.snapshot()), account_departure_holds: [] },
+      before,
+    );
+  });
+
+  await t.test("hosting_generation > 1 holds cleanly", async (st) => {
+    const f = await fixture(st, {
+      userRecoveryAtGenesis: true,
+      includePlcSign: false,
+      moveSigner: "user",
+    });
+    await f.db.update(
+      "accounts",
+      { hosting_generation: 2 },
+      eq(f.db.tables.accounts.did, f.did),
+    );
+    const before = await f.snapshot();
+    const result = await f.accounts.observeDeparture(f.did);
+    assert.equal(result.kind, "held");
+    assert.equal(result.hold.reason, "non-initial-hosting-generation");
+    assert.deepEqual(
+      { ...(await f.snapshot()), account_departure_holds: [] },
+      before,
+    );
+  });
+});
+
+test("Option 2A opportunistic auth-path trigger debounces, contains PLC outages, and settles silent user-key-signed exits", async (t) => {
+  let now = 1_000_000;
+  const f = await fixture(t, {
+    userRecoveryAtGenesis: true,
+    keepUserRecoveryAtMove: true,
+    includePlcSign: false,
+    moveSigner: "user",
+    opportunisticDepartureCooldownMs: 60_000,
+    opportunisticDepartureClock: () => now,
+  });
+
+  // 1. Ordinary active account: lock-free probe sees unchanged PLC, writes no
+  //    operations or holds, and debounces repeat calls within cooldown.
+  f.setPlcReply(() => [...f.managedHistory]);
+  const opsBefore = (await f.db.read("authority_operations")).length;
+  assert.deepEqual(await f.accounts.maybeObserveDeparture(f.did), {
+    kind: "unchanged",
+  });
+  assert.equal(f.plcCalls.length, 1);
+  assert.equal(f.pdsCalls.length, 0);
+  assert.equal((await f.db.read("authority_operations")).length, opsBefore);
+  assert.deepEqual(await f.accounts.maybeObserveDeparture(f.did), {
+    kind: "cooldown",
+  });
+  assert.equal(f.plcCalls.length, 1);
+
+  // 2. Transient PLC 503 outage after cooldown: contained cleanly without throwing
+  //    or disrupting protocol authentication.
+  now += 61_000;
+  f.setPlcReply(() => {
+    throw new plc.PlcClientError(503, {}, "PLC down");
+  });
+  const routing = await createProtocolRouting({
+    app: {},
+    db: f.db,
+    config: {
+      issuer: "https://entryway.example.test",
+      serviceDid: "did:web:entryway.example.test",
+      adminPassword: "admin-password",
+    },
+    accounts: f.accounts,
+    accountAccess: {},
+    oauth: {},
+    legacy: {
+      verifyAccess: async () => ({
+        account: { did: f.did },
+        scope: "com.atproto.access",
+      }),
+    },
+  });
+  const authenticated = await routing.authenticate(
+    {
+      headers: {
+        authorization: `Bearer ${Buffer.from(JSON.stringify({ typ: "at+jwt" })).toString("base64url")}.e30.sig`,
+      },
+      body: {},
+    },
+    "com.atproto.server.getSession",
+  );
+  assert.equal(authenticated.did, f.did);
+  // Await the in-flight auth-triggered opportunistic check and confirm error containment.
+  assert.deepEqual(await f.accounts.maybeObserveDeparture(f.did), {
+    kind: "error-contained",
+  });
+  assert.equal(f.plcCalls.length, 2);
+  assert.equal((await f.db.read("accounts"))[0].status, "active");
+
+  // 3. Silent user-key-signed departure detected after cooldown settles atomically.
+  now += 61_000;
+  f.setPlcReply(() => [...f.managedHistory, f.move]);
+  const settled = await f.accounts.maybeObserveDeparture(f.did);
+  assert.equal(settled.kind, "applied");
+  assert.equal(settled.record.custody_kind, "user-key-signed");
+  assert.equal(settled.record.signer_key, f.userRecoveryDid);
+  assert.equal((await f.db.read("accounts"))[0].status, "departed");
 });

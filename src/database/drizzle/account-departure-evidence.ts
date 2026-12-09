@@ -9,12 +9,16 @@ import {
 } from "../../plc/custody-observation.js";
 import {
   registryPlcEndpoint,
+  validateHistoryOperation,
   validateUnsignedOperation,
 } from "../../plc/policy.js";
 import type { AuthorityDatabase } from "../connection.js";
 import type {
+  CooperativeDepartureCustody,
+  DepartureCustody,
   DepartureEvidence,
   ReadonlyDepartureExpectation,
+  UserKeySignedDepartureCustody,
 } from "./account-departure.js";
 import {
   recordValue,
@@ -25,20 +29,36 @@ import {
 const identity = z.string().min(1);
 const clock = z.number().int().nonnegative();
 const positive = z.number().int().positive();
+
+const cooperativeCustodySchema = z.strictObject({
+  kind: z.literal("cooperative-plc-sign"),
+  registrationOperationId: identity,
+  placementAnchorCid: identity,
+  signingEventId: identity,
+  signingOperationId: identity,
+  preSignObservationId: identity,
+  predecessorCid: identity,
+  moveCid: identity,
+  observation: z.unknown(),
+});
+
+const userKeySignedCustodySchema = z.strictObject({
+  kind: z.literal("user-key-signed"),
+  registrationOperationId: identity,
+  placementAnchorCid: identity,
+  predecessorCid: identity,
+  moveCid: identity,
+  signedMove: z.unknown(),
+  observation: z.unknown(),
+});
+
 const evidenceSchema = z.strictObject({
   did: identity,
   hostingGeneration: positive,
-  custody: z.strictObject({
-    kind: z.literal("cooperative-plc-sign"),
-    registrationOperationId: identity,
-    placementAnchorCid: identity,
-    signingEventId: identity,
-    signingOperationId: identity,
-    preSignObservationId: identity,
-    predecessorCid: identity,
-    moveCid: identity,
-    observation: z.unknown(),
-  }),
+  custody: z.discriminatedUnion("kind", [
+    cooperativeCustodySchema,
+    userKeySignedCustodySchema,
+  ]),
   inactive: z.strictObject({
     method: z.literal("com.atproto.admin.getAccountInfo"),
     did: identity,
@@ -80,16 +100,34 @@ function parseObservation(input: unknown) {
   }
 }
 
+function parseSignedOperation(input: unknown): plc.Operation {
+  try {
+    const operation = plc.def.operation.parse(input);
+    requireQualification(canonicalJson(input) === canonicalJson(operation));
+    return operation;
+  } catch {
+    throw new UnqualifiedDeparture();
+  }
+}
+
 export function copyDepartureEvidence(input: unknown): DepartureEvidence {
   try {
     const { custody, ...projection } = evidenceSchema.parse(
       structuredClone(input),
     );
+    const observation = parseObservation(custody.observation);
+    if (custody.kind === "cooperative-plc-sign") {
+      return {
+        ...projection,
+        custody: { ...custody, observation },
+      };
+    }
     return {
       ...projection,
       custody: {
         ...custody,
-        observation: parseObservation(custody.observation),
+        signedMove: parseSignedOperation(custody.signedMove),
+        observation,
       },
     };
   } catch {
@@ -105,6 +143,14 @@ function validateIssuedFacts(operation: unknown) {
   }
 }
 
+function validateObservedMoveFacts(operation: unknown) {
+  try {
+    return validateHistoryOperation(operation);
+  } catch {
+    throw new UnqualifiedDeparture();
+  }
+}
+
 async function signedGenesis(input: unknown, did: string) {
   try {
     const genesis = plc.def.operation.parse(input);
@@ -113,8 +159,8 @@ async function signedGenesis(input: unknown, did: string) {
     );
     await plc.assureValidOp(genesis);
     requireQualification((await plc.didForCreateOp(genesis)) === did);
-    await plc.assureValidSig(genesis.rotationKeys, genesis);
-    return { genesis, cid: String(await cidForCbor(genesis)) };
+    const signerKey = await plc.assureValidSig(genesis.rotationKeys, genesis);
+    return { genesis, cid: String(await cidForCbor(genesis)), signerKey };
   } catch {
     throw new UnqualifiedDeparture();
   }
@@ -123,7 +169,7 @@ async function signedGenesis(input: unknown, did: string) {
 async function checkManagedAnchor(
   db: AuthorityDatabase,
   expected: ReadonlyDepartureExpectation,
-  custody: DepartureEvidence["custody"],
+  custody: DepartureCustody,
 ) {
   const { did, source } = expected;
   const operationId = custody.registrationOperationId;
@@ -188,7 +234,10 @@ async function checkManagedAnchor(
           [placement.target, placement.public_target].includes(target),
       ),
   );
-  const { genesis, cid } = await signedGenesis(reference.signedGenesis, did);
+  const { genesis, cid, signerKey } = await signedGenesis(
+    reference.signedGenesis,
+    did,
+  );
   const { sig: _signature, ...facts } = genesis;
   const anchor = validateIssuedFacts(facts);
   requireQualification(
@@ -220,15 +269,19 @@ async function checkManagedAnchor(
     event?.supporting_observation_id === null &&
       stored?.operation === canonicalJson(anchor),
   );
-  return anchor;
+  // Entryway genesis places [offline, hot] last after any optional user key,
+  // and Entryway's hot key signed the genesis operation itself.
+  const genesisManagedKeys = [signerKey, ...genesis.rotationKeys.slice(-2)];
+  return { anchor, genesisManagedKeys };
 }
 
 async function checkCooperativeMove(
   db: AuthorityDatabase,
   expected: ReadonlyDepartureExpectation,
-  custody: DepartureEvidence["custody"],
-  move: plc.UnsignedOperation,
+  custody: CooperativeDepartureCustody,
+  moveEntry: plc.UnsignedOperation,
 ) {
+  const move = validateIssuedFacts(moveEntry);
   const { did, custodyBaseline } = expected;
   const t = db.tables;
   const [event] = await db.read("custody_history", {
@@ -282,6 +335,41 @@ async function checkCooperativeMove(
   );
 }
 
+async function checkUserKeySignedMove(
+  custody: UserKeySignedDepartureCustody,
+  predecessor: plc.UnsignedOperation,
+  moveEntry: plc.UnsignedOperation,
+  managedKeys: ReadonlySet<string>,
+  preMoveVerificationKeys: ReadonlySet<string>,
+): Promise<string> {
+  const signedMove = parseSignedOperation(custody.signedMove);
+  let moveCid: string;
+  let signerKey: string;
+  try {
+    await plc.assureValidOp(signedMove);
+    moveCid = String(await cidForCbor(signedMove));
+    signerKey = await plc.assureValidSig(
+      [...predecessor.rotationKeys],
+      signedMove,
+    );
+  } catch {
+    throw new UnqualifiedDeparture();
+  }
+  const { sig: _signature, ...unsigned } = signedMove;
+  validateObservedMoveFacts(unsigned);
+  requireQualification(
+    moveCid === custody.moveCid &&
+      signedMove.prev === custody.predecessorCid &&
+      canonicalJson(unsigned) === canonicalJson(moveEntry) &&
+      typeof signerKey === "string" &&
+      signerKey.length > 0 &&
+      predecessor.rotationKeys.includes(signerKey) &&
+      !managedKeys.has(signerKey) &&
+      !preMoveVerificationKeys.has(signerKey),
+  );
+  return signerKey;
+}
+
 async function fleetOrigins(db: AuthorityDatabase) {
   const associated = new Set(
     (
@@ -300,14 +388,11 @@ async function fleetOrigins(db: AuthorityDatabase) {
   );
 }
 
-/** Validate the projection against current local authority. Signed audit envelopes
- * are checked by the installed verifier before projecting this observation. */
-export async function checkDepartureEvidence(
-  db: AuthorityDatabase,
+function checkEvidenceEnvelope(
   expected: ReadonlyDepartureExpectation,
   evidence: DepartureEvidence,
   now: number,
-) {
+): void {
   const { did, source, custodyBaseline, capturedAtMs, notAfterMs } = expected;
   const { custody, inactive, bracket } = evidence;
   const { observation } = custody;
@@ -335,6 +420,95 @@ export async function checkDepartureEvidence(
       bracket.afterReadAtMs <= now &&
       now < notAfterMs,
   );
+}
+
+function buildKeyRetirementPolicy(
+  lineage: readonly plc.UnsignedOperation[],
+  moveIndex: number,
+  predecessor: plc.UnsignedOperation,
+  managedKeys: ReadonlySet<string>,
+) {
+  const preMove = lineage.slice(0, moveIndex);
+  const preMoveVerificationKeys = new Set<string>(
+    preMove.flatMap((op) => Object.values(op.verificationMethods)),
+  );
+  const preMoveRotationKeys = new Set<string>(
+    preMove.flatMap((op) => op.rotationKeys),
+  );
+  // Exclusion-based attribution (D-8 Option 1B): any active pre-move rotation
+  // key outside Entryway's complete managed-key set and outside all pre-move
+  // verification method keys qualifies as a user key that may remain in
+  // post-move rotationKeys.
+  const keptUserRotationKeys = new Set<string>(
+    predecessor.rotationKeys.filter(
+      (key) => !managedKeys.has(key) && !preMoveVerificationKeys.has(key),
+    ),
+  );
+  const retiredVerificationKeys = new Set<string>([
+    ...managedKeys,
+    ...preMoveVerificationKeys,
+    ...preMoveRotationKeys,
+  ]);
+  const retiredRotationKeys = new Set<string>([
+    ...managedKeys,
+    ...preMoveVerificationKeys,
+    ...[...preMoveRotationKeys].filter((key) => !keptUserRotationKeys.has(key)),
+  ]);
+  return {
+    preMoveVerificationKeys,
+    retiredVerificationKeys,
+    retiredRotationKeys,
+  };
+}
+
+function isQualifiedPostMoveOperation(
+  op: plc.UnsignedOperation,
+  managedOrigins: ReadonlySet<string>,
+  retiredVerificationKeys: ReadonlySet<string>,
+  retiredRotationKeys: ReadonlySet<string>,
+): boolean {
+  const service = op.services.atproto_pds;
+  const activeRepo = op.verificationMethods.atproto;
+  if (
+    service?.type !== "AtprotoPersonalDataServer" ||
+    !URL.canParse(service.endpoint)
+  )
+    return false;
+  const endpoint = new URL(service.endpoint);
+  return (
+    endpoint.protocol === "https:" &&
+    !endpoint.username &&
+    !endpoint.password &&
+    !endpoint.hash &&
+    !endpoint.search &&
+    !managedOrigins.has(endpoint.origin) &&
+    Boolean(activeRepo) &&
+    Object.values(op.verificationMethods).every(
+      (key) => !retiredVerificationKeys.has(key),
+    ) &&
+    new Set(op.rotationKeys).size === op.rotationKeys.length &&
+    op.rotationKeys.every((key) => !retiredRotationKeys.has(key))
+  );
+}
+
+export type VerifiedDepartureCustody =
+  | { custodyKind: "cooperative-plc-sign"; signerKey: null }
+  | { custodyKind: "user-key-signed"; signerKey: string };
+
+/** Validate the projection against current local authority. Signed audit envelopes
+ * are checked by the installed verifier before projecting this observation; for
+ * user-key-signed departures, the signed move itself is cryptographically verified here. */
+export async function checkDepartureEvidence(
+  db: AuthorityDatabase,
+  expected: ReadonlyDepartureExpectation,
+  evidence: DepartureEvidence,
+  now: number,
+): Promise<VerifiedDepartureCustody> {
+  checkEvidenceEnvelope(expected, evidence, now);
+  const { source } = expected;
+  const { custody } = evidence;
+  const { observation } = custody;
+  const { snapshot } = observation;
   const moveIndex = snapshot.chain.indexOf(custody.moveCid);
   requireQualification(
     moveIndex > 0 &&
@@ -342,20 +516,22 @@ export async function checkDepartureEvidence(
       snapshot.chain[0] === custody.placementAnchorCid,
   );
   const entries = observation.entries.filter((entry) => !entry.nullified);
-  const anchor = await checkManagedAnchor(db, expected, custody);
+  const { anchor, genesisManagedKeys } = await checkManagedAnchor(
+    db,
+    expected,
+    custody,
+  );
   requireQualification(
     canonicalJson(entries[0]?.operation) === canonicalJson(anchor),
   );
-  // The custody validator already checked observed operation shape. Issuance
-  // policy applies to the exact release, not to alias edits in observed history.
   const lineage = entries.map(({ operation }) => {
     requireQualification(operation.type === "plc_operation");
     return operation;
   });
   const predecessor = lineage[moveIndex - 1];
+  const moveEntry = lineage[moveIndex];
   const repoKey = anchor.verificationMethods.atproto;
-  requireQualification(predecessor);
-  requireQualification(repoKey);
+  requireQualification(predecessor && moveEntry && repoKey);
   requireQualification(
     lineage.slice(0, moveIndex).every((op) => {
       const service = op.services.atproto_pds;
@@ -366,44 +542,41 @@ export async function checkDepartureEvidence(
       );
     }),
   );
-  const move = validateIssuedFacts(lineage[moveIndex]);
-  await checkCooperativeMove(db, expected, custody, move);
-  const managed = await fleetOrigins(db);
-  // No key the account held on the managed host outlives the move, in any
-  // role: any rotation key or verification method key named before the move.
-  // A successor names the destination's own keys, or none.
-  const retired = new Set<string>(
-    lineage
-      .slice(0, moveIndex)
-      .flatMap((op) => [
-        ...op.rotationKeys,
-        ...Object.values(op.verificationMethods),
-      ]),
-  );
+  const managedKeys = new Set<string>([
+    ...expected.managedRotationKeys,
+    ...genesisManagedKeys,
+  ]);
+  const {
+    preMoveVerificationKeys,
+    retiredVerificationKeys,
+    retiredRotationKeys,
+  } = buildKeyRetirementPolicy(lineage, moveIndex, predecessor, managedKeys);
+  const verified: VerifiedDepartureCustody =
+    custody.kind === "cooperative-plc-sign"
+      ? (await checkCooperativeMove(db, expected, custody, moveEntry),
+        { custodyKind: "cooperative-plc-sign", signerKey: null })
+      : {
+          custodyKind: "user-key-signed",
+          signerKey: await checkUserKeySignedMove(
+            custody,
+            predecessor,
+            moveEntry,
+            managedKeys,
+            preMoveVerificationKeys,
+          ),
+        };
+  const managedOrigins = await fleetOrigins(db);
   requireQualification(
-    lineage.slice(moveIndex).every((op) => {
-      const service = op.services.atproto_pds;
-      const activeRepo = op.verificationMethods.atproto;
-      if (
-        service?.type !== "AtprotoPersonalDataServer" ||
-        !URL.canParse(service.endpoint)
-      )
-        return false;
-      const endpoint = new URL(service.endpoint);
-      return (
-        endpoint.protocol === "https:" &&
-        !endpoint.username &&
-        !endpoint.password &&
-        !endpoint.hash &&
-        !endpoint.search &&
-        !managed.has(endpoint.origin) &&
-        Boolean(activeRepo) &&
-        Object.values(op.verificationMethods).every(
-          (key) => !retired.has(key),
-        ) &&
-        new Set(op.rotationKeys).size === op.rotationKeys.length &&
-        op.rotationKeys.every((key) => !retired.has(key))
-      );
-    }),
+    lineage
+      .slice(moveIndex)
+      .every((op) =>
+        isQualifiedPostMoveOperation(
+          op,
+          managedOrigins,
+          retiredVerificationKeys,
+          retiredRotationKeys,
+        ),
+      ),
   );
+  return verified;
 }

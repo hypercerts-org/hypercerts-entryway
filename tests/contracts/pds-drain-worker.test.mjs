@@ -247,7 +247,11 @@ function moves({ db, authorize } = {}) {
 /** A worker on one connection. The gates are switches per host that record
  * what was asked of them: `unreadable` holds the hosts a move may not be
  * read from, `ineligible` the hosts it may not be placed on. */
-function worker(f, m, { drains = f.drains, hosts = ["source"] } = {}) {
+function worker(
+  f,
+  m,
+  { drains = f.drains, hosts = ["source"], observeDeparture } = {},
+) {
   const gate = { unreadable: new Set(), ineligible: new Set(), asked: [] };
   const drainHosts = createHostDrainer({
     hosts: async () => hosts.map((hostId) => ({ hostId })),
@@ -255,6 +259,7 @@ function worker(f, m, { drains = f.drains, hosts = ["source"] } = {}) {
     move: m.move,
     transferStatus: m.transferStatus,
     abandon: m.abandon,
+    ...(observeDeparture ? { observeDeparture } : {}),
     sourceReadable: async (hostId) => {
       gate.asked.push(`source:${hostId}`);
       return !gate.unreadable.has(hostId);
@@ -1612,4 +1617,51 @@ test("drain worker releases an admitted item via releaseDeparted when a hold lan
     (await f.db.read("accounts")).find((a) => a.did === alice).status,
     "active",
   );
+});
+
+test("Option 2A host-drain pre-check settles or holds silently departed accounts before move() and contains transient outages", async (t) => {
+  const f = await fixture(t);
+  const [alice, bob, carol] = await placeThree(f);
+  const now = await f.db.databaseTime();
+  await f.drains.start("source", start());
+  const m = moves({ db: f.db });
+  const observed = [];
+  const { drainHosts } = worker(f, m, {
+    observeDeparture: async (did) => {
+      observed.push(did);
+      if (did === alice) {
+        // Simulates a user-key-signed departure settling before move().
+        await f.updateAccount(alice, { status: "departed" });
+        return { kind: "applied" };
+      }
+      if (did === bob) {
+        // Simulates an operator-offline or partial departure persisting a hold.
+        await f.db.insert(
+          "account_departure_holds",
+          await departureHold(f.db, {
+            did: bob,
+            source: "source",
+            now,
+            idPrefix: "precheck-bob",
+          }),
+        );
+        return { kind: "held" };
+      }
+      // Simulates a transient PLC outage on carol: contained so move() still proceeds.
+      throw new Error("CustodyEvidenceUnavailable");
+    },
+  });
+  await drainHosts();
+  await drainHosts();
+  await drainHosts();
+
+  assert.deepEqual(observed, [alice, bob, carol]);
+  assert.deepEqual(moved(m), [carol]);
+  assert.deepEqual((await f.stored(alice))[0], "cancelled");
+  assert.deepEqual((await f.stored(bob))[0], "cancelled");
+  assert.deepEqual((await f.stored(carol))[0], "complete");
+  const done = await f.report();
+  assert.equal(done.state, "complete");
+  assert.equal(done.counts.cancelled, 2);
+  assert.equal(done.counts.complete, 1);
 });

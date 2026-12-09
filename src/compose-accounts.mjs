@@ -10,7 +10,10 @@ import { registryPdsFetch } from "./pds/registry-transport.mjs";
 import { createOperationOwnership } from "./accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "./database/drizzle/operation-ownership.js";
 import { genesisRotationKeys } from "./plc/policy.js";
-import { createDepartureVerifier } from "./plc/departure-verifier.js";
+import {
+  createDepartureVerifier,
+  plcPointsToManagedHost,
+} from "./plc/departure-verifier.js";
 import {
   CustodyPlcClient,
   readCustodyObservation,
@@ -25,6 +28,58 @@ import { createStatusChange } from "./features/account-settings/change-status.mj
 import { createDeletion } from "./features/account-deletion/delete-account.mjs";
 import { createAccountReconciler } from "./reconcile-accounts.mjs";
 
+function createOpportunisticDepartureObserver({
+  queries,
+  plcClient,
+  observeDeparture,
+  cooldownMs = 60_000,
+  maxTrackedDids = 10_000,
+  now = Date.now,
+}) {
+  const lastCheckedAt = new Map();
+  const inFlight = new Map();
+
+  const recordCheck = (did, timestamp) => {
+    if (lastCheckedAt.has(did)) lastCheckedAt.delete(did);
+    else if (lastCheckedAt.size >= maxTrackedDids) {
+      const oldest = lastCheckedAt.keys().next().value;
+      if (oldest !== undefined) lastCheckedAt.delete(oldest);
+    }
+    lastCheckedAt.set(did, timestamp);
+  };
+
+  return (did) => {
+    if (typeof did !== "string" || !/^did:plc:[a-z2-7]{24}$/.test(did))
+      return Promise.resolve({ kind: "skipped" });
+    const running = inFlight.get(did);
+    if (running) return running;
+    const timestamp = now();
+    const previous = lastCheckedAt.get(did);
+    if (previous !== undefined && timestamp - previous < cooldownMs)
+      return Promise.resolve({ kind: "cooldown" });
+    recordCheck(did, timestamp);
+    const task = (async () => {
+      try {
+        const expectedEndpoint =
+          await queries.readActiveManagedPlcEndpoint(did);
+        if (!expectedEndpoint) return { kind: "skipped" };
+        const observation = await readCustodyObservation(plcClient, did, null);
+        if (plcPointsToManagedHost(observation, expectedEndpoint))
+          return { kind: "unchanged" };
+        return await observeDeparture(did);
+      } catch {
+        // Transient PLC/PDS outages during an opportunistic auth-path check
+        // must never disrupt ordinary authentication or surface unhandled errors.
+        return { kind: "error-contained" };
+      } finally {
+        inFlight.delete(did);
+      }
+    })();
+    inFlight.set(did, task);
+    return task;
+  };
+}
+
 // Composition only: each operation and its mutable state live with its feature.
 export async function createAccounts({
   db,
@@ -33,6 +88,8 @@ export async function createAccounts({
   placement,
   registryVerifier,
   registryTransport = registryPdsFetch,
+  opportunisticDepartureCooldownMs = 60_000,
+  opportunisticDepartureClock = Date.now,
   ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),
     workerId,
@@ -106,6 +163,17 @@ export async function createAccounts({
       kind: "custody-observe",
       request: {},
     });
+  const managedRotationKeys = [
+    config.plcRecoveryKeyDid,
+    plcSigner.publicKey(),
+    ...(config.plcRotationKeyDid ? [config.plcRotationKeyDid] : []),
+    ...(Array.isArray(config.historicalPlcRotationKeyDids)
+      ? config.historicalPlcRotationKeyDids
+      : []),
+    ...(Array.isArray(config.historicalPlcRecoveryKeyDids)
+      ? config.historicalPlcRecoveryKeyDids
+      : []),
+  ];
   const departureQueries = createAccountDepartureQueries(db);
   const departureVerifier = createDepartureVerifier({
     queries: departureQueries,
@@ -121,9 +189,17 @@ export async function createAccounts({
       directoryUrl: config.plcUrl,
       placement,
       registryVerifier,
+      managedRotationKeys,
     },
     departureVerifier,
   );
+  const maybeObserveDeparture = createOpportunisticDepartureObserver({
+    queries: departureQueries,
+    plcClient,
+    observeDeparture: departureSettlement.observeAndSettle,
+    cooldownMs: opportunisticDepartureCooldownMs,
+    now: opportunisticDepartureClock,
+  });
   const listCooperativeDepartureCandidates = () =>
     departureQueries.listCooperativeDepartureCandidates();
   return {
@@ -148,6 +224,7 @@ export async function createAccounts({
     observeCustody,
     custody,
     observeDeparture: departureSettlement.observeAndSettle,
+    maybeObserveDeparture,
     readDeparture: departureSettlement.readDeparture,
     readDepartureHold: (did, hostingGeneration) =>
       readDepartureHold(db, did, hostingGeneration),

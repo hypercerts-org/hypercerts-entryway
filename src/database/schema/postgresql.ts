@@ -962,7 +962,8 @@ export const active_did_transfers = table("active_did_transfers", {
   transfer_kind: text("transfer_kind").notNull(),
 });
 
-// Historical projection for cooperative PLC signing and admin.getAccountInfo.
+// Historical projection for settled public departures (cooperative PLC signing
+// and user-key-signed departures) with admin.getAccountInfo deactivation proof.
 // The generation is not a reference to the account's current placement.
 export const account_departures = table(
   "account_departures",
@@ -971,6 +972,10 @@ export const account_departures = table(
       .notNull()
       .references(() => accounts.did),
     hosting_generation: count("hosting_generation").notNull(),
+    custody_kind: text("custody_kind")
+      .notNull()
+      .default("cooperative-plc-sign"),
+    signer_key: text("signer_key"),
     source_host_id: text("source_host_id").notNull(),
     source_saved_revision: count("source_saved_revision").notNull(),
     source_effective_revision: count("source_effective_revision").notNull(),
@@ -986,14 +991,14 @@ export const account_departures = table(
     registration_operation_id: text("registration_operation_id")
       .notNull()
       .references(() => authority_operations.id),
-    signing_operation_id: text("signing_operation_id")
-      .notNull()
-      .references(() => authority_operations.id),
+    signing_operation_id: text("signing_operation_id").references(
+      () => authority_operations.id,
+    ),
     settlement_operation_id: text("settlement_operation_id")
       .notNull()
       .references(() => authority_operations.id),
-    signing_event_id: text("signing_event_id").notNull(),
-    pre_sign_observation_id: text("pre_sign_observation_id").notNull(),
+    signing_event_id: text("signing_event_id"),
+    pre_sign_observation_id: text("pre_sign_observation_id"),
     observation_id: text("observation_id").notNull(),
     head_before_cid: text("head_before_cid").notNull(),
     head_after_cid: text("head_after_cid").notNull(),
@@ -1048,6 +1053,14 @@ export const account_departures = table(
       columns: [t.did, t.observation_id],
       foreignColumns: [custody_observations.did, custody_observations.id],
     }),
+    check(
+      "departure_custody_kind",
+      sql`${t.custody_kind} IN ('cooperative-plc-sign', 'user-key-signed')`,
+    ),
+    check(
+      "departure_custody_provenance",
+      sql`(${t.custody_kind} = 'cooperative-plc-sign' AND ${t.signing_operation_id} IS NOT NULL AND ${t.signing_event_id} IS NOT NULL AND ${t.pre_sign_observation_id} IS NOT NULL AND ${t.signer_key} IS NULL) OR (${t.custody_kind} = 'user-key-signed' AND ${t.signing_operation_id} IS NULL AND ${t.signing_event_id} IS NULL AND ${t.pre_sign_observation_id} IS NULL AND ${t.signer_key} IS NOT NULL AND ${t.signer_key} <> '')`,
+    ),
     check(
       "departure_hosting_generation",
       sql`${t.hosting_generation} between 1 and 9007199254740991`,
