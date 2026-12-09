@@ -634,7 +634,23 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
   };
   const runDrizzleMigrate = async (current: Context, pgSchema?: string) => {
     if (current.backend === "sqlite") {
-      sqliteMigrate(current.orm, { migrationsFolder, migrationsTable });
+      // SQLite ignores `PRAGMA foreign_keys = OFF` inside a transaction, so
+      // table-rebuild migrations (such as adding CHECK/UNIQUE constraints)
+      // require pausing FK enforcement outside migrateSync() and checking
+      // integrity immediately after commit.
+      await current.execute(sql`PRAGMA foreign_keys = OFF`, "run");
+      try {
+        sqliteMigrate(current.orm, { migrationsFolder, migrationsTable });
+        const violations = (
+          await current.execute(sql`PRAGMA foreign_key_check`, "all")
+        ).rows;
+        if (violations.length)
+          throw schemaConflict(
+            "Database foreign key check failed after migration",
+          );
+      } finally {
+        await current.execute(sql`PRAGMA foreign_keys = ON`, "run");
+      }
       return;
     }
     await postgresMigrate(current.orm, {
@@ -642,6 +658,24 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
       migrationsSchema: pgSchema!,
       migrationsTable,
     });
+  };
+  // Pre-migrator schema_identity hashes that correspond to an exact prefix of
+  // localMigrations:
+  //   1: 104c7d17 (PR #88..#101) — matches localMigrations[0] (baseline)
+  //   2: b2728030 (TECH-690 B1, PR #97..#100) — baseline + account_departures
+  const preMigratorDepartureIdentity =
+    backend === "sqlite"
+      ? "1fb66f2d39d0c8fe435014fa16417e86a0539fbc8fa4841e8ba8c934825a43c6"
+      : "c9f51408aa9eae2d6a41772af9df82a191e2dba46054c8292cba79be54a9b8ec";
+  const preMigratorSeedCount = (currentIdentity: string): number | null => {
+    if (localMigrations[0] && currentIdentity === localMigrations[0].hash)
+      return 1;
+    if (
+      localMigrations.length >= 2 &&
+      currentIdentity === preMigratorDepartureIdentity
+    )
+      return 2;
+    return null;
   };
   const readAppliedDrizzleMigrations = async (
     current: Context,
@@ -662,32 +696,45 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
       name: string | null;
     }[];
   };
-  const seedBaselineMigrationRecord = async (
+  const seedBaselineMigrationRecords = async (
     current: Context,
+    count: number,
     pgSchema?: string,
   ) => {
-    const baseline = localMigrations[0];
-    if (!baseline)
+    const records = localMigrations.slice(0, count);
+    if (records.length !== count || !records.length)
       throw schemaConflict("Database baseline migration is missing");
-    if (current.backend === "sqlite") {
-      await current.execute(
-        sql`CREATE TABLE IF NOT EXISTS ${sql.identifier(migrationsTable)} (id INTEGER PRIMARY KEY, hash text NOT NULL, created_at numeric, name text, applied_at TEXT)`,
-        "run",
-      );
-      await current.execute(
-        sql`INSERT INTO ${sql.identifier(migrationsTable)} ("hash", "created_at", "name", "applied_at") VALUES (${baseline.hash}, ${baseline.folderMillis}, ${baseline.name}, ${new Date().toISOString()})`,
-        "run",
-      );
-      return;
+    await current.execute(sql`BEGIN`, "run");
+    try {
+      if (current.backend === "sqlite") {
+        await current.execute(
+          sql`CREATE TABLE IF NOT EXISTS ${sql.identifier(migrationsTable)} (id INTEGER PRIMARY KEY, hash text NOT NULL, created_at numeric, name text, applied_at TEXT)`,
+          "run",
+        );
+        const appliedAt = new Date().toISOString();
+        for (const record of records) {
+          await current.execute(
+            sql`INSERT INTO ${sql.identifier(migrationsTable)} ("hash", "created_at", "name", "applied_at") VALUES (${record.hash}, ${record.folderMillis}, ${record.name}, ${appliedAt})`,
+            "run",
+          );
+        }
+      } else {
+        await current.execute(
+          sql`CREATE TABLE IF NOT EXISTS ${sql.identifier(pgSchema!)}.${sql.identifier(migrationsTable)} (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint, name text, applied_at timestamp with time zone DEFAULT now())`,
+          "run",
+        );
+        for (const record of records) {
+          await current.execute(
+            sql`INSERT INTO ${sql.identifier(pgSchema!)}.${sql.identifier(migrationsTable)} ("hash", "created_at", "name") VALUES (${record.hash}, ${record.folderMillis}, ${record.name})`,
+            "run",
+          );
+        }
+      }
+      await current.execute(sql`COMMIT`, "run");
+    } catch (error) {
+      await current.execute(sql`ROLLBACK`, "run").catch(() => {});
+      throw error;
     }
-    await current.execute(
-      sql`CREATE TABLE IF NOT EXISTS ${sql.identifier(pgSchema!)}.${sql.identifier(migrationsTable)} (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint, name text, applied_at timestamp with time zone DEFAULT now())`,
-      "run",
-    );
-    await current.execute(
-      sql`INSERT INTO ${sql.identifier(pgSchema!)}.${sql.identifier(migrationsTable)} ("hash", "created_at", "name") VALUES (${baseline.hash}, ${baseline.folderMillis}, ${baseline.name})`,
-      "run",
-    );
   };
   const upgradeExistingSchema = async (
     current: Context,
@@ -695,16 +742,16 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
     pgSchema?: string,
   ) => {
     const applied = await readAppliedDrizzleMigrations(current, pgSchema);
-    const baselineHash = localMigrations[0]?.hash;
+    const seedCount = preMigratorSeedCount(currentIdentity);
     if (!applied?.length) {
-      if (currentIdentity !== baselineHash) throw schemaConflict();
-      await seedBaselineMigrationRecord(current, pgSchema);
+      if (seedCount === null) throw schemaConflict();
+      await seedBaselineMigrationRecords(current, seedCount, pgSchema);
       await runDrizzleMigrate(current, pgSchema);
     } else if (applied.length === localMigrations.length) {
       // Allow completing an interrupted baseline upgrade whose migrations
       // committed before schema_identity was updated; still reject tampered IDs.
       assertAppliedMigrationsMatch(applied, "exact");
-      if (currentIdentity !== baselineHash) throw schemaConflict();
+      if (seedCount === null) throw schemaConflict();
     } else {
       assertAppliedMigrationsMatch(applied, "strict-prefix");
       await runDrizzleMigrate(current, pgSchema);
