@@ -82,7 +82,7 @@ export async function authorizeBrowserApp(page, identity) {
       : message.some(Boolean)
         ? "client login error"
         : "no client error";
-    throw Error(
+    throw new Error(
       `Browser authorization did not reach consent: ${location}, ${category}`,
     );
   }
@@ -112,7 +112,7 @@ export async function authorizeBrowserApp(page, identity) {
                   : loadingError
                     ? `other visible error (${loadingError.length} chars)`
                     : "no visible error";
-    throw Error(
+    throw new Error(
       `Browser callback did not verify the requested DID: ${category}`,
     );
   }
