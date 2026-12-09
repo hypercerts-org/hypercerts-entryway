@@ -8,6 +8,10 @@ import {
   validateCustodyObservation,
 } from "../../plc/custody-observation.js";
 import {
+  computeDepartureKeyPolicy,
+  matchesManagedPlcEndpoint,
+} from "../../plc/departure-key-policy.js";
+import {
   registryPlcEndpoint,
   validateHistoryOperation,
   validateUnsignedOperation,
@@ -242,7 +246,10 @@ async function checkManagedAnchor(
   const anchor = validateIssuedFacts(facts);
   requireQualification(
     cid === custody.placementAnchorCid &&
-      anchor.services.atproto_pds?.endpoint === source.plcEndpoint &&
+      matchesManagedPlcEndpoint(
+        anchor.services.atproto_pds?.endpoint,
+        source.plcEndpoint,
+      ) &&
       source.plcEndpoint ===
         registryPlcEndpoint(
           revision.public_url,
@@ -422,43 +429,15 @@ function checkEvidenceEnvelope(
   );
 }
 
-function buildKeyRetirementPolicy(
-  lineage: readonly plc.UnsignedOperation[],
-  moveIndex: number,
-  predecessor: plc.UnsignedOperation,
-  managedKeys: ReadonlySet<string>,
-) {
-  const preMove = lineage.slice(0, moveIndex);
-  const preMoveVerificationKeys = new Set<string>(
-    preMove.flatMap((op) => Object.values(op.verificationMethods)),
-  );
-  const preMoveRotationKeys = new Set<string>(
-    preMove.flatMap((op) => op.rotationKeys),
-  );
-  // Exclusion-based attribution (D-8 Option 1B): any active pre-move rotation
-  // key outside Entryway's complete managed-key set and outside all pre-move
-  // verification method keys qualifies as a user key that may remain in
-  // post-move rotationKeys.
-  const keptUserRotationKeys = new Set<string>(
-    predecessor.rotationKeys.filter(
-      (key) => !managedKeys.has(key) && !preMoveVerificationKeys.has(key),
-    ),
-  );
-  const retiredVerificationKeys = new Set<string>([
-    ...managedKeys,
-    ...preMoveVerificationKeys,
-    ...preMoveRotationKeys,
-  ]);
-  const retiredRotationKeys = new Set<string>([
-    ...managedKeys,
-    ...preMoveVerificationKeys,
-    ...[...preMoveRotationKeys].filter((key) => !keptUserRotationKeys.has(key)),
-  ]);
-  return {
-    preMoveVerificationKeys,
-    retiredVerificationKeys,
-    retiredRotationKeys,
-  };
+function hasManagedFleetService(
+  services: Readonly<Record<string, { type: string; endpoint: string }>>,
+  managedOrigins: ReadonlySet<string>,
+): boolean {
+  for (const entry of Object.values(services)) {
+    if (!URL.canParse(entry.endpoint)) continue;
+    if (managedOrigins.has(new URL(entry.endpoint).origin)) return true;
+  }
+  return false;
 }
 
 function isQualifiedPostMoveOperation(
@@ -482,6 +461,7 @@ function isQualifiedPostMoveOperation(
     !endpoint.hash &&
     !endpoint.search &&
     !managedOrigins.has(endpoint.origin) &&
+    !hasManagedFleetService(op.services, managedOrigins) &&
     Boolean(activeRepo) &&
     Object.values(op.verificationMethods).every(
       (key) => !retiredVerificationKeys.has(key),
@@ -560,7 +540,7 @@ export async function checkDepartureEvidence(
       const service = op.services.atproto_pds;
       return (
         service?.type === "AtprotoPersonalDataServer" &&
-        service.endpoint === source.plcEndpoint &&
+        matchesManagedPlcEndpoint(service.endpoint, source.plcEndpoint) &&
         op.verificationMethods.atproto === repoKey
       );
     }),
@@ -573,7 +553,11 @@ export async function checkDepartureEvidence(
     preMoveVerificationKeys,
     retiredVerificationKeys,
     retiredRotationKeys,
-  } = buildKeyRetirementPolicy(lineage, moveIndex, predecessor, managedKeys);
+  } = computeDepartureKeyPolicy(
+    lineage.slice(0, moveIndex),
+    predecessor.rotationKeys,
+    managedKeys,
+  );
   const verified = await verifyDepartureCustody(
     db,
     expected,

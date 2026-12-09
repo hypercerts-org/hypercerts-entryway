@@ -61,6 +61,8 @@ async function fixture(
     historicalHotInConfig = false,
     historicalOfflineInConfig = false,
     keepHistoricalKeyAtMove = false,
+    genesisEndpoint = sourceOrigin,
+    includePreMoveVerificationKeyInRotation = false,
     opportunisticDepartureCooldownMs = 60_000,
     opportunisticDepartureClock,
   } = {},
@@ -127,7 +129,7 @@ async function fixture(
     signingKey: oldRepo.did(),
     rotationKeys: genesisRotationKeys,
     handle,
-    pds: sourceOrigin,
+    pds: genesisEndpoint,
     signer: hot,
     at,
   });
@@ -137,6 +139,7 @@ async function fixture(
       prev: anchor.cid,
       rotationKeys: [
         ...(userRecoveryAtGenesis ? [userRecovery.did()] : []),
+        ...(includePreMoveVerificationKeyInRotation ? [oldRepo.did()] : []),
         ...(historicalHotInConfig ? [historicalHot.did()] : []),
         ...(historicalOfflineInConfig ? [historicalOffline.did()] : []),
         recovery.did(),
@@ -158,6 +161,7 @@ async function fixture(
       hot,
       offline: recovery,
       user: userRecovery,
+      oldRepo,
       historicalHot,
       historicalOffline,
     }[moveSigner] ?? hot;
@@ -1041,12 +1045,25 @@ test("Option 2A opportunistic auth-path trigger debounces, contains PLC outages,
   });
   assert.equal(f.plcCalls.length, 1);
 
-  // 2. Transient PLC 503 outage after cooldown: contained cleanly without throwing
-  //    or disrupting protocol authentication.
+  // 2. Transient PLC 503 outage after cooldown: triggered automatically by BOTH
+  //    Bearer and DPoP protocol authentication without manual maybeObserveDeparture
+  //    calls, contained cleanly without throwing or disrupting authentication.
   now += 61_000;
   f.setPlcReply(() => {
     throw new plc.PlcClientError(503, {}, "PLC down");
   });
+  const triggeredDids = [];
+  const pendingTriggers = [];
+  const originalMaybeObserve = f.accounts.maybeObserveDeparture;
+  const wrappedAccounts = {
+    ...f.accounts,
+    maybeObserveDeparture(targetDid) {
+      triggeredDids.push(targetDid);
+      const promise = originalMaybeObserve(targetDid);
+      pendingTriggers.push(promise);
+      return promise;
+    },
+  };
   const routing = await createProtocolRouting({
     app: {},
     db: f.db,
@@ -1055,9 +1072,23 @@ test("Option 2A opportunistic auth-path trigger debounces, contains PLC outages,
       serviceDid: "did:web:entryway.example.test",
       adminPassword: "admin-password",
     },
-    accounts: f.accounts,
+    accounts: wrappedAccounts,
     accountAccess: {},
-    oauth: {},
+    oauth: {
+      provider: {
+        nextDpopNonce: () => "nonce-1",
+        authenticateRequest: async () => ({
+          sub: f.did,
+          jti: "tok-1",
+          aud: source.did,
+          scope: "atproto",
+          iat: Math.floor(Date.now() / 1000),
+        }),
+      },
+      stores: {
+        readToken: async () => ({ data: { did: f.did } }),
+      },
+    },
     legacy: {
       verifyAccess: async () => ({
         account: { did: f.did },
@@ -1065,7 +1096,7 @@ test("Option 2A opportunistic auth-path trigger debounces, contains PLC outages,
       }),
     },
   });
-  const authenticated = await routing.authenticate(
+  const authenticatedBearer = await routing.authenticate(
     {
       headers: {
         authorization: `Bearer ${Buffer.from(JSON.stringify({ typ: "at+jwt" })).toString("base64url")}.e30.sig`,
@@ -1074,13 +1105,41 @@ test("Option 2A opportunistic auth-path trigger debounces, contains PLC outages,
     },
     "com.atproto.server.getSession",
   );
-  assert.equal(authenticated.did, f.did);
-  // Await the in-flight auth-triggered opportunistic check and confirm error containment.
-  assert.deepEqual(await f.accounts.maybeObserveDeparture(f.did), {
-    kind: "error-contained",
-  });
+  assert.equal(authenticatedBearer.did, f.did);
+  assert.deepEqual(triggeredDids, [f.did]);
+  assert.deepEqual(await pendingTriggers.shift(), { kind: "error-contained" });
   assert.equal(f.plcCalls.length, 2);
+
+  // DPoP authentication branch also triggers maybeObserveDeparture automatically.
+  now += 61_000;
+  const authenticatedDpop = await routing.authenticate(
+    {
+      method: "GET",
+      originalUrl: "/xrpc/com.atproto.server.getSession",
+      headers: { authorization: "DPoP dpop-token" },
+      res: { set() {} },
+      body: {},
+    },
+    "com.atproto.server.getSession",
+  );
+  assert.equal(authenticatedDpop.did, f.did);
+  assert.deepEqual(triggeredDids, [f.did, f.did]);
+  assert.deepEqual(await pendingTriggers.shift(), { kind: "error-contained" });
+  assert.equal(f.plcCalls.length, 3);
   assert.equal((await f.db.read("accounts"))[0].status, "active");
+
+  // deactivateAccount does not trigger opportunistic departure before deactivation runs.
+  now += 61_000;
+  await routing.authenticate(
+    {
+      headers: {
+        authorization: `Bearer ${Buffer.from(JSON.stringify({ typ: "at+jwt" })).toString("base64url")}.e30.sig`,
+      },
+      body: {},
+    },
+    "com.atproto.server.deactivateAccount",
+  );
+  assert.equal(triggeredDids.length, 2);
 
   // 3. Silent user-key-signed departure detected after cooldown settles atomically.
   now += 61_000;
@@ -1328,5 +1387,93 @@ test("unfinished hold operation after crash is nominated and completed on retry 
       assertNoPdsHostReferences(f.db, source.id, new Set(["placement"])),
     ),
     { message: "PdsEnrollmentReferencesExist" },
+  );
+});
+
+test("legacy trailing-slash PDS endpoint in PLC documents is recognized as unchanged and settles cleanly on departure", async (t) => {
+  let now = 1_700_000_000_000;
+  const f = await fixture(t, {
+    genesisEndpoint: source.url, // https://source.example.test/
+    userRecoveryAtGenesis: true,
+    keepUserRecoveryAtMove: true,
+    includePlcSign: false,
+    moveSigner: "user",
+    opportunisticDepartureCooldownMs: 60_000,
+    opportunisticDepartureClock: () => now,
+  });
+
+  // Unchanged PLC with trailing slash must NOT persist an unqualified-plc-lineage hold.
+  f.setPlcReply(() => [...f.managedHistory]);
+  assert.deepEqual(await f.accounts.maybeObserveDeparture(f.did), {
+    kind: "unchanged",
+  });
+  assert.deepEqual(await f.db.read("account_departure_holds"), []);
+  assert.equal((await f.db.read("accounts"))[0].status, "active");
+
+  // Real departure from trailing-slash genesis settles cleanly to departed.
+  now += 61_000;
+  f.setPlcReply(() => [...f.managedHistory, f.move]);
+  const settled = await f.accounts.maybeObserveDeparture(f.did);
+  assert.equal(settled.kind, "applied");
+  assert.equal(settled.record.custody_kind, "user-key-signed");
+  assert.equal((await f.db.read("accounts"))[0].status, "departed");
+  assert.deepEqual(await f.db.read("account_departure_holds"), []);
+});
+
+test("opportunistic auth-path trigger defers transient source-pds-not-deactivated without persisting a sticky hold", async (t) => {
+  let now = 1_700_000_000_000;
+  const f = await fixture(t, {
+    userRecoveryAtGenesis: true,
+    keepUserRecoveryAtMove: true,
+    includePlcSign: false,
+    moveSigner: "user",
+    opportunisticDepartureCooldownMs: 60_000,
+    opportunisticDepartureClock: () => now,
+  });
+
+  // Mid-move timing window: PLC moved away, source PDS is still active.
+  f.setPdsReply(() =>
+    Response.json({
+      did: f.did,
+      handle: "account.example.test",
+      indexedAt: at,
+    }),
+  );
+  const midMove = await f.accounts.maybeObserveDeparture(f.did);
+  assert.equal(midMove.kind, "deferred");
+  assert.equal(midMove.reason, "source-pds-not-deactivated");
+  assert.deepEqual(await f.db.read("account_departure_holds"), []);
+  assert.equal((await f.db.read("accounts"))[0].status, "active");
+
+  // Once the source PDS finishes deactivating, settlement succeeds cleanly.
+  now += 61_000;
+  f.setPdsReply(() =>
+    Response.json({
+      did: f.did,
+      handle: "account.example.test",
+      indexedAt: at,
+      deactivatedAt,
+    }),
+  );
+  const settled = await f.accounts.maybeObserveDeparture(f.did);
+  assert.equal(settled.kind, "applied");
+  assert.equal((await f.db.read("accounts"))[0].status, "departed");
+  assert.deepEqual(await f.db.read("account_departure_holds"), []);
+});
+
+test("move signed by a pre-move verification key listed in rotationKeys is excluded as a user signer and held", async (t) => {
+  const f = await fixture(t, {
+    includePlcSign: false,
+    includePreMoveVerificationKeyInRotation: true,
+    moveSigner: "oldRepo",
+  });
+  const before = await f.snapshot();
+  const result = await f.accounts.observeDeparture(f.did);
+  assert.equal(result.kind, "held");
+  assert.equal(result.hold.reason, "unqualified-departure-signer");
+  assert.equal(f.pdsCalls.length, 0);
+  assert.deepEqual(
+    { ...(await f.snapshot()), account_departure_holds: [] },
+    before,
   );
 });

@@ -17,6 +17,7 @@ import { readDepartureSourceAccountInfo } from "../pds/departure-account-info.js
 import type { snapshotPdsRegistryVerifier } from "../pds/registry-targets.mjs";
 import type { registryPdsFetch } from "../pds/registry-transport.mjs";
 import { validateCustodyObservation } from "./custody-observation.js";
+import { matchesManagedPlcEndpoint } from "./departure-key-policy.js";
 import {
   readAuditedCustodyObservation,
   readCustodyObservation,
@@ -152,7 +153,10 @@ function findMoveTransition(
   const moveIndex = surviving.findIndex(
     ({ operation }) =>
       operation.type !== "plc_operation" ||
-      operation.services.atproto_pds?.endpoint !== sourcePlcEndpoint,
+      !matchesManagedPlcEndpoint(
+        operation.services.atproto_pds?.endpoint,
+        sourcePlcEndpoint,
+      ),
   );
   if (moveIndex <= 0) return null;
   const moveEntry = surviving[moveIndex];
@@ -208,7 +212,10 @@ export function plcPointsToManagedHost(
   const head = surviving.at(-1);
   return (
     head?.operation.type === "plc_operation" &&
-    head.operation.services.atproto_pds?.endpoint === sourcePlcEndpoint
+    matchesManagedPlcEndpoint(
+      head.operation.services.atproto_pds?.endpoint,
+      sourcePlcEndpoint,
+    )
   );
 }
 

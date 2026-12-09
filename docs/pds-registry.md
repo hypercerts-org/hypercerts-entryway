@@ -488,7 +488,7 @@ After `drain-start`, Entryway moves active accounts one at a time without user a
 
 - Inactive accounts (such as deactivated accounts) are not moved and report `DrainAccountIneligible`.
 - Host drains exclude accounts carrying a persisted departure hold (`account_departure_holds`) on their current hosting generation and refuse drain admission. Entryway cancels any pre-existing unstarted drain item without modifying the account row or revoking credentials.
-- A move starts only while the source host is healthy (`sourceReadable`) and the destination can accept accounts (`destinationEligible`). Until both hold, remaining accounts wait without contacting either PDS.
+- A move starts only while the source host is healthy (`sourceReadable`) and the destination can accept accounts (`destinationEligible`). Until both hold, remaining accounts wait without contacting either PDS. When both hold, each unstarted item first runs a bounded departure pre-check (deferring transient in-flight partial-move states without persisting a terminal hold) so silently departed or held accounts cancel before a move starts.
 
 ### Monitor or cancel a drain run
 

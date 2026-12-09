@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { isValidDid } from "@atproto/syntax";
 import { publicRotationKey } from "./plc/policy.js";
+import { parseConfiguredHistoricalPlcKeys } from "./plc/departure-key-policy.js";
 import { loadLifecycleConfiguration } from "./http/lifecycle.js";
 
 export async function loadConfig() {
@@ -22,13 +23,15 @@ export async function loadConfig() {
   // Only a public reference enters runtime configuration. This says nothing
   // about independent private custody, backup or operational recoverability.
   publicRotationKey(config.plcRecoveryKeyDid);
-  validateHistoricalPlcKeyList(
+  parseConfiguredHistoricalPlcKeys(
     config.historicalPlcRotationKeyDids,
     "HISTORICAL_PLC_ROTATION_KEY_DIDS",
+    invalidServiceConfiguration,
   );
-  validateHistoricalPlcKeyList(
+  parseConfiguredHistoricalPlcKeys(
     config.historicalPlcRecoveryKeyDids,
     "HISTORICAL_PLC_RECOVERY_KEY_DIDS",
+    invalidServiceConfiguration,
   );
   Object.assign(config, loadOAuthClientPolicy(process.env));
   config.mail = loadSmtpConfiguration(process.env);
@@ -100,23 +103,6 @@ function parseCommaSeparated(value) {
     .split(",")
     .map((entry) => entry.trim())
     .filter(Boolean);
-}
-
-function validateHistoricalPlcKeyList(value, label) {
-  if (value === undefined) return;
-  if (!Array.isArray(value))
-    throw invalidServiceConfiguration(
-      `${label} must be an array of did:key strings`,
-    );
-  for (const entry of value) {
-    try {
-      publicRotationKey(entry);
-    } catch {
-      throw invalidServiceConfiguration(
-        `${label} must contain valid did:key public rotation keys`,
-      );
-    }
-  }
 }
 
 function parseJwtSigningKeyJwk(raw) {

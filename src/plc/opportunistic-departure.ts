@@ -16,6 +16,7 @@ export type OpportunisticDepartureOptions<TResult = unknown> = {
   maxTrackedDids?: number | undefined;
   maxInFlight?: number | undefined;
   now?: (() => number) | undefined;
+  onError?: ((did: string, errorCode: string) => void) | undefined;
 };
 
 export type OpportunisticDepartureResult<TResult = unknown> =
@@ -52,11 +53,24 @@ function recordCheckedDid(
   lastCheckedAt.set(did, timestamp);
 }
 
+function safeErrorCode(error: unknown): string {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof (error as { code: unknown }).code === "string"
+  )
+    return (error as { code: string }).code;
+  if (error instanceof Error && error.name) return error.name;
+  return "UnknownError";
+}
+
 async function probeDidDeparture<TResult>(
   queries: OpportunisticDepartureQueries,
   plcClient: plc.Client,
   observeDeparture: (did: string) => Promise<TResult>,
   did: string,
+  onError?: (did: string, errorCode: string) => void,
 ): Promise<OpportunisticDepartureResult<TResult>> {
   try {
     const expectedEndpoint = await queries.readActiveManagedPlcEndpoint(did);
@@ -65,9 +79,10 @@ async function probeDidDeparture<TResult>(
     if (plcPointsToManagedHost(observation, expectedEndpoint))
       return { kind: "unchanged" };
     return await observeDeparture(did);
-  } catch {
+  } catch (error) {
     // Transient PLC/PDS outages during an opportunistic auth-path check
     // must never disrupt ordinary authentication or surface unhandled errors.
+    onError?.(did, safeErrorCode(error));
     return { kind: "error-contained" };
   }
 }
@@ -80,6 +95,7 @@ export function createOpportunisticDepartureObserver<TResult = unknown>({
   maxTrackedDids = 10_000,
   maxInFlight = 32,
   now = Date.now,
+  onError,
 }: OpportunisticDepartureOptions<TResult>): (
   did: unknown,
 ) => Promise<OpportunisticDepartureResult<TResult>> {
@@ -101,7 +117,9 @@ export function createOpportunisticDepartureObserver<TResult = unknown>({
       return Promise.resolve({ kind: "cooldown" });
     recordCheckedDid(lastCheckedAt, did, timestamp, maxTrackedDids);
     const tracked = Promise.resolve()
-      .then(() => probeDidDeparture(queries, plcClient, observeDeparture, did))
+      .then(() =>
+        probeDidDeparture(queries, plcClient, observeDeparture, did, onError),
+      )
       .finally(() => {
         inFlight.delete(did);
       });
