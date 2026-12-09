@@ -381,6 +381,24 @@ async function assertNoUndecodedProductRows(db: DatabaseExecutor) {
   }
 }
 
+function departureHostReference(departure: StoredRow<"account_departures">): {
+  sourceHostId: string;
+  serviceDid: string;
+  plcEndpoint: string;
+  inactiveOrigin: string;
+} {
+  try {
+    return {
+      sourceHostId: departure.source_host_id,
+      serviceDid: canonicalDid(departure.source_service_did),
+      plcEndpoint: canonicalEndpoint(departure.source_plc_endpoint),
+      inactiveOrigin: canonicalEndpoint(departure.inactive_request_origin),
+    };
+  } catch {
+    throw new Error("PdsEnrollmentReferencesUnmapped");
+  }
+}
+
 /**
  * Conservative host proof. A record whose host authority is not yet decoded
  * blocks the operation; callers must hold the physical authority transaction.
@@ -414,15 +432,17 @@ export async function assertNoPdsHostReferences(
       endpoints,
       refusing,
     );
-  if (
-    (
-      await db.read("account_departures", {
-        where: eq(db.tables.account_departures.source_host_id, hostId),
-        limit: 1,
-      })
-    ).length
-  )
-    throw new Error("PdsEnrollmentReferencesExist");
+  for (const departure of await db.read("account_departures")) {
+    const reference = departureHostReference(departure);
+    if (
+      (reference.sourceHostId === hostId ||
+        identities.has(reference.serviceDid) ||
+        endpoints.has(reference.plcEndpoint) ||
+        endpoints.has(reference.inactiveOrigin)) &&
+      (refusing ?? allReferenceKinds).has("retention")
+    )
+      throw new Error("PdsEnrollmentReferencesExist");
+  }
   await assertCompletedSignupReferences(
     db,
     hostId,

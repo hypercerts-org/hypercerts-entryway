@@ -57,16 +57,19 @@ CREATE TABLE `account_departures` (
 	CONSTRAINT `fk_account_departures_registration_operation_id_authority_operations_id_fk` FOREIGN KEY (`registration_operation_id`) REFERENCES `authority_operations`(`id`),
 	CONSTRAINT `fk_account_departures_signing_operation_id_authority_operations_id_fk` FOREIGN KEY (`signing_operation_id`) REFERENCES `authority_operations`(`id`),
 	CONSTRAINT `fk_account_departures_settlement_operation_id_authority_operations_id_fk` FOREIGN KEY (`settlement_operation_id`) REFERENCES `authority_operations`(`id`),
-	CONSTRAINT `fk_account_departures_signing_event_id_custody_history_id_fk` FOREIGN KEY (`signing_event_id`) REFERENCES `custody_history`(`id`),
-	CONSTRAINT `fk_account_departures_pre_sign_observation_id_custody_observations_id_fk` FOREIGN KEY (`pre_sign_observation_id`) REFERENCES `custody_observations`(`id`),
-	CONSTRAINT `fk_account_departures_observation_id_custody_observations_id_fk` FOREIGN KEY (`observation_id`) REFERENCES `custody_observations`(`id`),
 	CONSTRAINT `departure_source_saved_revision_fk` FOREIGN KEY (`source_host_id`,`source_saved_revision`) REFERENCES `pds_host_revisions`(`host_id`,`revision`),
 	CONSTRAINT `departure_source_effective_revision_fk` FOREIGN KEY (`source_host_id`,`source_effective_revision`) REFERENCES `pds_host_revisions`(`host_id`,`revision`),
 	CONSTRAINT `departure_placement_anchor_cid_fk` FOREIGN KEY (`did`,`placement_anchor_cid`) REFERENCES `custody_operations`(`did`,`cid`),
 	CONSTRAINT `departure_predecessor_cid_fk` FOREIGN KEY (`did`,`predecessor_cid`) REFERENCES `custody_operations`(`did`,`cid`),
 	CONSTRAINT `departure_move_cid_fk` FOREIGN KEY (`did`,`move_cid`) REFERENCES `custody_operations`(`did`,`cid`),
+	CONSTRAINT `departure_signing_event_id_fk` FOREIGN KEY (`did`,`signing_event_id`) REFERENCES `custody_history`(`did`,`id`),
+	CONSTRAINT `departure_pre_sign_observation_id_fk` FOREIGN KEY (`did`,`pre_sign_observation_id`) REFERENCES `custody_observations`(`did`,`id`),
+	CONSTRAINT `departure_observation_id_fk` FOREIGN KEY (`did`,`observation_id`) REFERENCES `custody_observations`(`did`,`id`),
 	CONSTRAINT "departure_hosting_generation" CHECK(typeof("hosting_generation") = 'integer' and "hosting_generation" between 1 and 9007199254740991),
-	CONSTRAINT "departure_sample_order" CHECK(typeof("before_read_at_ms") = 'integer' and typeof("inactive_read_at_ms") = 'integer' and typeof("after_read_at_ms") = 'integer' and typeof("cutoff_at_ms") = 'integer' and 0 <= "before_read_at_ms" and "before_read_at_ms" <= "inactive_read_at_ms" and "inactive_read_at_ms" <= "after_read_at_ms" and "after_read_at_ms" <= "cutoff_at_ms")
+	CONSTRAINT "departure_verifier_policy_generation" CHECK(typeof("verifier_policy_generation") = 'integer' and "verifier_policy_generation" between 1 and 9007199254740991),
+	CONSTRAINT "departure_settlement_fence" CHECK(typeof("settlement_fence") = 'integer' and "settlement_fence" between 1 and 9007199254740991),
+	CONSTRAINT "departure_proof_version" CHECK(typeof("proof_version") = 'integer' and "proof_version" between 1 and 9007199254740991),
+	CONSTRAINT "departure_sample_order" CHECK(typeof("before_read_at_ms") = 'integer' and typeof("inactive_read_at_ms") = 'integer' and typeof("after_read_at_ms") = 'integer' and typeof("cutoff_at_ms") = 'integer' and 0 <= "before_read_at_ms" and "before_read_at_ms" <= "inactive_read_at_ms" and "inactive_read_at_ms" <= "after_read_at_ms" and "after_read_at_ms" <= "cutoff_at_ms" and "cutoff_at_ms" <= 9007199254740991)
 );
 --> statement-breakpoint
 CREATE TABLE `accounts` (
@@ -249,14 +252,16 @@ CREATE TABLE `custody_history` (
 	`operation_id` text,
 	`provenance` text NOT NULL,
 	`at` text NOT NULL,
-	CONSTRAINT `fk_custody_history_supporting_observation_id_custody_observations_id_fk` FOREIGN KEY (`supporting_observation_id`) REFERENCES `custody_observations`(`id`)
+	CONSTRAINT `fk_custody_history_supporting_observation_id_custody_observations_id_fk` FOREIGN KEY (`supporting_observation_id`) REFERENCES `custody_observations`(`id`),
+	CONSTRAINT `custody_history_did_id` UNIQUE(`did`,`id`)
 );
 --> statement-breakpoint
 CREATE TABLE `custody_observations` (
 	`id` text PRIMARY KEY,
 	`did` text NOT NULL,
 	`directory` text NOT NULL,
-	`value` text NOT NULL
+	`value` text NOT NULL,
+	CONSTRAINT `custody_observations_did_id` UNIQUE(`did`,`id`)
 );
 --> statement-breakpoint
 CREATE TABLE `custody_operations` (

@@ -51,7 +51,10 @@ CREATE TABLE "account_departures" (
 	"proof_version" bigint NOT NULL,
 	CONSTRAINT "account_departures_pkey" PRIMARY KEY("did","hosting_generation"),
 	CONSTRAINT "departure_hosting_generation" CHECK ("hosting_generation" between 1 and 9007199254740991),
-	CONSTRAINT "departure_sample_order" CHECK (0 <= "before_read_at_ms" and "before_read_at_ms" <= "inactive_read_at_ms" and "inactive_read_at_ms" <= "after_read_at_ms" and "after_read_at_ms" <= "cutoff_at_ms")
+	CONSTRAINT "departure_verifier_policy_generation" CHECK ("verifier_policy_generation" between 1 and 9007199254740991),
+	CONSTRAINT "departure_settlement_fence" CHECK ("settlement_fence" between 1 and 9007199254740991),
+	CONSTRAINT "departure_proof_version" CHECK ("proof_version" between 1 and 9007199254740991),
+	CONSTRAINT "departure_sample_order" CHECK (0 <= "before_read_at_ms" and "before_read_at_ms" <= "inactive_read_at_ms" and "inactive_read_at_ms" <= "after_read_at_ms" and "after_read_at_ms" <= "cutoff_at_ms" and "cutoff_at_ms" <= 9007199254740991)
 );
 --> statement-breakpoint
 CREATE TABLE "accounts" (
@@ -227,14 +230,16 @@ CREATE TABLE "custody_history" (
 	"supporting_observation_id" text,
 	"operation_id" text,
 	"provenance" text NOT NULL,
-	"at" text NOT NULL
+	"at" text NOT NULL,
+	CONSTRAINT "custody_history_did_id" UNIQUE("did","id")
 );
 --> statement-breakpoint
 CREATE TABLE "custody_observations" (
 	"id" text PRIMARY KEY,
 	"did" text NOT NULL,
 	"directory" text NOT NULL,
-	"value" text NOT NULL
+	"value" text NOT NULL,
+	CONSTRAINT "custody_observations_did_id" UNIQUE("did","id")
 );
 --> statement-breakpoint
 CREATE TABLE "custody_operations" (
@@ -664,14 +669,14 @@ ALTER TABLE "account_departures" ADD CONSTRAINT "account_departures_did_accounts
 ALTER TABLE "account_departures" ADD CONSTRAINT "account_departures_dym56cn8hi06_fkey" FOREIGN KEY ("registration_operation_id") REFERENCES "authority_operations"("id");--> statement-breakpoint
 ALTER TABLE "account_departures" ADD CONSTRAINT "account_departures_tUT1l6CuXaDM_fkey" FOREIGN KEY ("signing_operation_id") REFERENCES "authority_operations"("id");--> statement-breakpoint
 ALTER TABLE "account_departures" ADD CONSTRAINT "account_departures_jctE6r8MqWCU_fkey" FOREIGN KEY ("settlement_operation_id") REFERENCES "authority_operations"("id");--> statement-breakpoint
-ALTER TABLE "account_departures" ADD CONSTRAINT "account_departures_signing_event_id_custody_history_id_fkey" FOREIGN KEY ("signing_event_id") REFERENCES "custody_history"("id");--> statement-breakpoint
-ALTER TABLE "account_departures" ADD CONSTRAINT "account_departures_g1lqRmwNDyF8_fkey" FOREIGN KEY ("pre_sign_observation_id") REFERENCES "custody_observations"("id");--> statement-breakpoint
-ALTER TABLE "account_departures" ADD CONSTRAINT "account_departures_observation_id_custody_observations_id_fkey" FOREIGN KEY ("observation_id") REFERENCES "custody_observations"("id");--> statement-breakpoint
 ALTER TABLE "account_departures" ADD CONSTRAINT "departure_source_saved_revision_fk" FOREIGN KEY ("source_host_id","source_saved_revision") REFERENCES "pds_host_revisions"("host_id","revision");--> statement-breakpoint
 ALTER TABLE "account_departures" ADD CONSTRAINT "departure_source_effective_revision_fk" FOREIGN KEY ("source_host_id","source_effective_revision") REFERENCES "pds_host_revisions"("host_id","revision");--> statement-breakpoint
 ALTER TABLE "account_departures" ADD CONSTRAINT "departure_placement_anchor_cid_fk" FOREIGN KEY ("did","placement_anchor_cid") REFERENCES "custody_operations"("did","cid");--> statement-breakpoint
 ALTER TABLE "account_departures" ADD CONSTRAINT "departure_predecessor_cid_fk" FOREIGN KEY ("did","predecessor_cid") REFERENCES "custody_operations"("did","cid");--> statement-breakpoint
 ALTER TABLE "account_departures" ADD CONSTRAINT "departure_move_cid_fk" FOREIGN KEY ("did","move_cid") REFERENCES "custody_operations"("did","cid");--> statement-breakpoint
+ALTER TABLE "account_departures" ADD CONSTRAINT "departure_signing_event_id_fk" FOREIGN KEY ("did","signing_event_id") REFERENCES "custody_history"("did","id");--> statement-breakpoint
+ALTER TABLE "account_departures" ADD CONSTRAINT "departure_pre_sign_observation_id_fk" FOREIGN KEY ("did","pre_sign_observation_id") REFERENCES "custody_observations"("did","id");--> statement-breakpoint
+ALTER TABLE "account_departures" ADD CONSTRAINT "departure_observation_id_fk" FOREIGN KEY ("did","observation_id") REFERENCES "custody_observations"("did","id");--> statement-breakpoint
 ALTER TABLE "arrival_attempts" ADD CONSTRAINT "arrival_attempts_operation_id_arrivals_operation_id_fkey" FOREIGN KEY ("operation_id") REFERENCES "arrivals"("operation_id");--> statement-breakpoint
 ALTER TABLE "arrival_code" ADD CONSTRAINT "arrival_code_operation_id_arrivals_operation_id_fkey" FOREIGN KEY ("operation_id") REFERENCES "arrivals"("operation_id");--> statement-breakpoint
 ALTER TABLE "arrival_families" ADD CONSTRAINT "arrival_families_operation_id_arrivals_operation_id_fkey" FOREIGN KEY ("operation_id") REFERENCES "arrivals"("operation_id");--> statement-breakpoint

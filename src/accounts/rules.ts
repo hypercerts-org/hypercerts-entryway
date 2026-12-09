@@ -44,7 +44,7 @@ export function assertBindingMatchesAccount(
   row: AccountRow | null,
   input: Pick<BindVerifiedIdentity, "did" | "email">,
 ): AccountRow {
-  if (!row || ["deleted", "provisioning"].includes(row.status)) {
+  if (!row || !["active", "deactivated"].includes(row.status)) {
     throw new DomainError("AccountNotFound", 404, "Account not found");
   }
   if (row.did !== input.did || row.email !== normalizeEmail(input.email)) {

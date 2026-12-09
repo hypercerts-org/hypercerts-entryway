@@ -92,6 +92,67 @@ test("generic account writes cannot create or change an indexed departed row", a
     "departed",
   ])
     await assert.rejects(storage.saveAccount({ ...live, status }), conflict);
+  // Changing placement on a departed row must still fail with IdentityConflict,
+  // before placement or arrival validation runs.
+  await assert.rejects(
+    storage.saveAccount({
+      ...live,
+      pdsId: destination.id,
+      pdsUrl: destination.url,
+    }),
+    conflict,
+  );
+  // Departed rows refuse identity bindings without creating users, bindings, or claims.
+  const claimsBefore = await db.read("email_claims");
+  const handlesBefore = await db.read("handle_claims");
+  await assert.rejects(
+    storage.bindAccountToVerifiedEmailUser({
+      did: account.did,
+      email: account.email,
+    }),
+    { code: "AccountNotFound" },
+  );
+  assert.deepEqual(await db.read("user"), []);
+  assert.deepEqual(await db.read("account_bindings"), []);
+  assert.deepEqual(await db.read("email_claims"), claimsBefore);
+  const userId = await storage.ensureVerifiedEmailUser(account.email);
+  for (const bind of [
+    () =>
+      storage.bindVerifiedIdentity({
+        did: account.did,
+        email: account.email,
+        userId,
+      }),
+    () =>
+      storage.rebindVerifiedIdentity({
+        did: account.did,
+        email: account.email,
+        userId,
+      }),
+    () =>
+      storage.bindAccountToVerifiedEmailUser({
+        did: account.did,
+        email: account.email,
+      }),
+  ])
+    await assert.rejects(bind, { code: "AccountNotFound" });
+  assert.deepEqual(await db.read("account_bindings"), []);
+  assert.deepEqual(await db.read("email_claims"), claimsBefore);
+  // Departed rows also refuse direct handle/email claim mutations.
+  await assert.rejects(
+    storage.reserveHandle("replacement.example.test", account.did),
+    conflict,
+  );
+  await assert.rejects(
+    storage.releaseEmail(account.email, account.did, "primary"),
+    conflict,
+  );
+  await assert.rejects(
+    storage.releaseHandle(account.handle, account.did),
+    conflict,
+  );
+  assert.deepEqual(await db.read("email_claims"), claimsBefore);
+  assert.deepEqual(await db.read("handle_claims"), handlesBefore);
   assert.deepEqual(await read(), departed);
   assert.deepEqual(await db.read("account_departures"), []);
 });
@@ -119,12 +180,17 @@ for (const method of ["insertAccount", "saveAccount"]) {
     const otherBefore = await readDid(other.did);
     const intended = { ...account, pdsId: saving ? destination.id : source.id };
     await withPlacement(intended, async (placed) => {
-      const expected = { ...intended, ...placed };
-      const input = { ...expected };
+      const expected = {
+        ...intended,
+        ...placed,
+        metadata: { tag: "initial" },
+      };
+      const input = { ...expected, metadata: { ...expected.metadata } };
       const pending = storage[method](input);
       // There is no scheduling race: this runs before the write can resume
       // from its first await, on either database backend.
       Object.assign(input, other, { status: "departed", pdsRevision: 99 });
+      input.metadata.tag = "mutated";
       await pending;
 
       const stored = await readDid(expected.did);
@@ -291,16 +357,33 @@ async function historicalReceipt(db) {
       directory: "https://plc.example/",
       value: "{}",
     });
+  const foreignDid = `did:plc:${"b".repeat(24)}`;
   for (const cid of ["genesis", "predecessor", "move"])
     await db.insert("custody_operations", { did, cid, operation: "{}" });
-  await db.insert("custody_operations", {
-    did: `did:plc:${"b".repeat(24)}`,
-    cid: "foreign",
-    operation: "{}",
-  });
+  for (const cid of ["genesis", "predecessor", "move", "foreign"])
+    await db.insert("custody_operations", {
+      did: foreignDid,
+      cid,
+      operation: "{}",
+    });
+  for (const id of ["foreign-pre-sign", "foreign-departure"])
+    await db.insert("custody_observations", {
+      id,
+      did: foreignDid,
+      directory: "https://plc.example/",
+      value: "{}",
+    });
   await db.insert("custody_history", {
     id: "signed",
     did,
+    cid: "move",
+    kind: "signed",
+    provenance: "fixture",
+    at: new Date(now).toISOString(),
+  });
+  await db.insert("custody_history", {
+    id: "foreign-signed",
+    did: foreignDid,
     cid: "move",
     kind: "signed",
     provenance: "fixture",
@@ -339,9 +422,7 @@ async function historicalReceipt(db) {
   };
 }
 
-test("departure schema retains historical placement and the receipt lookup is scoped to the source host", async (t) => {
-  const { db } = await fixture(t);
-  // Isolate the historical reference from any retained placement reservation.
+async function insertDestinationAccount(db) {
   const current = {
     ...account,
     pdsId: destination.id,
@@ -358,6 +439,12 @@ test("departure schema retains historical placement and the receipt lookup is sc
     hosting_generation: 2,
     data: JSON.stringify(current),
   });
+}
+
+test("departure schema retains historical placement and the receipt lookup is scoped to the source host", async (t) => {
+  const { db } = await fixture(t);
+  // Isolate the historical reference from any retained placement reservation.
+  await insertDestinationAccount(db);
   const assertHostClear = (host) =>
     db.transact(() => assertNoPdsHostReferences(db, host.id));
   await assertHostClear(source);
@@ -384,26 +471,75 @@ test("departure schema retains historical placement and the receipt lookup is sc
       hasFailure("foreign key"),
       column,
     );
-  for (const hosting_generation of [0, -1, Number.MAX_SAFE_INTEGER + 1])
+  // Cross-DID custody history/observations and non-account DIDs are rejected.
+  for (const [label, overrides] of [
+    ["cross-did signing_event_id", { signing_event_id: "foreign-signed" }],
+    [
+      "cross-did pre_sign_observation_id",
+      { pre_sign_observation_id: "foreign-pre-sign" },
+    ],
+    ["cross-did observation_id", { observation_id: "foreign-departure" }],
+    [
+      "missing account did",
+      {
+        did: `did:plc:${"b".repeat(24)}`,
+        signing_event_id: "foreign-signed",
+        pre_sign_observation_id: "foreign-pre-sign",
+        observation_id: "foreign-departure",
+      },
+    ],
+  ])
     await assert.rejects(
-      insertReceipt({ hosting_generation }),
-      hasFailure("departure_hosting_generation"),
+      insertReceipt(overrides),
+      hasFailure("foreign key"),
+      label,
     );
-  if (db.backend === "sqlite")
-    await assert.rejects(
-      insertReceipt({ hosting_generation: 1.5 }),
-      hasFailure("departure_hosting_generation"),
-    );
+  for (const [column, constraint] of [
+    ["hosting_generation", "departure_hosting_generation"],
+    ["verifier_policy_generation", "departure_verifier_policy_generation"],
+    ["settlement_fence", "departure_settlement_fence"],
+    ["proof_version", "departure_proof_version"],
+  ]) {
+    for (const invalid of [0, -1, Number.MAX_SAFE_INTEGER + 1])
+      await assert.rejects(
+        insertReceipt({ [column]: invalid }),
+        hasFailure(constraint),
+        `${column}=${invalid}`,
+      );
+    if (db.backend === "sqlite")
+      for (const nonInteger of [1.5, "1.5", "not-an-int"])
+        await assert.rejects(
+          insertReceipt({ [column]: nonInteger }),
+          hasFailure(constraint),
+          `${column}=${JSON.stringify(nonInteger)}`,
+        );
+  }
   for (const invalid of [
     { before_read_at_ms: -1 },
     { before_read_at_ms: receipt.inactive_read_at_ms + 1 },
     { inactive_read_at_ms: receipt.after_read_at_ms + 1 },
     { after_read_at_ms: receipt.cutoff_at_ms + 1 },
+    { cutoff_at_ms: Number.MAX_SAFE_INTEGER + 1 },
   ])
     await assert.rejects(
       insertReceipt(invalid),
       hasFailure("departure_sample_order"),
     );
+  if (db.backend === "sqlite") {
+    const ordered = {
+      before_read_at_ms: 10,
+      inactive_read_at_ms: 20,
+      after_read_at_ms: 30,
+      cutoff_at_ms: 40,
+    };
+    for (const column of Object.keys(ordered))
+      for (const nonInteger of [ordered[column] + 0.5, "1.5", "not-an-int"])
+        await assert.rejects(
+          insertReceipt({ ...ordered, [column]: nonInteger }),
+          hasFailure("departure_sample_order"),
+          `${column}=${JSON.stringify(nonInteger)}`,
+        );
+  }
   for (const column of Object.keys(receipt))
     await assert.rejects(
       insertReceipt({ [column]: null }),
@@ -413,6 +549,10 @@ test("departure schema retains historical placement and the receipt lookup is sc
   await insertReceipt();
   assert.deepEqual(await db.read("account_departures"), [receipt]);
   await assert.rejects(insertReceipt(), hasFailure("unique"));
+  await assert.rejects(
+    db.remove("accounts", eq(db.tables.accounts.did, receipt.did)),
+    hasFailure("foreign key"),
+  );
   // The key is the pair: neither column is unique on its own.
   const second = {
     did: `did:plc:${"c".repeat(24)}`,
@@ -439,12 +579,39 @@ test("departure schema retains historical placement and the receipt lookup is sc
       cid,
       operation: "{}",
     });
+  for (const id of ["second-pre-sign", "second-departure"])
+    await db.insert("custody_observations", {
+      id,
+      did: second.did,
+      directory: "https://plc.example/",
+      value: "{}",
+    });
+  await db.insert("custody_history", {
+    id: "second-signed",
+    did: second.did,
+    cid: "move",
+    kind: "signed",
+    provenance: "fixture",
+    at: receipt.inactive_deactivated_at,
+  });
+  // Reusing another DID's custody history/observations is rejected.
+  await assert.rejects(
+    insertReceipt({ did: second.did }),
+    hasFailure("foreign key"),
+  );
+  const secondReceipt = {
+    ...receipt,
+    did: second.did,
+    signing_event_id: "second-signed",
+    pre_sign_observation_id: "second-pre-sign",
+    observation_id: "second-departure",
+  };
   await insertReceipt({ hosting_generation: 2 });
-  await insertReceipt({ did: second.did });
+  await insertReceipt(secondReceipt);
   const receipts = [
     receipt,
     { ...receipt, hosting_generation: 2 },
-    { ...receipt, did: second.did },
+    secondReceipt,
   ];
   const keyOf = (row) => `${row.did} ${row.hosting_generation}`;
   await assert.rejects(
@@ -454,9 +621,9 @@ test("departure schema retains historical placement and the receipt lookup is sc
     ),
     hasFailure("foreign key"),
   );
-  for (const [host, receiptCount, failure] of [
-    [source, 1, /^PdsEnrollmentReferencesExist$/],
-    [unrelated, 0, /^PdsEnrollmentReferencesUnmapped$/],
+  for (const [host, failure] of [
+    [source, /^PdsEnrollmentReferencesExist$/],
+    [unrelated, /^PdsEnrollmentReferencesUnmapped$/],
   ]) {
     const receiptReads = [];
     const observed = {
@@ -468,12 +635,12 @@ test("departure schema retains historical placement and the receipt lookup is sc
       },
     };
     // The existing enrollment proof still refuses non-registration supporting
-    // rows. Observe the actual receipt lookup without bypassing that proof.
+    // rows. Observe the actual receipt scan without bypassing that proof.
     await assert.rejects(
       db.transact(() => assertNoPdsHostReferences(observed, host.id)),
       { message: failure },
     );
-    assert.deepEqual(receiptReads, [receiptCount]);
+    assert.deepEqual(receiptReads, [receipts.length]);
   }
   const stored = new Map(
     (await db.read("account_departures")).map((row) => [keyOf(row), row]),
@@ -481,4 +648,63 @@ test("departure schema retains historical placement and the receipt lookup is sc
   assert.equal(stored.size, receipts.length);
   for (const expected of receipts)
     assert.deepEqual(stored.get(keyOf(expected)), expected);
+});
+
+test("enrollment guard checks departure aliases, malformed fields, and refusing kinds", async (t) => {
+  const { db } = await fixture(t);
+  await insertDestinationAccount(db);
+  const receipt = await historicalReceipt(db);
+  await db.insert("account_departures", receipt);
+  const whereReceipt = eq(db.tables.account_departures.did, receipt.did);
+  const checkHost = (host, refusing) =>
+    db.transact(() => assertNoPdsHostReferences(db, host.id, refusing));
+
+  // Matching source_host_id refuses only when retention refuses.
+  await assert.rejects(checkHost(source), {
+    message: /^PdsEnrollmentReferencesExist$/,
+  });
+  await assert.rejects(checkHost(source, new Set(["retention"])), {
+    message: /^PdsEnrollmentReferencesExist$/,
+  });
+  await assert.rejects(checkHost(source, new Set(["placement", "history"])), {
+    message: /^PdsEnrollmentReferencesUnmapped$/,
+  });
+  await assert.rejects(checkHost(unrelated), {
+    message: /^PdsEnrollmentReferencesUnmapped$/,
+  });
+
+  // Matching candidate identities or endpoints aliases refuses even when source_host_id differs.
+  for (const aliasOverride of [
+    { source_service_did: unrelated.did },
+    { source_plc_endpoint: unrelated.url },
+    { inactive_request_origin: new URL(unrelated.url).origin },
+  ]) {
+    await db.update("account_departures", aliasOverride, whereReceipt);
+    await assert.rejects(checkHost(unrelated), {
+      message: /^PdsEnrollmentReferencesExist$/,
+    });
+    await assert.rejects(checkHost(unrelated, new Set(["retention"])), {
+      message: /^PdsEnrollmentReferencesExist$/,
+    });
+    await assert.rejects(checkHost(unrelated, new Set(["placement"])), {
+      message: /^PdsEnrollmentReferencesUnmapped$/,
+    });
+    await db.update("account_departures", receipt, whereReceipt);
+  }
+
+  // Malformed departure identity/endpoint fields fail closed as unmapped.
+  for (const malformed of [
+    { source_service_did: "not-a-did" },
+    { source_plc_endpoint: "http://source.example/" },
+    { inactive_request_origin: "not-a-url" },
+  ]) {
+    await db.update("account_departures", malformed, whereReceipt);
+    await assert.rejects(checkHost(source), {
+      message: /^PdsEnrollmentReferencesUnmapped$/,
+    });
+    await assert.rejects(checkHost(unrelated, new Set(["placement"])), {
+      message: /^PdsEnrollmentReferencesUnmapped$/,
+    });
+    await db.update("account_departures", receipt, whereReceipt);
+  }
 });
