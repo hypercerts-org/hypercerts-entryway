@@ -513,39 +513,37 @@ for (const mode of ["observeDeparture", "reconcile"]) {
   });
 }
 
-test("partial move (PLC moved, source PDS still active or absent) is unqualified and writes nothing", async (t) => {
-  for (const [label, reply] of [
-    [
-      "source PDS still active",
-      (did) => () =>
-        Response.json({
-          did,
-          handle: "account.example.test",
-          indexedAt: at,
-        }),
-    ],
-    [
-      "source PDS returns 404",
-      () => () => Response.json({ error: "NotFound" }, { status: 404 }),
-    ],
-    [
-      "source PDS returns 400 AccountNotFound",
-      () => () => Response.json({ error: "AccountNotFound" }, { status: 400 }),
-    ],
-  ]) {
-    await t.test(label, async (st) => {
-      const f = await fixture(st);
-      f.setPdsReply(reply(f.did));
-      const before = await f.snapshot();
-      const result = await f.accounts.observeDeparture(f.did);
-      assert.deepEqual(result, { kind: "unqualified" });
-      assert.equal(f.plcCalls.length, 1);
-      assert.equal(f.pdsCalls.length, 1);
-      assert.deepEqual(await f.snapshot(), before);
-      assert.equal(await f.accounts.readDeparture(f.did, 1), null);
-    });
-  }
-});
+for (const [label, reply] of [
+  [
+    "source PDS still active",
+    (did) => () =>
+      Response.json({
+        did,
+        handle: "account.example.test",
+        indexedAt: at,
+      }),
+  ],
+  [
+    "source PDS returns 404",
+    () => () => Response.json({ error: "NotFound" }, { status: 404 }),
+  ],
+  [
+    "source PDS returns 400 AccountNotFound",
+    () => () => Response.json({ error: "AccountNotFound" }, { status: 400 }),
+  ],
+]) {
+  test(`partial move (${label}) is unqualified and writes nothing`, async (t) => {
+    const f = await fixture(t);
+    f.setPdsReply(reply(f.did));
+    const before = await f.snapshot();
+    const result = await f.accounts.observeDeparture(f.did);
+    assert.deepEqual(result, { kind: "unqualified" });
+    assert.equal(f.plcCalls.length, 1);
+    assert.equal(f.pdsCalls.length, 1);
+    assert.deepEqual(await f.snapshot(), before);
+    assert.equal(await f.accounts.readDeparture(f.did, 1), null);
+  });
+}
 
 test("bracket mismatch (PLC head moved between before and after reads) is unqualified and writes nothing", async (t) => {
   const f = await fixture(t);
@@ -563,23 +561,21 @@ test("bracket mismatch (PLC head moved between before and after reads) is unqual
   assert.deepEqual(await f.snapshot(), before);
 });
 
-test("non-qualifying move retaining former KEM or rotation key is unqualified and writes nothing", async (t) => {
-  for (const [label, options] of [
-    ["retains former KEM key", { retainKemAtMove: true }],
-    ["retains former rotation key", { retainRotationAtMove: true }],
-  ]) {
-    await t.test(label, async (st) => {
-      const f = await fixture(st, options);
-      const before = await f.snapshot();
-      const result = await f.accounts.observeDeparture(f.did);
-      assert.deepEqual(result, { kind: "unqualified" });
-      assert.equal(f.plcCalls.length, 2);
-      assert.equal(f.pdsCalls.length, 1);
-      assert.deepEqual(await f.snapshot(), before);
-      assert.equal(await f.accounts.readDeparture(f.did, 1), null);
-    });
-  }
-});
+for (const [label, options] of [
+  ["retains former KEM key", { retainKemAtMove: true }],
+  ["retains former rotation key", { retainRotationAtMove: true }],
+]) {
+  test(`non-qualifying move (${label}) is unqualified and writes nothing`, async (t) => {
+    const f = await fixture(t, options);
+    const before = await f.snapshot();
+    const result = await f.accounts.observeDeparture(f.did);
+    assert.deepEqual(result, { kind: "unqualified" });
+    assert.equal(f.plcCalls.length, 2);
+    assert.equal(f.pdsCalls.length, 1);
+    assert.deepEqual(await f.snapshot(), before);
+    assert.equal(await f.accounts.readDeparture(f.did, 1), null);
+  });
+}
 
 test("transient PLC and PDS outages surface as pending in reconcile without mutating authority or leaving stuck claims", async (t) => {
   await t.test("PLC 503 CustodyEvidenceUnavailable", async (st) => {
@@ -633,41 +629,39 @@ test("transient PLC and PDS outages surface as pending in reconcile without muta
   });
 });
 
-test("credential-bearing source PDS getAccountInfo response is rejected fail-closed", async (t) => {
-  for (const [label, extra] of [
-    ["top-level password", { password: "leaked-password" }],
-    ["top-level accessJwt", { accessJwt: "eyJ.leaked.jwt" }],
-    [
-      "nested privateKey in relatedRecords",
-      { relatedRecords: [{ privateKey: "leaked-key" }] },
-    ],
-  ]) {
-    await t.test(label, async (st) => {
-      const f = await fixture(st);
-      f.setPdsReply(() =>
-        Response.json({
-          did: f.did,
-          handle: "account.example.test",
-          indexedAt: at,
-          deactivatedAt,
-          ...extra,
-        }),
-      );
-      const before = await f.snapshot();
+for (const [label, extra] of [
+  ["top-level password", { password: "leaked-password" }],
+  ["top-level accessJwt", { accessJwt: "eyJ.leaked.jwt" }],
+  [
+    "nested privateKey in relatedRecords",
+    { relatedRecords: [{ privateKey: "leaked-key" }] },
+  ],
+]) {
+  test(`credential-bearing source PDS getAccountInfo response (${label}) is rejected fail-closed`, async (t) => {
+    const f = await fixture(t);
+    f.setPdsReply(() =>
+      Response.json({
+        did: f.did,
+        handle: "account.example.test",
+        indexedAt: at,
+        deactivatedAt,
+        ...extra,
+      }),
+    );
+    const before = await f.snapshot();
 
-      await assert.rejects(f.accounts.observeDeparture(f.did), (error) => {
-        assert.equal(error.code, "AccountUnavailable");
-        assert.ok(
-          !error.message.includes(source.adminPassword),
-          "error must not leak admin password",
-        );
-        return true;
-      });
-      assert.deepEqual(await f.snapshot(), before);
-      assert.deepEqual(await f.db.read("operation_admissions"), []);
+    await assert.rejects(f.accounts.observeDeparture(f.did), (error) => {
+      assert.equal(error.code, "AccountUnavailable");
+      assert.ok(
+        !error.message.includes(source.adminPassword),
+        "error must not leak admin password",
+      );
+      return true;
     });
-  }
-});
+    assert.deepEqual(await f.snapshot(), before);
+    assert.deepEqual(await f.db.read("operation_admissions"), []);
+  });
+}
 
 test("account without a plc-sign operation is not nominated by listCooperativeDepartureCandidates", async (t) => {
   const f = await fixture(t, { includePlcSign: false });

@@ -131,6 +131,21 @@ export function createAccountReconciler({
       };
     }
   }
+  async function reconcileDeparture(did) {
+    try {
+      const outcome = await observeDeparture(did);
+      return {
+        id: `departure:${did}`,
+        status: outcome.kind === "unqualified" ? "unqualified" : "complete",
+      };
+    } catch (error) {
+      return {
+        id: `departure:${did}`,
+        status: "pending",
+        error: error?.code ?? error?.error ?? error?.name ?? "UnknownError",
+      };
+    }
+  }
   return async () => {
     const results = await reconcileRegistrations();
     for (const row of await list()) {
@@ -156,21 +171,10 @@ export function createAccountReconciler({
       }
     }
     if (observeDeparture && listCooperativeDepartureCandidates) {
-      for (const did of await listCooperativeDepartureCandidates()) {
-        try {
-          const outcome = await observeDeparture(did);
-          results.push({
-            id: `departure:${did}`,
-            status: outcome.kind === "unqualified" ? "unqualified" : "complete",
-          });
-        } catch (error) {
-          results.push({
-            id: `departure:${did}`,
-            status: "pending",
-            error: error?.code ?? error?.error ?? error?.name ?? "UnknownError",
-          });
-        }
-      }
+      const departureResults = await Promise.all(
+        (await listCooperativeDepartureCandidates()).map(reconcileDeparture),
+      );
+      results.push(...departureResults);
     }
     return results;
   };

@@ -33,6 +33,27 @@ type CooperativeReleaseCandidate = {
   moveCid: string;
 };
 
+type MoveTransition = {
+  moveIndex: number;
+  moveCid: string;
+  predecessorCid: string;
+  chain: readonly string[];
+};
+
+type SignedReleaseRow = {
+  id: string;
+  did: string;
+  cid: string;
+  operation_id: string | null;
+};
+
+type ObservationRow = {
+  id: string;
+  did: string;
+  directory: string;
+  value: string;
+};
+
 async function readRegistrationAnchor(
   db: AuthorityDatabase,
   did: string,
@@ -62,22 +83,96 @@ async function readRegistrationAnchor(
   }
 }
 
+async function readCompletedPlcSignReleases(
+  db: AuthorityDatabase,
+  did?: string,
+): Promise<SignedReleaseRow[]> {
+  const operations = await db.read("authority_operations");
+  const completedPlcSignIds = new Set(
+    operations
+      .filter(
+        (operation) =>
+          operation.kind === "plc-sign" &&
+          operation.state === "complete" &&
+          !operation.pending,
+      )
+      .map((operation) => operation.id),
+  );
+  if (completedPlcSignIds.size === 0) return [];
+  const history = await db.read("custody_history");
+  return history.filter(
+    (event) =>
+      (did === undefined || event.did === did) &&
+      event.kind === "signed" &&
+      event.provenance === "entryway-authorized" &&
+      event.supporting_observation_id === null &&
+      event.operation_id !== null &&
+      completedPlcSignIds.has(event.operation_id),
+  );
+}
+
+/** Select distinct DIDs of active or deactivated accounts that already have a
+ * completed Entryway-authorized plc-sign release event (never a fleet scan). */
+export async function listCooperativeDepartureCandidates(
+  db: AuthorityDatabase,
+): Promise<string[]> {
+  const releases = await readCompletedPlcSignReleases(db);
+  if (releases.length === 0) return [];
+  const releasedDids = new Set(releases.map((event) => event.did));
+  const rows = await db.read("accounts");
+  return [
+    ...new Set(
+      rows
+        .filter(
+          (row) =>
+            (row.status === "active" || row.status === "deactivated") &&
+            releasedDids.has(row.did),
+        )
+        .map((row) => row.did),
+    ),
+  ];
+}
+
+function parseObservationOperationId(value: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return isRecord(parsed) && typeof parsed.operationId === "string"
+      ? parsed.operationId
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function indexPreSignObservations(
+  db: AuthorityDatabase,
+  did: string,
+  directoryUrl: string,
+): Promise<Map<string, ObservationRow[]>> {
+  const indexed = new Map<string, ObservationRow[]>();
+  const rows = (await db.read("custody_observations")).filter(
+    (row) => row.did === did && row.directory === directoryUrl,
+  );
+  for (const row of rows) {
+    const operationId = parseObservationOperationId(row.value);
+    if (!operationId) continue;
+    const bucket = indexed.get(operationId);
+    if (bucket) bucket.push(row);
+    else indexed.set(operationId, [row]);
+  }
+  return indexed;
+}
+
 function parsePreSignObservation(
-  row: { id: string; did: string; directory: string; value: string },
+  row: ObservationRow,
   expected: ReadonlyDepartureExpectation,
   signingOperationId: string,
   moveIndex: number,
   chain: readonly string[],
 ): CustodyObservation | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(row.value);
-  } catch {
-    return null;
-  }
   let preSign: CustodyObservation;
   try {
-    preSign = validateCustodyObservation(parsed);
+    preSign = validateCustodyObservation(JSON.parse(row.value));
   } catch {
     return null;
   }
@@ -97,65 +192,61 @@ function parsePreSignObservation(
   return preSign;
 }
 
-function findCooperativeRelease(
+function findMoveTransition(
   obsBefore: CustodyObservation,
-  expected: ReadonlyDepartureExpectation,
+  sourcePlcEndpoint: string,
   placementAnchorCid: string,
-  signedReleases: readonly {
-    id: string;
-    cid: string;
-    operation_id: string | null;
-  }[],
-  observationsByOperationId: ReadonlyMap<
-    string,
-    readonly { id: string; did: string; directory: string; value: string }[]
-  >,
-): CooperativeReleaseCandidate | null {
+): MoveTransition | null {
   if (obsBefore.snapshot.tombstone) return null;
   const { chain } = obsBefore.snapshot;
-  if (chain[0] !== placementAnchorCid) return null;
-
   const surviving = obsBefore.entries.filter((entry) => !entry.nullified);
-  if (surviving.length !== chain.length) return null;
+  if (chain[0] !== placementAnchorCid || surviving.length !== chain.length)
+    return null;
 
   const moveIndex = surviving.findIndex(
     ({ operation }) =>
       operation.type !== "plc_operation" ||
-      operation.services.atproto_pds?.endpoint !== expected.source.plcEndpoint,
+      operation.services.atproto_pds?.endpoint !== sourcePlcEndpoint,
   );
   if (moveIndex <= 0) return null;
   const moveEntry = surviving[moveIndex];
   const moveCid = chain[moveIndex];
   const predecessorCid = chain[moveIndex - 1];
   if (
-    !moveEntry ||
-    moveEntry.operation.type !== "plc_operation" ||
+    moveEntry?.operation.type !== "plc_operation" ||
     !moveCid ||
     moveEntry.cid !== moveCid ||
     !predecessorCid
   )
     return null;
+  return { moveIndex, moveCid, predecessorCid, chain };
+}
 
+function matchSignedRelease(
+  transition: MoveTransition,
+  expected: ReadonlyDepartureExpectation,
+  signedReleases: readonly SignedReleaseRow[],
+  observationsByOperationId: ReadonlyMap<string, readonly ObservationRow[]>,
+): CooperativeReleaseCandidate | null {
   for (const event of signedReleases) {
-    if (event.cid !== moveCid || event.operation_id === null) continue;
+    if (event.cid !== transition.moveCid || event.operation_id === null)
+      continue;
     const rows = observationsByOperationId.get(event.operation_id);
-    if (!rows || rows.length !== 1) continue;
-    const [row] = rows;
-    if (!row) continue;
+    if (rows?.length !== 1 || !rows[0]) continue;
     const preSign = parsePreSignObservation(
-      row,
+      rows[0],
       expected,
       event.operation_id,
-      moveIndex,
-      chain,
+      transition.moveIndex,
+      transition.chain,
     );
     if (!preSign) continue;
     return {
       signingEventId: event.id,
       signingOperationId: event.operation_id,
       preSignObservationId: preSign.id,
-      predecessorCid,
-      moveCid,
+      predecessorCid: transition.predecessorCid,
+      moveCid: transition.moveCid,
     };
   }
   return null;
@@ -178,52 +269,14 @@ export function createDepartureVerifier({
     const anchor = await readRegistrationAnchor(db, expected.did);
     if (!anchor) return;
 
-    const operations = await db.read("authority_operations");
-    const completedPlcSignIds = new Set(
-      operations
-        .filter(
-          (operation) =>
-            operation.kind === "plc-sign" &&
-            operation.state === "complete" &&
-            !operation.pending,
-        )
-        .map((operation) => operation.id),
-    );
-    if (completedPlcSignIds.size === 0) return;
-
-    const history = await db.read("custody_history");
-    const signedReleases = history.filter(
-      (event) =>
-        event.did === expected.did &&
-        event.kind === "signed" &&
-        event.provenance === "entryway-authorized" &&
-        event.supporting_observation_id === null &&
-        event.operation_id !== null &&
-        completedPlcSignIds.has(event.operation_id),
-    );
+    const signedReleases = await readCompletedPlcSignReleases(db, expected.did);
     if (signedReleases.length === 0) return;
 
-    const observationsByOperationId = new Map<
-      string,
-      { id: string; did: string; directory: string; value: string }[]
-    >();
-    for (const row of await db.read("custody_observations")) {
-      if (
-        row.did !== expected.did ||
-        row.directory !== expected.custodyBaseline.directoryUrl
-      )
-        continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(row.value);
-      } catch {
-        continue;
-      }
-      if (!isRecord(parsed) || typeof parsed.operationId !== "string") continue;
-      const bucket = observationsByOperationId.get(parsed.operationId);
-      if (bucket) bucket.push(row);
-      else observationsByOperationId.set(parsed.operationId, [row]);
-    }
+    const observationsByOperationId = await indexPreSignObservations(
+      db,
+      expected.did,
+      expected.custodyBaseline.directoryUrl,
+    );
 
     const beforeReadAtMs = await db.databaseTime();
     const obsBefore = await readCustodyObservation(
@@ -231,10 +284,16 @@ export function createDepartureVerifier({
       expected.did,
       expected.claim.operationId,
     );
-    const release = findCooperativeRelease(
+    const transition = findMoveTransition(
       obsBefore,
-      expected,
+      expected.source.plcEndpoint,
       anchor.placementAnchorCid,
+    );
+    if (!transition) return;
+
+    const release = matchSignedRelease(
+      transition,
+      expected,
       signedReleases,
       observationsByOperationId,
     );
