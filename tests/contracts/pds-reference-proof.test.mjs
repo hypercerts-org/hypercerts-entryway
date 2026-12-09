@@ -7,7 +7,7 @@ import { Readable } from "node:stream";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
@@ -45,6 +45,7 @@ import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 import { seedRegistry } from "../support/registry-fixture.mjs";
+import { departureHold } from "../support/departure-fixture-rows.mjs";
 import { createAccountMigration } from "../../dist/src/features/pds-migration/move-between-pds.mjs";
 import { createActiveDidTransferStore } from "../../dist/src/database/drizzle/active-did-transfer.js";
 import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.js";
@@ -5437,4 +5438,121 @@ test("a host whose moved-in account was deleted classifies that move destination
   await f.moveOwned("one", "three");
   await f.accounts.deleteAccount(f.signups.one.did);
   await assertDeletedAccountRetires(f, "three", "release-deleted-moved");
+});
+
+test("persisted departure holds emit a placement reference, refuse moveForDrain, and fail closed when tampered or orphaned", async (t) => {
+  const f = await world(t, { moves: {} });
+  const { did } = f.signups.one;
+  const now = await f.db.databaseTime();
+  const hold = await departureHold(f.db, {
+    did,
+    source: "one",
+    now,
+    observedHeadCid: "bafyreiheldheadcid",
+    idPrefix: "proof-hold",
+  });
+  await f.db.insert("account_departure_holds", hold);
+
+  // Unrelated host passes; source host is refused even when only `placement` refuses.
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(
+    f.db.transact(() =>
+      assertNoPdsHostReferences(f.db, "one", new Set(["placement"])),
+    ),
+    EXISTS,
+  );
+
+  // moveForDrain refuses a held account with DrainAccountIneligible and writes no journal row.
+  const transferId = "drain-held-move";
+  await assert.rejects(
+    f.migration.moveForDrain({
+      did,
+      sourcePdsId: "one",
+      targetPdsId: "two",
+      transferId,
+      drainId: "drain-run-held",
+    }),
+    (err) => err.error === "DrainAccountIneligible" && err.status === 409,
+  );
+  assert.equal(await f.db.get("migration:history", transferId), null);
+
+  // Tampering or orphaning any piece of a departure hold fails closed as unmapped.
+  const alterations = {
+    "operation kind is not account-departure": () =>
+      f.run(
+        sql`UPDATE authority_operations SET kind = 'status' WHERE id = ${hold.operation_id}`,
+      ),
+    "operation is still pending": () =>
+      f.run(
+        sql`UPDATE authority_operations SET pending = true, state = 'in-progress' WHERE id = ${hold.operation_id}`,
+      ),
+    "hold hosting_generation disagrees with account": () =>
+      f.run(
+        sql`UPDATE account_departure_holds SET hosting_generation = 2 WHERE did = ${did}`,
+      ),
+    "hold source_host_id disagrees with account": () =>
+      f.run(
+        sql`UPDATE account_departure_holds SET source_host_id = 'two' WHERE did = ${did}`,
+      ),
+    "hold reason is blank": () =>
+      f.run(
+        sql`UPDATE account_departure_holds SET reason = '   ' WHERE did = ${did}`,
+      ),
+    "account is departed while hold exists": () =>
+      f.run(sql`UPDATE accounts SET status = 'departed' WHERE did = ${did}`),
+  };
+  for (const [name, change] of Object.entries(alterations))
+    await t.test(name, () => refusedThen(f, f.proof, change, UNMAPPED));
+});
+
+test("deleted and superseded held accounts decode cleanly for unrelated hosts while preserving the source-host placement reference", async (t) => {
+  for (const [label, worldOptions, mutateAccount] of [
+    [
+      "deleted held account",
+      { moves: {} },
+      async (db, did) => {
+        const [row] = await db.read("accounts", {
+          where: eq(db.tables.accounts.did, did),
+        });
+        const data = { ...JSON.parse(row.data), status: "deleted" };
+        await db.update(
+          "accounts",
+          { status: "deleted", data: JSON.stringify(data) },
+          eq(db.tables.accounts.did, did),
+        );
+      },
+    ],
+    [
+      "owner-migrated held account on newer hosting generation",
+      { moves: { one: "two" } },
+      async () => {},
+    ],
+  ]) {
+    await t.test(label, async (sub) => {
+      const f = await world(sub, worldOptions);
+      const { did } = f.signups.one;
+      const now = await f.db.databaseTime();
+      await f.db.insert(
+        "account_departure_holds",
+        await departureHold(f.db, {
+          did,
+          source: "one",
+          now,
+          observedHeadCid: "bafyreisupersededholdcid",
+          idPrefix: "hold-lifecycle",
+        }),
+      );
+      await mutateAccount(f.db, did);
+
+      await f.guard("three");
+      await f.proof("three");
+      await assert.rejects(
+        f.db.transact(() =>
+          assertNoPdsHostReferences(f.db, "one", new Set(["placement"])),
+        ),
+        EXISTS,
+      );
+    });
+  }
 });

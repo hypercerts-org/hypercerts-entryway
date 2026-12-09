@@ -1,9 +1,16 @@
 import { placementClaimVerifier } from "./database/drizzle/pds-placement.js";
+import {
+  createAccountDepartureQueries,
+  createAccountDepartureSettlement,
+  readCurrentDepartureHold,
+  readDepartureHold,
+} from "./database/drizzle/account-departure.js";
 import { snapshotPdsRegistryVerifier } from "./pds/registry-targets.mjs";
 import { registryPdsFetch } from "./pds/registry-transport.mjs";
 import { createOperationOwnership } from "./accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "./database/drizzle/operation-ownership.js";
 import { genesisRotationKeys } from "./plc/policy.js";
+import { createDepartureVerifier } from "./plc/departure-verifier.js";
 import {
   CustodyPlcClient,
   readCustodyObservation,
@@ -99,6 +106,26 @@ export async function createAccounts({
       kind: "custody-observe",
       request: {},
     });
+  const departureQueries = createAccountDepartureQueries(db);
+  const departureVerifier = createDepartureVerifier({
+    queries: departureQueries,
+    plcClient,
+    placement,
+    registryVerifier,
+    registryTransport,
+  });
+  const departureSettlement = createAccountDepartureSettlement(
+    {
+      db,
+      ownership,
+      directoryUrl: config.plcUrl,
+      placement,
+      registryVerifier,
+    },
+    departureVerifier,
+  );
+  const listCooperativeDepartureCandidates = () =>
+    departureQueries.listCooperativeDepartureCandidates();
   return {
     ...shared,
     ...operations,
@@ -120,6 +147,12 @@ export async function createAccounts({
     plcClient,
     observeCustody,
     custody,
+    observeDeparture: departureSettlement.observeAndSettle,
+    readDeparture: departureSettlement.readDeparture,
+    readDepartureHold: (did, hostingGeneration) =>
+      readDepartureHold(db, did, hostingGeneration),
+    readCurrentDepartureHold: (did) => readCurrentDepartureHold(db, did),
+    listCooperativeDepartureCandidates,
     // Internal operator harness only. Observation never settles pending dispatch
     // and admission rejects a conflicting operation, including uncertain writes.
     refreshCustodyObservation,
@@ -128,6 +161,8 @@ export async function createAccounts({
       ...shared,
       ...operations,
       refreshCustodyObservation,
+      observeDeparture: departureSettlement.observeAndSettle,
+      listCooperativeDepartureCandidates,
     }),
   };
 }

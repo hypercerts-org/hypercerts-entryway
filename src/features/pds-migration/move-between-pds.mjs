@@ -2123,6 +2123,15 @@ export async function createAccountMigration({
       );
     return row;
   };
+  const isDepartureHeld = async (did) => {
+    if (typeof accounts.readCurrentDepartureHold !== "function")
+      throw error(
+        "PdsDrainConflict",
+        "A drain move requires departure hold verification",
+        409,
+      );
+    return Boolean(await accounts.readCurrentDepartureHold(did));
+  };
   /** What a drain move for this id must do. One id names one move for good: a
    * replay answers that move's saved outcome and never admits a second move. */
   const planDrainMove = async ({
@@ -2166,7 +2175,11 @@ export async function createAccountMigration({
         409,
       );
     const row = await managedAccount(did);
-    if (row.pdsId !== sourcePdsId || row.status !== "active") {
+    if (
+      row.pdsId !== sourcePdsId ||
+      row.status !== "active" ||
+      (await isDepartureHeld(did))
+    ) {
       // The account may have completed this very move since the history
       // was read.
       const saved = await db.get("migration:history", transferId);
@@ -2174,7 +2187,7 @@ export async function createAccountMigration({
         return { complete: saved };
       throw error(
         "DrainAccountIneligible",
-        "Only an active account on the drained host can be moved",
+        "Only an active, unheld account on the drained host can be moved",
         409,
       );
     }
@@ -2350,6 +2363,12 @@ export async function createAccountMigration({
         throw error(
           "PdsDrainConflict",
           "A drain move is not admitted without its drain run",
+          409,
+        );
+      if (typeof accounts.readCurrentDepartureHold !== "function")
+        throw error(
+          "PdsDrainConflict",
+          "A drain move requires departure hold verification",
           409,
         );
       const early = await planDrainMove({

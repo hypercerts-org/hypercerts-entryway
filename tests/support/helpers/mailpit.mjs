@@ -7,7 +7,7 @@ function timestamp(value) {
       ? value.getTime()
       : typeof value === "number"
         ? value
-        : NaN;
+        : Number.NaN;
   if (!Number.isFinite(time))
     throw new TypeError("Mailpit lookup requires a valid since timestamp");
   return time;

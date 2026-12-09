@@ -23,6 +23,7 @@ import {
   insertPlacedAccount,
   placementClaimVerifier,
 } from "../support/registry-fixture.mjs";
+import { departureHold } from "../support/departure-fixture-rows.mjs";
 
 const host = (id, order) => ({
   id,
@@ -1857,4 +1858,133 @@ test("recordOutcome rejects non-null errorCode for complete and abandoned states
       { message: "InvalidPdsDrainRequest" },
     );
   }
+});
+
+test("accounts with an active departure hold are excluded from drain start/topUp/complete, refused by admission, and have unstarted items released", async (t) => {
+  const { db, drains, place, land } = await fixture(t);
+  const { eq } = await import("drizzle-orm");
+  const [held, active, preAdmitted, started] = [
+    await place("source", "held"),
+    await place("source", "active"),
+    await place("source", "preadmitted"),
+    await place("source", "started"),
+  ];
+  const now = await db.databaseTime();
+  // Seed a hold before drain start on `held` (gen 1).
+  await db.insert(
+    "account_departure_holds",
+    await departureHold(db, {
+      did: held,
+      source: "source",
+      now,
+      idPrefix: "held-before-start",
+    }),
+  );
+
+  // `held` is excluded from drain selection at start().
+  const run = await drains.start("source", start());
+  assert.deepEqual(
+    (await drains.listPending(run.id, 10)).map((item) => item.did).sort(),
+    [active, preAdmitted, started].sort(),
+  );
+
+  // A hold on an older hosting_generation does not exclude a current generation.
+  const moved = await land("source", "moved", 1_000_001);
+  await db.update(
+    "accounts",
+    { hosting_generation: 2 },
+    eq(db.tables.accounts.did, moved),
+  );
+  await db.insert(
+    "account_departure_holds",
+    await departureHold(db, {
+      did: moved,
+      source: "source",
+      now,
+      hostingGeneration: 1,
+      idPrefix: "stale-gen",
+    }),
+  );
+  assert.equal(await drains.topUp(run.id), 1);
+
+  // Admit `preAdmitted` (no move journal row) and `started` (has move journal row).
+  await drains.recordAdmitted(run.id, preAdmitted, "transfer-pre");
+  await drains.recordOutcome(run.id, preAdmitted, "transfer-pre", {
+    state: "admitted",
+    errorCode: "Waiting",
+  });
+  await drains.recordAdmitted(run.id, started, "transfer-started");
+  await startedMove(db, "transfer-started");
+  await drains.recordOutcome(run.id, started, "transfer-started", {
+    state: "admitted",
+    errorCode: "Paused",
+  });
+
+  // Now record holds on `preAdmitted`, `started`, and `moved` (current gen 2).
+  for (const [did, hostingGeneration, idPrefix] of [
+    [preAdmitted, 1, "hold-pre"],
+    [started, 1, "hold-started"],
+    [moved, 2, "hold-moved"],
+  ])
+    await db.insert(
+      "account_departure_holds",
+      await departureHold(db, {
+        did,
+        source: "source",
+        now,
+        hostingGeneration,
+        idPrefix,
+      }),
+    );
+
+  // Direct admission checks refuse held accounts fail-closed.
+  await assert.rejects(
+    drains.recordAdmitted(run.id, moved, "transfer-moved"),
+    /PdsDrainConflict/,
+  );
+  await assert.rejects(
+    drains.assertAdmitted(run.id, preAdmitted, "transfer-pre"),
+    /PdsDrainConflict/,
+  );
+
+  // releaseDeparted closes an unstarted admitted item for a held account
+  // without mutating the account row, and never releases a started move.
+  assert.equal(
+    await drains.releaseDeparted(run.id, started, "transfer-started"),
+    false,
+  );
+  assert.equal(
+    await drains.releaseDeparted(run.id, preAdmitted, "transfer-pre"),
+    true,
+  );
+  assert.equal(
+    (await db.read("accounts")).find((row) => row.did === preAdmitted).status,
+    "active",
+  );
+
+  // topUp cancels remaining unstarted pending items (`moved`) while leaving
+  // the started move (`started`) untouched.
+  assert.equal(await drains.topUp(run.id), 0);
+  const items = await db.read("pds_host_drain_items");
+  const stateOf = (did) => items.find((row) => row.did === did)?.state;
+  assert.equal(stateOf(held), undefined);
+  assert.equal(stateOf(preAdmitted), "cancelled");
+  assert.equal(stateOf(moved), "cancelled");
+  assert.equal(stateOf(started), "admitted");
+
+  // Complete remaining open items (`active` and `started`); held accounts on
+  // the host do not block drain completion.
+  await drains.recordAdmitted(run.id, active, "transfer-active");
+  await drains.recordOutcome(run.id, active, "transfer-active", {
+    state: "complete",
+    errorCode: null,
+  });
+  await drains.recordOutcome(run.id, started, "transfer-started", {
+    state: "complete",
+    errorCode: null,
+  });
+  const done = await drains.complete(run.id, 1);
+  assert.equal(done.state, "complete");
+  assert.equal(done.counts.complete, 2);
+  assert.equal(done.counts.cancelled, 2);
 });

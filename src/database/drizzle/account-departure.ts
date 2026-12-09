@@ -24,7 +24,59 @@ import {
 import { createCustodyInventoryStorage } from "./migration-custody.js";
 import type { createPdsPlacement } from "./pds-placement.js";
 
+export {
+  createAccountDepartureQueries,
+  type AccountDepartureQueries,
+  type CooperativeSignedRelease,
+  type PreSignObservationRow,
+} from "./account-departure-queries.js";
+
 export type DepartureRecord = StoredRow<"account_departures">;
+export type DepartureHoldRecord = StoredRow<"account_departure_holds">;
+
+export type DepartureHoldInput = {
+  reason: string;
+  observedHeadCid?: string | null;
+};
+
+export async function readDepartureHold(
+  db: AuthorityDatabase,
+  did: string,
+  hostingGeneration: number,
+): Promise<DepartureHoldRecord | null> {
+  if (
+    typeof did !== "string" ||
+    !Number.isSafeInteger(hostingGeneration) ||
+    hostingGeneration < 1
+  )
+    return null;
+  const t = db.tables;
+  return (
+    (
+      await db.read("account_departure_holds", {
+        where: and(
+          eq(t.account_departure_holds.did, did),
+          eq(t.account_departure_holds.hosting_generation, hostingGeneration),
+        ),
+        limit: 1,
+      })
+    )[0] ?? null
+  );
+}
+
+export async function readCurrentDepartureHold(
+  db: AuthorityDatabase,
+  did: string,
+): Promise<DepartureHoldRecord | null> {
+  if (typeof did !== "string" || !did) return null;
+  const t = db.tables;
+  const [row] = await db.read("accounts", {
+    where: eq(t.accounts.did, did),
+    limit: 1,
+  });
+  if (!row) return null;
+  return readDepartureHold(db, row.did, row.hosting_generation);
+}
 
 export type DepartureEvidence = {
   did: string;
@@ -99,6 +151,7 @@ export type ReadonlyDepartureExpectation = Readonly<{
 type VerifyDeparture = (
   expected: ReadonlyDepartureExpectation,
   admit: (evidence: DepartureEvidence) => Promise<DepartureRecord>,
+  hold: (input: DepartureHoldInput) => Promise<DepartureHoldRecord>,
 ) => Promise<void>;
 
 export type DepartureDependencies = {
@@ -111,6 +164,7 @@ export type DepartureDependencies = {
 
 type DepartureResult =
   | { kind: "unqualified" }
+  | { kind: "held"; hold: DepartureHoldRecord }
   | { kind: "applied" | "already-settled"; record: DepartureRecord };
 
 /** Internal, unmounted settlement, not detection. Trusted construction must
@@ -194,9 +248,15 @@ export function createAccountDepartureSettlement(
       } = expected;
       assertOpen();
       const row = await account(did);
-      requireQualification(row?.hosting_generation === facts.hostingGeneration);
+      requireQualification(
+        facts.hostingGeneration === 1 &&
+          row?.hosting_generation === facts.hostingGeneration,
+      );
       await assertDepartureAdmission(db, did, claim);
       requireQualification(!(await currentReceipt(row)));
+      requireQualification(
+        !(await readDepartureHold(db, did, facts.hostingGeneration)),
+      );
       const current = await departureFacts(deps, row);
       requireQualification(
         canonicalJson(current) === canonicalJson({ did, ...facts }),
@@ -285,16 +345,108 @@ export function createAccountDepartureSettlement(
     });
   }
 
+  function copyHoldInput(input: unknown): {
+    reason: string;
+    observedHeadCid: string | null;
+  } {
+    if (!input || typeof input !== "object" || Array.isArray(input))
+      throw new UnqualifiedDeparture();
+    const { reason, observedHeadCid = null } = input as Record<string, unknown>;
+    if (
+      typeof reason !== "string" ||
+      reason.trim().length === 0 ||
+      reason.length > 128 ||
+      (observedHeadCid !== null &&
+        (typeof observedHeadCid !== "string" || observedHeadCid.length === 0))
+    )
+      throw new UnqualifiedDeparture();
+    return { reason: reason.trim(), observedHeadCid };
+  }
+
+  async function recordHold(
+    expected: ReadonlyDepartureExpectation,
+    input: { reason: string; observedHeadCid: string | null },
+    assertOpen: () => void,
+  ): Promise<DepartureHoldRecord> {
+    return db.transact(async () => {
+      const {
+        did,
+        claim,
+        capturedAtMs: _captured,
+        notAfterMs,
+        ...facts
+      } = expected;
+      assertOpen();
+      const row = await account(did);
+      requireQualification(row?.hosting_generation === facts.hostingGeneration);
+      await assertDepartureAdmission(db, did, claim);
+      requireQualification(!(await currentReceipt(row)));
+      const current = await departureFacts(deps, row);
+      requireQualification(
+        canonicalJson(current) === canonicalJson({ did, ...facts }),
+      );
+      const now = await db.databaseTime();
+      requireQualification(now < notAfterMs);
+      const existing = await readDepartureHold(
+        db,
+        did,
+        facts.hostingGeneration,
+      );
+      const holdRow: DepartureHoldRecord = {
+        did,
+        hosting_generation: facts.hostingGeneration,
+        source_host_id: expected.source.hostId,
+        source_revision: expected.source.savedRevision,
+        operation_id: claim.operationId,
+        reason: input.reason,
+        observed_head_cid: input.observedHeadCid,
+        created_at_ms: existing ? existing.created_at_ms : now,
+        updated_at_ms: existing ? Math.max(existing.updated_at_ms, now) : now,
+      };
+      if (existing) {
+        const changed = await db.update(
+          "account_departure_holds",
+          {
+            source_host_id: holdRow.source_host_id,
+            source_revision: holdRow.source_revision,
+            operation_id: holdRow.operation_id,
+            reason: holdRow.reason,
+            observed_head_cid: holdRow.observed_head_cid,
+            updated_at_ms: holdRow.updated_at_ms,
+          },
+          and(
+            eq(t.account_departure_holds.did, did),
+            eq(
+              t.account_departure_holds.hosting_generation,
+              facts.hostingGeneration,
+            ),
+          )!,
+        );
+        requireQualification(changed === 1);
+      } else {
+        await db.insert("account_departure_holds", holdRow);
+      }
+      await assertDepartureAdmission(db, did, claim);
+      requireQualification((await db.databaseTime()) < notAfterMs);
+      assertOpen();
+      return holdRow;
+    });
+  }
+
   async function verifyAndSettle(
     expected: ReadonlyDepartureExpectation,
   ): Promise<DepartureResult> {
     let open = true;
     let used = false;
+    let holdUsed = false;
     let settled: DepartureRecord | undefined;
+    let held: DepartureHoldRecord | undefined;
     let admission: Promise<DepartureRecord> | undefined;
+    let holdAdmission: Promise<DepartureHoldRecord> | undefined;
     const assertOpen = () => requireQualification(open);
     const admit = (input: DepartureEvidence): Promise<DepartureRecord> => {
-      if (!open || used) return Promise.reject(new UnqualifiedDeparture());
+      if (!open || used || holdUsed)
+        return Promise.reject(new UnqualifiedDeparture());
       // Copying can synchronously evaluate accessors, so reserve before copying.
       used = true;
       admission = (async () => {
@@ -310,21 +462,97 @@ export function createAccountDepartureSettlement(
       void admission.catch(() => undefined);
       return admission;
     };
+    const hold = (input: DepartureHoldInput): Promise<DepartureHoldRecord> => {
+      if (!open || holdUsed || settled)
+        return Promise.reject(new UnqualifiedDeparture());
+      holdUsed = true;
+      holdAdmission = (async () => {
+        const record = await recordHold(
+          expected,
+          copyHoldInput(input),
+          assertOpen,
+        );
+        held = record;
+        return record;
+      })();
+      void holdAdmission.catch(() => undefined);
+      return holdAdmission;
+    };
     let failure: { error: unknown } | undefined;
     try {
-      await verify(expected, admit);
+      await verify(expected, admit, hold);
     } catch (error) {
       failure = { error };
     } finally {
       open = false;
       // A verifier that returns with work in flight cannot leave a detached
-      // settlement running after ownership is released.
+      // settlement or hold running after ownership is released.
       await admission?.catch(() => undefined);
+      await holdAdmission?.catch(() => undefined);
     }
     if (settled) return { kind: "applied", record: settled };
+    if (held) return { kind: "held", hold: held };
     if (failure) throw failure.error;
-    if (!admission) return { kind: "unqualified" };
-    return { kind: "applied", record: await admission };
+    if (holdAdmission) return { kind: "held", hold: await holdAdmission };
+    if (admission) return { kind: "applied", record: await admission };
+    return { kind: "unqualified" };
+  }
+
+  async function isOperationComplete(operationId: string): Promise<boolean> {
+    const [operation] = await db.read("authority_operations", {
+      where: eq(t.authority_operations.id, operationId),
+      limit: 1,
+    });
+    return operation?.state === "complete" && !operation.pending;
+  }
+
+  async function readPriorSettlementOrHold(
+    row: StoredRow<"accounts">,
+  ): Promise<
+    | { kind: "already-settled"; record: DepartureRecord }
+    | { kind: "held"; hold: DepartureHoldRecord }
+    | null
+  > {
+    const receipt = await currentReceipt(row);
+    if (receipt) return { kind: "already-settled", record: receipt };
+    const hold = await readDepartureHold(db, row.did, row.hosting_generation);
+    if (hold) return { kind: "held", hold };
+    return null;
+  }
+
+  async function captureExpectation(
+    did: string,
+  ): Promise<
+    { outcome: DepartureResult } | { expected: ReadonlyDepartureExpectation }
+  > {
+    return db.transact(async () => {
+      const row = await account(did);
+      requireQualification(row);
+      const prior = await readPriorSettlementOrHold(row);
+      if (prior) return { outcome: prior };
+      const claim = ownership.currentClaim;
+      requireQualification(claim);
+      const notAfterMs = await assertDepartureAdmission(db, did, claim);
+      const facts = await departureFacts(deps, row);
+      const capturedAtMs = await db.databaseTime();
+      requireQualification(capturedAtMs < notAfterMs);
+      return {
+        expected: Object.freeze({
+          ...facts,
+          accountComparison: Object.freeze(facts.accountComparison),
+          source: Object.freeze(facts.source),
+          custodyBaseline: Object.freeze({
+            ...facts.custodyBaseline,
+            observation:
+              facts.custodyBaseline.observation &&
+              Object.freeze(facts.custodyBaseline.observation),
+          }),
+          claim: Object.freeze({ ...claim }),
+          capturedAtMs,
+          notAfterMs,
+        }),
+      };
+    });
   }
 
   return {
@@ -340,41 +568,20 @@ export function createAccountDepartureSettlement(
         return { kind: "unqualified" };
       const prior = await db.transact(async () => {
         const row = await account(did);
-        return row ? currentReceipt(row) : null;
+        if (!row) return null;
+        const stored = await readPriorSettlementOrHold(row);
+        if (!stored) return null;
+        const operationId =
+          stored.kind === "held"
+            ? stored.hold.operation_id
+            : stored.record.settlement_operation_id;
+        return (await isOperationComplete(operationId)) ? stored : null;
       });
-      if (prior) return { kind: "already-settled", record: prior };
+      if (prior) return prior;
       return ownership.accountStep(did, departureIntent(did), async () => {
         try {
-          const captured = await db.transact(async () => {
-            const row = await account(did);
-            requireQualification(row);
-            const receipt = await currentReceipt(row);
-            if (receipt) return { receipt } as const;
-            const claim = ownership.currentClaim;
-            requireQualification(claim);
-            const notAfterMs = await assertDepartureAdmission(db, did, claim);
-            const facts = await departureFacts(deps, row);
-            const capturedAtMs = await db.databaseTime();
-            requireQualification(capturedAtMs < notAfterMs);
-            return {
-              expected: Object.freeze({
-                ...facts,
-                accountComparison: Object.freeze(facts.accountComparison),
-                source: Object.freeze(facts.source),
-                custodyBaseline: Object.freeze({
-                  ...facts.custodyBaseline,
-                  observation:
-                    facts.custodyBaseline.observation &&
-                    Object.freeze(facts.custodyBaseline.observation),
-                }),
-                claim: Object.freeze({ ...claim }),
-                capturedAtMs,
-                notAfterMs,
-              }),
-            } as const;
-          });
-          if (captured.receipt)
-            return { kind: "already-settled", record: captured.receipt };
+          const captured = await captureExpectation(did);
+          if ("outcome" in captured) return captured.outcome;
           return await verifyAndSettle(captured.expected);
         } catch (error) {
           if (error instanceof UnqualifiedDeparture)

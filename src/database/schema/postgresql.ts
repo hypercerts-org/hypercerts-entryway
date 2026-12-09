@@ -1071,6 +1071,45 @@ export const account_departures = table(
   ],
 );
 
+// Persisted D-8 departure hold for an account whose observed departure signal
+// did not qualify for local settlement. Excluded from host drains and blocks
+// host retirement as a placement reference until an operator reconciles it.
+export const account_departure_holds = table(
+  "account_departure_holds",
+  {
+    did: text("did")
+      .notNull()
+      .references(() => accounts.did),
+    hosting_generation: count("hosting_generation").notNull(),
+    source_host_id: text("source_host_id").notNull(),
+    source_revision: count("source_revision").notNull(),
+    operation_id: text("operation_id")
+      .notNull()
+      .references(() => authority_operations.id),
+    reason: text("reason").notNull(),
+    observed_head_cid: text("observed_head_cid"),
+    created_at_ms: count("created_at_ms").notNull(),
+    updated_at_ms: count("updated_at_ms").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.did, t.hosting_generation] }),
+    index("account_departure_holds_source_host").on(t.source_host_id),
+    foreignKey({
+      name: "departure_hold_source_revision_fk",
+      columns: [t.source_host_id, t.source_revision],
+      foreignColumns: [pds_host_revisions.host_id, pds_host_revisions.revision],
+    }),
+    check(
+      "departure_hold_hosting_generation",
+      sql`${t.hosting_generation} between 1 and 9007199254740991`,
+    ),
+    check(
+      "departure_hold_timestamps",
+      sql`0 <= ${t.created_at_ms} and ${t.created_at_ms} <= ${t.updated_at_ms} and ${t.updated_at_ms} <= 9007199254740991`,
+    ),
+  ],
+);
+
 export const admins = table("admins", {
   did: text("did").primaryKey(),
   added_by_did: text("added_by_did"),

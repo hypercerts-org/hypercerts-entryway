@@ -209,7 +209,7 @@ export function createDurableArrivalProvisioning({
           send: async () => ({ signingKey: await target.reserveSigningKey() }),
           project: (value) => signingKeyResult.project(value),
           resume: (value) => signingKeyResult.resume(value),
-          observe: async () => ({ state: "replay-safe" as const }),
+          observe: () => Promise.resolve({ state: "replay-safe" as const }),
         },
       );
       // A non-staged creation names the reserved KEM key in the saved move. A
@@ -232,7 +232,7 @@ export function createDurableArrivalProvisioning({
               }),
               project: (value) => kemKeyResult.project(value),
               resume: (value) => kemKeyResult.resume(value),
-              observe: async () => ({ state: "replay-safe" as const }),
+              observe: () => Promise.resolve({ state: "replay-safe" as const }),
             },
           );
       const result = await arrivals.recordReservationResult(
