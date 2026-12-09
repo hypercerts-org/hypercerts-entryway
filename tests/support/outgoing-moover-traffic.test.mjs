@@ -1067,3 +1067,261 @@ test("a response-less Space probe is not admitted", async () => {
     [false, "space-managed-post-answer"],
   );
 });
+
+test("D-CR-2 admits one refused unauthenticated destination probe inside transfer and rejects extras or non-400 answers", async () => {
+  const runScenario = async (build, options = {}) => {
+    const exchanges = fakeExchanges();
+    const recorder = record(exchanges);
+    let transferStartSeq = null;
+    const api = {
+      load: () =>
+        exchanges.emitRequest(
+          `${forkOrigin}/moover`,
+          "GET",
+          "",
+          {},
+          { navigation: true },
+        ),
+      session: () =>
+        exchanges.emitResponse(
+          exchanges.emitRequest(
+            `${runtime.managed}/xrpc/com.atproto.server.getSession`,
+            "GET",
+            "",
+            proof,
+          ),
+          { status: 200, body: sessionBody },
+        ),
+      managedPost: () =>
+        exchanges.emitResponse(
+          exchanges.emitRequest(
+            `${runtime.managed}${spaceMethod}`,
+            "POST",
+            "{}",
+            proof,
+          ),
+          { status: 400, body: '{"error":"InvalidRequest"}' },
+        ),
+      managedRead: () =>
+        exchanges.emitResponse(
+          exchanges.emitRequest(
+            `${runtime.managed}${listSpaces}?limit=1`,
+            "GET",
+            "",
+            proof,
+          ),
+          { status: 403, body: '{"error":"ScopeMissingError"}' },
+        ),
+      chooseDestination: () => recorder.markDestinationChosen(),
+      startTransfer: () => {
+        transferStartSeq = recorder.position();
+      },
+      targetPost: ({
+        headers = {},
+        status = 400,
+        error = "InvalidRequest",
+        body = "{}",
+        answered = true,
+      } = {}) => {
+        const request = exchanges.emitRequest(
+          `${runtime.target}${spaceMethod}`,
+          "POST",
+          body,
+          headers,
+        );
+        if (answered)
+          exchanges.emitResponse(request, {
+            status,
+            body: JSON.stringify({ error }),
+          });
+      },
+      raw: (url, method = "POST") =>
+        exchanges.emitResponse(exchanges.emitRequest(url, method, "{}"), {
+          status: 400,
+        }),
+    };
+    build(api);
+    const snapshot = await recorder.snapshot();
+    const marks = recorder.destinationMarks();
+    return evaluateSpacesAdmission(snapshot, marks, {
+      ...options,
+      ...(options.useTransferStartSeq ? { transferStartSeq } : {}),
+    });
+  };
+
+  // Admitted: 1 pre-transfer probe + 1 refused unauthenticated in-transfer probe.
+  const admitted = await runScenario(
+    (api) => {
+      api.load();
+      api.session();
+      api.managedPost();
+      api.managedRead();
+      api.chooseDestination();
+      api.targetPost();
+      api.startTransfer();
+      api.targetPost();
+    },
+    { useTransferStartSeq: true },
+  );
+  assert.deepEqual(admitted, {
+    ok: true,
+    counts: {
+      loadsWithSession: 1,
+      managedPosts: 1,
+      managedReads: 1,
+      targetPosts: 2,
+    },
+  });
+
+  // Admitted via allowTransferDestinationProbe without transferStartSeq as well.
+  const admittedFlag = await runScenario(
+    (api) => {
+      api.load();
+      api.session();
+      api.managedPost();
+      api.managedRead();
+      api.chooseDestination();
+      api.targetPost();
+      api.targetPost();
+    },
+    { allowTransferDestinationProbe: true },
+  );
+  assert.equal(admittedFlag.ok, true);
+  assert.equal(admittedFlag.counts.targetPosts, 2);
+
+  // Admitted: 0 in-transfer probes (only the pre-transfer wizard probe).
+  const zeroTransferProbe = await runScenario(
+    (api) => {
+      api.load();
+      api.session();
+      api.managedPost();
+      api.managedRead();
+      api.chooseDestination();
+      api.targetPost();
+      api.startTransfer();
+    },
+    { useTransferStartSeq: true },
+  );
+  assert.equal(zeroTransferProbe.ok, true);
+  assert.equal(zeroTransferProbe.counts.targetPosts, 1);
+
+  // Refused under default A0' mode: 2nd destination probe is still rejected.
+  const defaultRefused = await runScenario((api) => {
+    api.load();
+    api.session();
+    api.managedPost();
+    api.managedRead();
+    api.chooseDestination();
+    api.targetPost();
+    api.startTransfer();
+    api.targetPost();
+  });
+  assert.deepEqual(
+    [defaultRefused.ok, defaultRefused.rule],
+    [false, "space-target-post-repeated"],
+  );
+
+  // Refused: 2nd destination probe inside transfer (3 total).
+  const secondInTransfer = await runScenario(
+    (api) => {
+      api.load();
+      api.session();
+      api.managedPost();
+      api.managedRead();
+      api.chooseDestination();
+      api.targetPost();
+      api.startTransfer();
+      api.targetPost();
+      api.targetPost();
+    },
+    { useTransferStartSeq: true },
+  );
+  assert.deepEqual(
+    [secondInTransfer.ok, secondInTransfer.rule],
+    [false, "space-target-post-repeated"],
+  );
+
+  // Refused: 2nd destination probe BEFORE transfer even if 0 inside transfer.
+  const secondPreTransfer = await runScenario(
+    (api) => {
+      api.load();
+      api.session();
+      api.managedPost();
+      api.managedRead();
+      api.chooseDestination();
+      api.targetPost();
+      api.targetPost();
+      api.startTransfer();
+    },
+    { useTransferStartSeq: true },
+  );
+  assert.deepEqual(
+    [secondPreTransfer.ok, secondPreTransfer.rule],
+    [false, "space-target-post-repeated"],
+  );
+
+  // Refused: non-400 (200, 401, 500), wrong 400 error, credentialed, wrong body,
+  // unanswered, or extra Space method inside transfer.
+  for (const [label, expectedRule, emit] of [
+    [
+      "200 status",
+      "space-target-post-answer",
+      (api) => api.targetPost({ status: 200 }),
+    ],
+    [
+      "401 status",
+      "space-target-post-answer",
+      (api) => api.targetPost({ status: 401 }),
+    ],
+    [
+      "400 other error",
+      "space-target-post-answer",
+      (api) => api.targetPost({ error: "MethodNotImplemented" }),
+    ],
+    [
+      "response-less",
+      "space-target-post-answer",
+      (api) => api.targetPost({ answered: false }),
+    ],
+    [
+      "with authorization",
+      "space-target-post-credentials",
+      (api) => api.targetPost({ headers: { authorization: "Bearer t" } }),
+    ],
+    [
+      "with dpop",
+      "space-target-post-credentials",
+      (api) => api.targetPost({ headers: { dpop: "p" } }),
+    ],
+    [
+      "non-empty body",
+      "space-target-post-body",
+      (api) => api.targetPost({ body: '{"space":"x"}' }),
+    ],
+    [
+      "other Space method",
+      "space-other-method",
+      (api) =>
+        api.raw(`${runtime.target}/xrpc/com.atproto.space.importSpaceMeta`),
+    ],
+  ]) {
+    const verdict = await runScenario(
+      (api) => {
+        api.load();
+        api.session();
+        api.managedPost();
+        api.managedRead();
+        api.chooseDestination();
+        api.targetPost();
+        api.startTransfer();
+        emit(api);
+      },
+      { useTransferStartSeq: true },
+    );
+    assert.deepEqual([verdict.ok, verdict.rule], [false, expectedRule], label);
+  }
+
+  assert.throws(() =>
+    evaluateSpacesAdmission([], [], { transferStartSeq: "not-a-number" }),
+  );
+});

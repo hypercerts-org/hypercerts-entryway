@@ -417,8 +417,10 @@ export const forkSurface = deepFreeze({
     perLoadPerDestinationUrl: {
       // The wizard's one request to the chosen destination, decided by
       // plan 012 U-1 (supervisors, 2026-12-05): admitted exactly, matched on
-      // status and error name, never on the message. Admitted only for the
-      // A0' preflight runs (U-1), never for the departure run (C7).
+      // status and error name, never on the message. D-CR-2 (2026-12-07)
+      // extends outward departure to admit the A0' Spaces probes plus at most
+      // one refused unauthenticated destination probe inside migrate(), while
+      // the no-fallback control variant stays fail-closed.
       targetPost: {
         origin: "target",
         method: "POST",

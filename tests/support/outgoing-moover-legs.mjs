@@ -487,10 +487,16 @@ export function resourceNonceLeg(records) {
 // every document load with a session sent exactly one logical managed read
 // (the admission lets a read follow only its own load's answered post, so one
 // read per load also means one post per load), and the destination probe was
-// sent exactly once. A failed admission names its rule as the step. The counts
-// are taken from the records, with a nonce challenge that precedes a read
-// folded into that read.
-export function spacesLeg(records, destinationMarks) {
+// sent once (or, under D-CR-2 outward departure with
+// `allowTransferDestinationProbe` / `transferStartSeq`, once before transfer
+// plus at most one refused unauthenticated destination probe inside transfer).
+// A failed admission names its rule as the step. The counts are taken from the
+// records, with a nonce challenge that precedes a read folded into that read.
+export function spacesLeg(
+  records,
+  destinationMarks,
+  { allowTransferDestinationProbe = false, transferStartSeq = null } = {},
+) {
   const ofKind = (kind) => records.filter((record) => record.kind === kind);
   const { mayBePrecededBy } = forkSurface.spaces.perLoadWithSession.managedRead;
   const challenge = ({ facts }) =>
@@ -504,7 +510,10 @@ export function spacesLeg(records, destinationMarks) {
     "spaces-target-posts": ofKind("space-target-post").length,
   };
   return runLeg(counts, (reach) => {
-    const admission = evaluateSpacesAdmission(records, destinationMarks);
+    const admission = evaluateSpacesAdmission(records, destinationMarks, {
+      allowTransferDestinationProbe,
+      transferStartSeq,
+    });
     reach(admission.ok ? "await-spaces-admission" : `await-${admission.rule}`);
     assert.ok(admission.ok, "the per-load Spaces admission holds");
     reach("await-spaces-managed-per-load");
@@ -512,7 +521,74 @@ export function spacesLeg(records, destinationMarks) {
     assert.ok(loadsWithSession > 0, "a load with a session was observed");
     assert.equal(managedReads, loadsWithSession);
     reach("await-spaces-target-post");
-    assert.equal(admission.counts.targetPosts, 1);
+    if (transferStartSeq !== null) {
+      const preTransferTargetPosts = ofKind("space-target-post").filter(
+        (record) => record.seq < transferStartSeq,
+      ).length;
+      assert.equal(preTransferTargetPosts, 1);
+      assert.ok(
+        admission.counts.targetPosts >= 1 && admission.counts.targetPosts <= 2,
+      );
+    } else if (allowTransferDestinationProbe) {
+      assert.ok(
+        admission.counts.targetPosts >= 1 && admission.counts.targetPosts <= 2,
+      );
+    } else {
+      assert.equal(admission.counts.targetPosts, 1);
+    }
+  });
+}
+
+// D-CR-2 operation filter for outward departure (`onlyOperations`): verifies
+// that every recorded Spaces request satisfies `evaluateSpacesAdmission`
+// (A0' rules plus at most one refused unauthenticated destination probe inside
+// transfer), and then strips ONLY the recorder-verified `space-managed-post`
+// and `space-target-post` attempts from `attempts` so `matchDepartureAttempts`
+// still accounts for every remaining operation write. Refuses any extra,
+// credentialed, wrong-body, wrong-status, or unexpected Spaces call.
+const admittedSpacesPostKinds = new Set([
+  "space-managed-post",
+  "space-target-post",
+]);
+
+function recordForAttempt(attempt, records) {
+  if (Number.isInteger(attempt.seq))
+    return records.find((record) => record.seq === attempt.seq);
+  assert.ok(
+    Number.isInteger(attempt.ordinal),
+    "each operation attempt must carry a recorder seq or ordinal",
+  );
+  return records.filter(
+    (record) =>
+      record.origin === attempt.origin &&
+      record.pathname === attempt.pathname &&
+      record.method === attempt.method,
+  )[attempt.ordinal];
+}
+
+export function admitDepartureSpacesOperations(
+  attempts,
+  records,
+  destinationMarks = [],
+  { transferStartSeq = null } = {},
+) {
+  const admission = evaluateSpacesAdmission(records, destinationMarks, {
+    allowTransferDestinationProbe: true,
+    transferStartSeq,
+  });
+  assert.ok(
+    admission.ok,
+    `departure Spaces admission failed: ${admission.rule ?? "unknown"}`,
+  );
+  assert.ok(
+    admission.counts.loadsWithSession > 0 &&
+      admission.counts.managedReads === admission.counts.loadsWithSession,
+    "every session load must complete its managed Spaces probe",
+  );
+  return attempts.filter((attempt) => {
+    const record = recordForAttempt(attempt, records);
+    assert.ok(record, "operation attempt must match a recorded request");
+    return !admittedSpacesPostKinds.has(record.kind);
   });
 }
 

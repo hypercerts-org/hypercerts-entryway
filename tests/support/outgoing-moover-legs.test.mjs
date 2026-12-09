@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { fakeExchanges } from "./outgoing-moover-fake-exchanges.mjs";
 import { forkOrigin } from "./outgoing-moover-gate.mjs";
 import {
+  admitDepartureSpacesOperations,
   callbackLeg,
   codeExchangeLeg,
   controlAttemptLeg,
@@ -2606,4 +2607,251 @@ test("the wrong origin's answered read is a zero-move foreign response unless th
     records.filter(({ origin }) => origin !== wrongOrigin),
   );
   assert.equal(filtered.ok, true);
+});
+
+// ---- D-CR-2 outward departure Spaces admission ----
+
+async function recordDepartureTransfer({
+  preTransferProbes = 1,
+  inTransferProbes = [{}],
+  extraEmit,
+} = {}) {
+  const ex = fakeExchanges();
+  const recorder = createTrafficRecorder(runtime);
+  ex.connect(recorder);
+  openLoad(ex, "/oauth/callback?code=z", 302);
+  emitSession(ex);
+  post(ex, `${runtime.managed}${spacePost}`, {
+    requestBody: "{}",
+    headers: proof,
+    status: 400,
+    body: '{"error":"InvalidRequest"}',
+  });
+  get(ex, `${runtime.managed}/xrpc/com.atproto.space.listSpaces?limit=1`, {
+    headers: proof,
+    status: 403,
+    body: '{"error":"ScopeMissingError"}',
+  });
+  recorder.markDestinationChosen();
+  const emitTargetProbe = ({
+    headers = {},
+    status = 400,
+    body = '{"error":"InvalidRequest"}',
+    requestBody = "{}",
+    respond = true,
+  } = {}) =>
+    post(ex, `${runtime.target}${spacePost}`, {
+      requestBody,
+      headers,
+      status,
+      body,
+      respond,
+    });
+  for (let i = 0; i < preTransferProbes; i += 1) emitTargetProbe();
+  const transferStartSeq = recorder.position();
+  for (const probe of inTransferProbes) emitTargetProbe(probe);
+  post(ex, `${runtime.target}/xrpc/com.atproto.server.createAccount`, {
+    status: 200,
+  });
+  post(ex, `${runtime.target}/xrpc/com.atproto.repo.importRepo`, {
+    status: 200,
+  });
+  post(ex, `${runtime.target}/xrpc/com.atproto.repo.uploadBlob`, {
+    status: 200,
+  });
+  post(
+    ex,
+    `${runtime.managed}/xrpc/com.atproto.identity.requestPlcOperationSignature`,
+    { status: 200 },
+  );
+  extraEmit?.(ex);
+  const records = await recorder.snapshot();
+  const operationAttempts = records
+    .filter(
+      (record) =>
+        record.method === "POST" && record.pathname.startsWith("/xrpc/"),
+    )
+    .map((record) => ({
+      seq: record.seq,
+      origin: record.origin,
+      pathname: record.pathname,
+      method: record.method,
+      result: record.facts?.rejection ?? { status: record.facts?.status },
+    }));
+  return {
+    records,
+    destinationMarks: recorder.destinationMarks(),
+    transferStartSeq,
+    operationAttempts,
+  };
+}
+
+test("D-CR-2 spacesLeg admits one refused destination probe inside transfer and refuses a second or non-400 probe", async () => {
+  const single = await recordDepartureTransfer({ inTransferProbes: [{}] });
+  const pass = spacesLeg(single.records, single.destinationMarks, {
+    transferStartSeq: single.transferStartSeq,
+  });
+  assert.equal(pass.ok, true);
+  assert.equal(pass.counts["spaces-target-posts"], 2);
+
+  // Default A0' spacesLeg stays strict (1 destination probe max).
+  const strictA0 = spacesLeg(single.records, single.destinationMarks);
+  assert.equal(strictA0.ok, false);
+  assert.equal(strictA0.step, "await-space-target-post-repeated");
+
+  // Zero in-transfer destination probes also passes D-CR-2.
+  const noneInTransfer = await recordDepartureTransfer({
+    inTransferProbes: [],
+  });
+  assert.equal(
+    spacesLeg(noneInTransfer.records, noneInTransfer.destinationMarks, {
+      transferStartSeq: noneInTransfer.transferStartSeq,
+    }).ok,
+    true,
+  );
+
+  // Two in-transfer destination probes fail closed.
+  const repeated = await recordDepartureTransfer({
+    inTransferProbes: [{}, {}],
+  });
+  const repeatedLeg = spacesLeg(repeated.records, repeated.destinationMarks, {
+    transferStartSeq: repeated.transferStartSeq,
+  });
+  assert.equal(repeatedLeg.ok, false);
+  assert.equal(repeatedLeg.step, "await-space-target-post-repeated");
+
+  // Non-400 (200) or credentialed in-transfer probe fails closed.
+  const ok200 = await recordDepartureTransfer({
+    inTransferProbes: [{ status: 200, body: "{}" }],
+  });
+  const ok200Leg = spacesLeg(ok200.records, ok200.destinationMarks, {
+    transferStartSeq: ok200.transferStartSeq,
+  });
+  assert.equal(ok200Leg.ok, false);
+  assert.equal(ok200Leg.step, "await-space-target-post-answer");
+
+  const credentialed = await recordDepartureTransfer({
+    inTransferProbes: [{ headers: { authorization: "DPoP t" } }],
+  });
+  const credLeg = spacesLeg(
+    credentialed.records,
+    credentialed.destinationMarks,
+    { transferStartSeq: credentialed.transferStartSeq },
+  );
+  assert.equal(credLeg.ok, false);
+  assert.equal(credLeg.step, "await-space-target-post-credentials");
+
+  // Missing pre-transfer destination probe fails await-spaces-target-post.
+  const missingPre = await recordDepartureTransfer({
+    preTransferProbes: 0,
+    inTransferProbes: [{}],
+  });
+  const missingPreLeg = spacesLeg(
+    missingPre.records,
+    missingPre.destinationMarks,
+    { transferStartSeq: missingPre.transferStartSeq },
+  );
+  assert.equal(missingPreLeg.ok, false);
+  assert.equal(missingPreLeg.step, "await-spaces-target-post");
+});
+
+test("D-CR-2 admitDepartureSpacesOperations strips only admitted Spaces probes and fails closed on violations", async () => {
+  const valid = await recordDepartureTransfer({ inTransferProbes: [{}] });
+  const remaining = admitDepartureSpacesOperations(
+    valid.operationAttempts,
+    valid.records,
+    valid.destinationMarks,
+    { transferStartSeq: valid.transferStartSeq },
+  );
+  assert.deepEqual(
+    remaining.map(({ origin, pathname }) => [origin, pathname]),
+    [
+      [runtime.target, "/xrpc/com.atproto.server.createAccount"],
+      [runtime.target, "/xrpc/com.atproto.repo.importRepo"],
+      [runtime.target, "/xrpc/com.atproto.repo.uploadBlob"],
+      [
+        runtime.managed,
+        "/xrpc/com.atproto.identity.requestPlcOperationSignature",
+      ],
+    ],
+  );
+
+  // Ordinal-based matching (used by browserTraffic in outgoing-moover-journey.spec.mjs).
+  const byOrdinal = [];
+  const counts = new Map();
+  for (const attempt of valid.operationAttempts) {
+    const key = `${attempt.method} ${attempt.origin}${attempt.pathname}`;
+    const ordinal = counts.get(key) ?? 0;
+    counts.set(key, ordinal + 1);
+    const { seq: _seq, ...withoutSeq } = attempt;
+    byOrdinal.push({ ...withoutSeq, ordinal });
+  }
+  const remainingByOrdinal = admitDepartureSpacesOperations(
+    byOrdinal,
+    valid.records,
+    valid.destinationMarks,
+    { transferStartSeq: valid.transferStartSeq },
+  );
+  assert.equal(remainingByOrdinal.length, 4);
+
+  // Refused: second in-transfer destination probe.
+  const repeated = await recordDepartureTransfer({
+    inTransferProbes: [{}, {}],
+  });
+  assert.throws(
+    () =>
+      admitDepartureSpacesOperations(
+        repeated.operationAttempts,
+        repeated.records,
+        repeated.destinationMarks,
+        { transferStartSeq: repeated.transferStartSeq },
+      ),
+    /space-target-post-repeated/,
+  );
+
+  // Refused: 200 response on destination probe.
+  const status200 = await recordDepartureTransfer({
+    inTransferProbes: [{ status: 200, body: "{}" }],
+  });
+  assert.throws(
+    () =>
+      admitDepartureSpacesOperations(
+        status200.operationAttempts,
+        status200.records,
+        status200.destinationMarks,
+        { transferStartSeq: status200.transferStartSeq },
+      ),
+    /space-target-post-answer/,
+  );
+
+  // Refused: unexpected Space write inside transfer.
+  const extraSpace = await recordDepartureTransfer({
+    inTransferProbes: [{}],
+    extraEmit: (ex) =>
+      post(ex, `${runtime.target}/xrpc/com.atproto.space.importSpaceMeta`, {
+        status: 400,
+      }),
+  });
+  assert.throws(
+    () =>
+      admitDepartureSpacesOperations(
+        extraSpace.operationAttempts,
+        extraSpace.records,
+        extraSpace.destinationMarks,
+        { transferStartSeq: extraSpace.transferStartSeq },
+      ),
+    /space-other-method/,
+  );
+
+  // Refused: control-style zeroMoveLeg (spacesJudgedByRun: false) stays fail-closed
+  // on the pre-transfer Spaces probes while spacesJudgedByRun: true admits them.
+  const preTransferRecords = valid.records.filter(
+    (record) => record.seq < valid.transferStartSeq,
+  );
+  assert.equal(zeroMoveLeg(preTransferRecords).ok, false);
+  assert.equal(zeroMoveLeg(preTransferRecords).step, "await-zero-move-spaces");
+  assert.equal(
+    zeroMoveLeg(preTransferRecords, { spacesJudgedByRun: true }).ok,
+    true,
+  );
 });

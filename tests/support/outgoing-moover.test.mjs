@@ -10,7 +10,8 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Secp256k1Keypair } from "@atproto/crypto";
+import { cidForCbor } from "@atproto/common";
+import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
 import {
   assertLocalDepartureEnvironment,
@@ -42,6 +43,7 @@ import {
   moveSettings,
   observePartial,
   sessionObservation,
+  sourceHead,
 } from "./helpers/outgoing-moover.mjs";
 import { consumeRunnerDeparture } from "./run-outgoing-moover.mjs";
 
@@ -742,6 +744,297 @@ test("moveSettings permits only destination host replacement with separate order
         sig: "forged",
       },
       audit: [],
+    }),
+  );
+});
+
+test("sourceHead, moveSettings, assertSuccessor and assertPlcDocument enforce #atproto_kem and cooperative settlement key retirement", async () => {
+  const [
+    offlineKeypair,
+    hotKeypair,
+    generatedKeypair,
+    stockKeypair,
+    destRepoKeypair,
+    sourceRepoKeypair,
+    extraKeypair,
+  ] = await Promise.all(
+    Array.from({ length: 7 }, () => Secp256k1Keypair.create()),
+  );
+  const [sourceKemKeypair, destKemKeypair] = await Promise.all([
+    P256Keypair.create(),
+    P256Keypair.create(),
+  ]);
+  const offline = offlineKeypair.did();
+  const hot = hotKeypair.did();
+  const generated = generatedKeypair.did();
+  const stockKey = stockKeypair.did();
+  const destRepo = destRepoKeypair.did();
+  const sourceRepo = sourceRepoKeypair.did();
+  const sourceKem = sourceKemKeypair.did();
+  const destKem = destKemKeypair.did();
+  const extra = extraKeypair.did();
+
+  const sourceOrigin = routes.destinationUrls[0];
+  const destination = routes.sourceUrl;
+  const sourceHandle = "out-source.entryway.atmosbox.test";
+  const destHandle = "out-dest.pds3.atmosbox.test";
+  const config = {
+    plcRecoveryKeyDid: offline,
+    plcRotationKeyDid: hot,
+  };
+
+  const makeGenesis = async (withSourceKem) => {
+    const unsigned = {
+      type: "plc_operation",
+      prev: null,
+      rotationKeys: [offline, hot],
+      verificationMethods: {
+        atproto: sourceRepo,
+        ...(withSourceKem ? { atproto_kem: sourceKem } : {}),
+      },
+      alsoKnownAs: [`at://${sourceHandle}`],
+      services: {
+        atproto_pds: {
+          type: "AtprotoPersonalDataServer",
+          endpoint: sourceOrigin,
+        },
+      },
+    };
+    const operation = await plc.addSignature(unsigned, hotKeypair);
+    const did = await plc.didForCreateOp(operation);
+    const cid = String(await cidForCbor(operation));
+    const document = plc.formatDidDoc({ did, ...operation });
+    const audit = [{ did, cid, operation, nullified: false }];
+    const read = async (suffix = "") => {
+      if (suffix === "") return document;
+      if (suffix === "/log/last") return operation;
+      if (suffix === "/log/audit") return audit;
+      throw new Error(`unexpected suffix ${suffix}`);
+    };
+    const initial = await sourceHead(read, {
+      did,
+      handle: sourceHandle,
+      source: sourceOrigin,
+      config,
+    });
+    assert.equal(initial.kemKey, withSourceKem ? sourceKem : null);
+    return { did, initial };
+  };
+
+  const makeRecommendation = (kemKey) => ({
+    verificationMethods: {
+      atproto: destRepo,
+      ...(kemKey === undefined ? {} : { atproto_kem: kemKey }),
+    },
+    rotationKeys: [stockKey],
+    services: {
+      atproto_pds: { type: "AtprotoPersonalDataServer", endpoint: destination },
+    },
+    alsoKnownAs: [`at://${destHandle}`],
+  });
+
+  const signMove = async (did, initial, expected) => {
+    const operation = await plc.addSignature(
+      { type: "plc_operation", prev: initial.cid, ...expected },
+      hotKeypair,
+    );
+    const cid = String(await cidForCbor(operation));
+    const audit = [
+      { did, cid: initial.cid, operation: initial.operation, nullified: false },
+      { did, cid, operation, nullified: false },
+    ];
+    const document = plc.formatDidDoc({ did, ...operation });
+    return { operation, audit, document };
+  };
+
+  // (a) Destination with #atproto_kem succeeds under cooperative settlement
+  //     (dropping operatorOffline and formerHot, keeping [fresh, stockKey]).
+  const withSourceKem = await makeGenesis(true);
+  const expectedWithKem = moveSettings(
+    withSourceKem.initial,
+    makeRecommendation(destKem),
+    {
+      destination,
+      handle: destHandle,
+      destinationRotationKey: stockKey,
+      selected: [generated, stockKey],
+      cooperativeSettlement: true,
+    },
+  );
+  assert.deepEqual(expectedWithKem.rotationKeys, [generated, stockKey]);
+  assert.equal(expectedWithKem.verificationMethods.atproto_kem, destKem);
+  const signedWithKem = await signMove(
+    withSourceKem.did,
+    withSourceKem.initial,
+    expectedWithKem,
+  );
+  await assertSuccessor({
+    initial: withSourceKem.initial,
+    expected: expectedWithKem,
+    did: withSourceKem.did,
+    cooperativeSettlement: true,
+    ...signedWithKem,
+  });
+
+  // (b) Destination with no #atproto_kem succeeds (both with and without source KEM).
+  for (const genesis of [withSourceKem, await makeGenesis(false)]) {
+    const expectedNoKem = moveSettings(
+      genesis.initial,
+      makeRecommendation(undefined),
+      {
+        destination,
+        handle: destHandle,
+        destinationRotationKey: stockKey,
+        selected: [generated, stockKey],
+        cooperativeSettlement: true,
+      },
+    );
+    assert.deepEqual(expectedNoKem.verificationMethods, { atproto: destRepo });
+    const signedNoKem = await signMove(
+      genesis.did,
+      genesis.initial,
+      expectedNoKem,
+    );
+    await assertSuccessor({
+      initial: genesis.initial,
+      expected: expectedNoKem,
+      did: genesis.did,
+      cooperativeSettlement: true,
+      ...signedNoKem,
+    });
+    // Document with an unexpected #atproto_kem fails when destination recommended none.
+    const docWithUnexpectedKem = plc.formatDidDoc({
+      did: genesis.did,
+      ...expectedNoKem,
+      verificationMethods: { atproto: destRepo, atproto_kem: destKem },
+    });
+    assert.throws(() =>
+      assertPlcDocument(docWithUnexpectedKem, genesis.did, expectedNoKem),
+    );
+  }
+
+  // (c) Destination retaining former host's #atproto_kem (or any former managed key) fails.
+  for (const badKem of [
+    sourceKem,
+    sourceRepo,
+    destRepo,
+    offline,
+    hot,
+    generated,
+    stockKey,
+    "not-a-did-key",
+  ]) {
+    assert.throws(
+      () =>
+        moveSettings(withSourceKem.initial, makeRecommendation(badKem), {
+          destination,
+          handle: destHandle,
+          destinationRotationKey: stockKey,
+          selected: [generated, stockKey],
+          cooperativeSettlement: true,
+        }),
+      undefined,
+      `bad kemKey ${badKem}`,
+    );
+  }
+  // Extra unexpected verification method in recommendation is refused.
+  assert.throws(() =>
+    moveSettings(
+      withSourceKem.initial,
+      {
+        ...makeRecommendation(destKem),
+        verificationMethods: {
+          atproto: destRepo,
+          atproto_kem: destKem,
+          other: extra,
+        },
+      },
+      {
+        destination,
+        handle: destHandle,
+        destinationRotationKey: stockKey,
+        selected: [generated, stockKey],
+        cooperativeSettlement: true,
+      },
+    ),
+  );
+  // assertSuccessor and assertPlcDocument independently reject a former managed
+  // KEM key even if passed directly in expected.
+  const forgedWithFormerKem = {
+    ...makeRecommendation(sourceKem),
+    rotationKeys: [generated, stockKey],
+  };
+  const signedFormerKem = await signMove(
+    withSourceKem.did,
+    withSourceKem.initial,
+    forgedWithFormerKem,
+  );
+  await assert.rejects(
+    assertSuccessor({
+      initial: withSourceKem.initial,
+      expected: forgedWithFormerKem,
+      did: withSourceKem.did,
+      cooperativeSettlement: true,
+      ...signedFormerKem,
+    }),
+  );
+  assert.throws(() =>
+    assertPlcDocument(
+      signedFormerKem.document,
+      withSourceKem.did,
+      forgedWithFormerKem,
+      { retiredKeys: [sourceKem, sourceRepo, hot, offline] },
+    ),
+  );
+  // Document missing expected #atproto_kem fails.
+  assert.throws(() =>
+    assertPlcDocument(
+      plc.formatDidDoc({
+        did: withSourceKem.did,
+        ...expectedWithKem,
+        verificationMethods: { atproto: destRepo },
+      }),
+      withSourceKem.did,
+      expectedWithKem,
+    ),
+  );
+
+  // (d) Destination retaining operatorOffline fails under cooperative-settlement mode.
+  for (const badSelected of [
+    [generated, offline, stockKey],
+    [offline, stockKey],
+    [generated, offline],
+    [generated, hot, stockKey],
+    [sourceKem, stockKey],
+  ]) {
+    assert.throws(() =>
+      moveSettings(withSourceKem.initial, makeRecommendation(destKem), {
+        destination,
+        handle: destHandle,
+        destinationRotationKey: stockKey,
+        selected: badSelected,
+        cooperativeSettlement: true,
+      }),
+    );
+  }
+  // assertSuccessor also rejects a signed successor that retained operatorOffline
+  // when cooperativeSettlement is enabled.
+  const retainedOfflineExpected = {
+    ...makeRecommendation(destKem),
+    rotationKeys: [generated, offline, stockKey],
+  };
+  const signedRetainedOffline = await signMove(
+    withSourceKem.did,
+    withSourceKem.initial,
+    retainedOfflineExpected,
+  );
+  await assert.rejects(
+    assertSuccessor({
+      initial: withSourceKem.initial,
+      expected: retainedOfflineExpected,
+      did: withSourceKem.did,
+      cooperativeSettlement: true,
+      ...signedRetainedOffline,
     }),
   );
 });

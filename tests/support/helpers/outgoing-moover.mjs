@@ -34,11 +34,17 @@ const pdsService = (origin) => ({
 });
 
 function key(value) {
+  assert.equal(typeof value, "string");
   parseDidKey(value);
   return value;
 }
 
-export function assertPlcDocument(document, did, expected) {
+export function assertPlcDocument(
+  document,
+  did,
+  expected,
+  { retiredKeys = [] } = {},
+) {
   assert.equal(document.id, did);
   assert.deepEqual(document.alsoKnownAs, expected.alsoKnownAs);
   const localId = (id) =>
@@ -61,6 +67,28 @@ export function assertPlcDocument(document, did, expected) {
     getDidKeyFromMultibase(signing[0]),
     expected.verificationMethods.atproto,
   );
+  const kem = document.verificationMethod.filter(
+    ({ id }) => localId(id) === "#atproto_kem",
+  );
+  if (expected.verificationMethods.atproto_kem === undefined) {
+    assert.equal(kem.length, 0);
+  } else {
+    assert.equal(kem.length, 1);
+    assert.equal(kem[0].controller, did);
+    assert.equal(
+      getDidKeyFromMultibase(kem[0]),
+      expected.verificationMethods.atproto_kem,
+    );
+  }
+  if (retiredKeys.length > 0) {
+    const retired = new Set(retiredKeys);
+    for (const method of document.verificationMethod) {
+      assert.ok(
+        !retired.has(getDidKeyFromMultibase(method)),
+        "published DID document must not retain any former managed key",
+      );
+    }
+  }
 }
 
 function operationSettings(operation) {
@@ -85,15 +113,26 @@ export async function sourceHead(read, { did, handle, source, config }) {
     key(config.plcRotationKeyDid),
   ];
   assert.deepEqual(operation.rotationKeys, rotationKeys);
-  assert.equal(
-    new Set([...rotationKeys, key(operation.verificationMethods.atproto)]).size,
-    3,
-  );
+  const repoKey = key(operation.verificationMethods.atproto);
+  const kemKey =
+    operation.verificationMethods.atproto_kem === undefined
+      ? null
+      : key(operation.verificationMethods.atproto_kem);
+  assert.deepEqual(operation.verificationMethods, {
+    atproto: repoKey,
+    ...(kemKey === null ? {} : { atproto_kem: kemKey }),
+  });
+  const uniqueKeys = [
+    ...rotationKeys,
+    repoKey,
+    ...(kemKey === null ? [] : [kemKey]),
+  ];
+  assert.equal(new Set(uniqueKeys).size, uniqueKeys.length);
   await plc.assureValidSig(rotationKeys, operation);
   const cid = String(await cidForCbor(operation));
   assertDepartureAudit(audit, did, [{ cid, operation }]);
   assertPlcDocument(document, did, operation);
-  return { cid, operation };
+  return { cid, operation, kemKey };
 }
 
 export function assertDepartureAudit(audit, did, history) {
@@ -113,35 +152,58 @@ export function assertDepartureAudit(audit, did, history) {
   );
 }
 
+function formerKemKey(initial) {
+  const opKem = initial.operation.verificationMethods?.atproto_kem;
+  if (initial.kemKey != null && opKem !== undefined)
+    assert.equal(initial.kemKey, opKem);
+  const raw = initial.kemKey ?? opKem ?? null;
+  return raw === null ? null : key(raw);
+}
+
 export function moveSettings(
   initial,
   recommendation,
-  { destination, handle, destinationRotationKey, selected },
+  {
+    destination,
+    handle,
+    destinationRotationKey,
+    selected,
+    cooperativeSettlement = false,
+  },
 ) {
   const [operatorOffline, formerHot] = initial.operation.rotationKeys;
+  const formerRepo = key(initial.operation.verificationMethods.atproto);
+  const formerKem = formerKemKey(initial);
   const repoKey = key(recommendation.verificationMethods.atproto);
+  const kemKey =
+    recommendation.verificationMethods.atproto_kem === undefined
+      ? null
+      : key(recommendation.verificationMethods.atproto_kem);
   assert.deepEqual(recommendation, {
-    verificationMethods: { atproto: repoKey },
+    verificationMethods: {
+      atproto: repoKey,
+      ...(kemKey === null ? {} : { atproto_kem: kemKey }),
+    },
     rotationKeys: [key(destinationRotationKey)],
     services: pdsService(destination),
     alsoKnownAs: [`at://${handle}`],
   });
-  const rotationKeys = [
-    key(selected[0]),
-    operatorOffline,
-    destinationRotationKey,
+  const rotationKeys = cooperativeSettlement
+    ? [key(selected[0]), destinationRotationKey]
+    : [key(selected[0]), operatorOffline, destinationRotationKey];
+  // The fresh generated key leads and every active or retired key role is
+  // distinct. Under cooperative settlement both formerHot and operatorOffline
+  // leave so B1/B2 settlement qualifies; otherwise only formerHot leaves.
+  const distinctKeys = [
+    ...rotationKeys,
+    ...(cooperativeSettlement ? [operatorOffline] : []),
+    formerHot,
+    repoKey,
+    formerRepo,
+    ...(kemKey === null ? [] : [kemKey]),
+    ...(formerKem === null ? [] : [formerKem]),
   ];
-  // The fresh generated key leads; the former host operator retains offline
-  // authority. Only its hot key leaves, and neither is a repo signing key.
-  assert.equal(
-    new Set([
-      ...rotationKeys,
-      formerHot,
-      repoKey,
-      initial.operation.verificationMethods.atproto,
-    ]).size,
-    6,
-  );
+  assert.equal(new Set(distinctKeys).size, distinctKeys.length);
   assert.deepEqual(selected, rotationKeys);
   return { ...recommendation, rotationKeys };
 }
@@ -153,6 +215,7 @@ export async function assertSuccessor({
   audit,
   did,
   document,
+  cooperativeSettlement = false,
 }) {
   assert.deepEqual(
     Object.keys(operation).sort((a, b) => Number(a > b) - Number(a < b)),
@@ -169,12 +232,42 @@ export async function assertSuccessor({
   assert.equal(operation.type, "plc_operation");
   assert.equal(operation.prev, initial.cid);
   assert.deepEqual(operationSettings(operation), expected);
+  const [operatorOffline, formerHot] = initial.operation.rotationKeys;
+  const formerVerificationKeys = Object.values(
+    initial.operation.verificationMethods ?? {},
+  );
+  const formerKem = formerKemKey(initial);
+  const retiredVerificationKeys = new Set([
+    ...initial.operation.rotationKeys,
+    ...formerVerificationKeys,
+    ...(formerKem === null ? [] : [formerKem]),
+  ]);
+  const retiredRotationKeys = new Set([
+    ...(cooperativeSettlement ? [operatorOffline] : []),
+    formerHot,
+    ...formerVerificationKeys,
+    ...(formerKem === null ? [] : [formerKem]),
+  ]);
+  for (const verificationKey of Object.values(operation.verificationMethods)) {
+    assert.ok(
+      !retiredVerificationKeys.has(verificationKey),
+      "successor operation verificationMethods must not retain any former managed key",
+    );
+  }
+  for (const rotationKey of operation.rotationKeys) {
+    assert.ok(
+      !retiredRotationKeys.has(rotationKey),
+      "successor operation rotationKeys must not retain any retired managed key",
+    );
+  }
   // The expected signer is the former host's hot key, not merely any key on
   // the old head (which also contains the operator-held offline key).
   await plc.assureValidSig([initial.operation.rotationKeys[1]], operation);
   const cid = String(await cidForCbor(operation));
   assertDepartureAudit(audit, did, [initial, { cid, operation }]);
-  assertPlcDocument(document, did, expected);
+  assertPlcDocument(document, did, expected, {
+    retiredKeys: [...retiredVerificationKeys],
+  });
 }
 
 export async function verifiedRepo(origin, did, inventory, signingKey, token) {
