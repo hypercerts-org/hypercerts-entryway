@@ -4,6 +4,7 @@ import { DomainError } from "../../accounts/errors.js";
 import type { OperationOwnership } from "../../accounts/operation-ownership.js";
 import type { snapshotPdsRegistryVerifier } from "../../pds/registry-targets.mjs";
 import { canonicalJson } from "../../plc/canonical.js";
+import { isTransientPartialHoldReason } from "../../plc/departure-key-policy.js";
 import { PlcError } from "../../plc/errors.js";
 import type { CustodyObservation } from "../../plc/types.js";
 import type { AuthorityDatabase } from "../connection.js";
@@ -179,11 +180,18 @@ export type DepartureDependencies = {
   directoryUrl: string;
   placement: ReturnType<typeof createPdsPlacement>;
   registryVerifier: ReturnType<typeof snapshotPdsRegistryVerifier>;
-  managedRotationKeys?: readonly string[] | undefined;
+  managedRotationKeys: readonly string[];
+};
+
+export type ObserveDepartureOptions = {
+  /** When true (used by automatic background triggers), transient partial-move
+   * states return `deferred` instead of persisting a terminal hold row. */
+  deferTransientHolds?: boolean | undefined;
 };
 
 type DepartureResult =
   | { kind: "unqualified" }
+  | { kind: "deferred"; reason: string; observedHeadCid: string | null }
   | { kind: "held"; hold: DepartureHoldRecord }
   | { kind: "applied" | "already-settled"; record: DepartureRecord };
 
@@ -270,7 +278,10 @@ export function createAccountDepartureSettlement(
   dependencies: DepartureDependencies,
   verify: VerifyDeparture,
 ): {
-  observeAndSettle(did: string): Promise<DepartureResult>;
+  observeAndSettle(
+    did: string,
+    options?: ObserveDepartureOptions,
+  ): Promise<DepartureResult>;
   readDeparture(
     did: string,
     hostingGeneration: number,
@@ -495,12 +506,16 @@ export function createAccountDepartureSettlement(
 
   async function verifyAndSettle(
     expected: ReadonlyDepartureExpectation,
+    options: ObserveDepartureOptions = {},
   ): Promise<DepartureResult> {
     let open = true;
     let used = false;
     let holdUsed = false;
     let settled: DepartureRecord | undefined;
     let held: DepartureHoldRecord | undefined;
+    let deferred:
+      | { reason: string; observedHeadCid: string | null }
+      | undefined;
     let admission: Promise<DepartureRecord> | undefined;
     let holdAdmission: Promise<DepartureHoldRecord> | undefined;
     const assertOpen = () => requireQualification(open);
@@ -526,12 +541,26 @@ export function createAccountDepartureSettlement(
       if (!open || holdUsed || settled)
         return Promise.reject(new UnqualifiedDeparture());
       holdUsed = true;
+      const cleaned = copyHoldInput(input);
+      if (
+        options.deferTransientHolds &&
+        isTransientPartialHoldReason(cleaned.reason)
+      ) {
+        deferred = cleaned;
+        return Promise.resolve({
+          did: expected.did,
+          hosting_generation: expected.hostingGeneration,
+          source_host_id: expected.source.hostId,
+          source_revision: expected.source.savedRevision,
+          operation_id: expected.claim.operationId,
+          reason: cleaned.reason,
+          observed_head_cid: cleaned.observedHeadCid,
+          created_at_ms: expected.capturedAtMs,
+          updated_at_ms: expected.capturedAtMs,
+        });
+      }
       holdAdmission = (async () => {
-        const record = await recordHold(
-          expected,
-          copyHoldInput(input),
-          assertOpen,
-        );
+        const record = await recordHold(expected, cleaned, assertOpen);
         held = record;
         return record;
       })();
@@ -551,6 +580,7 @@ export function createAccountDepartureSettlement(
       await holdAdmission?.catch(() => undefined);
     }
     if (settled) return { kind: "applied", record: settled };
+    if (deferred) return { kind: "deferred", ...deferred };
     if (held) return { kind: "held", hold: held };
     if (failure) throw failure.error;
     if (holdAdmission) return { kind: "held", hold: await holdAdmission };
@@ -618,7 +648,7 @@ export function createAccountDepartureSettlement(
 
   return {
     readDeparture,
-    async observeAndSettle(did) {
+    async observeAndSettle(did, options) {
       if (ownership.currentClaim)
         throw new DomainError(
           "OperationScopeMismatch",
@@ -643,7 +673,7 @@ export function createAccountDepartureSettlement(
         try {
           const captured = await captureExpectation(did);
           if ("outcome" in captured) return captured.outcome;
-          return await verifyAndSettle(captured.expected);
+          return await verifyAndSettle(captured.expected, options);
         } catch (error) {
           if (error instanceof UnqualifiedDeparture)
             return { kind: "unqualified" };

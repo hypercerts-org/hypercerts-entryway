@@ -60,6 +60,8 @@ The following table lists the core identity, signing, and administrator environm
 | `PLC_ROTATION_KEY_HEX` | yes | yes | from the generator | |
 | `PLC_ROTATION_KEY_DID` | yes | no | from the generator | |
 | `PLC_RECOVERY_KEY_DID` | yes | no | from the generator | Keep the private key offline. |
+| `HISTORICAL_PLC_ROTATION_KEY_DIDS` | no | no | `did:key:…` | Comma-separated retired Entryway hot PLC rotation keys (`historicalPlcRotationKeyDids`). Excluded from user-key departure attribution. |
+| `HISTORICAL_PLC_RECOVERY_KEY_DIDS` | no | no | `did:key:…` | Comma-separated retired operator offline PLC recovery keys (`historicalPlcRecoveryKeyDids`). Excluded from user-key departure attribution. |
 | `OAUTH_DPOP_SECRET` | yes | yes | from the generator | |
 | `BETTER_AUTH_SECRET` | yes | yes | from the generator | |
 | `ADMIN_PASSWORD` | yes | yes | from the generator | Headless XRPC admin fallback, `com.atproto.admin.*`, `/_ready`, and `/_operations/*`. |

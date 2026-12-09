@@ -17,6 +17,9 @@ export type Candidate = {
   /** The kinds of reference that refuse the candidate. Every kind refuses
    * when absent: associating a host asks it so. */
   refusing?: ReadonlySet<ReferenceKind> | undefined;
+  /** Optional configured managed PLC rotation keys (current + historical)
+   * supplied by callers that have runtime configuration. */
+  managedRotationKeys?: readonly string[] | undefined;
 };
 type Evidence = {
   reservations: Rows<"pds_placement_reservations">;
@@ -52,6 +55,7 @@ export type ProofContext = Evidence &
   Indexes & {
     canonicalDid: (value: string) => string;
     canonicalEndpoint: (value: string) => string;
+    managedRotationKeys?: readonly string[] | undefined;
   };
 type CustodyObservation = ReturnType<typeof validateCustodyObservation>;
 type CustodyInventory = ReturnType<typeof validateCustodyInventory>;
@@ -879,6 +883,7 @@ export async function assertOperationsDecoded(
     ...indexes,
     canonicalDid: candidate.canonicalDid,
     canonicalEndpoint: candidate.canonicalEndpoint,
+    managedRotationKeys: candidate.managedRotationKeys,
   };
   const { groups, otherState, stray } = partitionEvidence(evidence, indexes);
   const all = [...groups.values()];

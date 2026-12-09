@@ -3,6 +3,10 @@ import { and, asc, eq } from "drizzle-orm";
 import { DomainError } from "../../accounts/errors.js";
 import { requestDigest } from "../../accounts/operation-ownership.js";
 import { canonicalJson } from "../../plc/canonical.js";
+import {
+  addManagedGenesisKeys,
+  addManagedInventoryKeys,
+} from "../../plc/departure-key-policy.js";
 import { publicRotationKey, registryPlcEndpoint } from "../../plc/policy.js";
 import type { CustodyInventory } from "../../plc/types.js";
 import type { AuthorityDatabase } from "../connection.js";
@@ -118,42 +122,6 @@ function addValidatedRotationKey(target: Set<string>, key: unknown): void {
   }
 }
 
-function addPayloadManagedGenesisKeys(
-  target: Set<string>,
-  payload: Record<string, unknown>,
-): void {
-  if (!Array.isArray(payload.genesisRotationKeys)) return;
-  const keys = payload.genesisRotationKeys.filter(
-    (entry): entry is string => typeof entry === "string" && entry.length > 0,
-  );
-  // Entryway genesis places [offline, hot] last, after any optional user key.
-  for (const key of keys.slice(-2)) target.add(key);
-  const userKey =
-    typeof payload.recoveryKey === "string" && payload.recoveryKey.length > 0
-      ? payload.recoveryKey
-      : null;
-  for (const key of keys) {
-    if (key !== userKey) target.add(key);
-  }
-}
-
-function addInventoryManagedKeys(
-  target: Set<string>,
-  inventory: CustodyInventory | null,
-): void {
-  if (!inventory) return;
-  for (const item of inventory.keys) {
-    if (
-      item.purpose === "entryway-plc" ||
-      item.purpose === "operator-offline" ||
-      item.custodian === "entryway" ||
-      item.custodian === "operator"
-    ) {
-      target.add(item.keyReference);
-    }
-  }
-}
-
 function collectManagedRotationKeys(
   configured: readonly string[] | undefined,
   payload: Record<string, unknown>,
@@ -161,8 +129,12 @@ function collectManagedRotationKeys(
 ): string[] {
   const managed = new Set<string>();
   for (const key of configured ?? []) addValidatedRotationKey(managed, key);
-  addPayloadManagedGenesisKeys(managed, payload);
-  addInventoryManagedKeys(managed, inventory);
+  addManagedGenesisKeys(
+    managed,
+    payload.genesisRotationKeys,
+    payload.recoveryKey,
+  );
+  if (inventory) addManagedInventoryKeys(managed, inventory.keys);
   return [...managed].sort((left, right) => left.localeCompare(right));
 }
 

@@ -10,7 +10,8 @@ import { snapshotPdsRegistryVerifier } from "./pds/registry-targets.mjs";
 import { registryPdsFetch } from "./pds/registry-transport.mjs";
 import { createOperationOwnership } from "./accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "./database/drizzle/operation-ownership.js";
-import { genesisRotationKeys, publicRotationKey } from "./plc/policy.js";
+import { genesisRotationKeys } from "./plc/policy.js";
+import { parseConfiguredHistoricalPlcKeys } from "./plc/departure-key-policy.js";
 import { createDepartureVerifier } from "./plc/departure-verifier.js";
 import { createOpportunisticDepartureObserver } from "./plc/opportunistic-departure.js";
 import {
@@ -27,26 +28,8 @@ import { createStatusChange } from "./features/account-settings/change-status.mj
 import { createDeletion } from "./features/account-deletion/delete-account.mjs";
 import { createAccountReconciler } from "./reconcile-accounts.mjs";
 
-function readConfiguredHistoricalKeys(value, fieldName) {
-  if (value === undefined) return [];
-  if (!Array.isArray(value))
-    throw new DomainError(
-      "InvalidPlcConfiguration",
-      500,
-      `${fieldName} must be an array of did:key strings`,
-    );
-  return value.map((entry) => {
-    try {
-      return publicRotationKey(entry);
-    } catch {
-      throw new DomainError(
-        "InvalidPlcConfiguration",
-        500,
-        `${fieldName} must contain valid did:key public rotation keys`,
-      );
-    }
-  });
-}
+const invalidPlcConfiguration = (message) =>
+  new DomainError("InvalidPlcConfiguration", 500, message);
 
 // Composition only: each operation and its mutable state live with its feature.
 export async function createAccounts({
@@ -135,13 +118,15 @@ export async function createAccounts({
     config.plcRecoveryKeyDid,
     plcSigner.publicKey(),
     ...(config.plcRotationKeyDid ? [config.plcRotationKeyDid] : []),
-    ...readConfiguredHistoricalKeys(
+    ...parseConfiguredHistoricalPlcKeys(
       config.historicalPlcRotationKeyDids,
       "historicalPlcRotationKeyDids",
+      invalidPlcConfiguration,
     ),
-    ...readConfiguredHistoricalKeys(
+    ...parseConfiguredHistoricalPlcKeys(
       config.historicalPlcRecoveryKeyDids,
       "historicalPlcRecoveryKeyDids",
+      invalidPlcConfiguration,
     ),
   ];
   const departureQueries = createAccountDepartureQueries(db);
@@ -166,7 +151,8 @@ export async function createAccounts({
   const maybeObserveDeparture = createOpportunisticDepartureObserver({
     queries: departureQueries,
     plcClient,
-    observeDeparture: departureSettlement.observeAndSettle,
+    observeDeparture: (did) =>
+      departureSettlement.observeAndSettle(did, { deferTransientHolds: true }),
     cooldownMs: opportunisticDepartureCooldownMs,
     now: opportunisticDepartureClock,
   });

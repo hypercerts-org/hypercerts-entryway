@@ -208,7 +208,7 @@ export async function createApp({
     abandon: (id) => migration.abandonUnstarted(id),
     sourceReadable,
     destinationEligible,
-    observeDeparture: accounts.observeDeparture,
+    observeDeparture: (did, options) => accounts.observeDeparture(did, options),
   });
   app.get("/_ready", async (req, res, next) => {
     try {

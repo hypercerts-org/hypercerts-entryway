@@ -685,6 +685,14 @@ test("account departure settlement may only be imported by compose-accounts whil
       `${directory}/account-departure-expectation.ts`,
       "import { settlement } from './account-departure.js'; export const leak = settlement;",
     ],
+    [
+      `${directory}/account-departure-expectation.ts`,
+      "import './account-departure-cutoff.js';",
+    ],
+    [
+      `${directory}/account-departure-evidence.ts`,
+      "import './account-departure-queries.js';",
+    ],
   ])
     assert.ok(
       f
@@ -715,7 +723,7 @@ test("account departure settlement may only be imported by compose-accounts whil
     ],
     [
       `${directory}/account-departure-expectation.ts`,
-      "import type { Departure } from './account-departure.js'; export type { Departure };",
+      "import type { Departure } from './account-departure.js'; import './account-departure-queries.js'; export type { Departure };",
     ],
   ])
     assert.deepEqual(f.check(file, source), [], file);

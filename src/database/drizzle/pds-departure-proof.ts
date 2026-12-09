@@ -2,6 +2,11 @@ import type { StoredRow } from "../executor.js";
 import { validateCustodyInventory } from "../../plc/custody.js";
 import { validateCustodyObservation } from "../../plc/custody-observation.js";
 import {
+  addManagedGenesisKeys,
+  addManagedInventoryKeys,
+  computeDepartureKeyPolicy,
+} from "../../plc/departure-key-policy.js";
+import {
   publicRotationKey,
   registryPlcEndpoint,
   validateHistoryOperation,
@@ -337,37 +342,6 @@ function canonicalEndpointOrUnmapped(
   }
 }
 
-function isManagedInventoryItem(item: {
-  purpose: string;
-  custodian: string;
-}): boolean {
-  return (
-    item.purpose === "entryway-plc" ||
-    item.purpose === "operator-offline" ||
-    item.custodian === "entryway" ||
-    item.custodian === "operator"
-  );
-}
-
-function addAccountManagedGenesisKeys(
-  target: Set<string>,
-  accountData: Record<string, unknown>,
-): void {
-  if (!Array.isArray(accountData.genesisRotationKeys)) return;
-  const keys = accountData.genesisRotationKeys.filter(
-    (entry): entry is string => typeof entry === "string" && entry.length > 0,
-  );
-  for (const key of keys.slice(-2)) target.add(key);
-  const userKey =
-    typeof accountData.recoveryKey === "string" &&
-    accountData.recoveryKey.length > 0
-      ? accountData.recoveryKey
-      : null;
-  for (const key of keys) {
-    if (key !== userKey) target.add(key);
-  }
-}
-
 function addInventoryManagedKeys(
   target: Set<string>,
   context: ProofContext,
@@ -381,9 +355,7 @@ function addInventoryManagedKeys(
     } catch {
       unmapped();
     }
-    for (const item of inventory.keys) {
-      if (isManagedInventoryItem(item)) target.add(item.keyReference);
-    }
+    addManagedInventoryKeys(target, inventory.keys);
   }
 }
 
@@ -495,15 +467,25 @@ function assertUserKeySignedProvenance(
   )
     unmapped();
 
-  const managedKeys = new Set<string>(anchorOp.rotationKeys.slice(-2));
-  addAccountManagedGenesisKeys(managedKeys, accountData);
+  const managedKeys = new Set<string>([
+    ...anchorOp.rotationKeys.slice(-2),
+    ...(context.managedRotationKeys ?? []),
+  ]);
+  addManagedGenesisKeys(
+    managedKeys,
+    accountData.genesisRotationKeys,
+    accountData.recoveryKey,
+  );
   addInventoryManagedKeys(managedKeys, context, receipt.did);
 
-  const preMoveVerificationKeys = new Set<string>(
-    preMoveOps.flatMap((op) => Object.values(op.verificationMethods)),
-  );
-  const preMoveRotationKeys = new Set<string>(
-    preMoveOps.flatMap((op) => op.rotationKeys),
+  const {
+    preMoveVerificationKeys,
+    retiredVerificationKeys: forbiddenVerificationKeys,
+    retiredRotationKeys: forbiddenRotationKeys,
+  } = computeDepartureKeyPolicy(
+    preMoveOps,
+    predecessorOp.rotationKeys,
+    managedKeys,
   );
   if (
     !predecessorOp.rotationKeys.includes(receipt.signer_key) ||
@@ -523,21 +505,6 @@ function assertUserKeySignedProvenance(
     context,
     receipt.source_plc_endpoint,
   );
-  const keptUserRotationKeys = new Set<string>(
-    predecessorOp.rotationKeys.filter(
-      (key) => !managedKeys.has(key) && !preMoveVerificationKeys.has(key),
-    ),
-  );
-  const forbiddenRotationKeys = new Set<string>([
-    ...managedKeys,
-    ...preMoveVerificationKeys,
-    ...[...preMoveRotationKeys].filter((key) => !keptUserRotationKeys.has(key)),
-  ]);
-  const forbiddenVerificationKeys = new Set<string>([
-    ...managedKeys,
-    ...preMoveVerificationKeys,
-    ...preMoveRotationKeys,
-  ]);
   for (const op of postMoveOps) {
     assertPostMoveEndpoint(op, canonicalSource, managedOrigins, context);
     assertPostMoveKeys(op, forbiddenRotationKeys, forbiddenVerificationKeys);
