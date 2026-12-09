@@ -775,7 +775,7 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY_K256_PUBLIC_KEY_DID=${trust.plcRotationKeyDid}`}</
         <dd>
           Retained sources: {retention.report.retention.retainedSources} · Reserved
           keys: {retention.report.retention.reservedKeys} · Deleted accounts: {retention
-            .report.retention.deletedAccounts}
+            .report.deletedAccounts}
         </dd>
       </dl>
 
@@ -822,7 +822,7 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY_K256_PUBLIC_KEY_DID=${trust.plcRotationKeyDid}`}</
             <input
               type="hidden"
               name="deletedAccounts"
-              value={retention.report.retention.deletedAccounts}
+              value={retention.report.deletedAccounts}
             />
             <Checkbox
               label="I understand returning migrated accounts to this PDS will no longer be possible"

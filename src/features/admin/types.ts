@@ -114,6 +114,7 @@ export interface AdminRetentionStatusView {
       provisioning: number;
       other?: number;
     };
+    deletedAccounts: number;
     operations: {
       claimedArrivals: number;
       outboundMoves: number;
@@ -123,7 +124,6 @@ export interface AdminRetentionStatusView {
     retention: {
       retainedSources: number;
       reservedKeys: number;
-      deletedAccounts: number;
       released: {
         releasedBy: string;
         releasedAt: number;

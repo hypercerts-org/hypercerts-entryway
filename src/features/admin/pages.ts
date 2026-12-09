@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import express from "express";
-import type { Express, Request, Response } from "express";
+import type { Express, NextFunction, Request, Response } from "express";
 import { rateLimit } from "express-rate-limit";
 import {
   renderAdminLogin,
@@ -161,6 +161,16 @@ export function mountAdminPages(options: {
     });
   };
 
+  const asyncRoute = (
+    fn: (req: Request, res: Response, next: NextFunction) => Promise<unknown>,
+  ) => {
+    return (req: Request, res: Response, next: NextFunction) => {
+      Promise.resolve(fn(req, res, next)).catch((error: unknown) =>
+        next(mapAdminHttpError(error)),
+      );
+    };
+  };
+
   const requireAdminPage = (
     handler: (
       req: Request,
@@ -168,10 +178,10 @@ export function mountAdminPages(options: {
       session: AdminSession,
     ) => Promise<unknown>,
   ) => {
-    return async (req: Request, res: Response) => {
+    return asyncRoute(async (req, res) => {
+      const session = await auth.readBrowserSession(req);
+      if (!session) return res.redirect(303, "/admin/login");
       try {
-        const session = await auth.readBrowserSession(req);
-        if (!session) return res.redirect(303, "/admin/login");
         await handler(req, res, session);
       } catch (error) {
         const mapped = mapAdminHttpError(error);
@@ -180,8 +190,6 @@ export function mountAdminPages(options: {
           status < 500
             ? errorText(mapped)
             : "An unexpected error occurred while loading the admin view.";
-        const session = await auth.readBrowserSession(req);
-        if (!session) return res.redirect(303, "/admin/login");
         await renderShell(req, res, session, {
           title: "Admin error",
           heading: "Error",
@@ -191,7 +199,7 @@ export function mountAdminPages(options: {
           flash: null,
         });
       }
-    };
+    });
   };
 
   const requireAdminPost = (
@@ -203,7 +211,7 @@ export function mountAdminPages(options: {
       body: Record<string, unknown>,
     ) => Promise<string | void>,
   ) => {
-    return async (req: Request, res: Response) => {
+    return asyncRoute(async (req, res) => {
       const session = await auth.readBrowserSession(req);
       if (!session) return res.redirect(303, "/admin/login");
       const body = (
@@ -230,30 +238,35 @@ export function mountAdminPages(options: {
           );
         }
       }
-    };
+    });
   };
 
   // --- Login / OAuth callback / Logout ---
-  app.get("/admin/login", adminLoginRateLimit, async (req, res) => {
-    const existing = await auth.readBrowserSession(req);
-    if (existing) return res.redirect(303, "/admin");
-    const csrf = auth.ensureLoginCsrf(req, res);
-    const phaseInfo = await currentPhase();
-    const error = typeof req.query.error === "string" ? req.query.error : null;
-    renderStandalone(
-      res,
-      "Admin sign in",
-      renderAdminLogin({ csrf, error, phase: phaseInfo.phase }).body,
-      200,
-      "https:",
-    );
-  });
+  app.get(
+    "/admin/login",
+    adminLoginRateLimit,
+    asyncRoute(async (req, res) => {
+      const existing = await auth.readBrowserSession(req);
+      if (existing) return res.redirect(303, "/admin");
+      const csrf = auth.ensureLoginCsrf(req, res);
+      const phaseInfo = await currentPhase();
+      const error =
+        typeof req.query.error === "string" ? req.query.error : null;
+      renderStandalone(
+        res,
+        "Admin sign in",
+        renderAdminLogin({ csrf, error, phase: phaseInfo.phase }).body,
+        200,
+        "https:",
+      );
+    }),
+  );
 
   app.post(
     "/admin/login",
     adminLoginRateLimit,
     formParser,
-    async (req, res) => {
+    asyncRoute(async (req, res) => {
       const body = (
         req.body && typeof req.body === "object" ? req.body : {}
       ) as Record<string, unknown>;
@@ -278,49 +291,53 @@ export function mountAdminPages(options: {
           "https:",
         );
       }
-    },
+    }),
   );
 
-  app.get("/admin/oauth/callback", adminLoginRateLimit, async (req, res) => {
-    const phaseInfo = await currentPhase();
-    try {
-      const outcome = await auth.completeCallback(req, res);
-      if (!outcome.authorized) {
+  app.get(
+    "/admin/oauth/callback",
+    adminLoginRateLimit,
+    asyncRoute(async (req, res) => {
+      const phaseInfo = await currentPhase();
+      try {
+        const outcome = await auth.completeCallback(req, res);
+        if (!outcome.authorized) {
+          const csrf = auth.ensureLoginCsrf(req, res);
+          return renderStandalone(
+            res,
+            "Not authorized",
+            renderAdminLogin({
+              csrf,
+              unauthorizedDid: outcome.did,
+              unauthorizedHandle: outcome.handle,
+              phase: phaseInfo.phase,
+            }).body,
+            403,
+          );
+        }
+        return res.redirect(303, "/admin");
+      } catch (error) {
         const csrf = auth.ensureLoginCsrf(req, res);
         return renderStandalone(
           res,
-          "Not authorized",
+          "Admin sign in",
           renderAdminLogin({
             csrf,
-            unauthorizedDid: outcome.did,
-            unauthorizedHandle: outcome.handle,
+            error: errorText(error),
             phase: phaseInfo.phase,
           }).body,
-          403,
+          400,
+          "https:",
         );
       }
-      return res.redirect(303, "/admin");
-    } catch (error) {
-      const csrf = auth.ensureLoginCsrf(req, res);
-      return renderStandalone(
-        res,
-        "Admin sign in",
-        renderAdminLogin({
-          csrf,
-          error: errorText(error),
-          phase: phaseInfo.phase,
-        }).body,
-        400,
-        "https:",
-      );
-    }
-  });
+    }),
+  );
 
   app.post(
     "/admin/logout",
     adminLoginRateLimit,
     formParser,
-    async (req, res) => {
+    asyncRoute(async (req, res) => {
       const session = await auth.readBrowserSession(req);
       const body = (
         req.body && typeof req.body === "object" ? req.body : {}
@@ -334,7 +351,7 @@ export function mountAdminPages(options: {
       }
       await auth.logout(req, res);
       return res.redirect(303, "/admin/login");
-    },
+    }),
   );
 
   // --- Fleet Overview & New PDS Stage ---

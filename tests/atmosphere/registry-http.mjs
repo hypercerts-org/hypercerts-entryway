@@ -17,6 +17,10 @@ const routes = [
     "POST",
     /^\/admin\/pds-registry\/hosts\/(?:pds-monitor\/(?:check|policy|attest|associate|callback\/revoke)|pds-second\/(?:check|attest|associate|lifecycle)|pds-serving\/(?:check|attest|associate|lifecycle)|checked-[a-f0-9]{16}\/callback\/revoke)$/,
   ],
+  [
+    "POST",
+    /^\/xrpc\/org\.hypercerts\.entryway\.admin\.(?:stagePdsHost|revokePdsCallback)$/,
+  ],
 ];
 
 /** Basic authorization header value for the global administrator. */

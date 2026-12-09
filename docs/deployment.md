@@ -131,7 +131,7 @@ CREATE DATABASE entryway OWNER entryway;
 
 For a self-managed remote server, append `?sslmode=verify-full` to `DATABASE_URL`. When using a private CA, also append `&sslrootcert=<path-to-CA-bundle>` inside the container. Entryway is tested with PostgreSQL 16; Railway's `${{Postgres.DATABASE_URL}}` needs neither parameter.
 
-**Schema upgrades.** Startup runs native Drizzle migrations automatically and keeps existing data intact. If a database schema is unrecognized, diverged, or newer than the running release, startup stops with `SchemaConflict` without changing data; see [When a deploy fails with `SchemaConflict`](#when-a-deploy-fails-with-schemaconflict). Production backup and restore procedures are not covered yet.
+**Schema upgrades.** Startup runs native Drizzle migrations automatically and keeps existing data intact. Releases with schema migrations are a forward cutover: once a new node advances `schema_identity`, older nodes return HTTP 503 on `/_readyz` and stop admitting requests, so take a pre-deploy database backup if you need to roll back. If a database schema is unrecognized, diverged, or newer than the running release, startup stops with `SchemaConflict` without changing data; see [When a deploy fails with `SchemaConflict`](#when-a-deploy-fails-with-schemaconflict).
 
 ## Run locally
 

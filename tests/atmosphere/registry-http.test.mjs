@@ -83,6 +83,8 @@ test("registry fixture allows exact credential-bearing operator, stock-check and
       "/admin/pds-registry/hosts/checked-0123456789abcdef/callback/revoke",
       "/admin/pds-registry/activate",
       "/admin/pds-registry/hosts/pds-serving/check",
+      "/xrpc/org.hypercerts.entryway.admin.stagePdsHost",
+      "/xrpc/org.hypercerts.entryway.admin.revokePdsCallback",
     ]) {
       await registryRequest(
         origin,
@@ -96,6 +98,16 @@ test("registry fixture allows exact credential-bearing operator, stock-check and
       assert.equal(request.options.body, body);
       assert.equal(request.options.redirect, "error");
     }
+    assert.throws(
+      () =>
+        registryRequest(
+          origin,
+          "/xrpc/org.hypercerts.entryway.admin.activateAuthority",
+          { method: "POST", headers, body },
+          origin,
+        ),
+      /InvalidRegistryTestRoute/,
+    );
     await registryRequest(
       origin,
       "/admin/pds-registry/hosts/checked-0123456789abcdef",

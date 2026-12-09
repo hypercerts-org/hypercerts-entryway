@@ -249,3 +249,64 @@ test("unknown or tampered schema_identity fails closed with SchemaConflict", asy
   await db.close();
   await assert.rejects(() => openDatabase(config), { code: "SchemaConflict" });
 });
+
+test("tampered or extra __drizzle_migrations rows fail closed even when schema_identity matches", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "entryway-drizzle-tampered-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = await testDatabaseConfiguration(join(dir, "tampered.sqlite"));
+  const db = await openDatabase(config);
+  await db.execute(
+    sql`UPDATE __drizzle_migrations SET hash = ${"f".repeat(64)} WHERE id = 1`,
+    "run",
+  );
+  await db.close();
+  await assert.rejects(() => openDatabase(config), { code: "SchemaConflict" });
+});
+
+test("interrupted baseline upgrade and interrupted fresh initialization recover cleanly on restart", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "entryway-drizzle-resume-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // Case 1: migrations committed, but process stopped before updating schema_identity.
+  const upgradeConfig = await testDatabaseConfiguration(
+    join(dir, "interrupted-upgrade.sqlite"),
+  );
+  const migrations = readMigrationFiles({
+    migrationsFolder: `src/database/migrations/${upgradeConfig.backend}`,
+  });
+  const currentHash = sha256(
+    readFileSync(`src/database/schema/${upgradeConfig.backend}.sql`, "utf8"),
+  );
+  const upgraded = await openDatabase(upgradeConfig);
+  await upgraded.execute(
+    sql`UPDATE schema_identity SET identity = ${migrations[0].hash} WHERE version = 1`,
+    "run",
+  );
+  await upgraded.close();
+  const resumedUpgrade = await openDatabase(upgradeConfig);
+  t.after(() => resumedUpgrade.close());
+  const idRows = (
+    await resumedUpgrade.execute(
+      sql`SELECT version, identity FROM schema_identity`,
+      "all",
+    )
+  ).rows;
+  assert.deepEqual(idRows, [{ version: 1, identity: currentHash }]);
+
+  // Case 2: fresh DB stopped after inserting authority_phase before inserting schema_identity.
+  const freshConfig = await testDatabaseConfiguration(
+    join(dir, "interrupted-fresh.sqlite"),
+  );
+  const fresh = await openDatabase(freshConfig);
+  await fresh.execute(sql`DELETE FROM schema_identity`, "run");
+  await fresh.close();
+  const resumedFresh = await openDatabase(freshConfig);
+  t.after(() => resumedFresh.close());
+  const freshIdRows = (
+    await resumedFresh.execute(
+      sql`SELECT version, identity FROM schema_identity`,
+      "all",
+    )
+  ).rows;
+  assert.deepEqual(freshIdRows, [{ version: 1, identity: currentHash }]);
+});

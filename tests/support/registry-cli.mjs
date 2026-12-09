@@ -226,8 +226,9 @@ function projectResult(command, result) {
   }
   if (command === "retirement-status") {
     const { report, references } = result ?? {};
-    const { placements, operations, retention } = report ?? {};
+    const { placements, operations, retention, deletedAccounts } = report ?? {};
     const { released } = retention ?? {};
+    const obligationCounts = { ...retention, deletedAccounts };
     return {
       references,
       placements: {
@@ -242,7 +243,7 @@ function projectResult(command, result) {
         drain: operations.drain,
       },
       obligations: Object.fromEntries(
-        RETENTION_COUNTS.map((name) => [name, retention[name]]),
+        RETENTION_COUNTS.map((name) => [name, obligationCounts[name]]),
       ),
       released: released && {
         releasedBy: released.releasedBy,

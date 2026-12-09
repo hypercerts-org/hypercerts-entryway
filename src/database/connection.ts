@@ -567,10 +567,15 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
   const schemaConflict = (
     message = "Database schema does not match this application",
   ) => new DomainError("SchemaConflict", 500, message);
-  const assertAppliedMigrationsPrefix = (
+  const assertAppliedMigrationsMatch = (
     applied: { hash: string; name: string | null }[],
+    mode: "exact" | "strict-prefix",
   ) => {
-    if (applied.length >= localMigrations.length) throw schemaConflict();
+    const lengthOk =
+      mode === "exact"
+        ? applied.length === localMigrations.length
+        : applied.length < localMigrations.length;
+    if (!lengthOk) throw schemaConflict();
     for (let index = 0; index < applied.length; index++) {
       const expected = localMigrations[index];
       const found = applied[index];
@@ -591,6 +596,16 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
       (phases[0].phase === "bootstrap" && generation === 1) ||
       (phases[0].phase === "registry-serving" && generation === 2)
     );
+  };
+  const verifyAuthorityPhase = async (current: Context) => {
+    const phases = (
+      await current.execute(
+        sql`SELECT id,phase,generation FROM authority_phase`,
+        "all",
+      )
+    ).rows as { id: number; phase: string; generation: number }[];
+    if (!isValidAuthorityPhase(phases))
+      throw schemaConflict("Database authority phase is invalid");
   };
   const acquirePgMigrationLock = async (
     current: Context,
@@ -680,13 +695,20 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
     pgSchema?: string,
   ) => {
     const applied = await readAppliedDrizzleMigrations(current, pgSchema);
+    const baselineHash = localMigrations[0]?.hash;
     if (!applied?.length) {
-      if (currentIdentity !== localMigrations[0]?.hash) throw schemaConflict();
+      if (currentIdentity !== baselineHash) throw schemaConflict();
       await seedBaselineMigrationRecord(current, pgSchema);
+      await runDrizzleMigrate(current, pgSchema);
+    } else if (applied.length === localMigrations.length) {
+      // Allow completing an interrupted baseline upgrade whose migrations
+      // committed before schema_identity was updated; still reject tampered IDs.
+      assertAppliedMigrationsMatch(applied, "exact");
+      if (currentIdentity !== baselineHash) throw schemaConflict();
     } else {
-      assertAppliedMigrationsPrefix(applied);
+      assertAppliedMigrationsMatch(applied, "strict-prefix");
+      await runDrizzleMigrate(current, pgSchema);
     }
-    await runDrizzleMigrate(current, pgSchema);
     await current.execute(
       sql`UPDATE schema_identity SET identity = ${identity} WHERE version = 1 AND identity = ${currentIdentity}`,
       "run",
@@ -699,17 +721,35 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
   ) => {
     if (existing.length !== 1 || existing[0]?.version !== 1)
       throw schemaConflict();
+    // Validate authority_phase before running migrations or updating identity
+    // so an invalid phase never mutates the database or invalidates older nodes.
+    await verifyAuthorityPhase(current);
     const currentIdentity = existing[0].identity;
-    if (currentIdentity !== identity)
-      await upgradeExistingSchema(current, currentIdentity, pgSchema);
-    const phases = (
+    if (currentIdentity === identity) {
+      const applied = await readAppliedDrizzleMigrations(current, pgSchema);
+      if (!applied) throw schemaConflict();
+      assertAppliedMigrationsMatch(applied, "exact");
+      return;
+    }
+    await upgradeExistingSchema(current, currentIdentity, pgSchema);
+  };
+  const finalizeFreshDatabase = async (current: Context) => {
+    await current.execute(sql`BEGIN`, "run");
+    try {
       await current.execute(
-        sql`SELECT id,phase,generation FROM authority_phase`,
-        "all",
-      )
-    ).rows as { id: number; phase: string; generation: number }[];
-    if (!isValidAuthorityPhase(phases))
-      throw schemaConflict("Database authority phase is invalid");
+        sql`INSERT INTO authority_phase(id,phase,generation) VALUES (1,'bootstrap',1) ON CONFLICT (id) DO NOTHING`,
+        "run",
+      );
+      await verifyAuthorityPhase(current);
+      await current.execute(
+        sql`INSERT INTO schema_identity(version,identity) VALUES (1,${identity})`,
+        "run",
+      );
+      await current.execute(sql`COMMIT`, "run");
+    } catch (error) {
+      await current.execute(sql`ROLLBACK`, "run").catch(() => {});
+      throw error;
+    }
   };
   try {
     await runConnection(async (current) => {
@@ -730,14 +770,7 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
           return;
         }
         await runDrizzleMigrate(current, pgSchema);
-        await current.execute(
-          sql`INSERT INTO authority_phase(id,phase,generation) VALUES (1,'bootstrap',1)`,
-          "run",
-        );
-        await current.execute(
-          sql`INSERT INTO schema_identity(version,identity) VALUES (1,${identity})`,
-          "run",
-        );
+        await finalizeFreshDatabase(current);
       } finally {
         await releasePgMigrationLock(current);
       }
