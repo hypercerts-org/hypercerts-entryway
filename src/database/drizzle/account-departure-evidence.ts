@@ -3,7 +3,10 @@ import * as plc from "@did-plc/lib";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { canonicalJson } from "../../plc/canonical.js";
-import { validateCustodyObservation } from "../../plc/custody-observation.js";
+import {
+  validateChainPredecessor,
+  validateCustodyObservation,
+} from "../../plc/custody-observation.js";
 import {
   registryPlcEndpoint,
   validateUnsignedOperation,
@@ -59,11 +62,18 @@ const evidenceSchema = z.strictObject({
 function parseObservation(input: unknown) {
   try {
     const observation = validateCustodyObservation(input);
+    const seen = new Set(observation.entries.map((entry) => entry.cid));
     // The shared validator deliberately leaves the signed-audit projection intact.
     // Refuse unknown unsigned facts rather than storing a parser's projection.
-    for (const { operation } of observation.entries)
-      if (operation.type === "plc_tombstone")
-        requireQualification(Object.keys(operation).length === 2);
+    for (const entry of observation.entries) {
+      validateChainPredecessor(entry, observation.snapshot.chain);
+      if (entry.nullified && entry.operation.prev !== null)
+        requireQualification(
+          entry.operation.prev !== entry.cid && seen.has(entry.operation.prev),
+        );
+      if (entry.operation.type === "plc_tombstone")
+        requireQualification(Object.keys(entry.operation).length === 2);
+    }
     return observation;
   } catch {
     throw new UnqualifiedDeparture();
@@ -208,9 +218,9 @@ async function checkManagedAnchor(
   });
   requireQualification(
     event?.supporting_observation_id === null &&
-      stored?.operation === canonicalJson(facts),
+      stored?.operation === canonicalJson(anchor),
   );
-  return facts;
+  return anchor;
 }
 
 async function checkCooperativeMove(
@@ -344,21 +354,25 @@ export async function checkDepartureEvidence(
   });
   const predecessor = lineage[moveIndex - 1];
   const repoKey = anchor.verificationMethods.atproto;
+  requireQualification(predecessor);
+  requireQualification(repoKey);
   requireQualification(
-    predecessor &&
-      lineage.slice(0, moveIndex).every((op) => {
-        const service = op.services.atproto_pds;
-        return (
-          service?.type === "AtprotoPersonalDataServer" &&
-          service.endpoint === source.plcEndpoint &&
-          op.verificationMethods.atproto === repoKey
-        );
-      }),
+    lineage.slice(0, moveIndex).every((op) => {
+      const service = op.services.atproto_pds;
+      return (
+        service?.type === "AtprotoPersonalDataServer" &&
+        service.endpoint === source.plcEndpoint &&
+        op.verificationMethods.atproto === repoKey
+      );
+    }),
   );
   const move = validateIssuedFacts(lineage[moveIndex]);
   await checkCooperativeMove(db, expected, custody, move);
   const managed = await fleetOrigins(db);
-  const retired = new Set([repoKey, ...predecessor.rotationKeys]);
+  const retired = new Set<string>([
+    repoKey,
+    ...lineage.slice(0, moveIndex).flatMap((op) => op.rotationKeys),
+  ]);
   requireQualification(
     lineage.slice(moveIndex).every((op) => {
       const service = op.services.atproto_pds;

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, eq, isNotNull, ne } from "drizzle-orm";
+import { and, asc, eq, ne } from "drizzle-orm";
 import { DomainError } from "../../accounts/errors.js";
 import { requestDigest } from "../../accounts/operation-ownership.js";
 import { canonicalJson } from "../../plc/canonical.js";
@@ -80,8 +80,7 @@ export async function assertDepartureAdmission(
   if (
     admissions.length !== 1 ||
     admissions[0]?.resource !== did ||
-    !operation ||
-    operation.kind !== claim.kind ||
+    operation?.kind !== claim.kind ||
     operation.request_digest !== claim.requestDigest ||
     operation.attempt_count !== claim.attempt ||
     operation.phase !== "admitted" ||
@@ -116,11 +115,7 @@ async function assertNoTransfer(db: AuthorityDatabase, did: string) {
     ).length &&
       !(
         await db.read("arrivals", {
-          where: and(
-            eq(t.arrivals.did, did),
-            eq(t.arrivals.active, 1),
-            isNotNull(t.arrivals.claim_operation_id),
-          ),
+          where: eq(t.arrivals.did_root, did),
           limit: 1,
         })
       ).length &&
@@ -130,6 +125,12 @@ async function assertNoTransfer(db: AuthorityDatabase, did: string) {
             eq(t.migration_reservations.did, did),
             ne(t.migration_reservations.state, "complete"),
           ),
+          limit: 1,
+        })
+      ).length &&
+      !(
+        await db.read("migration_workflow", {
+          where: eq(t.migration_workflow.active_did, did),
           limit: 1,
         })
       ).length,

@@ -46,7 +46,12 @@ const facts = ({ sig: _signature, ...unsigned }) => unsigned;
 async function fixture(
   t,
   status = "active",
-  { managedEdit, crossRoleAtMove } = {},
+  {
+    managedEdit,
+    crossRoleAtMove,
+    dropRecoveryBeforeMove = false,
+    restoreRecoveryAtMove,
+  } = {},
 ) {
   const configuration = await testDatabaseConfiguration();
   const db = await openDatabase(configuration);
@@ -104,6 +109,7 @@ async function fixture(
     {
       ...facts(genesis),
       prev: managedHistory.at(-1).cid,
+      ...(dropRecoveryBeforeMove ? { rotationKeys: [hot.did()] } : {}),
       alsoKnownAs: ["at://updated.example.test"],
     },
     hot,
@@ -115,11 +121,21 @@ async function fixture(
       {
         ...facts(predecessor),
         prev: prior.cid,
-        rotationKeys: [
-          crossRoleAtMove === "rotation" ? oldRepo.did() : newRotation.did(),
-        ],
+        rotationKeys:
+          restoreRecoveryAtMove === "rotation"
+            ? [newRotation.did(), recovery.did()]
+            : [
+                crossRoleAtMove === "rotation"
+                  ? oldRepo.did()
+                  : newRotation.did(),
+              ],
         verificationMethods: {
-          atproto: crossRoleAtMove === "repository" ? hot.did() : newRepo.did(),
+          atproto:
+            restoreRecoveryAtMove === "repository"
+              ? recovery.did()
+              : crossRoleAtMove === "repository"
+                ? hot.did()
+                : newRepo.did(),
         },
         services: {
           atproto_pds: {
@@ -370,6 +386,7 @@ async function fixture(
     move,
     preSignObservation,
     signingEventId,
+    signingOperationId,
     build,
     openPeer,
     store,
@@ -383,6 +400,13 @@ async function fixture(
           newRotation.did(),
           hot.did(),
         ]),
+      earlierRotation: () =>
+        plc.updateRotationKeysOp(move.operation, newRotation, [
+          newRotation.did(),
+          recovery.did(),
+        ]),
+      earlierRotationAsRepo: () =>
+        plc.updateAtprotoKeyOp(move.operation, newRotation, recovery.did()),
       retiredRepoAsRotation: () =>
         plc.updateRotationKeysOp(move.operation, newRotation, [oldRepo.did()]),
       retiredRotationAsRepo: () =>
@@ -974,20 +998,24 @@ test(
     const ownership = createOperationOwnership({
       store: f.store,
       heartbeatMs: 0,
-      leaseMs: 3_000,
+      leaseMs: 1_000,
     });
     const before = await f.snapshot();
     const settlement = f.build(
       async (expected, admit) => {
-        const evidence = await f.completeEvidence(expected);
         const expires = await f.store.renew(expected.claim, 120_000);
         assert.ok(expires > expected.notAfterMs);
-        // Bounded real-time wait: only the database clock can pass the captured deadline.
-        await delay(
-          Math.max(0, expected.notAfterMs - (await f.db.databaseTime()) + 20),
-          undefined,
-          { signal: t.signal },
-        );
+        const evidence = await f.completeEvidence(expected);
+        assert.ok(evidence.bracket.afterReadAtMs < expected.notAfterMs);
+        // Bounded poll on the database clock until it passes the captured deadline.
+        const pollUntil = Date.now() + 5_000;
+        while ((await f.db.databaseTime()) < expected.notAfterMs) {
+          assert.ok(
+            Date.now() < pollUntil,
+            "database clock did not pass captured deadline",
+          );
+          await delay(25, undefined, { signal: t.signal });
+        }
         assert.ok((await f.db.databaseTime()) >= expected.notAfterMs);
         await f.store.assertActive(expected.claim);
         await assert.rejects(admit(evidence), invalidAdmission);
@@ -999,6 +1027,215 @@ test(
     assert.deepEqual(await f.snapshot(), before);
   },
 );
+
+test("dropped pre-move rotation key cannot be restored at move or in a suffix", async (t) => {
+  for (const role of ["rotation", "repository"]) {
+    const f = await fixture(t, "active", {
+      dropRecoveryBeforeMove: true,
+      restoreRecoveryAtMove: role,
+    });
+    const before = await f.snapshot();
+    const settlement = f.build(async (expected, admit) => {
+      await assert.rejects(
+        admit(await f.completeEvidence(expected)),
+        invalidAdmission,
+        role,
+      );
+    });
+    assert.deepEqual(await settlement.observeAndSettle(f.did), unqualified);
+    assert.deepEqual(await f.snapshot(), before);
+  }
+  const f = await fixture(t, "active", { dropRecoveryBeforeMove: true });
+  const before = await f.snapshot();
+  for (const [label, buildSuffix] of [
+    ["earlierRotation", f.suffix.earlierRotation],
+    ["earlierRotationAsRepo", f.suffix.earlierRotationAsRepo],
+  ]) {
+    const audit = [
+      f.anchor,
+      f.prior,
+      f.move,
+      await f.envelope(await buildSuffix()),
+    ];
+    const settlement = f.build(async (expected, admit) => {
+      await assert.rejects(
+        admit(await f.completeEvidence(expected, audit)),
+        invalidAdmission,
+        label,
+      );
+    });
+    assert.deepEqual(
+      await settlement.observeAndSettle(f.did),
+      unqualified,
+      label,
+    );
+    assert.deepEqual(await f.snapshot(), before, label);
+  }
+  const control = f.build(async (expected, admit) => {
+    await admit(await f.completeEvidence(expected));
+  });
+  assert.equal((await control.observeAndSettle(f.did)).kind, "applied");
+});
+
+test("broken prev chain in observation or pre-sign returns unqualified instead of throwing", async (t) => {
+  const f = await fixture(t);
+  const before = await f.snapshot();
+  const unknownPrev =
+    "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const cancelledBranch = await f.envelope(
+    await f.suffix.replacementBranch(),
+    true,
+  );
+  const cases = [
+    [
+      "surviving entry with wrong prev",
+      undefined,
+      (evidence) => {
+        evidence.custody.observation.entries[2].operation.prev = f.anchor.cid;
+      },
+    ],
+    [
+      "nullified entry with unknown prev",
+      [f.anchor, f.prior, cancelledBranch, f.move],
+      (evidence) => {
+        const nullified = evidence.custody.observation.entries.find(
+          (entry) => entry.nullified,
+        );
+        nullified.operation.prev = unknownPrev;
+      },
+    ],
+  ];
+  for (const [label, audit, mutate] of cases) {
+    const settlement = f.build(async (expected, admit) => {
+      const evidence = await f.completeEvidence(expected, audit);
+      mutate(evidence);
+      await assert.rejects(admit(evidence), invalidAdmission, label);
+    });
+    assert.deepEqual(
+      await settlement.observeAndSettle(f.did),
+      unqualified,
+      label,
+    );
+    assert.deepEqual(await f.snapshot(), before, label);
+  }
+  const brokenPreSign = structuredClone(f.preSignObservation);
+  brokenPreSign.entries[1].operation.prev = unknownPrev;
+  await f.db.update(
+    "custody_observations",
+    { value: canonicalJson(brokenPreSign) },
+    eq(f.db.tables.custody_observations.id, f.preSignObservation.id),
+  );
+  const preSignBefore = await f.snapshot();
+  const settlement = f.build(async (expected, admit) => {
+    await assert.rejects(
+      admit(await f.completeEvidence(expected)),
+      invalidAdmission,
+    );
+  });
+  assert.deepEqual(await settlement.observeAndSettle(f.did), unqualified);
+  assert.deepEqual(await f.snapshot(), preSignBefore);
+});
+
+test("post-commit verifier throw still returns applied without failing the operation", async (t) => {
+  for (const [label, postCommit] of [
+    [
+      "generic error",
+      () => {
+        throw new Error("post-commit verifier cleanup failed");
+      },
+    ],
+    [
+      "UnqualifiedDeparture via duplicate admit",
+      async (admit, evidence) => {
+        await admit(evidence);
+      },
+    ],
+  ]) {
+    const f = await fixture(t);
+    let committed;
+    const settlement = f.build(async (expected, admit) => {
+      const evidence = await f.completeEvidence(expected);
+      committed = await admit(evidence);
+      await postCommit(admit, evidence);
+    });
+    const result = await settlement.observeAndSettle(f.did);
+    assert.deepEqual(result, { kind: "applied", record: committed }, label);
+    const [op] = await f.db.read("authority_operations", {
+      where: eq(
+        f.db.tables.authority_operations.id,
+        committed.settlement_operation_id,
+      ),
+    });
+    assert.equal(op.state, "complete", label);
+    assert.equal(op.last_error_code, null, label);
+  }
+});
+
+test("refuses invalid, missing, deleted, or provisioning DIDs, non-integer generations, and inherited claims even when settled", async (t) => {
+  const f = await fixture(t);
+  const ownership = createOperationOwnership({
+    store: f.store,
+    heartbeatMs: 0,
+  });
+  let verified = 0;
+  const settlement = f.build(
+    async (expected, admit) => {
+      verified++;
+      await admit(await f.completeEvidence(expected));
+    },
+    f.db,
+    ownership,
+  );
+  const [live] = await f.db.read("accounts");
+  for (const badDid of [
+    "",
+    "not-a-did",
+    "did:web:example.test",
+    null,
+    123,
+    { toString: () => f.did },
+    `did:plc:${"a".repeat(24)}`,
+  ])
+    assert.deepEqual(await settlement.observeAndSettle(badDid), unqualified);
+  for (const badGeneration of [
+    0,
+    -1,
+    1.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    "1",
+  ])
+    assert.equal(await settlement.readDeparture(f.did, badGeneration), null);
+  for (const ineligibleStatus of ["deleted", "provisioning"]) {
+    await f.updateAccount({
+      status: ineligibleStatus,
+      data: JSON.stringify({
+        ...JSON.parse(live.data),
+        status: ineligibleStatus,
+      }),
+    });
+    assert.deepEqual(
+      await settlement.observeAndSettle(f.did),
+      unqualified,
+      ineligibleStatus,
+    );
+  }
+  assert.equal(verified, 0);
+  await f.updateAccount({ status: live.status, data: live.data });
+  const applied = await settlement.observeAndSettle(f.did);
+  assert.equal(applied.kind, "applied");
+  assert.deepEqual(await settlement.readDeparture(f.did, 1), applied.record);
+  assert.equal(await settlement.readDeparture(f.did, 1.5), null);
+  await ownership.run(
+    f.did,
+    { kind: "status", request: { status: "deactivated" } },
+    async () => {
+      await assert.rejects(settlement.observeAndSettle(f.did), {
+        code: "OperationScopeMismatch",
+      });
+    },
+  );
+});
 
 test("cannot inherit or take over pending status work, or settle during a DID transfer", async (t) => {
   const f = await fixture(t);
@@ -1015,16 +1252,102 @@ test("cannot inherit or take over pending status work, or settle during a DID tr
     assert.fail("pending status reached the verifier"),
   );
   const before = await f.snapshot();
-  await f.db.insert("active_did_transfers", {
-    did: f.did,
-    operation_id: "fixture-transfer",
-    transfer_kind: "managed",
-  });
-  assert.deepEqual(await settlement.observeAndSettle(f.did), unqualified);
-  await f.db.remove(
-    "active_did_transfers",
-    eq(f.db.tables.active_did_transfers.did, f.did),
-  );
+  const transferCases = [
+    [
+      "active_did_transfers",
+      () =>
+        f.db.insert("active_did_transfers", {
+          did: f.did,
+          operation_id: "fixture-transfer",
+          transfer_kind: "managed",
+        }),
+      () =>
+        f.db.remove(
+          "active_did_transfers",
+          eq(f.db.tables.active_did_transfers.did, f.did),
+        ),
+    ],
+    [
+      "arrivals",
+      () =>
+        f.db.insert("arrivals", {
+          operation_id: "fixture-arrival",
+          did: f.did,
+          did_root: f.did,
+          claim_operation_id: "fixture-arrival-claim",
+          active: 1,
+          user_id: userId,
+          email,
+          handle: "account.example.test",
+          pds_id: source.id,
+          endpoint: sourceOrigin,
+          source_plc_head: f.prior.cid,
+          source_predecessor: "{}",
+          source_facts: "{}",
+          approved_rotation_keys: "[]",
+          version: 1,
+          generation: 1,
+          created_at: 1,
+          updated_at: 1,
+        }),
+      () =>
+        f.db.remove(
+          "arrivals",
+          eq(f.db.tables.arrivals.operation_id, "fixture-arrival"),
+        ),
+    ],
+    [
+      "migration_reservations",
+      () =>
+        f.db.insert("migration_reservations", {
+          workflow_id: "fixture-reservation",
+          did: f.did,
+          handle: "account.example.test",
+          email,
+          user_id: userId,
+          session_id: "fixture-session",
+          target_pds_id: source.id,
+          target_pds_url: source.url,
+          target_pds_revision: 1,
+          state: "reserved",
+          created_at: at,
+        }),
+      () =>
+        f.db.remove(
+          "migration_reservations",
+          eq(
+            f.db.tables.migration_reservations.workflow_id,
+            "fixture-reservation",
+          ),
+        ),
+    ],
+    [
+      "migration_workflow",
+      () =>
+        f.db.insert("migration_workflow", {
+          id: "fixture-workflow",
+          did: f.did,
+          active_did: f.did,
+          authority_operation_id: f.signingOperationId,
+          version: 1,
+          value: "{}",
+        }),
+      () =>
+        f.db.remove(
+          "migration_workflow",
+          eq(f.db.tables.migration_workflow.id, "fixture-workflow"),
+        ),
+    ],
+  ];
+  for (const [label, insertBlock, removeBlock] of transferCases) {
+    await insertBlock();
+    assert.deepEqual(
+      await settlement.observeAndSettle(f.did),
+      unqualified,
+      label,
+    );
+    await removeBlock();
+  }
   await ownership.run(
     f.did,
     { kind: "status", request: { status: "deactivated" } },

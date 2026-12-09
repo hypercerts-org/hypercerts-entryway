@@ -137,16 +137,25 @@ export function createAccountDepartureSettlement(
         limit: 1,
       })
     )[0];
-  const readDeparture = async (did: string, hostingGeneration: number) =>
-    (
-      await db.read("account_departures", {
-        where: and(
-          eq(t.account_departures.did, did),
-          eq(t.account_departures.hosting_generation, hostingGeneration),
-        ),
-        limit: 1,
-      })
-    )[0] ?? null;
+  const readDeparture = async (did: string, hostingGeneration: number) => {
+    if (
+      typeof did !== "string" ||
+      !Number.isSafeInteger(hostingGeneration) ||
+      hostingGeneration < 1
+    )
+      return null;
+    return (
+      (
+        await db.read("account_departures", {
+          where: and(
+            eq(t.account_departures.did, did),
+            eq(t.account_departures.hosting_generation, hostingGeneration),
+          ),
+          limit: 1,
+        })
+      )[0] ?? null
+    );
+  };
 
   // Called in a transaction: a currently departed account never authorizes
   // work, even if a fixture or a contradictory row has no matching receipt.
@@ -281,26 +290,39 @@ export function createAccountDepartureSettlement(
   ): Promise<DepartureResult> {
     let open = true;
     let used = false;
+    let settled: DepartureRecord | undefined;
     let admission: Promise<DepartureRecord> | undefined;
     const assertOpen = () => requireQualification(open);
     const admit = (input: DepartureEvidence): Promise<DepartureRecord> => {
       if (!open || used) return Promise.reject(new UnqualifiedDeparture());
       // Copying can synchronously evaluate accessors, so reserve before copying.
       used = true;
-      admission = (async () =>
-        settle(expected, copyDepartureEvidence(input), assertOpen))();
+      admission = (async () => {
+        const record = await settle(
+          expected,
+          copyDepartureEvidence(input),
+          assertOpen,
+        );
+        settled = record;
+        return record;
+      })();
       // Attach a handler immediately even if the verifier forgets to await.
       void admission.catch(() => undefined);
       return admission;
     };
+    let failure: { error: unknown } | undefined;
     try {
       await verify(expected, admit);
+    } catch (error) {
+      failure = { error };
     } finally {
       open = false;
       // A verifier that returns with work in flight cannot leave a detached
       // settlement running after ownership is released.
       await admission?.catch(() => undefined);
     }
+    if (settled) return { kind: "applied", record: settled };
+    if (failure) throw failure.error;
     if (!admission) return { kind: "unqualified" };
     return { kind: "applied", record: await admission };
   }
@@ -308,18 +330,19 @@ export function createAccountDepartureSettlement(
   return {
     readDeparture,
     async observeAndSettle(did) {
-      if (!/^did:plc:[a-z2-7]{24}$/.test(did)) return { kind: "unqualified" };
-      const prior = await db.transact(async () => {
-        const row = await account(did);
-        return row ? currentReceipt(row) : null;
-      });
-      if (prior) return { kind: "already-settled", record: prior };
       if (ownership.currentClaim)
         throw new DomainError(
           "OperationScopeMismatch",
           409,
           "Departure cannot inherit an operation",
         );
+      if (typeof did !== "string" || !/^did:plc:[a-z2-7]{24}$/.test(did))
+        return { kind: "unqualified" };
+      const prior = await db.transact(async () => {
+        const row = await account(did);
+        return row ? currentReceipt(row) : null;
+      });
+      if (prior) return { kind: "already-settled", record: prior };
       return ownership.accountStep(did, departureIntent(did), async () => {
         try {
           const captured = await db.transact(async () => {
