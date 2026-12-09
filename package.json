@@ -59,7 +59,7 @@
     "@lucide/svelte": "1.79.0",
     "@noble/curves": "1.9.7",
     "better-auth": "1.7.7",
-    "better-sqlite3": "12.6.2",
+    "better-sqlite3": "13.2.0",
     "drizzle-orm": "1.0.0-rc.4",
     "express": "4.22.1",
     "express-rate-limit": "8.7.5",
