@@ -366,6 +366,8 @@ function launch() {
     ({ role }) => role === "browser",
   );
   spendHostDepartureGuard(hostGuard(sandbox), project, started);
+  const expectSettled =
+    process.env.OUTGOING_MOOVER_EXPECT_SETTLED === "0" ? "0" : "1";
   // No arbitrary Playwright flags, no output of raw Docker/browser errors.
   const result = spawnSync(
     "docker",
@@ -375,6 +377,8 @@ function launch() {
       "exec",
       "-e",
       `OUTGOING_MOOVER_DISPATCH=${envelope}`,
+      "-e",
+      `OUTGOING_MOOVER_EXPECT_SETTLED=${expectSettled}`,
       "-e",
       "TMPDIR=/dev/shm",
       browser,

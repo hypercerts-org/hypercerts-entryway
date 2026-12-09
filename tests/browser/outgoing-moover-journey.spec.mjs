@@ -1082,7 +1082,7 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       expected,
       { read, initial },
     );
-    const expectSettled = process.env.OUTGOING_MOOVER_EXPECT_SETTLED === "1";
+    const expectSettled = process.env.OUTGOING_MOOVER_EXPECT_SETTLED !== "0";
     const { settled, freshPasswordAttempt } = await waitForDepartureSettlement(
       source,
       did,

@@ -454,7 +454,7 @@ function checkLoadTargetCounts(
       };
     if (transferTargetPosts + inTransfer.length > 1)
       return {
-        offender: inTransfer[1 - transferTargetPosts] ?? inTransfer[0],
+        offender: inTransfer[Math.max(0, 1 - transferTargetPosts)],
         transferTargetPosts,
       };
     return {

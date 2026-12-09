@@ -623,7 +623,7 @@ test("Svelte components stay display-only and use other features only through co
   );
 });
 
-test("account departure stays unmounted through resolved imports and re-exports", (t) => {
+test("account departure settlement may only be imported by compose-accounts while private helpers stay internal", (t) => {
   const directory = "src/database/drizzle";
   const f = fixture(t, {
     [`${directory}/account-departure.ts`]:
@@ -633,12 +633,29 @@ test("account departure stays unmounted through resolved imports and re-exports"
     [`${directory}/account-departure-expectation.ts`]:
       "export const expectation = 1;",
     [`${directory}/account-departure-cutoff.ts`]: "export const cutoff = 1;",
+    [`${directory}/account-departure-queries.ts`]: "export const queries = 1;",
   });
   for (const [file, source] of [
     ["src/app.mjs", "export * from './database/drizzle/account-departure.js'"],
     [
+      "src/main.mjs",
+      "import { settlement } from './database/drizzle/account-departure.js'; export { settlement };",
+    ],
+    [
+      "src/features/email-login/routes.mjs",
+      "import { settlement } from '../../database/drizzle/account-departure.js'; export { settlement };",
+    ],
+    [
+      "src/ui/View.svelte",
+      "<script lang='ts'>import { settlement } from '../database/drizzle/account-departure.js';</script><p>{settlement}</p>",
+    ],
+    [
       "src/worker.ts",
       "async function mount() { await import('@storage/drizzle/account-departure.js') }",
+    ],
+    [
+      "src/plc/departure-verifier.ts",
+      "import { settlement } from '../database/drizzle/account-departure.js'; export const leak = settlement;",
     ],
     [
       "src/database/compose.mjs",
@@ -653,6 +670,14 @@ test("account departure stays unmounted through resolved imports and re-exports"
       "import './database/drizzle/account-departure-cutoff.js'",
     ],
     [
+      "src/compose-accounts.mjs",
+      "import './database/drizzle/account-departure-queries.js'",
+    ],
+    [
+      "src/plc/departure-verifier.ts",
+      "import '../database/drizzle/account-departure-queries.js'",
+    ],
+    [
       `${directory}/account-departure-evidence.ts`,
       "import { settlement } from './account-departure.js'; export const leak = settlement;",
     ],
@@ -664,13 +689,25 @@ test("account departure stays unmounted through resolved imports and re-exports"
     assert.ok(
       f
         .check(file, source)
-        .some((issue) => issue.includes("settlement is unmounted")),
+        .some((issue) =>
+          issue.includes(
+            "account departure settlement may only be imported by compose-accounts.mjs",
+          ),
+        ),
       file,
     );
   for (const [file, source] of [
     [
+      "src/compose-accounts.mjs",
+      "import { settlement } from './database/drizzle/account-departure.js'; export { settlement };",
+    ],
+    [
+      "src/plc/departure-verifier.ts",
+      "import type { Departure } from '../database/drizzle/account-departure.js'; export type { Departure };",
+    ],
+    [
       `${directory}/account-departure.ts`,
-      "import './account-departure-evidence.js'; import './account-departure-expectation.js';",
+      "import './account-departure-evidence.js'; import './account-departure-expectation.js'; import './account-departure-queries.js';",
     ],
     [
       `${directory}/account-departure-evidence.ts`,
@@ -708,7 +745,9 @@ test("account departure stays unmounted through resolved imports and re-exports"
         violations.some(
           (issue) =>
             issue.startsWith(`${script}:`) &&
-            issue.includes("settlement is unmounted"),
+            issue.includes(
+              "account departure settlement may only be imported by compose-accounts.mjs",
+            ),
         ),
         `${root}: ${script}: ${violations.join("; ")}`,
       );

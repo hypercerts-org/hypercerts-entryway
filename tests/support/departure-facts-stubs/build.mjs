@@ -43,7 +43,7 @@ const fixedFacts = (drift) => ({
             ? "bafyreibbbbbbbbbbbbbbbbbbbbbbbb"
             : "bafyreiaaaaaaaaaaaaaaaaaaaaaaaa",
         repoCid: "bafyreiccccccccccccccccccccccc",
-        repoRev: `222222222222${String.fromCharCode(97 + index)}`,
+        repoRev: `222222222222${String.fromCodePoint(97 + index)}`,
       },
     ]),
   ),
@@ -73,7 +73,7 @@ if (verb === "build") {
   );
   chmodSync(
     sidecar,
-    parseInt(process.env.DEPARTURE_FACTS_STUB_SIDECAR_MODE ?? "600", 8),
+    Number.parseInt(process.env.DEPARTURE_FACTS_STUB_SIDECAR_MODE ?? "600", 8),
   );
   if (departureFailed)
     writeFileSync(

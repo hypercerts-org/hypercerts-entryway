@@ -573,7 +573,7 @@ export function admitDepartureSpacesOperations(
   { transferStartSeq = null } = {},
 ) {
   const admission = evaluateSpacesAdmission(records, destinationMarks, {
-    allowTransferDestinationProbe: true,
+    allowTransferDestinationProbe: transferStartSeq !== null,
     transferStartSeq,
   });
   assert.ok(

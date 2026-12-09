@@ -67,7 +67,7 @@ function standaloneKeyOperation({
 }
 
 /** The reservation and its acknowledged attempts, and no other record. */
-async function standaloneKeyEvidence(group: ReservedGroup): Promise<void> {
+function standaloneKeyEvidence(group: ReservedGroup): Promise<void> {
   const others = [
     group.history,
     group.custody,
@@ -80,6 +80,7 @@ async function standaloneKeyEvidence(group: ReservedGroup): Promise<void> {
     group.inventories,
   ];
   if (others.some((rows) => rows.length)) unmapped();
+  return Promise.resolve();
 }
 
 /**

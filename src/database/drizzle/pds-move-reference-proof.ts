@@ -928,7 +928,7 @@ function assertCurrentMove(group: OperationGroup, { value }: StateEntry): void {
  * the move but the observations it recorded before it would have reserved a
  * key. Nothing was signed, and the account is where it was.
  */
-async function assertAbandonedEvidence(
+function assertAbandonedEvidence(
   group: ReservedGroup,
   context: ProofContext,
 ): Promise<void> {
@@ -953,6 +953,7 @@ async function assertAbandonedEvidence(
     if (entry.row.key !== did) unmapped();
     assertRefreshPending(entry);
   }
+  return Promise.resolve();
 }
 
 /**

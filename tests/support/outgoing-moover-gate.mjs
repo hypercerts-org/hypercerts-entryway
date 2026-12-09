@@ -141,7 +141,11 @@ export function assertNoCorefileEgress(corefile, dnsMounts) {
   );
   if (!imports.length) return;
   const zonesDirectory = "/config/zones";
-  const normalized = (destination) => destination.replace(/\/+$/, "") || "/";
+  const normalized = (destination) => {
+    let end = destination.length;
+    while (end > 0 && destination[end - 1] === "/") end -= 1;
+    return destination.slice(0, end) || "/";
+  };
   // A mount above or below the zones directory can supply zone files without
   // being the mount this function inspects, so it is refused outright.
   assert.ok(
