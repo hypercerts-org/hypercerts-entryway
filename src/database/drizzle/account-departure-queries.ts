@@ -113,8 +113,7 @@ export function createAccountDepartureQueries(
         limit: 1,
       });
       if (
-        !host ||
-        host.association !== "associated" ||
+        host?.association !== "associated" ||
         host.lifecycle === "retired" ||
         host.active_revision === null
       )

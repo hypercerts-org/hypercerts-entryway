@@ -42,11 +42,10 @@ export type AuditedCustodyRead = {
   signedOperations: ReadonlyMap<string, plc.CompatibleOpOrTombstone>;
 };
 
-async function parseAuditEntry(did: string, raw: unknown, seen: Set<string>) {
+async function parseAuditEntry(did: string, raw: unknown) {
   const entry = plc.exportedOp.parse(raw);
   if (
     entry.did !== did ||
-    seen.has(entry.cid) ||
     !Number.isFinite(Date.parse(entry.createdAt)) ||
     String(await cidForCbor(entry.operation)) !== entry.cid
   )
@@ -58,7 +57,6 @@ async function parseAuditEntry(did: string, raw: unknown, seen: Set<string>) {
       ? entry.operation
       : plc.normalizeOp(entry.operation);
   await plc.assureValidOp(normalized);
-  seen.add(entry.cid);
   const { sig: _signature, ...operation } = normalized;
   return {
     cid: entry.cid,
@@ -83,12 +81,16 @@ export async function validateAuditObservationWithSignedOps(
       !input.length
     )
       throw new Error("audit");
+    const parsedEntries = await Promise.all(
+      input.map((raw) => parseAuditEntry(did, raw)),
+    );
     const entries = [];
     const surviving: plc.CompatibleOpOrTombstone[] = [];
     const signedOperations = new Map<string, plc.CompatibleOpOrTombstone>();
     const seen = new Set<string>();
-    for (const raw of input) {
-      const parsed = await parseAuditEntry(did, raw, seen);
+    for (const parsed of parsedEntries) {
+      if (seen.has(parsed.cid)) throw new Error("envelope");
+      seen.add(parsed.cid);
       if (!parsed.nullified) surviving.push(parsed.signedOperation);
       signedOperations.set(parsed.cid, parsed.signedOperation);
       entries.push({

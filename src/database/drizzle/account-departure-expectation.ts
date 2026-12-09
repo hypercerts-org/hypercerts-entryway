@@ -163,7 +163,7 @@ function collectManagedRotationKeys(
   for (const key of configured ?? []) addValidatedRotationKey(managed, key);
   addPayloadManagedGenesisKeys(managed, payload);
   addInventoryManagedKeys(managed, inventory);
-  return [...managed].sort();
+  return [...managed].sort((left, right) => left.localeCompare(right));
 }
 
 export async function departureFacts(

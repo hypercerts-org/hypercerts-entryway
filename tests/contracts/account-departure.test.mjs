@@ -50,6 +50,155 @@ const { origin: sourceOrigin } = new URL(source.url);
 const { origin: adminOrigin } = new URL(source.internalUrl);
 const facts = ({ sig: _signature, ...unsigned }) => unsigned;
 
+async function openDepartureHarness(t) {
+  const configuration = await testDatabaseConfiguration();
+  const db = await openDatabase(configuration);
+  t.after(() => db.close());
+  const seeded = await seedRegistry(db, [source, unrelated]);
+  const placement = seeded.placement();
+  const store = createOperationOwnershipStore(db);
+  const ownership = createOperationOwnership({ store, heartbeatMs: 0 });
+  const registryVerifier = snapshotPdsRegistryVerifier(seeded.verifier);
+  const storage = createAccountStorage(
+    db,
+    placementClaimVerifier(placement, ownership),
+  );
+  const ledger = createCustodyInventoryStorage(db);
+  return {
+    configuration,
+    db,
+    seeded,
+    placement,
+    store,
+    ownership,
+    registryVerifier,
+    storage,
+    ledger,
+  };
+}
+
+async function seedRegisteredAccount(
+  { db, placement, store, ownership, storage, ledger },
+  { did, handle, genesis, anchor, accountExtras = {} },
+) {
+  return ownership.run(
+    `email:${email}`,
+    { kind: "create", request: { email }, completeOnReturn: true },
+    async () => {
+      const claim = ownership.currentClaim;
+      const steps = ["reserve-signing-key", "create-account"];
+      const intent = { did };
+      const intentDigest = requestDigest(intent);
+      const placed = await placement.reserve(
+        claim,
+        "registration",
+        intentDigest,
+        steps,
+        source.id,
+      );
+      const first = await placement.beginFirstDispatch(claim, placed.id, {
+        step: steps[0],
+        target: placed.public_target,
+        method: "com.atproto.server.reserveSigningKey",
+        intent,
+        intentDigest,
+      });
+      assert.equal(first.kind, "dispatched");
+      await store.acknowledgeExternal(claim, first.attempt, null);
+      const second = await store.beginExternal(claim, {
+        step: steps[1],
+        target: placed.public_target,
+        method: "com.atproto.server.createAccount",
+        intentDigest,
+      });
+      await store.acknowledgeExternal(claim, second, null);
+      await db.transact(async () => {
+        await ownership.bindResource(did);
+        await storage.insertAccount({
+          did,
+          email,
+          handle,
+          pdsId: placed.host_id,
+          pdsRevision: placed.revision,
+          pdsUrl: placed.public_target,
+          status: "active",
+          emailVerified: true,
+          ...accountExtras,
+        });
+        await db.set("operations", `create:${did}`, {
+          id: `create:${did}`,
+          did,
+          kind: "create",
+          phase: "complete",
+          at: new Date(at),
+          authorityOperationId: claim.operationId,
+        });
+        await db.set("registration:host-references", did, {
+          operationId: claim.operationId,
+          did,
+          hostId: placed.host_id,
+          revision: placed.revision,
+          publicTarget: placed.public_target,
+          internalTarget: placed.target,
+          signedGenesis: genesis,
+        });
+        await ledger.recordSigned({
+          id: `${claim.operationId}:genesis`,
+          did,
+          cid: anchor.cid,
+          operation: facts(genesis),
+          kind: "signed",
+          operationId: claim.operationId,
+          provenance: "entryway-authorized",
+          at,
+        });
+      });
+      // The signup observed the genesis it signed, as the product does.
+      await ledger.recordObservation(
+        await validateAuditObservation(
+          did,
+          [anchor],
+          claim.operationId,
+          directoryUrl,
+        ),
+      );
+      return claim.operationId;
+    },
+  );
+}
+
+async function recordCooperativeRelease(
+  { ownership, ledger },
+  { did, managedHistory, move },
+) {
+  return ownership.accountStep(
+    did,
+    { kind: "plc-sign", request: facts(move.operation) },
+    async () => {
+      const signingOperationId = ownership.currentClaim.operationId;
+      const preSignObservation = await validateAuditObservation(
+        did,
+        managedHistory,
+        signingOperationId,
+        directoryUrl,
+      );
+      await ledger.recordObservation(preSignObservation);
+      const signingEventId = `${signingOperationId}:release`;
+      await ledger.recordSigned({
+        id: signingEventId,
+        did,
+        cid: move.cid,
+        operation: facts(move.operation),
+        kind: "signed",
+        operationId: signingOperationId,
+        provenance: "entryway-authorized",
+        at,
+      });
+      return { signingEventId, signingOperationId, preSignObservation };
+    },
+  );
+}
+
 async function fixture(
   t,
   status = "active",
@@ -66,19 +215,16 @@ async function fixture(
     customMethodAtMove,
   } = {},
 ) {
-  const configuration = await testDatabaseConfiguration();
-  const db = await openDatabase(configuration);
-  t.after(() => db.close());
-  const seeded = await seedRegistry(db, [source, unrelated]);
-  const placement = seeded.placement();
-  const store = createOperationOwnershipStore(db);
-  const ownership = createOperationOwnership({ store, heartbeatMs: 0 });
-  const registryVerifier = snapshotPdsRegistryVerifier(seeded.verifier);
-  const storage = createAccountStorage(
+  const harness = await openDepartureHarness(t);
+  const {
+    configuration,
     db,
-    placementClaimVerifier(placement, ownership),
-  );
-  const ledger = createCustodyInventoryStorage(db);
+    seeded,
+    store,
+    ownership,
+    registryVerifier,
+    ledger,
+  } = harness;
   const [
     hot,
     recovery,
@@ -199,96 +345,18 @@ async function fixture(
   // Seed the real registration and signing joins with no remote calls. The
   // PLC envelopes are actually signed; admin attempt acknowledgments and the
   // independent source status observation are local fixture data only.
-  const registrationOperationId = await ownership.run(
-    `email:${email}`,
-    {
-      kind: "create",
-      request: { email },
-      completeOnReturn: true,
+  const registrationOperationId = await seedRegisteredAccount(harness, {
+    did,
+    handle,
+    genesis,
+    anchor,
+    accountExtras: {
+      status,
+      ...(status === "deactivated"
+        ? { deleteAfter: "2027-01-01T00:00:00.000Z" }
+        : {}),
     },
-    async () => {
-      const claim = ownership.currentClaim;
-      const steps = ["reserve-signing-key", "create-account"];
-      const intent = { did };
-      const intentDigest = requestDigest(intent);
-      const placed = await placement.reserve(
-        claim,
-        "registration",
-        intentDigest,
-        steps,
-        source.id,
-      );
-      const first = await placement.beginFirstDispatch(claim, placed.id, {
-        step: steps[0],
-        target: placed.public_target,
-        method: "com.atproto.server.reserveSigningKey",
-        intent,
-        intentDigest,
-      });
-      assert.equal(first.kind, "dispatched");
-      await store.acknowledgeExternal(claim, first.attempt, null);
-      const second = await store.beginExternal(claim, {
-        step: steps[1],
-        target: placed.public_target,
-        method: "com.atproto.server.createAccount",
-        intentDigest,
-      });
-      await store.acknowledgeExternal(claim, second, null);
-      await db.transact(async () => {
-        await ownership.bindResource(did);
-        await storage.insertAccount({
-          did,
-          email,
-          handle,
-          pdsId: placed.host_id,
-          pdsRevision: placed.revision,
-          pdsUrl: placed.public_target,
-          status,
-          emailVerified: true,
-          ...(status === "deactivated"
-            ? { deleteAfter: "2027-01-01T00:00:00.000Z" }
-            : {}),
-        });
-        await db.set("operations", `create:${did}`, {
-          id: `create:${did}`,
-          did,
-          kind: "create",
-          phase: "complete",
-          at: new Date(at),
-          authorityOperationId: claim.operationId,
-        });
-        await db.set("registration:host-references", did, {
-          operationId: claim.operationId,
-          did,
-          hostId: placed.host_id,
-          revision: placed.revision,
-          publicTarget: placed.public_target,
-          internalTarget: placed.target,
-          signedGenesis: genesis,
-        });
-        await ledger.recordSigned({
-          id: `${claim.operationId}:genesis`,
-          did,
-          cid: anchor.cid,
-          operation: facts(genesis),
-          kind: "signed",
-          operationId: claim.operationId,
-          provenance: "entryway-authorized",
-          at,
-        });
-      });
-      // The signup observed the genesis it signed, as the product does.
-      await ledger.recordObservation(
-        await validateAuditObservation(
-          did,
-          [anchor],
-          claim.operationId,
-          directoryUrl,
-        ),
-      );
-      return claim.operationId;
-    },
-  );
+  });
   // Each earlier update of the managed history that Entryway's issuance would
   // sign was signed for the holder too. An alias edit that leaves no handle is
   // not issuable, so it stays an entry the directory published alone.
@@ -321,35 +389,7 @@ async function fixture(
     );
   }
   const { signingEventId, signingOperationId, preSignObservation } =
-    await ownership.accountStep(
-      did,
-      {
-        kind: "plc-sign",
-        request: facts(move.operation),
-      },
-      async () => {
-        const signingOperationId = ownership.currentClaim.operationId;
-        const preSignObservation = await validateAuditObservation(
-          did,
-          managedHistory,
-          signingOperationId,
-          directoryUrl,
-        );
-        await ledger.recordObservation(preSignObservation);
-        const signingEventId = `${signingOperationId}:release`;
-        await ledger.recordSigned({
-          id: signingEventId,
-          did,
-          cid: move.cid,
-          operation: facts(move.operation),
-          kind: "signed",
-          operationId: signingOperationId,
-          provenance: "entryway-authorized",
-          at,
-        });
-        return { signingEventId, signingOperationId, preSignObservation };
-      },
-    );
+    await recordCooperativeRelease(harness, { did, managedHistory, move });
   await db.transact(async () => {
     await verifiedUser(db, userId, email);
     await db.insert("account_bindings", { did, user_id: userId });
@@ -2267,19 +2307,8 @@ async function laneFixture(
     moveEndpoint = "https://outside.example.test",
   } = {},
 ) {
-  const configuration = await testDatabaseConfiguration();
-  const db = await openDatabase(configuration);
-  t.after(() => db.close());
-  const seeded = await seedRegistry(db, [source, unrelated]);
-  const placement = seeded.placement();
-  const store = createOperationOwnershipStore(db);
-  const ownership = createOperationOwnership({ store, heartbeatMs: 0 });
-  const registryVerifier = snapshotPdsRegistryVerifier(seeded.verifier);
-  const storage = createAccountStorage(
-    db,
-    placementClaimVerifier(placement, ownership),
-  );
-  const ledger = createCustodyInventoryStorage(db);
+  const harness = await openDepartureHarness(t);
+  const { db, seeded, ownership, registryVerifier } = harness;
   const [
     hot,
     offline,
@@ -2377,120 +2406,21 @@ async function laneFixture(
   );
   const move = await envelope(moveOp);
 
-  const registrationOperationId = await ownership.run(
-    `email:${email}`,
-    { kind: "create", request: { email }, completeOnReturn: true },
-    async () => {
-      const claim = ownership.currentClaim;
-      const steps = ["reserve-signing-key", "create-account"];
-      const intent = { did };
-      const intentDigest = requestDigest(intent);
-      const placed = await placement.reserve(
-        claim,
-        "registration",
-        intentDigest,
-        steps,
-        source.id,
-      );
-      const first = await placement.beginFirstDispatch(claim, placed.id, {
-        step: steps[0],
-        target: placed.public_target,
-        method: "com.atproto.server.reserveSigningKey",
-        intent,
-        intentDigest,
-      });
-      assert.equal(first.kind, "dispatched");
-      await store.acknowledgeExternal(claim, first.attempt, null);
-      const second = await store.beginExternal(claim, {
-        step: steps[1],
-        target: placed.public_target,
-        method: "com.atproto.server.createAccount",
-        intentDigest,
-      });
-      await store.acknowledgeExternal(claim, second, null);
-      await db.transact(async () => {
-        await ownership.bindResource(did);
-        await storage.insertAccount({
-          did,
-          email,
-          handle,
-          pdsId: placed.host_id,
-          pdsRevision: placed.revision,
-          pdsUrl: placed.public_target,
-          status: "active",
-          emailVerified: true,
-          genesisRotationKeys: genesisKeys,
-          ...(userKeyAtGenesis ? { recoveryKey: userRecovery.did() } : {}),
-        });
-        await db.set("operations", `create:${did}`, {
-          id: `create:${did}`,
-          did,
-          kind: "create",
-          phase: "complete",
-          at: new Date(at),
-          authorityOperationId: claim.operationId,
-        });
-        await db.set("registration:host-references", did, {
-          operationId: claim.operationId,
-          did,
-          hostId: placed.host_id,
-          revision: placed.revision,
-          publicTarget: placed.public_target,
-          internalTarget: placed.target,
-          signedGenesis: genesis,
-        });
-        await ledger.recordSigned({
-          id: `${claim.operationId}:genesis`,
-          did,
-          cid: anchor.cid,
-          operation: facts(genesis),
-          kind: "signed",
-          operationId: claim.operationId,
-          provenance: "entryway-authorized",
-          at,
-        });
-      });
-      await ledger.recordObservation(
-        await validateAuditObservation(
-          did,
-          [anchor],
-          claim.operationId,
-          directoryUrl,
-        ),
-      );
-      return claim.operationId;
+  const registrationOperationId = await seedRegisteredAccount(harness, {
+    did,
+    handle,
+    genesis,
+    anchor,
+    accountExtras: {
+      genesisRotationKeys: genesisKeys,
+      ...(userKeyAtGenesis ? { recoveryKey: userRecovery.did() } : {}),
     },
-  );
+  });
 
-  let cooperativeIds = null;
-  if (moveCustodyKind === "cooperative-plc-sign") {
-    cooperativeIds = await ownership.accountStep(
-      did,
-      { kind: "plc-sign", request: facts(move.operation) },
-      async () => {
-        const signingOperationId = ownership.currentClaim.operationId;
-        const preSignObservation = await validateAuditObservation(
-          did,
-          managedHistory,
-          signingOperationId,
-          directoryUrl,
-        );
-        await ledger.recordObservation(preSignObservation);
-        const signingEventId = `${signingOperationId}:release`;
-        await ledger.recordSigned({
-          id: signingEventId,
-          did,
-          cid: move.cid,
-          operation: facts(move.operation),
-          kind: "signed",
-          operationId: signingOperationId,
-          provenance: "entryway-authorized",
-          at,
-        });
-        return { signingEventId, signingOperationId, preSignObservation };
-      },
-    );
-  }
+  const cooperativeIds =
+    moveCustodyKind === "cooperative-plc-sign"
+      ? await recordCooperativeRelease(harness, { did, managedHistory, move })
+      : null;
 
   await db.transact(async () => {
     await verifiedUser(db, userId, email);
