@@ -13,7 +13,7 @@ RUN git init -q . \
  && test "$(git rev-parse HEAD)" = "$MOOVER_COMMIT" \
  && rm -rf .git
 
-FROM node:24-bookworm-slim AS builder
+FROM node:25-bookworm-slim AS builder
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
 RUN corepack enable
@@ -30,7 +30,7 @@ COPY --from=source /src/packages/lexicons ./packages/lexicons
 COPY --from=source /src/packages/moover ./packages/moover
 RUN pnpm --filter web-ui build
 
-FROM node:24-bookworm-slim AS web-ui
+FROM node:25-bookworm-slim AS web-ui
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
 ENV NODE_ENV=production
