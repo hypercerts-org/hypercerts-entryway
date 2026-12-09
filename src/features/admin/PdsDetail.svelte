@@ -1,0 +1,933 @@
+<script lang="ts">
+  import { Button, Checkbox, Input } from "@hypercerts-org/ui-svelte";
+  import { Activity, AlertTriangle, CheckCircle2, Clock } from "@lucide/svelte";
+  import type {
+    AdminDrainStatusView,
+    AdminHealthSummary,
+    AdminHostListItem,
+    AdminHostRevisionView,
+    AdminIncidentSummary,
+    AdminOutboundCheckReceipt,
+    AdminPolicySide,
+    AdminPublicTrustView,
+    AdminRetentionStatusView,
+  } from "./types.js";
+
+  interface CandidateView {
+    revision: number;
+    serviceDid?: string;
+    publicUrl?: string;
+    internalUrl?: string;
+    order?: number;
+    stagedIncomingMigration?: boolean;
+    changes?: string[];
+  }
+
+  interface AttestationView {
+    attestationId?: string;
+    revision?: number;
+    receiptId?: string;
+    attestedAt?: number;
+  }
+
+  interface Props {
+    csrf: string;
+    phase: string;
+    handleDomains: string[];
+    trust: AdminPublicTrustView;
+    host: {
+      hostId: string;
+      revision: number;
+      order: number;
+      association: "unassociated" | "associated";
+      lifecycle: "disabled" | "enabled" | "draining" | "retired";
+      lifecycleVersion: number;
+      activeRevision: number | null;
+      stagedRevision: number;
+    };
+    staged: AdminHostRevisionView | null;
+    active: AdminHostRevisionView | null;
+    candidate: CandidateView | null;
+    unfinished: Record<string, unknown> | null;
+    outbound: {
+      pending: boolean;
+      last: AdminOutboundCheckReceipt | null;
+    };
+    health: AdminHealthSummary | null;
+    incident: AdminIncidentSummary | null;
+    attestation: AttestationView | null;
+    policy: {
+      current: AdminPolicySide | null;
+      intended: AdminPolicySide | null;
+    } | null;
+    drain: AdminDrainStatusView | null;
+    retention: AdminRetentionStatusView | null;
+    drainTargets: AdminHostListItem[];
+  }
+
+  let {
+    csrf,
+    phase,
+    handleDomains,
+    trust,
+    host,
+    staged,
+    active,
+    candidate,
+    unfinished,
+    outbound,
+    health,
+    incident,
+    attestation,
+    policy,
+    drain,
+    retention,
+    drainTargets,
+  }: Props = $props();
+
+  const currentRevision = $derived(active ?? staged);
+  const hostPath = $derived(`/admin/pds/${encodeURIComponent(host.hostId)}`);
+  const lastCheck = $derived(outbound?.last ?? null);
+  const checkMatchesStaged = $derived(
+    lastCheck !== null &&
+      lastCheck.revision === host.stagedRevision &&
+      lastCheck.reason === "ok" &&
+      !lastCheck.expired,
+  );
+  const checkMatchesActive = $derived(
+    lastCheck !== null &&
+      host.activeRevision !== null &&
+      lastCheck.revision === host.activeRevision &&
+      lastCheck.reason === "ok" &&
+      !lastCheck.expired,
+  );
+  const hasCandidate = $derived(
+    host.association === "associated" &&
+      host.activeRevision !== null &&
+      host.stagedRevision !== host.activeRevision,
+  );
+  const policyChanged = $derived(
+    Boolean(
+      policy?.intended &&
+      (!policy.current ||
+        policy.current.fingerprint !== policy.intended.fingerprint),
+    ),
+  );
+  const modeChangedOnCandidate = $derived(
+    Boolean(
+      active &&
+      staged &&
+      hasCandidate &&
+      active.stagedIncomingMigration !== staged.stagedIncomingMigration,
+    ),
+  );
+
+  function formatTime(ms: number | null | undefined): string {
+    if (!ms || !Number.isFinite(ms)) return "—";
+    return `${new Date(ms).toISOString().replace("T", " ").slice(0, 19)} UTC`;
+  }
+
+  function lifecycleActions(
+    current: Props["host"]["lifecycle"],
+  ): { command: string; label: string; style?: string }[] {
+    switch (current) {
+      case "disabled":
+        return [
+          { command: "enable", label: "Enable placement" },
+          { command: "drain", label: "Enter draining", style: "secondary" },
+          { command: "retire", label: "Retire host", style: "secondary" },
+        ];
+      case "enabled":
+        return [
+          {
+            command: "disable",
+            label: "Disable placement",
+            style: "secondary",
+          },
+          { command: "drain", label: "Enter draining", style: "secondary" },
+        ];
+      case "draining":
+        return [
+          {
+            command: "disable",
+            label: "Return to disabled",
+            style: "secondary",
+          },
+          { command: "retire", label: "Retire host" },
+        ];
+      case "retired":
+        return [];
+    }
+  }
+</script>
+
+<div class="admin-page-header">
+  <div>
+    <p class="admin-breadcrumb"><a href="/admin">← PDS Fleet</a></p>
+    <div class="admin-host-title-row">
+      <h2 data-testid="pds-detail-host-id">{host.hostId}</h2>
+      <span
+        class="admin-badge admin-badge-neutral"
+        data-testid="pds-association"
+      >
+        {host.association}
+      </span>
+      {#if host.association === "associated"}
+        <span
+          class="admin-badge admin-badge-neutral"
+          data-testid="pds-lifecycle"
+        >
+          {host.lifecycle} (v{host.lifecycleVersion})
+        </span>
+      {/if}
+      {#if health}
+        <span
+          class={`admin-badge admin-badge-${
+            health.state === "healthy" && health.fresh
+              ? "ok"
+              : health.state === "unhealthy"
+                ? "error"
+                : "warn"
+          }`}
+          data-testid="pds-health-badge"
+        >
+          {#if health.state === "healthy" && health.fresh}
+            <CheckCircle2 aria-hidden="true" size={14} /> Healthy
+          {:else if health.state === "unhealthy"}
+            <AlertTriangle aria-hidden="true" size={14} /> Unhealthy
+          {:else if health.state === "healthy"}
+            <Clock aria-hidden="true" size={14} /> Stale
+          {:else}
+            <Activity aria-hidden="true" size={14} /> {health.state}
+          {/if}
+        </span>
+      {/if}
+    </div>
+    {#if currentRevision}
+      <p class="muted">
+        {currentRevision.publicUrl} · <code>{currentRevision.serviceDid}</code>
+      </p>
+    {/if}
+  </div>
+</div>
+
+<!-- 1. Health & Incidents -->
+{#if host.association === "associated"}
+  <section class="admin-card" aria-labelledby="health-heading">
+    <h3 id="health-heading">Health &amp; Incidents</h3>
+    {#if health}
+      <dl class="identity">
+        <dt>State</dt>
+        <dd>
+          <strong>{health.state}</strong>
+          ({health.fresh ? "fresh" : "stale"}{#if health.split}, split probe{/if})
+        </dd>
+        <dt>Probe results</dt>
+        <dd>
+          Public: {health.publicOk === null
+            ? "—"
+            : health.publicOk
+              ? "OK"
+              : "Failed"} · Internal: {health.internalOk === null
+            ? "—"
+            : health.internalOk
+              ? "OK"
+              : "Failed"}
+        </dd>
+        <dt>Counters</dt>
+        <dd>
+          {health.successes} consecutive successes · {health.failures} consecutive
+          failures
+        </dd>
+        <dt>Last observed</dt>
+        <dd>{formatTime(health.observedAt)}</dd>
+      </dl>
+    {:else}
+      <p class="muted">No health observations recorded yet.</p>
+    {/if}
+    {#if incident && (incident.open || incident.state === "open")}
+      <div class="admin-flash admin-flash-error" role="status">
+        Open health incident ({incident.cause ?? "unhealthy"}) since {formatTime(
+          incident.openedAt,
+        )}.
+      </div>
+    {/if}
+  </section>
+{/if}
+
+<!-- 2. Configuration Overview & Structured Editor -->
+<section class="admin-card" aria-labelledby="config-heading">
+  <h3 id="config-heading">
+    Configuration
+    {#if active}
+      <small class="muted">· Active revision {active.revision}</small>
+    {:else if staged}
+      <small class="muted">· Staged revision {staged.revision}</small>
+    {/if}
+  </h3>
+
+  {#if currentRevision}
+    <dl class="identity">
+      <dt>Host ID</dt>
+      <dd><code>{currentRevision.hostId}</code></dd>
+      <dt>Service DID</dt>
+      <dd><code>{currentRevision.serviceDid}</code></dd>
+      <dt>Public URL</dt>
+      <dd><code>{currentRevision.publicUrl}</code></dd>
+      <dt>Internal URL</dt>
+      <dd><code>{currentRevision.internalUrl}</code></dd>
+      <dt>Placement order</dt>
+      <dd>{currentRevision.order}</dd>
+      <dt>Staged incoming migration</dt>
+      <dd>
+        {currentRevision.stagedIncomingMigration
+          ? "Enabled (#5831)"
+          : "Disabled (stock)"}
+      </dd>
+      <dt>Inbound callback status</dt>
+      <dd>Unproven (stock PDS verified outbound)</dd>
+    </dl>
+  {/if}
+
+  <div class="admin-subnote">
+    <strong>Handle domains</strong>
+    <p class="muted">
+      Entryway domains: {handleDomains.join(", ")}. Per-PDS custom handle domain
+      pinning for app-hinted signups will be configured in this section.
+    </p>
+  </div>
+
+  {#if currentRevision && host.lifecycle !== "retired"}
+    <details class="admin-details">
+      <summary>
+        {host.association === "associated"
+          ? "Stage successor revision (edit configuration or rotate credentials)"
+          : "Edit staged configuration (create next revision)"}
+      </summary>
+      <form method="post" action={`${hostPath}/stage`} class="admin-form">
+        <input type="hidden" name="csrf" value={csrf} />
+        <input type="hidden" name="expectedRevision" value={host.revision} />
+        <input
+          type="hidden"
+          name="serviceDid"
+          value={currentRevision.serviceDid}
+        />
+
+        {#if host.association === "associated"}
+          <input
+            type="hidden"
+            name="publicUrl"
+            value={currentRevision.publicUrl}
+          />
+          <input
+            type="hidden"
+            name="internalUrl"
+            value={currentRevision.internalUrl}
+          />
+          <input
+            type="hidden"
+            name="order"
+            value={String(currentRevision.order)}
+          />
+          <p class="muted">
+            For an associated host, endpoints, service DID, and placement order
+            are fixed. A successor revision updates the staged incoming
+            migration mode and/or rotates credentials.
+          </p>
+        {:else}
+          <div class="admin-field-grid">
+            <div>
+              <label for="edit-public-url">Public URL</label>
+              <Input
+                id="edit-public-url"
+                name="publicUrl"
+                type="url"
+                value={staged?.publicUrl ?? currentRevision.publicUrl}
+                required
+              />
+            </div>
+            <div>
+              <label for="edit-internal-url">Internal URL</label>
+              <Input
+                id="edit-internal-url"
+                name="internalUrl"
+                type="url"
+                value={staged?.internalUrl ?? currentRevision.internalUrl}
+                required
+              />
+            </div>
+          </div>
+
+          <label for="edit-order">Placement order</label>
+          <Input
+            id="edit-order"
+            name="order"
+            type="number"
+            value={String(staged?.order ?? currentRevision.order)}
+            required
+          />
+        {/if}
+
+        <div class="admin-checkbox-row">
+          <Checkbox
+            label="Staged incoming migration (#5831 image)"
+            name="stagedIncomingMigration"
+            value="true"
+            checked={staged?.stagedIncomingMigration ??
+              currentRevision.stagedIncomingMigration}
+            style="min-height: 0; padding: 0;"
+          />
+        </div>
+
+        <div class="admin-field-grid">
+          <div>
+            <label for="edit-outbound-pw">
+              New outbound PDS admin password
+              {host.association === "associated" ? "(optional)" : "(required)"}
+            </label>
+            <Input
+              id="edit-outbound-pw"
+              name="outboundPassword"
+              type="password"
+              autocomplete="new-password"
+              required={host.association !== "associated"}
+            />
+          </div>
+          <div>
+            <label for="edit-inbound-tok">
+              New inbound callback token
+              {host.association === "associated" ? "(optional)" : "(required)"}
+            </label>
+            <Input
+              id="edit-inbound-tok"
+              name="inboundToken"
+              type="text"
+              autocomplete="off"
+              required={host.association !== "associated"}
+            />
+          </div>
+        </div>
+        <small class="muted">
+          {#if host.association === "associated"}
+            Leave credential fields blank to keep the active revision's stored
+            secrets unchanged.
+          {:else}
+            Unassociated restaging requires both credentials (distinct from
+            Entryway's admin password).
+          {/if}
+        </small>
+
+        <div class="admin-form-actions">
+          <Button type="submit">
+            {host.association === "associated"
+              ? "Stage successor revision"
+              : "Save new staged revision"}
+          </Button>
+        </div>
+      </form>
+    </details>
+  {/if}
+</section>
+
+<!-- 3. Pending Successor Revision (Associated Host) -->
+{#if hasCandidate && staged}
+  <section
+    class="admin-card admin-card-accent"
+    aria-labelledby="successor-heading"
+  >
+    <h3 id="successor-heading">
+      Pending successor revision {staged.revision}
+    </h3>
+    <dl class="identity">
+      <dt>Public URL</dt>
+      <dd><code>{staged.publicUrl}</code></dd>
+      <dt>Internal URL</dt>
+      <dd><code>{staged.internalUrl}</code></dd>
+      <dt>Order</dt>
+      <dd>{staged.order}</dd>
+      <dt>Staged incoming migration</dt>
+      <dd>{staged.stagedIncomingMigration ? "Enabled" : "Disabled"}</dd>
+      {#if candidate?.changes?.length}
+        <dt>Changed fields</dt>
+        <dd>{candidate.changes.join(", ")}</dd>
+      {/if}
+    </dl>
+
+    {#if unfinished && Object.values(unfinished).some((v) => Number(v) > 0)}
+      <div class="admin-flash admin-flash-error" role="status">
+        Unfinished work is present on this host; review before promoting a mode
+        change.
+      </div>
+    {/if}
+
+    <div class="admin-inline-actions">
+      <form method="post" action={`${hostPath}/check`}>
+        <input type="hidden" name="csrf" value={csrf} />
+        <input type="hidden" name="expectedRevision" value={staged.revision} />
+        <Button type="submit">
+          Run outbound check (rev {staged.revision})
+        </Button>
+      </form>
+
+      <form method="post" action={`${hostPath}/withdraw`}>
+        <input type="hidden" name="csrf" value={csrf} />
+        <input type="hidden" name="revision" value={staged.revision} />
+        <button type="submit" class="secondary">Withdraw successor</button>
+      </form>
+    </div>
+
+    {#if checkMatchesStaged && lastCheck}
+      <form method="post" action={`${hostPath}/promote`} class="admin-form">
+        <input type="hidden" name="csrf" value={csrf} />
+        <input type="hidden" name="revision" value={staged.revision} />
+        <input type="hidden" name="receiptId" value={lastCheck.receiptId} />
+        <Checkbox
+          label="Updated configuration has been applied on the PDS"
+          name="configurationApplied"
+          value="true"
+          required
+          style="min-height: 0; padding: 0;"
+        />
+        <Checkbox
+          label="The PDS was restarted before the outbound check"
+          name="restartedBeforeCheck"
+          value="true"
+          required
+          style="min-height: 0; padding: 0;"
+        />
+        {#if modeChangedOnCandidate}
+          <Checkbox
+            label="I confirm this PDS build matches the declared staged incoming migration mode"
+            name="modeDeclared"
+            value="true"
+            required
+            style="min-height: 0; padding: 0;"
+          />
+        {/if}
+        <Button type="submit">Promote revision {staged.revision}</Button>
+      </form>
+    {/if}
+  </section>
+{/if}
+
+<!-- 4. Outbound Check & Unassociated Onboarding -->
+<section class="admin-card" aria-labelledby="verify-heading">
+  <h3 id="verify-heading">
+    {host.association === "unassociated"
+      ? "Onboarding & Verification"
+      : "Outbound Verification"}
+  </h3>
+
+  {#if host.association === "unassociated"}
+    <details class="admin-details">
+      <summary>1. Apply Entryway public trust variables on this PDS</summary>
+      <pre class="admin-code-block">{`PDS_ENTRYWAY_URL=${trust.issuer}
+PDS_ENTRYWAY_DID=${trust.serviceDid}
+PDS_ENTRYWAY_JWT_VERIFY_KEY_K256_PUBLIC_KEY_HEX=${trust.jwtPublicKeyHex}
+PDS_ENTRYWAY_PLC_ROTATION_KEY_K256_PUBLIC_KEY_DID=${trust.plcRotationKeyDid}`}</pre>
+    </details>
+  {/if}
+
+  <div class="admin-inline-actions">
+    <form method="post" action={`${hostPath}/check`}>
+      <input type="hidden" name="csrf" value={csrf} />
+      <input
+        type="hidden"
+        name="expectedRevision"
+        value={host.activeRevision ?? host.stagedRevision}
+      />
+      <Button type="submit">
+        Run outbound check (rev {host.activeRevision ?? host.stagedRevision})
+      </Button>
+    </form>
+  </div>
+
+  {#if lastCheck}
+    <dl class="identity" data-testid="outbound-check-receipt">
+      <dt>Last checked revision</dt>
+      <dd>
+        Rev {lastCheck.revision} ·
+        <strong>
+          {lastCheck.reason === "ok"
+            ? "Passed"
+            : (lastCheck.reason ?? "Failed")}
+        </strong>
+        {#if lastCheck.expired}
+          (expired){/if}
+      </dd>
+      <dt>Checks</dt>
+      <dd>
+        Public DID: {lastCheck.publicDidOk ? "OK" : "Fail"} · Internal DID: {lastCheck.internalDidOk
+          ? "OK"
+          : "Fail"} · Public OAuth: {lastCheck.publicMetadataOk ? "OK" : "Fail"} ·
+        Internal OAuth: {lastCheck.internalMetadataOk ? "OK" : "Fail"} · Admin auth:
+        {lastCheck.adminOk ? "OK" : "Fail"}
+      </dd>
+      <dt>Receipt ID</dt>
+      <dd><code>{lastCheck.receiptId}</code></dd>
+      <dt>Expires</dt>
+      <dd>{formatTime(lastCheck.expiresAt)}</dd>
+    </dl>
+  {:else}
+    <p class="muted">No outbound check has been run yet.</p>
+  {/if}
+
+  {#if host.association === "unassociated" && checkMatchesStaged && lastCheck}
+    <hr class="admin-divider" />
+    <h4>Attest empty-stock PDS configuration</h4>
+    <form method="post" action={`${hostPath}/attest`} class="admin-form">
+      <input type="hidden" name="csrf" value={csrf} />
+      <input type="hidden" name="revision" value={host.stagedRevision} />
+      <input type="hidden" name="receiptId" value={lastCheck.receiptId} />
+      <Checkbox
+        label="This PDS is an unmodified empty stock PDS (no pre-existing accounts)"
+        name="emptyStock"
+        value="true"
+        required
+        style="min-height: 0; padding: 0;"
+      />
+      <Checkbox
+        label="Entryway public trust settings were applied on the PDS"
+        name="manifestApplied"
+        value="true"
+        required
+        style="min-height: 0; padding: 0;"
+      />
+      <Checkbox
+        label="The host's unique inbound callback credential was applied"
+        name="callbackCredentialApplied"
+        value="true"
+        required
+        style="min-height: 0; padding: 0;"
+      />
+      <Checkbox
+        label="The PDS was restarted before running the outbound check"
+        name="restartedBeforeCheck"
+        value="true"
+        required
+        style="min-height: 0; padding: 0;"
+      />
+      <Button type="submit">Record attestation</Button>
+    </form>
+  {/if}
+
+  {#if host.association === "unassociated" && attestation?.attestationId}
+    <hr class="admin-divider" />
+    <h4>Associate host</h4>
+    <p class="muted">
+      Attestation <code>{attestation.attestationId}</code> recorded for revision
+      {attestation.revision ?? host.stagedRevision}. Associating enrolls the
+      host with placement disabled until you enable it.
+    </p>
+    <form method="post" action={`${hostPath}/associate`}>
+      <input type="hidden" name="csrf" value={csrf} />
+      <input
+        type="hidden"
+        name="revision"
+        value={attestation.revision ?? host.stagedRevision}
+      />
+      <input
+        type="hidden"
+        name="attestationId"
+        value={attestation.attestationId}
+      />
+      <Button type="submit">Associate PDS host</Button>
+    </form>
+  {/if}
+</section>
+
+<!-- 5. Lifecycle & Drain (Serving Mode) -->
+{#if host.association === "associated" && phase === "registry-serving"}
+  <section class="admin-card" aria-labelledby="lifecycle-heading">
+    <h3 id="lifecycle-heading">Lifecycle &amp; Account Drain</h3>
+    <p class="muted">
+      Current lifecycle: <strong>{host.lifecycle}</strong> (version
+      {host.lifecycleVersion}).
+    </p>
+    {#if host.activeRevision !== null && lifecycleActions(host.lifecycle).length > 0}
+      <div class="admin-inline-actions">
+        {#each lifecycleActions(host.lifecycle) as action (action.command)}
+          <form method="post" action={`${hostPath}/lifecycle`}>
+            <input type="hidden" name="csrf" value={csrf} />
+            <input type="hidden" name="command" value={action.command} />
+            <input type="hidden" name="revision" value={host.activeRevision} />
+            <input
+              type="hidden"
+              name="expectedLifecycleVersion"
+              value={host.lifecycleVersion}
+            />
+            <button type="submit" class={action.style ?? ""}>
+              {action.label}
+            </button>
+          </form>
+        {/each}
+      </div>
+    {/if}
+
+    {#if drain?.drain}
+      <hr class="admin-divider" />
+      <h4>Drain status ({drain.drain.state})</h4>
+      <dl class="identity">
+        <dt>Drain ID</dt>
+        <dd><code>{drain.drain.id}</code> (v{drain.drain.version})</dd>
+        <dt>Target host</dt>
+        <dd>{drain.drain.targetHostId ?? "—"}</dd>
+        <dt>Progress</dt>
+        <dd>
+          Complete: {drain.drain.counts.complete} · Pending: {drain.drain.counts
+            .pending} · Admitted: {drain.drain.counts.admitted} · Finishing: {drain
+            .drain.finishing} · Cancelled: {drain.drain.counts.cancelled} · Abandoned:
+          {drain.drain.counts.abandoned}
+        </dd>
+        {#if drain.gate}
+          <dt>Transfer gates</dt>
+          <dd>
+            Source readable: {drain.gate.sourceReadable ? "Yes" : "No"} · Destination
+            eligible: {drain.gate.destinationEligible ? "Yes" : "No"}
+          </dd>
+        {/if}
+      </dl>
+
+      {#if drain.drain.errors?.length}
+        <h5>Per-account drain errors</h5>
+        <ul class="settings-list">
+          {#each drain.drain.errors as item (item.did)}
+            <li>
+              <code>{item.did}</code>
+              <span>{item.errorCode}</span>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+
+      {#if drain.drain.state === "active"}
+        <form method="post" action={`${hostPath}/drain-cancel`}>
+          <input type="hidden" name="csrf" value={csrf} />
+          <input type="hidden" name="drainId" value={drain.drain.id} />
+          <input
+            type="hidden"
+            name="expectedVersion"
+            value={drain.drain.version}
+          />
+          <button type="submit" class="secondary">Cancel drain</button>
+        </form>
+      {/if}
+    {/if}
+
+    {#if host.activeRevision !== null && host.lifecycle !== "retired" && drain?.drain?.state !== "active"}
+      <hr class="admin-divider" />
+      <h4>Start account drain</h4>
+      {#if drainTargets.length === 0}
+        <p class="muted">
+          Associate and enable at least one other PDS host to use as a drain
+          destination.
+        </p>
+      {:else}
+        <form
+          method="post"
+          action={`${hostPath}/drain-start`}
+          class="admin-form"
+        >
+          <input type="hidden" name="csrf" value={csrf} />
+          <input type="hidden" name="revision" value={host.activeRevision} />
+          <input
+            type="hidden"
+            name="expectedLifecycleVersion"
+            value={host.lifecycleVersion}
+          />
+          <label for="drain-target">Destination PDS</label>
+          <select id="drain-target" name="targetHostId" required>
+            {#each drainTargets as target (target.hostId)}
+              <option value={target.hostId}>
+                {target.hostId} ({target.lifecycle}{target.publicUrl
+                  ? ` · ${target.publicUrl}`
+                  : ""})
+              </option>
+            {/each}
+          </select>
+          <Button type="submit">Start drain to destination</Button>
+        </form>
+      {/if}
+    {/if}
+  </section>
+
+  <!-- 6. Retirement & Retention Release -->
+  {#if retention}
+    <section class="admin-card" aria-labelledby="retirement-heading">
+      <h3 id="retirement-heading">Retirement &amp; Retention</h3>
+      <dl class="identity">
+        <dt>References</dt>
+        <dd><strong>{retention.references}</strong></dd>
+        <dt>Placements</dt>
+        <dd>
+          Active: {retention.report.placements.active} · Deactivated: {retention
+            .report.placements.deactivated} · Provisioning: {retention.report
+            .placements.provisioning}
+        </dd>
+        <dt>Open operations</dt>
+        <dd>
+          Claimed arrivals: {retention.report.operations.claimedArrivals} · Outbound
+          moves: {retention.report.operations.outboundMoves} · Uncertain attempts:
+          {retention.report.operations.uncertainAttempts} · Drain: {retention
+            .report.operations.drain}
+        </dd>
+        <dt>Retained obligations</dt>
+        <dd>
+          Retained sources: {retention.report.retention.retainedSources} · Reserved
+          keys: {retention.report.retention.reservedKeys} · Deleted accounts: {retention
+            .report.deletedAccounts}
+        </dd>
+      </dl>
+
+      {#if retention.report.retention.released}
+        <p class="muted">
+          Last released at {formatTime(
+            retention.report.retention.released.releasedAt,
+          )}
+          ({retention.report.retention.released.current
+            ? "current"
+            : "superseded"}).
+        </p>
+      {/if}
+
+      {#if host.lifecycle !== "retired" && !retention.report.retention.released?.current}
+        <details class="admin-details">
+          <summary>Release retention obligations for retirement</summary>
+          <p class="muted">
+            Releasing records your acknowledgement so the host can be retired.
+            Nothing is deleted from any PDS; retained copies and backups remain
+            the operator's responsibility.
+          </p>
+          <form
+            method="post"
+            action={`${hostPath}/release-retention`}
+            class="admin-form"
+          >
+            <input type="hidden" name="csrf" value={csrf} />
+            <input
+              type="hidden"
+              name="expectedLifecycleVersion"
+              value={host.lifecycleVersion}
+            />
+            <input
+              type="hidden"
+              name="retainedSources"
+              value={retention.report.retention.retainedSources}
+            />
+            <input
+              type="hidden"
+              name="reservedKeys"
+              value={retention.report.retention.reservedKeys}
+            />
+            <input
+              type="hidden"
+              name="deletedAccounts"
+              value={retention.report.deletedAccounts}
+            />
+            <Checkbox
+              label="I understand returning migrated accounts to this PDS will no longer be possible"
+              name="returnNoLongerPossible"
+              value="true"
+              required
+              style="min-height: 0; padding: 0;"
+            />
+            <Checkbox
+              label="I confirm the operator owns the PDS data and backups"
+              name="operatorOwnsPdsDataAndBackups"
+              value="true"
+              required
+              style="min-height: 0; padding: 0;"
+            />
+            <Checkbox
+              label="I understand Spaces data is not carried automatically by Entryway"
+              name="spacesDataNotCarried"
+              value="true"
+              required
+              style="min-height: 0; padding: 0;"
+            />
+            <Button type="submit">Release retention obligations</Button>
+          </form>
+        </details>
+      {/if}
+    </section>
+  {/if}
+{/if}
+
+<!-- 7. Verifier Policy & Callback Credentials -->
+<details class="admin-card admin-details">
+  <summary>Verifier policy &amp; inbound callback credentials</summary>
+
+  {#if policy}
+    <h4>Outbound verifier policy</h4>
+    <dl class="identity">
+      <dt>Current DB policy</dt>
+      <dd>
+        {#if policy.current}
+          Rev {policy.current.revision} · Gen {policy.current.generation} ·
+          <code>{policy.current.fingerprint.slice(0, 16)}…</code>
+        {:else}
+          Not initialized
+        {/if}
+      </dd>
+      <dt>Node intended policy</dt>
+      <dd>
+        {#if policy.intended}
+          Rev {policy.intended.revision} ·
+          <code>{policy.intended.fingerprint.slice(0, 16)}…</code>
+        {:else}
+          Not configured
+        {/if}
+      </dd>
+    </dl>
+
+    {#if policyChanged && policy.intended}
+      <form method="post" action={`${hostPath}/policy`}>
+        <input type="hidden" name="csrf" value={csrf} />
+        <input type="hidden" name="revision" value={policy.intended.revision} />
+        <input
+          type="hidden"
+          name="expectedGeneration"
+          value={policy.current?.generation ?? 0}
+        />
+        <input
+          type="hidden"
+          name="fingerprint"
+          value={policy.intended.fingerprint}
+        />
+        <Button type="submit">Advance verifier policy</Button>
+      </form>
+    {/if}
+
+    {#if host.association === "associated" && checkMatchesActive && lastCheck && lastCheck.verifierPolicyGeneration}
+      <form method="post" action={`${hostPath}/reauthorize`}>
+        <input type="hidden" name="csrf" value={csrf} />
+        <input type="hidden" name="revision" value={host.activeRevision} />
+        <input
+          type="hidden"
+          name="policyGeneration"
+          value={lastCheck.verifierPolicyGeneration}
+        />
+        <input type="hidden" name="receiptId" value={lastCheck.receiptId} />
+        <button type="submit" class="secondary">
+          Reauthorize active revision under policy gen {lastCheck.verifierPolicyGeneration}
+        </button>
+      </form>
+    {/if}
+  {/if}
+
+  <hr class="admin-divider" />
+  <h4>Revoke inbound callback token</h4>
+  <p class="muted">
+    Revokes the stored inbound callback token for revision
+    {host.activeRevision ?? host.stagedRevision}.
+  </p>
+  <form method="post" action={`${hostPath}/revoke-callback`}>
+    <input type="hidden" name="csrf" value={csrf} />
+    <input
+      type="hidden"
+      name="revision"
+      value={host.activeRevision ?? host.stagedRevision}
+    />
+    <button type="submit" class="secondary">Revoke callback credential</button>
+  </form>
+</details>

@@ -75,6 +75,37 @@ CREATE TABLE "active_did_transfers" (
 	"transfer_kind" text NOT NULL
 );
 --> statement-breakpoint
+CREATE TABLE "admin_oauth_store" (
+	"kind" text,
+	"key" text,
+	"value" text NOT NULL,
+	"expires_at" bigint NOT NULL,
+	CONSTRAINT "admin_oauth_store_pkey" PRIMARY KEY("kind","key"),
+	CONSTRAINT "admin_oauth_store_kind" CHECK ("kind" IN ('state','session'))
+);
+--> statement-breakpoint
+CREATE TABLE "admin_seed_state" (
+	"id" integer PRIMARY KEY,
+	"seed_did" text NOT NULL,
+	"seeded_at" bigint NOT NULL,
+	CONSTRAINT "admin_seed_state_singleton" CHECK ("id" = 1)
+);
+--> statement-breakpoint
+CREATE TABLE "admin_sessions" (
+	"id" text PRIMARY KEY,
+	"did" text NOT NULL,
+	"handle" text,
+	"csrf" text NOT NULL,
+	"created_at" bigint NOT NULL,
+	"expires_at" bigint NOT NULL
+);
+--> statement-breakpoint
+CREATE TABLE "admins" (
+	"did" text PRIMARY KEY,
+	"added_by_did" text,
+	"created_at" bigint NOT NULL
+);
+--> statement-breakpoint
 CREATE TABLE "arrival_attempts" (
 	"attempt_binding" text PRIMARY KEY,
 	"ownership_operation_id" text NOT NULL,
@@ -621,6 +652,7 @@ CREATE INDEX "account_departures_source_host" ON "account_departures" ("source_h
 CREATE INDEX "accounts_email_ci" ON "accounts" (lower("email"));--> statement-breakpoint
 CREATE UNIQUE INDEX "accounts_handle_ci" ON "accounts" (lower("handle"));--> statement-breakpoint
 CREATE INDEX "accounts_pds_status" ON "accounts" ("pds_id","status");--> statement-breakpoint
+CREATE INDEX "admin_sessions_did" ON "admin_sessions" ("did");--> statement-breakpoint
 CREATE INDEX "arrival_attempt_operation" ON "arrival_attempts" ("operation_id");--> statement-breakpoint
 CREATE INDEX "arrival_family_operation" ON "arrival_families" ("operation_id","revoked_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "arrival_replay_credential" ON "arrival_replay" ("credential_issuer","credential_jti");--> statement-breakpoint

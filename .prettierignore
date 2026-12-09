@@ -2,3 +2,6 @@
 # are defined elsewhere, so prettier cannot parse them on their own.
 tests/atmosphere/stacks/entryway-profile-replica.yaml
 tests/atmosphere/stacks/entryway-profile-services.yaml
+
+# Drizzle Kit owns generated SQL migrations and snapshots verbatim.
+src/database/migrations/

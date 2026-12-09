@@ -2,7 +2,7 @@
 
 Entryway uses Drizzle ORM and Drizzle Kit `1.0.0-rc.4`, `pg` `8.16.3`, and Better Auth `1.7.3`. Existing account password and app-password APIs remain active.
 
-For PDS registry CLI procedures — staging, verifier policies, empty-stock association, activation, health monitoring, host updates, draining, retirement, and keyring rotation — see [PDS registry operations](pds-registry.md).
+For PDS registry admin procedures — staging, verifier policies, empty-stock association, activation, health monitoring, host updates, draining, retirement, and keyring rotation — see [PDS registry operations](pds-registry.md).
 
 ## Configuration
 
@@ -25,13 +25,39 @@ Related operational contracts live in dedicated guides:
 
 ## Schema and transactions
 
-Entryway uses fresh, explicit SQL dialect assets under `src/database/schema/` with no legacy database upgrade chain. Public account migration and conversion of an existing ePDS deployment are separate capabilities rather than schema upgrades.
+Entryway manages schema changes with native Drizzle Kit `1.0.0-rc.4` migrations under `src/database/migrations/` and runs them on startup with Drizzle ORM `migrate()`. Exported SQL snapshots under `src/database/schema/` verify schema parity and compute `schema_identity`. Public account migration and whole-PDS onboarding remain separate workflows.
 
-### Schema initialization and exports
+### Migrations and startup verification
 
-- **Startup verification.** Startup serializes schema initialization, records the schema asset hash in `schema_identity`, and rejects startup if an existing database has a mismatched identity. Better Auth never runs independent schema mutations.
-- **Reproducible exports.** Inside an owned Atmosphere in a Box tooling or test container, run `npm run schema:export` to regenerate the two checked-in SQL assets, or `npm run schema:check` to verify fresh exports without modifying files. Each invocation writes to a fresh ignored scratch directory.
-- **Build artifacts.** `npm run build` copies both SQL assets into `dist/src/database/schema/`. Runtime receipts hash the source and copied SQL, package pins, schema configurations, and export and copy scripts.
+Entryway keeps SQLite and PostgreSQL schemas in sync and upgrades existing databases automatically on boot:
+
+- **Serialized startup migrations.** Entryway acquires a startup lock (a serialized connection gate on SQLite, or a schema-scoped `pg_advisory_lock` on PostgreSQL) and runs Drizzle `migrate()` into `__drizzle_migrations` in the active schema.
+- **Fresh and existing databases.** Fresh databases run the full migration history and write `schema_identity`. Existing pre-migration databases whose `schema_identity` matches the `baseline` migration hash bridge into `__drizzle_migrations` and upgrade forward automatically.
+- **Fail-closed safety.** Unknown, tampered, diverged, or newer schemas stop startup with `SchemaConflict` without modifying data. Better Auth never mutates schema on its own.
+- **Build output.** `npm run build` copies `src/database/schema/*.sql` and `src/database/migrations/` into `dist/src/database/`.
+
+### Add a schema change
+
+Follow these steps whenever you add or change tables, columns, or indexes:
+
+1. Edit both `src/database/schema/sqlite.ts` and `src/database/schema/postgresql.ts`.
+2. Generate matching Drizzle Kit migrations for both dialects:
+
+   ```sh
+   npx drizzle-kit generate --config=drizzle.sqlite.config.ts --name=<slug>
+   npx drizzle-kit generate --config=drizzle.postgresql.config.ts --name=<slug>
+   ```
+
+   You can also run `npm run db:generate` to generate both with default names.
+3. Run `npm run schema:export` to update `src/database/schema/sqlite.sql` and `src/database/schema/postgresql.sql`.
+4. Verify zero drift and upgrade safety on both dialects:
+
+   ```sh
+   npm run build
+   npm run schema:check
+   node --test tests/contracts/schema-migrations.test.mjs
+   DATABASE_DOMAIN=protocol npm run test:pg
+   ```
 
 ### Async boundaries and dialect locking
 

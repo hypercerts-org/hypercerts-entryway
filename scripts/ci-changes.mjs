@@ -90,11 +90,14 @@ const RULES = [
   {
     name: "registry",
     patterns: [
+      /^src\/features\/admin\//,
+      /^src\/database\/admin-store\.port\.ts$/,
+      /^src\/database\/drizzle\/admin-store\.ts$/,
       /^src\/database\/drizzle\/pds-/,
       /^src\/database\/pds-/,
       /^src\/pds\//,
-      /^scripts\/pds-registry\.mjs$/,
       /^tests\/browser\/registry-/,
+      /^tests\/contracts\/admin-/,
       /^tests\/contracts\/pds-/,
       /^tests\/contracts\/authority-phase\.test\.mjs$/,
       /^tests\/contracts\/registry-/,

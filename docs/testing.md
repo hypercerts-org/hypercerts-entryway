@@ -26,7 +26,7 @@ Each group creates a unique `hypercerts-entryway-<timestamp>-<pid>-<group>` proj
 
 ### Registry enrollment on startup
 
-Every sandbox bootstraps and enrolls a PDS registry before running any journey. `./tests/local.sh up` ends with `registry-enroll`, which stages, checks, attests, and associates both sandbox PDS instances via `scripts/pds-registry.mjs`, activates the registry, and enables both hosts. `up` also records the resolved unpinned PLC container image in `sandbox-plc-image.txt` and as a `sandbox-plc-image` receipt line.
+Every sandbox enrolls its PDS registry before running tests. At the end of `./tests/local.sh up`, `registry-enroll` calls `/xrpc/org.hypercerts.entryway.admin.*` to stage, check, attest, and associate both sandbox PDS instances, activate the registry, and enable both hosts. It also writes the resolved PLC container image to `sandbox-plc-image.txt` and the run receipt.
 
 `npm run test:ci-lifecycle` enforces this order (`prepare` -> `up` -> suite steps) across `fresh-group`, every live CI job, and the resilience profile runner. Harness code opens the live authority database through `tests/support/sandbox-registry.mjs`. Sandbox stacks set `ENTRYWAY_TEST_CLIENT=1` to mount the synthetic OAuth test client; never set it in a deployment.
 
@@ -36,7 +36,7 @@ Runtime settings come from environment variables. `SERVICE_CONFIG_PATH` is optio
 
 - `DATABASE_BACKEND` selects `sqlite` or `postgresql`; `DEPLOYMENT_MODE` selects `single-node` or `multi-node`.
 - SQLite writes `account-authority.sqlite` under `STATE_DIRECTORY` (default `/data`); PostgreSQL requires `DATABASE_URL` (see [Database configuration](database.md)).
-- Schemas require fresh state; do not resume a sandbox or restore a database from an incompatible schema generation.
+- Diverged or unrecognized schemas fail closed with `SchemaConflict`; do not resume a sandbox from an incompatible schema generation.
 
 The following table lists the main harness environment variables:
 

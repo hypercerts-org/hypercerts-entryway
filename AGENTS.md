@@ -39,7 +39,7 @@ src/
 
 Follow these ownership and boundary rules:
 
-- **Feature isolation.** A feature owns its operation, HTTP and XRPC handlers, page, and co-located tests. Features never import another feature's internals; composition passes the specific shared operations needed across journeys. Start at the feature named for the change: `email-login`, `account-registration`, `account-settings`, `account-deletion`, `handle-change`, `account-recovery`, `oauth-authorization`, `connected-apps`, `external-migration`, or `pds-migration`.
+- **Feature isolation.** A feature owns its operation, HTTP and XRPC handlers, page, and co-located tests. Features never import another feature's internals; composition passes the specific shared operations needed across journeys. Start at the feature named for the change: `admin`, `email-login`, `account-registration`, `account-settings`, `account-deletion`, `handle-change`, `account-recovery`, `oauth-authorization`, `connected-apps`, `external-migration`, or `pds-migration`.
 - **Minimal port boundaries.** Keep ports and adapters only for browser authentication, mail sending, and database persistence. Use concrete PDS, PLC, and provider clients rather than extra renamed service ports.
 - **Mail and authentication boundaries.** Mail retry and outbox state belong to delivery and database; the transport port sends a fully formed message. Better Auth never becomes the AT Protocol identity model; features receive normalized browser principals, never provider session objects.
 - **Naming.** Name tables, database files, and variables for their purpose without project-name prefixes. Preserve names mandated by upstream protocol or provider contracts.
@@ -58,6 +58,7 @@ Run static and unit checks natively, and run live multi-service suites inside co
 - **Sandbox hygiene.** Obtain connection information through `sandbox access --json`, and exclude generated secrets from reports. Use Mailpit for sandbox delivery, keep TLS verification enabled, and isolate projects and state. Never stop another worker's sandbox. Local live lifecycle commands default to rootless Docker; GitHub-hosted CI uses the standard `default` Docker context with endpoint validation. Keep commands and safe progress visible in individual workflow steps.
 - **Reporting results.** Run tests when a task requests implementation verification or testing. Report what ran, the exact result, and what remains unrun. Historical reports or the presence of a test file are not current passing results. Never mark standard-tool migration complete from a private fixture endpoint or direct database setup.
 - **Authoring tests and CI wiring.** Follow [.agents/skills/writing-tests/SKILL.md](.agents/skills/writing-tests/SKILL.md) when adding, refactoring, or wiring tests into database domains, Playwright groups, or CI jobs.
+- **Database and schema changes.** Follow [.agents/skills/database-schema/SKILL.md](.agents/skills/database-schema/SKILL.md) whenever adding or altering Drizzle schemas, generating migrations, updating persistence adapters, or modifying database startup and transaction boundaries.
 
 ## Shared repository and agents
 

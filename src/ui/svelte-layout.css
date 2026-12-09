@@ -670,3 +670,229 @@ main[data-layout="account"] .account-main > :not(header) {
   display: grid;
   gap: 8px;
 }
+
+.admin-brand-block {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.admin-content {
+  display: grid;
+  gap: 20px;
+}
+.admin-page-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.admin-page-header h2 {
+  margin: 0;
+}
+.admin-page-header p {
+  margin: 4px 0 0;
+}
+.admin-breadcrumb {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+.admin-card {
+  padding: 20px 24px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.admin-card h2,
+.admin-card h3 {
+  margin-top: 0;
+}
+.admin-card-accent {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--page) 55%, white);
+}
+.admin-empty {
+  text-align: center;
+  padding: 40px 24px;
+}
+.admin-host-list {
+  display: grid;
+  gap: 12px;
+}
+.admin-host-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 20px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  text-decoration: none;
+  color: inherit;
+  background: var(--surface);
+}
+.admin-host-card:hover {
+  background: var(--page);
+}
+.admin-host-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.admin-host-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 6px;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+.admin-host-submeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-top: 6px;
+  font-size: 13px;
+}
+.admin-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--page);
+  color: var(--text);
+}
+.admin-badge-ok {
+  background: #e9f7ef;
+  border-color: #a6d8b8;
+  color: #155724;
+}
+.admin-badge-warn {
+  background: #fff8e6;
+  border-color: #ebd08c;
+  color: #7c5200;
+}
+.admin-badge-error {
+  background: #fff1f0;
+  border-color: #e4a3a3;
+  color: #8a1f1f;
+}
+.admin-badge-neutral,
+.admin-badge-muted {
+  background: var(--page);
+  color: var(--muted);
+}
+.admin-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 16px 20px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+}
+.admin-banner p {
+  margin: 4px 0 0;
+}
+.admin-banner-warn {
+  background: #fff8e6;
+  border-color: #ebd08c;
+}
+.admin-banner-info {
+  background: color-mix(in srgb, var(--page) 70%, white);
+  margin-bottom: 16px;
+}
+.admin-banner-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.admin-flash {
+  padding: 12px 16px;
+  border-radius: 8px;
+  border-left: 4px solid var(--accent);
+}
+.admin-flash-success {
+  background: #e9f7ef;
+  border-left-color: #1f7a3e;
+  color: #155724;
+}
+.admin-flash-error {
+  background: #fff1f0;
+  border-left-color: #a52828;
+  color: #681b1b;
+}
+.admin-form {
+  display: grid;
+  gap: 8px;
+}
+.admin-field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+}
+.admin-checkbox-row {
+  margin-top: 8px;
+}
+.admin-form-actions,
+.admin-inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-top: 12px;
+}
+.admin-inline-actions form {
+  margin: 0;
+}
+.admin-details {
+  margin-top: 16px;
+}
+.admin-details summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.admin-code-block {
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--page);
+  border: 1px solid var(--border);
+  overflow-x: auto;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.admin-divider {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 18px 0;
+}
+.admin-subnote {
+  margin-top: 16px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--page) 70%, white);
+}
+.admin-subnote p {
+  margin: 4px 0 0;
+  font-size: 14px;
+}
+.admin-hint {
+  font-size: 14px;
+  margin: 8px 0 0;
+}
+.admin-identity-list {
+  margin: 16px 0;
+}
+@media (max-width: 700px) {
+  .admin-field-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -1,0 +1,41 @@
+import { createRawSnippet, type ComponentProps } from "svelte";
+import { render } from "svelte/server";
+import AdminLogin from "./AdminLogin.svelte";
+import AdminShell from "./AdminShell.svelte";
+import AdminsPage from "./AdminsPage.svelte";
+import AuthorityPage from "./AuthorityPage.svelte";
+import FleetOverview from "./FleetOverview.svelte";
+import PdsDetail from "./PdsDetail.svelte";
+import PdsStageForm from "./PdsStageForm.svelte";
+
+export const renderAdminLogin = (props: ComponentProps<typeof AdminLogin>) =>
+  render(AdminLogin, { props });
+
+export const renderAdminShell = (
+  props: Omit<ComponentProps<typeof AdminShell>, "content"> & {
+    content: string;
+  },
+) => {
+  const content = createRawSnippet(() => ({
+    render: () => `<div>${props.content}</div>`,
+  }));
+  return render(AdminShell, { props: { ...props, content } });
+};
+
+export const renderFleetOverview = (
+  props: ComponentProps<typeof FleetOverview>,
+) => render(FleetOverview, { props });
+
+export const renderPdsStageForm = (
+  props: ComponentProps<typeof PdsStageForm>,
+) => render(PdsStageForm, { props });
+
+export const renderPdsDetail = (props: ComponentProps<typeof PdsDetail>) =>
+  render(PdsDetail, { props });
+
+export const renderAuthorityPage = (
+  props: ComponentProps<typeof AuthorityPage>,
+) => render(AuthorityPage, { props });
+
+export const renderAdminsPage = (props: ComponentProps<typeof AdminsPage>) =>
+  render(AdminsPage, { props });

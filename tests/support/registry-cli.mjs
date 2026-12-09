@@ -1,26 +1,27 @@
-// Sandbox access to the operator CLI (scripts/pds-registry.mjs) for harness
-// code that runs in the test container: enrollment and the registry admin
-// helper. The administrator secret and each request body are written to a
-// private mkdtemp directory with mode 0600 and removed on close; nothing is
-// printed or written to test artifacts.
-import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+// Sandbox access to Entryway's admin XRPC endpoints
+// (/xrpc/org.hypercerts.entryway.admin.*) for headless harness code: enrollment
+// and the registry admin helper. Uses the headless ADMIN_PASSWORD fallback over
+// verified HTTPS; no secrets are ever written to test artifacts.
 
-// `check` waits up to 35 s for the PDS and `rewrap` up to 120 s for one
-// transaction per stored row; the process deadline sits just past the CLI's.
+const NSID_PREFIX = "/xrpc/org.hypercerts.entryway.admin.";
 const COMMAND_TIMEOUTS_MS = { check: 60_000, rewrap: 150_000 };
 const DEFAULT_TIMEOUT_MS = 20_000;
+const DRAIN_ITEM_STATES = [
+  "pending",
+  "admitted",
+  "complete",
+  "cancelled",
+  "abandoned",
+];
+const RETENTION_COUNTS = ["retainedSources", "reservedKeys", "deletedAccounts"];
 
-/** Process deadline for one CLI invocation. */
+/** Deadline for one admin XRPC invocation. */
 export function commandTimeout(command) {
   return COMMAND_TIMEOUTS_MS[command] ?? DEFAULT_TIMEOUT_MS;
 }
 
 /** Stable failure of a registry request: `Registry request failed (<status>
- * <Code>)` on stderr. Returns { status, code }; both are undefined when the
- * CLI failed before reaching the server. */
+ * <Code>)`. Returns { status, code }; both are undefined on transport errors. */
 export function parseFailure(stderr) {
   const match =
     /Registry request failed \((\d{3})(?: ([A-Za-z][A-Za-z0-9]*))?\)/.exec(
@@ -33,10 +34,8 @@ export function parseFailure(stderr) {
 }
 
 /**
- * Message for a failed invocation: exit status, signal and spawn error code
- * (a timeout has no status), the CLI's stderr and, for `check`, the receipt
- * reason from its stdout (the CLI exits 1 with the receipt printed). Only a
- * short token of reason characters is copied from stdout, never other fields.
+ * Message for a failed invocation: status, optional check receipt reason, and
+ * sanitized stderr.
  */
 export function failureMessage(command, result) {
   const details = [
@@ -57,57 +56,281 @@ export function failureMessage(command, result) {
   return `Registry ${command} failed (${details})${reason}: ${(result.stderr ?? "").trim()}`;
 }
 
-/** CLI argument list for one command. */
-export function commandArguments(
+function parseFlagArgs(args = []) {
+  const flags = {};
+  for (let i = 0; i < args.length; i += 2) {
+    if (args[i]?.startsWith("--") && i + 1 < args.length)
+      flags[args[i]] = args[i + 1];
+  }
+  return flags;
+}
+
+/** Maps a harness command name to its XRPC HTTP method, path, and JSON body. */
+export function xrpcRequestSpec(
   command,
-  { url, authFile, requestFile, host, revision, args = [] },
+  { host, revision, body, args = [] } = {},
 ) {
-  return [
-    "scripts/pds-registry.mjs",
-    command,
-    "--url",
-    url,
-    "--auth-file",
-    authFile,
-    ...(host === undefined ? [] : ["--host", host]),
-    ...(revision === undefined ? [] : ["--revision", String(revision)]),
-    ...(requestFile === undefined ? [] : ["--request-file", requestFile]),
-    ...args,
-  ];
+  const flags = parseFlagArgs(args);
+  const queryHost = () =>
+    host === undefined ? "" : `?hostId=${encodeURIComponent(host)}`;
+  switch (command) {
+    case "phase":
+      return { method: "GET", path: `${NSID_PREFIX}getAuthorityPhase` };
+    case "activate":
+      return { method: "POST", path: `${NSID_PREFIX}activateAuthority`, body };
+    case "trust":
+      return { method: "GET", path: `${NSID_PREFIX}getPublicTrust` };
+    case "status":
+      return { method: "GET", path: `${NSID_PREFIX}getKeyringStatus` };
+    case "rewrap":
+      return {
+        method: "POST",
+        path: `${NSID_PREFIX}rewrapKeyring`,
+        body: { activeKeyId: flags["--active-key-id"] ?? body?.activeKeyId },
+      };
+    case "list":
+      return { method: "GET", path: `${NSID_PREFIX}listPdsHosts` };
+    case "show":
+      return {
+        method: "GET",
+        path: `${NSID_PREFIX}getPdsHost${queryHost()}`,
+      };
+    case "stage":
+    case "stage-successor":
+      return { method: "POST", path: `${NSID_PREFIX}stagePdsHost`, body };
+    case "check":
+      return {
+        method: "POST",
+        path: `${NSID_PREFIX}checkPdsHost`,
+        body: { hostId: host, expectedRevision: Number(revision) },
+      };
+    case "attest":
+      return {
+        method: "POST",
+        path: `${NSID_PREFIX}attestPdsHost`,
+        body: { hostId: host, ...body },
+      };
+    case "associate":
+      return {
+        method: "POST",
+        path: `${NSID_PREFIX}associatePdsHost`,
+        body: { hostId: host, ...body },
+      };
+    case "promote":
+      return {
+        method: "POST",
+        path: `${NSID_PREFIX}promotePdsHost`,
+        body: { hostId: host, ...body },
+      };
+    case "withdraw":
+      return {
+        method: "POST",
+        path: `${NSID_PREFIX}withdrawPdsHost`,
+        body: { hostId: host, ...body },
+      };
+    case "reauthorize":
+      return {
+        method: "POST",
+        path: `${NSID_PREFIX}reauthorizePdsHost`,
+        body: { hostId: host, ...body },
+      };
+    case "policy-status":
+      return {
+        method: "GET",
+        path: `${NSID_PREFIX}getPdsPolicy${queryHost()}`,
+      };
+    case "policy":
+      return {
+        method: "POST",
+        path: `${NSID_PREFIX}transitionPdsPolicy`,
+        body: {
+          hostId: host,
+          revision: Number(revision ?? flags["--revision"]),
+          expectedGeneration: Number(
+            flags["--expected-generation"] ?? body?.expectedGeneration,
+          ),
+          fingerprint: flags["--fingerprint"] ?? body?.fingerprint,
+        },
+      };
+    case "revoke-callback":
+      return {
+        method: "POST",
+        path: `${NSID_PREFIX}revokePdsCallback`,
+        body: { hostId: host, revision: Number(revision) },
+      };
+    case "lifecycle":
+      return {
+        method: "POST",
+        path: `${NSID_PREFIX}transitionPdsLifecycle`,
+        body: { hostId: host, ...body },
+      };
+    case "drain-start":
+      return {
+        method: "POST",
+        path: `${NSID_PREFIX}startPdsDrain`,
+        body: { hostId: host, ...body },
+      };
+    case "drain-status":
+      return {
+        method: "GET",
+        path: `${NSID_PREFIX}getPdsDrain${queryHost()}`,
+      };
+    case "drain-cancel":
+      return {
+        method: "POST",
+        path: `${NSID_PREFIX}cancelPdsDrain`,
+        body: { hostId: host, ...body },
+      };
+    case "retirement-status":
+      return {
+        method: "GET",
+        path: `${NSID_PREFIX}getPdsRetirement${queryHost()}`,
+      };
+    case "release-retention":
+      return {
+        method: "POST",
+        path: `${NSID_PREFIX}releasePdsRetention`,
+        body: { hostId: host, ...body },
+      };
+    default:
+      throw new Error(`UnsupportedRegistryCommand:${command}`);
+  }
+}
+
+function projectResult(command, result) {
+  if (command === "drain-status") {
+    const { drain, gate } = result ?? {};
+    if (drain === null) return { drain: null };
+    return {
+      hostId: drain.hostId,
+      id: drain.id,
+      state: drain.state,
+      targetHostId: drain.targetHostId,
+      version: drain.version,
+      finishing: drain.finishing,
+      counts: Object.fromEntries(
+        DRAIN_ITEM_STATES.map((name) => [name, drain.counts[name]]),
+      ),
+      errors: (drain.errors ?? []).map(({ did, errorCode }) => ({
+        did,
+        errorCode,
+      })),
+      gate:
+        gate === null
+          ? null
+          : {
+              sourceReadable: gate.sourceReadable,
+              destinationEligible: gate.destinationEligible,
+            },
+    };
+  }
+  if (command === "retirement-status") {
+    const { report, references } = result ?? {};
+    const { placements, operations, retention, deletedAccounts } = report ?? {};
+    const { released } = retention ?? {};
+    const obligationCounts = { ...retention, deletedAccounts };
+    return {
+      references,
+      placements: {
+        active: placements.active,
+        deactivated: placements.deactivated,
+        provisioning: placements.provisioning,
+      },
+      operations: {
+        claimedArrivals: operations.claimedArrivals,
+        outboundMoves: operations.outboundMoves,
+        uncertainAttempts: operations.uncertainAttempts,
+        drain: operations.drain,
+      },
+      obligations: Object.fromEntries(
+        RETENTION_COUNTS.map((name) => [name, obligationCounts[name]]),
+      ),
+      released: released && {
+        releasedBy: released.releasedBy,
+        releasedAt: released.releasedAt,
+        obligations: Object.fromEntries(
+          RETENTION_COUNTS.map((name) => [name, released.obligations[name]]),
+        ),
+        current: released.current,
+      },
+    };
+  }
+  return result;
 }
 
 /**
- * Open the CLI for a sandbox authority. `run(command, { host, revision, body,
- * args })` returns the parsed JSON output and throws on a non-zero exit;
+ * Open a headless XRPC client for a sandbox authority. `run(command, { host,
+ * revision, body, args })` returns the parsed JSON output and throws on error;
  * `runExpectingFailure` returns { status, code } of a refused request and
- * throws when the command succeeds. Call `close()` to remove the private files.
+ * throws when the command succeeds.
  */
 export async function openRegistryCli({ issuer, adminPassword }) {
-  const directory = await mkdtemp(join(tmpdir(), "registry-cli-"));
-  const authFile = join(directory, "auth");
-  const requestFile = join(directory, "request");
-  await writeFile(authFile, adminPassword, { mode: 0o600 });
-  const invoke = async (command, { host, revision, body, args } = {}) => {
-    if (body !== undefined)
-      await writeFile(requestFile, JSON.stringify(body), { mode: 0o600 });
-    return spawnSync(
-      process.execPath,
-      commandArguments(command, {
-        url: issuer,
-        authFile,
-        requestFile: body === undefined ? undefined : requestFile,
-        host,
-        revision,
-        args,
-      }),
-      { encoding: "utf8", timeout: commandTimeout(command) },
-    );
+  const base = new URL(issuer);
+  if (base.protocol !== "https:") throw new Error("InvalidRegistryOrigin");
+  const credentials = Buffer.from(`admin:${adminPassword}`).toString("base64");
+
+  const invoke = async (command, options = {}) => {
+    const spec = xrpcRequestSpec(command, options);
+    const response = await fetch(new URL(spec.path, base), {
+      method: spec.method,
+      headers: {
+        authorization: `Basic ${credentials}`,
+        ...(spec.body === undefined
+          ? {}
+          : { "content-type": "application/json" }),
+      },
+      ...(spec.body === undefined ? {} : { body: JSON.stringify(spec.body) }),
+      redirect: "error",
+      signal: AbortSignal.timeout(commandTimeout(command)),
+    });
+    const text = await response.text();
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = undefined;
+    }
+    if (!response.ok) {
+      const code =
+        typeof parsed?.error === "string" &&
+        /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(parsed.error)
+          ? parsed.error
+          : "";
+      const codeSuffix = code ? ` ${code}` : "";
+      const stderr = `Registry request failed (${response.status}${codeSuffix})`;
+      return {
+        status: 1,
+        stdout: text,
+        stderr,
+        httpStatus: response.status,
+        code: code || undefined,
+      };
+    }
+    const projected = projectResult(command, parsed);
+    if (command === "check" && projected?.outbound?.last?.reason !== "ok") {
+      return {
+        status: 1,
+        stdout: JSON.stringify(projected),
+        stderr: "",
+        data: projected,
+      };
+    }
+    return {
+      status: 0,
+      stdout: JSON.stringify(projected),
+      stderr: "",
+      data: projected,
+    };
   };
+
   return {
     async run(command, options) {
       const result = await invoke(command, options);
       if (result.status !== 0) throw new Error(failureMessage(command, result));
-      return JSON.parse(result.stdout);
+      return result.data;
+    },
+    async runRaw(command, options) {
+      return invoke(command, options);
     },
     async runExpectingFailure(command, options) {
       const result = await invoke(command, options);
@@ -117,6 +340,6 @@ export async function openRegistryCli({ issuer, adminPassword }) {
         );
       return parseFailure(result.stderr);
     },
-    close: () => rm(directory, { recursive: true, force: true }),
+    async close() {},
   };
 }

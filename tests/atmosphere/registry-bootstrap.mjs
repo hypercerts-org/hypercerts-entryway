@@ -3,12 +3,10 @@ import {
   registryRequest,
   validateRegistryOrigin,
 } from "./registry-http.mjs";
+import { openRegistryCli } from "../support/registry-cli.mjs";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { readFile, mkdtemp, writeFile, rm } from "node:fs/promises";
-import { spawnSync } from "node:child_process";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFile } from "node:fs/promises";
 const config = JSON.parse(await readFile("/config/bootstrap.json", "utf8"));
 validateRegistryOrigin(config.issuer);
 assert.equal(new URL(config.issuer).protocol, "https:");
@@ -125,31 +123,12 @@ const rechecked = await request("bootstrap-a", `${base}/check`, {
   expectedRevision: 1,
 });
 assert.equal(rechecked.status, 200);
-const directory = await mkdtemp(join(tmpdir(), "registry-cli-enrollment-"));
+const cli = await openRegistryCli({
+  issuer: config.issuer,
+  adminPassword: config.adminPassword,
+});
 try {
-  const authFile = join(directory, "auth"),
-    requestFile = join(directory, "request");
-  await writeFile(authFile, config.adminPassword, { mode: 0o600 });
-  const cli = (command, withRequest = false, extra = []) =>
-    spawnSync(
-      process.execPath,
-      [
-        "scripts/pds-registry.mjs",
-        command,
-        "--url",
-        config.issuer,
-        "--auth-file",
-        authFile,
-        "--host",
-        id,
-        ...(withRequest ? ["--request-file", requestFile] : []),
-        ...extra,
-      ],
-      { encoding: "utf8", timeout: 15000 },
-    );
-  const shown = cli("show");
-  assert.equal(shown.status, 0);
-  const details = JSON.parse(shown.stdout);
+  const details = await cli.run("show", { host: id });
   assert.equal(
     details.outbound.last.receiptId,
     rechecked.body.outbound.last.receiptId,
@@ -192,25 +171,23 @@ try {
     }
   }
 
-  await writeFile(requestFile, JSON.stringify(attest), { mode: 0o600 });
-  const attested = cli("attest", true);
-  assert.equal(attested.status, 0);
-  const evidence = JSON.parse(attested.stdout);
+  const evidence = await cli.run("attest", { host: id, body: attest });
   assert.equal(evidence.association, "unassociated");
   const association = {
     revision: 1,
     attestationId: evidence.attestationId,
     idempotencyKey: "associate",
   };
-  await writeFile(requestFile, JSON.stringify(association), { mode: 0o600 });
-  const associated = cli("associate", true);
-  assert.equal(associated.status, 0);
-  assert.equal(JSON.parse(associated.stdout).association, "associated");
+  const associated = await cli.run("associate", {
+    host: id,
+    body: association,
+  });
+  assert.equal(associated.association, "associated");
   assert.deepEqual(
-    JSON.parse(cli("associate", true).stdout),
-    JSON.parse(associated.stdout),
+    await cli.run("associate", { host: id, body: association }),
+    associated,
   );
-  const final = JSON.parse(cli("show").stdout);
+  const final = await cli.run("show", { host: id });
   assert.equal(final.host.association, "associated");
   assert.equal(final.host.lifecycle, "disabled");
   assert.equal(final.attestation.confirmed, "empty-stock-configuration");
@@ -235,7 +212,7 @@ try {
       .status,
     200,
   );
-  const afterCheck = JSON.parse(cli("show").stdout);
+  const afterCheck = await cli.run("show", { host: id });
   assert.deepEqual(
     afterCheck.attestation.associationReceipt,
     historicalReceipt,
@@ -273,7 +250,7 @@ try {
     throw new Error("HealthMailMissing");
   }
   await waitForMail("Entryway PDS health incident");
-  const afterPolicy = JSON.parse(cli("show").stdout);
+  const afterPolicy = await cli.run("show", { host: id });
   assert.equal(afterPolicy.host.lifecycle, "disabled");
   assert.deepEqual(
     afterPolicy.attestation.associationReceipt,
@@ -310,17 +287,22 @@ try {
     },
   );
   assert.equal(callbackDenied.status, 401);
-  for (let index = 0; index < 2; index++) {
-    const revoked = cli("revoke-callback", false, ["--revision", "1"]);
-    assert.equal(revoked.status, 0);
-    assert.deepEqual(JSON.parse(revoked.stdout), { revoked: true });
-  }
+  const firstRevoke = await cli.run("revoke-callback", {
+    host: id,
+    revision: 1,
+  });
+  assert.deepEqual(firstRevoke, { revoked: true });
+  const repeatRevoke = await cli.run("revoke-callback", {
+    host: id,
+    revision: 1,
+  });
+  assert.deepEqual(repeatRevoke, { revoked: true });
   console.log(
-    "operator CLI: callback token refused, global revocation persisted over verified TLS",
+    "operator XRPC: callback token refused, global revocation persisted over verified TLS",
   );
   console.log(
-    "operator CLI: explicit attestation and disabled association through verified TLS passed",
+    "operator XRPC: explicit attestation and disabled association through verified TLS passed",
   );
 } finally {
-  await rm(directory, { recursive: true, force: true });
+  await cli.close();
 }

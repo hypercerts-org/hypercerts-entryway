@@ -2,7 +2,7 @@
 
 This guide takes an operator from an empty machine to a serving Entryway registry using the container image, either on a local Docker host or on Railway. It covers PostgreSQL setup, environment variables, initial registry enrollment, observability, and recovery from a schema mismatch.
 
-Terminology follows the [glossary](glossary.md). For registry CLI commands and request files, see [PDS registry operations](pds-registry.md); for database backend details, see [Database configuration](database.md); for lifecycle and draining bounds, see [Deployment lifecycle](deployment-profiles.md); for durable recovery semantics, see [Shared operations](shared-operations.md).
+Terminology follows the [glossary](glossary.md). For PDS registry procedures and admin XRPC endpoints, see [PDS registry operations](pds-registry.md); for database configuration and migrations, see [Database configuration](database.md); for lifecycle and draining bounds, see [Deployment lifecycle](deployment-profiles.md); for durable recovery semantics, see [Shared operations](shared-operations.md).
 
 ## Before you start
 
@@ -10,7 +10,7 @@ Prerequisites depend on whether you are running a local Docker verification cont
 
 ### Common requirements
 
-- A Node.js 24 or newer checkout of this repository to run the registry CLI (`scripts/pds-registry.mjs`).
+- An AT Protocol DID to set as `ADMIN_SEED_DID` so you can sign into `/admin` with your AT Protocol handle.
 - Docker to build the image and run containers locally (add `--context rootless` to every `docker` command when using rootless Docker).
 
 ### Local Docker
@@ -62,14 +62,15 @@ The following table lists the core identity, signing, and administrator environm
 | `PLC_RECOVERY_KEY_DID` | yes | no | from the generator | Keep the private key offline. |
 | `OAUTH_DPOP_SECRET` | yes | yes | from the generator | |
 | `BETTER_AUTH_SECRET` | yes | yes | from the generator | |
-| `ADMIN_PASSWORD` | yes | yes | from the generator | Also stored in the CLI `--auth-file`. |
+| `ADMIN_PASSWORD` | yes | yes | from the generator | Headless XRPC admin fallback, `com.atproto.admin.*`, `/_ready`, and `/_operations/*`. |
+| `ADMIN_SEED_DID` | no | no | `did:plc:…` | Initial admin DID seeded once for `/admin` sign-in. Removable after adding another admin. |
 | `INVITE_CODE_REQUIRED` | no | no | `false` | Exactly `true` or `false`. |
 
 Startup fails fast on invalid configuration:
 
 - Missing or empty required service settings, a non-object `JWT_SIGNING_KEY_JWK`, or an `INVITE_CODE_REQUIRED` value other than `true` or `false` stop startup with `InvalidServiceConfiguration`. These messages name the variable and never print its value.
 - Incomplete or invalid SMTP settings stop startup with `InvalidSmtpConfiguration` (fixed text).
-- An empty or invalid merged `adminPassword` stops startup with `InvalidAdministratorConfiguration` (fixed text).
+- An empty or invalid merged `adminPassword`, or a malformed `ADMIN_SEED_DID` (`adminSeedDid`), stops startup with `InvalidAdministratorConfiguration` (fixed text).
 - Leaving every `MAIL_SMTP_*` variable unset does **not** fail startup: Entryway falls back to the sandbox default `mail-capture:2525`, boots into `ready`, and fails only when mail delivery is attempted.
 
 ### Database, mail and tuning
@@ -130,7 +131,7 @@ CREATE DATABASE entryway OWNER entryway;
 
 For a self-managed remote server, append `?sslmode=verify-full` to `DATABASE_URL`. When using a private CA, also append `&sslrootcert=<path-to-CA-bundle>` inside the container. Entryway is tested with PostgreSQL 16; Railway's `${{Postgres.DATABASE_URL}}` needs neither parameter.
 
-**Fresh-only schema.** A release that changes the schema requires a new, empty database. Startup refuses an incompatible schema with `SchemaConflict` without altering it; see [When a deploy fails with `SchemaConflict`](#when-a-deploy-fails-with-schemaconflict). Production backup and restore procedures are not covered yet.
+**Schema upgrades.** Startup runs native Drizzle migrations automatically and keeps existing data intact. Releases with schema migrations are a forward cutover: once a new node advances `schema_identity`, older nodes return HTTP 503 on `/_readyz` and stop admitting requests, so take a pre-deploy database backup if you need to roll back. If a database schema is unrecognized, diverged, or newer than the running release, startup stops with `SchemaConflict` without changing data; see [When a deploy fails with `SchemaConflict`](#when-a-deploy-fails-with-schemaconflict).
 
 ## Run locally
 
@@ -175,7 +176,7 @@ docker run -d --name entryway-ingress --network entryway \
   -e PORT=8080 -e ENTRYWAY_UPSTREAM=entryway:3000 -p 127.0.0.1:8080:8080 entryway-ingress:local
 ```
 
-- **Verification scope on plain HTTP.** Against this local plain-HTTP container, use `curl` to verify startup, `/_health`, and `/_readyz` (and `/_ready` once the authority is activated). Because `scripts/pds-registry.mjs` requires an `https` origin, running the registry CLI and completing the first-run enrollment require a TLS origin such as Railway or a local TLS proxy.
+- **Verification scope on plain HTTP.** Against this local plain-HTTP container, use `curl` to verify startup, `/_health`, and `/_readyz` (and `/_ready` once the authority is activated). Signing into `/admin` with an external AT Protocol handle and completing first-run enrollment require a TLS origin such as Railway or a local TLS proxy.
 
 ## Deploy on Railway
 
@@ -297,98 +298,81 @@ railway link --project <project> --environment <environment>
 
 ## First run to a serving registry
 
-Run the registry CLI from a Node.js 24 or newer checkout. Store the administrator password in a `0600` file rather than passing it as an argument:
+Set `ADMIN_SEED_DID` to your AT Protocol DID before starting Entryway. On first boot, Entryway adds that DID to the `admins` table once. After you add another administrator at `/admin/admins`, you can remove the seed DID and it stays removed across restarts.
 
-```sh
-umask 077
-sed -n 's/^ADMIN_PASSWORD=//p' entryway.env > admin
-registry() { node scripts/pds-registry.mjs "$@" --url https://entryway.example.org --auth-file admin; }
-```
+Sign in at `https://entryway.example.org/admin` with your AT Protocol handle. Login works with handles on any external PDS, even during `bootstrap` phase. For scripts and automation, call `/xrpc/org.hypercerts.entryway.admin.*` with `Authorization: Basic admin:<ADMIN_PASSWORD>`.
 
-1. Confirm `registry phase` prints `"phase":"bootstrap"`.
+1. **Check the phase.** Open **Authority and Keyring** (`/admin/authority`) and confirm the phase is `bootstrap` (generation `1`).
 
-2. Run `registry trust` to print Entryway's public trust settings as JSON, have the PDS operator apply them to the PDS, and restart the PDS. The following table maps each `registry trust` field to its Bluesky reference PDS variable:
+2. **Share public trust settings with the PDS operator.** Copy the trust values from `/admin/authority`, have the PDS operator apply them, and restart the PDS. The following table maps each field to its Bluesky reference PDS variable:
 
-   | `registry trust` field | Bluesky reference PDS variable |
+   | Public trust field | Bluesky reference PDS variable |
    | --- | --- |
    | `issuer` | `PDS_ENTRYWAY_URL` |
    | `serviceDid` | `PDS_ENTRYWAY_DID` |
    | `jwtPublicKeyHex` | `PDS_ENTRYWAY_JWT_VERIFY_KEY_K256_PUBLIC_KEY_HEX` |
    | `plcRotationKeyDid` | `PDS_ENTRYWAY_PLC_ROTATION_KEY` |
 
-3. Set `PDS_REGISTRY_TARGETS` on `entryway` to the approved IP addresses of the PDS public and internal origins (from `dig +short A <pds-host>` or `getent ahostsv4 <pds-host>`), set `PDS_REGISTRY_CA_FILE=/etc/ssl/certs/ca-certificates.crt`, and redeploy:
+3. **Allowlist the PDS IP addresses and CA bundle.** Set `PDS_REGISTRY_TARGETS` to the PDS public and internal IP addresses (from `dig +short A <pds-host>` or `getent ahostsv4 <pds-host>`), set `PDS_REGISTRY_CA_FILE=/etc/ssl/certs/ca-certificates.crt`, and redeploy:
 
-   - **Railway-hosted PDS.** Entryway requires HTTPS on both `publicUrl` and `internalUrl`, whereas Railway's `*.railway.internal` serves plain HTTP only. Set `internalUrl` equal to `publicUrl` so Entryway connects over the public HTTPS origin.
-   - **Dynamic edge IPs.** Railway does not guarantee static ingress IPs. If a pinned Railway edge IP changes, PDS calls and health checks fail until you update `PDS_REGISTRY_TARGETS`, redeploy, and run the verifier policy-transition sequence (`policy-status`, `policy`, `check`, `reauthorize`).
+   - **Railway-hosted PDS.** Entryway requires HTTPS on both `publicUrl` and `internalUrl`, whereas Railway's `*.railway.internal` serves plain HTTP only. Set `internalUrl` equal to `publicUrl`.
+   - **Dynamic edge IPs.** Railway does not guarantee static ingress IPs. If a pinned IP changes, update `PDS_REGISTRY_TARGETS`, redeploy, and reauthorize the host from `/admin/pds/<hostId>`.
 
-4. Stage the host and coordinate verification with the PDS operator. For complete request-file formats, see [Stage a PDS configuration](pds-registry.md#stage-a-pds-configuration) and [Associate an empty stock PDS](pds-registry.md#associate-an-empty-stock-pds):
+4. **Stage the PDS host.** Open **Add PDS** (`/admin/pds/new`) and fill in the host ID, service DID, public and internal URLs, placement order, outbound PDS admin password, and generated inbound callback token:
 
-   ```sh
-   registry stage --request-file stage.json
-   registry show --host pds-new
-   ```
+   - Leave **Staged incoming migration** unchecked for initial empty-stock association, even when running the staged `#5831` PDS image. Enable it afterward by staging and promoting a successor revision on `/admin/pds/<hostId>`.
+   - Copy the generated 32-byte base64url `inboundToken` to the PDS operator for `PDS_ENTRYWAY_ADMIN_TOKEN` before submitting. Entryway encrypts it on save and never displays it again.
 
-   - Set `"stagedIncomingMigration": false` for initial empty-stock association, even when running the staged `#5831` PDS image. Enable staged incoming migration afterward using `stage-successor` and `promote` with `"modeDeclared": true` (see [Change an associated host](pds-registry.md#change-an-associated-host)).
-   - Generate `inboundToken` as 32 random bytes in unpadded base64url, distinct from `ADMIN_PASSWORD`, `outboundPassword`, and every other host's inbound token. On the PDS it maps to `PDS_ENTRYWAY_ADMIN_TOKEN` (unused on stock PDS, still required in `stage.json`).
+5. **Verify, attest, and associate.** Wait for confirmation that the host is empty, the trust settings and inbound token were applied, and the PDS restarted. On `/admin/pds/<hostId>`:
 
-   Deliver the staged manifest from `show` and the inbound token from `stage.json` to the PDS operator through a protected channel. Wait for confirmation that the host is empty, the exact manifest and inbound credential version were applied, and the PDS restarted. Then run `check`, `attest`, and `associate`:
+   - Run **Run outbound check** and confirm it passes.
+   - Complete the four **Attest** confirmations.
+   - Select **Associate**.
 
-   ```sh
-   registry check --host pds-new --revision 1
-   registry show --host pds-new
-   registry attest --host pds-new --request-file attest.json
-   registry associate --host pds-new --request-file associate.json
-   ```
-
-   `attest.json` contains `revision`, `receiptId` (`.outbound.last.receiptId` from `check` or `show`), a unique `idempotencyKey`, and `emptyStock`, `manifestApplied`, `callbackCredentialApplied`, and `restartedBeforeCheck`, each set to `true`. `associate.json` contains `revision`, `attestationId`, and a unique `idempotencyKey`.
-
-5. Activate the authority and redeploy so `entryway` leaves `bootstrap` phase. Write `{"expectedGeneration":1,"commandKey":"<unique-key>"}` to `activate.json`:
+6. **Activate the registry and redeploy.** On `/admin/authority`, select **Activate authority** to switch from `bootstrap` to `registry-serving`. Then redeploy `entryway` so account routes start:
 
    ```sh
-   registry activate --request-file activate.json
    railway redeploy --service entryway --yes
    curl -fsS https://entryway.example.org/_health
    ```
 
-   `/_health` now returns `"role":"entryway"`.
+   Confirm `/_health` returns `"role":"entryway"`.
 
-6. Enable placement on the host. Write `{"command":"enable","revision":1,"expectedLifecycleVersion":0,"commandKey":"<unique-key>"}` to `lifecycle.json` using the current revision and lifecycle version from `show`:
+7. **Enable placement.** On `/admin/pds/<hostId>`, wait until health shows `healthy` (two passing probes), then select **Enable**.
 
-   ```sh
-   registry lifecycle --host pds-new --request-file lifecycle.json
-   ```
+8. **Test signup.** Create a test account at `https://entryway.example.org`. When `PLC_DIRECTORY_URL` is `https://plc.directory`, signup creates a permanent production DID backed by Entryway's offline recovery key and active rotation key.
 
-7. Sign up in a browser at `https://entryway.example.org`. When `PLC_DIRECTORY_URL` is `https://plc.directory`, signup creates a permanent production DID whose rotation keys are Entryway's offline recovery key and active rotation key.
-
-After changing a PDS IP address or CA bundle, update the variable, redeploy, and run `policy-status`, `policy`, `check`, and `reauthorize` as described in [Reauthorize after a verifier policy change](pds-registry.md#reauthorize-after-a-verifier-policy-change).
+If a PDS IP address or CA bundle changes later, update the variable, redeploy, and reauthorize the host as described in [Reauthorize after a verifier policy change](pds-registry.md#reauthorize-after-a-verifier-policy-change).
 
 ## Add another PDS host
 
-Once the registry is serving (`registry phase` returns `registry-serving`), add each additional empty PDS without running `activate` again:
+Once `/admin/authority` shows `registry-serving`, add each additional empty PDS without activating the authority again:
 
 1. **Configure the PDS and ingress.**
-   - Apply the four public trust variables from `registry trust` (from step 2 of the first-run procedure), set `PDS_HOSTNAME` and `PDS_SERVICE_DID` (`did:web:<pds-host>`), choose a distinct `PDS_ADMIN_PASSWORD` (different from Entryway's `ADMIN_PASSWORD` and the host's `inboundToken`), and generate a unique 32-byte unpadded base64url `PDS_ENTRYWAY_ADMIN_TOKEN` not shared with any other host (reusing a token fails with `PdsInboundCredentialConflict`). If you cloned an existing PDS service, generate fresh `PDS_JWT_SECRET` and `PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX` values so hosts never share signing material.
-   - If multiple Railway PDS services share one Caddy ingress (for example, `pds-ingress`), route by `Host` header to each service's private domain (`<service>.railway.internal:3000`) without altering existing routes. Confirm `https://<pds-host>/.well-known/oauth-protected-resource` and `https://<pds-host>/xrpc/com.atproto.server.describeServer` return HTTP 200 with the new host's DID and Entryway issuer before continuing.
+   - Apply the four public trust variables from `/admin/authority`.
+   - Set `PDS_HOSTNAME`, `PDS_SERVICE_DID` (`did:web:<pds-host>`), a distinct `PDS_ADMIN_PASSWORD`, and a unique 32-byte unpadded base64url `PDS_ENTRYWAY_ADMIN_TOKEN` (reusing a token fails with `PdsInboundCredentialConflict`).
+   - If you cloned an existing PDS service, generate fresh `PDS_JWT_SECRET` and `PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX` values so hosts never share signing keys.
+   - If multiple Railway PDS services share one Caddy ingress, route by `Host` header to each service's `<service>.railway.internal:3000`. Confirm `/.well-known/oauth-protected-resource` and `/xrpc/com.atproto.server.describeServer` return HTTP 200 with the new host's DID and Entryway issuer.
 
-2. **Merge the new host into `PDS_REGISTRY_TARGETS` and redeploy `entryway`.**
-   Resolve the new host's IP (`dig +short A <pds-host>` or `getent ahostsv4 <pds-host>` — Railway can assign a different edge IP per custom domain even on a shared ingress), append `"https://<pds-host>":["<ip>"]` alongside every existing entry in `PDS_REGISTRY_TARGETS` (do not overwrite existing hosts), and let `entryway` redeploy (`railway variable set` without `--skip-deploys` triggers one automatically). Verifier policy fingerprints are computed per host from that host's `publicUrl`, `internalUrl`, and CA bundle, so adding a new origin keeps existing associated hosts serving and healthy without reauthorization.
+2. **Add the host to `PDS_REGISTRY_TARGETS` and redeploy.**
+   Resolve the new host's IP (`dig +short A <pds-host>` or `getent ahostsv4 <pds-host>`) and append `"https://<pds-host>":["<ip>"]` alongside existing entries. Do not overwrite existing hosts. Existing hosts stay healthy without reauthorization because verifier policy fingerprints are computed per host.
 
 3. **Stage, check, attest, and associate.**
-   Run `stage` (`expectedRevision: 0`, `"stagedIncomingMigration": false`, unique `hostId`, `serviceDid`, `publicUrl`/`internalUrl`, and `order`), `show`, `check` (returning `.outbound.last.receiptId`), `attest`, and `associate` as in step 4 of the first-run procedure. Ordinary signups, handle changes, and completed managed moves do not block associating a new empty host; unfinished moves, recorded arrival claims, external imports, unfinished or DID-bound standalone signing-key reservations, and unrecognized records still block association. For full rules, see [Drain and retire a host](pds-registry.md#drain-and-retire-a-host).
+   Open `/admin/pds/new` to stage the host (`stagedIncomingMigration` unchecked), then open `/admin/pds/<hostId>` to run the outbound check, attest, and associate. For rules on authority records that can block association, see [Drain and retire a host](pds-registry.md#drain-and-retire-a-host).
 
 4. **Wait for health and enable.**
-   Wait until `registry show --host <host-id>` reports `"state":"healthy"` and `"fresh":true` (two consecutive passing samples, typically two `PDS_HEALTH_INTERVAL_MS` intervals; the first pass leaves `state` as `unknown`), then run `lifecycle` with `{"command":"enable","revision":1,"expectedLifecycleVersion":0,"commandKey":"<unique-key>"}`.
+   On `/admin/pds/<hostId>`, wait until health reports `healthy` and `fresh` (two consecutive passing samples), then select **Enable**.
 
 5. **Verify.**
-   Confirm `registry list` and `registry show` report both the new and existing hosts as `enabled` and `healthy`, and `/_ready` returns `ready`.
+   Confirm `/admin` lists both the new and existing hosts as `enabled` and `healthy`, and confirm `/_ready` returns `ready`.
 
 ## When a deploy fails with `SchemaConflict`
 
-A release that modifies the database schema cannot start against an existing database.
+Entryway upgrades databases forward automatically, but fails closed with `SchemaConflict` if the database does not match a known migration prefix. Common causes are rolling back to an older release after a migration ran, booting against a pre-migration database older than the baseline schema, or a tampered migration history.
 
-- **Symptom.** The deployment shows `FAILED`, the previous deployment keeps serving, and deploy logs contain `SchemaConflict` and `"Database schema does not match this application"`. Subsequent deploys fail the same way.
-- **Choice.** Keep running the old deployment, or reset the database and lose all accounts.
-- **Reset.** Drop and recreate the schema, then redeploy:
+- **Symptom.** Deploy status shows `FAILED`, the previous deployment keeps serving, and logs contain `SchemaConflict` with `"Database schema does not match this application"`.
+- **Safe recovery (production).** Keep the compatible release running, or restore a database backup taken before the failed rollout. Never drop a production schema.
+- **Reset (disposable environments only).** Drop and recreate the schema, then redeploy:
 
   ```sh
   railway connect Postgres
@@ -402,23 +386,22 @@ A release that modifies the database schema cannot start against an existing dat
   railway redeploy --service entryway --yes
   ```
 
-- **Re-enroll.** Repeat [First run to a serving registry](#first-run-to-a-serving-registry) with emptied or new PDS hosts. Because association requires empty hosts, wipe the PDS hosts or enroll new ones.
-- **Keep the same secrets.** DIDs created before the reset remain orphaned on PLC.
+  After a reset, repeat [First run to a serving registry](#first-run-to-a-serving-registry) with emptied or new PDS hosts and keep the same secrets. DIDs created before the reset remain orphaned on PLC.
 
 ## Observe
 
-Use these endpoints, CLI commands, and structured logs to monitor a running deployment:
+Use these endpoints, admin pages, and structured logs to monitor a running deployment:
 
 - **Liveness.** `GET /_health` returns `{"status":"ok","role":…}` (`registry-bootstrap` before activation, `entryway` afterward).
 - **Readiness.** `GET /_readyz` returns HTTP 200 `ready`, or HTTP 503 `unavailable` or `draining`. Railway gates deploys on it.
-- **Operator status.** `GET /_ready` requires the administrator password:
+- **Operator status.** `GET /_ready` requires `ADMIN_PASSWORD`:
 
   ```sh
-  curl -fsS -u admin:"$(cat admin)" https://entryway.example.org/_ready
+  curl -fsS -u "admin:$ADMIN_PASSWORD" https://entryway.example.org/_ready
   ```
 
-- **Registry CLI.** Run `registry status`, `registry show --host <host-id>`, `registry drain-status --host <host-id>`, and `registry retirement-status --host <host-id>`.
-- **Structured JSON logs.** `entryway.started` and `entryway.stopped` write to stdout; `worker.failed`, `request.failed`, `pds-health.sample.failed`, `login-hint.lookup-failed`, and `entryway.stop.failed` write to stderr. `railway logs --json` flattens the app's JSON line to top-level fields (`.event`, `.code`, `.outcome`, `.operationId`) rather than nesting under `.message`. Filter by event and correlate requests by `x-request-id` (which equals `operationId`):
+- **Admin interface and XRPC.** Inspect fleet health, per-host details, active drains, and retirement blockers at `/admin` and `/admin/pds/<hostId>`, or query `/xrpc/org.hypercerts.entryway.admin.*` from scripts.
+- **Structured JSON logs.** `entryway.started` and `entryway.stopped` write to stdout; `worker.failed`, `request.failed`, `pds-health.sample.failed`, `login-hint.lookup-failed`, and `entryway.stop.failed` write to stderr. `railway logs --json` flattens the JSON line to top-level fields (`.event`, `.code`, `.outcome`, `.operationId`). Correlate requests by `x-request-id` (which equals `operationId`):
 
   ```sh
   railway logs --service entryway --lines 200 --json
@@ -431,23 +414,23 @@ Use these endpoints, CLI commands, and structured logs to monitor a running depl
   railway logs <old-deployment-id> --service entryway --lines 50 --json
   ```
 
-- **Health incidents.** Incident notices mail contacts in `PDS_HEALTH_CONTACTS`; unresolved notices appear in `registry show`.
+- **Health incidents.** Incident notices mail contacts in `PDS_HEALTH_CONTACTS`; unresolved notices appear on `/admin/pds/<hostId>`.
 
 ## Verify a new deployment
 
 Run these checks once after the first deployment:
 
-1. Confirm both builds succeed and each deployment reaches `SUCCESS` only after `/_readyz` returns HTTP 200. Keep `entryway` without a public domain so Railway probes `/_readyz` over the private network; adding a public domain to `entryway` bypasses `ingress` CORS and `X-Forwarded-For` stripping.
+1. Confirm both builds succeed and each deployment reaches `SUCCESS` only after `/_readyz` returns HTTP 200. Keep `entryway` without a public domain so Railway probes `/_readyz` over the private network; adding a public domain bypasses `ingress` CORS and `X-Forwarded-For` stripping.
 
 2. Run `railway logs --service entryway --lines 50 --json` and confirm `entryway.started` appears.
 
-3. Run `curl -i -u admin:wrong https://entryway.example.org/admin/pds-registry/phase` and confirm HTTP 401. Confirm the logs contain a `request.failed` entry with `"code":"AuthRequired"` whose `operationId` matches the response's `x-request-id`.
+3. Run `curl -i -u admin:wrong https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.getAuthorityPhase` and confirm HTTP 401. Confirm the logs contain a `request.failed` entry with `"code":"AuthRequired"` whose `operationId` matches the response's `x-request-id`.
 
 4. After a redeploy, run `railway logs <old-deployment-id> --service entryway --lines 50 --json` on the replaced deployment and confirm `entryway.stopped` with `"outcome":"complete"`.
 
-5. Confirm `registry phase` returns `bootstrap` before activation and `registry-serving` afterward.
+5. Confirm `/admin/authority` (or `GET /xrpc/org.hypercerts.entryway.admin.getAuthorityPhase`) reports `bootstrap` before activation and `registry-serving` afterward.
 
-6. Request `https://alice.users.example.org/.well-known/atproto-did` and confirm it returns the DID with `Access-Control-Allow-Origin: *`. (Step 7 of the first-run procedure creates a permanent DID on `plc.directory` unless `PLC_DIRECTORY_URL` points to a test directory.)
+6. Request `https://alice.users.example.org/.well-known/atproto-did` and confirm it returns the DID with `Access-Control-Allow-Origin: *`. (Step 8 of the first-run procedure creates a permanent DID on `plc.directory` unless `PLC_DIRECTORY_URL` points to a test directory.)
 
 7. Confirm a Resend OTP email arrives.
 
@@ -503,4 +486,4 @@ Run these checks once after the first deployment:
 ## Limits
 
 - Single-node deployment only; multi-node production deployment is outside this guide.
-- Fresh-only schema: no in-place schema upgrade path and no production backup or restore workflow yet.
+- Forward-only schema migrations: rolling back to an older release after a migration requires restoring a database backup; production backup and restore runbooks are not covered yet.

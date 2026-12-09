@@ -3,5 +3,6 @@ export default defineConfig({
   dialect: "sqlite",
   schema: "./src/database/schema/sqlite.ts",
   out:
-    process.env.DRIZZLE_EXPORT_DIRECTORY ?? "./.runtime/schema-export/sqlite",
+    process.env.DRIZZLE_EXPORT_DIRECTORY ??
+    "./src/database/migrations/sqlite",
 });

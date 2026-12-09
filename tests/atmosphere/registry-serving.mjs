@@ -3,13 +3,11 @@ import {
   registryRequest,
   validateRegistryOrigin,
 } from "./registry-http.mjs";
+import { openRegistryCli } from "../support/registry-cli.mjs";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { spawnSync } from "node:child_process";
-import { join } from "node:path";
+import { readFile } from "node:fs/promises";
 import pg from "pg";
-import { tmpdir } from "node:os";
 
 const config = JSON.parse(await readFile("/config/bootstrap.json", "utf8"));
 validateRegistryOrigin(config.issuer);
@@ -38,25 +36,11 @@ const request = async (node, path, body, authorization = auth) => {
   }
   return { status: response.status, body: data };
 };
-const directory = await mkdtemp(join(tmpdir(), "registry-serving-cli-"));
+const cli = await openRegistryCli({
+  issuer: config.issuer,
+  adminPassword: config.adminPassword,
+});
 try {
-  const authFile = join(directory, "auth");
-  const inputFile = join(directory, "input");
-  await writeFile(authFile, config.adminPassword, { mode: 0o600 });
-  const cli = (command, extra = []) =>
-    spawnSync(
-      process.execPath,
-      [
-        "scripts/pds-registry.mjs",
-        command,
-        "--url",
-        config.issuer,
-        "--auth-file",
-        authFile,
-        ...extra,
-      ],
-      { encoding: "utf8", timeout: 15000 },
-    );
   if (process.argv[2] === "activate") {
     const writer = new pg.Client({
       connectionString: process.env.REGISTRY_TEST_DATABASE_URL,
@@ -137,10 +121,8 @@ try {
       ).status,
       401,
     );
-    await writeFile(inputFile, JSON.stringify(input), { mode: 0o600 });
-    const activated = cli("activate", ["--request-file", inputFile]);
-    assert.equal(activated.status, 0);
-    assert.deepEqual(JSON.parse(activated.stdout), {
+    const activated = await cli.run("activate", { body: input });
+    assert.deepEqual(activated, {
       phase: "registry-serving",
       generation: 2,
     });
@@ -196,28 +178,20 @@ try {
         break;
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
-    await writeFile(
-      inputFile,
-      JSON.stringify({
+    const enabled = await cli.run("lifecycle", {
+      host: hostId,
+      body: {
         command: "enable",
         revision: 1,
         expectedLifecycleVersion: 0,
         commandKey: "enable",
-      }),
-      { mode: 0o600 },
-    );
-    const enabled = cli("lifecycle", [
-      "--host",
-      hostId,
-      "--request-file",
-      inputFile,
-    ]);
-    assert.equal(enabled.status, 0);
-    assert.equal(JSON.parse(enabled.stdout).lifecycle, "enabled");
+      },
+    });
+    assert.equal(enabled.lifecycle, "enabled");
     console.log(
-      "serving: two restarted nodes, discovery and global-only CLI enable passed",
+      "serving: two restarted nodes, discovery and global-only XRPC enable passed",
     );
   } else throw new Error("InvalidTestPhase");
 } finally {
-  await rm(directory, { recursive: true, force: true });
+  await cli.close();
 }

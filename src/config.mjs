@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { isValidDid } from "@atproto/syntax";
 import { publicRotationKey } from "./plc/policy.js";
 import { loadLifecycleConfiguration } from "./http/lifecycle.js";
 
@@ -43,9 +44,10 @@ const serviceVariables = {
   OAUTH_DPOP_SECRET: "dpopSecret",
   BETTER_AUTH_SECRET: "betterAuthSecret",
   ADMIN_PASSWORD: "adminPassword",
+  ADMIN_SEED_DID: "adminSeedDid",
 };
 const requiredVariables = Object.keys(serviceVariables).filter(
-  (name) => name !== "ADMIN_PASSWORD",
+  (name) => name !== "ADMIN_PASSWORD" && name !== "ADMIN_SEED_DID",
 );
 
 /**
@@ -66,6 +68,9 @@ export function loadServiceConfiguration(env, file) {
       env.INVITE_CODE_REQUIRED,
     );
   assertValidAdministratorPassword(config.adminPassword);
+  const adminSeedDid = normalizeAdminSeedDid(config.adminSeedDid);
+  if (adminSeedDid !== undefined) config.adminSeedDid = adminSeedDid;
+  else delete config.adminSeedDid;
   const missing = findMissingServiceVariables(config);
   if (missing.length)
     throw invalidServiceConfiguration(
@@ -115,6 +120,22 @@ function assertValidAdministratorPassword(adminPassword) {
     error.code = "InvalidAdministratorConfiguration";
     throw error;
   }
+}
+
+function normalizeAdminSeedDid(adminSeedDid) {
+  if (adminSeedDid === undefined || adminSeedDid === "") return undefined;
+  if (typeof adminSeedDid !== "string") {
+    const error = new Error("Invalid administrator seed DID configuration");
+    error.code = "InvalidAdministratorConfiguration";
+    throw error;
+  }
+  const trimmed = adminSeedDid.trim();
+  if (!trimmed || !isValidDid(trimmed)) {
+    const error = new Error("Invalid administrator seed DID configuration");
+    error.code = "InvalidAdministratorConfiguration";
+    throw error;
+  }
+  return trimmed;
 }
 
 function findMissingServiceVariables(config) {
