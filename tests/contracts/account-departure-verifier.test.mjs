@@ -827,3 +827,67 @@ test("account without a plc-sign operation is not nominated by listCooperativeDe
   assert.equal(f.pdsCalls.length, 0);
   assert.deepEqual(await f.snapshot(), before);
 });
+
+test("unfinished hold operation after crash is nominated and completed on retry without stranding unrelated hosts", async (t) => {
+  const f = await fixture(t);
+  f.setPdsReply(() =>
+    Response.json({
+      did: f.did,
+      handle: "account.example.test",
+      indexedAt: at,
+    }),
+  );
+
+  const initial = await f.accounts.observeDeparture(f.did);
+  assert.equal(initial.kind, "held");
+  const holdOpId = initial.hold.operation_id;
+
+  // Simulate worker crash after recordHold committed before accountStep completed.
+  await f.db.transact(async () => {
+    await f.db.update(
+      "authority_operations",
+      { state: "running", pending: false, lease_expires_at: 0 },
+      eq(f.db.tables.authority_operations.id, holdOpId),
+    );
+    await f.db.insert("operation_admissions", {
+      resource: f.did,
+      operation_id: holdOpId,
+    });
+  });
+
+  // Unfinished hold operation fails closed on unrelated host proof and stays nominated.
+  await assert.rejects(
+    f.db.transact(() => assertNoPdsHostReferences(f.db, unrelated.id)),
+    { message: "PdsEnrollmentReferencesUnmapped" },
+  );
+  assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), [
+    f.did,
+  ]);
+
+  // Reconciliation recovers the stranded hold operation without making new PLC/PDS calls.
+  const plcCallsBefore = f.plcCalls.length;
+  const pdsCallsBefore = f.pdsCalls.length;
+  const reconciled = await f.accounts.reconcile();
+  assert.deepEqual(
+    reconciled.filter((entry) => entry.id === `departure:${f.did}`),
+    [{ id: `departure:${f.did}`, status: "held" }],
+  );
+  assert.equal(f.plcCalls.length, plcCallsBefore);
+  assert.equal(f.pdsCalls.length, pdsCallsBefore);
+
+  const [completedOp] = await f.db.read("authority_operations", {
+    where: eq(f.db.tables.authority_operations.id, holdOpId),
+  });
+  assert.equal(completedOp.state, "complete");
+  assert.equal(completedOp.pending, false);
+  assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), []);
+
+  // Unrelated host now decodes cleanly while the source host remains blocked.
+  await f.db.transact(() => assertNoPdsHostReferences(f.db, unrelated.id));
+  await assert.rejects(
+    f.db.transact(() =>
+      assertNoPdsHostReferences(f.db, source.id, new Set(["placement"])),
+    ),
+    { message: "PdsEnrollmentReferencesExist" },
+  );
+});
