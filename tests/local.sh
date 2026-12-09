@@ -1024,6 +1024,28 @@ JS
     registry_prepare=$(mktemp "$sandbox/.registry-prepare.XXXXXX")
     compose run --rm --no-deps -e "REGISTRY_TEST_GATEWAY_IP=$registry_gateway" configure node tests/support/prepare-registry.mjs > "$registry_prepare"
     cat "$registry_prepare"
+    wait_profile_ingress_ready() {
+      [[ -n "${ENTRYWAY_PROFILE_NODE_COUNT:-}" ]] || return 0
+      compose exec -T profile-ingress node --input-type=module -e '
+const deadline = Date.now() + 15000;
+for (;;) {
+  try {
+    const res = await fetch("http://localhost:3000/__profile/nodes", { signal: AbortSignal.timeout(3000) });
+    if (res.ok) {
+      const body = await res.json();
+      if (Array.isArray(body.nodes) && body.nodes.length > 0 && body.nodes.every((n) => n.ready === true)) {
+        process.exit(0);
+      }
+    }
+  } catch {}
+  if (Date.now() >= deadline) {
+    console.error("profile-ingress did not observe ready nodes in time");
+    process.exit(1);
+  }
+  await new Promise((r) => setTimeout(r, 250));
+}
+'
+    }
     if grep -q '^registry-targets=updated$' "$registry_prepare"; then
       # The verifier snapshot is taken at process start; dial-address changes
       # take effect only after a restart of every Entryway node.
@@ -1034,6 +1056,7 @@ JS
       fi
       compose restart "${registry_nodes[@]}"
       compose up -d --wait "${registry_nodes[@]}"
+      wait_profile_ingress_ready
     fi
     rm -f "$registry_prepare"
     registry_associate=$(mktemp "$sandbox/.registry-enroll.XXXXXX")
@@ -1048,6 +1071,7 @@ JS
       fi
       compose restart "${registry_nodes[@]}"
       compose up -d --wait "${registry_nodes[@]}"
+      wait_profile_ingress_ready
     fi
     rm -f "$registry_associate"
     compose run --rm --no-deps test node tests/support/enroll-registry.mjs enable
