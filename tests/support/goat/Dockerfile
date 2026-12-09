@@ -2,7 +2,7 @@
 # migration flow. goat is fetched at a pinned commit, verified, patched and built
 # here; nothing of its tree is vendored. See docs/reuse-assessment.md.
 # Output stage: `docker build --output type=local,dest=DIR` yields DIR/goat.
-FROM golang:1.27.3-alpine AS build
+FROM golang:1.27.4-alpine AS build
 RUN apk add --no-cache git
 ARG GOAT_COMMIT=f6a214a184a206241ace7adbb88b43c620e4ff61
 WORKDIR /src
