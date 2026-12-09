@@ -9,11 +9,13 @@ per-PR `registry` job does not run them.
 target creates for the run (leave `SANDBOX_PROJECT` unset); both hosts `pds1`
 and `pds2` enabled and healthy. Retirement and cancellation are final, so each
 target runs alone in its own group; `registry-drain` and `registry-drain-cancel`
-also refuse any project without that run's private ownership record. The controller (`registry-admin`) drives the hosts through the admin
-XRPC interface (`/xrpc/org.hypercerts.entryway.admin.*`) between browser
-phases; a phase only reads public pages and XRPC. The worker moves one account
-per 30-second pass on each node, so each stock drain target uses six accounts
-and every timed step is taken relative to a sample read at the right moment.
+also refuse any project without that run's private ownership record.
+
+The controller (`registry-admin`) drives the hosts through the admin XRPC
+interface (`/xrpc/org.hypercerts.entryway.admin.*`) between browser phases; a
+phase only reads public pages and XRPC. The worker moves one account per
+30-second pass on each node, so each stock drain target uses six accounts and
+every timed step is taken relative to a sample read at the right moment.
 
 ## `registry-drain`
 
