@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
 import {
+  createHash,
+  createPublicKey,
+  generateKeyPairSync,
+  verify,
+} from "node:crypto";
+import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -10,7 +16,8 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Secp256k1Keypair } from "@atproto/crypto";
+import { cidForCbor } from "@atproto/common";
+import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
 import {
   assertLocalDepartureEnvironment,
@@ -33,16 +40,34 @@ import {
   spendHostDepartureGuard,
   trustedClients,
 } from "./outgoing-moover-gate.mjs";
+import { forkSurface } from "./outgoing-moover-fork-surface.mjs";
 import {
   assertDepartureAudit,
   assertPausedInventory,
   assertPlcDocument,
   assertSuccessor,
+  callWithDpop,
+  createDpopSigner,
+  formatFailureSummary,
+  isAuthRefusal,
+  isDeactivatedSourceWriteRefusal,
+  isDepartedDeletionRefusal,
+  isDepartedLegacyAccessRefusal,
+  isDepartedPasswordLoginRefusal,
+  isDepartedRefreshRefusal,
+  isDpopNonceChallenge,
+  isRevokedOAuthRefusal,
+  jwtExp,
   matchDepartureAttempts,
   moveSettings,
   observePartial,
   sessionObservation,
+  sourceHead,
 } from "./helpers/outgoing-moover.mjs";
+import {
+  resolveExpectSettled,
+  SAFE_OUTGOING_MOOVER_LINE,
+} from "./run-outgoing-moover.mjs";
 import { consumeRunnerDeparture } from "./run-outgoing-moover.mjs";
 
 const project = "hypercerts-entryway-tech690-departure-abcdefghijkl";
@@ -746,6 +771,320 @@ test("moveSettings permits only destination host replacement with separate order
   );
 });
 
+test("sourceHead, moveSettings, assertSuccessor and assertPlcDocument enforce #atproto_kem and cooperative settlement key retirement", async () => {
+  const [
+    offlineKeypair,
+    hotKeypair,
+    generatedKeypair,
+    stockKeypair,
+    destRepoKeypair,
+    sourceRepoKeypair,
+    extraKeypair,
+  ] = await Promise.all(
+    Array.from({ length: 7 }, () => Secp256k1Keypair.create()),
+  );
+  const [sourceKemKeypair, destKemKeypair] = await Promise.all([
+    P256Keypair.create(),
+    P256Keypair.create(),
+  ]);
+  const offline = offlineKeypair.did();
+  const hot = hotKeypair.did();
+  const generated = generatedKeypair.did();
+  const stockKey = stockKeypair.did();
+  const destRepo = destRepoKeypair.did();
+  const sourceRepo = sourceRepoKeypair.did();
+  const sourceKem = sourceKemKeypair.did();
+  const destKem = destKemKeypair.did();
+  const extra = extraKeypair.did();
+
+  const sourceOrigin = routes.destinationUrls[0];
+  const destination = routes.sourceUrl;
+  const sourceHandle = "out-source.entryway.atmosbox.test";
+  const destHandle = "out-dest.pds3.atmosbox.test";
+  const config = {
+    plcRecoveryKeyDid: offline,
+    plcRotationKeyDid: hot,
+  };
+
+  const makeGenesis = async (withSourceKem) => {
+    const unsigned = {
+      type: "plc_operation",
+      prev: null,
+      rotationKeys: [offline, hot],
+      verificationMethods: {
+        atproto: sourceRepo,
+        ...(withSourceKem ? { atproto_kem: sourceKem } : {}),
+      },
+      alsoKnownAs: [`at://${sourceHandle}`],
+      services: {
+        atproto_pds: {
+          type: "AtprotoPersonalDataServer",
+          endpoint: sourceOrigin,
+        },
+      },
+    };
+    const operation = await plc.addSignature(unsigned, hotKeypair);
+    const did = await plc.didForCreateOp(operation);
+    const cid = String(await cidForCbor(operation));
+    const document = plc.formatDidDoc({ did, ...operation });
+    const audit = [{ did, cid, operation, nullified: false }];
+    const read = async (suffix = "") => {
+      if (suffix === "") return document;
+      if (suffix === "/log/last") return operation;
+      if (suffix === "/log/audit") return audit;
+      throw new Error(`unexpected suffix ${suffix}`);
+    };
+    const initial = await sourceHead(read, {
+      did,
+      handle: sourceHandle,
+      source: sourceOrigin,
+      config,
+    });
+    assert.equal(initial.kemKey, withSourceKem ? sourceKem : null);
+    return { did, initial };
+  };
+
+  const makeRecommendation = (kemKey) => ({
+    verificationMethods: {
+      atproto: destRepo,
+      ...(kemKey === undefined ? {} : { atproto_kem: kemKey }),
+    },
+    rotationKeys: [stockKey],
+    services: {
+      atproto_pds: { type: "AtprotoPersonalDataServer", endpoint: destination },
+    },
+    alsoKnownAs: [`at://${destHandle}`],
+  });
+
+  const signMove = async (did, initial, expected) => {
+    const operation = await plc.addSignature(
+      { type: "plc_operation", prev: initial.cid, ...expected },
+      hotKeypair,
+    );
+    const cid = String(await cidForCbor(operation));
+    const audit = [
+      { did, cid: initial.cid, operation: initial.operation, nullified: false },
+      { did, cid, operation, nullified: false },
+    ];
+    const document = plc.formatDidDoc({ did, ...operation });
+    return { operation, audit, document };
+  };
+
+  // (a) Destination with #atproto_kem succeeds under cooperative settlement
+  //     (dropping operatorOffline and formerHot, keeping [fresh, stockKey]).
+  const withSourceKem = await makeGenesis(true);
+  const expectedWithKem = moveSettings(
+    withSourceKem.initial,
+    makeRecommendation(destKem),
+    {
+      destination,
+      handle: destHandle,
+      destinationRotationKey: stockKey,
+      selected: [generated, stockKey],
+      cooperativeSettlement: true,
+    },
+  );
+  assert.deepEqual(expectedWithKem.rotationKeys, [generated, stockKey]);
+  assert.equal(expectedWithKem.verificationMethods.atproto_kem, destKem);
+  const signedWithKem = await signMove(
+    withSourceKem.did,
+    withSourceKem.initial,
+    expectedWithKem,
+  );
+  await assertSuccessor({
+    initial: withSourceKem.initial,
+    expected: expectedWithKem,
+    did: withSourceKem.did,
+    cooperativeSettlement: true,
+    ...signedWithKem,
+  });
+
+  // (b) Destination with no #atproto_kem succeeds (both with and without source KEM).
+  for (const genesis of [withSourceKem, await makeGenesis(false)]) {
+    const expectedNoKem = moveSettings(
+      genesis.initial,
+      makeRecommendation(undefined),
+      {
+        destination,
+        handle: destHandle,
+        destinationRotationKey: stockKey,
+        selected: [generated, stockKey],
+        cooperativeSettlement: true,
+      },
+    );
+    assert.deepEqual(expectedNoKem.verificationMethods, { atproto: destRepo });
+    const signedNoKem = await signMove(
+      genesis.did,
+      genesis.initial,
+      expectedNoKem,
+    );
+    await assertSuccessor({
+      initial: genesis.initial,
+      expected: expectedNoKem,
+      did: genesis.did,
+      cooperativeSettlement: true,
+      ...signedNoKem,
+    });
+    // Document with an unexpected #atproto_kem fails when destination recommended none.
+    const docWithUnexpectedKem = plc.formatDidDoc({
+      did: genesis.did,
+      ...expectedNoKem,
+      verificationMethods: { atproto: destRepo, atproto_kem: destKem },
+    });
+    assert.throws(() =>
+      assertPlcDocument(docWithUnexpectedKem, genesis.did, expectedNoKem),
+    );
+  }
+
+  // (c) Destination retaining former host's #atproto_kem (or any former managed key) fails.
+  for (const badKem of [
+    sourceKem,
+    sourceRepo,
+    destRepo,
+    offline,
+    hot,
+    generated,
+    stockKey,
+    "not-a-did-key",
+  ]) {
+    assert.throws(
+      () =>
+        moveSettings(withSourceKem.initial, makeRecommendation(badKem), {
+          destination,
+          handle: destHandle,
+          destinationRotationKey: stockKey,
+          selected: [generated, stockKey],
+          cooperativeSettlement: true,
+        }),
+      undefined,
+      `bad kemKey ${badKem}`,
+    );
+  }
+  // Extra unexpected verification method in recommendation is refused.
+  assert.throws(() =>
+    moveSettings(
+      withSourceKem.initial,
+      {
+        ...makeRecommendation(destKem),
+        verificationMethods: {
+          atproto: destRepo,
+          atproto_kem: destKem,
+          other: extra,
+        },
+      },
+      {
+        destination,
+        handle: destHandle,
+        destinationRotationKey: stockKey,
+        selected: [generated, stockKey],
+        cooperativeSettlement: true,
+      },
+    ),
+  );
+  // assertSuccessor and assertPlcDocument independently reject a former managed
+  // KEM key even if passed directly in expected.
+  const forgedWithFormerKem = {
+    ...makeRecommendation(sourceKem),
+    rotationKeys: [generated, stockKey],
+  };
+  const signedFormerKem = await signMove(
+    withSourceKem.did,
+    withSourceKem.initial,
+    forgedWithFormerKem,
+  );
+  await assert.rejects(
+    assertSuccessor({
+      initial: withSourceKem.initial,
+      expected: forgedWithFormerKem,
+      did: withSourceKem.did,
+      cooperativeSettlement: true,
+      ...signedFormerKem,
+    }),
+  );
+  assert.throws(() =>
+    assertPlcDocument(
+      signedFormerKem.document,
+      withSourceKem.did,
+      forgedWithFormerKem,
+      { retiredKeys: [sourceKem, sourceRepo, hot, offline] },
+    ),
+  );
+  // Document missing expected #atproto_kem fails.
+  assert.throws(() =>
+    assertPlcDocument(
+      plc.formatDidDoc({
+        did: withSourceKem.did,
+        ...expectedWithKem,
+        verificationMethods: { atproto: destRepo },
+      }),
+      withSourceKem.did,
+      expectedWithKem,
+    ),
+  );
+
+  // Document carrying rotationKeys is checked against expected and retired keys.
+  assertPlcDocument(
+    { ...signedWithKem.document, rotationKeys: expectedWithKem.rotationKeys },
+    withSourceKem.did,
+    expectedWithKem,
+    { retiredKeys: [sourceKem, sourceRepo, hot, offline] },
+  );
+  assert.throws(() =>
+    assertPlcDocument(
+      { ...signedWithKem.document, rotationKeys: [generated, offline] },
+      withSourceKem.did,
+      expectedWithKem,
+      { retiredKeys: [sourceKem, sourceRepo, hot, offline] },
+    ),
+  );
+  assert.throws(() =>
+    assertPlcDocument(
+      { ...signedWithKem.document, rotationKeys: [generated, extra] },
+      withSourceKem.did,
+      expectedWithKem,
+    ),
+  );
+
+  // (d) Destination retaining operatorOffline fails under cooperative-settlement mode.
+  for (const badSelected of [
+    [generated, offline, stockKey],
+    [offline, stockKey],
+    [generated, offline],
+    [generated, hot, stockKey],
+    [sourceKem, stockKey],
+  ]) {
+    assert.throws(() =>
+      moveSettings(withSourceKem.initial, makeRecommendation(destKem), {
+        destination,
+        handle: destHandle,
+        destinationRotationKey: stockKey,
+        selected: badSelected,
+        cooperativeSettlement: true,
+      }),
+    );
+  }
+  // assertSuccessor also rejects a signed successor that retained operatorOffline
+  // when cooperativeSettlement is enabled.
+  const retainedOfflineExpected = {
+    ...makeRecommendation(destKem),
+    rotationKeys: [generated, offline, stockKey],
+  };
+  const signedRetainedOffline = await signMove(
+    withSourceKem.did,
+    withSourceKem.initial,
+    retainedOfflineExpected,
+  );
+  await assert.rejects(
+    assertSuccessor({
+      initial: withSourceKem.initial,
+      expected: retainedOfflineExpected,
+      did: withSourceKem.did,
+      cooperativeSettlement: true,
+      ...signedRetainedOffline,
+    }),
+  );
+});
+
 test("paused import requires actual commit, all records and no missing blob or hidden page", () => {
   const status = {
     activated: false,
@@ -1111,16 +1450,15 @@ test("the departure spec signs in and stages through the shared drivers and read
   assert.match(spec, /account: \{\s*email: destIdentity\.email,/);
 });
 
-test("the departure refuses Spaces probes, ticks the warning through the surface and judges late writes", () => {
+test("the departure wires D-CR-2 Spaces admission, cooperative rotation-key removal, #atproto_kem checks and late writes while control stays fail-closed", () => {
   const read = (name) =>
     readFileSync(new URL(`../browser/${name}`, import.meta.url), "utf8");
   const journey = read("outgoing-moover-journey.spec.mjs");
   const control = read("outgoing-moover-control.spec.mjs");
   const main = read("outgoing-moover-preflight.spec.mjs");
-  // The Spaces opt-in is run-level: only the preflight's closing stage judges
-  // Spaces, with spacesLeg, on the same snapshot as both legs' zero-move judge.
-  assert.doesNotMatch(journey, /spacesJudgedByRun|spacesLeg/);
+  // The control variant stays strictly fail-closed on Spaces probes.
   assert.doesNotMatch(control, /spacesJudgedByRun|spacesLeg/);
+  // The preflight opts in at run level and judges Spaces on its closing snapshot.
   const optIn = /zeroMoveLeg\(records, \{ spacesJudgedByRun: true \}\)/g;
   assert.equal(main.match(optIn)?.length, 2);
   assert.equal(main.match(/zeroMoveLeg\(/g).length, 2);
@@ -1131,6 +1469,17 @@ test("the departure refuses Spaces probes, ticks the warning through the surface
     /zeroMoveLeg\(records, \{ spacesJudgedByRun: true \}\)/,
   );
   assert.equal(closing.match(/traffic\.snapshot\(\)/g).length, 1);
+  // D-CR-2: the departure spec opts in to Spaces judgement, marks destination
+  // choice and transfer start, and filters admitted Spaces probes in onlyOperations.
+  assert.equal(
+    journey.match(/zeroMoveLeg\([^)]*\{ spacesJudgedByRun: true \}\)/g)?.length,
+    2,
+  );
+  assert.equal(journey.match(/zeroMoveLeg\(/g)?.length, 2);
+  assert.match(journey, /admitDepartureSpacesOperations\(/);
+  assert.match(journey, /spacesLeg\(/);
+  assert.match(journey, /traffic\.markDestinationChosen\(\)/);
+  assert.match(journey, /traffic\.beginTransfer\(\)/);
   // M2: the warning is waited for and ticked through the surface entries.
   assert.match(journey, /wizard\.spacesLeftBehind\.selector\)\.waitFor\(\)/);
   assert.match(
@@ -1140,6 +1489,25 @@ test("the departure refuses Spaces probes, ticks the warning through the surface
   assert.doesNotMatch(
     journey,
     /#accept-spaces-left-behind|#spaces-left-behind/,
+  );
+  // Cooperative settlement: operatorOffline is removed via forkSurface.ui.signing
+  // and cooperativeSettlement: true is passed to moveSettings & assertSuccessor.
+  assert.equal(forkSurface.ui.signing.advancedTab.name, "Advanced");
+  assert.equal(forkSurface.ui.signing.removeRotationKey.name, "Remove");
+  assert.equal(forkSurface.ui.signing.undoRotationKey.name, "Undo");
+  assert.match(journey, /signingUi\.removeRotationKey\.role/);
+  assert.match(journey, /signingUi\.undoRotationKey\.role/);
+  assert.equal(journey.match(/cooperativeSettlement: true/g)?.length, 2);
+  assert.match(journey, /atproto_kem/);
+  assert.match(journey, /assertPostSettlementRetainedSourceRefusals/);
+  assert.match(journey, /assertUnsettledRetainedSourceObservation/);
+  assert.match(journey, /acquireLoopbackOAuthSession/);
+  assert.match(journey, /callWithDpop/);
+  assert.match(journey, /isRevokedOAuthRefusal/);
+  assert.match(journey, /isDepartedDeletionRefusal/);
+  assert.doesNotMatch(
+    journey,
+    /generateKeyPairSync|if \(oauthAccessToken\)|oauthGrantResponse/,
   );
   // m3: the operation check refuses a recorder-classified unexpected write.
   assert.match(journey, /kind === "write-unexpected"/);
@@ -1249,6 +1617,311 @@ test("the launcher takes the control variant only for an inspection", () => {
   assert.match(launcher, /control \? "control" : "main"/);
 });
 
+test("post-settlement refusal helpers require exact probe-specific codes and reject pre-settlement or vacuous responses", () => {
+  // Default settlement enforcement is ON; opt-out requires explicit "0".
+  assert.equal(resolveExpectSettled({}), "1");
+  assert.equal(
+    resolveExpectSettled({ OUTGOING_MOOVER_EXPECT_SETTLED: "" }),
+    "1",
+  );
+  assert.equal(
+    resolveExpectSettled({ OUTGOING_MOOVER_EXPECT_SETTLED: "1" }),
+    "1",
+  );
+  assert.equal(
+    resolveExpectSettled({ OUTGOING_MOOVER_EXPECT_SETTLED: "0" }),
+    "0",
+  );
+  assert.throws(() =>
+    resolveExpectSettled({ OUTGOING_MOOVER_EXPECT_SETTLED: "false" }),
+  );
+
+  // Password login probes (waitForDepartureSettlement / fresh-password / app-password-login).
+  assert.equal(
+    isDepartedPasswordLoginRefusal(401, "AuthenticationRequired"),
+    true,
+  );
+  for (const [status, error] of [
+    [400, "AccountDeactivated"],
+    [403, "AccountUnavailable"],
+    [400, "ExpiredToken"],
+    [401, "InvalidToken"],
+    [401, "AuthRequired"],
+    [403, "Forbidden"],
+    [401, "AccountNotFound"],
+    [404, "AccountNotFound"],
+  ]) {
+    assert.equal(
+      isDepartedPasswordLoginRefusal(status, error),
+      false,
+      `password login probe must reject ${status} ${error}`,
+    );
+  }
+
+  // Legacy refresh probes (asserted unexpired beforehand).
+  assert.equal(isDepartedRefreshRefusal(400, "ExpiredToken"), true);
+  for (const [status, error] of [
+    [400, "AccountDeactivated"],
+    [400, "InvalidToken"],
+    [401, "InvalidToken"],
+    [403, "AccountUnavailable"],
+    [401, "AuthenticationRequired"],
+  ]) {
+    assert.equal(
+      isDepartedRefreshRefusal(status, error),
+      false,
+      `refresh probe must reject ${status} ${error}`,
+    );
+  }
+
+  // Legacy access-token probes on Entryway-served methods and authenticated export.
+  assert.equal(isDepartedLegacyAccessRefusal(401, "InvalidToken"), true);
+  assert.equal(isDepartedLegacyAccessRefusal(403, "AccountUnavailable"), true);
+  for (const [status, error] of [
+    [400, "AccountDeactivated"],
+    [400, "RepoDeactivated"],
+    [400, "ExpiredToken"],
+    [400, "InvalidToken"],
+    [401, "AuthRequired"],
+    [403, "Forbidden"],
+    [404, "AccountNotFound"],
+    [500, "InvalidToken"],
+  ]) {
+    assert.equal(
+      isDepartedLegacyAccessRefusal(status, error),
+      false,
+      `legacy access probe must reject ${status} ${error}`,
+    );
+  }
+
+  // Retained-source PDS-direct write probes (createRecord, uploadBlob).
+  assert.equal(
+    isDeactivatedSourceWriteRefusal(400, "AccountDeactivated"),
+    true,
+  );
+  assert.equal(isDeactivatedSourceWriteRefusal(401, "InvalidToken"), true);
+  for (const [status, error] of [
+    [400, "ExpiredToken"],
+    [401, "AuthRequired"],
+    [403, "Forbidden"],
+    [400, "InvalidRequest"],
+  ]) {
+    assert.equal(
+      isDeactivatedSourceWriteRefusal(status, error),
+      false,
+      `source write probe must reject ${status} ${error}`,
+    );
+  }
+
+  assert.equal(isAuthRefusal(401, "AccountNotFound"), false);
+  assert.equal(isAuthRefusal(404, "AccountNotFound"), false);
+
+  assert.equal(isDepartedDeletionRefusal(404, "AccountNotFound"), true);
+  assert.equal(isDepartedDeletionRefusal(401, "AuthenticationRequired"), true);
+  for (const [status, error] of [
+    [400, "InvalidToken"],
+    [400, "InvalidRequest"],
+    [400, "ExpiredToken"],
+    [401, "AccountNotFound"],
+    [403, "Forbidden"],
+    [500, "AccountNotFound"],
+  ]) {
+    assert.equal(
+      isDepartedDeletionRefusal(status, error),
+      false,
+      `deleteAccount must not accept ${status} ${error} as departed refusal`,
+    );
+  }
+
+  const makeResponse = (status, body, headers = {}) => ({
+    status,
+    content: Buffer.from(JSON.stringify(body)),
+    headers: new Headers(headers),
+  });
+  const nonceChallenge = makeResponse(
+    401,
+    { error: "InvalidToken" },
+    {
+      "dpop-nonce": "nonce-1",
+      "www-authenticate": 'DPoP error="use_dpop_nonce"',
+    },
+  );
+  assert.equal(isDpopNonceChallenge(nonceChallenge), true);
+  assert.equal(isRevokedOAuthRefusal(nonceChallenge), false);
+  assert.equal(
+    isRevokedOAuthRefusal(
+      makeResponse(401, { error: "InvalidToken" }, { "dpop-nonce": "nonce-2" }),
+    ),
+    true,
+  );
+  assert.equal(
+    isRevokedOAuthRefusal(makeResponse(403, { error: "AccountUnavailable" })),
+    false,
+  );
+  assert.equal(
+    isRevokedOAuthRefusal(makeResponse(400, { error: "InvalidToken" })),
+    false,
+  );
+  assert.equal(
+    isRevokedOAuthRefusal(makeResponse(401, { error: "AccountNotFound" })),
+    false,
+  );
+  assert.equal(
+    isRevokedOAuthRefusal(makeResponse(500, { error: "InvalidToken" })),
+    false,
+  );
+
+  // Failure summaries preserve assertion context while redacting tokens/secrets
+  // and passing the runner's safe stdout filter.
+  const summary = formatFailureSummary(
+    Object.assign(
+      new Error(
+        "existing-access failed status=200 token=eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJkaWQ6cGxjOmFhYSJ9.c2lnbmF0dXJlMTIz password=supersecret hex=0123456789abcdef0123456789abcdef",
+      ),
+      { name: "AssertionError", code: "ERR_ASSERTION" },
+    ),
+  );
+  assert.match(summary, /assertionerror/);
+  assert.match(summary, /code=err_assertion/);
+  assert.match(summary, /existing-access failed status=200/);
+  assert.ok(!summary.includes("supersecret"));
+  assert.ok(!summary.includes("eyJhbGci"));
+  assert.ok(!summary.includes("0123456789abcdef"));
+  assert.match(
+    `outgoing-moover failure-stage=destination ${summary}`,
+    SAFE_OUTGOING_MOOVER_LINE,
+  );
+});
+
+test("createDpopSigner, callWithDpop and jwtExp verify proofs and retry use_dpop_nonce challenges", async () => {
+  const { privateKey, publicKey } = generateKeyPairSync("ec", {
+    namedCurve: "prime256v1",
+  });
+  const privateJwk = privateKey.export({ format: "jwk" });
+  const publicOnly = { ...privateJwk, d: undefined };
+  assert.throws(() => createDpopSigner(publicOnly));
+
+  const signer = createDpopSigner(privateJwk);
+  const accessToken = `${Buffer.from('{"alg":"ES256"}').toString("base64url")}.${Buffer.from('{"exp":1893456000}').toString("base64url")}.sig`;
+  assert.equal(jwtExp(accessToken), 1893456000);
+  assert.throws(() => jwtExp("not-a-jwt"));
+  assert.throws(() =>
+    jwtExp(
+      `${Buffer.from("{}").toString("base64url")}.${Buffer.from("{}").toString("base64url")}.sig`,
+    ),
+  );
+
+  const proof = signer.proof({
+    method: "GET",
+    url: `${routes.entrywayUrl}/xrpc/com.atproto.server.getSession?foo=bar`,
+    accessToken,
+    nonce: "n-1",
+    nowMs: 1_700_000_000_000,
+  });
+  const [rawHeader, rawPayload, rawSig] = proof.split(".");
+  const header = JSON.parse(Buffer.from(rawHeader, "base64url").toString());
+  const payload = JSON.parse(Buffer.from(rawPayload, "base64url").toString());
+  assert.equal(header.typ, "dpop+jwt");
+  assert.equal(header.alg, "ES256");
+  assert.equal(payload.htm, "GET");
+  assert.equal(
+    payload.htu,
+    `${routes.entrywayUrl}/xrpc/com.atproto.server.getSession`,
+  );
+  assert.equal(payload.nonce, "n-1");
+  assert.equal(
+    payload.ath,
+    createHash("sha256").update(accessToken).digest("base64url"),
+  );
+  assert.deepEqual(header.jwk, {
+    kty: publicKey.export({ format: "jwk" }).kty,
+    crv: publicKey.export({ format: "jwk" }).crv,
+    x: publicKey.export({ format: "jwk" }).x,
+    y: publicKey.export({ format: "jwk" }).y,
+  });
+  assert.equal(
+    verify(
+      "sha256",
+      Buffer.from(`${rawHeader}.${rawPayload}`),
+      {
+        key: createPublicKey({ key: header.jwk, format: "jwk" }),
+        dsaEncoding: "ieee-p1363",
+      },
+      Buffer.from(rawSig, "base64url"),
+    ),
+    true,
+  );
+
+  const seenNonces = [];
+  const nonces = new Map();
+  let calls = 0;
+  const mockFetch = async (_url, init) => {
+    calls += 1;
+    const [, payloadB64] = init.headers.dpop.split(".");
+    const parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString());
+    seenNonces.push(parsed.nonce ?? null);
+    if (calls === 1) {
+      return new Response(JSON.stringify({ error: "InvalidToken" }), {
+        status: 401,
+        headers: {
+          "content-type": "application/json",
+          "dpop-nonce": "fresh-nonce-1",
+          "www-authenticate": 'DPoP error="use_dpop_nonce"',
+        },
+      });
+    }
+    if (calls === 2) {
+      return new Response(
+        JSON.stringify({ did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa" }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "dpop-nonce": "fresh-nonce-2",
+          },
+        },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        error: "InvalidToken",
+        message: "Token has been revoked",
+      }),
+      {
+        status: 401,
+        headers: {
+          "content-type": "application/json",
+          "dpop-nonce": "fresh-nonce-3",
+        },
+      },
+    );
+  };
+
+  const preCutover = await callWithDpop({
+    origin: routes.entrywayUrl,
+    nsid: "com.atproto.server.getSession",
+    accessToken,
+    dpopJwk: privateJwk,
+    nonces,
+    fetchImpl: mockFetch,
+  });
+  assert.equal(preCutover.status, 200);
+  assert.deepEqual(seenNonces, [null, "fresh-nonce-1"]);
+  assert.equal(nonces.get(routes.entrywayUrl), "fresh-nonce-2");
+
+  const postSettlement = await callWithDpop({
+    origin: routes.entrywayUrl,
+    nsid: "com.atproto.server.getSession",
+    accessToken,
+    dpopJwk: privateJwk,
+    nonces,
+    fetchImpl: mockFetch,
+  });
+  assert.equal(calls, 3);
+  assert.deepEqual(seenNonces, [null, "fresh-nonce-1", "fresh-nonce-2"]);
+  assert.equal(isRevokedOAuthRefusal(postSettlement), true);
+});
+
 test("a FIFO review path refuses the one-shot launch at once instead of hanging", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "run-once-fifo-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -1262,4 +1935,46 @@ test("a FIFO review path refuses the one-shot launch at once instead of hanging"
   );
   assert.equal(result.error, undefined, "the launcher must not hang");
   assert.equal(result.status, 1);
+});
+
+test("incoming-journey call() sends refreshSession as bodiless POST and respects httpMethod", async (t) => {
+  const { call } = await import("./helpers/incoming-journey.mjs");
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  globalThis.fetch = async (url, init) => {
+    requests.push({
+      url: String(url),
+      method: init.method,
+      headers: init.headers,
+      body: init.body,
+    });
+    return new Response(JSON.stringify({ error: "ExpiredToken" }), {
+      status: 400,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  await call(routes.entrywayUrl, "com.atproto.server.refreshSession", {
+    token: "refresh-jwt-1",
+  });
+  await call(routes.entrywayUrl, "com.atproto.server.refreshSession", {
+    token: "refresh-jwt-2",
+    httpMethod: "POST",
+  });
+  await call(routes.entrywayUrl, "com.atproto.server.getSession", {
+    token: "access-jwt-1",
+  });
+
+  assert.equal(requests.length, 3);
+  assert.equal(requests[0].method, "POST");
+  assert.equal(requests[0].headers.authorization, "Bearer refresh-jwt-1");
+  assert.equal(requests[0].headers["content-type"], undefined);
+  assert.equal(requests[0].body, undefined);
+  assert.equal(requests[1].method, "POST");
+  assert.equal(requests[1].headers.authorization, "Bearer refresh-jwt-2");
+  assert.equal(requests[1].body, undefined);
+  assert.equal(requests[2].method, "GET");
 });

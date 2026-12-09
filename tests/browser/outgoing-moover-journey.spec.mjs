@@ -6,6 +6,7 @@ import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   call,
   errorName,
+  pixel,
   snapshotPublicRepo,
 } from "../support/helpers/incoming-journey.mjs";
 import {
@@ -17,9 +18,20 @@ import {
   outwardSandbox,
 } from "../support/helpers/outward-sandbox.mjs";
 import {
+  acquireLoopbackOAuthSession,
+  assertPlcDocument,
   assertSuccessor,
+  callWithDpop,
   checkPausedImport,
+  formatFailureSummary,
   isAuthRefusal,
+  isDeactivatedSourceWriteRefusal,
+  isDepartedDeletionRefusal,
+  isDepartedLegacyAccessRefusal,
+  isDepartedPasswordLoginRefusal,
+  isDepartedRefreshRefusal,
+  isRevokedOAuthRefusal,
+  jwtExp,
   matchDepartureAttempts,
   moveSettings,
   observePartial,
@@ -50,20 +62,34 @@ import {
 } from "../support/outgoing-moover-drivers.mjs";
 import { forkSurface } from "../support/outgoing-moover-fork-surface.mjs";
 import {
+  admitDepartureSpacesOperations,
   sessionsLeg,
+  spacesLeg,
   terminalOauthLeg,
   zeroMoveLeg,
 } from "../support/outgoing-moover-legs.mjs";
-import { recordTraffic } from "../support/outgoing-moover-traffic.mjs";
+import {
+  evaluateSpacesAdmission,
+  recordTraffic,
+} from "../support/outgoing-moover-traffic.mjs";
 import { consumeRunnerDeparture } from "../support/run-outgoing-moover.mjs";
 
 const xrpc = (name) => `/xrpc/com.atproto.${name}`;
 const note = (message) => console.log(`outgoing-moover ${message}`);
+const destinationChosenStep = "await-new-pds-server-resolved";
 const setField = (field, value) =>
   field.evaluate((input, text) => {
     input.value = text;
     input.dispatchEvent(new Event("input", { bubbles: true }));
   }, value);
+
+function retiredManagedKeys(initial) {
+  return [
+    ...initial.operation.rotationKeys,
+    ...Object.values(initial.operation.verificationMethods ?? {}),
+    ...(initial.kemKey ? [initial.kemKey] : []),
+  ];
+}
 
 // The shared drivers take a step reporter; the departure reports stages only.
 const noStep = () => {};
@@ -93,6 +119,8 @@ function browserTraffic(page, access, source, did) {
   const operationRequests = [];
   let foreignResponse = false;
   let signingStarted = false;
+  let transferStartSeq = null;
+  let transferEndSeq = null;
   let statsRequests = 0;
   page.on("request", (request) => {
     const { origin, pathname } = new URL(request.url());
@@ -171,10 +199,15 @@ function browserTraffic(page, access, source, did) {
   return {
     runtime,
     snapshot: () => recorder.snapshot(),
-    matching(origin, pathname, method) {
-      return matchingAttempts(origin, pathname, method)
-        .map(({ response }) => response)
-        .filter(Boolean);
+    markDestinationChosen: () => recorder.markDestinationChosen(),
+    destinationMarks: () => recorder.destinationMarks(),
+    transferStartSeq: () => transferStartSeq,
+    transferEndSeq: () => transferEndSeq,
+    beginTransfer() {
+      transferStartSeq = recorder.position();
+    },
+    endTransfer() {
+      transferEndSeq = recorder.position();
     },
     beginSigning() {
       signingStarted = true;
@@ -189,8 +222,11 @@ function browserTraffic(page, access, source, did) {
         records.filter(({ kind }) => kind === "write-unexpected").length,
         0,
       );
-      const observed = operationRequests.map((attempt) =>
-        describe(attempt, records),
+      const observed = admitDepartureSpacesOperations(
+        operationRequests.map((attempt) => describe(attempt, records)),
+        records,
+        recorder.destinationMarks(),
+        { transferStartSeq, transferEndSeq },
       );
       assert.equal(foreignResponse, false);
       assert.equal(operationRequests.length, length);
@@ -230,9 +266,10 @@ async function oauthSignIn(page, traffic, access, identity) {
   for (const leg of [
     terminalOauthLeg(records, traffic.runtime),
     sessionsLeg(records, identity),
-    zeroMoveLeg(records),
+    zeroMoveLeg(records, { spacesJudgedByRun: true }),
   ])
     assert.ok(leg.ok);
+  assert.ok(evaluateSpacesAdmission(records, traffic.destinationMarks()).ok);
   const { messageId } = await waitForMailpitCode({
     recipient: identity.email,
     since,
@@ -243,11 +280,14 @@ async function oauthSignIn(page, traffic, access, identity) {
 
 // Stages the wizard to the review step with the destination account through
 // the shared driver, confirms the review, and returns the move control.
-async function fillWizard(page, destination, destIdentity) {
+async function fillWizard(page, traffic, destination, destIdentity) {
   const { wizard } = forkSurface.ui;
+  const stagingStep = (name) => {
+    if (name === destinationChosenStep) traffic.markDestinationChosen();
+  };
   await stageWizardToReview(page, {
     moveTargetOrigin: destination,
-    step: noStep,
+    step: stagingStep,
     account: {
       email: destIdentity.email,
       handle: destIdentity.handle,
@@ -281,7 +321,8 @@ async function assertActiveDestination(
   destination,
   identity,
   inventory,
-  repoKey,
+  expected,
+  { read, initial },
 ) {
   const session = responseBody(
     await login(destination, identity.did, identity.password),
@@ -308,7 +349,32 @@ async function assertActiveDestination(
     await snapshotPublicRepo(destination, identity.did),
     updated,
   );
-  await verifiedRepo(destination, identity.did, updated, repoKey);
+  await verifiedRepo(
+    destination,
+    identity.did,
+    updated,
+    expected.verificationMethods.atproto,
+  );
+  const activeCredentials = responseBody(
+    await call(
+      destination,
+      "com.atproto.identity.getRecommendedDidCredentials",
+      {
+        token: session.accessJwt,
+      },
+    ),
+  );
+  assert.equal(
+    activeCredentials.verificationMethods.atproto,
+    expected.verificationMethods.atproto,
+  );
+  assert.equal(
+    activeCredentials.verificationMethods.atproto_kem,
+    expected.verificationMethods.atproto_kem,
+  );
+  assertPlcDocument(await read(), identity.did, expected, {
+    retiredKeys: retiredManagedKeys(initial),
+  });
   assert.equal(
     (
       await strictGet(
@@ -318,6 +384,329 @@ async function assertActiveDestination(
     ).did,
     identity.did,
   );
+  return session;
+}
+
+// Strict post-settlement retained-source refusal suite (gated behind Plan 026
+// settlement activation). Verifies every retained-source credential class and
+// mutating side effect refuses with zero source or PLC mutations.
+async function assertPostSettlementRetainedSourceRefusals({
+  entryway,
+  entrywayServiceDid,
+  source,
+  destination,
+  destinationSession,
+  did,
+  sourcePassword,
+  sourceSession,
+  appPassword,
+  appPasswordSession,
+  oauthProbe,
+  dpopNonces,
+  deleteProofToken,
+  cutover,
+  verifyMove,
+}) {
+  const assertRefusedBy = (response, label, predicate) => {
+    assert.ok(
+      predicate(response.status, errorName(response)),
+      `${label} must refuse after settlement (status=${response.status} error=${errorName(response)})`,
+    );
+  };
+  // Verify every token class is still unexpired so refusals cannot be satisfied
+  // by natural JWT expiry during a slow run.
+  for (const [label, token] of [
+    ["source-access", sourceSession.accessJwt],
+    ["source-refresh", sourceSession.refreshJwt],
+    ["app-password-access", appPasswordSession.accessJwt],
+    ["oauth-dpop", oauthProbe.accessToken],
+  ]) {
+    assert.ok(
+      jwtExp(token) * 1000 > Date.now(),
+      `${label} token must still be unexpired when refused after settlement`,
+    );
+  }
+  // Old legacy access/refresh, fresh password login, and app password credentials.
+  for (const [label, attempt, predicate] of [
+    [
+      "existing-access",
+      () =>
+        call(source, "com.atproto.server.getSession", {
+          token: sourceSession.accessJwt,
+        }),
+      isDepartedLegacyAccessRefusal,
+    ],
+    [
+      "existing-refresh",
+      () =>
+        call(source, "com.atproto.server.refreshSession", {
+          token: sourceSession.refreshJwt,
+          httpMethod: "POST",
+        }),
+      isDepartedRefreshRefusal,
+    ],
+    [
+      "fresh-password",
+      () => login(source, did, sourcePassword),
+      isDepartedPasswordLoginRefusal,
+    ],
+    [
+      "app-password-login",
+      () => login(source, did, appPassword),
+      isDepartedPasswordLoginRefusal,
+    ],
+    [
+      "app-password-access",
+      () =>
+        call(source, "com.atproto.server.getSession", {
+          token: appPasswordSession.accessJwt,
+        }),
+      isDepartedLegacyAccessRefusal,
+    ],
+  ]) {
+    assertRefusedBy(await attempt(), label, predicate);
+    note(`post-settlement-credential=${label} state=denied`);
+  }
+
+  // Test-owned DPoP-bound OAuth session probe on Entryway (unconditional).
+  const oauthRefusal = await callWithDpop({
+    origin: entryway,
+    nsid: "com.atproto.server.getSession",
+    accessToken: oauthProbe.accessToken,
+    dpopJwk: oauthProbe.dpopJwk,
+    nonces: dpopNonces,
+  });
+  assert.ok(
+    isRevokedOAuthRefusal(oauthRefusal),
+    `oauth-dpop must refuse as revoked after settlement (status=${oauthRefusal.status} error=${errorName(oauthRefusal)})`,
+  );
+  note("post-settlement-credential=oauth-dpop state=denied");
+
+  // Destination-issued service-auth JWT targeting Entryway's authenticated
+  // checkAccountStatus endpoint (aud: entrywayServiceDid). Signed by the
+  // active destination repository key so signature verification succeeds and
+  // exact 401 AccountNotFound proves the departed-account guard ran.
+  const destServiceAuth = responseBody(
+    await call(destination, "com.atproto.server.getServiceAuth", {
+      token: destinationSession.accessJwt,
+      params: {
+        aud: entrywayServiceDid,
+        lxm: "com.atproto.server.checkAccountStatus",
+        exp: Math.floor(Date.now() / 1000) + 240,
+      },
+    }),
+  ).token;
+  const destServiceAuthRefusal = await call(
+    entryway,
+    "com.atproto.server.checkAccountStatus",
+    { token: destServiceAuth },
+  );
+  assert.equal(
+    destServiceAuthRefusal.status,
+    401,
+    `destination-service-auth must return 401 AccountNotFound (status=${destServiceAuthRefusal.status} error=${errorName(destServiceAuthRefusal)})`,
+  );
+  assert.equal(errorName(destServiceAuthRefusal), "AccountNotFound");
+  note("post-settlement-credential=destination-service-auth state=denied");
+
+  // Lifecycle, PLC, deletion-request, and repo/blob write side effects on the retained source.
+  for (const [label, attempt, predicate] of [
+    [
+      "activateAccount",
+      () =>
+        call(source, "com.atproto.server.activateAccount", {
+          token: sourceSession.accessJwt,
+        }),
+      isDepartedLegacyAccessRefusal,
+    ],
+    [
+      "requestAccountDelete",
+      () =>
+        call(source, "com.atproto.server.requestAccountDelete", {
+          token: sourceSession.accessJwt,
+          body: {},
+        }),
+      isDepartedLegacyAccessRefusal,
+    ],
+    [
+      "signPlcOperation",
+      () =>
+        call(source, "com.atproto.identity.signPlcOperation", {
+          token: sourceSession.accessJwt,
+          body: { token: "00000000" },
+        }),
+      isDepartedLegacyAccessRefusal,
+    ],
+    [
+      "submitPlcOperation",
+      () =>
+        call(source, "com.atproto.identity.submitPlcOperation", {
+          token: sourceSession.accessJwt,
+          body: { operation: cutover },
+        }),
+      isDepartedLegacyAccessRefusal,
+    ],
+    [
+      "createRecord",
+      () =>
+        call(source, "com.atproto.repo.createRecord", {
+          token: sourceSession.accessJwt,
+          body: {
+            repo: did,
+            collection: "app.bsky.feed.post",
+            record: post("Post-settlement legacy write must refuse"),
+          },
+        }),
+      isDeactivatedSourceWriteRefusal,
+    ],
+    [
+      "uploadBlob",
+      () =>
+        call(source, "com.atproto.repo.uploadBlob", {
+          token: sourceSession.accessJwt,
+          bytes: pixel,
+          type: "image/png",
+        }),
+      isDeactivatedSourceWriteRefusal,
+    ],
+  ]) {
+    assertRefusedBy(await attempt(), label, predicate);
+    note(`post-settlement-side-effect=${label} state=denied`);
+  }
+
+  // Real pre-cutover deletion proof + password must fail with Entryway's
+  // departed refusal (404 AccountNotFound / 401 AuthenticationRequired), never
+  // a vacuous 400 InvalidToken.
+  const deleteRefusal = await call(source, "com.atproto.server.deleteAccount", {
+    body: { did, password: sourcePassword, token: deleteProofToken },
+  });
+  assert.ok(
+    isDepartedDeletionRefusal(deleteRefusal.status, errorName(deleteRefusal)),
+    `deleteAccount must refuse as departed after settlement (status=${deleteRefusal.status} error=${errorName(deleteRefusal)})`,
+  );
+  note("post-settlement-side-effect=deleteAccount state=denied");
+
+  // Zero source or PLC mutations after every retained-source probe.
+  assert.equal(await repoStatus(source, did), "deactivated");
+  const authenticatedRepo = await call(source, "com.atproto.sync.getRepo", {
+    token: sourceSession.accessJwt,
+    params: { did },
+  });
+  assert.ok(
+    isDepartedLegacyAccessRefusal(
+      authenticatedRepo.status,
+      errorName(authenticatedRepo),
+    ),
+    `authenticated getRepo must refuse with departed token refusal after settlement (status=${authenticatedRepo.status} error=${errorName(authenticatedRepo)})`,
+  );
+  note("post-settlement-export=authenticated state=denied");
+  const publicRepo = await call(source, "com.atproto.sync.getRepo", {
+    params: { did },
+  });
+  assert.equal(publicRepo.status, 400);
+  assert.equal(errorName(publicRepo), "RepoDeactivated");
+  await verifyMove();
+}
+
+async function assertUnsettledRetainedSourceObservation({
+  source,
+  did,
+  identity,
+  sourceSession,
+  freshPasswordAttempt,
+  inventory,
+  sourceKey,
+  initialCommit,
+}) {
+  const retainedTokens = [sourceSession.accessJwt];
+  for (const [kind, attempt] of [
+    [
+      "existing-access",
+      () =>
+        call(source, "com.atproto.server.getSession", {
+          token: sourceSession.accessJwt,
+        }),
+    ],
+    [
+      "existing-refresh",
+      () =>
+        call(source, "com.atproto.server.refreshSession", {
+          token: sourceSession.refreshJwt,
+          httpMethod: "POST",
+        }),
+    ],
+    ["fresh-password", () => Promise.resolve(freshPasswordAttempt)],
+  ]) {
+    const observation = sessionObservation(
+      await attempt(),
+      identity,
+      kind !== "existing-access",
+    );
+    if (observation.access) retainedTokens.push(observation.access);
+    note(`source-credential=${kind} state=${observation.state}`);
+  }
+  const retained = await call(source, "com.atproto.sync.getRepo", {
+    params: { did },
+  });
+  assert.equal(retained.status, 400);
+  assert.equal(errorName(retained), "RepoDeactivated");
+  let retainedVerified = false;
+  for (const token of retainedTokens) {
+    const exported = await call(source, "com.atproto.sync.getRepo", {
+      token,
+      params: { did },
+    });
+    if (exported.status === 200) {
+      assert.equal(
+        await verifiedRepo(source, did, inventory, sourceKey, token),
+        initialCommit,
+      );
+      for (const { cid, bytes } of inventory.blobs) {
+        const served = await call(source, "com.atproto.sync.getBlob", {
+          token,
+          params: { did, cid },
+        });
+        assert.equal(served.status, 200);
+        assert.deepEqual(served.content, bytes);
+      }
+      retainedVerified = true;
+      break;
+    }
+    assert.ok(
+      isAuthRefusal(exported.status, errorName(exported)) ||
+        (exported.status === 400 && errorName(exported) === "RepoDeactivated"),
+    );
+  }
+  note(
+    `settlement=pending-unmounted source-repo=deactivated public-export=denied retained-inventory=${retainedVerified ? "verified" : "unavailable"}`,
+  );
+}
+
+async function waitForDepartureSettlement(
+  source,
+  did,
+  sourcePassword,
+  { expectSettled, timeoutMs = 30_000, pollMs = 1_000 } = {},
+) {
+  const deadline = expectSettled ? Date.now() + timeoutMs : Date.now();
+  while (true) {
+    const attempt = await login(source, did, sourcePassword);
+    if (attempt.status !== 200) {
+      assert.ok(
+        isDepartedPasswordLoginRefusal(attempt.status, errorName(attempt)),
+        `settlement login probe must refuse with 401 AuthenticationRequired (status=${attempt.status} error=${errorName(attempt)})`,
+      );
+      return { settled: true, freshPasswordAttempt: attempt };
+    }
+    if (!expectSettled || Date.now() >= deadline) {
+      if (expectSettled)
+        assert.fail(
+          "expected B2 cooperative departure settlement to revoke retained-source credentials",
+        );
+      return { settled: false, freshPasswordAttempt: attempt };
+    }
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
 }
 
 test("pinned fork UI moves a populated managed account to the independent PDS", async () => {
@@ -394,6 +783,84 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       sourceEmail: email,
     });
     assertSession(sourceSession, identity, true);
+    const entrywayServiceDid = config.serviceDid;
+    assert.ok(
+      typeof entrywayServiceDid === "string" &&
+        entrywayServiceDid.startsWith("did:web:"),
+    );
+    const { password: appPassword } = responseBody(
+      await call(source, "com.atproto.server.createAppPassword", {
+        token: sourceSession.accessJwt,
+        body: { name: "outward-post-settlement-probe" },
+      }),
+    );
+    const appPasswordSession = responseBody(
+      await login(source, did, appPassword),
+    );
+    assertSession(appPasswordSession, identity, true);
+    const dpopNonces = new Map();
+    let oauthProbe;
+    const probeBrowser = await chromium.launch();
+    try {
+      const probePage = await probeBrowser.newPage({
+        ignoreHTTPSErrors: false,
+      });
+      probePage.setDefaultTimeout(20_000);
+      probePage.setDefaultNavigationTimeout(25_000);
+      oauthProbe = await acquireLoopbackOAuthSession({
+        page: probePage,
+        issuer: access.entrywayUrl,
+        plcUrl: access.plcUrl,
+        mailpitUrl: access.mailpitUrl,
+        identity,
+      });
+    } finally {
+      await probeBrowser.close();
+    }
+    const preCutoverOauth = await callWithDpop({
+      origin: access.entrywayUrl,
+      nsid: "com.atproto.server.getSession",
+      accessToken: oauthProbe.accessToken,
+      dpopJwk: oauthProbe.dpopJwk,
+      nonces: dpopNonces,
+    });
+    assert.equal(responseBody(preCutoverOauth).did, did);
+    const preCutoverMailIds = [oauthProbe.mailMessageId];
+    const deleteProofSince = Date.now();
+    const deleteProofRequest = await call(
+      source,
+      "com.atproto.server.requestAccountDelete",
+      { token: sourceSession.accessJwt, body: {} },
+    );
+    assert.equal(deleteProofRequest.status, 200);
+    const deleteProof = await waitForMailpitCode({
+      recipient: email,
+      since: deleteProofSince,
+      excludeIds: preCutoverMailIds,
+      baseUrl: access.mailpitUrl,
+    });
+    assert.ok(
+      typeof deleteProof.token === "string" && deleteProof.token.length > 0,
+      "requestAccountDelete must deliver a deletion proof token",
+    );
+    const deleteProofToken = deleteProof.token;
+    preCutoverMailIds.push(deleteProof.messageId);
+    const preCutoverServiceAuthVerify = responseBody(
+      await call(source, "com.atproto.server.getServiceAuth", {
+        token: sourceSession.accessJwt,
+        params: {
+          aud: entrywayServiceDid,
+          lxm: "com.atproto.server.checkAccountStatus",
+          exp: Math.floor(Date.now() / 1000) + 240,
+        },
+      }),
+    ).token;
+    const preCutoverServiceAuthStatus = responseBody(
+      await call(access.entrywayUrl, "com.atproto.server.checkAccountStatus", {
+        token: preCutoverServiceAuthVerify,
+      }),
+    );
+    assert.equal(preCutoverServiceAuthStatus.activated, true);
     initial = await sourceHead(read, { did, handle, source, config });
     const sourceKey = initial.operation.verificationMethods.atproto;
     const initialCommit = await verifiedRepo(source, did, inventory, sourceKey);
@@ -422,11 +889,14 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
         handle !== destIdentity.handle,
     );
     assert.ok(destIdentity.handle.endsWith(described.availableUserDomains[0]));
-    const transfer = await fillWizard(page, destination, destIdentity);
+    const transfer = await fillWizard(page, traffic, destination, destIdentity);
     assert.equal(new URL(page.url()).origin, forkOrigin);
     assert.equal(await repoStatus(destination, did), "not-found");
-    assert.ok(zeroMoveLeg(await traffic.snapshot()).ok);
+    const preTransferRecords = await traffic.snapshot();
+    assert.ok(zeroMoveLeg(preTransferRecords, { spacesJudgedByRun: true }).ok);
+    assert.ok(spacesLeg(preTransferRecords, traffic.destinationMarks()).ok);
     const since = Date.now();
+    traffic.beginTransfer();
     await transfer.click();
     const signing = page
       .locator("form")
@@ -437,6 +907,7 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
         exact: true,
       })
       .waitFor({ timeout: 90_000 });
+    traffic.endTransfer();
     const transferOperations = [
       [destination, "server.createAccount"],
       [destination, "repo.importRepo"],
@@ -465,26 +936,51 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     );
 
     stage = "before-signing-independent-integrity-and-custody";
-    const advanced = signing.getByRole("tab", {
-      name: "Advanced",
+    const { signing: signingUi } = forkSurface.ui;
+    const advanced = signing.getByRole(signingUi.advancedTab.role, {
+      name: signingUi.advancedTab.name,
       exact: true,
     });
     await advanced.waitFor();
     if ((await advanced.getAttribute("aria-selected")) !== "true")
       await advanced.click();
     const keyRows = signing
-      .locator("ol > li")
-      .filter({ has: page.locator("code") });
+      .locator(signingUi.rotationKeyRows.selector)
+      .filter({ has: page.locator(signingUi.rotationKeyCode.selector) });
     await keyRows.first().waitFor();
-    const selected = await keyRows.evaluateAll((rows) =>
-      rows
-        .filter(
-          (row) =>
-            ![...row.querySelectorAll("button")].some(
-              (button) => button.textContent.trim() === "Undo",
-            ),
-        )
-        .map((row) => row.querySelector("code").textContent.trim()),
+    const [operatorOffline] = initial.operation.rotationKeys;
+    const offlineRow = keyRows.filter({
+      has: page
+        .locator(signingUi.rotationKeyCode.selector)
+        .getByText(operatorOffline, { exact: true }),
+    });
+    assert.equal(await offlineRow.count(), 1);
+    const removeOffline = offlineRow.getByRole(
+      signingUi.removeRotationKey.role,
+      { name: signingUi.removeRotationKey.name, exact: true },
+    );
+    await removeOffline.waitFor({ state: "visible" });
+    await removeOffline.click();
+    await offlineRow
+      .getByRole(signingUi.undoRotationKey.role, {
+        name: signingUi.undoRotationKey.name,
+        exact: true,
+      })
+      .waitFor({ state: "visible" });
+    const selected = await keyRows.evaluateAll(
+      (rows, { codeSelector, undoName }) =>
+        rows
+          .filter(
+            (row) =>
+              ![...row.querySelectorAll("button")].some(
+                (button) => button.textContent.trim() === undoName,
+              ),
+          )
+          .map((row) => row.querySelector(codeSelector).textContent.trim()),
+      {
+        codeSelector: signingUi.rotationKeyCode.selector,
+        undoName: signingUi.undoRotationKey.name,
+      },
     );
     assert.equal(await signing.locator("#backups-signup").isChecked(), false);
     const recommend = (origin, token) =>
@@ -504,6 +1000,7 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       handle: destIdentity.handle,
       destinationRotationKey,
       selected,
+      cooperativeSettlement: true,
     });
     await checkPausedImport(
       destination,
@@ -524,10 +1021,21 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       subject: "Your Entryway verification code",
     });
     assert.notEqual(message.ID, oauthMail);
+    assert.ok(!preCutoverMailIds.includes(message.ID));
     const proof = /^Use (\d{8}) to continue with your Entryway account\./.exec(
       message.Text,
     )?.[1];
     assert.ok(proof);
+    const preCutoverServiceAuth = responseBody(
+      await call(source, "com.atproto.server.getServiceAuth", {
+        token: sourceSession.accessJwt,
+        params: {
+          aud: entrywayServiceDid,
+          lxm: "com.atproto.server.checkAccountStatus",
+          exp: Math.floor(Date.now() / 1000) + 240,
+        },
+      }),
+    ).token;
     assert.deepEqual(
       await sourceHead(read, { did, handle, source, config }),
       initial,
@@ -560,6 +1068,7 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
         audit,
         document,
         did,
+        cooperativeSettlement: true,
       });
       return operation;
     };
@@ -608,82 +1117,85 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     );
 
     stage = "destination-access-and-source-observation";
-    await assertActiveDestination(
+    const destinationSession = await assertActiveDestination(
       destination,
       destIdentity,
       inventory,
-      expected.verificationMethods.atproto,
+      expected,
+      { read, initial },
     );
-    const retainedTokens = [sourceSession.accessJwt];
-    for (const [kind, attempt] of [
-      [
-        "existing-access",
-        () =>
-          call(source, "com.atproto.server.getSession", {
-            token: sourceSession.accessJwt,
-          }),
-      ],
-      [
-        "existing-refresh",
-        () =>
-          call(source, "com.atproto.server.refreshSession", {
-            token: sourceSession.refreshJwt,
-          }),
-      ],
-      ["fresh-password", () => login(source, did, sourcePassword)],
-    ]) {
-      const observation = sessionObservation(
-        await attempt(),
-        identity,
-        kind !== "existing-access",
-      );
-      if (observation.access) retainedTokens.push(observation.access);
-      note(`source-credential=${kind} state=${observation.state}`);
-    }
-    const retained = await call(source, "com.atproto.sync.getRepo", {
-      params: { did },
-    });
-    assert.equal(retained.status, 400);
-    assert.equal(errorName(retained), "RepoDeactivated");
-    let retainedVerified = false;
-    for (const token of retainedTokens) {
-      const exported = await call(source, "com.atproto.sync.getRepo", {
-        token,
-        params: { did },
+    // The pre-cutover service-auth JWT was signed with the retired managed
+    // repository key. Entryway verifies its signature against the current PLC
+    // document before checking account status, so 401 InvalidToken is evidence
+    // of signing-key retirement rather than settlement.
+    assert.ok(
+      jwtExp(preCutoverServiceAuth) * 1000 > Date.now(),
+      "pre-cutover service-auth token must still be unexpired when verified for key retirement",
+    );
+    const retiredServiceAuthRefusal = await call(
+      access.entrywayUrl,
+      "com.atproto.server.checkAccountStatus",
+      { token: preCutoverServiceAuth },
+    );
+    assert.equal(
+      retiredServiceAuthRefusal.status,
+      401,
+      `pre-cutover service-auth must refuse as retired key (status=${retiredServiceAuthRefusal.status} error=${errorName(retiredServiceAuthRefusal)})`,
+    );
+    assert.equal(errorName(retiredServiceAuthRefusal), "InvalidToken");
+    note("post-cutover-key-retirement=pre-cutover-service-auth state=denied");
+    const expectSettled = process.env.OUTGOING_MOOVER_EXPECT_SETTLED !== "0";
+    const { settled, freshPasswordAttempt } = await waitForDepartureSettlement(
+      source,
+      did,
+      sourcePassword,
+      { expectSettled },
+    );
+    if (settled) {
+      await assertPostSettlementRetainedSourceRefusals({
+        entryway: access.entrywayUrl,
+        entrywayServiceDid,
+        source,
+        destination,
+        destinationSession,
+        did,
+        sourcePassword,
+        sourceSession,
+        appPassword,
+        appPasswordSession,
+        oauthProbe,
+        dpopNonces,
+        deleteProofToken,
+        cutover,
+        verifyMove,
       });
-      if (exported.status === 200) {
-        assert.equal(
-          await verifiedRepo(source, did, inventory, sourceKey, token),
-          initialCommit,
-        );
-        for (const { cid, bytes } of inventory.blobs) {
-          const served = await call(source, "com.atproto.sync.getBlob", {
-            token,
-            params: { did, cid },
-          });
-          assert.equal(served.status, 200);
-          assert.deepEqual(served.content, bytes);
-        }
-        retainedVerified = true;
-        break;
-      }
-      assert.ok(
-        isAuthRefusal(exported.status, errorName(exported)) ||
-          (exported.status === 400 &&
-            errorName(exported) === "RepoDeactivated"),
-      );
+      note("settlement=verified source-repo=deactivated public-export=denied");
+    } else {
+      await assertUnsettledRetainedSourceObservation({
+        source,
+        did,
+        identity,
+        sourceSession,
+        freshPasswordAttempt,
+        inventory,
+        sourceKey,
+        initialCommit,
+      });
     }
-    note(
-      `source-repo=deactivated public-export=denied retained-inventory=${retainedVerified ? "verified" : "unavailable"}`,
-    );
     await verifyMove();
     await traffic.onlyOperations(cutoverOperations);
+    assert.ok(
+      spacesLeg(await traffic.snapshot(), traffic.destinationMarks(), {
+        transferStartSeq: traffic.transferStartSeq(),
+        transferEndSeq: traffic.transferEndSeq(),
+      }).ok,
+    );
     await browser.close();
     browser = undefined;
     // Nothing may have been sent while the browser shut down either.
     await traffic.onlyOperations(cutoverOperations);
     note("stage=destination-access-and-source-observation status=passed");
-  } catch {
+  } catch (error) {
     // Stop browser-driven activity before bounded, passive reads. Do not turn
     // any observed partial state into success, recovery or a second attempt.
     await browser?.close().catch(() => {});
@@ -699,6 +1211,9 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
         `partial-head=${head} did-host=${host} source=${old} destination=${next}`,
       );
     }
-    throw new Error(`outgoing-moover stage=${stage} status=failed no-replay`);
+    note(`failure-stage=${stage} ${formatFailureSummary(error)}`);
+    throw new Error(`outgoing-moover stage=${stage} status=failed no-replay`, {
+      cause: error,
+    });
   }
 });

@@ -11,7 +11,7 @@ import { waitForMailpitCode } from "./mailpit.mjs";
 export async function call(
   origin,
   method,
-  { token, body, params, bytes, type, headers } = {},
+  { token, body, params, bytes, type, headers, httpMethod } = {},
 ) {
   const url = new URL(`/xrpc/${method}`, origin);
   for (const [key, value] of Object.entries(params ?? {}))
@@ -19,11 +19,11 @@ export async function call(
   const post =
     body !== undefined ||
     bytes !== undefined ||
-    /(requestPlcOperationSignature|activateAccount|deactivateAccount)$/.test(
+    /(requestPlcOperationSignature|activateAccount|deactivateAccount|refreshSession)$/.test(
       method,
     );
   const response = await fetch(url, {
-    method: post ? "POST" : "GET",
+    method: httpMethod ?? (post ? "POST" : "GET"),
     headers: {
       ...headers,
       ...(token ? { authorization: `Bearer ${token}` } : {}),
