@@ -159,7 +159,8 @@ esac
                      "ci-ownership.py cleanup"]:
             self.assertIn(step, incoming_f)
         gate = workflow.split("\n  ci-gate:\n", 1)[1]
-        for job in ["changes", "checks", "database-pg", "browser-account", "browser-oauth",
+        for job in ["changes", "checks", "unit-tests", "transfer-helpers",
+                    "database-pg", "browser-account", "browser-oauth",
                     "migration", "faults", "process-crash", "registry", "incoming-journey",
                     "incoming-failures", "profiles", "profiles-assert", "image"]:
             self.assertIn(job, gate)
@@ -524,11 +525,11 @@ esac
         self.assertEqual(package["scripts"]["test:incoming-helpers"].split(),
                          ["node", "--test", *helpers])
         workflow = (source / ".github/workflows/ci.yml").read_text()
-        checks = workflow.split("  build-images:", 1)[0]
+        native_jobs = workflow.split("  build-images:", 1)[0]
         for script in ["test:unit", "test:incoming-helpers", "test:transfer-helpers",
                        "test:incoming-reconciliation",
                        "test:registry-transport"]:
-            self.assertEqual(checks.count(f"run: npm run {script}\n"), 1)
+            self.assertEqual(native_jobs.count(f"run: npm run {script}\n"), 1)
         transport = ["tests/atmosphere/existing-registry-routing.test.mjs",
                      "tests/atmosphere/incoming-registry-stock.test.mjs",
                      "tests/atmosphere/unbound-registry-key.test.mjs"]

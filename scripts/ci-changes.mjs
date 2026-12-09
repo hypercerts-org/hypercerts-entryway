@@ -46,6 +46,7 @@ for (const domain of ALL_DB_DOMAINS) {
 
 const DOCS_ONLY = [
   /^docs\//,
+  /^\.agents\/skills\//,
   /^[^/]+\.md$/,
   /^\.changeset\//,
   /^(?:LICENSE|NOTICE)$/,

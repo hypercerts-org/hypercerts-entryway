@@ -24,7 +24,12 @@ test("non-PR events and run-full-ci label always select the full suite", () => {
 test("docs-only PR skips all Docker and live AiaB jobs", () => {
   const plan = classifyChanges({
     event: "pull_request",
-    files: ["docs/testing.md", "README.md", ".changeset/note.md"],
+    files: [
+      "docs/testing.md",
+      "README.md",
+      ".changeset/note.md",
+      ".agents/skills/writing-tests/SKILL.md",
+    ],
   });
   assert.equal(plan.full, false);
   assert.equal(plan.run_build_images, false);

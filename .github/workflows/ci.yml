@@ -81,19 +81,55 @@ jobs:
         run: npm run schema:check
       - name: build
         run: npm run build
-      - name: test:unit
-        run: npm run test:unit
-      - name: test:incoming-reconciliation
-        run: npm run test:incoming-reconciliation
       - name: test:incoming-helpers
         run: npm run test:incoming-helpers
-      - name: test:transfer-helpers
-        if: needs.changes.outputs.run_transfer_helpers == 'true'
-        run: npm run test:transfer-helpers
       - name: test:registry-transport
         run: npm run test:registry-transport
       - name: test:ci-lifecycle
         run: npm run test:ci-lifecycle
+
+  unit-tests:
+    needs: [changes, checks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.22.0
+          cache: npm
+      - name: Install application dependencies and build
+        run: |
+          npm ci --ignore-scripts
+          npm rebuild better-sqlite3 esbuild
+          npm run build
+      - name: test:unit
+        run: npm run test:unit
+      - name: test:incoming-reconciliation
+        run: npm run test:incoming-reconciliation
+
+  transfer-helpers:
+    needs: [changes, checks]
+    if: needs.changes.outputs.run_transfer_helpers == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.22.0
+          cache: npm
+      - name: Install application dependencies and build
+        run: |
+          npm ci --ignore-scripts
+          npm rebuild better-sqlite3 esbuild
+          npm run build
+      - name: test:transfer-helpers
+        run: npm run test:transfer-helpers
 
   build-images:
     needs: changes
@@ -710,6 +746,8 @@ jobs:
       [
         changes,
         checks,
+        unit-tests,
+        transfer-helpers,
         build-images,
         image,
         database-pg,
@@ -733,7 +771,7 @@ jobs:
         run: |
           node --input-type=module - <<'JS'
           const results = JSON.parse(process.env.RESULTS_JSON);
-          const required = new Set(["changes", "checks"]);
+          const required = new Set(["changes", "checks", "unit-tests"]);
           const failures = [];
           for (const [job, info] of Object.entries(results)) {
             const ok = required.has(job)

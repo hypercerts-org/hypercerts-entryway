@@ -241,10 +241,13 @@ node tests/browser/support/visual-gallery.mjs \
 `.github/workflows/ci.yml` defines a gated, parallel, selective pipeline:
 
 1. `changes` classifies modified paths via `scripts/ci-changes.mjs` (fail-closed: full suite on `main`, `workflow_dispatch`, and changes to core/shared/CI files; scoped live jobs on docs-only or isolated feature PRs).
-2. `checks` (native Node.js 24, cached `npm`) and `build-images` (builds the shared runtime and OAuth app images once and fetches the verified `aiab` binary) run immediately after `changes`.
-3. `database-pg` runs all PostgreSQL database contract domains in parallel against a GitHub Actions `postgres:16.15-alpine3.24` service container (SQLite contracts run natively in `checks`).
-4. Live sandbox jobs (`browser-account`, `browser-oauth`, `migration`, `faults`, `process-crash`, `registry`, `incoming-journey`, `incoming-failures`, and `profiles` — including `postgresql-profile`) reuse the built images and `aiab` binary, run in parallel once `checks` passes, and register every owned project in a manifest (`scripts/ci-ownership.py`) for guaranteed `always()` cleanup. `profiles-assert` verifies the three deployment profile reports natively on Node.js 24. The `image` job runs `tests/support/container-smoke.sh` (the sole live check outside AiaB).
-5. `ci-gate` aggregates every downstream job so branch protection needs a single required check.
+2. Tier-1 fast gate: `checks` (native Node.js 24 static checks, lint, typecheck, architecture, schema, build, and fast native suites) and `build-images` (builds the shared runtime and OAuth app images once and fetches the verified `aiab` binary) run in parallel right after `changes`.
+3. Tier-2 parallel execution starts as soon as `checks` passes:
+   - `unit-tests` runs `npm run test:unit` (parallel SQLite/offline contracts) and `npm run test:incoming-reconciliation`.
+   - `transfer-helpers` runs `npm run test:transfer-helpers` when selected by `changes`.
+   - `database-pg` runs PostgreSQL database contract domains in parallel against a GitHub Actions `postgres:16.15-alpine3.24` service container.
+   - Live sandbox jobs (`browser-account`, `browser-oauth`, `migration`, `faults`, `process-crash`, `registry`, `incoming-journey`, `incoming-failures`, and `profiles` — including `postgresql-profile`) reuse the built images and `aiab` binary, run in parallel, and register every owned project in a manifest (`scripts/ci-ownership.py`) for guaranteed `always()` cleanup. `profiles-assert` verifies the three deployment profile reports natively on Node.js 24. The `image` job runs `tests/support/container-smoke.sh` (the sole live check outside AiaB).
+4. `ci-gate` aggregates every downstream job so branch protection needs a single required check.
 
 ### Native checks
 

@@ -57,6 +57,7 @@ Run static and unit checks natively, and run live multi-service suites inside co
 - **Container smoke exception.** The image smoke check (`tests/support/container-smoke.sh`, CI job `image`) is the one live check outside Atmosphere in a Box; it runs the shipped image alone in containers with plain Docker, no PDS, and nothing on the host.
 - **Sandbox hygiene.** Obtain connection information through `sandbox access --json`, and exclude generated secrets from reports. Use Mailpit for sandbox delivery, keep TLS verification enabled, and isolate projects and state. Never stop another worker's sandbox. Local live lifecycle commands default to rootless Docker; GitHub-hosted CI uses the standard `default` Docker context with endpoint validation. Keep commands and safe progress visible in individual workflow steps.
 - **Reporting results.** Run tests when a task requests implementation verification or testing. Report what ran, the exact result, and what remains unrun. Historical reports or the presence of a test file are not current passing results. Never mark standard-tool migration complete from a private fixture endpoint or direct database setup.
+- **Authoring tests and CI wiring.** Follow [.agents/skills/writing-tests/SKILL.md](.agents/skills/writing-tests/SKILL.md) when adding, refactoring, or wiring tests into database domains, Playwright groups, or CI jobs.
 
 ## Shared repository and agents
 
