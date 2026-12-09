@@ -29,6 +29,10 @@ const outcomeStates: readonly string[] = [
   "abandoned",
 ];
 
+/** Account rows a drain treats as gone from the host: they get no item, and
+ * an item they still have is released. */
+const goneStatuses: string[] = ["deleted", "departed"];
+
 const validText = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= 128;
 
@@ -159,7 +163,7 @@ export function createPdsDrainStore(
     const live = await db.read("accounts", {
       where: and(
         eq(accounts.pds_id, run.host_id),
-        notInArray(accounts.status, ["deleted", "departed"]),
+        notInArray(accounts.status, goneStatuses),
       ),
       orderBy: [asc(accounts.sequence)],
     });
@@ -528,12 +532,11 @@ export function createPdsDrainStore(
         if (moves.length > 0) return false;
         if (item.state === "cancelled" && item.last_error_code === null)
           return true;
-        // `deleted` and `departed` rows are treated as gone from the host.
         const live = await db.read("accounts", {
           where: and(
             eq(accounts.did, did),
             eq(accounts.pds_id, run.host_id),
-            notInArray(accounts.status, ["deleted", "departed"]),
+            notInArray(accounts.status, goneStatuses),
           ),
           limit: 1,
         });
