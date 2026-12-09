@@ -246,6 +246,97 @@ export function createAccountStorage(
     if (arrivals.length > 0)
       throw new DomainError("HandleNotAvailable", 409, "Handle is reserved");
   };
+  const isForeignOwner = (ownerDid: string | undefined, expectedDid: string) =>
+    Boolean(ownerDid && ownerDid !== expectedDid);
+  const assertReturningEmailFree = async (did: string, email: string) => {
+    const [emailRows, emailClaims, emailReservations] = await Promise.all([
+      db.read("accounts", {
+        where: eq(sql`lower(${t.accounts.email})`, email),
+      }),
+      db.read("email_claims", {
+        where: eq(sql`lower(${t.email_claims.email})`, email),
+      }),
+      listExternalReservationsByEmail(email),
+    ]);
+    const foreignAccount = emailRows.some((item) =>
+      isForeignOwner(item.did, did),
+    );
+    const foreignClaim = emailClaims.some((item) =>
+      isForeignOwner(item.did, did),
+    );
+    const activeReservation = emailReservations.some(
+      (item) => item.state !== "complete",
+    );
+    if (foreignAccount || foreignClaim || activeReservation)
+      throw new DomainError(
+        "EmailNotAvailable",
+        409,
+        "Destination email is reserved",
+      );
+  };
+  const assertReturningHandleFree = async (did: string, handle: string) => {
+    const [handleRow, handleClaim, migrationClaims] = await Promise.all([
+      one("accounts", eq(sql`lower(${t.accounts.handle})`, handle)),
+      one("handle_claims", eq(sql`lower(${t.handle_claims.handle})`, handle)),
+      db.read("migration_reservations", {
+        where: and(
+          eq(sql`lower(${t.migration_reservations.handle})`, handle),
+          ne(t.migration_reservations.state, "complete"),
+        ),
+        limit: 1,
+      }),
+    ]);
+    const migrationClaim = migrationClaims[0];
+    if (
+      isForeignOwner(handleRow?.did, did) ||
+      isForeignOwner(handleClaim?.did, did) ||
+      isForeignOwner(migrationClaim?.did, did)
+    )
+      throw new DomainError("HandleNotAvailable", 409, "Handle is reserved");
+  };
+  const assertReturningEligibility = async (
+    did: string,
+    email: string,
+    userId: string,
+  ) => {
+    const stored = await accountByDid(did);
+    const previous = parseAccount(stored);
+    if (
+      !stored ||
+      !previous ||
+      stored.status !== "departed" ||
+      previous.status !== "departed"
+    )
+      throw new DomainError(
+        "IdentityConflict",
+        409,
+        "Only a departed account can return through incoming arrival",
+      );
+    const [binding, hold, user] = await Promise.all([
+      one("account_bindings", eq(t.account_bindings.did, did)),
+      one("account_departure_holds", eq(t.account_departure_holds.did, did)),
+      one("user", eq(t.user.id, userId)),
+    ]);
+    if (binding)
+      throw new DomainError(
+        "IdentityConflict",
+        409,
+        "Account already has an owner",
+      );
+    if (hold)
+      throw new DomainError(
+        "IdentityConflict",
+        409,
+        "Departure hold must be resolved before return",
+      );
+    if (!user?.emailVerified || user.email !== email)
+      throw new DomainError(
+        "AccountMismatch",
+        403,
+        "Verified user does not own account",
+      );
+    return { stored, previous };
+  };
   // Primary sharing cannot extend a departed reservation to a new DID.
   const hasForeignDepartedPrimary = async (
     claims: readonly { did: string; purpose: string }[],
@@ -934,96 +1025,13 @@ export function createAccountStorage(
     async placeReturningAccount(input) {
       const email = normalizeEmail(input.email);
       const handle = input.handle.trim().toLowerCase();
-      const assertReturningEmailFree = async () => {
-        const [emailRows, emailClaims, emailReservations] = await Promise.all([
-          db.read("accounts", {
-            where: eq(sql`lower(${t.accounts.email})`, email),
-          }),
-          db.read("email_claims", {
-            where: eq(sql`lower(${t.email_claims.email})`, email),
-          }),
-          listExternalReservationsByEmail(email),
-        ]);
-        const foreignAccount = emailRows.some((item) => item.did !== input.did);
-        const foreignClaim = emailClaims.some((item) => item.did !== input.did);
-        const activeReservation = emailReservations.some(
-          (item) => item.state !== "complete",
-        );
-        if (foreignAccount || foreignClaim || activeReservation)
-          throw new DomainError(
-            "EmailNotAvailable",
-            409,
-            "Destination email is reserved",
-          );
-      };
-      const assertReturningHandleFree = async () => {
-        const [handleRow, handleClaim, migrationClaims] = await Promise.all([
-          one("accounts", eq(sql`lower(${t.accounts.handle})`, handle)),
-          one(
-            "handle_claims",
-            eq(sql`lower(${t.handle_claims.handle})`, handle),
-          ),
-          db.read("migration_reservations", {
-            where: and(
-              eq(sql`lower(${t.migration_reservations.handle})`, handle),
-              ne(t.migration_reservations.state, "complete"),
-            ),
-            limit: 1,
-          }),
-        ]);
-        const migrationClaim = migrationClaims[0];
-        if (
-          (handleRow && handleRow.did !== input.did) ||
-          (handleClaim && handleClaim.did !== input.did) ||
-          (migrationClaim && migrationClaim.did !== input.did)
-        )
-          throw new DomainError(
-            "HandleNotAvailable",
-            409,
-            "Handle is reserved",
-          );
-      };
       try {
         await db.transact(async () => {
-          const stored = await accountByDid(input.did);
-          const previous = parseAccount(stored);
-          if (
-            !stored ||
-            !previous ||
-            stored.status !== "departed" ||
-            previous.status !== "departed"
-          )
-            throw new DomainError(
-              "IdentityConflict",
-              409,
-              "Only a departed account can return through incoming arrival",
-            );
-          const [binding, hold, user] = await Promise.all([
-            one("account_bindings", eq(t.account_bindings.did, input.did)),
-            one(
-              "account_departure_holds",
-              eq(t.account_departure_holds.did, input.did),
-            ),
-            one("user", eq(t.user.id, input.userId)),
-          ]);
-          if (binding)
-            throw new DomainError(
-              "IdentityConflict",
-              409,
-              "Account already has an owner",
-            );
-          if (hold)
-            throw new DomainError(
-              "IdentityConflict",
-              409,
-              "Departure hold must be resolved before return",
-            );
-          if (!user?.emailVerified || user.email !== email)
-            throw new DomainError(
-              "AccountMismatch",
-              403,
-              "Verified user does not own account",
-            );
+          const { stored, previous } = await assertReturningEligibility(
+            input.did,
+            email,
+            input.userId,
+          );
           const row = withoutHostingGeneration({
             did: input.did,
             email,
@@ -1038,15 +1046,18 @@ export function createAccountStorage(
           assertAccountShape(row);
           await assertPds(row);
           await assertNoActiveArrival(email, input.did, handle);
-          await assertReturningEmailFree();
-          await assertReturningHandleFree();
+          await assertReturningEmailFree(input.did, email);
+          await assertReturningHandleFree(input.did, handle);
           const changed = await db.update(
             "accounts",
             {
               ...indexed(row, JSON.stringify(row)),
               hosting_generation: stored.hosting_generation + 1,
             },
-            sql`${eq(t.accounts.did, input.did)} AND ${eq(t.accounts.status, "departed")}`,
+            and(
+              eq(t.accounts.did, input.did),
+              eq(t.accounts.status, "departed"),
+            )!,
           );
           if (changed !== 1)
             throw new DomainError(

@@ -47,9 +47,25 @@ const placement = (message: string) =>
 const backendUnavailable = (message: string) =>
   new DomainError("AccountUnavailable", 502, message);
 
-/** Refuses, with a stable code and no remote effect, unless every independent
- * identity, placement, binding and backend fact agrees. */
-export function assertActivationReady(facts: ActivationFacts): void {
+function assertCanonicalKemKey(
+  arrival: ArrivalRecord,
+  directory: ActivationFacts["directory"],
+  expectedKemKey: string | null | undefined,
+): void {
+  if (
+    arrival.kemKey !== undefined &&
+    directory.source.verificationMethods.atproto_kem !== arrival.kemKey
+  )
+    throw identity("The canonical KEM key is not the saved destination key");
+  if (
+    expectedKemKey !== undefined &&
+    (directory.source.verificationMethods.atproto_kem ?? null) !==
+      expectedKemKey
+  )
+    throw identity("The canonical KEM key is not the destination key");
+}
+
+function assertCanonicalDirectoryReady(facts: ActivationFacts): void {
   const { arrival, directory, move } = facts;
   // Canonical identity: exactly the saved move, with the saved public facts.
   if (directory.sourcePlcHead !== move.cid)
@@ -67,17 +83,7 @@ export function assertActivationReady(facts: ActivationFacts): void {
     directory.source.verificationMethods.atproto !== arrival.signingKey
   )
     throw identity("The canonical repository key is not the saved reservation");
-  if (
-    arrival.kemKey !== undefined &&
-    directory.source.verificationMethods.atproto_kem !== arrival.kemKey
-  )
-    throw identity("The canonical KEM key is not the saved destination key");
-  if (
-    facts.expectedKemKey !== undefined &&
-    (directory.source.verificationMethods.atproto_kem ?? null) !==
-      facts.expectedKemKey
-  )
-    throw identity("The canonical KEM key is not the destination key");
+  assertCanonicalKemKey(arrival, directory, facts.expectedKemKey);
   // The approved list, preceded by the optional recovery key from the creation
   // admission: no other foreign key is ever accepted.
   const custody = destinationRotationKeys(arrival);
@@ -88,10 +94,31 @@ export function assertActivationReady(facts: ActivationFacts): void {
     throw identity("The canonical rotation custody is not the approved list");
   if (!directory.source.alsoKnownAs.includes(`at://${arrival.handle}`))
     throw identity("The canonical handle is not the saved handle");
+}
+
+function assertBackendReady(facts: ActivationFacts): void {
+  const { arrival, backend } = facts;
+  // Backend: present, the same identity, and still paused unless this arrival's
+  // own journaled activation may already have taken effect.
+  if (!backend)
+    throw backendUnavailable("The destination account is not observed");
+  if (backend.did !== arrival.did || backend.handle !== arrival.handle)
+    throw backendUnavailable(
+      "The destination account identity differs from the saved arrival",
+    );
+  if (!backend.deactivated && !facts.activationJournaled)
+    throw new DomainError(
+      "OperationRecoveryRequired",
+      409,
+      "The destination is active without a journaled activation; keep the arrival pending for recovery",
+    );
+}
+
+function assertLocalAuthorityAndBackendReady(facts: ActivationFacts): void {
+  const { arrival, account } = facts;
   // Placement and local account authority.
   if (facts.configuredEndpoint !== arrival.endpoint)
     throw placement("The saved arrival placement is not the configured host");
-  const { account } = facts;
   if (
     !account ||
     account.status !== "provisioning" ||
@@ -107,19 +134,12 @@ export function assertActivationReady(facts: ActivationFacts): void {
       403,
       "The saved user binding does not match this arrival",
     );
-  // Backend: present, the same identity, and still paused unless this arrival's
-  // own journaled activation may already have taken effect.
-  const { backend } = facts;
-  if (!backend)
-    throw backendUnavailable("The destination account is not observed");
-  if (backend.did !== arrival.did || backend.handle !== arrival.handle)
-    throw backendUnavailable(
-      "The destination account identity differs from the saved arrival",
-    );
-  if (!backend.deactivated && !facts.activationJournaled)
-    throw new DomainError(
-      "OperationRecoveryRequired",
-      409,
-      "The destination is active without a journaled activation; keep the arrival pending for recovery",
-    );
+  assertBackendReady(facts);
+}
+
+/** Refuses, with a stable code and no remote effect, unless every independent
+ * identity, placement, binding and backend fact agrees. */
+export function assertActivationReady(facts: ActivationFacts): void {
+  assertCanonicalDirectoryReady(facts);
+  assertLocalAuthorityAndBackendReady(facts);
 }

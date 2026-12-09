@@ -27,6 +27,7 @@ import {
 import type {
   ArrivalAccess,
   ArrivalCredentialFamily,
+  ArrivalExternalAttempt,
   ArrivalRecord,
   ArrivalSignedOperationRecord,
 } from "../../features/external-migration/arrival-types.js";
@@ -493,10 +494,17 @@ export function createArrivalStorage(
     return true;
   };
 
+  const externalStepMethods: Record<ArrivalExternalAttempt["step"], string> = {
+    "incoming-creation": "com.atproto.server.createAccount",
+    "incoming-reuse-handle": "com.atproto.admin.updateAccountHandle",
+    "incoming-pause": "com.atproto.admin.updateSubjectStatus",
+    "incoming-activation": "com.atproto.admin.updateSubjectStatus",
+  };
+
   const externalReceipt = async (
     owner: OperationClaim,
     saved: StoredRow<"arrivals">,
-    input: import("../../features/external-migration/arrival-types.js").ArrivalExternalAttempt,
+    input: ArrivalExternalAttempt,
   ) => {
     await assertArrivalOwnership(owner, saved);
     if (saved.did !== input.did || saved.active === 0) throw immutableTuple();
@@ -509,15 +517,7 @@ export function createArrivalStorage(
         limit: 1,
       })
     )[0];
-    const method =
-      input.step === "incoming-creation"
-        ? "com.atproto.server.createAccount"
-        : input.step === "incoming-reuse-handle"
-          ? "com.atproto.admin.updateAccountHandle"
-          : input.step === "incoming-pause" ||
-              input.step === "incoming-activation"
-            ? "com.atproto.admin.updateSubjectStatus"
-            : null;
+    const method = externalStepMethods[input.step] ?? null;
     if (
       !receipt ||
       receipt.operation_id !== owner.operationId ||
@@ -527,6 +527,173 @@ export function createArrivalStorage(
     )
       throw immutableTuple();
     return receipt;
+  };
+
+  const assertReusedDestinationEligible = async (
+    saved: StoredRow<"arrivals">,
+  ) => {
+    const [accounts, bindings, holds] = await Promise.all([
+      db.read("accounts", {
+        where: eq(db.tables.accounts.did, saved.did),
+        limit: 1,
+      }),
+      db.read("account_bindings", {
+        where: eq(db.tables.account_bindings.did, saved.did),
+        limit: 1,
+      }),
+      db.read("account_departure_holds", {
+        where: eq(db.tables.account_departure_holds.did, saved.did),
+        limit: 1,
+      }),
+    ]);
+    const account = accounts[0];
+    if (
+      !account ||
+      account.status !== "departed" ||
+      account.pds_id !== saved.pds_id
+    )
+      throw new DomainError(
+        "IdentityConflict",
+        409,
+        "Retained destination reuse requires a departed account on the same host",
+      );
+    if (bindings.length > 0 || holds.length > 0)
+      throw new DomainError(
+        "IdentityConflict",
+        409,
+        "Retained destination reuse is blocked by an existing binding or departure hold",
+      );
+  };
+
+  const isReservationDivergent = (
+    existing: StoredRow<"arrival_reservations">,
+    custody: ReturnType<typeof readCustody>,
+    input: Parameters<ArrivalTransactor["recordReservationResult"]>[2],
+  ) =>
+    Boolean(
+      existing.signing_key &&
+      (existing.signing_key !== input.signingKey ||
+        existing.kem_key !== (input.kemKey ?? null) ||
+        Boolean(custody.staged?.reusedDestination) !==
+          Boolean(input.reusedDestination)),
+    );
+
+  const recordDivergentReservation = async (
+    owner: OperationClaim,
+    saved: StoredRow<"arrivals">,
+    operationId: string,
+    now: number,
+  ) => {
+    // A divergent key is recorded, never overwritten or ignored, so
+    // every later step refuses with OperationRecoveryRequired.
+    await db.update(
+      "arrival_reservations",
+      {
+        uncertain_reason: "saved-key-differs",
+        uncertain_at: now,
+        recorded_at: now,
+      },
+      eq(reservationTable.operation_id, operationId),
+    );
+    await db.insert(
+      "arrival_attempts",
+      {
+        attempt_binding: `${operationId}:${owner.attemptId}:${owner.fence}`,
+        ownership_operation_id: owner.operationId,
+        attempt_id: owner.attemptId,
+        operation_id: operationId,
+        reason: "saved-key-differs",
+        recorded_at: now,
+        fence: owner.fence,
+      },
+      { ignoreConflict: true },
+    );
+    await advance(saved, {});
+    return {
+      kind: "reconciliation-required" as const,
+      reason: "saved-key-differs" as const,
+    };
+  };
+
+  const applyReservationResult = async (
+    owner: OperationClaim,
+    saved: StoredRow<"arrivals">,
+    input: Parameters<ArrivalTransactor["recordReservationResult"]>[2],
+  ) => {
+    const existing = await reservation(input.operationId);
+    if (!existing || existing.uncertain_reason) throw recoveryRequired();
+    const custody = readCustody(saved.approved_rotation_keys);
+    if (input.reusedDestination) {
+      if (!custody.staged) throw immutableTuple();
+      await assertReusedDestinationEligible(saved);
+    }
+    const now = await db.databaseTime();
+    if (isReservationDivergent(existing, custody, input))
+      return recordDivergentReservation(owner, saved, input.operationId, now);
+    const reuseUpdate =
+      !existing.signing_key && input.reusedDestination && custody.staged
+        ? {
+            approved_rotation_keys: JSON.stringify({
+              version: 1,
+              mode: "staged",
+              ...custody.staged,
+              reusedDestination: true,
+              approvedRotationKeys: custody.approvedRotationKeys,
+            }),
+          }
+        : {};
+    if (!existing.signing_key)
+      await db.update(
+        "arrival_reservations",
+        {
+          signing_key: input.signingKey,
+          kem_key: input.kemKey ?? null,
+          uncertain_reason: null,
+          uncertain_at: null,
+          recorded_at: now,
+        },
+        eq(reservationTable.operation_id, input.operationId),
+      );
+    return {
+      kind: "applied" as const,
+      version: await advance(saved, reuseUpdate),
+    };
+  };
+
+  const placeArrivalAccount = async (
+    returning: boolean,
+    saved: StoredRow<"arrivals">,
+    input: Parameters<ArrivalTransactor["bindProvisionedArrival"]>[0],
+    email: string,
+  ) => {
+    const placement = {
+      did: input.did,
+      email,
+      handle: input.handle,
+      pdsId: input.pdsId,
+      pdsUrl: saved.endpoint,
+      pdsRevision: savedRevision(saved),
+      userId: input.userId,
+    };
+    if (returning) {
+      if (!authority.placeReturningAccount)
+        throw new DomainError(
+          "IdentityConflict",
+          409,
+          "Identity already hosted",
+        );
+      await authority.placeReturningAccount(placement);
+      return;
+    }
+    await authority.insertPlacedAccount(placement);
+    await authority.reserveEmailClaim(
+      email,
+      input.did,
+      "primary",
+      input.userId,
+    );
+    await authority.reserveHandleClaim(input.handle, input.did);
+    await authority.recordSavedUserBinding(input.did, input.userId);
   };
 
   const isDepartedAccount = (value: unknown): boolean =>
@@ -1383,79 +1550,9 @@ export function createArrivalStorage(
         if (uncertain) throw recoveryRequired();
         immutable(saved, input);
         if (saved.active === 0) throw notActionable();
-        return db.withOperationFence(owner, async () => {
-          const existing = await reservation(input.operationId);
-          if (!existing || existing.uncertain_reason) throw recoveryRequired();
-          const custody = readCustody(saved.approved_rotation_keys);
-          if (input.reusedDestination && !custody.staged)
-            throw immutableTuple();
-          const now = await db.databaseTime();
-          if (
-            existing.signing_key &&
-            (existing.signing_key !== input.signingKey ||
-              existing.kem_key !== (input.kemKey ?? null) ||
-              Boolean(custody.staged?.reusedDestination) !==
-                Boolean(input.reusedDestination))
-          ) {
-            // A divergent key is recorded, never overwritten or ignored, so
-            // every later step refuses with OperationRecoveryRequired.
-            await db.update(
-              "arrival_reservations",
-              {
-                uncertain_reason: "saved-key-differs",
-                uncertain_at: now,
-                recorded_at: now,
-              },
-              eq(reservationTable.operation_id, input.operationId),
-            );
-            await db.insert(
-              "arrival_attempts",
-              {
-                attempt_binding: `${input.operationId}:${owner.attemptId}:${owner.fence}`,
-                ownership_operation_id: owner.operationId,
-                attempt_id: owner.attemptId,
-                operation_id: input.operationId,
-                reason: "saved-key-differs",
-                recorded_at: now,
-                fence: owner.fence,
-              },
-              { ignoreConflict: true },
-            );
-            await advance(saved, {});
-            return {
-              kind: "reconciliation-required" as const,
-              reason: "saved-key-differs" as const,
-            };
-          }
-          const reuseUpdate =
-            !existing.signing_key && input.reusedDestination && custody.staged
-              ? {
-                  approved_rotation_keys: JSON.stringify({
-                    version: 1,
-                    mode: "staged",
-                    ...custody.staged,
-                    reusedDestination: true,
-                    approvedRotationKeys: custody.approvedRotationKeys,
-                  }),
-                }
-              : {};
-          if (!existing.signing_key)
-            await db.update(
-              "arrival_reservations",
-              {
-                signing_key: input.signingKey,
-                kem_key: input.kemKey ?? null,
-                uncertain_reason: null,
-                uncertain_at: null,
-                recorded_at: now,
-              },
-              eq(reservationTable.operation_id, input.operationId),
-            );
-          return {
-            kind: "applied" as const,
-            version: await advance(saved, reuseUpdate),
-          };
-        });
+        return db.withOperationFence(owner, () =>
+          applyReservationResult(owner, saved, input),
+        );
       });
     },
 
@@ -2052,41 +2149,7 @@ export function createArrivalStorage(
             { active: 0, did_root: null },
             eq(table.operation_id, input.operationId),
           );
-          if (returning) {
-            if (!authority.placeReturningAccount)
-              throw new DomainError(
-                "IdentityConflict",
-                409,
-                "Identity already hosted",
-              );
-            await authority.placeReturningAccount({
-              did: input.did,
-              email,
-              handle: input.handle,
-              pdsId: input.pdsId,
-              pdsUrl: saved.endpoint,
-              pdsRevision: savedRevision(saved),
-              userId: input.userId,
-            });
-          } else {
-            await authority.insertPlacedAccount({
-              did: input.did,
-              email,
-              handle: input.handle,
-              pdsId: input.pdsId,
-              pdsUrl: saved.endpoint,
-              pdsRevision: savedRevision(saved),
-              userId: input.userId,
-            });
-            await authority.reserveEmailClaim(
-              email,
-              input.did,
-              "primary",
-              input.userId,
-            );
-            await authority.reserveHandleClaim(input.handle, input.did);
-            await authority.recordSavedUserBinding(input.did, input.userId);
-          }
+          await placeArrivalAccount(returning, saved, input, email);
           const now = await db.databaseTime();
           return {
             kind: "applied" as const,

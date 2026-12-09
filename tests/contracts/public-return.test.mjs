@@ -11,6 +11,8 @@ import {
   email,
 } from "../support/helpers/incoming-arrival-fixture.mjs";
 import { createInvites } from "../../dist/src/features/account-registration/invites.mjs";
+import { arrivalClaimInput } from "../../dist/src/features/external-migration/arrival-request.js";
+import { stagedRotationKeys } from "../../dist/src/plc/policy.js";
 import { verifiedUser } from "../support/database-fixture.mjs";
 import { departureHold } from "../support/departure-fixture-rows.mjs";
 
@@ -837,4 +839,249 @@ test("returning departed DID succeeds without an invite code when inviteCodeRequ
     session.accessJwt,
   );
   assert.equal(activated.state, "active");
+});
+
+test("recordReservationResult enforces same-host departed eligibility inside the fenced transaction when reusedDestination is true", async (t) => {
+  const attemptReusedReservation = async (f, { mutateBeforeResult } = {}) => {
+    const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
+      did: f.did,
+      handle,
+      retireRotationKeys: f.predecessor.rotationKeys,
+    });
+    const signingKey = (await Secp256k1Keypair.create()).did();
+    const aggregate = await f.arrivals.readArrivalAggregate(
+      prepared.operationId,
+      f.principal.userId,
+    );
+    await f.ownership.run(
+      `arrival:${f.did}`,
+      arrivalClaimInput({ operationId: prepared.operationId, did: f.did }),
+      async () => {
+        const owner = f.ownership.currentClaim;
+        const claimed = await f.arrivals.claimArrival(
+          owner,
+          aggregate.arrival.version,
+          { operationId: prepared.operationId, did: f.did },
+        );
+        const allocated = await f.arrivals.recordAllocationIntent(
+          owner,
+          claimed.version,
+          {
+            operationId: prepared.operationId,
+            did: f.did,
+            pdsId: aggregate.arrival.pdsId,
+            endpoint: aggregate.arrival.endpoint,
+          },
+        );
+        if (mutateBeforeResult) await mutateBeforeResult(f);
+        await assert.rejects(
+          f.arrivals.recordReservationResult(owner, allocated.version, {
+            operationId: prepared.operationId,
+            did: f.did,
+            pdsId: aggregate.arrival.pdsId,
+            endpoint: aggregate.arrival.endpoint,
+            signingKey,
+            reusedDestination: true,
+          }),
+          { code: "IdentityConflict", status: 409 },
+        );
+      },
+    );
+  };
+
+  await t.test("rejects reusedDestination for a fresh DID", async (st) => {
+    const f = await fixture(st, "modern", "distinct-handle", "", {
+      stagedIncomingMigration: true,
+    });
+    await attemptReusedReservation(f);
+  });
+
+  await t.test(
+    "rejects reusedDestination for a departed DID returning to a different host",
+    async (st) => {
+      const f = await fixture(st, "modern", "distinct-handle", "", {
+        stagedIncomingMigration: true,
+      });
+      await seedDepartedAccount(f, {
+        pdsId: "pds2",
+        pdsUrl: "https://other.example.test/",
+      });
+      await attemptReusedReservation(f);
+    },
+  );
+
+  await t.test(
+    "rejects reusedDestination for a same-host departed DID with an active departure hold",
+    async (st) => {
+      const f = await fixture(st, "modern", "distinct-handle", "", {
+        stagedIncomingMigration: true,
+      });
+      await seedDepartedAccount(f, { pdsId: "pds1" });
+      await attemptReusedReservation(f, {
+        mutateBeforeResult: async (ctx) => {
+          await ctx.db.insert(
+            "account_departure_holds",
+            await departureHold(ctx.db, {
+              did: ctx.did,
+              source: "pds1",
+              now: await ctx.db.databaseTime(),
+            }),
+          );
+        },
+      });
+    },
+  );
+});
+
+test("createArrival rejects staged.reusedDestination and prepareArrival ignores client-supplied reusedDestination", async (t) => {
+  const f = await fixture(t, "modern", "distinct-handle", "", {
+    stagedIncomingMigration: true,
+  });
+  await seedDepartedAccount(f, { pdsId: "pds1" });
+  const normalized = plc.normalizeOp(f.predecessor);
+  const approvedRotationKeys = stagedRotationKeys(
+    normalized.rotationKeys,
+    f.hot.did(),
+    normalized.rotationKeys,
+  );
+
+  await assert.rejects(
+    f.arrivals.createArrival({
+      operationId: "op-reused-staged-rejected",
+      did: f.did,
+      handle,
+      userId: f.principal.userId,
+      email,
+      pdsId: "pds1",
+      pdsRevision: 1,
+      stagedIncomingMigration: true,
+      endpoint: savedEndpoint,
+      plcEndpoint: savedEndpoint,
+      sourcePredecessor: f.predecessor,
+      sourcePlcHead: f.head,
+      source: {
+        services: normalized.services,
+        verificationMethods: normalized.verificationMethods,
+        alsoKnownAs: normalized.alsoKnownAs,
+      },
+      approvedRotationKeys,
+      staged: {
+        entrywayKey: f.hot.did(),
+        retireRotationKeys: normalized.rotationKeys,
+        reusedDestination: true,
+      },
+      codeHash: "a".repeat(64),
+      codeLifetimeMs: 300_000,
+    }),
+    { code: "InvalidAccount", status: 400 },
+  );
+
+  const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
+    did: f.did,
+    handle,
+    retireRotationKeys: f.predecessor.rotationKeys,
+    reusedDestination: true,
+  });
+  const aggregate = await f.arrivals.readArrivalAggregate(
+    prepared.operationId,
+    f.principal.userId,
+  );
+  assert.equal(aggregate.arrival.staged.reusedDestination, undefined);
+});
+
+test("reserveInvite requires matching returningDid and never clears a departed DID invite reservation by email alone", async (t) => {
+  const f = await fixture(t, "modern", "distinct-handle", "", {
+    stagedIncomingMigration: true,
+  });
+  await seedDepartedAccount(f, { pdsId: "pds1" });
+  await f.db.set("entryway:invites", "spike-departed-old", {
+    code: "spike-departed-old",
+    available: 1,
+    remaining: 0,
+    disabled: true,
+    forAccount: "admin",
+    createdBy: "admin",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    uses: [{ usedBy: f.did, usedAt: "2026-01-01T00:00:00.000Z" }],
+  });
+  await f.db.set("entryway:invite-reservations", email, {
+    code: "spike-departed-old",
+    email,
+    at: new Date("2026-01-01T00:00:00.000Z"),
+    did: f.did,
+  });
+
+  // Establish an active claimed arrival so hasPendingExternalMigration(f.did) is true.
+  const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
+    did: f.did,
+    handle,
+    retireRotationKeys: f.predecessor.rotationKeys,
+  });
+  const aggregate = await f.arrivals.readArrivalAggregate(
+    prepared.operationId,
+    f.principal.userId,
+  );
+  await f.ownership.run(
+    `arrival:${f.did}`,
+    arrivalClaimInput({ operationId: prepared.operationId, did: f.did }),
+    async () => {
+      await f.arrivals.claimArrival(
+        f.ownership.currentClaim,
+        aggregate.arrival.version,
+        { operationId: prepared.operationId, did: f.did },
+      );
+    },
+  );
+  assert.equal(await f.storage.hasPendingExternalMigration(f.did), true);
+
+  const invitation = await createInvites({
+    db: f.db,
+    config: f.config,
+    accounts: { get: async () => null, storage: f.storage },
+  });
+  const { code: freshCode } = await invitation.createInviteCode({
+    useCount: 2,
+  });
+
+  // Ordinary signup (no returningDid) cannot clear or replace the departed reservation.
+  await assert.rejects(
+    invitation.reserveInvite(freshCode, email),
+    /Signup already reserved another invite/,
+  );
+  // A different returningDid cannot clear or replace the departed reservation either.
+  await assert.rejects(
+    invitation.reserveInvite(freshCode, email, {
+      returningDid: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+    }),
+    /Signup already reserved another invite/,
+  );
+  // Ordinary signup without code when inviteCodeRequired is false still fails on the disabled prior reservation.
+  f.config.inviteCodeRequired = false;
+  await assert.rejects(
+    invitation.reserveInvite(undefined, email),
+    /Invite code is invalid/,
+  );
+  f.config.inviteCodeRequired = true;
+
+  // Missing code for the actual returning DID rolls back the delete and preserves the reservation.
+  await assert.rejects(
+    invitation.reserveInvite(undefined, email, { returningDid: f.did }),
+    /An invite code is required/,
+  );
+  assert.deepEqual(
+    {
+      code: (await f.db.get("entryway:invite-reservations", email)).code,
+      did: (await f.db.get("entryway:invite-reservations", email)).did,
+      remaining: (await f.db.get("entryway:invites", freshCode)).remaining,
+    },
+    { code: "spike-departed-old", did: f.did, remaining: 2 },
+  );
+
+  // Matching returningDid with a valid invite code clears the stale reservation and reserves the fresh invite.
+  await invitation.reserveInvite(freshCode, email, { returningDid: f.did });
+  assert.equal(
+    (await f.db.get("entryway:invite-reservations", email)).code,
+    freshCode,
+  );
+  assert.equal((await f.db.get("entryway:invites", freshCode)).remaining, 1);
 });

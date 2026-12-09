@@ -122,6 +122,7 @@ const RULES = [
       /^src\/database\/drizzle\/active-did-transfer\.ts$/,
       /^tests\/browser\/incoming-/,
       /^tests\/browser\/external-migration/,
+      /^tests\/browser\/public-return-roundtrip\.spec\.mjs$/,
       /^tests\/contracts\/(?:incoming-|migration|external-|staged-|repository-verification|active-did-transfer|kem-signed)/,
     ],
     enable: {

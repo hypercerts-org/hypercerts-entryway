@@ -31,6 +31,7 @@ import {
 } from "../support/helpers/incoming-failures.mjs";
 import { expectSourceCutover } from "../support/helpers/incoming-post-move.mjs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
+import { openRegistryCli } from "../support/registry-cli.mjs";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 
 const databasePath =
@@ -256,6 +257,88 @@ async function createExternalSession({
   };
 }
 
+async function createAndDepartAccount(
+  page,
+  { access, config, initialPdsId, initialEndpoint, label },
+) {
+  const unique = randomUUID().replaceAll("-", "").slice(0, 12);
+  const initialEmail = `${label}-${unique}@example.com`;
+  const initialHandle = `${label}${unique}${config.handleDomains[0]}`;
+  const externalEmail = `ext-${label}-${unique}@example.com`;
+  const externalServer = json(
+    await xrpc(access.sourceUrl, "server.describeServer"),
+  );
+  const externalDomain =
+    externalServer.availableUserDomains?.[0] ?? ".pds3.test";
+  const externalHandle = `ext${unique}${externalDomain}`;
+  const externalPassword = `External-${randomUUID()}`;
+  const initialPassword = `Initial-${randomUUID()}`;
+  const returnPassword = `Return-${randomUUID()}`;
+
+  const initial = await signUpOrdinary(page, {
+    access,
+    config,
+    email: initialEmail,
+    handle: initialHandle,
+    pdsId: initialPdsId,
+  });
+  const { did } = initial;
+  const initialPlc = await plcData(access, did);
+  expect(initialPlc.services.atproto_pds.endpoint).toBe(initialEndpoint);
+  const initialAtprotoKey = initialPlc.verificationMethods.atproto;
+  expect(initialAtprotoKey).toMatch(/^did:key:/);
+
+  await setInitialAccountPassword(page, config.issuer, initialPassword);
+  const sourceSession = json(
+    await xrpc(config.issuer, "server.createSession", {
+      body: { identifier: initialHandle, password: initialPassword },
+    }),
+  );
+  await writePostWithBlob(initialEndpoint, {
+    token: sourceSession.accessJwt,
+    did,
+    bytes: pixel,
+    text: `Initial Entryway record on ${initialPdsId}`,
+  });
+
+  const external = await createExternalSession({
+    access,
+    config,
+    sourceOrigin: initialEndpoint,
+    sourceToken: sourceSession.accessJwt,
+    did,
+    email: initialEmail,
+    externalEmail,
+    externalHandle,
+    externalPassword,
+  });
+  const departedRow = await waitForDepartedStatus(did);
+  expect(departedRow.status).toBe("departed");
+  expect(departedRow.pds_id).toBe(initialPdsId);
+  expect(departedRow.hosting_generation).toBe(1);
+
+  await writePostWithBlob(access.sourceUrl, {
+    token: external.accessJwt,
+    did,
+    bytes: externalPixel,
+    text: `External record written independently for ${label}`,
+  });
+  const externalInventory = await snapshotPublicRepo(access.sourceUrl, did);
+  expect(externalInventory.records.length).toBeGreaterThanOrEqual(2);
+  expect(externalInventory.blobs.length).toBeGreaterThanOrEqual(2);
+
+  return {
+    did,
+    initialEmail,
+    initialHandle,
+    initialAtprotoKey,
+    external,
+    externalEmail,
+    externalInventory,
+    returnPassword,
+  };
+}
+
 async function prepareAndStageReturn(
   page,
   { access, config, source, returnEmail, returnHandle, returnPassword },
@@ -305,115 +388,24 @@ async function prepareAndStageReturn(
   };
 }
 
-test("public round trip leaves Entryway for an independent PDS, writes external records and blobs, and returns via staged #5831 reuse", async ({
-  page,
-}) => {
-  const { access, config } = await sandbox();
-  const unique = randomUUID().replaceAll("-", "").slice(0, 14);
-  const initialEmail = `roundtrip-${unique}@example.com`;
-  const initialHandle = `rt${unique}${config.handleDomains[0]}`;
-  const externalEmail = `ext-${unique}@example.com`;
-  const externalServer = json(
-    await xrpc(access.sourceUrl, "server.describeServer"),
-  );
-  const externalDomain =
-    externalServer.availableUserDomains?.[0] ?? ".pds3.test";
-  const externalHandle = `ext${unique}${externalDomain}`;
-  const externalPassword = `External-${randomUUID()}`;
-  const initialPassword = `Initial-${randomUUID()}`;
-  const returnPassword = `Return-${randomUUID()}`;
+async function assertPreCutoverActivationRefused({ endpoint, token, did }) {
+  const premature = await call(endpoint, "com.atproto.server.activateAccount", {
+    token,
+    body: {},
+  });
+  expect(premature.status).toBeGreaterThanOrEqual(400);
+  expect(readAccountAuthorityState(did)?.status).toBe("provisioning");
+}
 
-  // 1. Create an Entryway-managed account on the staged host (pds1).
-  const initial = await signUpOrdinary(page, {
-    access,
-    config,
-    email: initialEmail,
-    handle: initialHandle,
-    pdsId: "pds1",
-  });
-  const { did } = initial;
-  const originalEndpoint = access.destinationUrls[0];
-  expect((await plcData(access, did)).services.atproto_pds.endpoint).toBe(
-    originalEndpoint,
-  );
-  await setInitialAccountPassword(page, config.issuer, initialPassword);
-  const sourceSession = json(
-    await xrpc(config.issuer, "server.createSession", {
-      body: { identifier: initialHandle, password: initialPassword },
-    }),
-  );
-  await writePostWithBlob(originalEndpoint, {
-    token: sourceSession.accessJwt,
-    did,
-    bytes: pixel,
-    text: "Initial Entryway record before departure",
-  });
-
-  // 2. Migrate outward to independent pds3 and await settled departure.
-  const external = await createExternalSession({
-    access,
-    config,
-    sourceOrigin: originalEndpoint,
-    sourceToken: sourceSession.accessJwt,
-    did,
-    email: initialEmail,
-    externalEmail,
-    externalHandle,
-    externalPassword,
-  });
-  const departedRow = await waitForDepartedStatus(did);
-  expect(departedRow.status).toBe("departed");
-  expect(departedRow.hosting_generation).toBe(1);
-
-  // 3. Write new records and upload a new blob externally on pds3.
-  await writePostWithBlob(access.sourceUrl, {
-    token: external.accessJwt,
-    did,
-    bytes: externalPixel,
-    text: "External record written while hosted independently",
-  });
-  const externalInventory = await snapshotPublicRepo(access.sourceUrl, did);
-  expect(externalInventory.records.length).toBeGreaterThanOrEqual(2);
-  expect(externalInventory.blobs.length).toBeGreaterThanOrEqual(2);
-
-  // 4. Return to Entryway via the staged #5831 path (same-host reuse on pds1).
-  const staged = await prepareAndStageReturn(page, {
-    access,
-    config,
-    source: external,
-    returnEmail: initialEmail,
-    returnHandle: initialHandle,
-    returnPassword,
-  });
-  const provisioningRow = readAccountAuthorityState(did);
-  expect(provisioningRow.status).toBe("provisioning");
-  expect(provisioningRow.hosting_generation).toBe(2);
-
-  // 5. Transfer updated repository and external blobs to the retained destination.
-  const importedRoot = await transferRepoAndBlobs({
-    sourceOrigin: access.sourceUrl,
-    targetOrigin: staged.endpoint,
-    targetToken: staged.token,
-    did,
-  });
-  const statusBeforeCutover = json(
-    await xrpc(staged.endpoint, "server.checkAccountStatus", {
-      token: staged.token,
-    }),
-  );
-  expect(statusBeforeCutover).toMatchObject({
-    activated: false,
-    repoCommit: importedRoot,
-  });
-
-  // 6. Sign PLC cutover naming destination endpoint, #atproto, and #atproto_kem.
-  const recommended = json(
-    await xrpc(staged.endpoint, "identity.getRecommendedDidCredentials", {
-      token: staged.token,
-    }),
-  );
-  expect(recommended.services.atproto_pds.endpoint).toBe(staged.endpoint);
-  const destinationKemKey = recommended.verificationMethods.atproto_kem;
+async function submitStagedCutover({
+  access,
+  staged,
+  external,
+  externalEmail,
+  returnHandle,
+  recommended,
+  destinationKemKey,
+}) {
   const sourceIdentity = staged.historyBeforeReturn.at(-1).operation;
   const { atproto_kem: _oldKem, ...retainedMethods } =
     sourceIdentity.verificationMethods;
@@ -431,7 +423,7 @@ test("public round trip leaves Entryway for an independent PDS, writes external 
       ...recommended,
       rotationKeys,
       alsoKnownAs: [
-        `at://${initialHandle}`,
+        `at://${returnHandle}`,
         ...sourceIdentity.alsoKnownAs.filter(
           (_, index) => index !== primaryHandle,
         ),
@@ -439,7 +431,7 @@ test("public round trip leaves Entryway for an independent PDS, writes external 
       verificationMethods: {
         ...retainedMethods,
         atproto: recommended.verificationMethods.atproto,
-        ...(destinationKemKey ? { atproto_kem: destinationKemKey } : {}),
+        atproto_kem: destinationKemKey,
       },
       services: { ...sourceIdentity.services, ...recommended.services },
     },
@@ -447,15 +439,80 @@ test("public round trip leaves Entryway for an independent PDS, writes external 
   const signedCid = String(await cidForCbor(operation));
   const submitted = await staged.admitted(handoffMethod, { operation });
   expect(submitted.status, submitted.error ?? "submitPlcOperation").toBe(200);
+  return { signedCid, rotationKeys };
+}
 
-  // 7. Verify canonical DID document matches destination keys & endpoint, then activate.
+async function completeStagedReturnAndVerify({
+  access,
+  config,
+  did,
+  staged,
+  external,
+  externalEmail,
+  returnHandle,
+  returnPassword,
+  externalInventory,
+  expectedAtprotoKey,
+  unexpectedAtprotoKey,
+}) {
+  const importedRoot = await transferRepoAndBlobs({
+    sourceOrigin: access.sourceUrl,
+    targetOrigin: staged.endpoint,
+    targetToken: staged.token,
+    did,
+  });
+  const statusBeforeCutover = json(
+    await xrpc(staged.endpoint, "server.checkAccountStatus", {
+      token: staged.token,
+    }),
+  );
+  expect(statusBeforeCutover).toMatchObject({
+    activated: false,
+    repoCommit: importedRoot,
+  });
+
+  // Pre-cutover activation must fail closed while authority stays provisioning.
+  await assertPreCutoverActivationRefused({
+    endpoint: staged.endpoint,
+    token: staged.token,
+    did,
+  });
+
+  const recommended = json(
+    await xrpc(staged.endpoint, "identity.getRecommendedDidCredentials", {
+      token: staged.token,
+    }),
+  );
+  expect(recommended.services.atproto_pds.endpoint).toBe(staged.endpoint);
+  if (expectedAtprotoKey)
+    expect(recommended.verificationMethods.atproto).toBe(expectedAtprotoKey);
+  if (unexpectedAtprotoKey)
+    expect(recommended.verificationMethods.atproto).not.toBe(
+      unexpectedAtprotoKey,
+    );
+
+  const sourceKemKey =
+    staged.historyBeforeReturn.at(-1).operation.verificationMethods.atproto_kem;
+  const destinationKemKey = recommended.verificationMethods.atproto_kem;
+  expect(destinationKemKey).toMatch(/^did:key:/);
+  expect(destinationKemKey).not.toBe(sourceKemKey);
+
+  const { signedCid, rotationKeys } = await submitStagedCutover({
+    access,
+    staged,
+    external,
+    externalEmail,
+    returnHandle,
+    recommended,
+    destinationKemKey,
+  });
+
   const moved = await plcData(access, did);
   expect(moved.services.atproto_pds.endpoint).toBe(staged.endpoint);
   expect(moved.verificationMethods.atproto).toBe(
     recommended.verificationMethods.atproto,
   );
-  if (destinationKemKey)
-    expect(moved.verificationMethods.atproto_kem).toBe(destinationKemKey);
+  expect(moved.verificationMethods.atproto_kem).toBe(destinationKemKey);
   expect(moved.rotationKeys).toEqual(rotationKeys);
   const audit = await plcAudit(access, did);
   expect(audit.at(-1).cid).toBe(signedCid);
@@ -465,20 +522,20 @@ test("public round trip leaves Entryway for an independent PDS, writes external 
   });
   const activeRow = readAccountAuthorityState(did);
   expect(activeRow.status).toBe("active");
+  expect(activeRow.pds_id).toBe("pds1");
   expect(activeRow.hosting_generation).toBe(2);
 
-  // 8. Verify every original + external record and blob survived on Entryway.
   await expectDestinationServes(access, {
     did,
     endpoint: staged.endpoint,
-    handle: initialHandle,
+    handle: returnHandle,
     inventory: externalInventory,
   });
-  expect(await wellKnownDid(initialHandle)).toEqual({ status: 200, did });
+  expect(await wellKnownDid(returnHandle)).toEqual({ status: 200, did });
 
   const returnedSession = json(
     await xrpc(config.issuer, "server.createSession", {
-      body: { identifier: initialHandle, password: returnPassword },
+      body: { identifier: returnHandle, password: returnPassword },
     }),
   );
   expect(returnedSession.did).toBe(did);
@@ -489,4 +546,105 @@ test("public round trip leaves Entryway for an independent PDS, writes external 
     body: {},
   });
   await expectSourceCutover(access.sourceUrl, external);
+}
+
+test("same-host public round trip leaves pds1 for pds3, writes external records and blobs, and returns via staged #5831 reuse", async ({
+  page,
+}) => {
+  const { access, config } = await sandbox();
+  const originalEndpoint = access.destinationUrls[0];
+  const journey = await createAndDepartAccount(page, {
+    access,
+    config,
+    initialPdsId: "pds1",
+    initialEndpoint: originalEndpoint,
+    label: "same",
+  });
+
+  const staged = await prepareAndStageReturn(page, {
+    access,
+    config,
+    source: journey.external,
+    returnEmail: journey.initialEmail,
+    returnHandle: journey.initialHandle,
+    returnPassword: journey.returnPassword,
+  });
+  expect(staged.endpoint).toBe(originalEndpoint);
+  const provisioningRow = readAccountAuthorityState(journey.did);
+  expect(provisioningRow.status).toBe("provisioning");
+  expect(provisioningRow.pds_id).toBe("pds1");
+  expect(provisioningRow.hosting_generation).toBe(2);
+
+  await completeStagedReturnAndVerify({
+    access,
+    config,
+    did: journey.did,
+    staged,
+    external: journey.external,
+    externalEmail: journey.externalEmail,
+    returnHandle: journey.initialHandle,
+    returnPassword: journey.returnPassword,
+    externalInventory: journey.externalInventory,
+    expectedAtprotoKey: journey.initialAtprotoKey,
+  });
+});
+
+test("different-host public round trip leaves pds2 for pds3, returns staged to pds1, and preserves pds2 retainedSources obligation", async ({
+  page,
+}) => {
+  const { access, config } = await sandbox();
+  const pds1Endpoint = access.destinationUrls[0];
+  const pds2Endpoint = access.destinationUrls[1];
+  const journey = await createAndDepartAccount(page, {
+    access,
+    config,
+    initialPdsId: "pds2",
+    initialEndpoint: pds2Endpoint,
+    label: "diff",
+  });
+
+  const staged = await prepareAndStageReturn(page, {
+    access,
+    config,
+    source: journey.external,
+    returnEmail: journey.initialEmail,
+    returnHandle: journey.initialHandle,
+    returnPassword: journey.returnPassword,
+  });
+  expect(staged.endpoint).toBe(pds1Endpoint);
+  const provisioningRow = readAccountAuthorityState(journey.did);
+  expect(provisioningRow.status).toBe("provisioning");
+  expect(provisioningRow.pds_id).toBe("pds1");
+  expect(provisioningRow.hosting_generation).toBe(2);
+
+  await completeStagedReturnAndVerify({
+    access,
+    config,
+    did: journey.did,
+    staged,
+    external: journey.external,
+    externalEmail: journey.externalEmail,
+    returnHandle: journey.initialHandle,
+    returnPassword: journey.returnPassword,
+    externalInventory: journey.externalInventory,
+    unexpectedAtprotoKey: journey.initialAtprotoKey,
+  });
+
+  const cli = await openRegistryCli({
+    issuer: config.issuer,
+    adminPassword: config.adminPassword,
+  });
+  try {
+    const pds2Show = await cli.run("show", { host: "pds2" });
+    expect(
+      pds2Show.retirement.retention.retainedSources,
+    ).toBeGreaterThanOrEqual(1);
+    expect(pds2Show.retirement.samples.retainedSources).toContain(journey.did);
+    const pds2Retirement = await cli.run("retirement-status", { host: "pds2" });
+    expect(pds2Retirement.obligations.retainedSources).toBeGreaterThanOrEqual(
+      1,
+    );
+  } finally {
+    await cli.close();
+  }
 });

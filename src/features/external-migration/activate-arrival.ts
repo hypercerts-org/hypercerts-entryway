@@ -249,263 +249,180 @@ export function createArrivalActivation({
     ).signedOperations.find((item) => item.kind === "destination-move");
   };
 
-  const run = async (
+  const unobserved = () =>
+    new DomainError(
+      "AccountUnavailable",
+      502,
+      "The destination account cannot be observed",
+    );
+
+  const assertCutoverAcknowledged = async (
     claim: OperationClaim,
     initial: ArrivalAggregate,
-    intent: Intent,
-  ): Promise<ActivatedArrival> => {
-    const saved = initial.arrival;
-    const read = async () => owner.read(saved.operationId, saved.userId);
-    if (initial.progress.completedAt !== null) {
-      // A lost response retries into the committed result; nothing is dispatched.
-      await assertCompletionIntent(initial, intent);
-      await ownership.checkpoint("complete", null);
-      return finished(initial);
-    }
-    assertBoundPending(initial);
+    saved: ArrivalAggregate["arrival"],
+    moveCid: string,
+  ) => {
     if (
-      intent.expectedVersion !== undefined &&
-      saved.version !== intent.expectedVersion
-    )
-      throw versionConflict();
-    await assertFencedCredential(intent, saved.operationId);
-    if (hasUnresolvedForeignAttempt(initial))
-      throw recoveryRequired(
-        "An unresolved external attempt must be recovered before activation",
-      );
-    const readDirectory = () => readCanonicalIdentity(saved.did);
-    let move = initial.signedOperations.find(
-      (item) => item.kind === "destination-move",
-    );
-    // A host removed or moved since placement is the documented conflict, and
-    // is decided before any backend client is built for it.
-    if (
-      (await placement(saved.pdsId, saved.pdsRevision))?.url !== saved.endpoint
-    )
-      throw new DomainError(
-        "OperationConflict",
-        409,
-        "Arrival placement changed",
-      );
-    const target = backend(saved);
-    if (saved.staged && !move && saved.signingKey)
-      move = await recordPublishedMove(
-        claim,
-        saved,
-        saved.signingKey,
-        await target.installedKemKey(),
-      );
-    if (!move)
-      throw recoveryRequired("The saved destination move is not durable");
-    if (
-      saved.staged &&
-      initial.admissions.some(
+      !saved.staged ||
+      !initial.admissions.some(
         (item) => item.method === "com.atproto.identity.submitPlcOperation",
       )
-    ) {
-      const receipt = await receipts.readExternal(claim, {
-        step: "incoming-cutover",
-        target: plcClient.url,
-        method: "com.atproto.identity.submitPlcOperation",
-        intentDigest: requestDigest({ did: saved.did, cid: move.cid }),
-      });
-      if (receipt?.state !== "acknowledged")
-        throw recoveryRequired(
-          "Resume the saved presentation before activation",
-        );
-    }
-    const intentFacts = { cid: move.cid, did: saved.did, step: activationStep };
-    const descriptor = {
-      step: activationStep,
-      target: saved.endpoint,
-      method: activationMethod,
-      intentDigest: requestDigest(intentFacts),
-    };
-    const unobserved = () =>
-      new DomainError(
-        "AccountUnavailable",
-        502,
-        "The destination account cannot be observed",
+    )
+      return;
+    const receipt = await receipts.readExternal(claim, {
+      step: "incoming-cutover",
+      target: plcClient.url,
+      method: "com.atproto.identity.submitPlcOperation",
+      intentDigest: requestDigest({ did: saved.did, cid: moveCid }),
+    });
+    if (receipt?.state !== "acknowledged")
+      throw recoveryRequired("Resume the saved presentation before activation");
+  };
+
+  const checkActivationPreconditions = async (
+    claim: OperationClaim,
+    saved: ArrivalAggregate["arrival"],
+    move: { readonly cid: string },
+    target: ReturnType<typeof backend>,
+    descriptor: {
+      readonly step: string;
+      readonly target: string;
+      readonly method: string;
+      readonly intentDigest: string;
+    },
+  ) => {
+    const [
+      directory,
+      account,
+      binding,
+      observed,
+      journaled,
+      destinationKemKey,
+    ] = await Promise.all([
+      readCanonicalIdentity(saved.did),
+      accounts.getByDid(saved.did),
+      accounts.getVerifiedBinding(saved.did),
+      observeBackend(() => target.inspect(), unobserved),
+      receipts.readExternal(claim, descriptor),
+      saved.staged
+        ? observeBackend(() => target.installedKemKey(), unobserved)
+        : Promise.resolve(saved.kemKey),
+    ]);
+    if (
+      saved.staged?.reusedDestination &&
+      (destinationKemKey ?? null) !== (saved.kemKey ?? null)
+    )
+      throw new DomainError(
+        "IdentityConflict",
+        409,
+        "The destination KEM key differs from the adopted key",
       );
-    const inspect = () => observeBackend(() => target.inspect(), unobserved);
-    const check = async () => {
-      const [
-        directory,
-        account,
-        binding,
-        observed,
-        journaled,
-        destinationKemKey,
-      ] = await Promise.all([
-        readDirectory(),
-        accounts.getByDid(saved.did),
-        accounts.getVerifiedBinding(saved.did),
-        inspect(),
-        receipts.readExternal(claim, descriptor),
-        saved.staged
-          ? observeBackend(() => target.installedKemKey(), unobserved)
-          : Promise.resolve(saved.kemKey),
-      ]);
+    assertActivationReady({
+      arrival: saved,
+      move,
+      directory,
+      account,
+      binding,
+      configuredEndpoint: (await placement(saved.pdsId, saved.pdsRevision))
+        ?.url,
+      backend: observed,
+      activationJournaled: journaled !== null,
+      expectedKemKey: destinationKemKey ?? null,
+    });
+    if (saved.staged)
+      await observeBackend(() => target.checkStagedReadiness(true), unobserved);
+    return observed;
+  };
+
+  const settleEarlierActivationAttempts = async (
+    claim: OperationClaim,
+    saved: ArrivalAggregate["arrival"],
+    receiptId: string,
+    version: number,
+  ) => {
+    // An approved safe retry replaced earlier receipts; each was observed
+    // unapplied or replay-safe, so its association retires with the new one.
+    let settledVersion = version;
+    const attempts = (await owner.read(saved.operationId, saved.userId))
+      .attempts;
+    for (const earlier of attempts) {
       if (
-        saved.staged &&
-        saved.staged.reusedDestination &&
-        (destinationKemKey ?? null) !== (saved.kemKey ?? null)
+        earlier.reason !== `external:${activationStep}` ||
+        earlier.attemptId === receiptId
       )
-        throw new DomainError(
-          "IdentityConflict",
-          409,
-          "The destination KEM key differs from the adopted key",
-        );
-      assertActivationReady({
-        arrival: saved,
-        move,
-        directory,
-        account,
-        binding,
-        configuredEndpoint: (await placement(saved.pdsId, saved.pdsRevision))
-          ?.url,
-        backend: observed,
-        activationJournaled: journaled !== null,
-        expectedKemKey: destinationKemKey ?? null,
-      });
-      if (saved.staged)
-        await observeBackend(
-          () => target.checkStagedReadiness(true),
-          unobserved,
-        );
-      return observed;
-    };
-    // Every precondition is checked before the activation attempt is journaled,
-    // so a refusal leaves no marker and sends nothing to the backend.
-    await check();
-    const associate = async () => {
-      const receipt = await receipts.readExternal(claim, descriptor);
-      if (!receipt)
-        throw recoveryRequired("The generic external receipt is unavailable");
-      await arrivals.associateArrivalAttempt(
+        continue;
+      const outcome = await arrivals.settleArrivalAttempt(
         claim,
-        (await read()).arrival.version,
+        settledVersion,
         {
           operationId: saved.operationId,
           did: saved.did,
-          externalAttemptId: receipt.id,
+          externalAttemptId: earlier.attemptId,
           step: activationStep,
         },
       );
-      return receipt;
-    };
-    const observedActive = async () => {
-      const observed = await inspect();
-      return (
-        observed !== null &&
-        observed.did === saved.did &&
-        observed.handle === saved.handle &&
-        !observed.deactivated
-      );
-    };
-    await ownership.dispatch(
-      {
-        step: activationStep,
-        target: saved.endpoint,
-        method: activationMethod,
-        intent: intentFacts,
-        ...(target.authorizeAttempt
-          ? { authorizeAttempt: target.authorizeAttempt }
-          : {}),
-      },
-      {
-        send: async () => {
-          await associate();
-          // A fresh attempt starts from a paused backend. One that became active
-          // through another actor is not completed by status match: the receipt
-          // stays unresolved for operator recovery.
-          if (!(await inspect())?.deactivated)
-            throw recoveryRequired(
-              "The destination changed state before activation was sent",
-            );
-          await observeBackend(() => target.activate(), unobserved);
-          if (!(await observedActive()))
-            throw recoveryRequired(
-              "The destination activation is not observed",
-            );
-          return null;
-        },
-        project: () => null,
-        resume: (value) => {
-          if (value !== null)
-            throw new DomainError(
-              "OperationConflict",
-              409,
-              "Invalid saved activation receipt",
-            );
-          return null;
-        },
-        observe: async () =>
-          (await observedActive())
-            ? { state: "applied" as const, result: null }
-            : { state: "unapplied" as const },
-      },
+      if (outcome.kind === "reconciliation-required")
+        throw recoveryRequired("Activation settlement requires recovery");
+      settledVersion = outcome.version;
+    }
+    return settledVersion;
+  };
+
+  const revokeStagedFamilies = async (
+    claim: OperationClaim,
+    saved: ArrivalAggregate["arrival"],
+    version: number,
+  ) => {
+    if (!saved.staged) return version;
+    const families = await arrivals.readArrivalFamilies(saved.operationId);
+    await revokeFamilies(
+      families
+        .filter((family) => family.revokedAt === null)
+        .map((family) => family.familyId),
     );
-    // Status match alone never completes: the journaled attempt, canonical
-    // identity and active backend must all hold when authority is completed.
-    await check();
-    if (!(await observedActive()))
-      throw recoveryRequired("The destination activation is not observed");
-    const receipt = await associate();
+    const revoked = await arrivals.revokeArrivalCredentialFamilies({
+      owner: claim,
+      operationId: saved.operationId,
+      expectedVersion: version,
+    });
+    if (revoked.kind === "reconciliation-required")
+      throw recoveryRequired(
+        "Migration credential revocation requires recovery",
+      );
+    return revoked.version;
+  };
+
+  const settleAndCompleteActivation = async (
+    claim: OperationClaim,
+    saved: ArrivalAggregate["arrival"],
+    intent: Intent,
+    receiptId: string,
+  ) => {
     await transact(async () => {
+      const current = await owner.read(saved.operationId, saved.userId);
       const settled = await arrivals.settleArrivalAttempt(
         claim,
-        (await read()).arrival.version,
+        current.arrival.version,
         {
           operationId: saved.operationId,
           did: saved.did,
-          externalAttemptId: receipt.id,
+          externalAttemptId: receiptId,
           step: activationStep,
         },
       );
       if (settled.kind === "reconciliation-required")
         throw recoveryRequired("Activation settlement requires recovery");
-      // An approved safe retry replaced earlier receipts; each was observed
-      // unapplied or replay-safe, so its association retires with the new one.
-      let settledVersion = settled.version;
-      for (const earlier of (await read()).attempts) {
-        if (
-          earlier.reason !== `external:${activationStep}` ||
-          earlier.attemptId === receipt.id
-        )
-          continue;
-        const outcome = await arrivals.settleArrivalAttempt(
-          claim,
-          settledVersion,
-          {
-            operationId: saved.operationId,
-            did: saved.did,
-            externalAttemptId: earlier.attemptId,
-            step: activationStep,
-          },
-        );
-        if (outcome.kind === "reconciliation-required")
-          throw recoveryRequired("Activation settlement requires recovery");
-        settledVersion = outcome.version;
-      }
-      if (saved.staged) {
-        const families = await arrivals.readArrivalFamilies(saved.operationId);
-        await revokeFamilies(
-          families
-            .filter((family) => family.revokedAt === null)
-            .map((family) => family.familyId),
-        );
-        const revoked = await arrivals.revokeArrivalCredentialFamilies({
-          owner: claim,
-          operationId: saved.operationId,
-          expectedVersion: settledVersion,
-        });
-        if (revoked.kind === "reconciliation-required")
-          throw recoveryRequired(
-            "Migration credential revocation requires recovery",
-          );
-        settledVersion = revoked.version;
-      }
+      const afterEarlier = await settleEarlierActivationAttempts(
+        claim,
+        saved,
+        receiptId,
+        settled.version,
+      );
+      const settledVersion = await revokeStagedFamilies(
+        claim,
+        saved,
+        afterEarlier,
+      );
       const completed = await arrivals.completeArrivalActivation({
         owner: claim,
         operationId: saved.operationId,
@@ -525,7 +442,176 @@ export function createArrivalActivation({
         throw recoveryRequired("Activation completion requires recovery");
       await ownership.checkpoint("complete", null);
     });
-    return finished(await read());
+  };
+
+  const associateActivationAttempt = async (
+    claim: OperationClaim,
+    saved: ArrivalAggregate["arrival"],
+    descriptor: {
+      readonly step: string;
+      readonly target: string;
+      readonly method: string;
+      readonly intentDigest: string;
+    },
+  ) => {
+    const receipt = await receipts.readExternal(claim, descriptor);
+    if (!receipt)
+      throw recoveryRequired("The generic external receipt is unavailable");
+    const current = await owner.read(saved.operationId, saved.userId);
+    await arrivals.associateArrivalAttempt(claim, current.arrival.version, {
+      operationId: saved.operationId,
+      did: saved.did,
+      externalAttemptId: receipt.id,
+      step: activationStep,
+    });
+    return receipt;
+  };
+
+  const isDestinationActive = async (
+    target: ReturnType<typeof backend>,
+    saved: ArrivalAggregate["arrival"],
+  ) => {
+    const observed = await observeBackend(() => target.inspect(), unobserved);
+    return (
+      observed !== null &&
+      observed.did === saved.did &&
+      observed.handle === saved.handle &&
+      !observed.deactivated
+    );
+  };
+
+  const dispatchDestinationActivation = async (
+    claim: OperationClaim,
+    saved: ArrivalAggregate["arrival"],
+    target: ReturnType<typeof backend>,
+    intentFacts: { cid: string; did: string; step: string },
+    descriptor: {
+      readonly step: string;
+      readonly target: string;
+      readonly method: string;
+      readonly intentDigest: string;
+    },
+  ) => {
+    await ownership.dispatch(
+      {
+        step: activationStep,
+        target: saved.endpoint,
+        method: activationMethod,
+        intent: intentFacts,
+        ...(target.authorizeAttempt
+          ? { authorizeAttempt: target.authorizeAttempt }
+          : {}),
+      },
+      {
+        send: async () => {
+          await associateActivationAttempt(claim, saved, descriptor);
+          // A fresh attempt starts from a paused backend. One that became active
+          // through another actor is not completed by status match: the receipt
+          // stays unresolved for operator recovery.
+          if (
+            !(await observeBackend(() => target.inspect(), unobserved))
+              ?.deactivated
+          )
+            throw recoveryRequired(
+              "The destination changed state before activation was sent",
+            );
+          await observeBackend(() => target.activate(), unobserved);
+          if (!(await isDestinationActive(target, saved)))
+            throw recoveryRequired(
+              "The destination activation is not observed",
+            );
+          return null;
+        },
+        project: () => null,
+        resume: (value) => {
+          if (value !== null)
+            throw new DomainError(
+              "OperationConflict",
+              409,
+              "Invalid saved activation receipt",
+            );
+          return null;
+        },
+        observe: async () =>
+          (await isDestinationActive(target, saved))
+            ? { state: "applied" as const, result: null }
+            : { state: "unapplied" as const },
+      },
+    );
+  };
+
+  const run = async (
+    claim: OperationClaim,
+    initial: ArrivalAggregate,
+    intent: Intent,
+  ): Promise<ActivatedArrival> => {
+    const saved = initial.arrival;
+    if (initial.progress.completedAt !== null) {
+      // A lost response retries into the committed result; nothing is dispatched.
+      await assertCompletionIntent(initial, intent);
+      await ownership.checkpoint("complete", null);
+      return finished(initial);
+    }
+    assertBoundPending(initial);
+    if (
+      intent.expectedVersion !== undefined &&
+      saved.version !== intent.expectedVersion
+    )
+      throw versionConflict();
+    await assertFencedCredential(intent, saved.operationId);
+    if (hasUnresolvedForeignAttempt(initial))
+      throw recoveryRequired(
+        "An unresolved external attempt must be recovered before activation",
+      );
+    // A host removed or moved since placement is the documented conflict, and
+    // is decided before any backend client is built for it.
+    if (
+      (await placement(saved.pdsId, saved.pdsRevision))?.url !== saved.endpoint
+    )
+      throw new DomainError(
+        "OperationConflict",
+        409,
+        "Arrival placement changed",
+      );
+    const target = backend(saved);
+    let move = initial.signedOperations.find(
+      (item) => item.kind === "destination-move",
+    );
+    if (saved.staged && !move && saved.signingKey)
+      move = await recordPublishedMove(
+        claim,
+        saved,
+        saved.signingKey,
+        await target.installedKemKey(),
+      );
+    if (!move)
+      throw recoveryRequired("The saved destination move is not durable");
+    await assertCutoverAcknowledged(claim, initial, saved, move.cid);
+    const intentFacts = { cid: move.cid, did: saved.did, step: activationStep };
+    const descriptor = {
+      step: activationStep,
+      target: saved.endpoint,
+      method: activationMethod,
+      intentDigest: requestDigest(intentFacts),
+    };
+    // Every precondition is checked before the activation attempt is journaled,
+    // so a refusal leaves no marker and sends nothing to the backend.
+    await checkActivationPreconditions(claim, saved, move, target, descriptor);
+    await dispatchDestinationActivation(
+      claim,
+      saved,
+      target,
+      intentFacts,
+      descriptor,
+    );
+    // Status match alone never completes: the journaled attempt, canonical
+    // identity and active backend must all hold when authority is completed.
+    await checkActivationPreconditions(claim, saved, move, target, descriptor);
+    if (!(await isDestinationActive(target, saved)))
+      throw recoveryRequired("The destination activation is not observed");
+    const receipt = await associateActivationAttempt(claim, saved, descriptor);
+    await settleAndCompleteActivation(claim, saved, intent, receipt.id);
+    return finished(await owner.read(saved.operationId, saved.userId));
   };
 
   const activate = async (intent: Intent): Promise<ActivatedArrival> => {

@@ -8,6 +8,7 @@ const allShapes = process.env.INCOMING_PUBLIC_SHAPES === "1";
 const incomingJourney =
   allShapes || process.env.INCOMING_PUBLIC_JOURNEY === "1";
 const lateCutover = process.env.INCOMING_LATE_CUTOVER === "1";
+const publicReturnRoundtrip = process.env.PUBLIC_RETURN_ROUNDTRIP === "1";
 // The same journey on the two-node PostgreSQL profile, once per node order, is
 // selected only by `./tests/local.sh incoming-two-node`. One-off evidence, not
 // a CI gate.
@@ -132,6 +133,7 @@ if (
   crossEntryManagedFirst ||
   crossEntryIncomingFirst ||
   lateCutover ||
+  publicReturnRoundtrip ||
   incomingJourney ||
   twoNode ||
   goatJourney ||
@@ -165,6 +167,11 @@ const selected = [
     "registry-placement.spec.mjs",
   ],
   [lateCutover, "incoming-late-cutover", "incoming-late-cutover.spec.mjs"],
+  [
+    publicReturnRoundtrip,
+    "public-return-roundtrip",
+    "public-return-roundtrip.spec.mjs",
+  ],
   [
     failures,
     failurePhase === "cases"
@@ -263,10 +270,12 @@ export default defineConfig({
   timeout:
     artifactPrefix === "departure-facts"
       ? 1_800_000
-      : process.env.INCOMING_BEFORE_SIGNED_SUBMIT === "1" ||
-          process.env.INCOMING_AFTER_SIGNED_PUBLICATION === "1"
-        ? 420_000
-        : 90_000,
+      : artifactPrefix === "public-return-roundtrip"
+        ? 180_000
+        : process.env.INCOMING_BEFORE_SIGNED_SUBMIT === "1" ||
+            process.env.INCOMING_AFTER_SIGNED_PUBLICATION === "1"
+          ? 420_000
+          : 90_000,
   expect: { timeout: 20_000 },
   reporter: [
     ["list"],

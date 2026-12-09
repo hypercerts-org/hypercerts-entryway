@@ -633,10 +633,11 @@ function assertReceiptEvidence(
 
 /**
  * A settled public departure or a persisted departure hold.
- * - A settled departure receipt names the source host, which keeps the
- *   account's inactive copy: a `retention` reference. Its observation is the
- *   lineage the departure was settled on, and its move is either an update
- *   released by a `plc-sign` operation of the same account
+ * - A settled departure receipt names its `source_host_id`: `receiptReferences`
+ *   emits `placement` when a returning account is re-placed on `source_host_id`
+ *   (reclaiming its retained copy) and `retention` otherwise. Its observation
+ *   is the lineage the departure was settled on, and its move is either an
+ *   update released by a `plc-sign` operation of the same account
  *   (`cooperative-plc-sign`) or an external move signed by an attributed user
  *   rotation key (`user-key-signed`) that leaves the managed fleet and retires
  *   all managed and pre-move verification keys.

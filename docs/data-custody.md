@@ -322,7 +322,7 @@ The following rules define the approved target policy for an account's source st
 
 #### What is implemented
 
-The database, verification, and reconciliation layers implement departure storage, credential cutoff, atomic settlement across all three approved single-host lanes, persisted holds, host-drain exclusion, and staged public return.
+The database, verification, and reconciliation layers implement departure storage, credential cutoff, and atomic single-host settlement. They also enforce persisted holds, host-drain exclusion, and staged public return.
 
 - **Storage.** Accounts track an internal `departed` status and a `hosting_generation` counter that advances on each settled host change. Generic account writes cannot create or modify a `departed` row.
   - Settled departures write one receipt per DID and generation in `account_departures`, discriminated by `custody_kind` (`cooperative-plc-sign` or `user-key-signed`).
@@ -358,7 +358,9 @@ The database, verification, and reconciliation layers implement departure storag
   - **Exclusions and lifecycle.** Entryway excludes `provisioning` accounts, accounts with active transfers or reservations, and accounts on unassociated hosts without creating a hold. Holds never auto-resolve or auto-expire; operators must reconcile them explicitly.
 - **Hosts.** Departure receipts and active holds protect source hosts during drains and retirement:
   - **Drain exclusion.** Host drains never select `departed` accounts or accounts with an active hold on `(did, hosting_generation)`. Drain admission refuses held accounts and cancels pre-existing unstarted drain items without mutating the account row.
-  - **Retained copies.** A `departed` account row and its receipt count together as one `retention` copy. That copy blocks host retirement until an operator releases retention. Returning to the same source host reclaims the retained deactivated actor and clears `retention.retainedSources` on that host. Returning to a different managed host keeps the source host's retained copy until an operator releases retention.
+  - **Retained copies.** A `departed` account row and its receipt count together as one `retention` copy blocking host retirement until retention release:
+    - Returning to the same source host reclaims the retained deactivated actor and clears `retention.retainedSources` on that host.
+    - Returning to a different managed host preserves the source host's retained copy until an operator releases retention.
   - **Hold blockers.** An active `account_departure_holds` row counts as a `placement` reference on its source host. Entryway reports holds in `retirement.departureHolds` and `retirement.samples.departureHolds`, blocking retirement even after drain completion or retention release.
 - **Public return.** Settled `departed` accounts can return to Entryway through the staged `#5831` incoming migration path:
   - **DID-only history admission.** Incoming arrival admits an existing row only when `status` is `departed` with no login binding and no active `account_departure_holds` row. Entryway matches strictly by DID, never by email or handle, and refuses foreign claims.
@@ -381,7 +383,7 @@ The following table tracks the core migration and custody outcomes required for 
 | Public migration contract | Prove public endpoint and credential compliance; record tool versions only when used |
 | Custody implementation | Implement operational provisioning, rotation, and recovery for the approved key roles and ordinary departure rules |
 | Cutover recovery | Reconcile partial PLC publication, target creation, and import |
-| Repeated moves | Maintain repeatable per-DID move history with one active operation and safe return to an earlier host (implemented for managed moves; public-protocol return qualification remains open) |
+| Repeated moves | Maintain repeatable per-DID move history with one active operation and safe return to an earlier host (implemented for managed moves and settled public return; multi-generation re-departure settlement remains open) |
 | Empty repositories | Accept valid zero-record and zero-blob accounts |
 | Active client sessions during movement | Define refresh, audience, and reauthorization behavior |
 | Retention and retirement | Retain source data until agreed deletion conditions hold |
