@@ -24,6 +24,13 @@ import {
 import { createCustodyInventoryStorage } from "./migration-custody.js";
 import type { createPdsPlacement } from "./pds-placement.js";
 
+export {
+  createAccountDepartureQueries,
+  type AccountDepartureQueries,
+  type CooperativeSignedRelease,
+  type PreSignObservationRow,
+} from "./account-departure-queries.js";
+
 export type DepartureRecord = StoredRow<"account_departures">;
 
 export type DepartureEvidence = {

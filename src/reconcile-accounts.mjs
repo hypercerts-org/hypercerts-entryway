@@ -12,6 +12,8 @@ export function createAccountReconciler({
   deleteAccount,
   deleteScheduledAccount,
   refreshCustodyObservation,
+  observeDeparture,
+  listCooperativeDepartureCandidates,
 }) {
   const noLongerPending = () =>
     new DomainError(
@@ -129,6 +131,29 @@ export function createAccountReconciler({
       };
     }
   }
+  async function reconcileDeparture(did) {
+    try {
+      const outcome = await observeDeparture(did);
+      return {
+        id: `departure:${did}`,
+        status: outcome.kind === "unqualified" ? "unqualified" : "complete",
+      };
+    } catch (error) {
+      return {
+        id: `departure:${did}`,
+        status: "pending",
+        error: error?.code ?? error?.error ?? error?.name ?? "UnknownError",
+      };
+    }
+  }
+  async function reconcileDepartures() {
+    if (!observeDeparture || !listCooperativeDepartureCandidates) return [];
+    const results = [];
+    for (const did of await listCooperativeDepartureCandidates()) {
+      results.push(await reconcileDeparture(did));
+    }
+    return results;
+  }
   return async () => {
     const results = await reconcileRegistrations();
     for (const row of await list()) {
@@ -153,6 +178,7 @@ export function createAccountReconciler({
         });
       }
     }
+    results.push(...(await reconcileDepartures()));
     return results;
   };
 }
