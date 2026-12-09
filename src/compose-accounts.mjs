@@ -1,14 +1,14 @@
 import { placementClaimVerifier } from "./database/drizzle/pds-placement.js";
-import { createAccountDepartureSettlement } from "./database/drizzle/account-departure.js";
+import {
+  createAccountDepartureQueries,
+  createAccountDepartureSettlement,
+} from "./database/drizzle/account-departure.js";
 import { snapshotPdsRegistryVerifier } from "./pds/registry-targets.mjs";
 import { registryPdsFetch } from "./pds/registry-transport.mjs";
 import { createOperationOwnership } from "./accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "./database/drizzle/operation-ownership.js";
 import { genesisRotationKeys } from "./plc/policy.js";
-import {
-  createDepartureVerifier,
-  listCooperativeDepartureCandidates as readCooperativeDepartureCandidates,
-} from "./plc/departure-verifier.js";
+import { createDepartureVerifier } from "./plc/departure-verifier.js";
 import {
   CustodyPlcClient,
   readCustodyObservation,
@@ -104,8 +104,9 @@ export async function createAccounts({
       kind: "custody-observe",
       request: {},
     });
+  const departureQueries = createAccountDepartureQueries(db);
   const departureVerifier = createDepartureVerifier({
-    db,
+    queries: departureQueries,
     plcClient,
     placement,
     registryVerifier,
@@ -122,7 +123,7 @@ export async function createAccounts({
     departureVerifier,
   );
   const listCooperativeDepartureCandidates = () =>
-    readCooperativeDepartureCandidates(db);
+    departureQueries.listCooperativeDepartureCandidates();
   return {
     ...shared,
     ...operations,

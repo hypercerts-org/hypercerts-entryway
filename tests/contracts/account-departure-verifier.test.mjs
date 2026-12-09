@@ -54,8 +54,6 @@ async function fixture(
     includePlcSign = true,
     retainKemAtMove = false,
     retainRotationAtMove = false,
-    pdsReply,
-    plcReply,
   } = {},
 ) {
   const configuration = await testDatabaseConfiguration();
@@ -324,16 +322,14 @@ async function fixture(
 
   const pdsCalls = [];
   const plcCalls = [];
-  let activePdsReply =
-    pdsReply ??
-    (() =>
-      Response.json({
-        did,
-        handle,
-        indexedAt: at,
-        deactivatedAt,
-      }));
-  let activePlcReply = plcReply ?? (() => [...managedHistory, move]);
+  let activePdsReply = () =>
+    Response.json({
+      did,
+      handle,
+      indexedAt: at,
+      deactivatedAt,
+    });
+  let activePlcReply = () => [...managedHistory, move];
 
   const accounts = await createAccounts({
     db,
@@ -452,6 +448,7 @@ for (const mode of ["observeDeparture", "reconcile"]) {
     assert.equal(f.pdsCalls[0].method, "GET");
     assert.equal(f.pdsCalls[0].authorization, expectedBasicAuth);
     assert.equal(f.pdsCalls[0].hasVerifier, true);
+    assert.equal(f.pdsCalls[0].maxBytes, 1024 * 1024);
 
     // Zero external_operation_attempts written for read-only departure verification.
     assert.equal(
@@ -662,6 +659,113 @@ for (const [label, extra] of [
     assert.deepEqual(await f.db.read("operation_admissions"), []);
   });
 }
+
+test("deactivated account with deleteAfter settles cleanly and strips deleteAfter", async (t) => {
+  const f = await fixture(t, { status: "deactivated" });
+  const [beforeAccount] = await f.db.read("accounts");
+  assert.equal(beforeAccount.status, "deactivated");
+  assert.equal(
+    JSON.parse(beforeAccount.data).deleteAfter,
+    "2027-01-01T00:00:00.000Z",
+  );
+  assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), [
+    f.did,
+  ]);
+
+  const result = await f.accounts.observeDeparture(f.did);
+  assert.equal(result.kind, "applied");
+  assert.equal(result.record.did, f.did);
+  assert.equal(result.record.hosting_generation, 1);
+  assert.equal(result.record.move_cid, f.move.cid);
+  assert.equal(result.record.inactive_deactivated_at, deactivatedAt);
+
+  const [afterAccount] = await f.db.read("accounts");
+  const afterPayload = JSON.parse(afterAccount.data);
+  assert.equal(afterAccount.status, "departed");
+  assert.equal(afterPayload.status, "departed");
+  assert.equal("deleteAfter" in afterPayload, false);
+  assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), []);
+  assert.deepEqual(await f.accounts.observeDeparture(f.did), {
+    kind: "already-settled",
+    record: result.record,
+  });
+});
+
+for (const [label, reply] of [
+  [
+    "mismatched did",
+    () =>
+      Response.json({
+        did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+        handle: "account.example.test",
+        indexedAt: at,
+        deactivatedAt,
+      }),
+  ],
+  [
+    "offset-less deactivatedAt",
+    (did) =>
+      Response.json({
+        did,
+        handle: "account.example.test",
+        indexedAt: at,
+        deactivatedAt: "2026-01-02T04:05:06",
+      }),
+  ],
+  [
+    "empty deactivatedAt",
+    (did) =>
+      Response.json({
+        did,
+        handle: "account.example.test",
+        indexedAt: at,
+        deactivatedAt: "",
+      }),
+  ],
+]) {
+  test(`invalid source PDS getAccountInfo response (${label}) is rejected fail-closed`, async (t) => {
+    const f = await fixture(t);
+    f.setPdsReply(() => reply(f.did));
+    const before = await f.snapshot();
+
+    await assert.rejects(f.accounts.observeDeparture(f.did), (error) => {
+      assert.equal(error.code, "AccountUnavailable");
+      assert.equal(error.status, 502);
+      assert.ok(
+        !error.message.includes(source.adminPassword),
+        "error must not leak admin password",
+      );
+      return true;
+    });
+    assert.deepEqual(await f.snapshot(), before);
+    assert.deepEqual(await f.db.read("operation_admissions"), []);
+  });
+}
+
+test("active account whose PLC head has not moved skips pre-sign observation reads and PDS probes", async (t) => {
+  const f = await fixture(t);
+  f.setPlcReply(() => [...f.managedHistory]);
+  const before = await f.snapshot();
+  const readTables = [];
+  const originalRead = f.db.read;
+  f.db.read = (table, options) => {
+    readTables.push(table);
+    return originalRead(table, options);
+  };
+  try {
+    const result = await f.accounts.observeDeparture(f.did);
+    assert.deepEqual(result, { kind: "unqualified" });
+  } finally {
+    f.db.read = originalRead;
+  }
+  assert.equal(f.plcCalls.length, 1);
+  assert.equal(f.pdsCalls.length, 0);
+  assert.ok(
+    !readTables.includes("custody_observations"),
+    `expected deferred pre-sign observation read to be skipped, saw tables: ${readTables.join(", ")}`,
+  );
+  assert.deepEqual(await f.snapshot(), before);
+});
 
 test("account without a plc-sign operation is not nominated by listCooperativeDepartureCandidates", async (t) => {
   const f = await fixture(t, { includePlcSign: false });

@@ -163,6 +163,7 @@ const departurePrivate = new Set([
   "database/drizzle/account-departure-cutoff.ts",
   departureEvidence,
   departureExpectation,
+  "database/drizzle/account-departure-queries.ts",
 ]);
 
 // Operator scripts can import compiled modules. Resolve those to their real

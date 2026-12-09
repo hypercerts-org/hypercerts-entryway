@@ -633,6 +633,7 @@ test("account departure settlement may only be imported by compose-accounts whil
     [`${directory}/account-departure-expectation.ts`]:
       "export const expectation = 1;",
     [`${directory}/account-departure-cutoff.ts`]: "export const cutoff = 1;",
+    [`${directory}/account-departure-queries.ts`]: "export const queries = 1;",
   });
   for (const [file, source] of [
     ["src/app.mjs", "export * from './database/drizzle/account-departure.js'"],
@@ -669,6 +670,14 @@ test("account departure settlement may only be imported by compose-accounts whil
       "import './database/drizzle/account-departure-cutoff.js'",
     ],
     [
+      "src/compose-accounts.mjs",
+      "import './database/drizzle/account-departure-queries.js'",
+    ],
+    [
+      "src/plc/departure-verifier.ts",
+      "import '../database/drizzle/account-departure-queries.js'",
+    ],
+    [
       `${directory}/account-departure-evidence.ts`,
       "import { settlement } from './account-departure.js'; export const leak = settlement;",
     ],
@@ -698,7 +707,7 @@ test("account departure settlement may only be imported by compose-accounts whil
     ],
     [
       `${directory}/account-departure.ts`,
-      "import './account-departure-evidence.js'; import './account-departure-expectation.js';",
+      "import './account-departure-evidence.js'; import './account-departure-expectation.js'; import './account-departure-queries.js';",
     ],
     [
       `${directory}/account-departure-evidence.ts`,

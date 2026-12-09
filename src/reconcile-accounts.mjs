@@ -146,6 +146,14 @@ export function createAccountReconciler({
       };
     }
   }
+  async function reconcileDepartures() {
+    if (!observeDeparture || !listCooperativeDepartureCandidates) return [];
+    const results = [];
+    for (const did of await listCooperativeDepartureCandidates()) {
+      results.push(await reconcileDeparture(did));
+    }
+    return results;
+  }
   return async () => {
     const results = await reconcileRegistrations();
     for (const row of await list()) {
@@ -170,12 +178,7 @@ export function createAccountReconciler({
         });
       }
     }
-    if (observeDeparture && listCooperativeDepartureCandidates) {
-      const departureResults = await Promise.all(
-        (await listCooperativeDepartureCandidates()).map(reconcileDeparture),
-      );
-      results.push(...departureResults);
-    }
+    results.push(...(await reconcileDepartures()));
     return results;
   };
 }
