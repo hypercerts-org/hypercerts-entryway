@@ -93,6 +93,7 @@ Run all commands from the repository root. `npm run test:e2e:atmosphere` is an o
 | `./tests/local.sh fresh-group registry-drain` | Full drain `pds1` -> `pds2`, restart, retention release, and retire (local) |
 | `./tests/local.sh fresh-group registry-drain-cancel` | Stopped source, `drain-cancel`, `enable`, and second drain run (local) |
 | `./tests/local.sh incoming-mode-change` | Mode change with an active staged migration across restart (local) |
+| `./tests/local.sh incoming-staged-drain` | Drain a staged destination holding an unfinished incoming transfer (local) |
 | `./tests/local.sh incoming-public-mechanisms` | Bounded stock PDS mechanism checks (`node --test`, not Playwright) |
 | `./tests/local.sh incoming-public-journey` | Public incoming journey in default blob-bearing shape (CI) |
 | `./tests/local.sh fresh-group incoming-public-shapes` | Public incoming journey across all four repository shapes (local) |
@@ -125,6 +126,7 @@ Local and release acceptance targets (not run in per-PR CI; run one at a time in
 
 - **`fresh-group registry-placement-two-node`**: runs concurrent implicit and explicit signups across two PostgreSQL nodes alongside a concurrent `drain`, asserting consistent outcomes against ingress receipts. Stale-health exclusion is covered by `DATABASE_DOMAIN=registry ./tests/local.sh fresh-group database-contracts`.
 - **`incoming-mode-change`**: runs mode changes in both directions on the pinned staged capability build while a staged migration is claimed across an Entryway restart.
+- **`incoming-staged-drain`**: drains `pds1` on the pinned staged capability build while it holds a claimed, deactivated incoming transfer, verifying new-placement exclusion, pinned recovery completion across restart, and retirement refusal while arrival obligations remain (see [Host drain flow](../tests/flows/host-drain.md)).
 - **`fresh-group registry-drain`** and **`fresh-group registry-drain-cancel`**: verify active host draining (`pds1` -> `pds2`), Entryway restart continuity, stopped-source pause (`sourceReadable=false` over 70 seconds), forward-only `drain-cancel`, `enable` refusal (`PdsDrainConflict`), `release-retention`, and guarded `retire` (for the full walkthrough, see [Host drain flow](../tests/flows/host-drain.md)). Leave `SANDBOX_PROJECT` unset; both default to single-node SQLite, or accept the two-node PostgreSQL env vars (`DATABASE_BACKEND=postgresql DEPLOYMENT_MODE=multi-node ENTRYWAY_PROFILE_NODE_COUNT=2 DATABASE_URL=postgresql://authority_owner@entryway-postgres/account_authority`). Because the drain worker moves one account every 30 seconds per node, expect roughly 15 minutes for `registry-drain` and 25 minutes for `registry-drain-cancel` after startup.
 - **Registry fixture profiles**: run isolated bootstrap and operator profiles via `./tests/local.sh fresh-group registry-bootstrap` (two bootstrap nodes on a disposable PostgreSQL database verifying `main-keyring=unchanged`; never target a shared sandbox), `fresh-group registry-stock-check`, and `fresh-group registry-operator`. Note that stock PDS containers receive distinct inbound callback tokens and never mount Entryway's global admin password; the pinned PDS does not initiate admin callbacks.
 
@@ -411,6 +413,35 @@ docker --context "$DOCKER_CONTEXT" compose -f "$SANDBOX_CHECKOUT/compose.yaml" -
 ```
 
 This creates a source via browser signup and Mailpit, adds a user key via public PLC signing, prepares `pds3` with a method-bound service token and distinct destination email, submits recommendations without former-host authority, and checks exact CID/keys and old-signer rejection without SQL or private fixtures. It qualifies bounded PLC identity handoff only, not repository transfer or activation.
+
+### Independent recovery and operator offline recovery
+
+Run the offline PLC recovery helper unit tests natively on Node.js 24 (also included in `npm run test:transfer-helpers`):
+
+```sh
+node --test tests/support/independent-recovery.test.mjs
+```
+
+Run the live Atmosphere in a Box recovery acceptance drill (defaults to rootless Docker and honors `ENTRYWAY_DOCKER_CONTEXT`):
+
+```sh
+bash tests/support/run-independent-recovery.sh
+```
+
+The script creates a disposable project (`hypercerts-entryway-recovery-<timestamp>-<pid>`) so it never touches another worker's sandbox. It generates an ephemeral operator offline recovery key inside a private mode-`0700` drill directory. Entryway receives only the public `PLC_RECOVERY_KEY_DID`, and the harness verifies that no private key enters Entryway's environment or mounts.
+
+The following table summarizes the four scenarios in `tests/contracts/independent-recovery-live.test.mjs` across `plc.atmosbox.test`, `pds3.atmosbox.test`, and Entryway.
+
+| Scenario | Phase | Verified outcome |
+| --- | --- | --- |
+| Recovery-key addition | `setup` | Account A adds a user key at index 0 via public XRPC (`requestPlcOperationSignature`, `signPlcOperation`, `submitPlcOperation`). Account B registers with `recoveryKey` (`[user, offline, hot]`), and Account C registers without one (`[offline, hot]`). |
+| Entryway unavailable | `entryway-stopped`, `after-restart` | Account A's user key moves the DID to `pds3` with new keys and zero former managed keys while Entryway is stopped. After restart, both Entryway (`InvalidPlcOperation`) and `plc.atmosbox.test` reject Entryway's hot key. |
+| Entryway refusing | `after-restart` | Without calling `signPlcOperation`, Account B's user key nullifies a competing hot-key operation and moves the DID to `pds3`. PLC rejects both Entryway's hot key and the lower-priority operator offline key. |
+| Operator offline recovery | `entryway-stopped`, `after-restart` | While Entryway is stopped, the drill-held offline key recovers Account C (`[offline, hot]`), and PLC rejects Entryway's hot key after restart. The report notes that accounts without a user key cannot resist a refusing operator or recover unbacked-up source data. |
+
+The drill writes evidence under `tests/artifacts/hypercerts-entryway-recovery-<run>/` or `ACCEPTANCE_REPORT_DIR`. It archives `prepare.log`, `up.log`, `entryway-configure-offline-did.log`, `phase-{setup,entryway-stopped,after-restart}.log`, and a sanitized `independent-recovery-report.json`. The report excludes private keys, passwords, OTP codes, and JWTs, recording only public DIDs, public keys, CIDs, nullification status, and `PASS` verdicts.
+
+The script removes ephemeral private drill keys and the disposable sandbox on exit. Recovery proves DID control only. For unsupported-account conditions and missing-data boundaries, see [Recovery without Entryway and data-availability limits](data-custody.md#recovery-without-entryway-and-data-availability-limits).
 
 ## Diagnostic suites
 

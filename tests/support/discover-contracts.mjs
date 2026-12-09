@@ -9,6 +9,7 @@ const liveContracts = new Set([
   "incoming-public-mechanisms.test.mjs",
   "incoming-arrival-live.test.mjs",
   "public-plc-qualification.test.mjs",
+  "independent-recovery-live.test.mjs",
 ]);
 
 // Core live contracts run during `./tests/local.sh contracts` (opt-in live

@@ -433,7 +433,101 @@ const isNonceChallenge = (entry) =>
   entry.facts?.status === mayBePrecededBy.status &&
   entry.facts.rejection?.error === mayBePrecededBy.error;
 
-export function evaluateSpacesAdmission(records, destinationMarks = []) {
+// Evaluates D-CR-2 target-probe count limits for one load, updating the
+// cross-load transfer-probe counter. Returns the first offending target entry
+// when a limit is exceeded, or null when the load conforms.
+function checkLoadTargetCounts(
+  targets,
+  { allowTransferProbe, transferStartSeq, transferEndSeq, transferTargetPosts },
+) {
+  if (transferStartSeq !== null) {
+    const preTransfer = targets.filter(
+      (target) => target.seq < transferStartSeq,
+    );
+    const inTransfer = targets.filter(
+      (target) =>
+        target.seq >= transferStartSeq &&
+        (transferEndSeq === null || target.seq < transferEndSeq),
+    );
+    const postTransfer =
+      transferEndSeq === null
+        ? []
+        : targets.filter((target) => target.seq >= transferEndSeq);
+    if (preTransfer.length > targetPost.maxPerDestinationUrl)
+      return {
+        offender: preTransfer[targetPost.maxPerDestinationUrl],
+        transferTargetPosts,
+      };
+    if (transferTargetPosts + inTransfer.length > 1)
+      return {
+        offender: inTransfer[Math.max(0, 1 - transferTargetPosts)],
+        transferTargetPosts,
+      };
+    if (postTransfer.length > 0)
+      return {
+        offender: postTransfer[0],
+        transferTargetPosts,
+      };
+    return {
+      offender: null,
+      transferTargetPosts: transferTargetPosts + inTransfer.length,
+    };
+  }
+  if (allowTransferProbe) {
+    const maxPerLoad = targetPost.maxPerDestinationUrl + 1;
+    if (targets.length > maxPerLoad)
+      return { offender: targets[maxPerLoad], transferTargetPosts };
+    if (targets.length > targetPost.maxPerDestinationUrl) {
+      const extra = targets.length - targetPost.maxPerDestinationUrl;
+      if (transferTargetPosts + extra > 1)
+        return {
+          offender:
+            targets[
+              targetPost.maxPerDestinationUrl + (1 - transferTargetPosts)
+            ],
+          transferTargetPosts,
+        };
+      return {
+        offender: null,
+        transferTargetPosts: transferTargetPosts + extra,
+      };
+    }
+    return { offender: null, transferTargetPosts };
+  }
+  if (targets.length > targetPost.maxPerDestinationUrl)
+    return {
+      offender: targets[targetPost.maxPerDestinationUrl],
+      transferTargetPosts,
+    };
+  return { offender: null, transferTargetPosts };
+}
+
+export function evaluateSpacesAdmission(
+  records,
+  destinationMarks = [],
+  {
+    allowTransferDestinationProbe = false,
+    transferStartSeq = null,
+    transferEndSeq = null,
+  } = {},
+) {
+  if (transferStartSeq !== null)
+    assert.ok(
+      Number.isInteger(transferStartSeq),
+      "transferStartSeq must be an integer",
+    );
+  if (transferEndSeq !== null) {
+    assert.ok(
+      Number.isInteger(transferEndSeq),
+      "transferEndSeq must be an integer",
+    );
+    assert.ok(
+      transferStartSeq !== null && transferEndSeq >= transferStartSeq,
+      "transferEndSeq requires transferStartSeq and must not precede it",
+    );
+  }
+  const allowTransferProbe =
+    allowTransferDestinationProbe || transferStartSeq !== null;
   const forkLoad = (entry) => entry.navigation && entry.role === "fork";
   const counts = {
     loadsWithSession: 0,
@@ -469,6 +563,7 @@ export function evaluateSpacesAdmission(records, destinationMarks = []) {
     else loads.at(-1)?.entries.push(entry);
   }
 
+  let transferTargetPosts = 0;
   for (const [index, load] of loads.entries()) {
     const end = loads[index + 1]?.start ?? Infinity;
     const marks = destinationMarks.filter(
@@ -554,11 +649,15 @@ export function evaluateSpacesAdmission(records, destinationMarks = []) {
       )
         return fail("space-target-post-answer", target);
     }
-    if (targets.length > targetPost.maxPerDestinationUrl)
-      return fail(
-        "space-target-post-repeated",
-        targets[targetPost.maxPerDestinationUrl],
-      );
+    const targetCheck = checkLoadTargetCounts(targets, {
+      allowTransferProbe,
+      transferStartSeq,
+      transferEndSeq,
+      transferTargetPosts,
+    });
+    if (targetCheck.offender !== null)
+      return fail("space-target-post-repeated", targetCheck.offender);
+    transferTargetPosts = targetCheck.transferTargetPosts;
     counts.targetPosts += targets.length;
   }
   return { ok: true, counts: Object.freeze(counts) };

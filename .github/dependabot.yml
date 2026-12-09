@@ -1,0 +1,69 @@
+# Weekly version updates. Minor and patch bumps are grouped into one PR per
+# ecosystem; major bumps get their own PRs. New releases wait 7 days before
+# Dependabot proposes them. Security updates are configured separately, in the
+# organization's code security settings.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directories:
+      - /
+      - /scripts/lint
+      - /tests/atmosphere/examples/entryway-oauth-web-app
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      # Coupled to mcr.microsoft.com/playwright:v1.58.2-noble in
+      # tests/support/Dockerfile.browser.
+      - dependency-name: "@playwright/test"
+      # Pinned by AGENTS.md (Drizzle 1.0.0-rc.4) and tests/atmosphere/pds-release.json.
+      - dependency-name: "drizzle-orm"
+      - dependency-name: "drizzle-kit"
+      - dependency-name: "@atproto/pds"
+    groups:
+      npm-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /ingress
+      - /tests/atmosphere/examples/entryway-oauth-web-app
+      - /tests/support
+      - /tests/support/goat
+      - /tests/support/pds-moover
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      # Coupled to @playwright/test 1.58.2 in package.json; bumping the image
+      # independently breaks every browser CI job.
+      - dependency-name: "mcr.microsoft.com/playwright"
+    groups:
+      docker-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directories:
+      - /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
