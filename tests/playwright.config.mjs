@@ -259,6 +259,17 @@ const selectedProjects = {
 const defaultWorkers = selected
   ? 1
   : Number(process.env.PLAYWRIGHT_WORKERS || 1);
+function timeoutForSuite(prefix) {
+  if (prefix === "departure-facts") return 1_800_000;
+  if (prefix === "public-return-roundtrip") return 180_000;
+  if (
+    process.env.INCOMING_BEFORE_SIGNED_SUBMIT === "1" ||
+    process.env.INCOMING_AFTER_SIGNED_PUBLICATION === "1"
+  )
+    return 420_000;
+  return 90_000;
+}
+
 export default defineConfig({
   testDir: "./browser",
   testMatch: selected?.[2] ?? defaultMatch,
@@ -267,15 +278,7 @@ export default defineConfig({
   fullyParallel: false,
   workers: defaultWorkers,
   retries: 0,
-  timeout:
-    artifactPrefix === "departure-facts"
-      ? 1_800_000
-      : artifactPrefix === "public-return-roundtrip"
-        ? 180_000
-        : process.env.INCOMING_BEFORE_SIGNED_SUBMIT === "1" ||
-            process.env.INCOMING_AFTER_SIGNED_PUBLICATION === "1"
-          ? 420_000
-          : 90_000,
+  timeout: timeoutForSuite(artifactPrefix),
   expect: { timeout: 20_000 },
   reporter: [
     ["list"],

@@ -547,11 +547,7 @@ export function createArrivalStorage(
       }),
     ]);
     const account = accounts[0];
-    if (
-      !account ||
-      account.status !== "departed" ||
-      account.pds_id !== saved.pds_id
-    )
+    if (account?.status !== "departed" || account.pds_id !== saved.pds_id)
       throw new DomainError(
         "IdentityConflict",
         409,

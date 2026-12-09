@@ -1,9 +1,12 @@
 import { cidForCbor } from "@atproto/common";
 import { DomainError } from "../../accounts/errors.js";
 import type { ArrivalTransactor } from "../../database/migration-journal.port.js";
-import type {
-  ArrivalRecord,
-  ArrivalSignedOperationRecord,
+import {
+  destinationRotationKeys,
+  isRecordedAdmissionGeneration,
+  type ArrivalAggregate,
+  type ArrivalRecord,
+  type ArrivalSignedOperationRecord,
 } from "./arrival-types.js";
 import type {
   ExternalAttempt,
@@ -18,11 +21,6 @@ import {
   signingKeyResult,
 } from "../../accounts/operation-ownership.js";
 import type { OperationOwnership } from "../../accounts/operation-ownership.js";
-import {
-  destinationRotationKeys,
-  isRecordedAdmissionGeneration,
-  type ArrivalAggregate,
-} from "./arrival-types.js";
 import type { Secp256k1MigrationPlcSigner } from "../../plc/signing.js";
 import * as Plc from "@did-plc/lib";
 import { validateIncomingHandoff } from "../../plc/policy.js";
@@ -123,7 +121,7 @@ async function readRetainedDestination(
   if (!target.checkAccountStatus || !target.installedKeys)
     return pending("Retained destination inspection is unavailable");
   const observed = await target.inspect();
-  if (!observed || observed.did !== saved.did)
+  if (observed?.did !== saved.did)
     return pending(
       "The destination account identity differs from the saved arrival",
     );
@@ -153,8 +151,7 @@ async function observeReusedDestination(
     return "diverged";
   if (!target.checkAccountStatus || !target.installedKeys) return "diverged";
   const observed = await target.inspect();
-  if (!observed || observed.did !== saved.did || !observed.deactivated)
-    return "diverged";
+  if (observed?.did !== saved.did || !observed.deactivated) return "diverged";
   const [status, keys] = await Promise.all([
     target.checkAccountStatus(),
     target.installedKeys(),
@@ -303,7 +300,7 @@ function dispatchReservation<T>(
       send: spec.send,
       project: spec.project,
       resume: spec.resume,
-      observe: async () => ({ state: "replay-safe" as const }),
+      observe: () => Promise.resolve({ state: "replay-safe" as const }),
     },
   );
 }
@@ -401,7 +398,7 @@ async function reserveFreshDestination(
           }),
           project: (value) => kemKeyResult.project(value),
           resume: (value) => kemKeyResult.resume(value),
-          observe: async () => ({ state: "replay-safe" as const }),
+          observe: () => Promise.resolve({ state: "replay-safe" as const }),
         },
       );
   return recordDestinationKey(ctx, saved, {
@@ -525,22 +522,28 @@ async function dispatchDestinationEffect(
   const associated = (await ctx.read()).attempts.filter(
     (item) => item.reason === `external:${step}`,
   );
-  for (const item of [
+  const attemptIds = [
     receipt.id,
     ...associated
       .map((attempt) => attempt.attemptId)
       .filter((id) => id !== receipt.id),
-  ])
+  ];
+  const settleAttempts = async (index: number): Promise<void> => {
+    const externalAttemptId = attemptIds[index];
+    if (!externalAttemptId) return;
     await ctx.arrivals.settleArrivalAttempt(
       ctx.owner,
       (await ctx.read()).arrival.version,
       {
         operationId: saved.operationId,
         did: saved.did,
-        externalAttemptId: item,
+        externalAttemptId,
         step,
       },
     );
+    await settleAttempts(index + 1);
+  };
+  await settleAttempts(0);
 }
 
 async function provisionReusedDestination(
@@ -795,16 +798,29 @@ async function dispatchLegacyPause(
   );
 }
 
+type LegacyProvisionInput = {
+  initial: ArrivalAggregate;
+  saved: ArrivalRecord;
+  signingKey: string;
+  initialAccount: InspectedAccount;
+  handoff: ArrivalSignedOperationRecord | undefined;
+  existingMove: ArrivalSignedOperationRecord | undefined;
+  creationHead: string;
+  directoryHead: string;
+};
+
 async function provisionLegacyDestination(
   ctx: ProvisionContext,
-  initial: ArrivalAggregate,
-  saved: ArrivalRecord,
-  signingKey: string,
-  initialAccount: InspectedAccount,
-  handoff: ArrivalSignedOperationRecord | undefined,
-  existingMove: ArrivalSignedOperationRecord | undefined,
-  creationHead: string,
-  directoryHead: string,
+  {
+    initial,
+    saved,
+    signingKey,
+    initialAccount,
+    handoff,
+    existingMove,
+    creationHead,
+    directoryHead,
+  }: LegacyProvisionInput,
 ): Promise<void> {
   if (initialAccount && directoryHead !== existingMove?.cid)
     return pending(
@@ -961,17 +977,16 @@ async function runArrivalProvisioning(
       effectCid,
     );
   else
-    await provisionLegacyDestination(
-      ctx,
+    await provisionLegacyDestination(ctx, {
       initial,
       saved,
       signingKey,
-      account,
+      initialAccount: account,
       handoff,
-      move,
+      existingMove: move,
       creationHead,
-      directory.sourcePlcHead,
-    );
+      directoryHead: directory.sourcePlcHead,
+    });
   const result = await deps.bindPending({
     owner,
     expectedVersion: (await read()).arrival.version,

@@ -182,6 +182,78 @@ async function readAccountRow(f, did = f.did) {
   )[0];
 }
 
+async function seedDisabledPriorInvite(f, code) {
+  await f.db.set("entryway:invites", code, {
+    code,
+    available: 1,
+    remaining: 0,
+    disabled: true,
+    forAccount: "admin",
+    createdBy: "admin",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    uses: [{ usedBy: f.did, usedAt: "2026-01-01T00:00:00.000Z" }],
+  });
+  await f.db.set("entryway:invite-reservations", email, {
+    code,
+    email,
+    at: new Date("2026-01-01T00:00:00.000Z"),
+    did: f.did,
+  });
+}
+
+async function issueSingleUseInvite(f) {
+  const invitation = await createInvites({
+    db: f.db,
+    config: f.config,
+    accounts: { get: async () => null, storage: f.storage },
+  });
+  const { code } = await invitation.createInviteCode({ useCount: 1 });
+  return code;
+}
+
+async function prepareAndCreateStagedReturn(f, { retireRotationKeys } = {}) {
+  const userKey = (await Secp256k1Keypair.create()).did();
+  const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
+    did: f.did,
+    handle,
+    ...(retireRotationKeys ? { retireRotationKeys } : {}),
+  });
+  const code = await issueSingleUseInvite(f);
+  const session = await f.composed.createIncomingAccount({
+    arrivalCode: prepared.arrivalCode,
+    presentation: await f.credential(createMethod),
+    body: { did: f.did, handle, inviteCode: code, recoveryKey: userKey },
+  });
+  assert.equal(session.active, false);
+  return { userKey, prepared, code, session };
+}
+
+async function assertRecoveryRequiredOnReturn(st, { seedOptions, state }) {
+  const f = await fixture(st, "modern", "distinct-handle", "", {
+    stagedIncomingMigration: true,
+  });
+  await seedDepartedAccount(f, seedOptions);
+  installStagedBackendStub(f, {
+    ...state,
+    handle,
+    signingKey: (await Secp256k1Keypair.create()).did(),
+  });
+  const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
+    did: f.did,
+    handle,
+  });
+  const code = await issueSingleUseInvite(f);
+  await assert.rejects(
+    f.composed.createIncomingAccount({
+      arrivalCode: prepared.arrivalCode,
+      presentation: await f.credential(createMethod),
+      body: { did: f.did, handle, inviteCode: code },
+    }),
+    { code: "OperationRecoveryRequired" },
+  );
+  assert.equal((await readAccountRow(f)).status, "departed");
+}
+
 test("same-host staged return reuses retained deactivated actor, increments hosting_generation, handles prior invite, and verifies #atproto_kem before activation", async (t) => {
   const f = await fixture(t, "modern", "previous-kem", "", {
     stagedIncomingMigration: true,
@@ -194,22 +266,7 @@ test("same-host staged return reuses retained deactivated actor, increments host
     accountHandle: handle,
   });
   // Seed a prior completed invite reservation whose original invite is now disabled.
-  await f.db.set("entryway:invites", "spike-old-disabled", {
-    code: "spike-old-disabled",
-    available: 1,
-    remaining: 0,
-    disabled: true,
-    forAccount: "admin",
-    createdBy: "admin",
-    createdAt: "2026-01-01T00:00:00.000Z",
-    uses: [{ usedBy: f.did, usedAt: "2026-01-01T00:00:00.000Z" }],
-  });
-  await f.db.set("entryway:invite-reservations", email, {
-    code: "spike-old-disabled",
-    email,
-    at: new Date("2026-01-01T00:00:00.000Z"),
-    did: f.did,
-  });
+  await seedDisabledPriorInvite(f, "spike-old-disabled");
 
   const state = {
     exists: true,
@@ -229,12 +286,7 @@ test("same-host staged return reuses retained deactivated actor, increments host
   });
   assert.equal(prepared.migrationMode, "staged");
 
-  const invitation = await createInvites({
-    db: f.db,
-    config: f.config,
-    accounts: { get: async () => null, storage: f.storage },
-  });
-  const { code } = await invitation.createInviteCode({ useCount: 1 });
+  const code = await issueSingleUseInvite(f);
 
   // Returning without valid source proof is still refused (DID history is not proof).
   await assert.rejects(
@@ -366,25 +418,9 @@ test("same-host staged return updates retained actor handle and replaces retaine
   };
   const { counts, updatedHandles } = installStagedBackendStub(f, state);
 
-  const userKey = (await Secp256k1Keypair.create()).did();
-  const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
-    did: f.did,
-    handle,
+  const { userKey, prepared, session } = await prepareAndCreateStagedReturn(f, {
     retireRotationKeys: f.predecessor.rotationKeys,
   });
-  const invitation = await createInvites({
-    db: f.db,
-    config: f.config,
-    accounts: { get: async () => null, storage: f.storage },
-  });
-  const { code } = await invitation.createInviteCode({ useCount: 1 });
-
-  const session = await f.composed.createIncomingAccount({
-    arrivalCode: prepared.arrivalCode,
-    presentation: await f.credential(createMethod),
-    body: { did: f.did, handle, inviteCode: code, recoveryKey: userKey },
-  });
-  assert.equal(session.active, false);
   assert.equal(counts.reserveSigningKey, 0);
   assert.equal(counts.createAccount, 0);
   assert.equal(counts.updateAccountHandle, 1);
@@ -444,25 +480,9 @@ test("different-host staged return runs standard reserveSigningKey and createAcc
   };
   const { counts } = installStagedBackendStub(f, state);
 
-  const userKey = (await Secp256k1Keypair.create()).did();
-  const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
-    did: f.did,
-    handle,
+  const { userKey, prepared, session } = await prepareAndCreateStagedReturn(f, {
     retireRotationKeys: f.predecessor.rotationKeys,
   });
-  const invitation = await createInvites({
-    db: f.db,
-    config: f.config,
-    accounts: { get: async () => null, storage: f.storage },
-  });
-  const { code } = await invitation.createInviteCode({ useCount: 1 });
-
-  const session = await f.composed.createIncomingAccount({
-    arrivalCode: prepared.arrivalCode,
-    presentation: await f.credential(createMethod),
-    body: { did: f.did, handle, inviteCode: code, recoveryKey: userKey },
-  });
-  assert.equal(session.active, false);
   assert.equal(counts.reserveSigningKey, 1);
   assert.equal(counts.createAccount, 1);
   assert.equal(counts.updateAccountHandle, 0);
@@ -636,114 +656,32 @@ test("incoming return refuses non-departed statuses, active departure holds, exi
 test("same-host return refuses an active retained actor and different-host return refuses an unexpected actor on target", async (t) => {
   await t.test(
     "same-host return fails closed when retained actor is still active",
-    async (st) => {
-      const f = await fixture(st, "modern", "distinct-handle", "", {
-        stagedIncomingMigration: true,
-      });
-      await seedDepartedAccount(f, { pdsId: "pds1" });
-      const state = {
-        exists: true,
-        deactivated: false,
-        handle,
-        signingKey: (await Secp256k1Keypair.create()).did(),
-      };
-      installStagedBackendStub(f, state);
-      const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
-        did: f.did,
-        handle,
-      });
-      const invitation = await createInvites({
-        db: f.db,
-        config: f.config,
-        accounts: { get: async () => null, storage: f.storage },
-      });
-      const { code } = await invitation.createInviteCode({ useCount: 1 });
-      await assert.rejects(
-        f.composed.createIncomingAccount({
-          arrivalCode: prepared.arrivalCode,
-          presentation: await f.credential(createMethod),
-          body: { did: f.did, handle, inviteCode: code },
-        }),
-        { code: "OperationRecoveryRequired" },
-      );
-      assert.equal((await readAccountRow(f)).status, "departed");
-    },
+    (st) =>
+      assertRecoveryRequiredOnReturn(st, {
+        seedOptions: { pdsId: "pds1" },
+        state: { exists: true, deactivated: false },
+      }),
   );
 
   await t.test(
     "same-host return fails closed when checkAccountStatus reports activated true",
-    async (st) => {
-      const f = await fixture(st, "modern", "distinct-handle", "", {
-        stagedIncomingMigration: true,
-      });
-      await seedDepartedAccount(f, { pdsId: "pds1" });
-      const state = {
-        exists: true,
-        deactivated: true,
-        statusActivated: true,
-        handle,
-        signingKey: (await Secp256k1Keypair.create()).did(),
-      };
-      installStagedBackendStub(f, state);
-      const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
-        did: f.did,
-        handle,
-      });
-      const invitation = await createInvites({
-        db: f.db,
-        config: f.config,
-        accounts: { get: async () => null, storage: f.storage },
-      });
-      const { code } = await invitation.createInviteCode({ useCount: 1 });
-      await assert.rejects(
-        f.composed.createIncomingAccount({
-          arrivalCode: prepared.arrivalCode,
-          presentation: await f.credential(createMethod),
-          body: { did: f.did, handle, inviteCode: code },
-        }),
-        { code: "OperationRecoveryRequired" },
-      );
-      assert.equal((await readAccountRow(f)).status, "departed");
-    },
+    (st) =>
+      assertRecoveryRequiredOnReturn(st, {
+        seedOptions: { pdsId: "pds1" },
+        state: { exists: true, deactivated: true, statusActivated: true },
+      }),
   );
 
   await t.test(
     "different-host return fails closed when target already holds an actor without a creation receipt",
-    async (st) => {
-      const f = await fixture(st, "modern", "distinct-handle", "", {
-        stagedIncomingMigration: true,
-      });
-      await seedDepartedAccount(f, {
-        pdsId: "pds2",
-        pdsUrl: "https://other.example.test/",
-      });
-      const state = {
-        exists: true,
-        deactivated: true,
-        handle,
-        signingKey: (await Secp256k1Keypair.create()).did(),
-      };
-      installStagedBackendStub(f, state);
-      const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
-        did: f.did,
-        handle,
-      });
-      const invitation = await createInvites({
-        db: f.db,
-        config: f.config,
-        accounts: { get: async () => null, storage: f.storage },
-      });
-      const { code } = await invitation.createInviteCode({ useCount: 1 });
-      await assert.rejects(
-        f.composed.createIncomingAccount({
-          arrivalCode: prepared.arrivalCode,
-          presentation: await f.credential(createMethod),
-          body: { did: f.did, handle, inviteCode: code },
-        }),
-        { code: "OperationRecoveryRequired" },
-      );
-      assert.equal((await readAccountRow(f)).status, "departed");
-    },
+    (st) =>
+      assertRecoveryRequiredOnReturn(st, {
+        seedOptions: {
+          pdsId: "pds2",
+          pdsUrl: "https://other.example.test/",
+        },
+        state: { exists: true, deactivated: true },
+      }),
   );
 });
 
@@ -753,22 +691,7 @@ test("returning departed DID succeeds without an invite code when inviteCodeRequ
   });
   f.config.inviteCodeRequired = false;
   await seedDepartedAccount(f, { pdsId: "pds1" });
-  await f.db.set("entryway:invites", "spike-disabled-prior", {
-    code: "spike-disabled-prior",
-    available: 1,
-    remaining: 0,
-    disabled: true,
-    forAccount: "admin",
-    createdBy: "admin",
-    createdAt: "2026-01-01T00:00:00.000Z",
-    uses: [{ usedBy: f.did, usedAt: "2026-01-01T00:00:00.000Z" }],
-  });
-  await f.db.set("entryway:invite-reservations", email, {
-    code: "spike-disabled-prior",
-    email,
-    at: new Date("2026-01-01T00:00:00.000Z"),
-    did: f.did,
-  });
+  await seedDisabledPriorInvite(f, "spike-disabled-prior");
   // Also verify that an active account's prior reservation still rejects a different invite code.
   const activeEmail = "active-invite@example.test";
   await verifiedUser(f.db, "active-invite-user", activeEmail);
@@ -994,22 +917,7 @@ test("reserveInvite requires matching returningDid and never clears a departed D
     stagedIncomingMigration: true,
   });
   await seedDepartedAccount(f, { pdsId: "pds1" });
-  await f.db.set("entryway:invites", "spike-departed-old", {
-    code: "spike-departed-old",
-    available: 1,
-    remaining: 0,
-    disabled: true,
-    forAccount: "admin",
-    createdBy: "admin",
-    createdAt: "2026-01-01T00:00:00.000Z",
-    uses: [{ usedBy: f.did, usedAt: "2026-01-01T00:00:00.000Z" }],
-  });
-  await f.db.set("entryway:invite-reservations", email, {
-    code: "spike-departed-old",
-    email,
-    at: new Date("2026-01-01T00:00:00.000Z"),
-    did: f.did,
-  });
+  await seedDisabledPriorInvite(f, "spike-departed-old");
 
   // Establish an active claimed arrival so hasPendingExternalMigration(f.did) is true.
   const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
