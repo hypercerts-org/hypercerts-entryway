@@ -412,6 +412,35 @@ docker --context "$DOCKER_CONTEXT" compose -f "$SANDBOX_CHECKOUT/compose.yaml" -
 
 This creates a source via browser signup and Mailpit, adds a user key via public PLC signing, prepares `pds3` with a method-bound service token and distinct destination email, submits recommendations without former-host authority, and checks exact CID/keys and old-signer rejection without SQL or private fixtures. It qualifies bounded PLC identity handoff only, not repository transfer or activation.
 
+### Independent recovery and operator offline recovery
+
+Run the offline PLC recovery helper unit tests natively on Node.js 24 (also included in `npm run test:transfer-helpers`):
+
+```sh
+node --test tests/support/independent-recovery.test.mjs
+```
+
+Run the live Atmosphere in a Box recovery acceptance drill (defaults to rootless Docker and honors `ENTRYWAY_DOCKER_CONTEXT`):
+
+```sh
+bash tests/support/run-independent-recovery.sh
+```
+
+The script creates a disposable project (`hypercerts-entryway-recovery-<timestamp>-<pid>`) so it never touches another worker's sandbox. It generates an ephemeral operator offline recovery key inside a private mode-`0700` drill directory. Entryway receives only the public `PLC_RECOVERY_KEY_DID`, and the harness verifies that no private key enters Entryway's environment or mounts.
+
+The following table summarizes the four scenarios in `tests/contracts/independent-recovery-live.test.mjs` across `plc.atmosbox.test`, `pds3.atmosbox.test`, and Entryway.
+
+| Scenario | Phase | Verified outcome |
+| --- | --- | --- |
+| Recovery-key addition | `setup` | Account A adds a user key at index 0 via public XRPC (`requestPlcOperationSignature`, `signPlcOperation`, `submitPlcOperation`). Account B registers with `recoveryKey` (`[user, offline, hot]`), and Account C registers without one (`[offline, hot]`). |
+| Entryway unavailable | `entryway-stopped`, `after-restart` | Account A's user key moves the DID to `pds3` with new keys and zero former managed keys while Entryway is stopped. After restart, both Entryway (`InvalidPlcOperation`) and `plc.atmosbox.test` reject Entryway's hot key. |
+| Entryway refusing | `after-restart` | Without calling `signPlcOperation`, Account B's user key nullifies a competing hot-key operation and moves the DID to `pds3`. PLC rejects both Entryway's hot key and the lower-priority operator offline key. |
+| Operator offline recovery | `entryway-stopped`, `after-restart` | While Entryway is stopped, the drill-held offline key recovers Account C (`[offline, hot]`), and PLC rejects Entryway's hot key after restart. The report notes that accounts without a user key cannot resist a refusing operator or recover unbacked-up source data. |
+
+The drill writes evidence under `tests/artifacts/hypercerts-entryway-recovery-<run>/` or `ACCEPTANCE_REPORT_DIR`. It archives `prepare.log`, `up.log`, `entryway-configure-offline-did.log`, `phase-{setup,entryway-stopped,after-restart}.log`, and a sanitized `independent-recovery-report.json`. The report excludes private keys, passwords, OTP codes, and JWTs, recording only public DIDs, public keys, CIDs, nullification status, and `PASS` verdicts.
+
+The script removes ephemeral private drill keys and the disposable sandbox on exit. Recovery proves DID control only. For unsupported-account conditions and missing-data boundaries, see [Recovery without Entryway and data-availability limits](data-custody.md#recovery-without-entryway-and-data-availability-limits).
+
 ## Diagnostic suites
 
 The following local-only diagnostics are excluded from `fresh`, `all`, and CI. Both require rootless Docker (`DOCKER_CONTEXT=rootless`) and refuse `CI`, `GITHUB_ACTIONS`, `DOCKER_HOST`, or non-rootless contexts.

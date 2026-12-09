@@ -243,6 +243,24 @@ Normal departure uses standard PLC confirmation, signing, and publication: a val
 
 Legacy fixture inventory retains four-purpose validation and fixture-derived provenance. Directory observations accept account-mode inventories with any protocol-valid ordered rotation list and unknown custodians because public keys alone never prove who holds private keys. Configured public references and unknown directory-observed custody stay distinct assertions. Production key-management tooling, retention periods, and provisioning runbooks are outside this policy.
 
+### Recovery without Entryway and data-availability limits
+
+Recovery without an available or cooperating Entryway proves **DID control** in the PLC directory alone. A valid PLC update repoints `#atproto_pds` to an independent destination and replaces `#atproto`. That update drops any former `#atproto_kem` key (or installs the destination's `#atproto_kem`) and rotates out former managed keys.
+
+The following custody boundaries apply when recovering a DID without Entryway:
+
+- **Independent user recovery.** Adding `recoveryKey` at registration or via `requestPlcOperationSignature`, `signPlcOperation`, and `submitPlcOperation` places the user key at index 0. That key updates the DID while Entryway is stopped and nullifies competing hot-key operations within PLC's 72-hour recovery window.
+- **Operator offline recovery is not user independence.** Keeping `plcRecoveryKeyDid` private material outside Entryway configuration and environment lets the operator recover DID control when Entryway stops. That operator key never protects against a refusing operator and cannot override a user key at index 0.
+- **Unsupported account conditions.** Entryway-independent recovery fails under the following account conditions:
+  - **No user recovery key (`[offline, hot]`).** Accounts without a user recovery key cannot recover while Entryway is offline or resist a refusing operator.
+  - **Lost key, expired window, or tombstoned DID.** Recovery requires the private user key, must supersede lower-priority operations within 72 hours, and cannot update tombstoned DIDs.
+- **Missing-data inventory.** Reclaiming DID control does not restore hosted repository or blob data. Without a reachable source PDS or external Content Addressable aRchive (CAR) and blob backups, recovery omits the following data:
+  - **Repository records and commits.** Recovery omits all AT Protocol records missing from an external CAR backup.
+  - **Repository blobs.** Recovery omits media and binary blobs referenced by records without an external blob backup.
+  - **Unpublished or post-backup writes.** Recovery omits source-PDS writes made after the last external export.
+  - **AppView preferences and external state.** Preferences live outside Entryway and the PDS repository.
+  - **Spaces (permissioned data).** Entryway does not support Spaces yet, so recovery does not preserve or transfer Spaces data.
+
 ## Migration and whole-PDS joining
 
 The following table contrasts the four account-movement scenarios Entryway supports or targets.
