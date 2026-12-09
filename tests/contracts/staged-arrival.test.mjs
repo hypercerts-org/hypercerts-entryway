@@ -14,6 +14,9 @@ import {
 } from "../support/helpers/incoming-arrival-fixture.mjs";
 import { summarizeArrival } from "../../dist/src/features/external-migration/arrival-summary.js";
 import { createInvites } from "../../dist/src/features/account-registration/invites.mjs";
+import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.js";
+import { createPdsRetention } from "../../dist/src/database/drizzle/pds-retention.js";
+import { createHostDrainer } from "../../dist/src/features/pds-registry/drain-hosts.js";
 import {
   stagedRotationKeys,
   reapprovedSource,
@@ -911,4 +914,335 @@ test("staged custody retains non-ATProto services, methods and aliases and rejec
   ])
     await assert.rejects(validate(mutation));
   await assert.rejects(validate({}, entryway));
+});
+
+function installStagedDestinationFetch(t, f, savedEndpoint, state) {
+  const ordinaryFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const method = new URL(url).pathname.split("/").at(-1);
+    if (method === "com.atproto.server.reserveSigningKey")
+      return Response.json({ signingKey: f.repository.did() });
+    if (method === "com.atproto.admin.updateSubjectStatus") {
+      f.backendState.activations++;
+      f.backendState.deactivated = false;
+      return Response.json({});
+    }
+    if (method === create) {
+      state.creates++;
+      f.backendState.exists = true;
+      f.backendState.deactivated = true;
+      return Response.json({
+        did: f.did,
+        handle,
+        accessJwt: "discarded",
+        refreshJwt: "discarded",
+      });
+    }
+    if (method === "com.atproto.repo.listMissingBlobs")
+      return Response.json({
+        blobs: state.missing ? [{ cid: "bafy-missing" }] : [],
+      });
+    if (method === "com.atproto.server.checkAccountStatus")
+      return Response.json({
+        activated: !f.backendState.deactivated,
+        validDid:
+          f.audit.at(-1).operation.services.atproto_pds.endpoint ===
+          savedEndpoint,
+      });
+    if (method === "com.atproto.identity.getRecommendedDidCredentials")
+      return Response.json({
+        verificationMethods: { atproto: f.repository.did() },
+      });
+    return ordinaryFetch(url, options);
+  };
+  t.after(() => {
+    globalThis.fetch = ordinaryFetch;
+  });
+}
+
+test("draining a staged destination excludes new placements, preserves a claimed arrival's pinned recovery path, and refuses retirement", async (t) => {
+  let registry;
+  const f = await fixture(t, "modern", "distinct-handle", "", {
+    stagedIncomingMigration: true,
+    includeOtherHost: true,
+    onRegistry(value) {
+      registry = value;
+    },
+  });
+  const target = f.hosts[0];
+  const savedEndpoint = new URL(endpoint).origin;
+  const state = { creates: 0, missing: true };
+  installStagedDestinationFetch(t, f, savedEndpoint, state);
+
+  // Seed one active existing account on pds1 so the drain has real work to move
+  // alongside the unfinished staged arrival (`status: "provisioning"`).
+  const existingDid = `did:plc:${"e".repeat(24)}`;
+  await f.insertPlacedAccount(
+    {
+      did: existingDid,
+      email: "existing@example.test",
+      handle: "existing.example.test",
+      pdsId: "pds1",
+      pdsUrl: target.url,
+      pdsRevision: 1,
+      status: "active",
+    },
+    "existing-user",
+  );
+
+  // Claim a staged incoming arrival on pds1, leaving a deactivated destination
+  // account (`status: "provisioning"`) with an unfinished incoming transfer.
+  const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
+    did: f.did,
+    handle,
+    retireRotationKeys: f.predecessor.rotationKeys,
+  });
+  assert.equal(prepared.migrationMode, "staged");
+  const invitation = await createInvites({
+    db: f.db,
+    config: f.config,
+    accounts: { get: async () => null },
+  });
+  const { code } = await invitation.createInviteCode({ useCount: 1 });
+  const userKey = (await Secp256k1Keypair.create()).did();
+  const session = await f.composed.createIncomingAccount({
+    arrivalCode: prepared.arrivalCode,
+    presentation: await f.credential(create),
+    body: { did: f.did, handle, inviteCode: code, recoveryKey: userKey },
+  });
+  assert.equal(session.active, false);
+  assert.equal(state.creates, 1);
+  assert.equal(f.backendState.deactivated, true);
+  assert.equal((await f.storage.getByDid(f.did)).status, "provisioning");
+
+  // Start an automated host drain on pds1 while the staged arrival is unfinished.
+  const drains = createPdsDrainStore(f.db, registry.lifecycle);
+  const retention = createPdsRetention(f.db);
+  const run = await drains.start("pds1", {
+    revision: 1,
+    expectedLifecycleVersion: 1,
+    targetHostId: "pds2",
+    commandKey: "drain-staged-host",
+  });
+  assert.equal(run.state, "active");
+  assert.equal(run.counts.pending, 2);
+
+  // New placements exclude the draining host: implicit selection picks pds2,
+  // explicit pds1 is refused.
+  assert.equal((await registry.placement.offer()).id, "pds2");
+  await assert.rejects(
+    registry.placement.offer("pds1"),
+    /PdsLifecycleIneligible/,
+  );
+
+  // The drain worker skips the provisioning staged arrival with
+  // DrainAccountIneligible (without holding back other accounts) and moves the
+  // existing active account off pds1.
+  const moved = [];
+  const transferStates = new Map();
+  const drainHosts = createHostDrainer({
+    hosts: async () => [{ hostId: "pds1" }, { hostId: "pds2" }],
+    drains,
+    move: async ({ did, targetPdsId, transferId }) => {
+      const account = await f.storage.getByDid(did);
+      if (account?.status !== "active")
+        throw Object.assign(
+          new Error("Only an active account on the drained host can be moved"),
+          { code: "DrainAccountIneligible" },
+        );
+      moved.push({ did, targetPdsId });
+      await f.db.update(
+        "accounts",
+        { pds_id: targetPdsId },
+        eq(f.db.tables.accounts.did, did),
+      );
+      transferStates.set(transferId, {
+        phase: "complete",
+        lastError: null,
+        abandoned: false,
+      });
+    },
+    transferStatus: async (id) => transferStates.get(id) ?? null,
+    abandon: async () => {},
+    sourceReadable: async () => true,
+    destinationEligible: async () => true,
+  });
+  await drainHosts();
+  await drainHosts();
+  assert.deepEqual(moved, [{ did: existingDid, targetPdsId: "pds2" }]);
+  const duringArrival = await drains.read("pds1");
+  assert.equal(duringArrival.state, "active");
+  assert.equal(duringArrival.counts.complete, 1);
+  assert.equal(duringArrival.counts.admitted, 1);
+  assert.deepEqual(duringArrival.errors, [
+    { did: f.did, errorCode: "DrainAccountIneligible" },
+  ]);
+
+  // Retirement and retention release are refused while the staged arrival
+  // reservation, provisioning account, and active drain remain outstanding.
+  const whileUnfinished = await retention.status("pds1");
+  assert.equal(whileUnfinished.report.placements.provisioning, 1);
+  assert.equal(whileUnfinished.report.placements.active, 0);
+  assert.equal(whileUnfinished.report.operations.claimedArrivals, 1);
+  assert.equal(
+    whileUnfinished.report.operations.reservations["incoming-arrival"],
+    1,
+  );
+  assert.equal(whileUnfinished.report.operations.drain, "active");
+  assert.equal(whileUnfinished.references, "unmapped");
+  await assert.rejects(
+    registry.lifecycle.transition("pds1", "retire", 1, 2, "retire-unfinished"),
+    /PdsRetirementBlocked/,
+  );
+  await assert.rejects(
+    retention.release("pds1", {
+      expectedLifecycleVersion: 2,
+      expectedObligations: {
+        retainedSources: 0,
+        reservedKeys: 0,
+        deletedAccounts: 0,
+      },
+      commandKey: "release-while-arrival-open",
+    }),
+    /PdsRetentionConflict/,
+  );
+
+  // While pds1 stays draining, the claimed arrival cannot be dropped via
+  // cancelArrival, and its pinned recovery path (session refresh, source-head
+  // reapproval, signed handoff, and activation) remains operational.
+  assert.equal(
+    (await registry.registry.readHost("pds1")).lifecycle,
+    "draining",
+  );
+  const accessBeforeCancel = await f.arrivals.readArrivalAccess(f.did);
+  await assert.rejects(
+    f.composed.cancelArrival(f.request, "fresh-otp", {
+      operationId: prepared.operationId,
+      expectedVersion: accessBeforeCancel.version,
+    }),
+    { code: "OperationRecoveryRequired" },
+  );
+  const refreshed = await f.composed.refreshArrivalSession(session.refreshJwt);
+  assert.ok(refreshed.accessJwt);
+
+  const { sig: _oldSig, ...sourceFacts } = f.predecessor;
+  const updatedSource = await plc.signOperation(
+    {
+      ...sourceFacts,
+      alsoKnownAs: ["at://draining-updated.example.test"],
+      prev: f.head,
+    },
+    f.source,
+  );
+  const updatedHead = String(await cidForCbor(updatedSource));
+  f.audit.push({
+    did: f.did,
+    cid: updatedHead,
+    operation: updatedSource,
+    nullified: false,
+    createdAt: new Date().toISOString(),
+  });
+  const accessBeforeReapprove = await f.arrivals.readArrivalAccess(f.did);
+  const reapproved = await f.composed.reapproveArrival(f.request, "fresh-otp", {
+    operationId: prepared.operationId,
+    expectedVersion: accessBeforeReapprove.version,
+    expectedPlcHead: updatedHead,
+    handle,
+    confirm: true,
+  });
+  assert.equal(reapproved.expectedPlcHead, updatedHead);
+
+  state.missing = false;
+  const approved = [f.hot.did()];
+  const cutover = await plc.signOperation(
+    plc.formatAtprotoOp({
+      signingKey: f.repository.did(),
+      handle,
+      pds: savedEndpoint,
+      rotationKeys: [userKey, ...approved],
+      prev: updatedHead,
+    }),
+    f.source,
+  );
+  await f.composed.submitIncomingHandoff({
+    arrivalCode: prepared.arrivalCode,
+    presentation: await f.credential(),
+    body: { operation: cutover },
+  });
+  await f.composed.activateArrivalWithCredential(refreshed.accessJwt);
+  assert.equal(f.backendState.activations, 1);
+  assert.equal((await f.storage.getByDid(f.did)).status, "active");
+  assert.equal((await f.storage.getByDid(f.did)).pdsId, "pds1");
+
+  // Once the arrived account activates, the active drain run picks it up on
+  // the next pass and finishes cleanly, yet retirement remains refused while
+  // the arrival/retention obligation remains unmapped.
+  await drainHosts();
+  await drainHosts();
+  assert.equal((await drains.read("pds1")).state, "complete");
+  assert.deepEqual(moved, [
+    { did: existingDid, targetPdsId: "pds2" },
+    { did: f.did, targetPdsId: "pds2" },
+  ]);
+  const afterDrain = await retention.status("pds1");
+  assert.equal(afterDrain.report.placements.active, 0);
+  assert.equal(afterDrain.report.operations.claimedArrivals, 0);
+  assert.equal(afterDrain.references, "unmapped");
+  await assert.rejects(
+    registry.lifecycle.transition("pds1", "retire", 1, 2, "retire-after-drain"),
+    /PdsRetirementBlocked|PdsEnrollmentReferencesUnmapped/,
+  );
+});
+
+test("draining a host with an unclaimed staged offer refuses claim while allowing user cancellation", async (t) => {
+  let registry;
+  const f = await fixture(t, "modern", "distinct-handle", "", {
+    stagedIncomingMigration: true,
+    includeOtherHost: true,
+    onRegistry(value) {
+      registry = value;
+    },
+  });
+  const savedEndpoint = new URL(endpoint).origin;
+  const state = { creates: 0, missing: true };
+  installStagedDestinationFetch(t, f, savedEndpoint, state);
+
+  const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
+    did: f.did,
+    handle,
+    retireRotationKeys: f.predecessor.rotationKeys,
+  });
+  const invitation = await createInvites({
+    db: f.db,
+    config: f.config,
+    accounts: { get: async () => null },
+  });
+  const { code } = await invitation.createInviteCode({ useCount: 1 });
+
+  await registry.lifecycle.transition("pds1", "drain", 1, 1, "drain-unclaimed");
+  await assert.rejects(
+    f.composed.createIncomingAccount({
+      arrivalCode: prepared.arrivalCode,
+      presentation: await f.credential(create),
+      body: {
+        did: f.did,
+        handle,
+        inviteCode: code,
+        recoveryKey: (await Secp256k1Keypair.create()).did(),
+      },
+    }),
+    { code: "PdsLifecycleIneligible" },
+  );
+  assert.equal(state.creates, 0);
+
+  // Unclaimed preparation can be cancelled while the host drains, leaving no
+  // arrival row or destination obligation behind.
+  const cancelled = await f.composed.cancelArrival(f.request, "fresh-otp", {
+    operationId: prepared.operationId,
+    expectedVersion: prepared.version,
+  });
+  assert.equal(cancelled.state, "cancelled");
+  const retention = createPdsRetention(f.db);
+  const status = await retention.status("pds1");
+  assert.equal(status.references, "mapped");
 });

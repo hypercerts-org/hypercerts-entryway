@@ -326,6 +326,17 @@ export async function fixture(
               ? { stagedIncomingMigration: true }
               : {}),
           },
+          ...(options.includeOtherHost === true
+            ? [
+                {
+                  ...hosts[1],
+                  internalUrl: new URL(hosts[1].url).toString(),
+                  url: new URL(hosts[1].url).toString(),
+                  order: 1,
+                  adminPassword: "fixture-other-admin-password",
+                },
+              ]
+            : []),
         ],
         {
           ...(options.registryVerifier

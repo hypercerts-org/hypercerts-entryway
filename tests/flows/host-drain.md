@@ -1,18 +1,19 @@
 # Host drain and retirement
 
-Commands: `./tests/local.sh fresh-group registry-drain` and
-`./tests/local.sh fresh-group registry-drain-cancel`. Local and release
-acceptance; the per-PR `registry` job does not run them.
+Commands: `./tests/local.sh fresh-group registry-drain`,
+`./tests/local.sh fresh-group registry-drain-cancel`, and
+`./tests/local.sh incoming-staged-drain`. Local and release acceptance; the
+per-PR `registry` job does not run them.
 
 **Prerequisite:** a disposable project that `fresh-group` creates for the run
 (leave `SANDBOX_PROJECT` unset); both hosts `pds1` and `pds2` enabled and
 healthy. Retirement and cancellation are final, so each target runs alone in
 its own group and refuses any project without that run's private ownership
-record. The controller (`registry-admin`) drives the hosts with the operator
-CLI between browser phases; a phase only reads public pages and XRPC. The
-worker moves one account per 30-second pass on each node, so each target uses
-six accounts and every timed step is taken relative to a sample read at the
-right moment.
+record. The controller (`registry-admin`) drives the hosts through the admin
+XRPC interface (`/xrpc/org.hypercerts.entryway.admin.*`) between browser
+phases; a phase only reads public pages and XRPC. The worker moves one account
+per 30-second pass on each node, so each stock drain target uses six accounts
+and every timed step is taken relative to a sample read at the right moment.
 
 ## `registry-drain`
 
@@ -57,3 +58,30 @@ right moment.
 The exit trap of `registry-drain-cancel` starts `pds1`, cancels a run left active
 and enables the host, then removes the private state directory. No password,
 token or email code appears in the log.
+
+## `incoming-staged-drain`
+
+Runs on the pinned staged capability build (`ENTRYWAY_LATE_CUTOVER=1`), alone in
+its own disposable `fresh-group` project:
+
+1. Switch `pds1` to `staged` mode (`activeRevision=2`, `staged=true`).
+2. `setup`: create one ordinary active account (with a record and blob) on
+   `pds1`, then prepare and claim a staged incoming arrival on `pds1` and import
+   its repository without submitting the PLC cutover, leaving a deactivated
+   destination account with an unfinished transfer.
+3. Start draining `pds1` to `pds2` (`items=2`). `draining`: confirm an explicit
+   signup for `pds1` fails with `PdsLifecycleIneligible` and creates nothing,
+   while an implicit signup lands on `pds2`.
+4. Wait until the active account moves to `pds2` (`complete=1`, `admitted=1`).
+   Confirm retirement status reports `claimedArrivals=1`, `provisioning=1`,
+   `active=0`, `retainedSources=1`, and `references=blocked`, and confirm
+   `retire` fails with `PdsRetirementBlocked`.
+5. Cancel the drain run (`state=cancelled`, `complete=1`, `cancelled=1`,
+   `finishing=0`) so `pds1` stays `draining`, confirm `retire` is still refused,
+   and restart Entryway.
+6. `recover`: confirm the drained active account is served by `pds2`, then
+   finish the staged arrival's pinned recovery path (session refresh, PLC
+   cutover, and activation) while `pds1` remains `draining`.
+7. Confirm `pds1` remains `draining` with `active=1`, `claimedArrivals=0`,
+   `retainedSources=1`, and `references=blocked`, and confirm `retire` remains
+   refused with `PdsRetirementBlocked`.

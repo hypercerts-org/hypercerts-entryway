@@ -236,7 +236,11 @@ esac
         fresh = block(local, "\n  fresh)\n", "\n    ;;\n")
         start_groups = [line for line in fresh.splitlines() if line.strip().startswith("start_group ")]
         self.assertTrue(start_groups)
-        for target in ["registry-placement-two-node", "incoming-mode-change"]:
+        for target in [
+            "registry-placement-two-node",
+            "incoming-mode-change",
+            "incoming-staged-drain",
+        ]:
             for where in [top, group, usage]:
                 self.assertRegex(where, rf"(?<![a-z-]){target}(?![a-z-])")
             # Local acceptance only: neither is a CI gate or part of `fresh`.
@@ -244,8 +248,27 @@ esac
             for line in start_groups:
                 self.assertNotRegex(line, rf"(?<![a-z-]){target}(?![a-z-])")
         # Each runs alone in its own group, which exports the profile or build.
-        self.assertIn("incoming-mode-change runs in its own fresh group", local)
+        self.assertIn('if [[ "$step" == incoming-mode-change || "$step" == incoming-staged-drain ]]; then', local)
+        self.assertIn('echo "$step runs in its own fresh group"', local)
         self.assertRegex(local, r"registry-placement-two-node \]\]; then\n\s+\(\( \$# == 1 \)\)")
+        staged_drain = block(local, "\n  _incoming-staged-drain-run)\n", "\n    ;;\n")
+        staged_order = [
+            "staged_drain_phase setup",
+            "registry_admin drain-start pds1 pds2",
+            "staged_drain_phase draining",
+            "wait-drain pds1 state=active complete=1 admitted=1",
+            "retirement-status pds1 references=blocked claimedArrivals=1 provisioning=1 active=0 retainedSources=1",
+            "retire-refused pds1 PdsRetirementBlocked",
+            "registry_admin drain-cancel pds1",
+            "restart_entryway_observed\n    staged_drain_phase recover",
+            "retirement-status pds1 references=blocked active=1 claimedArrivals=0 retainedSources=1",
+        ]
+        staged_positions = [staged_drain.index(step) for step in staged_order]
+        self.assertEqual(staged_positions, sorted(staged_positions))
+        self.assertGreater(
+            staged_drain.rindex("retire-refused pds1 PdsRetirementBlocked"),
+            staged_positions[-1],
+        )
         run = block(local, "\n  _incoming-mode-change-run)\n", "\n    ;;\n")
         order = ["registry_admin show pds1 activeRevision=1 staged=false", "mode_phase unclaimed",
                  "change_mode staged", "activeRevision=2 staged=true", "mode_phase after-staged",
