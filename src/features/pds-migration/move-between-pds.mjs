@@ -2123,6 +2123,20 @@ export async function createAccountMigration({
       );
     return row;
   };
+  const isDepartureHeld = async (did) => {
+    if (typeof accounts.readCurrentDepartureHold === "function")
+      return Boolean(await accounts.readCurrentDepartureHold(did));
+    if (typeof db.read !== "function") return false;
+    const account = (await db.read("accounts")).find(
+      (entry) => entry.did === did,
+    );
+    if (!account) return false;
+    return (await db.read("account_departure_holds")).some(
+      (hold) =>
+        hold.did === did &&
+        hold.hosting_generation === account.hosting_generation,
+    );
+  };
   /** What a drain move for this id must do. One id names one move for good: a
    * replay answers that move's saved outcome and never admits a second move. */
   const planDrainMove = async ({
@@ -2166,7 +2180,11 @@ export async function createAccountMigration({
         409,
       );
     const row = await managedAccount(did);
-    if (row.pdsId !== sourcePdsId || row.status !== "active") {
+    if (
+      row.pdsId !== sourcePdsId ||
+      row.status !== "active" ||
+      (await isDepartureHeld(did))
+    ) {
       // The account may have completed this very move since the history
       // was read.
       const saved = await db.get("migration:history", transferId);
@@ -2174,7 +2192,7 @@ export async function createAccountMigration({
         return { complete: saved };
       throw error(
         "DrainAccountIneligible",
-        "Only an active account on the drained host can be moved",
+        "Only an active, unheld account on the drained host can be moved",
         409,
       );
     }

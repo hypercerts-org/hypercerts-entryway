@@ -66,7 +66,101 @@ export function createPdsDrainStore(
     drains = db.tables.pds_host_drains,
     items = db.tables.pds_host_drain_items,
     accounts = db.tables.accounts,
+    holds = db.tables.account_departure_holds,
     journal = db.tables.key_value_state;
+
+  async function hasActiveHold(
+    did: string,
+    hostingGeneration: number,
+  ): Promise<boolean> {
+    const rows = await db.read("account_departure_holds", {
+      where: and(
+        eq(holds.did, did),
+        eq(holds.hosting_generation, hostingGeneration),
+      ),
+      limit: 1,
+    });
+    return rows.length > 0;
+  }
+
+  async function isHeldAccount(did: string): Promise<boolean> {
+    const [account] = await db.read("accounts", {
+      where: eq(accounts.did, did),
+      limit: 1,
+    });
+    if (!account) return false;
+    return hasActiveHold(account.did, account.hosting_generation);
+  }
+
+  /** Cancels any unstarted open item whose account now carries a departure
+   * hold on its current hosting generation. Items whose move already started
+   * (a row exists in `migration:history`) are left to reconciliation. */
+  async function releaseHeldUnstarted(
+    run: StoredRow<"pds_host_drains">,
+  ): Promise<void> {
+    const open = await db.read("pds_host_drain_items", {
+      where: and(
+        eq(items.drain_id, run.id),
+        inArray(items.state, ["pending", "admitted"]),
+      ),
+    });
+    if (open.length === 0) return;
+    const openDids = open.map((item) => item.did);
+    const heldRows = await db.read("account_departure_holds", {
+      where: inArray(holds.did, openDids),
+    });
+    if (heldRows.length === 0) return;
+    const heldKeys = new Set(
+      heldRows.map((hold) => `${hold.did}\0${hold.hosting_generation}`),
+    );
+    const accountRows = await db.read("accounts", {
+      where: inArray(accounts.did, openDids),
+    });
+    const heldDids = new Set(
+      accountRows
+        .filter((account) =>
+          heldKeys.has(`${account.did}\0${account.hosting_generation}`),
+        )
+        .map((account) => account.did),
+    );
+    if (heldDids.size === 0) return;
+    const heldItems = open.filter((item) => heldDids.has(item.did));
+    const withTransfer = heldItems
+      .map((item) => item.transfer_id)
+      .filter((id): id is string => id !== null);
+    const started = new Set(
+      withTransfer.length === 0
+        ? []
+        : (
+            await db.read("key_value_state", {
+              where: and(
+                eq(journal.namespace, "migration:history"),
+                inArray(journal.key, withTransfer),
+              ),
+            })
+          ).map((row) => row.key),
+    );
+    const releasable = heldItems.filter(
+      (item) => item.transfer_id === null || !started.has(item.transfer_id),
+    );
+    if (releasable.length === 0) return;
+    await db.update(
+      "pds_host_drain_items",
+      {
+        state: "cancelled",
+        last_error_code: null,
+        updated_at: await db.databaseTime(),
+      },
+      and(
+        eq(items.drain_id, run.id),
+        inArray(
+          items.did,
+          releasable.map((item) => item.did),
+        ),
+        inArray(items.state, ["pending", "admitted"]),
+      )!,
+    );
+  }
 
   async function summarize(
     run: StoredRow<"pds_host_drains">,
@@ -147,9 +241,9 @@ export function createPdsDrainStore(
     });
     return last;
   }
-  /** Live accounts on the run's host that have no item for the run: `deleted`
-   * and `departed` rows are left out. Reading every item and filtering in
-   * memory needs no dialect-specific SQL. */
+  /** Live, unheld accounts on the run's host that have no item for the run:
+   * `deleted`, `departed`, and departure-held rows are left out. Reading every
+   * item and filtering in memory needs no dialect-specific SQL. */
   async function untrackedAccounts(
     run: StoredRow<"pds_host_drains">,
   ): Promise<StoredRow<"accounts">[]> {
@@ -167,7 +261,22 @@ export function createPdsDrainStore(
       ),
       orderBy: [asc(accounts.sequence)],
     });
-    return live.filter((account) => !known.has(account.did));
+    if (live.length === 0) return [];
+    const heldKeys = new Set(
+      (
+        await db.read("account_departure_holds", {
+          where: inArray(
+            holds.did,
+            live.map((account) => account.did),
+          ),
+        })
+      ).map((hold) => `${hold.did}\0${hold.hosting_generation}`),
+    );
+    return live.filter(
+      (account) =>
+        !known.has(account.did) &&
+        !heldKeys.has(`${account.did}\0${account.hosting_generation}`),
+    );
   }
   /** Pending item for every live account on the host that has none. The count
    * is exact: callers run inside a serialized top-level transaction, so no
@@ -325,7 +434,11 @@ export function createPdsDrainStore(
       });
     },
     async topUp(drainId) {
-      return db.transact(async () => addMissingItems(await activeRun(drainId)));
+      return db.transact(async () => {
+        const run = await activeRun(drainId);
+        await releaseHeldUnstarted(run);
+        return addMissingItems(run);
+      });
     },
     async read(hostId) {
       return db.transact(async () => {
@@ -411,6 +524,7 @@ export function createPdsDrainStore(
         throw new Error("InvalidPdsDrainRequest");
       await db.transact(async () => {
         await activeRun(drainId);
+        if (await isHeldAccount(did)) throw new Error("PdsDrainConflict");
         const [holder] = await db.read("pds_host_drain_items", {
           where: eq(items.transfer_id, transferId),
         });
@@ -540,7 +654,11 @@ export function createPdsDrainStore(
           ),
           limit: 1,
         });
-        if (live.length > 0) return false;
+        if (
+          live.length > 0 &&
+          !(await hasActiveHold(live[0]!.did, live[0]!.hosting_generation))
+        )
+          return false;
         const changed = await db.update(
           "pds_host_drain_items",
           {
@@ -612,6 +730,7 @@ export function createPdsDrainStore(
       });
       if (item?.state !== "admitted" || item.transfer_id !== transferId)
         throw new Error("PdsDrainConflict");
+      if (await isHeldAccount(did)) throw new Error("PdsDrainConflict");
     },
     async cancel(hostId, drainId, expectedVersion) {
       if (

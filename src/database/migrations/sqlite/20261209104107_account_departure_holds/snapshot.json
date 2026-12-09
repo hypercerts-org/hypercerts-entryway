@@ -1,0 +1,7046 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "id": "73f13b4f-d566-4264-84f6-c972cae945c6",
+  "prevIds": [
+    "597b29d8-2e29-4b99-93cc-eb2279a8ff6c"
+  ],
+  "ddl": [
+    {
+      "name": "account",
+      "entityType": "tables"
+    },
+    {
+      "name": "account_bindings",
+      "entityType": "tables"
+    },
+    {
+      "name": "account_departure_holds",
+      "entityType": "tables"
+    },
+    {
+      "name": "account_departures",
+      "entityType": "tables"
+    },
+    {
+      "name": "accounts",
+      "entityType": "tables"
+    },
+    {
+      "name": "active_did_transfers",
+      "entityType": "tables"
+    },
+    {
+      "name": "admin_oauth_store",
+      "entityType": "tables"
+    },
+    {
+      "name": "admin_seed_state",
+      "entityType": "tables"
+    },
+    {
+      "name": "admin_sessions",
+      "entityType": "tables"
+    },
+    {
+      "name": "admins",
+      "entityType": "tables"
+    },
+    {
+      "name": "arrival_attempts",
+      "entityType": "tables"
+    },
+    {
+      "name": "arrival_code",
+      "entityType": "tables"
+    },
+    {
+      "name": "arrival_families",
+      "entityType": "tables"
+    },
+    {
+      "name": "arrival_replay",
+      "entityType": "tables"
+    },
+    {
+      "name": "arrival_reservations",
+      "entityType": "tables"
+    },
+    {
+      "name": "arrival_signed_operations",
+      "entityType": "tables"
+    },
+    {
+      "name": "arrivals",
+      "entityType": "tables"
+    },
+    {
+      "name": "authority_operations",
+      "entityType": "tables"
+    },
+    {
+      "name": "authority_phase",
+      "entityType": "tables"
+    },
+    {
+      "name": "authority_phase_events",
+      "entityType": "tables"
+    },
+    {
+      "name": "backup_emails",
+      "entityType": "tables"
+    },
+    {
+      "name": "custody_history",
+      "entityType": "tables"
+    },
+    {
+      "name": "custody_observations",
+      "entityType": "tables"
+    },
+    {
+      "name": "custody_operations",
+      "entityType": "tables"
+    },
+    {
+      "name": "email_claims",
+      "entityType": "tables"
+    },
+    {
+      "name": "external_operation_attempts",
+      "entityType": "tables"
+    },
+    {
+      "name": "handle_claims",
+      "entityType": "tables"
+    },
+    {
+      "name": "key_value_state",
+      "entityType": "tables"
+    },
+    {
+      "name": "mail_outbox",
+      "entityType": "tables"
+    },
+    {
+      "name": "migration_checkpoint",
+      "entityType": "tables"
+    },
+    {
+      "name": "migration_custody_inventory",
+      "entityType": "tables"
+    },
+    {
+      "name": "migration_reservations",
+      "entityType": "tables"
+    },
+    {
+      "name": "migration_snapshot_manifest",
+      "entityType": "tables"
+    },
+    {
+      "name": "migration_workflow",
+      "entityType": "tables"
+    },
+    {
+      "name": "operation_admissions",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_health_incidents",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_health_notices",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_health_sweep",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_host_checks",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_host_credential_requests",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_host_credentials",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_host_drain_items",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_host_drains",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_host_enrollment_events",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_host_health",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_host_lifecycle_events",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_host_manifests",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_host_retention_releases",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_host_revisions",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_host_stage_requests",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_host_verifier_policies",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_hosts",
+      "entityType": "tables"
+    },
+    {
+      "name": "pds_placement_reservations",
+      "entityType": "tables"
+    },
+    {
+      "name": "session",
+      "entityType": "tables"
+    },
+    {
+      "name": "user",
+      "entityType": "tables"
+    },
+    {
+      "name": "verification",
+      "entityType": "tables"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "account"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "accountId",
+      "entityType": "columns",
+      "table": "account"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "providerId",
+      "entityType": "columns",
+      "table": "account"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "userId",
+      "entityType": "columns",
+      "table": "account"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "accessToken",
+      "entityType": "columns",
+      "table": "account"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "refreshToken",
+      "entityType": "columns",
+      "table": "account"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "idToken",
+      "entityType": "columns",
+      "table": "account"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "accessTokenExpiresAt",
+      "entityType": "columns",
+      "table": "account"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "refreshTokenExpiresAt",
+      "entityType": "columns",
+      "table": "account"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "scope",
+      "entityType": "columns",
+      "table": "account"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "password",
+      "entityType": "columns",
+      "table": "account"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "createdAt",
+      "entityType": "columns",
+      "table": "account"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "updatedAt",
+      "entityType": "columns",
+      "table": "account"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "account_bindings"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "user_id",
+      "entityType": "columns",
+      "table": "account_bindings"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "account_departure_holds"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "hosting_generation",
+      "entityType": "columns",
+      "table": "account_departure_holds"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_host_id",
+      "entityType": "columns",
+      "table": "account_departure_holds"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_revision",
+      "entityType": "columns",
+      "table": "account_departure_holds"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operation_id",
+      "entityType": "columns",
+      "table": "account_departure_holds"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "reason",
+      "entityType": "columns",
+      "table": "account_departure_holds"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "observed_head_cid",
+      "entityType": "columns",
+      "table": "account_departure_holds"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at_ms",
+      "entityType": "columns",
+      "table": "account_departure_holds"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "updated_at_ms",
+      "entityType": "columns",
+      "table": "account_departure_holds"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "hosting_generation",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_host_id",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_saved_revision",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_effective_revision",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_service_did",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_plc_endpoint",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "inactive_request_origin",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "verifier_policy_generation",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "verifier_policy_fingerprint",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "inactive_deactivated_at",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "placement_anchor_cid",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "predecessor_cid",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "move_cid",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "registration_operation_id",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "signing_operation_id",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "settlement_operation_id",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "signing_event_id",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "pre_sign_observation_id",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "observation_id",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "head_before_cid",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "head_after_cid",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "before_read_at_ms",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "inactive_read_at_ms",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "after_read_at_ms",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "settlement_attempt_id",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "settlement_fence",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "cutoff_at_ms",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "proof_version",
+      "entityType": "columns",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "accounts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "email",
+      "entityType": "columns",
+      "table": "accounts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "handle",
+      "entityType": "columns",
+      "table": "accounts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "pds_id",
+      "entityType": "columns",
+      "table": "accounts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "status",
+      "entityType": "columns",
+      "table": "accounts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "data",
+      "entityType": "columns",
+      "table": "accounts"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "sequence",
+      "entityType": "columns",
+      "table": "accounts"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "1",
+      "generated": null,
+      "name": "hosting_generation",
+      "entityType": "columns",
+      "table": "accounts"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "active_did_transfers"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operation_id",
+      "entityType": "columns",
+      "table": "active_did_transfers"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "transfer_kind",
+      "entityType": "columns",
+      "table": "active_did_transfers"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "kind",
+      "entityType": "columns",
+      "table": "admin_oauth_store"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "key",
+      "entityType": "columns",
+      "table": "admin_oauth_store"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "value",
+      "entityType": "columns",
+      "table": "admin_oauth_store"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "expires_at",
+      "entityType": "columns",
+      "table": "admin_oauth_store"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "admin_seed_state"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "seed_did",
+      "entityType": "columns",
+      "table": "admin_seed_state"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "seeded_at",
+      "entityType": "columns",
+      "table": "admin_seed_state"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "admin_sessions"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "admin_sessions"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "handle",
+      "entityType": "columns",
+      "table": "admin_sessions"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "csrf",
+      "entityType": "columns",
+      "table": "admin_sessions"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "admin_sessions"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "expires_at",
+      "entityType": "columns",
+      "table": "admin_sessions"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "admins"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "added_by_did",
+      "entityType": "columns",
+      "table": "admins"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "admins"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "attempt_binding",
+      "entityType": "columns",
+      "table": "arrival_attempts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "ownership_operation_id",
+      "entityType": "columns",
+      "table": "arrival_attempts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "attempt_id",
+      "entityType": "columns",
+      "table": "arrival_attempts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operation_id",
+      "entityType": "columns",
+      "table": "arrival_attempts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "reason",
+      "entityType": "columns",
+      "table": "arrival_attempts"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "recorded_at",
+      "entityType": "columns",
+      "table": "arrival_attempts"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "fence",
+      "entityType": "columns",
+      "table": "arrival_attempts"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operation_id",
+      "entityType": "columns",
+      "table": "arrival_code"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "code_hash",
+      "entityType": "columns",
+      "table": "arrival_code"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "generation",
+      "entityType": "columns",
+      "table": "arrival_code"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "issued_at",
+      "entityType": "columns",
+      "table": "arrival_code"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "expires_at",
+      "entityType": "columns",
+      "table": "arrival_code"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "family_id",
+      "entityType": "columns",
+      "table": "arrival_families"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operation_id",
+      "entityType": "columns",
+      "table": "arrival_families"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "pds_id",
+      "entityType": "columns",
+      "table": "arrival_families"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "arrival_families"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "revoked_at",
+      "entityType": "columns",
+      "table": "arrival_families"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operation_id",
+      "entityType": "columns",
+      "table": "arrival_replay"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "method",
+      "entityType": "columns",
+      "table": "arrival_replay"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "arrival_replay"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "user_id",
+      "entityType": "columns",
+      "table": "arrival_replay"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "credential_issuer",
+      "entityType": "columns",
+      "table": "arrival_replay"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "credential_jti",
+      "entityType": "columns",
+      "table": "arrival_replay"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "request_digest",
+      "entityType": "columns",
+      "table": "arrival_replay"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "generation",
+      "entityType": "columns",
+      "table": "arrival_replay"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "accepted_at",
+      "entityType": "columns",
+      "table": "arrival_replay"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operation_id",
+      "entityType": "columns",
+      "table": "arrival_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "signing_key",
+      "entityType": "columns",
+      "table": "arrival_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "kem_key",
+      "entityType": "columns",
+      "table": "arrival_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "uncertain_reason",
+      "entityType": "columns",
+      "table": "arrival_reservations"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "uncertain_at",
+      "entityType": "columns",
+      "table": "arrival_reservations"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "recorded_at",
+      "entityType": "columns",
+      "table": "arrival_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operation_id",
+      "entityType": "columns",
+      "table": "arrival_signed_operations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "kind",
+      "entityType": "columns",
+      "table": "arrival_signed_operations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "arrival_signed_operations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "cid",
+      "entityType": "columns",
+      "table": "arrival_signed_operations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operation",
+      "entityType": "columns",
+      "table": "arrival_signed_operations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "kind_operation_cid",
+      "entityType": "columns",
+      "table": "arrival_signed_operations"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "recorded_at",
+      "entityType": "columns",
+      "table": "arrival_signed_operations"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operation_id",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did_root",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "claim_operation_id",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "active",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "user_id",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "email",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "handle",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "pds_id",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "pds_revision",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "false",
+      "generated": null,
+      "name": "staged_incoming_migration",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "endpoint",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "plc_endpoint",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_plc_head",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_endpoint",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "canonical_handoff_cid",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_predecessor",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_facts",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "approved_rotation_keys",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "recovery_key",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "version",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "generation",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "updated_at",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "cancelled_at",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "provisioned_at",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "deactivated_at",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "bound_at",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "activation_method",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "activation_at",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "activation_receipt_hash",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "completed_at",
+      "entityType": "columns",
+      "table": "arrivals"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "authority_operations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "kind",
+      "entityType": "columns",
+      "table": "authority_operations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "request_digest",
+      "entityType": "columns",
+      "table": "authority_operations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "state",
+      "entityType": "columns",
+      "table": "authority_operations"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "worker_id",
+      "entityType": "columns",
+      "table": "authority_operations"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "attempt_id",
+      "entityType": "columns",
+      "table": "authority_operations"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "fence",
+      "entityType": "columns",
+      "table": "authority_operations"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "attempt_count",
+      "entityType": "columns",
+      "table": "authority_operations"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "lease_expires_at",
+      "entityType": "columns",
+      "table": "authority_operations"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "pending",
+      "entityType": "columns",
+      "table": "authority_operations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "phase",
+      "entityType": "columns",
+      "table": "authority_operations"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "expected_state",
+      "entityType": "columns",
+      "table": "authority_operations"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_error_code",
+      "entityType": "columns",
+      "table": "authority_operations"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "authority_operations"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "updated_at",
+      "entityType": "columns",
+      "table": "authority_operations"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "authority_phase"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "phase",
+      "entityType": "columns",
+      "table": "authority_phase"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "generation",
+      "entityType": "columns",
+      "table": "authority_phase"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "command_key",
+      "entityType": "columns",
+      "table": "authority_phase_events"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "expected_generation",
+      "entityType": "columns",
+      "table": "authority_phase_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "phase",
+      "entityType": "columns",
+      "table": "authority_phase_events"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "generation",
+      "entityType": "columns",
+      "table": "authority_phase_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "principal_class",
+      "entityType": "columns",
+      "table": "authority_phase_events"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "authority_phase_events"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "email",
+      "entityType": "columns",
+      "table": "backup_emails"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "backup_emails"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "backup_emails"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "custody_history"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "custody_history"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "cid",
+      "entityType": "columns",
+      "table": "custody_history"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "kind",
+      "entityType": "columns",
+      "table": "custody_history"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "supporting_observation_id",
+      "entityType": "columns",
+      "table": "custody_history"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operation_id",
+      "entityType": "columns",
+      "table": "custody_history"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "provenance",
+      "entityType": "columns",
+      "table": "custody_history"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "at",
+      "entityType": "columns",
+      "table": "custody_history"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "custody_observations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "custody_observations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "directory",
+      "entityType": "columns",
+      "table": "custody_observations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "value",
+      "entityType": "columns",
+      "table": "custody_observations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "custody_operations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "cid",
+      "entityType": "columns",
+      "table": "custody_operations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operation",
+      "entityType": "columns",
+      "table": "custody_operations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "email",
+      "entityType": "columns",
+      "table": "email_claims"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "email_claims"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "purpose",
+      "entityType": "columns",
+      "table": "email_claims"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "external_operation_attempts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operation_id",
+      "entityType": "columns",
+      "table": "external_operation_attempts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "step",
+      "entityType": "columns",
+      "table": "external_operation_attempts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "execution_attempt_id",
+      "entityType": "columns",
+      "table": "external_operation_attempts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "worker_id",
+      "entityType": "columns",
+      "table": "external_operation_attempts"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "fence",
+      "entityType": "columns",
+      "table": "external_operation_attempts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "target",
+      "entityType": "columns",
+      "table": "external_operation_attempts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "method",
+      "entityType": "columns",
+      "table": "external_operation_attempts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "intent_digest",
+      "entityType": "columns",
+      "table": "external_operation_attempts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "state",
+      "entityType": "columns",
+      "table": "external_operation_attempts"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "result",
+      "entityType": "columns",
+      "table": "external_operation_attempts"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "recovery",
+      "entityType": "columns",
+      "table": "external_operation_attempts"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "external_operation_attempts"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "updated_at",
+      "entityType": "columns",
+      "table": "external_operation_attempts"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "handle",
+      "entityType": "columns",
+      "table": "handle_claims"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "handle_claims"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "namespace",
+      "entityType": "columns",
+      "table": "key_value_state"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "key",
+      "entityType": "columns",
+      "table": "key_value_state"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "value",
+      "entityType": "columns",
+      "table": "key_value_state"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "recipient",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "purpose",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "code",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "subject",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "text",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "message_kind",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "proof_token",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "state",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_error_code",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "expires_at",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "attempt_count",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "next_attempt_at",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "delivered_at",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "claim_owner",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "claim_attempt",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "claim_version",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "lease_expires_at",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "false",
+      "generated": null,
+      "name": "delivery_uncertain",
+      "entityType": "columns",
+      "table": "mail_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": true,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "migration_checkpoint"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "workflow_id",
+      "entityType": "columns",
+      "table": "migration_checkpoint"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "phase",
+      "entityType": "columns",
+      "table": "migration_checkpoint"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "command_id",
+      "entityType": "columns",
+      "table": "migration_checkpoint"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "migration_checkpoint"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "migration_custody_inventory"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "value",
+      "entityType": "columns",
+      "table": "migration_custody_inventory"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "updated_at",
+      "entityType": "columns",
+      "table": "migration_custody_inventory"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "workflow_id",
+      "entityType": "columns",
+      "table": "migration_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "migration_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "handle",
+      "entityType": "columns",
+      "table": "migration_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "email",
+      "entityType": "columns",
+      "table": "migration_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "user_id",
+      "entityType": "columns",
+      "table": "migration_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "migration_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "target_pds_id",
+      "entityType": "columns",
+      "table": "migration_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "target_pds_url",
+      "entityType": "columns",
+      "table": "migration_reservations"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "target_pds_revision",
+      "entityType": "columns",
+      "table": "migration_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "state",
+      "entityType": "columns",
+      "table": "migration_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "migration_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "workflow_id",
+      "entityType": "columns",
+      "table": "migration_snapshot_manifest"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "manifest",
+      "entityType": "columns",
+      "table": "migration_snapshot_manifest"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "migration_workflow"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "migration_workflow"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "active_did",
+      "entityType": "columns",
+      "table": "migration_workflow"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "authority_operation_id",
+      "entityType": "columns",
+      "table": "migration_workflow"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "version",
+      "entityType": "columns",
+      "table": "migration_workflow"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "value",
+      "entityType": "columns",
+      "table": "migration_workflow"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "resource",
+      "entityType": "columns",
+      "table": "operation_admissions"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operation_id",
+      "entityType": "columns",
+      "table": "operation_admissions"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "pds_health_incidents"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "host_id",
+      "entityType": "columns",
+      "table": "pds_health_incidents"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "revision",
+      "entityType": "columns",
+      "table": "pds_health_incidents"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "generation",
+      "entityType": "columns",
+      "table": "pds_health_incidents"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "cause",
+      "entityType": "columns",
+      "table": "pds_health_incidents"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "opened_at",
+      "entityType": "columns",
+      "table": "pds_health_incidents"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "closed_at",
+      "entityType": "columns",
+      "table": "pds_health_incidents"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "state",
+      "entityType": "columns",
+      "table": "pds_health_incidents"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "pds_health_notices"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "incident_id",
+      "entityType": "columns",
+      "table": "pds_health_notices"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "phase",
+      "entityType": "columns",
+      "table": "pds_health_notices"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "role",
+      "entityType": "columns",
+      "table": "pds_health_notices"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "recipient",
+      "entityType": "columns",
+      "table": "pds_health_notices"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "outbox_id",
+      "entityType": "columns",
+      "table": "pds_health_notices"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "pds_health_notices"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "pds_health_sweep"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "generation",
+      "entityType": "columns",
+      "table": "pds_health_sweep"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "claim_id",
+      "entityType": "columns",
+      "table": "pds_health_sweep"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "lease_expires_at",
+      "entityType": "columns",
+      "table": "pds_health_sweep"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_clock",
+      "entityType": "columns",
+      "table": "pds_health_sweep"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "cursor",
+      "entityType": "columns",
+      "table": "pds_health_sweep"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "host_id",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "attempt_id",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "generation",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "attempt_revision",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "expires_at",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "started_at",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_revision",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_receipt_id",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "manifest_fingerprint",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "verifier_version",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "verifier_policy_fingerprint",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "verifier_policy_generation",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "completed_at",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "receipt_expires_at",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "observed_at",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "public_did_ok",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "internal_did_ok",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "public_metadata_ok",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "internal_metadata_ok",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "admin_attempted",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "admin_ok",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "reason",
+      "entityType": "columns",
+      "table": "pds_host_checks"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "host_id",
+      "entityType": "columns",
+      "table": "pds_host_credential_requests"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "idempotency_key",
+      "entityType": "columns",
+      "table": "pds_host_credential_requests"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "key_id",
+      "entityType": "columns",
+      "table": "pds_host_credential_requests"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "digest",
+      "entityType": "columns",
+      "table": "pds_host_credential_requests"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "revision",
+      "entityType": "columns",
+      "table": "pds_host_credential_requests"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "host_id",
+      "entityType": "columns",
+      "table": "pds_host_credentials"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "revision",
+      "entityType": "columns",
+      "table": "pds_host_credentials"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "key_id",
+      "entityType": "columns",
+      "table": "pds_host_credentials"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "nonce",
+      "entityType": "columns",
+      "table": "pds_host_credentials"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "ciphertext",
+      "entityType": "columns",
+      "table": "pds_host_credentials"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "tag",
+      "entityType": "columns",
+      "table": "pds_host_credentials"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "inbound_digest",
+      "entityType": "columns",
+      "table": "pds_host_credentials"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "inbound_revoked_at",
+      "entityType": "columns",
+      "table": "pds_host_credentials"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "drain_id",
+      "entityType": "columns",
+      "table": "pds_host_drain_items"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "did",
+      "entityType": "columns",
+      "table": "pds_host_drain_items"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "state",
+      "entityType": "columns",
+      "table": "pds_host_drain_items"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "transfer_id",
+      "entityType": "columns",
+      "table": "pds_host_drain_items"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_error_code",
+      "entityType": "columns",
+      "table": "pds_host_drain_items"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "pds_host_drain_items"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "updated_at",
+      "entityType": "columns",
+      "table": "pds_host_drain_items"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "pds_host_drains"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "host_id",
+      "entityType": "columns",
+      "table": "pds_host_drains"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "target_host_id",
+      "entityType": "columns",
+      "table": "pds_host_drains"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "state",
+      "entityType": "columns",
+      "table": "pds_host_drains"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "version",
+      "entityType": "columns",
+      "table": "pds_host_drains"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "command_key",
+      "entityType": "columns",
+      "table": "pds_host_drains"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "request",
+      "entityType": "columns",
+      "table": "pds_host_drains"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "pds_host_drains"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "updated_at",
+      "entityType": "columns",
+      "table": "pds_host_drains"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "ended_at",
+      "entityType": "columns",
+      "table": "pds_host_drains"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "host_id",
+      "entityType": "columns",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "revision",
+      "entityType": "columns",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "kind",
+      "entityType": "columns",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "principal_class",
+      "entityType": "columns",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "idempotency_key",
+      "entityType": "columns",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "request",
+      "entityType": "columns",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "receipt_id",
+      "entityType": "columns",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "attestation_id",
+      "entityType": "columns",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "generation",
+      "entityType": "columns",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "policy_generation",
+      "entityType": "columns",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "manifest_fingerprint",
+      "entityType": "columns",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "receipt_snapshot",
+      "entityType": "columns",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "expires_at",
+      "entityType": "columns",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "result",
+      "entityType": "columns",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "host_id",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "revision",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "generation",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "claim_id",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "claim_expires_at",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "claim_started_at",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "next_sample_at",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "policy_generation",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "policy_fingerprint",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "observed_at",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "monitor_observed_at",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "completed_at",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "public_ok",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "internal_ok",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "failures",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "successes",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "state",
+      "entityType": "columns",
+      "table": "pds_host_health"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "pds_host_lifecycle_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "host_id",
+      "entityType": "columns",
+      "table": "pds_host_lifecycle_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "command_key",
+      "entityType": "columns",
+      "table": "pds_host_lifecycle_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "request",
+      "entityType": "columns",
+      "table": "pds_host_lifecycle_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "result",
+      "entityType": "columns",
+      "table": "pds_host_lifecycle_events"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "pds_host_lifecycle_events"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "host_id",
+      "entityType": "columns",
+      "table": "pds_host_manifests"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "revision",
+      "entityType": "columns",
+      "table": "pds_host_manifests"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "manifest",
+      "entityType": "columns",
+      "table": "pds_host_manifests"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "fingerprint",
+      "entityType": "columns",
+      "table": "pds_host_manifests"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "pds_host_retention_releases"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "host_id",
+      "entityType": "columns",
+      "table": "pds_host_retention_releases"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "command_key",
+      "entityType": "columns",
+      "table": "pds_host_retention_releases"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "request",
+      "entityType": "columns",
+      "table": "pds_host_retention_releases"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "retained_sources",
+      "entityType": "columns",
+      "table": "pds_host_retention_releases"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "reserved_keys",
+      "entityType": "columns",
+      "table": "pds_host_retention_releases"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "deleted_accounts",
+      "entityType": "columns",
+      "table": "pds_host_retention_releases"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "digest",
+      "entityType": "columns",
+      "table": "pds_host_retention_releases"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "pds_host_retention_releases"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "host_id",
+      "entityType": "columns",
+      "table": "pds_host_revisions"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "revision",
+      "entityType": "columns",
+      "table": "pds_host_revisions"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "service_did",
+      "entityType": "columns",
+      "table": "pds_host_revisions"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "public_url",
+      "entityType": "columns",
+      "table": "pds_host_revisions"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "internal_url",
+      "entityType": "columns",
+      "table": "pds_host_revisions"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "false",
+      "generated": null,
+      "name": "staged_incoming_migration",
+      "entityType": "columns",
+      "table": "pds_host_revisions"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "configured_order",
+      "entityType": "columns",
+      "table": "pds_host_revisions"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "host_id",
+      "entityType": "columns",
+      "table": "pds_host_stage_requests"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "idempotency_key",
+      "entityType": "columns",
+      "table": "pds_host_stage_requests"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "request",
+      "entityType": "columns",
+      "table": "pds_host_stage_requests"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "revision",
+      "entityType": "columns",
+      "table": "pds_host_stage_requests"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "host_id",
+      "entityType": "columns",
+      "table": "pds_host_verifier_policies"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "revision",
+      "entityType": "columns",
+      "table": "pds_host_verifier_policies"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "generation",
+      "entityType": "columns",
+      "table": "pds_host_verifier_policies"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "fingerprint",
+      "entityType": "columns",
+      "table": "pds_host_verifier_policies"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "pds_hosts"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "revision",
+      "entityType": "columns",
+      "table": "pds_hosts"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "configured_order",
+      "entityType": "columns",
+      "table": "pds_hosts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "association",
+      "entityType": "columns",
+      "table": "pds_hosts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "lifecycle",
+      "entityType": "columns",
+      "table": "pds_hosts"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "lifecycle_version",
+      "entityType": "columns",
+      "table": "pds_hosts"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "active_revision",
+      "entityType": "columns",
+      "table": "pds_hosts"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "staged_revision",
+      "entityType": "columns",
+      "table": "pds_hosts"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "pds_placement_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operation_id",
+      "entityType": "columns",
+      "table": "pds_placement_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "purpose",
+      "entityType": "columns",
+      "table": "pds_placement_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "intent",
+      "entityType": "columns",
+      "table": "pds_placement_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "requested_host_id",
+      "entityType": "columns",
+      "table": "pds_placement_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "host_id",
+      "entityType": "columns",
+      "table": "pds_placement_reservations"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "revision",
+      "entityType": "columns",
+      "table": "pds_placement_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "target",
+      "entityType": "columns",
+      "table": "pds_placement_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "public_target",
+      "entityType": "columns",
+      "table": "pds_placement_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "target_steps",
+      "entityType": "columns",
+      "table": "pds_placement_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "state",
+      "entityType": "columns",
+      "table": "pds_placement_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "dispatch_input",
+      "entityType": "columns",
+      "table": "pds_placement_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "first_attempt_id",
+      "entityType": "columns",
+      "table": "pds_placement_reservations"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "pds_placement_reservations"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "session"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "expiresAt",
+      "entityType": "columns",
+      "table": "session"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "token",
+      "entityType": "columns",
+      "table": "session"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "createdAt",
+      "entityType": "columns",
+      "table": "session"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "updatedAt",
+      "entityType": "columns",
+      "table": "session"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "ipAddress",
+      "entityType": "columns",
+      "table": "session"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "userAgent",
+      "entityType": "columns",
+      "table": "session"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "userId",
+      "entityType": "columns",
+      "table": "session"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "user"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "name",
+      "entityType": "columns",
+      "table": "user"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "email",
+      "entityType": "columns",
+      "table": "user"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "false",
+      "generated": null,
+      "name": "emailVerified",
+      "entityType": "columns",
+      "table": "user"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "image",
+      "entityType": "columns",
+      "table": "user"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "createdAt",
+      "entityType": "columns",
+      "table": "user"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "updatedAt",
+      "entityType": "columns",
+      "table": "user"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "verification"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "identifier",
+      "entityType": "columns",
+      "table": "verification"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "value",
+      "entityType": "columns",
+      "table": "verification"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "expiresAt",
+      "entityType": "columns",
+      "table": "verification"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "createdAt",
+      "entityType": "columns",
+      "table": "verification"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "updatedAt",
+      "entityType": "columns",
+      "table": "verification"
+    },
+    {
+      "columns": [
+        "userId"
+      ],
+      "tableTo": "user",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_account_userId_user_id_fk",
+      "entityType": "fks",
+      "table": "account"
+    },
+    {
+      "columns": [
+        "did"
+      ],
+      "tableTo": "accounts",
+      "columnsTo": [
+        "did"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_account_bindings_did_accounts_did_fk",
+      "entityType": "fks",
+      "table": "account_bindings"
+    },
+    {
+      "columns": [
+        "user_id"
+      ],
+      "tableTo": "user",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_account_bindings_user_id_user_id_fk",
+      "entityType": "fks",
+      "table": "account_bindings"
+    },
+    {
+      "columns": [
+        "did"
+      ],
+      "tableTo": "accounts",
+      "columnsTo": [
+        "did"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_account_departure_holds_did_accounts_did_fk",
+      "entityType": "fks",
+      "table": "account_departure_holds"
+    },
+    {
+      "columns": [
+        "operation_id"
+      ],
+      "tableTo": "authority_operations",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_account_departure_holds_operation_id_authority_operations_id_fk",
+      "entityType": "fks",
+      "table": "account_departure_holds"
+    },
+    {
+      "columns": [
+        "source_host_id",
+        "source_revision"
+      ],
+      "tableTo": "pds_host_revisions",
+      "columnsTo": [
+        "host_id",
+        "revision"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": true,
+      "name": "departure_hold_source_revision_fk",
+      "entityType": "fks",
+      "table": "account_departure_holds"
+    },
+    {
+      "columns": [
+        "did"
+      ],
+      "tableTo": "accounts",
+      "columnsTo": [
+        "did"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_account_departures_did_accounts_did_fk",
+      "entityType": "fks",
+      "table": "account_departures"
+    },
+    {
+      "columns": [
+        "registration_operation_id"
+      ],
+      "tableTo": "authority_operations",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_account_departures_registration_operation_id_authority_operations_id_fk",
+      "entityType": "fks",
+      "table": "account_departures"
+    },
+    {
+      "columns": [
+        "signing_operation_id"
+      ],
+      "tableTo": "authority_operations",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_account_departures_signing_operation_id_authority_operations_id_fk",
+      "entityType": "fks",
+      "table": "account_departures"
+    },
+    {
+      "columns": [
+        "settlement_operation_id"
+      ],
+      "tableTo": "authority_operations",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_account_departures_settlement_operation_id_authority_operations_id_fk",
+      "entityType": "fks",
+      "table": "account_departures"
+    },
+    {
+      "columns": [
+        "source_host_id",
+        "source_saved_revision"
+      ],
+      "tableTo": "pds_host_revisions",
+      "columnsTo": [
+        "host_id",
+        "revision"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": true,
+      "name": "departure_source_saved_revision_fk",
+      "entityType": "fks",
+      "table": "account_departures"
+    },
+    {
+      "columns": [
+        "source_host_id",
+        "source_effective_revision"
+      ],
+      "tableTo": "pds_host_revisions",
+      "columnsTo": [
+        "host_id",
+        "revision"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": true,
+      "name": "departure_source_effective_revision_fk",
+      "entityType": "fks",
+      "table": "account_departures"
+    },
+    {
+      "columns": [
+        "did",
+        "placement_anchor_cid"
+      ],
+      "tableTo": "custody_operations",
+      "columnsTo": [
+        "did",
+        "cid"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": true,
+      "name": "departure_placement_anchor_cid_fk",
+      "entityType": "fks",
+      "table": "account_departures"
+    },
+    {
+      "columns": [
+        "did",
+        "predecessor_cid"
+      ],
+      "tableTo": "custody_operations",
+      "columnsTo": [
+        "did",
+        "cid"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": true,
+      "name": "departure_predecessor_cid_fk",
+      "entityType": "fks",
+      "table": "account_departures"
+    },
+    {
+      "columns": [
+        "did",
+        "move_cid"
+      ],
+      "tableTo": "custody_operations",
+      "columnsTo": [
+        "did",
+        "cid"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": true,
+      "name": "departure_move_cid_fk",
+      "entityType": "fks",
+      "table": "account_departures"
+    },
+    {
+      "columns": [
+        "did",
+        "signing_event_id"
+      ],
+      "tableTo": "custody_history",
+      "columnsTo": [
+        "did",
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": true,
+      "name": "departure_signing_event_id_fk",
+      "entityType": "fks",
+      "table": "account_departures"
+    },
+    {
+      "columns": [
+        "did",
+        "pre_sign_observation_id"
+      ],
+      "tableTo": "custody_observations",
+      "columnsTo": [
+        "did",
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": true,
+      "name": "departure_pre_sign_observation_id_fk",
+      "entityType": "fks",
+      "table": "account_departures"
+    },
+    {
+      "columns": [
+        "did",
+        "observation_id"
+      ],
+      "tableTo": "custody_observations",
+      "columnsTo": [
+        "did",
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": true,
+      "name": "departure_observation_id_fk",
+      "entityType": "fks",
+      "table": "account_departures"
+    },
+    {
+      "columns": [
+        "operation_id"
+      ],
+      "tableTo": "arrivals",
+      "columnsTo": [
+        "operation_id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_arrival_attempts_operation_id_arrivals_operation_id_fk",
+      "entityType": "fks",
+      "table": "arrival_attempts"
+    },
+    {
+      "columns": [
+        "operation_id"
+      ],
+      "tableTo": "arrivals",
+      "columnsTo": [
+        "operation_id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_arrival_code_operation_id_arrivals_operation_id_fk",
+      "entityType": "fks",
+      "table": "arrival_code"
+    },
+    {
+      "columns": [
+        "operation_id"
+      ],
+      "tableTo": "arrivals",
+      "columnsTo": [
+        "operation_id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_arrival_families_operation_id_arrivals_operation_id_fk",
+      "entityType": "fks",
+      "table": "arrival_families"
+    },
+    {
+      "columns": [
+        "operation_id"
+      ],
+      "tableTo": "arrivals",
+      "columnsTo": [
+        "operation_id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_arrival_reservations_operation_id_arrivals_operation_id_fk",
+      "entityType": "fks",
+      "table": "arrival_reservations"
+    },
+    {
+      "columns": [
+        "operation_id"
+      ],
+      "tableTo": "arrivals",
+      "columnsTo": [
+        "operation_id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_arrival_signed_operations_operation_id_arrivals_operation_id_fk",
+      "entityType": "fks",
+      "table": "arrival_signed_operations"
+    },
+    {
+      "columns": [
+        "did"
+      ],
+      "tableTo": "accounts",
+      "columnsTo": [
+        "did"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_backup_emails_did_accounts_did_fk",
+      "entityType": "fks",
+      "table": "backup_emails"
+    },
+    {
+      "columns": [
+        "supporting_observation_id"
+      ],
+      "tableTo": "custody_observations",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_custody_history_supporting_observation_id_custody_observations_id_fk",
+      "entityType": "fks",
+      "table": "custody_history"
+    },
+    {
+      "columns": [
+        "did"
+      ],
+      "tableTo": "accounts",
+      "columnsTo": [
+        "did"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_email_claims_did_accounts_did_fk",
+      "entityType": "fks",
+      "table": "email_claims"
+    },
+    {
+      "columns": [
+        "operation_id"
+      ],
+      "tableTo": "authority_operations",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_external_operation_attempts_operation_id_authority_operations_id_fk",
+      "entityType": "fks",
+      "table": "external_operation_attempts"
+    },
+    {
+      "columns": [
+        "did"
+      ],
+      "tableTo": "accounts",
+      "columnsTo": [
+        "did"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_handle_claims_did_accounts_did_fk",
+      "entityType": "fks",
+      "table": "handle_claims"
+    },
+    {
+      "columns": [
+        "workflow_id"
+      ],
+      "tableTo": "migration_workflow",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_migration_checkpoint_workflow_id_migration_workflow_id_fk",
+      "entityType": "fks",
+      "table": "migration_checkpoint"
+    },
+    {
+      "columns": [
+        "workflow_id"
+      ],
+      "tableTo": "migration_workflow",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_migration_snapshot_manifest_workflow_id_migration_workflow_id_fk",
+      "entityType": "fks",
+      "table": "migration_snapshot_manifest"
+    },
+    {
+      "columns": [
+        "authority_operation_id"
+      ],
+      "tableTo": "authority_operations",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_migration_workflow_authority_operation_id_authority_operations_id_fk",
+      "entityType": "fks",
+      "table": "migration_workflow"
+    },
+    {
+      "columns": [
+        "operation_id"
+      ],
+      "tableTo": "authority_operations",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_operation_admissions_operation_id_authority_operations_id_fk",
+      "entityType": "fks",
+      "table": "operation_admissions"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "tableTo": "pds_hosts",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_health_incidents_host_id_pds_hosts_id_fk",
+      "entityType": "fks",
+      "table": "pds_health_incidents"
+    },
+    {
+      "columns": [
+        "incident_id"
+      ],
+      "tableTo": "pds_health_incidents",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_health_notices_incident_id_pds_health_incidents_id_fk",
+      "entityType": "fks",
+      "table": "pds_health_notices"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "tableTo": "pds_hosts",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_host_checks_host_id_pds_hosts_id_fk",
+      "entityType": "fks",
+      "table": "pds_host_checks"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "tableTo": "pds_hosts",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_host_credential_requests_host_id_pds_hosts_id_fk",
+      "entityType": "fks",
+      "table": "pds_host_credential_requests"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "tableTo": "pds_hosts",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_host_credentials_host_id_pds_hosts_id_fk",
+      "entityType": "fks",
+      "table": "pds_host_credentials"
+    },
+    {
+      "columns": [
+        "drain_id"
+      ],
+      "tableTo": "pds_host_drains",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_host_drain_items_drain_id_pds_host_drains_id_fk",
+      "entityType": "fks",
+      "table": "pds_host_drain_items"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "tableTo": "pds_hosts",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_host_drains_host_id_pds_hosts_id_fk",
+      "entityType": "fks",
+      "table": "pds_host_drains"
+    },
+    {
+      "columns": [
+        "target_host_id"
+      ],
+      "tableTo": "pds_hosts",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_host_drains_target_host_id_pds_hosts_id_fk",
+      "entityType": "fks",
+      "table": "pds_host_drains"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "tableTo": "pds_hosts",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_host_enrollment_events_host_id_pds_hosts_id_fk",
+      "entityType": "fks",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "tableTo": "pds_hosts",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_host_health_host_id_pds_hosts_id_fk",
+      "entityType": "fks",
+      "table": "pds_host_health"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "tableTo": "pds_hosts",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_host_lifecycle_events_host_id_pds_hosts_id_fk",
+      "entityType": "fks",
+      "table": "pds_host_lifecycle_events"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "tableTo": "pds_hosts",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_host_manifests_host_id_pds_hosts_id_fk",
+      "entityType": "fks",
+      "table": "pds_host_manifests"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "tableTo": "pds_hosts",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_host_retention_releases_host_id_pds_hosts_id_fk",
+      "entityType": "fks",
+      "table": "pds_host_retention_releases"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "tableTo": "pds_hosts",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_host_revisions_host_id_pds_hosts_id_fk",
+      "entityType": "fks",
+      "table": "pds_host_revisions"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "tableTo": "pds_hosts",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_host_stage_requests_host_id_pds_hosts_id_fk",
+      "entityType": "fks",
+      "table": "pds_host_stage_requests"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "tableTo": "pds_hosts",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_host_verifier_policies_host_id_pds_hosts_id_fk",
+      "entityType": "fks",
+      "table": "pds_host_verifier_policies"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "tableTo": "pds_hosts",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "name": "fk_pds_placement_reservations_host_id_pds_hosts_id_fk",
+      "entityType": "fks",
+      "table": "pds_placement_reservations"
+    },
+    {
+      "columns": [
+        "userId"
+      ],
+      "tableTo": "user",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_session_userId_user_id_fk",
+      "entityType": "fks",
+      "table": "session"
+    },
+    {
+      "columns": [
+        "did",
+        "hosting_generation"
+      ],
+      "nameExplicit": false,
+      "name": "account_departure_holds_pk",
+      "entityType": "pks",
+      "table": "account_departure_holds"
+    },
+    {
+      "columns": [
+        "did",
+        "hosting_generation"
+      ],
+      "nameExplicit": false,
+      "name": "account_departures_pk",
+      "entityType": "pks",
+      "table": "account_departures"
+    },
+    {
+      "columns": [
+        "kind",
+        "key"
+      ],
+      "nameExplicit": false,
+      "name": "admin_oauth_store_pk",
+      "entityType": "pks",
+      "table": "admin_oauth_store"
+    },
+    {
+      "columns": [
+        "operation_id",
+        "method"
+      ],
+      "nameExplicit": false,
+      "name": "arrival_replay_pk",
+      "entityType": "pks",
+      "table": "arrival_replay"
+    },
+    {
+      "columns": [
+        "operation_id",
+        "kind"
+      ],
+      "nameExplicit": false,
+      "name": "arrival_signed_operations_pk",
+      "entityType": "pks",
+      "table": "arrival_signed_operations"
+    },
+    {
+      "columns": [
+        "did",
+        "cid"
+      ],
+      "nameExplicit": false,
+      "name": "custody_operations_pk",
+      "entityType": "pks",
+      "table": "custody_operations"
+    },
+    {
+      "columns": [
+        "email",
+        "did"
+      ],
+      "nameExplicit": false,
+      "name": "email_claims_pk",
+      "entityType": "pks",
+      "table": "email_claims"
+    },
+    {
+      "columns": [
+        "namespace",
+        "key"
+      ],
+      "nameExplicit": false,
+      "name": "key_value_state_pk",
+      "entityType": "pks",
+      "table": "key_value_state"
+    },
+    {
+      "columns": [
+        "host_id",
+        "idempotency_key"
+      ],
+      "nameExplicit": false,
+      "name": "pds_host_credential_requests_pk",
+      "entityType": "pks",
+      "table": "pds_host_credential_requests"
+    },
+    {
+      "columns": [
+        "host_id",
+        "revision"
+      ],
+      "nameExplicit": false,
+      "name": "pds_host_credentials_pk",
+      "entityType": "pks",
+      "table": "pds_host_credentials"
+    },
+    {
+      "columns": [
+        "drain_id",
+        "did"
+      ],
+      "nameExplicit": false,
+      "name": "pds_host_drain_items_pk",
+      "entityType": "pks",
+      "table": "pds_host_drain_items"
+    },
+    {
+      "columns": [
+        "host_id",
+        "revision"
+      ],
+      "nameExplicit": false,
+      "name": "pds_host_manifests_pk",
+      "entityType": "pks",
+      "table": "pds_host_manifests"
+    },
+    {
+      "columns": [
+        "host_id",
+        "revision"
+      ],
+      "nameExplicit": false,
+      "name": "pds_host_revisions_pk",
+      "entityType": "pks",
+      "table": "pds_host_revisions"
+    },
+    {
+      "columns": [
+        "host_id",
+        "idempotency_key"
+      ],
+      "nameExplicit": false,
+      "name": "pds_host_stage_requests_pk",
+      "entityType": "pks",
+      "table": "pds_host_stage_requests"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "account_pk",
+      "table": "account",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "did"
+      ],
+      "nameExplicit": false,
+      "name": "account_bindings_pk",
+      "table": "account_bindings",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "did"
+      ],
+      "nameExplicit": false,
+      "name": "accounts_pk",
+      "table": "accounts",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "did"
+      ],
+      "nameExplicit": false,
+      "name": "active_did_transfers_pk",
+      "table": "active_did_transfers",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "admin_seed_state_pk",
+      "table": "admin_seed_state",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "admin_sessions_pk",
+      "table": "admin_sessions",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "did"
+      ],
+      "nameExplicit": false,
+      "name": "admins_pk",
+      "table": "admins",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "attempt_binding"
+      ],
+      "nameExplicit": false,
+      "name": "arrival_attempts_pk",
+      "table": "arrival_attempts",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "operation_id"
+      ],
+      "nameExplicit": false,
+      "name": "arrival_code_pk",
+      "table": "arrival_code",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "family_id"
+      ],
+      "nameExplicit": false,
+      "name": "arrival_families_pk",
+      "table": "arrival_families",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "operation_id"
+      ],
+      "nameExplicit": false,
+      "name": "arrival_reservations_pk",
+      "table": "arrival_reservations",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "operation_id"
+      ],
+      "nameExplicit": false,
+      "name": "arrivals_pk",
+      "table": "arrivals",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "authority_operations_pk",
+      "table": "authority_operations",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "authority_phase_pk",
+      "table": "authority_phase",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "command_key"
+      ],
+      "nameExplicit": false,
+      "name": "authority_phase_events_pk",
+      "table": "authority_phase_events",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "email"
+      ],
+      "nameExplicit": false,
+      "name": "backup_emails_pk",
+      "table": "backup_emails",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "custody_history_pk",
+      "table": "custody_history",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "custody_observations_pk",
+      "table": "custody_observations",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "external_operation_attempts_pk",
+      "table": "external_operation_attempts",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "handle"
+      ],
+      "nameExplicit": false,
+      "name": "handle_claims_pk",
+      "table": "handle_claims",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "mail_outbox_pk",
+      "table": "mail_outbox",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "migration_checkpoint_pk",
+      "table": "migration_checkpoint",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "did"
+      ],
+      "nameExplicit": false,
+      "name": "migration_custody_inventory_pk",
+      "table": "migration_custody_inventory",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "workflow_id"
+      ],
+      "nameExplicit": false,
+      "name": "migration_reservations_pk",
+      "table": "migration_reservations",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "workflow_id"
+      ],
+      "nameExplicit": false,
+      "name": "migration_snapshot_manifest_pk",
+      "table": "migration_snapshot_manifest",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "migration_workflow_pk",
+      "table": "migration_workflow",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "resource"
+      ],
+      "nameExplicit": false,
+      "name": "operation_admissions_pk",
+      "table": "operation_admissions",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "pds_health_incidents_pk",
+      "table": "pds_health_incidents",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "pds_health_notices_pk",
+      "table": "pds_health_notices",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "pds_health_sweep_pk",
+      "table": "pds_health_sweep",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "nameExplicit": false,
+      "name": "pds_host_checks_pk",
+      "table": "pds_host_checks",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "pds_host_drains_pk",
+      "table": "pds_host_drains",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "pds_host_enrollment_events_pk",
+      "table": "pds_host_enrollment_events",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "nameExplicit": false,
+      "name": "pds_host_health_pk",
+      "table": "pds_host_health",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "pds_host_lifecycle_events_pk",
+      "table": "pds_host_lifecycle_events",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "pds_host_retention_releases_pk",
+      "table": "pds_host_retention_releases",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "host_id"
+      ],
+      "nameExplicit": false,
+      "name": "pds_host_verifier_policies_pk",
+      "table": "pds_host_verifier_policies",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "pds_hosts_pk",
+      "table": "pds_hosts",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "pds_placement_reservations_pk",
+      "table": "pds_placement_reservations",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "session_pk",
+      "table": "session",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "user_pk",
+      "table": "user",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "verification_pk",
+      "table": "verification",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        {
+          "value": "userId",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "provider_account_user_id",
+      "entityType": "indexes",
+      "table": "account"
+    },
+    {
+      "columns": [
+        {
+          "value": "user_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "account_bindings_user_id",
+      "entityType": "indexes",
+      "table": "account_bindings"
+    },
+    {
+      "columns": [
+        {
+          "value": "source_host_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "account_departure_holds_source_host",
+      "entityType": "indexes",
+      "table": "account_departure_holds"
+    },
+    {
+      "columns": [
+        {
+          "value": "source_host_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "account_departures_source_host",
+      "entityType": "indexes",
+      "table": "account_departures"
+    },
+    {
+      "columns": [
+        {
+          "value": "lower(\"email\")",
+          "isExpression": true
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "accounts_email_ci",
+      "entityType": "indexes",
+      "table": "accounts"
+    },
+    {
+      "columns": [
+        {
+          "value": "lower(\"handle\")",
+          "isExpression": true
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "accounts_handle_ci",
+      "entityType": "indexes",
+      "table": "accounts"
+    },
+    {
+      "columns": [
+        {
+          "value": "pds_id",
+          "isExpression": false
+        },
+        {
+          "value": "status",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "accounts_pds_status",
+      "entityType": "indexes",
+      "table": "accounts"
+    },
+    {
+      "columns": [
+        {
+          "value": "did",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "admin_sessions_did",
+      "entityType": "indexes",
+      "table": "admin_sessions"
+    },
+    {
+      "columns": [
+        {
+          "value": "operation_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "arrival_attempt_operation",
+      "entityType": "indexes",
+      "table": "arrival_attempts"
+    },
+    {
+      "columns": [
+        {
+          "value": "operation_id",
+          "isExpression": false
+        },
+        {
+          "value": "revoked_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "arrival_family_operation",
+      "entityType": "indexes",
+      "table": "arrival_families"
+    },
+    {
+      "columns": [
+        {
+          "value": "credential_issuer",
+          "isExpression": false
+        },
+        {
+          "value": "credential_jti",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "arrival_replay_credential",
+      "entityType": "indexes",
+      "table": "arrival_replay"
+    },
+    {
+      "columns": [
+        {
+          "value": "operation_id",
+          "isExpression": false
+        },
+        {
+          "value": "kind_operation_cid",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "arrival_signed_kind_cid",
+      "entityType": "indexes",
+      "table": "arrival_signed_operations"
+    },
+    {
+      "columns": [
+        {
+          "value": "did_root",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "arrivals_did_active",
+      "entityType": "indexes",
+      "table": "arrivals"
+    },
+    {
+      "columns": [
+        {
+          "value": "user_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": "\"arrivals\".\"active\" = 1 AND \"arrivals\".\"claim_operation_id\" IS NULL",
+      "origin": "manual",
+      "name": "arrivals_user_unclaimed",
+      "entityType": "indexes",
+      "table": "arrivals"
+    },
+    {
+      "columns": [
+        {
+          "value": "did",
+          "isExpression": false
+        },
+        {
+          "value": "created_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "arrivals_did",
+      "entityType": "indexes",
+      "table": "arrivals"
+    },
+    {
+      "columns": [
+        {
+          "value": "user_id",
+          "isExpression": false
+        },
+        {
+          "value": "created_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "arrivals_user",
+      "entityType": "indexes",
+      "table": "arrivals"
+    },
+    {
+      "columns": [
+        {
+          "value": "lower(\"email\")",
+          "isExpression": true
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "arrivals_email",
+      "entityType": "indexes",
+      "table": "arrivals"
+    },
+    {
+      "columns": [
+        {
+          "value": "lower(\"handle\")",
+          "isExpression": true
+        }
+      ],
+      "isUnique": true,
+      "where": "\"arrivals\".\"did_root\" IS NOT NULL AND \"arrivals\".\"cancelled_at\" IS NULL AND \"arrivals\".\"provisioned_at\" IS NULL",
+      "origin": "manual",
+      "name": "arrivals_handle_active",
+      "entityType": "indexes",
+      "table": "arrivals"
+    },
+    {
+      "columns": [
+        {
+          "value": "lower(\"handle\")",
+          "isExpression": true
+        },
+        {
+          "value": "created_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "arrivals_handle",
+      "entityType": "indexes",
+      "table": "arrivals"
+    },
+    {
+      "columns": [
+        {
+          "value": "state",
+          "isExpression": false
+        },
+        {
+          "value": "lease_expires_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "authority_operation_lease",
+      "entityType": "indexes",
+      "table": "authority_operations"
+    },
+    {
+      "columns": [
+        {
+          "value": "lower(\"email\")",
+          "isExpression": true
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "backup_emails_ci",
+      "entityType": "indexes",
+      "table": "backup_emails"
+    },
+    {
+      "columns": [
+        {
+          "value": "did",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "custody_history_did",
+      "entityType": "indexes",
+      "table": "custody_history"
+    },
+    {
+      "columns": [
+        {
+          "value": "lower(\"email\")",
+          "isExpression": true
+        }
+      ],
+      "isUnique": true,
+      "where": "\"email_claims\".\"purpose\" IN ('backup','pending')",
+      "origin": "manual",
+      "name": "email_claims_exclusive_ci",
+      "entityType": "indexes",
+      "table": "email_claims"
+    },
+    {
+      "columns": [
+        {
+          "value": "operation_id",
+          "isExpression": false
+        },
+        {
+          "value": "step",
+          "isExpression": false
+        },
+        {
+          "value": "created_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "external_operation_step",
+      "entityType": "indexes",
+      "table": "external_operation_attempts"
+    },
+    {
+      "columns": [
+        {
+          "value": "lower(\"handle\")",
+          "isExpression": true
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "handle_claims_ci",
+      "entityType": "indexes",
+      "table": "handle_claims"
+    },
+    {
+      "columns": [
+        {
+          "value": "json_extract(\"value\",'$.did')",
+          "isExpression": true
+        },
+        {
+          "value": "key",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "\"key_value_state\".\"namespace\"='oauth:device-accounts'",
+      "origin": "manual",
+      "name": "oauth_device_account_did_idx",
+      "entityType": "indexes",
+      "table": "key_value_state"
+    },
+    {
+      "columns": [
+        {
+          "value": "json_extract(\"value\",'$.deviceId')",
+          "isExpression": true
+        },
+        {
+          "value": "key",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "\"key_value_state\".\"namespace\"='oauth:device-accounts'",
+      "origin": "manual",
+      "name": "oauth_device_account_device_id_idx",
+      "entityType": "indexes",
+      "table": "key_value_state"
+    },
+    {
+      "columns": [
+        {
+          "value": "state",
+          "isExpression": false
+        },
+        {
+          "value": "next_attempt_at",
+          "isExpression": false
+        },
+        {
+          "value": "expires_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "mail_outbox_retry_idx",
+      "entityType": "indexes",
+      "table": "mail_outbox"
+    },
+    {
+      "columns": [
+        {
+          "value": "recipient",
+          "isExpression": false
+        },
+        {
+          "value": "purpose",
+          "isExpression": false
+        },
+        {
+          "value": "state",
+          "isExpression": false
+        },
+        {
+          "value": "created_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "mail_outbox_supersede_idx",
+      "entityType": "indexes",
+      "table": "mail_outbox"
+    },
+    {
+      "columns": [
+        {
+          "value": "workflow_id",
+          "isExpression": false
+        },
+        {
+          "value": "phase",
+          "isExpression": false
+        },
+        {
+          "value": "command_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "migration_checkpoint_command",
+      "entityType": "indexes",
+      "table": "migration_checkpoint"
+    },
+    {
+      "columns": [
+        {
+          "value": "workflow_id",
+          "isExpression": false
+        },
+        {
+          "value": "id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "migration_checkpoint_workflow_idx",
+      "entityType": "indexes",
+      "table": "migration_checkpoint"
+    },
+    {
+      "columns": [
+        {
+          "value": "lower(\"email\")",
+          "isExpression": true
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "migration_email_ci",
+      "entityType": "indexes",
+      "table": "migration_reservations"
+    },
+    {
+      "columns": [
+        {
+          "value": "user_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "migration_user_id",
+      "entityType": "indexes",
+      "table": "migration_reservations"
+    },
+    {
+      "columns": [
+        {
+          "value": "did",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": "\"migration_reservations\".\"state\" <> 'complete'",
+      "origin": "manual",
+      "name": "migration_active_did",
+      "entityType": "indexes",
+      "table": "migration_reservations"
+    },
+    {
+      "columns": [
+        {
+          "value": "lower(\"handle\")",
+          "isExpression": true
+        }
+      ],
+      "isUnique": true,
+      "where": "\"migration_reservations\".\"state\" <> 'complete'",
+      "origin": "manual",
+      "name": "migration_handle_ci",
+      "entityType": "indexes",
+      "table": "migration_reservations"
+    },
+    {
+      "columns": [
+        {
+          "value": "operation_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "operation_admission_id",
+      "entityType": "indexes",
+      "table": "operation_admissions"
+    },
+    {
+      "columns": [
+        {
+          "value": "host_id",
+          "isExpression": false
+        },
+        {
+          "value": "generation",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "pds_health_incident_generation",
+      "entityType": "indexes",
+      "table": "pds_health_incidents"
+    },
+    {
+      "columns": [
+        {
+          "value": "host_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": "\"pds_health_incidents\".\"state\" = 'open'",
+      "origin": "manual",
+      "name": "pds_health_open_incident",
+      "entityType": "indexes",
+      "table": "pds_health_incidents"
+    },
+    {
+      "columns": [
+        {
+          "value": "incident_id",
+          "isExpression": false
+        },
+        {
+          "value": "phase",
+          "isExpression": false
+        },
+        {
+          "value": "role",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "pds_health_notice_role",
+      "entityType": "indexes",
+      "table": "pds_health_notices"
+    },
+    {
+      "columns": [
+        {
+          "value": "transfer_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": "\"pds_host_drain_items\".\"transfer_id\" IS NOT NULL",
+      "origin": "manual",
+      "name": "pds_host_drain_transfer",
+      "entityType": "indexes",
+      "table": "pds_host_drain_items"
+    },
+    {
+      "columns": [
+        {
+          "value": "host_id",
+          "isExpression": false
+        },
+        {
+          "value": "command_key",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "pds_host_drain_command",
+      "entityType": "indexes",
+      "table": "pds_host_drains"
+    },
+    {
+      "columns": [
+        {
+          "value": "host_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": "\"pds_host_drains\".\"state\" = 'active'",
+      "origin": "manual",
+      "name": "pds_host_drain_active",
+      "entityType": "indexes",
+      "table": "pds_host_drains"
+    },
+    {
+      "columns": [
+        {
+          "value": "host_id",
+          "isExpression": false
+        },
+        {
+          "value": "kind",
+          "isExpression": false
+        },
+        {
+          "value": "idempotency_key",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "pds_host_enrollment_idempotency",
+      "entityType": "indexes",
+      "table": "pds_host_enrollment_events"
+    },
+    {
+      "columns": [
+        {
+          "value": "host_id",
+          "isExpression": false
+        },
+        {
+          "value": "command_key",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "pds_host_lifecycle_command",
+      "entityType": "indexes",
+      "table": "pds_host_lifecycle_events"
+    },
+    {
+      "columns": [
+        {
+          "value": "host_id",
+          "isExpression": false
+        },
+        {
+          "value": "command_key",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "pds_host_retention_release_command",
+      "entityType": "indexes",
+      "table": "pds_host_retention_releases"
+    },
+    {
+      "columns": [
+        {
+          "value": "operation_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "pds_placement_operation",
+      "entityType": "indexes",
+      "table": "pds_placement_reservations"
+    },
+    {
+      "columns": [
+        {
+          "value": "userId",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "session_user_id",
+      "entityType": "indexes",
+      "table": "session"
+    },
+    {
+      "columns": [
+        {
+          "value": "lower(\"email\")",
+          "isExpression": true
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "user_email_ci",
+      "entityType": "indexes",
+      "table": "user"
+    },
+    {
+      "columns": [
+        {
+          "value": "identifier",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "verification_identifier",
+      "entityType": "indexes",
+      "table": "verification"
+    },
+    {
+      "columns": [
+        "did",
+        "id"
+      ],
+      "nameExplicit": true,
+      "name": "custody_history_did_id",
+      "entityType": "uniques",
+      "table": "custody_history"
+    },
+    {
+      "columns": [
+        "did",
+        "id"
+      ],
+      "nameExplicit": true,
+      "name": "custody_observations_did_id",
+      "entityType": "uniques",
+      "table": "custody_observations"
+    },
+    {
+      "columns": [
+        "sequence"
+      ],
+      "nameExplicit": false,
+      "name": "accounts_sequence_unique",
+      "entityType": "uniques",
+      "table": "accounts"
+    },
+    {
+      "columns": [
+        "active_did"
+      ],
+      "nameExplicit": false,
+      "name": "migration_workflow_active_did_unique",
+      "entityType": "uniques",
+      "table": "migration_workflow"
+    },
+    {
+      "columns": [
+        "authority_operation_id"
+      ],
+      "nameExplicit": false,
+      "name": "migration_workflow_authority_operation_id_unique",
+      "entityType": "uniques",
+      "table": "migration_workflow"
+    },
+    {
+      "columns": [
+        "token"
+      ],
+      "nameExplicit": false,
+      "name": "session_token_unique",
+      "entityType": "uniques",
+      "table": "session"
+    },
+    {
+      "columns": [
+        "email"
+      ],
+      "nameExplicit": false,
+      "name": "user_email_unique",
+      "entityType": "uniques",
+      "table": "user"
+    },
+    {
+      "value": "typeof(\"hosting_generation\") = 'integer' and \"hosting_generation\" between 1 and 9007199254740991",
+      "name": "departure_hold_hosting_generation",
+      "entityType": "checks",
+      "table": "account_departure_holds"
+    },
+    {
+      "value": "typeof(\"created_at_ms\") = 'integer' and typeof(\"updated_at_ms\") = 'integer' and 0 <= \"created_at_ms\" and \"created_at_ms\" <= \"updated_at_ms\" and \"updated_at_ms\" <= 9007199254740991",
+      "name": "departure_hold_timestamps",
+      "entityType": "checks",
+      "table": "account_departure_holds"
+    },
+    {
+      "value": "typeof(\"hosting_generation\") = 'integer' and \"hosting_generation\" between 1 and 9007199254740991",
+      "name": "departure_hosting_generation",
+      "entityType": "checks",
+      "table": "account_departures"
+    },
+    {
+      "value": "typeof(\"verifier_policy_generation\") = 'integer' and \"verifier_policy_generation\" between 1 and 9007199254740991",
+      "name": "departure_verifier_policy_generation",
+      "entityType": "checks",
+      "table": "account_departures"
+    },
+    {
+      "value": "typeof(\"settlement_fence\") = 'integer' and \"settlement_fence\" between 1 and 9007199254740991",
+      "name": "departure_settlement_fence",
+      "entityType": "checks",
+      "table": "account_departures"
+    },
+    {
+      "value": "typeof(\"proof_version\") = 'integer' and \"proof_version\" between 1 and 9007199254740991",
+      "name": "departure_proof_version",
+      "entityType": "checks",
+      "table": "account_departures"
+    },
+    {
+      "value": "typeof(\"before_read_at_ms\") = 'integer' and typeof(\"inactive_read_at_ms\") = 'integer' and typeof(\"after_read_at_ms\") = 'integer' and typeof(\"cutoff_at_ms\") = 'integer' and 0 <= \"before_read_at_ms\" and \"before_read_at_ms\" <= \"inactive_read_at_ms\" and \"inactive_read_at_ms\" <= \"after_read_at_ms\" and \"after_read_at_ms\" <= \"cutoff_at_ms\" and \"cutoff_at_ms\" <= 9007199254740991",
+      "name": "departure_sample_order",
+      "entityType": "checks",
+      "table": "account_departures"
+    },
+    {
+      "value": "typeof(\"hosting_generation\") = 'integer' and \"hosting_generation\" between 1 and 9007199254740991",
+      "name": "accounts_hosting_generation",
+      "entityType": "checks",
+      "table": "accounts"
+    },
+    {
+      "value": "\"kind\" IN ('state','session')",
+      "name": "admin_oauth_store_kind",
+      "entityType": "checks",
+      "table": "admin_oauth_store"
+    },
+    {
+      "value": "\"id\" = 1",
+      "name": "admin_seed_state_singleton",
+      "entityType": "checks",
+      "table": "admin_seed_state"
+    },
+    {
+      "value": "\"expires_at\" > \"issued_at\"",
+      "name": "arrival_code_lifetime",
+      "entityType": "checks",
+      "table": "arrival_code"
+    },
+    {
+      "value": "\"expires_at\" <= \"issued_at\" + 86400000",
+      "name": "arrival_code_ceiling",
+      "entityType": "checks",
+      "table": "arrival_code"
+    },
+    {
+      "value": "length(\"request_digest\") = 64",
+      "name": "arrival_replay_digest",
+      "entityType": "checks",
+      "table": "arrival_replay"
+    },
+    {
+      "value": "(\"uncertain_reason\" IS NULL AND \"uncertain_at\" IS NULL) OR (\"uncertain_reason\" IS NOT NULL AND \"uncertain_at\" IS NOT NULL)",
+      "name": "arrival_reservation_evidence",
+      "entityType": "checks",
+      "table": "arrival_reservations"
+    },
+    {
+      "value": "(\"signing_key\" IS NULL) OR \"signing_key\" LIKE 'did:key:z%'",
+      "name": "arrival_reservation_key",
+      "entityType": "checks",
+      "table": "arrival_reservations"
+    },
+    {
+      "value": "(\"kem_key\" IS NULL) OR (\"signing_key\" IS NOT NULL AND \"kem_key\" LIKE 'did:key:z%')",
+      "name": "arrival_reservation_kem_key",
+      "entityType": "checks",
+      "table": "arrival_reservations"
+    },
+    {
+      "value": "\"kind\" IN ('handoff','destination-move')",
+      "name": "arrival_signed_kind",
+      "entityType": "checks",
+      "table": "arrival_signed_operations"
+    },
+    {
+      "value": "\"did\" LIKE 'did:%'",
+      "name": "arrival_signed_did",
+      "entityType": "checks",
+      "table": "arrival_signed_operations"
+    },
+    {
+      "value": "\"cid\" LIKE 'baf%'",
+      "name": "arrival_signed_cid",
+      "entityType": "checks",
+      "table": "arrival_signed_operations"
+    },
+    {
+      "value": "\"active\" IN (0, 1)",
+      "name": "arrival_active",
+      "entityType": "checks",
+      "table": "arrivals"
+    },
+    {
+      "value": "(\"active\" = 1 AND \"claim_operation_id\" IS NOT NULL AND \"did_root\" IS NOT NULL AND \"did_root\" = \"did\") OR (\"active\" = 1 AND \"claim_operation_id\" IS NULL AND \"did_root\" IS NULL) OR (\"active\" = 0 AND \"did_root\" IS NULL)",
+      "name": "arrival_tuple",
+      "entityType": "checks",
+      "table": "arrivals"
+    },
+    {
+      "value": "(\"cancelled_at\" IS NULL) OR (\"cancelled_at\" IS NOT NULL AND \"active\" = 0)",
+      "name": "arrival_cancel",
+      "entityType": "checks",
+      "table": "arrivals"
+    },
+    {
+      "value": "(\"bound_at\" IS NULL) OR (\"bound_at\" IS NOT NULL AND \"deactivated_at\" IS NOT NULL)",
+      "name": "arrival_bound",
+      "entityType": "checks",
+      "table": "arrivals"
+    },
+    {
+      "value": "(\"completed_at\" IS NULL) OR (\"completed_at\" IS NOT NULL AND \"bound_at\" IS NOT NULL AND \"activation_method\" IS NOT NULL)",
+      "name": "arrival_complete",
+      "entityType": "checks",
+      "table": "arrivals"
+    },
+    {
+      "value": "\"message_kind\" IN ('otp','proof','admin')",
+      "name": "mail_message_kind",
+      "entityType": "checks",
+      "table": "mail_outbox"
+    },
+    {
+      "value": "\"attempt_count\" >= 0 AND ((\"purpose\" = 'pds-health' AND \"message_kind\" = 'admin') OR \"attempt_count\" <= 3)",
+      "name": "mail_attempts",
+      "entityType": "checks",
+      "table": "mail_outbox"
+    },
+    {
+      "value": "\"state\" IN ('queued','sending','delivered','failed','expired')",
+      "name": "mail_state",
+      "entityType": "checks",
+      "table": "mail_outbox"
+    },
+    {
+      "value": "(\"state\"='sending' AND \"claim_owner\" IS NOT NULL AND \"claim_attempt\" IS NOT NULL AND \"lease_expires_at\" IS NOT NULL) OR (\"state\"!='sending' AND \"claim_owner\" IS NULL AND \"claim_attempt\" IS NULL AND \"lease_expires_at\" IS NULL)",
+      "name": "mail_claim",
+      "entityType": "checks",
+      "table": "mail_outbox"
+    },
+    {
+      "value": "\"expires_at\">\"created_at\"",
+      "name": "mail_expiry",
+      "entityType": "checks",
+      "table": "mail_outbox"
+    },
+    {
+      "value": "(\"state\"='delivered' AND \"delivered_at\" IS NOT NULL AND \"code\" IS NULL) OR (\"state\"!='delivered' AND \"delivered_at\" IS NULL)",
+      "name": "mail_delivery",
+      "entityType": "checks",
+      "table": "mail_outbox"
+    },
+    {
+      "value": "\"state\" IN ('reserved','placed','complete')",
+      "name": "migration_reservation_state",
+      "entityType": "checks",
+      "table": "migration_reservations"
+    },
+    {
+      "value": "\"active_did\" IS NULL OR \"active_did\" = \"did\"",
+      "name": "migration_workflow_active_did",
+      "entityType": "checks",
+      "table": "migration_workflow"
+    }
+  ],
+  "renames": []
+}

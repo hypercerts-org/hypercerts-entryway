@@ -153,6 +153,17 @@ async function readDrain(
   return running.length ? "active" : "none";
 }
 
+/** Distinct DIDs with a persisted departure hold naming this host. */
+async function readDepartureHolds(
+  db: DatabaseExecutor,
+  hostId: string,
+): Promise<string[]> {
+  const rows = await db.read("account_departure_holds", {
+    where: eq(db.tables.account_departure_holds.source_host_id, hostId),
+  });
+  return [...new Set(rows.map((row) => row.did))];
+}
+
 /**
  * DR-1 class R2: the attempt ids of the standalone keys of the host and of the
  * unused keys of the completed moves into it.
@@ -277,6 +288,7 @@ export async function readRetirementState(
     });
     if (!revisions.length) throw new Error("PdsEnrollmentIdentityInvalid");
     const accounts = await readAccounts(db, hostId);
+    const departureHolds = await readDepartureHolds(db, hostId);
     const work = await unfinishedModeWork(db, hostId);
     const moves = await readOutboundMoves(db, hostId);
     const { retained, counts, digest } = await retentionObligations(
@@ -290,6 +302,7 @@ export async function readRetirementState(
       report: {
         placements: accounts.placements,
         deletedAccounts: counts.deletedAccounts,
+        departureHolds: departureHolds.length,
         operations: {
           claimedArrivals: work.claimedArrivals,
           reservations: work.reservations,
@@ -306,6 +319,7 @@ export async function readRetirementState(
           placements: sample(accounts.live),
           outboundMoves: sample(moves.outbound),
           retainedSources: sample(retained),
+          departureHolds: sample(departureHolds),
         },
       },
     };
@@ -329,6 +343,7 @@ export function hasOpenWork(report: PdsRetirementBlockers): boolean {
     operations.drain !== "none" ||
     [
       ...Object.values(report.placements),
+      report.departureHolds,
       operations.claimedArrivals,
       ...Object.values(operations.reservations),
       operations.outboundMoves,

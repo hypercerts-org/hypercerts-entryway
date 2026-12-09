@@ -56,7 +56,8 @@ export function createAccountDepartureQueries(
       db.get("registration:host-references", did),
 
     /** Select distinct DIDs of active or deactivated accounts that already have
-     * a completed Entryway-authorized plc-sign release event (never a fleet scan). */
+     * a completed Entryway-authorized plc-sign release event and no active
+     * departure hold for their current hosting generation (never a fleet scan). */
     async listCooperativeDepartureCandidates(): Promise<string[]> {
       const completedPlcSignOps = await db.read("authority_operations", {
         where: and(
@@ -92,7 +93,20 @@ export function createAccountDepartureQueries(
           orderBy: [asc(t.accounts.did)],
         }),
       );
-      return accounts.map((row) => row.did);
+      if (accounts.length === 0) return [];
+
+      const accountDids = accounts.map((row) => row.did);
+      const holds = await readInChunks(accountDids, (chunk) =>
+        db.read("account_departure_holds", {
+          where: inArray(t.account_departure_holds.did, chunk),
+        }),
+      );
+      const heldKeys = new Set(
+        holds.map((hold) => `${hold.did}\0${hold.hosting_generation}`),
+      );
+      return accounts
+        .filter((row) => !heldKeys.has(`${row.did}\0${row.hosting_generation}`))
+        .map((row) => row.did);
     },
 
     async listCompletedPlcSignReleases(

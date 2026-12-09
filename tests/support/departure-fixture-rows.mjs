@@ -79,3 +79,48 @@ export async function departureReceipt(
     proof_version: 1,
   };
 }
+
+/**
+ * The completed `account-departure` operation row and hold payload for a
+ * synthetic D-8 departure hold of `did` on `source`. Returns the hold row for
+ * the caller to insert, or to alter first. Pass a distinct `idPrefix` when
+ * seeding more than one hold in the same database.
+ */
+export async function departureHold(
+  db,
+  {
+    did,
+    source,
+    now,
+    hostingGeneration = 1,
+    sourceRevision = 1,
+    reason = "source-pds-not-deactivated",
+    observedHeadCid = null,
+    idPrefix = "",
+  },
+) {
+  const operationId = idPrefix ? `${idPrefix}:hold` : `hold:${did}`;
+  await db.insert("authority_operations", {
+    id: operationId,
+    kind: "account-departure",
+    request_digest: "fixture-hold",
+    state: "complete",
+    fence: 1,
+    attempt_count: 1,
+    pending: false,
+    phase: "complete",
+    created_at: now,
+    updated_at: now,
+  });
+  return {
+    did,
+    hosting_generation: hostingGeneration,
+    source_host_id: typeof source === "string" ? source : source.id,
+    source_revision: sourceRevision,
+    operation_id: operationId,
+    reason,
+    observed_head_cid: observedHeadCid,
+    created_at_ms: now,
+    updated_at_ms: now,
+  };
+}

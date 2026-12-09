@@ -20,6 +20,7 @@ import {
   placementClaimVerifier,
   seedRegistry,
 } from "../support/registry-fixture.mjs";
+import { departureHold } from "../support/departure-fixture-rows.mjs";
 
 const didFor = (name) => `did:plc:${name.padEnd(24, "a").slice(0, 24)}`;
 /** A drain towards the target. `null` starts one without a destination. */
@@ -1519,4 +1520,96 @@ test("an older cancelled run of the host is settled on each pass too: its item t
   const again = m.abandons.length;
   await drainHosts();
   assert.equal(m.abandons.length, again, "an ended run is not asked again");
+});
+
+test("drain worker skips held accounts, releases pre-existing unstarted items when a hold lands, and completes the run", async (t) => {
+  const f = await fixture(t);
+  const [alice, bob, carol] = await placeThree(f);
+  const now = await f.db.databaseTime();
+  // Hold alice before starting the drain.
+  await f.db.insert(
+    "account_departure_holds",
+    await departureHold(f.db, {
+      did: alice,
+      source: "source",
+      now,
+      idPrefix: "worker-alice",
+    }),
+  );
+  const run = await f.drains.start("source", start());
+  const m = moves({ db: f.db });
+  // While bob is being moved, carol acquires a departure hold; when carol is
+  // next visited, topUp cancels her unstarted item before move() is called.
+  m.behave(async (input) => {
+    if (input.did === bob) {
+      await f.db.insert(
+        "account_departure_holds",
+        await departureHold(f.db, {
+          did: carol,
+          source: "source",
+          now: now + 1,
+          idPrefix: "worker-carol",
+        }),
+      );
+    }
+    return { phase: "complete" };
+  });
+  const { drainHosts } = worker(f, m);
+  await drainHosts();
+  await drainHosts();
+
+  assert.deepEqual(moved(m), [bob]);
+  assert.equal(await f.item(alice), undefined);
+  assert.deepEqual(await f.stored(carol), ["cancelled", null, null]);
+  assert.equal(
+    (await f.db.read("accounts")).find((a) => a.did === alice).status,
+    "active",
+  );
+  assert.equal(
+    (await f.db.read("accounts")).find((a) => a.did === carol).status,
+    "active",
+  );
+  const done = await f.report();
+  assert.equal(done.state, "complete");
+  assert.equal(done.counts.complete, 1);
+  assert.equal(done.counts.cancelled, 1);
+  assert.equal(run.id, done.id);
+});
+
+test("drain worker releases an admitted item via releaseDeparted when a hold lands between admission and move refusal", async (t) => {
+  const f = await fixture(t);
+  const alice = await f.place("source", "alice");
+  const now = await f.db.databaseTime();
+  await f.drains.start("source", start());
+  const m = moves({ db: f.db });
+  // Hold lands after recordAdmitted, causing move() to refuse without writing a journal row.
+  m.behave(async () => {
+    await f.db.insert(
+      "account_departure_holds",
+      await departureHold(f.db, {
+        did: alice,
+        source: "source",
+        now,
+        idPrefix: "race-alice",
+      }),
+    );
+    return {
+      error: new HttpError(
+        409,
+        "DrainAccountIneligible",
+        "Account has an active departure hold",
+      ),
+    };
+  });
+  const { drainHosts } = worker(f, m);
+  await drainHosts();
+
+  const done = await f.report();
+  assert.equal(done.state, "complete");
+  assert.equal(done.counts.cancelled, 1);
+  assert.equal(done.counts.complete, 0);
+  assert.equal(
+    (await f.db.read("accounts")).find((a) => a.did === alice).status,
+    "active",
+  );
 });

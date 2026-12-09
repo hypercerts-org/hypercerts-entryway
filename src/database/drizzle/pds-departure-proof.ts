@@ -141,12 +141,16 @@ const plcSign: UnreservedDecoder = {
 };
 
 /**
- * A settled public departure. The receipt names the source host, which keeps
- * the account's inactive copy: a retention reference. Its observation is the
- * lineage the departure was settled on, and its move is the update a
- * signature operation of the same account released. The settlement called no
- * host and kept no journal; an attempt that did not settle wrote nothing and
- * names no host.
+ * A settled public departure or a persisted D-8 departure hold.
+ * - A settled departure receipt names the source host, which keeps the
+ *   account's inactive copy: a `retention` reference. Its observation is the
+ *   lineage the departure was settled on, and its move is the update a
+ *   signature operation of the same account released.
+ * - A persisted departure hold names the source host as a `placement`
+ *   reference (unreleasable by retention release) and records no observation
+ *   or custody history.
+ * Both call no host and keep no journal; an attempt that neither settled nor
+ * held wrote nothing and names no host.
  */
 const departureSettlement: UnreservedDecoder = {
   references: (group, context): HostReference[] => {
@@ -157,8 +161,31 @@ const departureSettlement: UnreservedDecoder = {
       operation.pending
     )
       return unmapped();
+    if (group.departureHolds.length === 1 && group.departures.length === 0) {
+      const [hold] = group.departureHolds;
+      if (!hold) return unmapped();
+      const revisionLookup = revisionKey(
+        hold.source_host_id,
+        hold.source_revision,
+      );
+      const sourceRevision = context.revisionsByKey.get(revisionLookup);
+      if (!sourceRevision || !context.associated.has(revisionLookup))
+        return unmapped();
+      return [
+        {
+          kind: "placement" as const,
+          hostId: hold.source_host_id,
+          revision: sourceRevision,
+        },
+      ];
+    }
     const [receipt] = group.departures;
-    if (group.departures.length !== 1 || !receipt) return unmapped();
+    if (
+      group.departures.length !== 1 ||
+      group.departureHolds.length !== 0 ||
+      !receipt
+    )
+      return unmapped();
     if (receipt.source_saved_revision > receipt.source_effective_revision)
       return unmapped();
     const effectiveKey = revisionKey(
@@ -191,8 +218,51 @@ const departureSettlement: UnreservedDecoder = {
   evidence: async (group, context) => {
     assertNoHostWork(group);
     if (group.refreshPending.length) unmapped();
+    if (group.departureHolds.length === 1 && group.departures.length === 0) {
+      const [hold] = group.departureHolds;
+      if (
+        !hold ||
+        group.observations.length > 0 ||
+        group.history.length > 0 ||
+        group.custody.length > 0 ||
+        group.inventories.length > 0 ||
+        hold.reason.trim().length === 0 ||
+        (hold.observed_head_cid !== null &&
+          hold.observed_head_cid.length === 0) ||
+        hold.created_at_ms > hold.updated_at_ms
+      )
+        unmapped();
+      const revisionLookup = revisionKey(
+        hold.source_host_id,
+        hold.source_revision,
+      );
+      if (
+        !context.revisionsByKey.has(revisionLookup) ||
+        !context.associated.has(revisionLookup)
+      )
+        unmapped();
+      const account = context.accountsByDid.get(hold.did);
+      const accountData = account && object(account.data);
+      if (
+        !account ||
+        !accountData ||
+        account.pds_id !== hold.source_host_id ||
+        account.hosting_generation !== hold.hosting_generation ||
+        (account.status !== "active" && account.status !== "deactivated") ||
+        accountData.status !== account.status ||
+        accountData.pdsId !== hold.source_host_id ||
+        accountData.pdsRevision !== hold.source_revision
+      )
+        unmapped();
+      return;
+    }
     const [receipt] = group.departures;
-    if (group.departures.length !== 1 || !receipt) unmapped();
+    if (
+      group.departures.length !== 1 ||
+      group.departureHolds.length !== 0 ||
+      !receipt
+    )
+      unmapped();
     assertOneAccount(group);
     const did = receipt.did;
     const effective = context.revisionsByKey.get(
