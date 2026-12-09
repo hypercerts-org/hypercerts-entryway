@@ -1187,7 +1187,7 @@ test("draining a staged destination excludes new placements, preserves a claimed
   assert.equal(afterDrain.references, "unmapped");
   await assert.rejects(
     registry.lifecycle.transition("pds1", "retire", 1, 2, "retire-after-drain"),
-    /PdsRetirementBlocked|PdsEnrollmentReferencesUnmapped/,
+    /^Error: PdsEnrollmentReferencesUnmapped$/,
   );
 });
 
