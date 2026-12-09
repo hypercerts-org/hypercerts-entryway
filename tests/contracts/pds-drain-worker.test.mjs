@@ -758,6 +758,7 @@ test("a store failure on one host's run is reported once the pass is over and do
 
 for (const [left, change] of [
   ["deleted", { status: "deleted" }],
+  ["departed", { status: "departed" }],
   ["placed on another host", { pds_id: "other" }],
 ])
   test(`an account ${left} after its item existed is released: its item is cancelled with no error code and no longer holds the run open`, async (t) => {

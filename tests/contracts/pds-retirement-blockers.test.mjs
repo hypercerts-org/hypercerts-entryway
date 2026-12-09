@@ -547,7 +547,7 @@ test("samples hold at most 20 DIDs, ordered, and the other host's stay empty", a
 });
 
 test("a departed account row and an account_departures receipt count as retained sources, not placements, and block retirement", async (t) => {
-  const { db, report, snapshot } = await fixture(t);
+  const { db, move, report, snapshot } = await fixture(t);
   const byOrder = (a, b) => Number(a > b) - Number(a < b);
   const [source] = hosts;
   const zoe = didFor("zoe");
@@ -606,13 +606,81 @@ test("a departed account row and an account_departures receipt count as retained
   assert.equal(theirs.retention.retainedSources, 0);
   assert.deepEqual(theirs.samples.retainedSources, []);
 
-  // Deduplication: a receipt for the departed row and a second receipt for the
-  // same DID still count each DID once.
-  for (const cid of ["genesis", "predecessor", "move"])
-    await db.insert("custody_operations", { did: zoe, cid, operation: "{}" });
-  await db.insert("account_departures", { ...receipt, did: zoe });
-  await db.insert("account_departures", { ...receipt, hosting_generation: 2 });
+  // Deduplication: a receipt for the departed row, a second receipt for the
+  // same DID, and a completed outbound move for the same DID still count each
+  // DID once.
+  const zoeReceipt = await departureReceipt(db, {
+    did: zoe,
+    source,
+    now: await db.databaseTime(),
+    idPrefix: "zoe",
+  });
+  await Promise.all([
+    db.insert("account_departures", zoeReceipt),
+    db.insert("account_departures", { ...receipt, hosting_generation: 2 }),
+    move("gone-amy", {
+      did: amy,
+      sourcePdsId: "source",
+      targetPdsId: "target",
+      phase: "complete",
+    }),
+  ]);
   const deduped = await report("source");
   assert.equal(deduped.retention.retainedSources, 2);
   assert.deepEqual(deduped.samples.retainedSources, [zoe, amy].sort(byOrder));
+});
+
+test("departed accounts and departure receipts order retained-source samples by DID and truncate at twenty", async (t) => {
+  const { db, report } = await fixture(t);
+  const byOrder = (a, b) => Number(a > b) - Number(a < b);
+  const [source] = hosts;
+  const now = await db.databaseTime();
+  // 12 departed rows on `source` + 11 active rows on `target` with departure
+  // receipts naming `source` = 23 distinct retained-source DIDs.
+  const departedNames = Array.from({ length: 12 }, (_, i) => `dep${20 - i}`);
+  const receiptNames = Array.from({ length: 11 }, (_, i) => `rec${20 - i}`);
+  await Promise.all([
+    ...departedNames.map((name, i) =>
+      db.insert("accounts", {
+        did: didFor(name),
+        email: `${name}@example.test`,
+        handle: `${name}.example.test`,
+        pds_id: "source",
+        status: "departed",
+        data: "{}",
+        sequence: 2_000_000 + i,
+      }),
+    ),
+    ...receiptNames.map((name, i) =>
+      db.insert("accounts", {
+        did: didFor(name),
+        email: `${name}@example.test`,
+        handle: `${name}.example.test`,
+        pds_id: "target",
+        status: "active",
+        data: "{}",
+        sequence: 2_000_100 + i,
+      }),
+    ),
+  ]);
+  const receipts = await Promise.all(
+    receiptNames.map((name) =>
+      departureReceipt(db, {
+        did: didFor(name),
+        source,
+        now,
+        idPrefix: name,
+      }),
+    ),
+  );
+  await Promise.all(
+    receipts.map((row) => db.insert("account_departures", row)),
+  );
+  const expected = [...departedNames, ...receiptNames]
+    .map(didFor)
+    .sort(byOrder);
+  const mine = await report("source");
+  assert.equal(mine.retention.retainedSources, 23);
+  assert.equal(mine.samples.retainedSources.length, 20);
+  assert.deepEqual(mine.samples.retainedSources, expected.slice(0, 20));
 });

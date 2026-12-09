@@ -1147,6 +1147,20 @@ test("releaseDeparted closes an item whose account row on the host is departed, 
     (await db.read("accounts", { where: eq(accounts.did, alice) }))[0],
     aliceRowBefore,
   );
+  // Once bob's move is gone too and bob's item is released, completing the run
+  // succeeds even though both departed rows remain on the source host.
+  const journal = db.tables.key_value_state;
+  await db.remove("key_value_state", eq(journal.key, "transfer-b"));
+  assert.equal(await drains.releaseDeparted(run.id, bob, "transfer-b"), true);
+  const completed = await drains.complete(run.id, run.version);
+  assert.equal(completed.state, "complete");
+  assert.deepEqual(completed.counts, {
+    pending: 0,
+    admitted: 0,
+    complete: 0,
+    cancelled: 2,
+    abandoned: 0,
+  });
 });
 
 // Cancelling a run.
