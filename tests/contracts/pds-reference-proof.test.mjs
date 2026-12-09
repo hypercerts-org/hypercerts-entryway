@@ -5371,28 +5371,26 @@ test("a move from a host that holds a KEM key to one that holds none drops the r
   );
 });
 
-test("a host whose registered account was deleted classifies that signup as retention and retires after release", async (t) => {
-  const f = await world(t, { activate: true });
+async function assertDeletedAccountRetires(f, hostId, releaseKey) {
   const retention = createPdsRetention(f.db);
-  await f.accounts.deleteAccount(f.signups.one.did);
-  await f.lifecycle.transition("one", "drain", 1, 1, "drain-one");
+  await f.lifecycle.transition(hostId, "drain", 1, 1, `drain-${hostId}`);
 
-  // Both the deleted account row and its signup reservation classify as retention.
+  // Both the deleted account row and its placing reservation classify as retention.
   await assert.rejects(
     f.db.transact(() =>
       assertNoPdsHostReferences(
         f.db,
-        "one",
+        hostId,
         new Set(["placement", "retention"]),
       ),
     ),
     EXISTS,
   );
   await f.db.transact(() =>
-    assertNoPdsHostReferences(f.db, "one", new Set(["placement"])),
+    assertNoPdsHostReferences(f.db, hostId, new Set(["placement"])),
   );
 
-  const before = await retention.status("one");
+  const before = await retention.status(hostId);
   assert.equal(before.references, "blocked");
   assert.equal(before.report.deletedAccounts, 1);
   assert.deepEqual(before.report.placements, {
@@ -5402,78 +5400,41 @@ test("a host whose registered account was deleted classifies that signup as rete
     other: 0,
   });
   await assert.rejects(
-    f.lifecycle.transition("one", "retire", 1, 2, "retire-before"),
+    f.lifecycle.transition(hostId, "retire", 1, 2, "retire-before"),
     /PdsRetirementBlocked/,
   );
 
-  await retention.release("one", {
+  await retention.release(hostId, {
     expectedLifecycleVersion: 2,
     expectedObligations: {
       retainedSources: 0,
       reservedKeys: 0,
       deletedAccounts: 1,
     },
-    commandKey: "release-deleted-signup",
+    commandKey: releaseKey,
   });
 
-  const after = await retention.status("one");
+  const after = await retention.status(hostId);
   assert.equal(after.references, "mapped");
   assert.equal(after.report.retention.released?.current, true);
   assert.equal(
-    (await f.lifecycle.transition("one", "retire", 1, 2, "retire-after"))
+    (await f.lifecycle.transition(hostId, "retire", 1, 2, "retire-after"))
       .lifecycle,
     "retired",
   );
   // Full association check still refuses reusing the retired host's identity/address.
-  await assert.rejects(f.guard("one"), EXISTS);
+  await assert.rejects(f.guard(hostId), EXISTS);
+}
+
+test("a host whose registered account was deleted classifies that signup as retention and retires after release", async (t) => {
+  const f = await world(t, { activate: true });
+  await f.accounts.deleteAccount(f.signups.one.did);
+  await assertDeletedAccountRetires(f, "one", "release-deleted-signup");
 });
 
 test("a host whose moved-in account was deleted classifies that move destination as retention and retires after release", async (t) => {
   const f = await world(t, { moves: {}, activate: true });
-  const retention = createPdsRetention(f.db);
   await f.moveOwned("one", "three");
   await f.accounts.deleteAccount(f.signups.one.did);
-  await f.lifecycle.transition("three", "drain", 1, 1, "drain-three");
-
-  // Both the deleted account row and the move's destination reservation classify as retention.
-  await assert.rejects(
-    f.db.transact(() =>
-      assertNoPdsHostReferences(
-        f.db,
-        "three",
-        new Set(["placement", "retention"]),
-      ),
-    ),
-    EXISTS,
-  );
-  await f.db.transact(() =>
-    assertNoPdsHostReferences(f.db, "three", new Set(["placement"])),
-  );
-
-  const before = await retention.status("three");
-  assert.equal(before.references, "blocked");
-  assert.equal(before.report.deletedAccounts, 1);
-  await assert.rejects(
-    f.lifecycle.transition("three", "retire", 1, 2, "retire-before"),
-    /PdsRetirementBlocked/,
-  );
-
-  await retention.release("three", {
-    expectedLifecycleVersion: 2,
-    expectedObligations: {
-      retainedSources: 0,
-      reservedKeys: 0,
-      deletedAccounts: 1,
-    },
-    commandKey: "release-deleted-moved",
-  });
-
-  const after = await retention.status("three");
-  assert.equal(after.references, "mapped");
-  assert.equal(
-    (await f.lifecycle.transition("three", "retire", 1, 2, "retire-after"))
-      .lifecycle,
-    "retired",
-  );
-  await assert.rejects(f.guard("three"), EXISTS);
+  await assertDeletedAccountRetires(f, "three", "release-deleted-moved");
 });
