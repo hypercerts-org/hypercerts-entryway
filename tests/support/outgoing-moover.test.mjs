@@ -34,6 +34,7 @@ import {
   spendHostDepartureGuard,
   trustedClients,
 } from "./outgoing-moover-gate.mjs";
+import { forkSurface } from "./outgoing-moover-fork-surface.mjs";
 import {
   assertDepartureAudit,
   assertPausedInventory,
@@ -1404,16 +1405,15 @@ test("the departure spec signs in and stages through the shared drivers and read
   assert.match(spec, /account: \{\s*email: destIdentity\.email,/);
 });
 
-test("the departure refuses Spaces probes, ticks the warning through the surface and judges late writes", () => {
+test("the departure wires D-CR-2 Spaces admission, cooperative rotation-key removal, #atproto_kem checks and late writes while control stays fail-closed", () => {
   const read = (name) =>
     readFileSync(new URL(`../browser/${name}`, import.meta.url), "utf8");
   const journey = read("outgoing-moover-journey.spec.mjs");
   const control = read("outgoing-moover-control.spec.mjs");
   const main = read("outgoing-moover-preflight.spec.mjs");
-  // The Spaces opt-in is run-level: only the preflight's closing stage judges
-  // Spaces, with spacesLeg, on the same snapshot as both legs' zero-move judge.
-  assert.doesNotMatch(journey, /spacesJudgedByRun|spacesLeg/);
+  // The control variant stays strictly fail-closed on Spaces probes.
   assert.doesNotMatch(control, /spacesJudgedByRun|spacesLeg/);
+  // The preflight opts in at run level and judges Spaces on its closing snapshot.
   const optIn = /zeroMoveLeg\(records, \{ spacesJudgedByRun: true \}\)/g;
   assert.equal(main.match(optIn)?.length, 2);
   assert.equal(main.match(/zeroMoveLeg\(/g).length, 2);
@@ -1424,6 +1424,17 @@ test("the departure refuses Spaces probes, ticks the warning through the surface
     /zeroMoveLeg\(records, \{ spacesJudgedByRun: true \}\)/,
   );
   assert.equal(closing.match(/traffic\.snapshot\(\)/g).length, 1);
+  // D-CR-2: the departure spec opts in to Spaces judgement, marks destination
+  // choice and transfer start, and filters admitted Spaces probes in onlyOperations.
+  assert.equal(
+    journey.match(/zeroMoveLeg\([^)]*\{ spacesJudgedByRun: true \}\)/g)?.length,
+    2,
+  );
+  assert.equal(journey.match(/zeroMoveLeg\(/g)?.length, 2);
+  assert.match(journey, /admitDepartureSpacesOperations\(/);
+  assert.match(journey, /spacesLeg\(/);
+  assert.match(journey, /traffic\.markDestinationChosen\(\)/);
+  assert.match(journey, /traffic\.beginTransfer\(\)/);
   // M2: the warning is waited for and ticked through the surface entries.
   assert.match(journey, /wizard\.spacesLeftBehind\.selector\)\.waitFor\(\)/);
   assert.match(
@@ -1434,6 +1445,16 @@ test("the departure refuses Spaces probes, ticks the warning through the surface
     journey,
     /#accept-spaces-left-behind|#spaces-left-behind/,
   );
+  // Cooperative settlement: operatorOffline is removed via forkSurface.ui.signing
+  // and cooperativeSettlement: true is passed to moveSettings & assertSuccessor.
+  assert.equal(forkSurface.ui.signing.advancedTab.name, "Advanced");
+  assert.equal(forkSurface.ui.signing.removeRotationKey.name, "Remove");
+  assert.equal(forkSurface.ui.signing.undoRotationKey.name, "Undo");
+  assert.match(journey, /signingUi\.removeRotationKey\.role/);
+  assert.match(journey, /signingUi\.undoRotationKey\.role/);
+  assert.equal(journey.match(/cooperativeSettlement: true/g)?.length, 2);
+  assert.match(journey, /atproto_kem/);
+  assert.match(journey, /assertPostSettlementRetainedSourceRefusals/);
   // m3: the operation check refuses a recorder-classified unexpected write.
   assert.match(journey, /kind === "write-unexpected"/);
   // m4: the final check also runs after the browser has closed.

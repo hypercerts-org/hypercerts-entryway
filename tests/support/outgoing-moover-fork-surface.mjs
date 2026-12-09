@@ -624,6 +624,60 @@ export const forkSurface = deepFreeze({
         provenance: [pageAt("1661-1663")],
       },
     },
+    // Post-transfer signing panel (`form:has(#plc-token)`), used by the
+    // departure journey to remove `operatorOffline` before signing so
+    // cooperative departure qualifies for B1/B2 settlement.
+    signing: {
+      advancedTab: {
+        role: "tab",
+        name: "Advanced",
+        provenance: [
+          forkAt(
+            "web-ui/src/routes/moover/[[pds]]/SignThePapers.svelte",
+            "82-84",
+          ),
+        ],
+      },
+      rotationKeyRows: {
+        selector: "ol > li",
+        provenance: [
+          forkAt("web-ui/src/routes/moover/[[pds]]/SignThePapers.svelte", 340),
+          forkAt(
+            "web-ui/src/lib/components/RotationKeyEditor.svelte",
+            "90-137",
+          ),
+        ],
+      },
+      rotationKeyCode: {
+        selector: "code",
+        provenance: [
+          forkAt(
+            "web-ui/src/lib/components/RotationKeyEditor.svelte",
+            "90-137",
+          ),
+        ],
+      },
+      removeRotationKey: {
+        role: "button",
+        name: "Remove",
+        provenance: [
+          forkAt(
+            "web-ui/src/lib/components/RotationKeyEditor.svelte",
+            "90-137",
+          ),
+        ],
+      },
+      undoRotationKey: {
+        role: "button",
+        name: "Undo",
+        provenance: [
+          forkAt(
+            "web-ui/src/lib/components/RotationKeyEditor.svelte",
+            "90-137",
+          ),
+        ],
+      },
+    },
     // Controls that no A0' driver may press, ever.
     neverPress: [
       {
