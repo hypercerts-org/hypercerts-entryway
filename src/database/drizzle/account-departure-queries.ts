@@ -1,4 +1,5 @@
-import { and, asc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, ne } from "drizzle-orm";
+import { registryPlcEndpoint } from "../../plc/policy.js";
 import type { AuthorityDatabase } from "../connection.js";
 
 const inArrayChunkSize = 500;
@@ -33,6 +34,7 @@ export type PreSignObservationRow = {
 export type AccountDepartureQueries = {
   databaseTime(): Promise<number>;
   readRegistrationHostReference(did: string): Promise<unknown>;
+  readActiveManagedPlcEndpoint(did: string): Promise<string | null>;
   listCooperativeDepartureCandidates(): Promise<string[]>;
   listCompletedPlcSignReleases(
     did: string,
@@ -42,6 +44,36 @@ export type AccountDepartureQueries = {
     directoryUrl: string,
   ): Promise<PreSignObservationRow[]>;
 };
+
+export async function hasBlockingTransfer(
+  db: AuthorityDatabase,
+  did: string,
+): Promise<boolean> {
+  const t = db.tables;
+  const [transfer] = await db.read("active_did_transfers", {
+    where: eq(t.active_did_transfers.did, did),
+    limit: 1,
+  });
+  if (transfer) return true;
+  const [arrival] = await db.read("arrivals", {
+    where: eq(t.arrivals.did_root, did),
+    limit: 1,
+  });
+  if (arrival) return true;
+  const [reservation] = await db.read("migration_reservations", {
+    where: and(
+      eq(t.migration_reservations.did, did),
+      ne(t.migration_reservations.state, "complete"),
+    ),
+    limit: 1,
+  });
+  if (reservation) return true;
+  const [workflow] = await db.read("migration_workflow", {
+    where: eq(t.migration_workflow.active_did, did),
+    limit: 1,
+  });
+  return Boolean(workflow);
+}
 
 /** Read-only Drizzle queries supporting cooperative departure nomination and
  * verification. Confined to account-departure composition. */
@@ -54,6 +86,51 @@ export function createAccountDepartureQueries(
     databaseTime: () => db.databaseTime(),
     readRegistrationHostReference: (did) =>
       db.get("registration:host-references", did),
+
+    /** Read-only check returning the expected managed PLC endpoint for an
+     * unheld active/deactivated account with no active transfer, or null when
+     * the account is not eligible for an opportunistic departure probe. */
+    async readActiveManagedPlcEndpoint(did: string): Promise<string | null> {
+      const [row] = await db.read("accounts", {
+        where: eq(t.accounts.did, did),
+        limit: 1,
+      });
+      if (!row || (row.status !== "active" && row.status !== "deactivated"))
+        return null;
+      const [hold] = await db.read("account_departure_holds", {
+        where: and(
+          eq(t.account_departure_holds.did, did),
+          eq(
+            t.account_departure_holds.hosting_generation,
+            row.hosting_generation,
+          ),
+        ),
+        limit: 1,
+      });
+      if (hold || (await hasBlockingTransfer(db, did))) return null;
+      const [host] = await db.read("pds_hosts", {
+        where: eq(t.pds_hosts.id, row.pds_id),
+        limit: 1,
+      });
+      if (
+        host?.association !== "associated" ||
+        host.lifecycle === "retired" ||
+        host.active_revision === null
+      )
+        return null;
+      const [revision] = await db.read("pds_host_revisions", {
+        where: and(
+          eq(t.pds_host_revisions.host_id, row.pds_id),
+          eq(t.pds_host_revisions.revision, host.active_revision),
+        ),
+        limit: 1,
+      });
+      if (!revision) return null;
+      return registryPlcEndpoint(
+        revision.public_url,
+        revision.staged_incoming_migration,
+      );
+    },
 
     /** Select distinct DIDs of active or deactivated accounts that already have
      * a completed Entryway-authorized plc-sign release event and no active

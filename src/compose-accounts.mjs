@@ -1,3 +1,4 @@
+import { DomainError } from "./accounts/errors.js";
 import { placementClaimVerifier } from "./database/drizzle/pds-placement.js";
 import {
   createAccountDepartureQueries,
@@ -10,7 +11,9 @@ import { registryPdsFetch } from "./pds/registry-transport.mjs";
 import { createOperationOwnership } from "./accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "./database/drizzle/operation-ownership.js";
 import { genesisRotationKeys } from "./plc/policy.js";
+import { parseConfiguredHistoricalPlcKeys } from "./plc/departure-key-policy.js";
 import { createDepartureVerifier } from "./plc/departure-verifier.js";
+import { createOpportunisticDepartureObserver } from "./plc/opportunistic-departure.js";
 import {
   CustodyPlcClient,
   readCustodyObservation,
@@ -25,6 +28,9 @@ import { createStatusChange } from "./features/account-settings/change-status.mj
 import { createDeletion } from "./features/account-deletion/delete-account.mjs";
 import { createAccountReconciler } from "./reconcile-accounts.mjs";
 
+const invalidPlcConfiguration = (message) =>
+  new DomainError("InvalidPlcConfiguration", 500, message);
+
 // Composition only: each operation and its mutable state live with its feature.
 export async function createAccounts({
   db,
@@ -33,6 +39,8 @@ export async function createAccounts({
   placement,
   registryVerifier,
   registryTransport = registryPdsFetch,
+  opportunisticDepartureCooldownMs = 60_000,
+  opportunisticDepartureClock = Date.now,
   ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),
     workerId,
@@ -106,6 +114,21 @@ export async function createAccounts({
       kind: "custody-observe",
       request: {},
     });
+  const managedRotationKeys = [
+    config.plcRecoveryKeyDid,
+    plcSigner.publicKey(),
+    ...(config.plcRotationKeyDid ? [config.plcRotationKeyDid] : []),
+    ...parseConfiguredHistoricalPlcKeys(
+      config.historicalPlcRotationKeyDids,
+      "historicalPlcRotationKeyDids",
+      invalidPlcConfiguration,
+    ),
+    ...parseConfiguredHistoricalPlcKeys(
+      config.historicalPlcRecoveryKeyDids,
+      "historicalPlcRecoveryKeyDids",
+      invalidPlcConfiguration,
+    ),
+  ];
   const departureQueries = createAccountDepartureQueries(db);
   const departureVerifier = createDepartureVerifier({
     queries: departureQueries,
@@ -121,9 +144,18 @@ export async function createAccounts({
       directoryUrl: config.plcUrl,
       placement,
       registryVerifier,
+      managedRotationKeys,
     },
     departureVerifier,
   );
+  const maybeObserveDeparture = createOpportunisticDepartureObserver({
+    queries: departureQueries,
+    plcClient,
+    observeDeparture: (did) =>
+      departureSettlement.observeAndSettle(did, { deferTransientHolds: true }),
+    cooldownMs: opportunisticDepartureCooldownMs,
+    now: opportunisticDepartureClock,
+  });
   const listCooperativeDepartureCandidates = () =>
     departureQueries.listCooperativeDepartureCandidates();
   return {
@@ -148,6 +180,7 @@ export async function createAccounts({
     observeCustody,
     custody,
     observeDeparture: departureSettlement.observeAndSettle,
+    maybeObserveDeparture,
     readDeparture: departureSettlement.readDeparture,
     readDepartureHold: (did, hostingGeneration) =>
       readDepartureHold(db, did, hostingGeneration),

@@ -247,7 +247,16 @@ function moves({ db, authorize } = {}) {
 /** A worker on one connection. The gates are switches per host that record
  * what was asked of them: `unreadable` holds the hosts a move may not be
  * read from, `ineligible` the hosts it may not be placed on. */
-function worker(f, m, { drains = f.drains, hosts = ["source"] } = {}) {
+function worker(
+  f,
+  m,
+  {
+    drains = f.drains,
+    hosts = ["source"],
+    observeDeparture,
+    onPrecheckError,
+  } = {},
+) {
   const gate = { unreadable: new Set(), ineligible: new Set(), asked: [] };
   const drainHosts = createHostDrainer({
     hosts: async () => hosts.map((hostId) => ({ hostId })),
@@ -255,6 +264,8 @@ function worker(f, m, { drains = f.drains, hosts = ["source"] } = {}) {
     move: m.move,
     transferStatus: m.transferStatus,
     abandon: m.abandon,
+    ...(observeDeparture ? { observeDeparture } : {}),
+    ...(onPrecheckError ? { onPrecheckError } : {}),
     sourceReadable: async (hostId) => {
       gate.asked.push(`source:${hostId}`);
       return !gate.unreadable.has(hostId);
@@ -1612,4 +1623,93 @@ test("drain worker releases an admitted item via releaseDeparted when a hold lan
     (await f.db.read("accounts")).find((a) => a.did === alice).status,
     "active",
   );
+});
+
+test("Option 2A host-drain pre-check settles or holds silently departed accounts before move(), does not consume the pass limit, and defers in-flight departures", async (t) => {
+  const f = await fixture(t);
+  const [alice, bob, carol] = await placeThree(f);
+  const now = await f.db.databaseTime();
+  await f.drains.start("source", start());
+  const m = moves({ db: f.db });
+  const observed = [];
+  const precheckErrors = [];
+  const { drainHosts } = worker(f, m, {
+    onPrecheckError: (info) => precheckErrors.push(info),
+    observeDeparture: async (did, options) => {
+      observed.push([did, options?.deferTransientHolds === true]);
+      if (did === alice) {
+        // Simulates a user-key-signed departure settling before move().
+        await f.updateAccount(alice, { status: "departed" });
+        return { kind: "applied" };
+      }
+      if (did === bob) {
+        // Simulates an operator-offline or partial departure persisting a hold.
+        await f.db.insert(
+          "account_departure_holds",
+          await departureHold(f.db, {
+            did: bob,
+            source: "source",
+            now,
+            idPrefix: "precheck-bob",
+          }),
+        );
+        return { kind: "held" };
+      }
+      // Simulates a transient PLC outage on carol: logged and contained so move() still proceeds.
+      throw new Error("CustodyEvidenceUnavailable");
+    },
+  });
+  // Because pre-check cancels alice and bob before called() consumes the
+  // per-pass move limit (1), a single pass cancels both and still moves carol.
+  await drainHosts();
+
+  assert.deepEqual(observed, [
+    [alice, true],
+    [bob, true],
+    [carol, true],
+  ]);
+  assert.equal(precheckErrors.length, 1);
+  assert.equal(precheckErrors[0].did, carol);
+  assert.deepEqual(moved(m), [carol]);
+  assert.deepEqual((await f.stored(alice))[0], "cancelled");
+  assert.deepEqual((await f.stored(bob))[0], "cancelled");
+  assert.deepEqual((await f.stored(carol))[0], "complete");
+  const done = await f.report();
+  assert.equal(done.state, "complete");
+  assert.equal(done.counts.cancelled, 2);
+  assert.equal(done.counts.complete, 1);
+});
+
+test("host-drain pre-check defers an in-flight departure without starting move() or persisting a hold", async (t) => {
+  const f = await fixture(t);
+  const alice = await f.place("source", "alice");
+  await f.drains.start("source", start());
+  const m = moves({ db: f.db });
+  let phase = "mid-move";
+  const { drainHosts } = worker(f, m, {
+    observeDeparture: async (did, options) => {
+      assert.equal(options?.deferTransientHolds, true);
+      if (phase === "mid-move") {
+        return {
+          kind: "deferred",
+          reason: "source-pds-not-deactivated",
+          observedHeadCid: "bafy-mid",
+        };
+      }
+      await f.updateAccount(did, { status: "departed" });
+      return { kind: "applied" };
+    },
+  });
+
+  await drainHosts();
+  assert.deepEqual(moved(m), []);
+  assert.deepEqual((await f.stored(alice))[0], "admitted");
+  assert.equal((await f.stored(alice))[2], "DepartureInProgress");
+  assert.equal((await f.report()).state, "active");
+
+  phase = "settled";
+  await drainHosts();
+  assert.deepEqual(moved(m), []);
+  assert.deepEqual((await f.stored(alice))[0], "cancelled");
+  assert.equal((await f.report()).state, "complete");
 });

@@ -8,26 +8,35 @@
  */
 export async function departureReceipt(
   db,
-  { did, source, now, idPrefix = "" },
+  {
+    did,
+    source,
+    now,
+    idPrefix = "",
+    custodyKind = "cooperative-plc-sign",
+    signerKey = null,
+  },
 ) {
   const at = new Date(now).toISOString();
   const prefixed = (id) => (idPrefix ? `${idPrefix}:${id}` : id);
+  const cooperative = custodyKind === "cooperative-plc-sign";
   await Promise.all([
-    ...["registration", "signing", "settlement"].map((kind) =>
-      db.insert("authority_operations", {
-        id: prefixed(kind),
-        kind,
-        request_digest: "fixture",
-        state: "complete",
-        fence: 1,
-        attempt_count: 1,
-        pending: false,
-        phase: "complete",
-        created_at: now,
-        updated_at: now,
-      }),
+    ...["registration", ...(cooperative ? ["signing"] : []), "settlement"].map(
+      (kind) =>
+        db.insert("authority_operations", {
+          id: prefixed(kind),
+          kind,
+          request_digest: "fixture",
+          state: "complete",
+          fence: 1,
+          attempt_count: 1,
+          pending: false,
+          phase: "complete",
+          created_at: now,
+          updated_at: now,
+        }),
     ),
-    ...["pre-sign", "departure"].map((id) =>
+    ...[...(cooperative ? ["pre-sign"] : []), "departure"].map((id) =>
       db.insert("custody_observations", {
         id: prefixed(id),
         did,
@@ -39,17 +48,21 @@ export async function departureReceipt(
       db.insert("custody_operations", { did, cid, operation: "{}" }),
     ),
   ]);
-  await db.insert("custody_history", {
-    id: prefixed("signed"),
-    did,
-    cid: "move",
-    kind: "signed",
-    provenance: "fixture",
-    at,
-  });
+  if (cooperative) {
+    await db.insert("custody_history", {
+      id: prefixed("signed"),
+      did,
+      cid: "move",
+      kind: "signed",
+      provenance: "fixture",
+      at,
+    });
+  }
   return {
     did,
     hosting_generation: 1,
+    custody_kind: custodyKind,
+    signer_key: cooperative ? null : signerKey,
     source_host_id: source.id,
     source_saved_revision: 1,
     source_effective_revision: 1,
@@ -63,10 +76,10 @@ export async function departureReceipt(
     predecessor_cid: "predecessor",
     move_cid: "move",
     registration_operation_id: prefixed("registration"),
-    signing_operation_id: prefixed("signing"),
+    signing_operation_id: cooperative ? prefixed("signing") : null,
     settlement_operation_id: prefixed("settlement"),
-    signing_event_id: prefixed("signed"),
-    pre_sign_observation_id: prefixed("pre-sign"),
+    signing_event_id: cooperative ? prefixed("signed") : null,
+    pre_sign_observation_id: cooperative ? prefixed("pre-sign") : null,
     observation_id: prefixed("departure"),
     head_before_cid: "move",
     head_after_cid: "move",

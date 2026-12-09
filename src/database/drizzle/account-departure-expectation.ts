@@ -1,9 +1,14 @@
 import { createHash } from "node:crypto";
-import { and, asc, eq, ne } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { DomainError } from "../../accounts/errors.js";
 import { requestDigest } from "../../accounts/operation-ownership.js";
 import { canonicalJson } from "../../plc/canonical.js";
-import { registryPlcEndpoint } from "../../plc/policy.js";
+import {
+  addManagedGenesisKeys,
+  addManagedInventoryKeys,
+} from "../../plc/departure-key-policy.js";
+import { publicRotationKey, registryPlcEndpoint } from "../../plc/policy.js";
+import type { CustodyInventory } from "../../plc/types.js";
 import type { AuthorityDatabase } from "../connection.js";
 import type { StoredRow } from "../executor.js";
 import type { OperationClaim } from "../operation-ownership.port.js";
@@ -11,6 +16,7 @@ import type {
   DepartureDependencies,
   ReadonlyDepartureExpectation,
 } from "./account-departure.js";
+import { hasBlockingTransfer } from "./account-departure-queries.js";
 import { createCustodyInventoryStorage } from "./migration-custody.js";
 
 export class UnqualifiedDeparture extends DomainError {
@@ -105,40 +111,41 @@ export async function assertDepartureAdmission(
 }
 
 async function assertNoTransfer(db: AuthorityDatabase, did: string) {
-  const t = db.tables;
-  requireQualification(
-    !(
-      await db.read("active_did_transfers", {
-        where: eq(t.active_did_transfers.did, did),
-        limit: 1,
-      })
-    ).length &&
-      !(
-        await db.read("arrivals", {
-          where: eq(t.arrivals.did_root, did),
-          limit: 1,
-        })
-      ).length &&
-      !(
-        await db.read("migration_reservations", {
-          where: and(
-            eq(t.migration_reservations.did, did),
-            ne(t.migration_reservations.state, "complete"),
-          ),
-          limit: 1,
-        })
-      ).length &&
-      !(
-        await db.read("migration_workflow", {
-          where: eq(t.migration_workflow.active_did, did),
-          limit: 1,
-        })
-      ).length,
+  requireQualification(!(await hasBlockingTransfer(db, did)));
+}
+
+function addValidatedRotationKey(target: Set<string>, key: unknown): void {
+  try {
+    target.add(publicRotationKey(key));
+  } catch {
+    throw new UnqualifiedDeparture();
+  }
+}
+
+function collectManagedRotationKeys(
+  configured: readonly string[] | undefined,
+  payload: Record<string, unknown>,
+  inventory: CustodyInventory | null,
+): string[] {
+  const managed = new Set<string>();
+  for (const key of configured ?? []) addValidatedRotationKey(managed, key);
+  addManagedGenesisKeys(
+    managed,
+    payload.genesisRotationKeys,
+    payload.recoveryKey,
   );
+  if (inventory) addManagedInventoryKeys(managed, inventory.keys);
+  return [...managed].sort((left, right) => left.localeCompare(right));
 }
 
 export async function departureFacts(
-  { db, placement, directoryUrl, registryVerifier }: DepartureDependencies,
+  {
+    db,
+    placement,
+    directoryUrl,
+    registryVerifier,
+    managedRotationKeys,
+  }: DepartureDependencies,
   row: StoredRow<"accounts">,
 ): Promise<
   Omit<ReadonlyDepartureExpectation, "claim" | "capturedAtMs" | "notAfterMs">
@@ -227,10 +234,16 @@ export async function departureFacts(
         typeof legacyPasswordRevision === "string"),
   );
   const inventory = await createCustodyInventoryStorage(db).getByDid(did);
+  const managedKeys = collectManagedRotationKeys(
+    managedRotationKeys,
+    payload,
+    inventory,
+  );
   return {
     did,
     hostingGeneration,
     status,
+    managedRotationKeys: managedKeys,
     accountComparison: {
       hostId,
       handle: row.handle,

@@ -37,14 +37,43 @@ export class CustodyPlcClient extends plc.Client {
   }
 }
 
-/** The configured directory asserts historic branch selection and timestamps.
- * Cryptographic validation covers the surviving chain, not historic recovery timing. */
-export async function validateAuditObservation(
+export type AuditedCustodyRead = {
+  observation: CustodyObservation;
+  signedOperations: ReadonlyMap<string, plc.CompatibleOpOrTombstone>;
+};
+
+async function parseAuditEntry(did: string, raw: unknown) {
+  const entry = plc.exportedOp.parse(raw);
+  if (
+    entry.did !== did ||
+    !Number.isFinite(Date.parse(entry.createdAt)) ||
+    String(await cidForCbor(entry.operation)) !== entry.cid
+  )
+    throw new Error("envelope");
+  // Legacy genesis is validated in its original signed encoding, then normalized
+  // only for public storage. No current-time recovery validator is used here.
+  const normalized =
+    entry.operation.type === "plc_tombstone"
+      ? entry.operation
+      : plc.normalizeOp(entry.operation);
+  await plc.assureValidOp(normalized);
+  const { sig: _signature, ...operation } = normalized;
+  return {
+    cid: entry.cid,
+    nullified: entry.nullified,
+    signedOperation: entry.operation,
+    operation,
+  };
+}
+
+/** Validate a PLC audit log and return both the signature-free public
+ * observation and a map of validated signed operations by CID. */
+export async function validateAuditObservationWithSignedOps(
   did: string,
   input: unknown,
   operationId: string | null,
   directory: string,
-): Promise<CustodyObservation> {
+): Promise<AuditedCustodyRead> {
   try {
     if (
       !/^did:plc:[a-z2-7]{24}$/.test(did) ||
@@ -52,29 +81,23 @@ export async function validateAuditObservation(
       !input.length
     )
       throw new Error("audit");
+    const parsedEntries = await Promise.all(
+      input.map((raw) => parseAuditEntry(did, raw)),
+    );
     const entries = [];
     const surviving: plc.CompatibleOpOrTombstone[] = [];
+    const signedOperations = new Map<string, plc.CompatibleOpOrTombstone>();
     const seen = new Set<string>();
-    for (const raw of input) {
-      const entry = plc.exportedOp.parse(raw);
-      if (
-        entry.did !== did ||
-        seen.has(entry.cid) ||
-        !Number.isFinite(Date.parse(entry.createdAt)) ||
-        String(await cidForCbor(entry.operation)) !== entry.cid
-      )
-        throw new Error("envelope");
-      // Legacy genesis is validated in its original signed encoding, then normalized
-      // only for public storage. No current-time recovery validator is used here.
-      const normalized =
-        entry.operation.type === "plc_tombstone"
-          ? entry.operation
-          : plc.normalizeOp(entry.operation);
-      await plc.assureValidOp(normalized);
-      seen.add(entry.cid);
-      if (!entry.nullified) surviving.push(entry.operation);
-      const { sig: _signature, ...operation } = normalized;
-      entries.push({ cid: entry.cid, operation, nullified: entry.nullified });
+    for (const parsed of parsedEntries) {
+      if (seen.has(parsed.cid)) throw new Error("envelope");
+      seen.add(parsed.cid);
+      if (!parsed.nullified) surviving.push(parsed.signedOperation);
+      signedOperations.set(parsed.cid, parsed.signedOperation);
+      entries.push({
+        cid: parsed.cid,
+        operation: parsed.operation,
+        nullified: parsed.nullified,
+      });
     }
     await plc.validateOperationLog(did, surviving);
     // Audit order must describe predecessor-linked surviving history, never a
@@ -82,25 +105,29 @@ export async function validateAuditObservation(
     for (const entry of entries)
       if (entry.operation.prev !== null && !seen.has(entry.operation.prev))
         throw new Error("predecessor");
-    const head = surviving.at(-1)!;
+    const head = surviving.at(-1);
+    if (!head) throw new Error("audit");
     const id = crypto.randomUUID();
     const at = new Date().toISOString();
     return {
-      directory,
-      did,
-      id,
-      at,
-      operationId,
-      entries,
-      snapshot: {
-        headCid: String(await cidForCbor(head)),
+      signedOperations,
+      observation: {
+        directory,
+        did,
+        id,
         at,
-        eventId: id,
-        chain: await Promise.all(
-          surviving.map(async (op) => String(await cidForCbor(op))),
-        ),
-        nullified: entries.filter((e) => e.nullified).map((e) => e.cid),
-        tombstone: head.type === "plc_tombstone",
+        operationId,
+        entries,
+        snapshot: {
+          headCid: String(await cidForCbor(head)),
+          at,
+          eventId: id,
+          chain: await Promise.all(
+            surviving.map(async (op) => String(await cidForCbor(op))),
+          ),
+          nullified: entries.filter((e) => e.nullified).map((e) => e.cid),
+          tombstone: head.type === "plc_tombstone",
+        },
       },
     };
   } catch {
@@ -111,18 +138,29 @@ export async function validateAuditObservation(
   }
 }
 
-/** Read one DID audit from the configured directory and validate public history.
- * Classified transport outages throw CustodyEvidenceUnavailable; malformed or
- * contradictory history throws InvalidCustodyObservation. No state is persisted
- * and directory branch assertions are not independent recovery-timing proof. */
-export async function readCustodyObservation(
+/** The configured directory asserts historic branch selection and timestamps.
+ * Cryptographic validation covers the surviving chain, not historic recovery timing. */
+export async function validateAuditObservation(
+  did: string,
+  input: unknown,
+  operationId: string | null,
+  directory: string,
+): Promise<CustodyObservation> {
+  const { observation } = await validateAuditObservationWithSignedOps(
+    did,
+    input,
+    operationId,
+    directory,
+  );
+  return observation;
+}
+
+async function fetchAuditableLog(
   client: plc.Client,
   did: string,
-  operationId: string | null = null,
-): Promise<CustodyObservation> {
-  let input: unknown;
+): Promise<unknown> {
   try {
-    input = await client.getAuditableLog(did);
+    return await client.getAuditableLog(did);
   } catch (error) {
     const failure = error as {
       status?: unknown;
@@ -149,5 +187,37 @@ export async function readCustodyObservation(
       );
     throw error;
   }
-  return validateAuditObservation(did, input, operationId, client.url);
+}
+
+/** Read one DID audit from the configured directory and validate public history,
+ * returning both the signature-free observation and signed operations by CID. */
+export async function readAuditedCustodyObservation(
+  client: plc.Client,
+  did: string,
+  operationId: string | null = null,
+): Promise<AuditedCustodyRead> {
+  const input = await fetchAuditableLog(client, did);
+  return validateAuditObservationWithSignedOps(
+    did,
+    input,
+    operationId,
+    client.url,
+  );
+}
+
+/** Read one DID audit from the configured directory and validate public history.
+ * Classified transport outages throw CustodyEvidenceUnavailable; malformed or
+ * contradictory history throws InvalidCustodyObservation. No state is persisted
+ * and directory branch assertions are not independent recovery-timing proof. */
+export async function readCustodyObservation(
+  client: plc.Client,
+  did: string,
+  operationId: string | null = null,
+): Promise<CustodyObservation> {
+  const { observation } = await readAuditedCustodyObservation(
+    client,
+    did,
+    operationId,
+  );
+  return observation;
 }

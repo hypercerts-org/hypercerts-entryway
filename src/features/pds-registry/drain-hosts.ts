@@ -36,6 +36,20 @@ export interface HostDrainerDeps {
   sourceReadable(hostId: string): Promise<boolean>;
   /** Whether a move may be placed on this host now. */
   destinationEligible(hostId: string): Promise<boolean>;
+  /** Optional bounded departure pre-check run before starting an unstarted
+   * drain move, letting silently departed accounts settle or persist a hold
+   * before a drain tries to move them. */
+  observeDeparture?(
+    did: string,
+    options?: { deferTransientHolds?: boolean },
+  ): Promise<unknown>;
+  /** Optional safe error logger for transient pre-check failures. */
+  onPrecheckError?(info: {
+    runId: string;
+    hostId: string;
+    did: string;
+    errorCode: string;
+  }): void;
   newTransferId?(): string;
   /** Moves started per pass and run. One at a time by default. The store
    * also keeps a run to one progressing move across the deployment: it
@@ -216,6 +230,47 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     const transferId = savedId ?? newTransferId();
     await drains.recordAdmitted(run.id, item.did, transferId);
     let thrown: string | null = null;
+    if (deps.observeDeparture) {
+      let observation: unknown;
+      try {
+        observation = await deps.observeDeparture(item.did, {
+          deferTransientHolds: true,
+        });
+      } catch (error) {
+        // Transient PLC or PDS outages during the departure pre-check must not
+        // block the drain worker from proceeding or retrying normally.
+        const errorCode = failureCode(error);
+        if (deps.onPrecheckError) {
+          deps.onPrecheckError({
+            runId: run.id,
+            hostId,
+            did: item.did,
+            errorCode,
+          });
+        } else {
+          console.warn(
+            `drain departure pre-check failed run=${run.id} host=${hostId} did=${item.did} code=${errorCode}`,
+          );
+        }
+      }
+      if (await drains.releaseDeparted(run.id, item.did, transferId))
+        return true;
+      if (
+        typeof observation === "object" &&
+        observation !== null &&
+        "kind" in observation &&
+        (observation as { kind: unknown }).kind === "deferred"
+      ) {
+        // An in-flight departure (e.g., PLC moved while source PDS is still
+        // deactivating) must not be turned into a terminal hold or raced by a
+        // drain move; leave the item open for the next pass.
+        await drains.recordOutcome(run.id, item.did, transferId, {
+          state: "admitted",
+          errorCode: "DepartureInProgress",
+        });
+        return false;
+      }
+    }
     called();
     try {
       await deps.move({

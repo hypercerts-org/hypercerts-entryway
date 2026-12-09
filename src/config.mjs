@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { isValidDid } from "@atproto/syntax";
 import { publicRotationKey } from "./plc/policy.js";
+import { parseConfiguredHistoricalPlcKeys } from "./plc/departure-key-policy.js";
 import { loadLifecycleConfiguration } from "./http/lifecycle.js";
 
 export async function loadConfig() {
@@ -22,6 +23,16 @@ export async function loadConfig() {
   // Only a public reference enters runtime configuration. This says nothing
   // about independent private custody, backup or operational recoverability.
   publicRotationKey(config.plcRecoveryKeyDid);
+  parseConfiguredHistoricalPlcKeys(
+    config.historicalPlcRotationKeyDids,
+    "HISTORICAL_PLC_ROTATION_KEY_DIDS",
+    invalidServiceConfiguration,
+  );
+  parseConfiguredHistoricalPlcKeys(
+    config.historicalPlcRecoveryKeyDids,
+    "HISTORICAL_PLC_RECOVERY_KEY_DIDS",
+    invalidServiceConfiguration,
+  );
   Object.assign(config, loadOAuthClientPolicy(process.env));
   config.mail = loadSmtpConfiguration(process.env);
   config.database = loadDatabaseConfiguration(process.env);
@@ -61,6 +72,14 @@ export function loadServiceConfiguration(env, file) {
     if (env[name] !== undefined) config[key] = env[name];
   if (env.SERVICE_HANDLE_DOMAINS !== undefined)
     config.handleDomains = parseCommaSeparated(env.SERVICE_HANDLE_DOMAINS);
+  if (env.HISTORICAL_PLC_ROTATION_KEY_DIDS !== undefined)
+    config.historicalPlcRotationKeyDids = parseCommaSeparated(
+      env.HISTORICAL_PLC_ROTATION_KEY_DIDS,
+    );
+  if (env.HISTORICAL_PLC_RECOVERY_KEY_DIDS !== undefined)
+    config.historicalPlcRecoveryKeyDids = parseCommaSeparated(
+      env.HISTORICAL_PLC_RECOVERY_KEY_DIDS,
+    );
   if (env.JWT_SIGNING_KEY_JWK !== undefined)
     config.jwtJwk = parseJwtSigningKeyJwk(env.JWT_SIGNING_KEY_JWK);
   if (env.INVITE_CODE_REQUIRED !== undefined)

@@ -4,6 +4,7 @@ import { DomainError } from "../accounts/errors.js";
 import type {
   AccountDepartureQueries,
   CooperativeSignedRelease,
+  DepartureCustody,
   DepartureEvidence,
   DepartureHoldInput,
   DepartureHoldRecord,
@@ -16,7 +17,11 @@ import { readDepartureSourceAccountInfo } from "../pds/departure-account-info.js
 import type { snapshotPdsRegistryVerifier } from "../pds/registry-targets.mjs";
 import type { registryPdsFetch } from "../pds/registry-transport.mjs";
 import { validateCustodyObservation } from "./custody-observation.js";
-import { readCustodyObservation } from "./observations.js";
+import { matchesManagedPlcEndpoint } from "./departure-key-policy.js";
+import {
+  readAuditedCustodyObservation,
+  readCustodyObservation,
+} from "./observations.js";
 import type { CustodyObservation } from "./types.js";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -45,13 +50,16 @@ type MoveTransition = {
   chain: readonly string[];
 };
 
+type RegistrationAnchor = {
+  registrationOperationId: string;
+  placementAnchorCid: string;
+  genesisManagedKeys: readonly string[];
+};
+
 async function readRegistrationAnchor(
   queries: AccountDepartureQueries,
   did: string,
-): Promise<{
-  registrationOperationId: string;
-  placementAnchorCid: string;
-} | null> {
+): Promise<RegistrationAnchor | null> {
   const reference = await queries.readRegistrationHostReference(did);
   if (
     !isRecord(reference) ||
@@ -64,10 +72,12 @@ async function readRegistrationAnchor(
   try {
     const genesis = plc.def.operation.parse(reference.signedGenesis);
     if (genesis.prev !== null) return null;
+    const signerKey = await plc.assureValidSig(genesis.rotationKeys, genesis);
     const placementAnchorCid = String(await cidForCbor(genesis));
     return {
       registrationOperationId: reference.operationId,
       placementAnchorCid,
+      genesisManagedKeys: [signerKey, ...genesis.rotationKeys.slice(-2)],
     };
   } catch {
     return null;
@@ -143,7 +153,10 @@ function findMoveTransition(
   const moveIndex = surviving.findIndex(
     ({ operation }) =>
       operation.type !== "plc_operation" ||
-      operation.services.atproto_pds?.endpoint !== sourcePlcEndpoint,
+      !matchesManagedPlcEndpoint(
+        operation.services.atproto_pds?.endpoint,
+        sourcePlcEndpoint,
+      ),
   );
   if (moveIndex <= 0) return null;
   const moveEntry = surviving[moveIndex];
@@ -190,7 +203,7 @@ function matchSignedRelease(
   return null;
 }
 
-function plcPointsToManagedHost(
+export function plcPointsToManagedHost(
   observation: CustodyObservation,
   sourcePlcEndpoint: string,
 ): boolean {
@@ -199,14 +212,12 @@ function plcPointsToManagedHost(
   const head = surviving.at(-1);
   return (
     head?.operation.type === "plc_operation" &&
-    head.operation.services.atproto_pds?.endpoint === sourcePlcEndpoint
+    matchesManagedPlcEndpoint(
+      head.operation.services.atproto_pds?.endpoint,
+      sourcePlcEndpoint,
+    )
   );
 }
-
-type RegistrationAnchor = {
-  registrationOperationId: string;
-  placementAnchorCid: string;
-};
 
 function probeDepartureSourcePds(
   deps: DepartureVerifierDependencies,
@@ -302,6 +313,93 @@ async function admitOrHoldUnqualified(
   }
 }
 
+async function resolveUserKeySignedMove(
+  expected: ReadonlyDepartureExpectation,
+  anchor: RegistrationAnchor,
+  transition: MoveTransition,
+  obsBefore: CustodyObservation,
+  signedOperations: ReadonlyMap<string, plc.CompatibleOpOrTombstone>,
+): Promise<plc.Operation | null> {
+  const signedMove = signedOperations.get(transition.moveCid);
+  if (signedMove?.type !== "plc_operation") return null;
+  const surviving = obsBefore.entries.filter((entry) => !entry.nullified);
+  const predecessor = surviving[transition.moveIndex - 1]?.operation;
+  if (predecessor?.type !== "plc_operation") return null;
+  const managedKeys = new Set<string>([
+    ...expected.managedRotationKeys,
+    ...anchor.genesisManagedKeys,
+  ]);
+  const preMoveVerificationKeys = new Set<string>(
+    surviving
+      .slice(0, transition.moveIndex)
+      .flatMap(({ operation }) =>
+        operation.type === "plc_operation"
+          ? Object.values(operation.verificationMethods)
+          : [],
+      ),
+  );
+  try {
+    const signerKey = await plc.assureValidSig(
+      [...predecessor.rotationKeys],
+      signedMove,
+    );
+    if (
+      !predecessor.rotationKeys.includes(signerKey) ||
+      managedKeys.has(signerKey) ||
+      preMoveVerificationKeys.has(signerKey)
+    )
+      return null;
+    return signedMove;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveDepartureCustody(
+  queries: AccountDepartureQueries,
+  expected: ReadonlyDepartureExpectation,
+  anchor: RegistrationAnchor,
+  transition: MoveTransition,
+  obsBefore: CustodyObservation,
+  signedOperations: ReadonlyMap<string, plc.CompatibleOpOrTombstone>,
+): Promise<DepartureCustody | null> {
+  const release = await resolveCooperativeRelease(
+    queries,
+    expected,
+    transition,
+  );
+  if (release) {
+    return {
+      kind: "cooperative-plc-sign",
+      registrationOperationId: anchor.registrationOperationId,
+      placementAnchorCid: anchor.placementAnchorCid,
+      signingEventId: release.signingEventId,
+      signingOperationId: release.signingOperationId,
+      preSignObservationId: release.preSignObservationId,
+      predecessorCid: release.predecessorCid,
+      moveCid: release.moveCid,
+      observation: obsBefore,
+    };
+  }
+  const signedMove = await resolveUserKeySignedMove(
+    expected,
+    anchor,
+    transition,
+    obsBefore,
+    signedOperations,
+  );
+  if (!signedMove) return null;
+  return {
+    kind: "user-key-signed",
+    registrationOperationId: anchor.registrationOperationId,
+    placementAnchorCid: anchor.placementAnchorCid,
+    predecessorCid: transition.predecessorCid,
+    moveCid: transition.moveCid,
+    signedMove,
+    observation: obsBefore,
+  };
+}
+
 async function verifyDeparture(
   deps: DepartureVerifierDependencies,
   expected: ReadonlyDepartureExpectation,
@@ -310,11 +408,12 @@ async function verifyDeparture(
 ): Promise<void> {
   const { queries, plcClient } = deps;
   const beforeReadAtMs = await queries.databaseTime();
-  const obsBefore = await readCustodyObservation(
-    plcClient,
-    expected.did,
-    expected.claim.operationId,
-  );
+  const { observation: obsBefore, signedOperations } =
+    await readAuditedCustodyObservation(
+      plcClient,
+      expected.did,
+      expected.claim.operationId,
+    );
   const headCid = obsBefore.snapshot.headCid;
   const anchor = await readRegistrationAnchor(queries, expected.did);
   const transition =
@@ -347,14 +446,17 @@ async function verifyDeparture(
     return;
   }
 
-  const release = await resolveCooperativeRelease(
+  const custody = await resolveDepartureCustody(
     queries,
     expected,
+    anchor,
     transition,
+    obsBefore,
+    signedOperations,
   );
-  if (!release) {
+  if (!custody) {
     await hold({
-      reason: "unverified-cooperative-release",
+      reason: "unqualified-departure-signer",
       observedHeadCid: headCid,
     });
     return;
@@ -388,17 +490,7 @@ async function verifyDeparture(
     {
       did: expected.did,
       hostingGeneration: expected.hostingGeneration,
-      custody: {
-        kind: "cooperative-plc-sign",
-        registrationOperationId: anchor.registrationOperationId,
-        placementAnchorCid: anchor.placementAnchorCid,
-        signingEventId: release.signingEventId,
-        signingOperationId: release.signingOperationId,
-        preSignObservationId: release.preSignObservationId,
-        predecessorCid: release.predecessorCid,
-        moveCid: release.moveCid,
-        observation: obsBefore,
-      },
+      custody,
       inactive: {
         method: "com.atproto.admin.getAccountInfo",
         did: expected.did,

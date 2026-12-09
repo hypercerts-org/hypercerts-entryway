@@ -126,6 +126,13 @@ export async function createProtocolRouting({
         "Use the entryway account console or sign in directly to entryway; PDS credential creation is temporarily paused after a security change",
       );
   };
+  const triggerOpportunisticDeparture = (account, method) => {
+    if (method === "deactivateAccount" || method === "submitPlcOperation")
+      return;
+    if (typeof accounts.maybeObserveDeparture === "function") {
+      void accounts.maybeObserveDeparture(account.did);
+    }
+  };
   const authenticate = async (req, nsid) => {
     const method = nsid.split(".").at(-1);
     if (schemeCredential(req.headers.authorization, "DPoP") !== undefined) {
@@ -186,6 +193,7 @@ export async function createProtocolRouting({
         kind: "oauth",
         authenticatedAt: new Date(payload.iat * 1000),
       };
+      triggerOpportunisticDeparture(account, method);
       return account;
     }
     const token = schemeCredential(req.headers.authorization, "Bearer");
@@ -275,6 +283,7 @@ export async function createProtocolRouting({
         "Subject does not match credential",
       );
     if (method === "createAppPassword") await checkCredentialCreation(req, did);
+    triggerOpportunisticDeparture(account, method);
     return account;
   };
   const route = (verb, name, fn) =>

@@ -1,7 +1,15 @@
 import type { StoredRow } from "../executor.js";
+import { validateCustodyInventory } from "../../plc/custody.js";
 import { validateCustodyObservation } from "../../plc/custody-observation.js";
 import {
+  addManagedGenesisKeys,
+  addManagedInventoryKeys,
+  computeDepartureKeyPolicy,
+} from "../../plc/departure-key-policy.js";
+import {
+  publicRotationKey,
   registryPlcEndpoint,
+  validateHistoryOperation,
   validateUnsignedOperation,
 } from "../../plc/policy.js";
 import {
@@ -251,31 +259,18 @@ function assertHoldEvidence(
   if (!validHistoricalStatus) unmapped();
 }
 
-function assertReceiptProvenance(
+function assertCooperativeProvenance(
   receipt: StoredRow<"account_departures">,
   context: ProofContext,
   snapshotChain: readonly string[],
   moveIndex: number,
 ): void {
   const { did } = receipt;
-  const registration = context.operationsById.get(
-    receipt.registration_operation_id,
-  );
-  const registrationPlacement = context.reservationsByOperation.get(
-    receipt.registration_operation_id,
-  );
-  const anchorSigned = context.signedByKey.get(
-    custodyKey(did, receipt.placement_anchor_cid),
-  );
   if (
-    registration?.kind !== "create" ||
-    registration.state !== "complete" ||
-    registration.phase !== "complete" ||
-    registration.pending ||
-    registrationPlacement?.purpose !== "registration" ||
-    registrationPlacement.state !== "dispatched" ||
-    registrationPlacement.host_id !== receipt.source_host_id ||
-    anchorSigned?.operation_id !== registration.id
+    receipt.signing_operation_id === null ||
+    receipt.signing_event_id === null ||
+    receipt.pre_sign_observation_id === null ||
+    receipt.signer_key !== null
   )
     unmapped();
   const signing = context.operationsById.get(receipt.signing_operation_id);
@@ -310,6 +305,253 @@ function assertReceiptProvenance(
     !preSign.snapshot.chain.every((cid, index) => cid === snapshotChain[index])
   )
     unmapped();
+}
+
+function parseCustodyOperation(
+  context: ProofContext,
+  did: string,
+  cid: string,
+) {
+  const row = context.custodyByKey.get(custodyKey(did, cid));
+  if (!row) unmapped();
+  try {
+    return validateHistoryOperation(object(row.operation));
+  } catch {
+    unmapped();
+  }
+}
+
+function originOf(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    unmapped();
+  }
+}
+
+function canonicalEndpointOrUnmapped(
+  context: ProofContext,
+  endpoint: string,
+): string {
+  try {
+    return context.canonicalEndpoint(endpoint);
+  } catch {
+    unmapped();
+  }
+}
+
+function addInventoryManagedKeys(
+  target: Set<string>,
+  context: ProofContext,
+  did: string,
+): void {
+  for (const row of context.inventories) {
+    if (row.did !== did) continue;
+    let inventory: ReturnType<typeof validateCustodyInventory>;
+    try {
+      inventory = validateCustodyInventory(object(row.value));
+    } catch {
+      unmapped();
+    }
+    addManagedInventoryKeys(target, inventory.keys);
+  }
+}
+
+function associatedFleetOrigins(
+  context: ProofContext,
+  sourcePlcEndpoint: string,
+): Set<string> {
+  const origins = new Set<string>([originOf(sourcePlcEndpoint)]);
+  for (const revision of context.revisions) {
+    if (
+      !context.associated.has(revisionKey(revision.host_id, revision.revision))
+    )
+      continue;
+    origins.add(originOf(revision.public_url));
+    origins.add(originOf(revision.internal_url));
+  }
+  return origins;
+}
+
+function assertPreMoveSourceEndpoint(
+  op: ReturnType<typeof parseCustodyOperation>,
+  canonicalSource: string,
+  context: ProofContext,
+): void {
+  const service = op.services.atproto_pds;
+  if (
+    service?.type !== "AtprotoPersonalDataServer" ||
+    canonicalEndpointOrUnmapped(context, service.endpoint) !== canonicalSource
+  )
+    unmapped();
+}
+
+function assertPostMoveEndpoint(
+  op: ReturnType<typeof parseCustodyOperation>,
+  canonicalSource: string,
+  managedOrigins: ReadonlySet<string>,
+  context: ProofContext,
+): void {
+  const service = op.services.atproto_pds;
+  if (
+    service?.type !== "AtprotoPersonalDataServer" ||
+    !URL.canParse(service.endpoint)
+  )
+    unmapped();
+  const endpoint = new URL(service.endpoint);
+  if (
+    endpoint.protocol !== "https:" ||
+    endpoint.username ||
+    endpoint.password ||
+    endpoint.hash ||
+    endpoint.search ||
+    managedOrigins.has(endpoint.origin) ||
+    canonicalEndpointOrUnmapped(context, service.endpoint) === canonicalSource
+  )
+    unmapped();
+}
+
+function assertPostMoveKeys(
+  op: ReturnType<typeof parseCustodyOperation>,
+  forbiddenRotationKeys: ReadonlySet<string>,
+  forbiddenVerificationKeys: ReadonlySet<string>,
+): void {
+  if (
+    !op.verificationMethods.atproto ||
+    Object.values(op.verificationMethods).some((key) =>
+      forbiddenVerificationKeys.has(key),
+    ) ||
+    new Set(op.rotationKeys).size !== op.rotationKeys.length ||
+    op.rotationKeys.some((key) => forbiddenRotationKeys.has(key))
+  )
+    unmapped();
+}
+
+function assertUserKeySignedProvenance(
+  receipt: StoredRow<"account_departures">,
+  context: ProofContext,
+  snapshotChain: readonly string[],
+  moveIndex: number,
+  accountData: Record<string, unknown>,
+): void {
+  if (
+    receipt.signing_operation_id !== null ||
+    receipt.signing_event_id !== null ||
+    receipt.pre_sign_observation_id !== null ||
+    typeof receipt.signer_key !== "string" ||
+    receipt.signer_key.length === 0
+  )
+    unmapped();
+  try {
+    publicRotationKey(receipt.signer_key);
+  } catch {
+    unmapped();
+  }
+  const preMoveOps = snapshotChain
+    .slice(0, moveIndex)
+    .map((cid) => parseCustodyOperation(context, receipt.did, cid));
+  const postMoveOps = snapshotChain
+    .slice(moveIndex)
+    .map((cid) => parseCustodyOperation(context, receipt.did, cid));
+  const anchorOp = preMoveOps[0];
+  const predecessorOp = preMoveOps[moveIndex - 1];
+  const moveOp = postMoveOps[0];
+  if (
+    !anchorOp ||
+    !predecessorOp ||
+    !moveOp ||
+    anchorOp.rotationKeys.length < 2 ||
+    moveOp.prev !== receipt.predecessor_cid
+  )
+    unmapped();
+
+  const managedKeys = new Set<string>([
+    ...anchorOp.rotationKeys.slice(-2),
+    ...(context.managedRotationKeys ?? []),
+  ]);
+  addManagedGenesisKeys(
+    managedKeys,
+    accountData.genesisRotationKeys,
+    accountData.recoveryKey,
+  );
+  addInventoryManagedKeys(managedKeys, context, receipt.did);
+
+  const {
+    preMoveVerificationKeys,
+    retiredVerificationKeys: forbiddenVerificationKeys,
+    retiredRotationKeys: forbiddenRotationKeys,
+  } = computeDepartureKeyPolicy(
+    preMoveOps,
+    predecessorOp.rotationKeys,
+    managedKeys,
+  );
+  if (
+    !predecessorOp.rotationKeys.includes(receipt.signer_key) ||
+    managedKeys.has(receipt.signer_key) ||
+    preMoveVerificationKeys.has(receipt.signer_key)
+  )
+    unmapped();
+
+  const canonicalSource = canonicalEndpointOrUnmapped(
+    context,
+    receipt.source_plc_endpoint,
+  );
+  for (const op of preMoveOps)
+    assertPreMoveSourceEndpoint(op, canonicalSource, context);
+
+  const managedOrigins = associatedFleetOrigins(
+    context,
+    receipt.source_plc_endpoint,
+  );
+  for (const op of postMoveOps) {
+    assertPostMoveEndpoint(op, canonicalSource, managedOrigins, context);
+    assertPostMoveKeys(op, forbiddenRotationKeys, forbiddenVerificationKeys);
+  }
+}
+
+function assertReceiptProvenance(
+  receipt: StoredRow<"account_departures">,
+  context: ProofContext,
+  snapshotChain: readonly string[],
+  moveIndex: number,
+  accountData: Record<string, unknown>,
+): void {
+  const { did } = receipt;
+  const registration = context.operationsById.get(
+    receipt.registration_operation_id,
+  );
+  const registrationPlacement = context.reservationsByOperation.get(
+    receipt.registration_operation_id,
+  );
+  const anchorSigned = context.signedByKey.get(
+    custodyKey(did, receipt.placement_anchor_cid),
+  );
+  if (
+    registration?.kind !== "create" ||
+    registration.state !== "complete" ||
+    registration.phase !== "complete" ||
+    registration.pending ||
+    registrationPlacement?.purpose !== "registration" ||
+    registrationPlacement.state !== "dispatched" ||
+    registrationPlacement.host_id !== receipt.source_host_id ||
+    anchorSigned?.operation_id !== registration.id
+  )
+    unmapped();
+  if (receipt.custody_kind === "cooperative-plc-sign") {
+    assertCooperativeProvenance(receipt, context, snapshotChain, moveIndex);
+    return;
+  }
+  if (receipt.custody_kind === "user-key-signed") {
+    assertUserKeySignedProvenance(
+      receipt,
+      context,
+      snapshotChain,
+      moveIndex,
+      accountData,
+    );
+    return;
+  }
+  unmapped();
 }
 
 function assertReceiptEvidence(
@@ -355,15 +597,24 @@ function assertReceiptEvidence(
     snapshot.chain[moveIndex - 1] !== receipt.predecessor_cid
   )
     unmapped();
-  assertReceiptProvenance(receipt, context, snapshot.chain, moveIndex);
+  assertReceiptProvenance(
+    receipt,
+    context,
+    snapshot.chain,
+    moveIndex,
+    accountData,
+  );
 }
 
 /**
- * A settled public departure or a persisted D-8 departure hold.
+ * A settled public departure or a persisted departure hold.
  * - A settled departure receipt names the source host, which keeps the
  *   account's inactive copy: a `retention` reference. Its observation is the
- *   lineage the departure was settled on, and its move is the update a
- *   signature operation of the same account released.
+ *   lineage the departure was settled on, and its move is either an update
+ *   released by a `plc-sign` operation of the same account
+ *   (`cooperative-plc-sign`) or an external move signed by an attributed user
+ *   rotation key (`user-key-signed`) that leaves the managed fleet and retires
+ *   all managed and pre-move verification keys.
  * - A persisted departure hold names the source host as a `placement`
  *   reference (unreleasable by retention release) and records no observation
  *   or custody history.
