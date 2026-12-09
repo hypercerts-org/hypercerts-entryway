@@ -554,9 +554,12 @@ JS
     run_id="hypercerts-entryway-$(date +%s)-$$"
     report_root="$root/tests/artifacts/$run_id"
     mkdir -p "$report_root" "$root/tests/.runtime"
-    shared_runtime="hypercerts-entryway-shared:local"
-    shared_browser="hypercerts-entryway-shared-browser:local"
-    shared_oauth="hypercerts-entryway-shared-oauth:local"
+    shared_runtime="${run_id}-shared:local"
+    shared_browser="${run_id}-shared-browser:local"
+    shared_oauth="${run_id}-shared-oauth:local"
+    cleanup_shared_images() {
+      docker --context "$DOCKER_CONTEXT" image rm -f "$shared_runtime" "$shared_browser" "$shared_oauth" >/dev/null 2>&1 || true
+    }
     echo "Pre-building shared sandbox images..."
     docker --context "$DOCKER_CONTEXT" build --quiet -f "$root/tests/support/Dockerfile" -t "$shared_runtime" "$root"
     docker --context "$DOCKER_CONTEXT" build --quiet -f "$root/tests/support/Dockerfile.browser" -t "$shared_browser" "$root"
@@ -584,6 +587,7 @@ JS
       local pid
       for pid in "${pids[@]}"; do kill -TERM -- "-$pid" 2>/dev/null || true; done
       wait
+      cleanup_shared_images
     }
     trap 'stop_groups; exit 130' INT
     trap 'stop_groups; exit 143' TERM
@@ -599,6 +603,7 @@ JS
       echo "${names[$i]}: exit $status"
       (( status == 0 )) || result=1
     done
+    cleanup_shared_images
     echo "Run exit: $result; reports: $report_root"
     exit "$result"
     ;;

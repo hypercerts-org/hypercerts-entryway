@@ -47,19 +47,19 @@ console.log([r.version, r.repository, item.asset, item.sha256].join("\t"));
       exit 0
     fi
     local work archive actual url
-    work=$(mktemp -d "$cache_dir/.aiab-download.XXXXXX")
+    work=$(mktemp -d "$cache_dir/.aiab-download.XXXXXX") || exit 1
     trap 'rm -rf "$work"' EXIT
     archive="$work/$asset"
     url="${repo}/releases/download/${version}/${asset}"
-    curl -fsSL "$url" -o "$archive"
-    actual=$(sha256sum "$archive" | awk '{print $1}')
+    curl -fsSL "$url" -o "$archive" || exit 1
+    actual=$(sha256sum "$archive" | awk '{print $1}') || exit 1
     if [[ "$actual" != "$expected" ]]; then
       echo "AiaB archive checksum mismatch for $asset: got $actual, expected $expected" >&2
       exit 1
     fi
-    tar -xzf "$archive" -C "$work" aiab
-    chmod 0755 "$work/aiab"
-    mv -f "$work/aiab" "$target"
+    tar -xzf "$archive" -C "$work" aiab || exit 1
+    chmod 0755 "$work/aiab" || exit 1
+    mv -f "$work/aiab" "$target" || exit 1
   ) 9>"$lock" || return 1
 
   printf '%s\n' "$target"

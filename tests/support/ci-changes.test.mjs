@@ -77,6 +77,43 @@ test("UI/Svelte PR runs browser suites without database or registry suites", () 
   assert.equal(plan.run_registry, false);
 });
 
+test("pds-migration PR selects registry and migration domains plus both browser groups", () => {
+  const plan = classifyChanges({
+    event: "pull_request",
+    files: ["src/features/pds-migration/move-between-pds.mjs"],
+  });
+  assert.equal(plan.full, false);
+  assert.equal(plan.run_database_pg, true);
+  assert.deepEqual(plan.database_domains, ["migration", "registry"]);
+  assert.equal(plan.run_registry, true);
+  assert.equal(plan.run_browser_account, true);
+  assert.equal(plan.run_browser_oauth, true);
+});
+
+test("registered database contract files route to their exact inventory domain", () => {
+  const plan = classifyChanges({
+    event: "pull_request",
+    files: ["tests/contracts/external-operation-ownership.test.mjs"],
+  });
+  assert.equal(plan.full, false);
+  assert.equal(plan.run_database_pg, true);
+  assert.deepEqual(plan.database_domains, ["operations"]);
+});
+
+test("browser.spec.mjs routes to browser-account and browser-oauth.spec.mjs routes to browser-oauth", () => {
+  const accountPlan = classifyChanges({
+    event: "pull_request",
+    files: ["tests/browser/browser.spec.mjs"],
+  });
+  assert.equal(accountPlan.run_browser_account, true);
+  const oauthPlan = classifyChanges({
+    event: "pull_request",
+    files: ["tests/browser/browser-oauth.spec.mjs"],
+  });
+  assert.equal(oauthPlan.run_browser_oauth, true);
+  assert.equal(oauthPlan.run_browser_account, false);
+});
+
 test("shared core and unknown paths fail closed to the full suite", () => {
   for (const file of [
     "src/database/connection.ts",

@@ -31,9 +31,18 @@ function resolveSystemBinary(name, envVar) {
   }
   throw new Error(`Required system binary not found: ${name}`);
 }
-import { databaseDomains } from "../tests/support/database-domains.mjs";
+import {
+  databaseDomains,
+  databaseFiles,
+} from "../tests/support/database-domains.mjs";
 
 const ALL_DB_DOMAINS = Object.keys(databaseDomains);
+const DATABASE_FILE_TO_DOMAIN = new Map();
+for (const domain of ALL_DB_DOMAINS) {
+  for (const file of databaseFiles(domain)) {
+    DATABASE_FILE_TO_DOMAIN.set(file, domain);
+  }
+}
 
 const DOCS_ONLY = [
   /^docs\//,
@@ -66,9 +75,20 @@ const RULES = [
     },
   },
   {
+    name: "pds-migration",
+    patterns: [/^src\/features\/pds-migration\//],
+    enable: {
+      database_pg: true,
+      domains: ["registry", "migration"],
+      registry: true,
+      browser_account: true,
+      browser_oauth: true,
+      build_images: true,
+    },
+  },
+  {
     name: "registry",
     patterns: [
-      /^src\/features\/pds-migration\//,
       /^src\/database\/drizzle\/pds-/,
       /^src\/database\/pds-/,
       /^src\/pds\//,
@@ -116,7 +136,7 @@ const RULES = [
       /^src\/oauth\//,
       /^src\/database\/oauth-/,
       /^src\/database\/drizzle\/oauth-/,
-      /^tests\/browser\/(?:browser|browser-oauth|oauth-|account-chooser|consent-map|hinted-code-limit)/,
+      /^tests\/browser\/(?:browser-oauth\.spec\.mjs|oauth-|account-chooser|consent-map|hinted-code-limit)/,
       /^tests\/contracts\/(?:oauth-|service-auth|legacy|entryway-extras|xrpc-security|database-boundary|lifecycle|experience)/,
     ],
     enable: {
@@ -132,7 +152,7 @@ const RULES = [
       /^src\/features\/(?:email-login|account-registration|account-settings|account-deletion|handle-change|account-recovery)\//,
       /^src\/accounts\//,
       /^src\/database\/drizzle\/account-/,
-      /^tests\/browser\/(?:account-console|account-confirm|migration-console|experience-browser|shared-email-lookups)/,
+      /^tests\/browser\/(?:browser\.spec\.mjs|account-console|account-confirm|migration-console|experience-browser|shared-email-lookups)/,
       /^tests\/contracts\/(?:account-|custody-history|plc-|reconciliation-|operation-ownership|mail-ownership|shared-authentication|log-redaction)/,
     ],
     enable: {
@@ -209,6 +229,12 @@ function applyFileToPlan(plan, file) {
     plan.run_transfer_helpers = true;
     return true;
   }
+  const dbDomain = DATABASE_FILE_TO_DOMAIN.get(file);
+  if (dbDomain) {
+    plan.run_database_pg = true;
+    plan.database_domains.add(dbDomain);
+    return true;
+  }
   const matchingRules = RULES.filter((rule) =>
     rule.patterns.some((pattern) => pattern.test(file)),
   );
@@ -269,7 +295,7 @@ function readChangedFiles(base, head) {
   const gitBinary = resolveSystemBinary("git", "ENTRYWAY_GIT_BIN");
   const out = execFileSync(
     gitBinary,
-    ["diff", "--name-only", `${base}...${head}`],
+    ["diff", "--no-renames", "--name-only", `${base}...${head}`],
     { encoding: "utf8" },
   );
   return out.split("\n").filter(Boolean);

@@ -65,8 +65,8 @@ Run all commands from the repository root. `npm run test:e2e:atmosphere` is an o
 | `./tests/local.sh fresh-group <steps>` | Run named steps sequentially in one disposable project |
 | `./tests/local.sh prepare` | Install sandbox CLI dependencies and validate project configuration |
 | `./tests/local.sh up` | Build and start the sandbox, enroll the registry, and build test images |
-| `./tests/local.sh snapshot-capture` | Capture a local-only Golden Base Snapshot of the prepared sandbox (refused in CI) |
-| `./tests/local.sh snapshot-restore` | Restore a matching local-only Golden Base Snapshot into `SANDBOX_CHECKOUT` (refused in CI) |
+| `./tests/local.sh snapshot-capture` | Capture a local-only Golden Base Snapshot after `prepare` and `up` (refused in CI) |
+| `./tests/local.sh snapshot-restore` | Restore a matching local-only Golden Base Snapshot into `SANDBOX_CHECKOUT`, replacing the project's current volumes via `compose down --volumes` — use a disposable project or back up state you need to retain (refused in CI) |
 | `./tests/local.sh status` | Show container status for the current project |
 | `./tests/local.sh down` | Stop the current project while retaining volumes and state |
 | `./tests/local.sh all` | Run `prepare`, `up`, and all 9 ordered single-project acceptance steps |
@@ -287,12 +287,14 @@ Key setup details:
 
 ### Database domain matrix and live CI reproduction
 
-Database contracts are partitioned by `tests/support/database-domains.mjs`. SQLite contracts run natively in `npm run test:unit` (CI `checks`), and PostgreSQL contracts run in parallel in `database-pg` against a standalone PostgreSQL service container (locally via `npm run test:pg`). The one-node PostgreSQL application profile runs in the `profiles` matrix (`postgresql-profile`).
+Database contracts are partitioned by `tests/support/database-domains.mjs`. SQLite contracts run unfiltered natively in `npm run test:unit` (CI `checks`), and PostgreSQL contracts run in parallel in `database-pg` against a standalone PostgreSQL service container (locally via `npm run test:pg`). The one-node PostgreSQL application profile runs in the `profiles` matrix (`postgresql-profile`).
 
-Run a focused domain locally (SQLite via `test:unit`, PostgreSQL via `test:pg`, or full sandbox via `database-contracts`):
+Run a focused domain locally (PostgreSQL via `test:pg`, both dialects after `up` via `database-dialects`, or a full disposable sandbox via `database-contracts`):
 
 ```sh
 DATABASE_DOMAIN=identity npm run test:pg
+# Both dialects against a running sandbox (after `./tests/local.sh up`):
+DATABASE_DOMAIN=identity ./tests/local.sh database-dialects
 # Or inside a disposable sandbox with the one-node PostgreSQL profile:
 DATABASE_DOMAIN=identity ./tests/local.sh fresh-group database-contracts
 ```

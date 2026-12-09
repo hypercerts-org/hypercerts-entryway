@@ -276,6 +276,8 @@ export function captureSnapshot({
       fingerprint: fp,
       project,
       subnet: manifest.subnet ?? "",
+      artifactsDir:
+        process.env.ACCEPTANCE_REPORT_DIR || join(root, "tests/artifacts"),
       profile,
       capturedAt: new Date().toISOString(),
       volumes: volumes.map((v) => v.short),
@@ -309,11 +311,32 @@ export function hasSnapshot({ root, project, subnet = "", profile }) {
   );
 }
 
+export function rebindReportMounts(sandbox, previousDir, currentDir) {
+  if (!previousDir || !currentDir || previousDir === currentDir) return;
+  const from = `${previousDir}:/app/artifacts:z`;
+  const to = `${currentDir}:/app/artifacts:z`;
+  const targets = [join(sandbox, "compose.yaml")];
+  const stacksDir = join(sandbox, "stacks");
+  if (existsSync(stacksDir)) {
+    for (const name of readdirSync(stacksDir)) {
+      if (name.endsWith(".yaml")) targets.push(join(stacksDir, name));
+    }
+  }
+  for (const file of targets) {
+    if (!existsSync(file)) continue;
+    const before = readFileSync(file, "utf8");
+    if (!before.includes(from)) continue;
+    writeFileSync(file, before.replaceAll(from, to));
+  }
+}
+
 export function restoreSnapshot({
   root,
   sandbox,
   project,
   subnet = "",
+  artifactsDir = process.env.ACCEPTANCE_REPORT_DIR ||
+    join(root, "tests/artifacts"),
   context,
   helperImage,
   profile,
@@ -331,28 +354,43 @@ export function restoreSnapshot({
   }
 
   // Tear down any running containers of this project (retaining nothing stale).
+  // Propagate teardown failures and verify zero project containers remain
+  // before mutating any volume.
   if (existsSync(join(sandbox, "compose.yaml"))) {
-    try {
-      docker(
-        context,
-        "compose",
-        "--project-name",
-        project,
-        "-f",
-        join(sandbox, "compose.yaml"),
-        "--profile",
-        "*",
-        "down",
-        "--volumes",
-        "--remove-orphans",
-      );
-    } catch {
-      // ignore if project was not up
-    }
+    docker(
+      context,
+      "compose",
+      "--project-name",
+      project,
+      "-f",
+      join(sandbox, "compose.yaml"),
+      "--profile",
+      "*",
+      "down",
+      "--volumes",
+      "--remove-orphans",
+    );
+  }
+  const remaining = lines(
+    docker(
+      context,
+      "ps",
+      "--all",
+      "--quiet",
+      "--filter",
+      `label=com.docker.compose.project=${project}`,
+    ),
+  );
+  if (remaining.length > 0) {
+    throw new Error(
+      `Refusing snapshot restore while ${remaining.length} container(s) remain for ${project}`,
+    );
   }
 
   mkdirSync(sandbox, { recursive: true });
   tar("-C", sandbox, "-xpf", join(dir, "workspace.tar"));
+  if (artifactsDir) mkdirSync(artifactsDir, { recursive: true });
+  rebindReportMounts(sandbox, meta.artifactsDir, artifactsDir);
 
   // Create each project-labelled volume cleanly and extract its archive.
   for (const short of meta.volumes) {

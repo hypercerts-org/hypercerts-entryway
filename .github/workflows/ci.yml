@@ -177,12 +177,14 @@ jobs:
           npm rebuild better-sqlite3 esbuild
           npm run build
       - name: PostgreSQL contracts (${{ matrix.domain }})
+        shell: bash
         env:
           DATABASE_DOMAIN: ${{ matrix.domain }}
           CONTRACT_DATABASE_BACKEND: postgresql
           CONTRACT_DATABASE_URL: postgresql://authority_owner@127.0.0.1:5432/account_authority
           DATABASE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/database-${{ matrix.domain }}
         run: |
+          set -o pipefail
           mkdir -p "$DATABASE_REPORT_DIR"
           node tests/support/run-database-contracts.mjs 2>&1 | tee "$DATABASE_REPORT_DIR/postgresql.log" | python3 scripts/ci-summary.py
 
