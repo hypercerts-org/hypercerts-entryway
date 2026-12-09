@@ -1,4 +1,5 @@
 import type { StoredRow } from "../executor.js";
+import { validateCustodyInventory } from "../../plc/custody.js";
 import { validateCustodyObservation } from "../../plc/custody-observation.js";
 import {
   publicRotationKey,
@@ -294,9 +295,151 @@ function parseCustodyOperation(
   }
 }
 
+function originOf(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    unmapped();
+  }
+}
+
+function canonicalEndpointOrUnmapped(
+  context: ProofContext,
+  endpoint: string,
+): string {
+  try {
+    return context.canonicalEndpoint(endpoint);
+  } catch {
+    unmapped();
+  }
+}
+
+function isManagedInventoryItem(item: {
+  purpose: string;
+  custodian: string;
+}): boolean {
+  return (
+    item.purpose === "entryway-plc" ||
+    item.purpose === "operator-offline" ||
+    item.custodian === "entryway" ||
+    item.custodian === "operator"
+  );
+}
+
+function addAccountManagedGenesisKeys(
+  target: Set<string>,
+  accountData: Record<string, unknown>,
+): void {
+  if (!Array.isArray(accountData.genesisRotationKeys)) return;
+  const keys = accountData.genesisRotationKeys.filter(
+    (entry): entry is string => typeof entry === "string" && entry.length > 0,
+  );
+  for (const key of keys.slice(-2)) target.add(key);
+  const userKey =
+    typeof accountData.recoveryKey === "string" &&
+    accountData.recoveryKey.length > 0
+      ? accountData.recoveryKey
+      : null;
+  for (const key of keys) {
+    if (key !== userKey) target.add(key);
+  }
+}
+
+function addInventoryManagedKeys(
+  target: Set<string>,
+  context: ProofContext,
+  did: string,
+): void {
+  for (const row of context.inventories) {
+    if (row.did !== did) continue;
+    let inventory: ReturnType<typeof validateCustodyInventory>;
+    try {
+      inventory = validateCustodyInventory(object(row.value));
+    } catch {
+      unmapped();
+    }
+    for (const item of inventory.keys) {
+      if (isManagedInventoryItem(item)) target.add(item.keyReference);
+    }
+  }
+}
+
+function associatedFleetOrigins(
+  context: ProofContext,
+  sourcePlcEndpoint: string,
+): Set<string> {
+  const origins = new Set<string>([originOf(sourcePlcEndpoint)]);
+  for (const revision of context.revisions) {
+    if (
+      !context.associated.has(revisionKey(revision.host_id, revision.revision))
+    )
+      continue;
+    origins.add(originOf(revision.public_url));
+    origins.add(originOf(revision.internal_url));
+  }
+  return origins;
+}
+
+function assertPreMoveSourceEndpoint(
+  op: ReturnType<typeof parseCustodyOperation>,
+  canonicalSource: string,
+  context: ProofContext,
+): void {
+  const service = op.services.atproto_pds;
+  if (
+    service?.type !== "AtprotoPersonalDataServer" ||
+    canonicalEndpointOrUnmapped(context, service.endpoint) !== canonicalSource
+  )
+    unmapped();
+}
+
+function assertPostMoveEndpoint(
+  op: ReturnType<typeof parseCustodyOperation>,
+  canonicalSource: string,
+  managedOrigins: ReadonlySet<string>,
+  context: ProofContext,
+): void {
+  const service = op.services.atproto_pds;
+  if (
+    service?.type !== "AtprotoPersonalDataServer" ||
+    !URL.canParse(service.endpoint)
+  )
+    unmapped();
+  const endpoint = new URL(service.endpoint);
+  if (
+    endpoint.protocol !== "https:" ||
+    endpoint.username ||
+    endpoint.password ||
+    endpoint.hash ||
+    endpoint.search ||
+    managedOrigins.has(endpoint.origin) ||
+    canonicalEndpointOrUnmapped(context, service.endpoint) === canonicalSource
+  )
+    unmapped();
+}
+
+function assertPostMoveKeys(
+  op: ReturnType<typeof parseCustodyOperation>,
+  forbiddenRotationKeys: ReadonlySet<string>,
+  forbiddenVerificationKeys: ReadonlySet<string>,
+): void {
+  if (
+    !op.verificationMethods.atproto ||
+    Object.values(op.verificationMethods).some((key) =>
+      forbiddenVerificationKeys.has(key),
+    ) ||
+    new Set(op.rotationKeys).size !== op.rotationKeys.length ||
+    op.rotationKeys.some((key) => forbiddenRotationKeys.has(key))
+  )
+    unmapped();
+}
+
 function assertUserKeySignedProvenance(
   receipt: StoredRow<"account_departures">,
   context: ProofContext,
+  snapshotChain: readonly string[],
+  moveIndex: number,
+  accountData: Record<string, unknown>,
 ): void {
   if (
     receipt.signing_operation_id !== null ||
@@ -311,27 +454,71 @@ function assertUserKeySignedProvenance(
   } catch {
     unmapped();
   }
-  const anchorOp = parseCustodyOperation(
-    context,
-    receipt.did,
-    receipt.placement_anchor_cid,
-  );
-  const predecessorOp = parseCustodyOperation(
-    context,
-    receipt.did,
-    receipt.predecessor_cid,
-  );
-  const moveOp = parseCustodyOperation(context, receipt.did, receipt.move_cid);
-  const genesisManaged = anchorOp.rotationKeys.slice(-2);
+  const preMoveOps = snapshotChain
+    .slice(0, moveIndex)
+    .map((cid) => parseCustodyOperation(context, receipt.did, cid));
+  const postMoveOps = snapshotChain
+    .slice(moveIndex)
+    .map((cid) => parseCustodyOperation(context, receipt.did, cid));
+  const anchorOp = preMoveOps[0];
+  const predecessorOp = preMoveOps[moveIndex - 1];
+  const moveOp = postMoveOps[0];
   if (
-    moveOp.prev !== receipt.predecessor_cid ||
-    !predecessorOp.rotationKeys.includes(receipt.signer_key) ||
-    genesisManaged.includes(receipt.signer_key) ||
-    Object.values(predecessorOp.verificationMethods).includes(
-      receipt.signer_key,
-    )
+    !anchorOp ||
+    !predecessorOp ||
+    !moveOp ||
+    anchorOp.rotationKeys.length < 2 ||
+    moveOp.prev !== receipt.predecessor_cid
   )
     unmapped();
+
+  const managedKeys = new Set<string>(anchorOp.rotationKeys.slice(-2));
+  addAccountManagedGenesisKeys(managedKeys, accountData);
+  addInventoryManagedKeys(managedKeys, context, receipt.did);
+
+  const preMoveVerificationKeys = new Set<string>(
+    preMoveOps.flatMap((op) => Object.values(op.verificationMethods)),
+  );
+  const preMoveRotationKeys = new Set<string>(
+    preMoveOps.flatMap((op) => op.rotationKeys),
+  );
+  if (
+    !predecessorOp.rotationKeys.includes(receipt.signer_key) ||
+    managedKeys.has(receipt.signer_key) ||
+    preMoveVerificationKeys.has(receipt.signer_key)
+  )
+    unmapped();
+
+  const canonicalSource = canonicalEndpointOrUnmapped(
+    context,
+    receipt.source_plc_endpoint,
+  );
+  for (const op of preMoveOps)
+    assertPreMoveSourceEndpoint(op, canonicalSource, context);
+
+  const managedOrigins = associatedFleetOrigins(
+    context,
+    receipt.source_plc_endpoint,
+  );
+  const keptUserRotationKeys = new Set<string>(
+    predecessorOp.rotationKeys.filter(
+      (key) => !managedKeys.has(key) && !preMoveVerificationKeys.has(key),
+    ),
+  );
+  const forbiddenRotationKeys = new Set<string>([
+    ...managedKeys,
+    ...preMoveVerificationKeys,
+    ...[...preMoveRotationKeys].filter((key) => !keptUserRotationKeys.has(key)),
+  ]);
+  const forbiddenVerificationKeys = new Set<string>([
+    ...managedKeys,
+    ...preMoveVerificationKeys,
+    ...preMoveRotationKeys,
+  ]);
+  for (const op of postMoveOps) {
+    assertPostMoveEndpoint(op, canonicalSource, managedOrigins, context);
+    assertPostMoveKeys(op, forbiddenRotationKeys, forbiddenVerificationKeys);
+  }
 }
 
 function assertReceiptProvenance(
@@ -339,6 +526,7 @@ function assertReceiptProvenance(
   context: ProofContext,
   snapshotChain: readonly string[],
   moveIndex: number,
+  accountData: Record<string, unknown>,
 ): void {
   const { did } = receipt;
   const registration = context.operationsById.get(
@@ -366,7 +554,13 @@ function assertReceiptProvenance(
     return;
   }
   if (receipt.custody_kind === "user-key-signed") {
-    assertUserKeySignedProvenance(receipt, context);
+    assertUserKeySignedProvenance(
+      receipt,
+      context,
+      snapshotChain,
+      moveIndex,
+      accountData,
+    );
     return;
   }
   unmapped();
@@ -415,15 +609,24 @@ function assertReceiptEvidence(
     snapshot.chain[moveIndex - 1] !== receipt.predecessor_cid
   )
     unmapped();
-  assertReceiptProvenance(receipt, context, snapshot.chain, moveIndex);
+  assertReceiptProvenance(
+    receipt,
+    context,
+    snapshot.chain,
+    moveIndex,
+    accountData,
+  );
 }
 
 /**
- * A settled public departure or a persisted D-8 departure hold.
+ * A settled public departure or a persisted departure hold.
  * - A settled departure receipt names the source host, which keeps the
  *   account's inactive copy: a `retention` reference. Its observation is the
- *   lineage the departure was settled on, and its move is the update a
- *   signature operation of the same account released.
+ *   lineage the departure was settled on, and its move is either an update
+ *   released by a `plc-sign` operation of the same account
+ *   (`cooperative-plc-sign`) or an external move signed by an attributed user
+ *   rotation key (`user-key-signed`) that leaves the managed fleet and retires
+ *   all managed and pre-move verification keys.
  * - A persisted departure hold names the source host as a `placement`
  *   reference (unreleasable by retention release) and records no observation
  *   or custody history.

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, eq, ne } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { DomainError } from "../../accounts/errors.js";
 import { requestDigest } from "../../accounts/operation-ownership.js";
 import { canonicalJson } from "../../plc/canonical.js";
@@ -12,6 +12,7 @@ import type {
   DepartureDependencies,
   ReadonlyDepartureExpectation,
 } from "./account-departure.js";
+import { hasBlockingTransfer } from "./account-departure-queries.js";
 import { createCustodyInventoryStorage } from "./migration-custody.js";
 
 export class UnqualifiedDeparture extends DomainError {
@@ -106,36 +107,7 @@ export async function assertDepartureAdmission(
 }
 
 async function assertNoTransfer(db: AuthorityDatabase, did: string) {
-  const t = db.tables;
-  requireQualification(
-    !(
-      await db.read("active_did_transfers", {
-        where: eq(t.active_did_transfers.did, did),
-        limit: 1,
-      })
-    ).length &&
-      !(
-        await db.read("arrivals", {
-          where: eq(t.arrivals.did_root, did),
-          limit: 1,
-        })
-      ).length &&
-      !(
-        await db.read("migration_reservations", {
-          where: and(
-            eq(t.migration_reservations.did, did),
-            ne(t.migration_reservations.state, "complete"),
-          ),
-          limit: 1,
-        })
-      ).length &&
-      !(
-        await db.read("migration_workflow", {
-          where: eq(t.migration_workflow.active_did, did),
-          limit: 1,
-        })
-      ).length,
-  );
+  requireQualification(!(await hasBlockingTransfer(db, did)));
 }
 
 function addValidatedRotationKey(target: Set<string>, key: unknown): void {

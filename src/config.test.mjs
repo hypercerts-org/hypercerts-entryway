@@ -196,7 +196,13 @@ delete withoutJwk.JWT_SIGNING_KEY_JWK;
  * environment returns once, when the test ends.
  */
 function serviceEnvironment(t) {
-  const names = ["SERVICE_CONFIG_PATH", "INVITE_CODE_REQUIRED", ...serviceKeys];
+  const names = [
+    "SERVICE_CONFIG_PATH",
+    "INVITE_CODE_REQUIRED",
+    "HISTORICAL_PLC_ROTATION_KEY_DIDS",
+    "HISTORICAL_PLC_RECOVERY_KEY_DIDS",
+    ...serviceKeys,
+  ];
   const previous = Object.fromEntries(
     names.map((name) => [name, process.env[name]]),
   );
@@ -425,4 +431,93 @@ test("a missing configuration file fails without quoting its path", async (t) =>
     assert.ok(!error.message.includes("ENOENT"));
     return true;
   });
+});
+
+test("historical PLC rotation and recovery keys parse from env and validate JSON arrays without echoing values", async (t) => {
+  const [rotA, rotB, recA] = await Promise.all([
+    Secp256k1Keypair.create(),
+    Secp256k1Keypair.create(),
+    Secp256k1Keypair.create(),
+  ]);
+  const setEnvironment = serviceEnvironment(t);
+
+  // Valid comma-separated env vars trim whitespace and ignore empty entries.
+  setEnvironment({
+    ...serviceVariables,
+    HISTORICAL_PLC_ROTATION_KEY_DIDS: ` ${rotA.did()} , , ${rotB.did()} , `,
+    HISTORICAL_PLC_RECOVERY_KEY_DIDS: `  ${recA.did()} , `,
+  });
+  const fromEnv = await loadConfig();
+  assert.deepEqual(fromEnv.historicalPlcRotationKeyDids, [
+    rotA.did(),
+    rotB.did(),
+  ]);
+  assert.deepEqual(fromEnv.historicalPlcRecoveryKeyDids, [recA.did()]);
+
+  // Empty comma-separated env var yields an empty array cleanly.
+  setEnvironment({
+    ...serviceVariables,
+    HISTORICAL_PLC_ROTATION_KEY_DIDS: " , ",
+    HISTORICAL_PLC_RECOVERY_KEY_DIDS: "",
+  });
+  const emptyEnv = await loadConfig();
+  assert.deepEqual(emptyEnv.historicalPlcRotationKeyDids, []);
+  assert.deepEqual(emptyEnv.historicalPlcRecoveryKeyDids, []);
+
+  // Malformed did:key in env fails closed without echoing the raw value.
+  for (const field of [
+    "HISTORICAL_PLC_ROTATION_KEY_DIDS",
+    "HISTORICAL_PLC_RECOVERY_KEY_DIDS",
+  ]) {
+    setEnvironment({
+      ...serviceVariables,
+      [field]: `${rotA.did()},not-a-valid-secret-key`,
+    });
+    await assert.rejects(loadConfig(), (error) => {
+      assert.equal(error.code, "InvalidServiceConfiguration");
+      assert.ok(!error.message.includes("not-a-valid-secret-key"));
+      assert.ok(!error.message.includes(rotA.did()));
+      return true;
+    });
+  }
+
+  // SERVICE_CONFIG_PATH JSON arrays validate cleanly; non-arrays and invalid elements fail closed.
+  const directory = mkdtempSync(join(tmpdir(), "entryway-config-hist-"));
+  const path = join(directory, "config.json");
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+
+  writeFileSync(
+    path,
+    JSON.stringify({
+      historicalPlcRotationKeyDids: [rotA.did()],
+      historicalPlcRecoveryKeyDids: [recA.did()],
+    }),
+  );
+  setEnvironment({ SERVICE_CONFIG_PATH: path, ...serviceVariables });
+  const fromFile = await loadConfig();
+  assert.deepEqual(fromFile.historicalPlcRotationKeyDids, [rotA.did()]);
+  assert.deepEqual(fromFile.historicalPlcRecoveryKeyDids, [recA.did()]);
+
+  for (const field of [
+    "historicalPlcRotationKeyDids",
+    "historicalPlcRecoveryKeyDids",
+  ]) {
+    for (const invalidValue of [
+      "secret-single-string",
+      { secret: rotA.did() },
+      null,
+      42,
+      [rotA.did(), "secret-bad-key"],
+      [123],
+    ]) {
+      writeFileSync(path, JSON.stringify({ [field]: invalidValue }));
+      setEnvironment({ SERVICE_CONFIG_PATH: path, ...serviceVariables });
+      await assert.rejects(loadConfig(), (error) => {
+        assert.equal(error.code, "InvalidServiceConfiguration");
+        assert.ok(!error.message.includes("secret"));
+        assert.ok(!error.message.includes(rotA.did()));
+        return true;
+      });
+    }
+  }
 });

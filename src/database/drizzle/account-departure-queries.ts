@@ -45,7 +45,7 @@ export type AccountDepartureQueries = {
   ): Promise<PreSignObservationRow[]>;
 };
 
-async function hasBlockingTransfer(
+export async function hasBlockingTransfer(
   db: AuthorityDatabase,
   did: string,
 ): Promise<boolean> {

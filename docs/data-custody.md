@@ -334,14 +334,15 @@ The database, verification, and reconciliation layers implement departure storag
     - Either Entryway signed the move (`cooperative-plc-sign`) or an attributed user rotation key cryptographically signed it (`user-key-signed`).
     - Post-move operations retain no managed rotation key and no pre-move verification method key (repository, `#atproto_kem`, or custom) in any role.
     - Post-move operations name no endpoint belonging to an associated host in the managed fleet.
-- **Exclusion-based key attribution.** Entryway builds the managed-key set from current and historical hot keys, current and historical operator offline keys, registration genesis keys, and recorded custody inventory.
-  - Any active pre-move rotation key outside the managed-key set and outside all pre-move verification methods qualifies as a user rotation key.
-  - Cooperative and user-key-signed departures may retain attributed user rotation keys in post-move `rotationKeys`, while never allowing them in post-move verification methods.
-  - Moves signed with the operator offline key or an unrecorded Entryway hot key never settle as `user-key-signed` and persist a hold instead.
+- **Exclusion-based key attribution.** Entryway builds its managed-key set from current keys, historical keys, genesis keys, and custody inventory.
+  - Configure retired managed keys with `historicalPlcRotationKeyDids` (`HISTORICAL_PLC_ROTATION_KEY_DIDS`) and `historicalPlcRecoveryKeyDids` (`HISTORICAL_PLC_RECOVERY_KEY_DIDS`).
+  - Any active pre-move rotation key outside managed keys and pre-move verification methods qualifies as a user rotation key.
+  - Cooperative and user-key-signed departures may retain attributed user rotation keys in post-move `rotationKeys`, never in post-move verification methods.
+  - Moves signed with an operator offline key or unrecorded hot key never settle as `user-key-signed` and persist a hold instead.
 - **Detection triggers.** Entryway detects silent departures without fleet-wide PLC polling:
-  - **Operator on-demand:** `observeDeparture(did)` verifies both cooperative and user-key-signed departures for any nominated DID.
-  - **Host-drain pre-check:** The drain worker runs a bounded per-account departure check before starting an unstarted drain move. Silently departed or held accounts cancel out of the drain before migration runs.
-  - **Opportunistic auth-path check:** Authenticated protocol requests trigger a non-blocking, per-DID debounced check. Ordinary active accounts and transient PLC outages acquire no locks, write no operations, and never block authentication.
+  - **Operator on-demand.** `observeDeparture(did)` verifies both cooperative and user-key-signed departures for any nominated DID.
+  - **Host-drain pre-check.** The drain worker runs a bounded per-account departure check before starting an unstarted drain move. Silently departed or held accounts cancel out of the drain before migration runs.
+  - **Opportunistic auth-path check.** Authenticated protocol requests trigger a non-blocking, per-DID debounced check. Ordinary active accounts and transient PLC outages acquire no locks, write no operations, and never block authentication.
 - **Cutoff.** Inside the settlement transaction, Entryway removes or withdraws all local credentials and active flows for the departed DID:
   - Removes the login binding (`account_bindings`), ending browser access to that DID.
   - Removes backup emails, the main legacy password, app passwords, and password-session families.

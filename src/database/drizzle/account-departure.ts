@@ -13,6 +13,7 @@ import { revokeDepartedAccountAuthority } from "./account-departure-cutoff.js";
 import {
   checkDepartureEvidence,
   copyDepartureEvidence,
+  type VerifiedDepartureCustody,
 } from "./account-departure-evidence.js";
 import {
   assertDepartureAdmission,
@@ -186,6 +187,82 @@ type DepartureResult =
   | { kind: "held"; hold: DepartureHoldRecord }
   | { kind: "applied" | "already-settled"; record: DepartureRecord };
 
+function cooperativeReceiptRefs(custody: DepartureCustody) {
+  if (custody.kind !== "cooperative-plc-sign") {
+    return {
+      signing_operation_id: null,
+      signing_event_id: null,
+      pre_sign_observation_id: null,
+    };
+  }
+  return {
+    signing_operation_id: custody.signingOperationId,
+    signing_event_id: custody.signingEventId,
+    pre_sign_observation_id: custody.preSignObservationId,
+  };
+}
+
+function buildDepartureReceipt(
+  expected: ReadonlyDepartureExpectation,
+  evidence: DepartureEvidence,
+  verified: VerifiedDepartureCustody,
+  cutoffAtMs: number,
+  proofVersion: number,
+): DepartureRecord {
+  const { did, hostingGeneration, source, claim } = expected;
+  const { custody, bracket, inactive } = evidence;
+  return {
+    did,
+    hosting_generation: hostingGeneration,
+    custody_kind: verified.custodyKind,
+    signer_key: verified.signerKey,
+    source_host_id: source.hostId,
+    source_saved_revision: source.savedRevision,
+    source_effective_revision: source.effectiveRevision,
+    source_service_did: source.serviceDid,
+    source_plc_endpoint: source.plcEndpoint,
+    inactive_request_origin: inactive.requestOrigin,
+    verifier_policy_generation: source.verifierPolicyGeneration,
+    verifier_policy_fingerprint: source.verifierPolicyFingerprint,
+    inactive_deactivated_at: inactive.deactivatedAt,
+    placement_anchor_cid: custody.placementAnchorCid,
+    predecessor_cid: custody.predecessorCid,
+    move_cid: custody.moveCid,
+    registration_operation_id: custody.registrationOperationId,
+    ...cooperativeReceiptRefs(custody),
+    settlement_operation_id: claim.operationId,
+    settlement_attempt_id: claim.attemptId,
+    settlement_fence: claim.fence,
+    observation_id: custody.observation.id,
+    head_before_cid: bracket.headBefore,
+    head_after_cid: bracket.headAfter,
+    before_read_at_ms: bracket.beforeReadAtMs,
+    inactive_read_at_ms: bracket.inactiveReadAtMs,
+    after_read_at_ms: bracket.afterReadAtMs,
+    cutoff_at_ms: cutoffAtMs,
+    proof_version: proofVersion,
+  };
+}
+
+async function recordDepartureObservation(
+  custodyStore: ReturnType<typeof createCustodyInventoryStorage>,
+  did: string,
+  observation: CustodyObservation,
+): Promise<void> {
+  try {
+    await custodyStore.recordObservation(observation);
+  } catch (error) {
+    if (error instanceof PlcError && error.code === "CustodyConflict")
+      throw new UnqualifiedDeparture();
+    throw error;
+  }
+  const retained = (await custodyStore.getByDid(did))?.observation;
+  requireQualification(
+    retained?.eventId === observation.id &&
+      retained.headCid === observation.snapshot.headCid,
+  );
+}
+
 /** Internal, unmounted settlement, not detection. Trusted construction must
  * bind ownership and placement to this same database. The verifier alone
  * receives one admission per invocation; it must await it as its final action. */
@@ -286,25 +363,14 @@ export function createAccountDepartureSettlement(
         evidence,
         await db.databaseTime(),
       );
-      const { custody, bracket, inactive } = evidence;
+      const { custody, bracket } = evidence;
       const { observation } = custody;
       // A prior audit's ID never becomes a new current observation by replay.
       requireQualification(
         !(await custodyStore.getObservation(observation.id)),
       );
       assertOpen();
-      try {
-        await custodyStore.recordObservation(observation);
-      } catch (error) {
-        if (error instanceof PlcError && error.code === "CustodyConflict")
-          throw new UnqualifiedDeparture();
-        throw error;
-      }
-      const retained = (await custodyStore.getByDid(did))?.observation;
-      requireQualification(
-        retained?.eventId === observation.id &&
-          retained.headCid === observation.snapshot.headCid,
-      );
+      await recordDepartureObservation(custodyStore, did, observation);
       const { deleteAfter: _deadline, ...payload } = parseAccountPayload(row);
       const changed = await db.update(
         "accounts",
@@ -324,49 +390,13 @@ export function createAccountDepartureSettlement(
       requireQualification(
         bracket.afterReadAtMs <= cutoffAtMs && cutoffAtMs < notAfterMs,
       );
-      const { source } = expected;
-      const receipt: DepartureRecord = {
-        did,
-        hosting_generation: facts.hostingGeneration,
-        custody_kind: verified.custodyKind,
-        signer_key: verified.signerKey,
-        source_host_id: source.hostId,
-        source_saved_revision: source.savedRevision,
-        source_effective_revision: source.effectiveRevision,
-        source_service_did: source.serviceDid,
-        source_plc_endpoint: source.plcEndpoint,
-        inactive_request_origin: inactive.requestOrigin,
-        verifier_policy_generation: source.verifierPolicyGeneration,
-        verifier_policy_fingerprint: source.verifierPolicyFingerprint,
-        inactive_deactivated_at: inactive.deactivatedAt,
-        placement_anchor_cid: custody.placementAnchorCid,
-        predecessor_cid: custody.predecessorCid,
-        move_cid: custody.moveCid,
-        registration_operation_id: custody.registrationOperationId,
-        signing_operation_id:
-          custody.kind === "cooperative-plc-sign"
-            ? custody.signingOperationId
-            : null,
-        signing_event_id:
-          custody.kind === "cooperative-plc-sign"
-            ? custody.signingEventId
-            : null,
-        pre_sign_observation_id:
-          custody.kind === "cooperative-plc-sign"
-            ? custody.preSignObservationId
-            : null,
-        settlement_operation_id: claim.operationId,
-        settlement_attempt_id: claim.attemptId,
-        settlement_fence: claim.fence,
-        observation_id: observation.id,
-        head_before_cid: bracket.headBefore,
-        head_after_cid: bracket.headAfter,
-        before_read_at_ms: bracket.beforeReadAtMs,
-        inactive_read_at_ms: bracket.inactiveReadAtMs,
-        after_read_at_ms: bracket.afterReadAtMs,
-        cutoff_at_ms: cutoffAtMs,
-        proof_version: proofVersion,
-      };
+      const receipt = buildDepartureReceipt(
+        expected,
+        evidence,
+        verified,
+        cutoffAtMs,
+        proofVersion,
+      );
       await db.insert("account_departures", receipt);
       await assertDepartureAdmission(db, did, claim);
       requireQualification((await db.databaseTime()) < notAfterMs);

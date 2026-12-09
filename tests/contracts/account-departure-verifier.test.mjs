@@ -16,6 +16,7 @@ import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/m
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { assertNoPdsHostReferences } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
 import { validateAuditObservation } from "../../dist/src/plc/observations.js";
+import { createOpportunisticDepartureObserver } from "../../dist/src/plc/opportunistic-departure.js";
 import {
   testDatabaseConfiguration,
   verifiedUser,
@@ -59,6 +60,9 @@ async function fixture(
     userRecoveryAtGenesis = false,
     keepUserRecoveryAtMove = false,
     moveSigner = "hot",
+    historicalHotInConfig = false,
+    historicalOfflineInConfig = false,
+    keepHistoricalKeyAtMove = false,
     opportunisticDepartureCooldownMs = 60_000,
     opportunisticDepartureClock,
   } = {},
@@ -81,6 +85,8 @@ async function fixture(
     hot,
     recovery,
     userRecovery,
+    historicalHot,
+    historicalOffline,
     oldRepo,
     newRotation,
     newRepo,
@@ -95,11 +101,19 @@ async function fixture(
     Secp256k1Keypair.create(),
     Secp256k1Keypair.create(),
     Secp256k1Keypair.create(),
+    Secp256k1Keypair.create(),
+    Secp256k1Keypair.create(),
   ]);
 
   const config = {
     plcRecoveryKeyDid: recovery.did(),
     plcRotationKeyHex: Buffer.from(await hot.export()).toString("hex"),
+    ...(historicalHotInConfig
+      ? { historicalPlcRotationKeyDids: [historicalHot.did()] }
+      : {}),
+    ...(historicalOfflineInConfig
+      ? { historicalPlcRecoveryKeyDids: [historicalOffline.did()] }
+      : {}),
     plcUrl: directoryUrl,
     handleDomains: [".example.test"],
     operationLease: { heartbeatMs: 0 },
@@ -131,6 +145,13 @@ async function fixture(
     {
       ...facts(genesis),
       prev: anchor.cid,
+      rotationKeys: [
+        ...(userRecoveryAtGenesis ? [userRecovery.did()] : []),
+        ...(historicalHotInConfig ? [historicalHot.did()] : []),
+        ...(historicalOfflineInConfig ? [historicalOffline.did()] : []),
+        recovery.did(),
+        hot.did(),
+      ],
       alsoKnownAs: ["at://updated.example.test"],
       verificationMethods: {
         ...facts(genesis).verificationMethods,
@@ -143,7 +164,13 @@ async function fixture(
   const managedHistory = [anchor, prior];
 
   const signerKeypair =
-    { hot, offline: recovery, user: userRecovery }[moveSigner] ?? hot;
+    {
+      hot,
+      offline: recovery,
+      user: userRecovery,
+      historicalHot,
+      historicalOffline,
+    }[moveSigner] ?? hot;
   const move = await envelope(
     await plc.signOperation(
       {
@@ -153,6 +180,12 @@ async function fixture(
           newRotation.did(),
           ...(keepUserRecoveryAtMove ? [userRecovery.did()] : []),
           ...(retainRotationAtMove ? [hot.did()] : []),
+          ...(keepHistoricalKeyAtMove && historicalHotInConfig
+            ? [historicalHot.did()]
+            : []),
+          ...(keepHistoricalKeyAtMove && historicalOfflineInConfig
+            ? [historicalOffline.did()]
+            : []),
         ],
         verificationMethods: {
           atproto: newRepo.did(),
@@ -1191,4 +1224,179 @@ test("Option 2A opportunistic auth-path trigger debounces, contains PLC outages,
   assert.equal(settled.record.custody_kind, "user-key-signed");
   assert.equal(settled.record.signer_key, f.userRecoveryDid);
   assert.equal((await f.db.read("accounts"))[0].status, "departed");
+});
+
+test("historical managed PLC keys from config are excluded as user signers and forbidden in post-move rotationKeys", async (t) => {
+  await t.test("historical hot key signing move is held", async (st) => {
+    const f = await fixture(st, {
+      includePlcSign: false,
+      historicalHotInConfig: true,
+      moveSigner: "historicalHot",
+    });
+    const before = await f.snapshot();
+    const result = await f.accounts.observeDeparture(f.did);
+    assert.equal(result.kind, "held");
+    assert.equal(result.hold.reason, "unqualified-departure-signer");
+    assert.deepEqual(
+      { ...(await f.snapshot()), account_departure_holds: [] },
+      before,
+    );
+  });
+
+  await t.test("historical offline key signing move is held", async (st) => {
+    const f = await fixture(st, {
+      includePlcSign: false,
+      historicalOfflineInConfig: true,
+      moveSigner: "historicalOffline",
+    });
+    const before = await f.snapshot();
+    const result = await f.accounts.observeDeparture(f.did);
+    assert.equal(result.kind, "held");
+    assert.equal(result.hold.reason, "unqualified-departure-signer");
+    assert.deepEqual(
+      { ...(await f.snapshot()), account_departure_holds: [] },
+      before,
+    );
+  });
+
+  await t.test(
+    "cooperative move retaining historical offline key is held",
+    async (st) => {
+      const f = await fixture(st, {
+        includePlcSign: true,
+        historicalOfflineInConfig: true,
+        keepHistoricalKeyAtMove: true,
+        moveSigner: "hot",
+      });
+      const before = await f.snapshot();
+      const result = await f.accounts.observeDeparture(f.did);
+      assert.equal(result.kind, "held");
+      assert.equal(result.hold.reason, "departure-evidence-unqualified");
+      assert.deepEqual(
+        { ...(await f.snapshot()), account_departure_holds: [] },
+        before,
+      );
+    },
+  );
+
+  await t.test(
+    "createAccounts fails closed on non-array or malformed historical PLC key config",
+    async (st) => {
+      const configuration = await testDatabaseConfiguration();
+      const db = await openDatabase(configuration);
+      st.after(() => db.close());
+      const seeded = await seedRegistry(db, [source]);
+      const hot = await Secp256k1Keypair.create({ exportable: true });
+      const recovery = await Secp256k1Keypair.create();
+      const baseConfig = {
+        plcRecoveryKeyDid: recovery.did(),
+        plcRotationKeyHex: Buffer.from(await hot.export()).toString("hex"),
+        plcUrl: directoryUrl,
+        handleDomains: [".example.test"],
+        operationLease: { heartbeatMs: 0 },
+      };
+      for (const override of [
+        { historicalPlcRotationKeyDids: "not-an-array" },
+        { historicalPlcRecoveryKeyDids: { bad: true } },
+        { historicalPlcRotationKeyDids: ["not-a-did-key"] },
+        { historicalPlcRecoveryKeyDids: ["not-a-did-key"] },
+      ]) {
+        await assert.rejects(
+          createAccounts({
+            db,
+            config: { ...baseConfig, ...override },
+            placement: seeded.placement(db),
+            registryVerifier: seeded.verifier,
+          }),
+          { code: "InvalidPlcConfiguration" },
+        );
+      }
+    },
+  );
+});
+
+test("opportunistic departure observer enforces maxInFlight cap, cleans up inFlight on sync throw, and handles backward clock steps", async () => {
+  const didA = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+  const didB = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+  const didC = "did:plc:cccccccccccccccccccccccc";
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  };
+
+  // 1. maxInFlight cap + deduplication of already-in-flight DID.
+  const gates = new Map([
+    [didA, deferred()],
+    [didB, deferred()],
+    [didC, deferred()],
+  ]);
+  let now = 1_000_000;
+  let queryCalls = 0;
+  const observer = createOpportunisticDepartureObserver({
+    queries: {
+      readActiveManagedPlcEndpoint: (did) => {
+        queryCalls += 1;
+        return gates.get(did).promise;
+      },
+    },
+    plcClient: {},
+    observeDeparture: async () => ({ kind: "unqualified" }),
+    cooldownMs: 60_000,
+    maxInFlight: 2,
+    now: () => now,
+  });
+
+  const pendingA = observer(didA);
+  const pendingA2 = observer(didA);
+  assert.strictEqual(pendingA, pendingA2);
+  const pendingB = observer(didB);
+  assert.deepEqual(await observer(didC), { kind: "saturated" });
+
+  gates.get(didA).resolve(null);
+  assert.deepEqual(await pendingA, { kind: "skipped" });
+
+  // Once a slot frees up, didC can run immediately (was not put in cooldown).
+  const pendingC = observer(didC);
+  gates.get(didB).resolve(null);
+  gates.get(didC).resolve(null);
+  assert.deepEqual(await pendingB, { kind: "skipped" });
+  assert.deepEqual(await pendingC, { kind: "skipped" });
+  assert.equal(queryCalls, 3);
+
+  // 2. Backward clock step does not wedge the DID in cooldown.
+  now -= 10_000;
+  gates.set(didA, deferred());
+  const backwardRun = observer(didA);
+  gates.get(didA).resolve(null);
+  assert.deepEqual(await backwardRun, { kind: "skipped" });
+  assert.equal(queryCalls, 4);
+
+  // 3. Synchronous throw inside queries cleans up inFlight and never leaks capacity.
+  let syncCalls = 0;
+  let syncNow = 2_000_000;
+  const syncObserver = createOpportunisticDepartureObserver({
+    queries: {
+      readActiveManagedPlcEndpoint: () => {
+        syncCalls += 1;
+        if (syncCalls === 1) throw new Error("sync boom");
+        return Promise.resolve(null);
+      },
+    },
+    plcClient: {},
+    observeDeparture: async () => ({ kind: "unqualified" }),
+    cooldownMs: 60_000,
+    maxInFlight: 1,
+    now: () => syncNow,
+  });
+
+  assert.deepEqual(await syncObserver(didA), { kind: "error-contained" });
+  // Capacity slot was released (another DID is not saturated).
+  assert.deepEqual(await syncObserver(didB), { kind: "skipped" });
+  // After cooldown, didA runs fresh rather than returning a leaked inFlight promise.
+  syncNow += 61_000;
+  assert.deepEqual(await syncObserver(didA), { kind: "skipped" });
+  assert.equal(syncCalls, 3);
 });

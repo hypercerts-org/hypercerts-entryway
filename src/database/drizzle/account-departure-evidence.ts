@@ -495,6 +495,29 @@ export type VerifiedDepartureCustody =
   | { custodyKind: "cooperative-plc-sign"; signerKey: null }
   | { custodyKind: "user-key-signed"; signerKey: string };
 
+async function verifyDepartureCustody(
+  db: AuthorityDatabase,
+  expected: ReadonlyDepartureExpectation,
+  custody: DepartureCustody,
+  predecessor: plc.UnsignedOperation,
+  moveEntry: plc.UnsignedOperation,
+  managedKeys: ReadonlySet<string>,
+  preMoveVerificationKeys: ReadonlySet<string>,
+): Promise<VerifiedDepartureCustody> {
+  if (custody.kind === "cooperative-plc-sign") {
+    await checkCooperativeMove(db, expected, custody, moveEntry);
+    return { custodyKind: "cooperative-plc-sign", signerKey: null };
+  }
+  const signerKey = await checkUserKeySignedMove(
+    custody,
+    predecessor,
+    moveEntry,
+    managedKeys,
+    preMoveVerificationKeys,
+  );
+  return { custodyKind: "user-key-signed", signerKey };
+}
+
 /** Validate the projection against current local authority. Signed audit envelopes
  * are checked by the installed verifier before projecting this observation; for
  * user-key-signed departures, the signed move itself is cryptographically verified here. */
@@ -551,20 +574,15 @@ export async function checkDepartureEvidence(
     retiredVerificationKeys,
     retiredRotationKeys,
   } = buildKeyRetirementPolicy(lineage, moveIndex, predecessor, managedKeys);
-  const verified: VerifiedDepartureCustody =
-    custody.kind === "cooperative-plc-sign"
-      ? (await checkCooperativeMove(db, expected, custody, moveEntry),
-        { custodyKind: "cooperative-plc-sign", signerKey: null })
-      : {
-          custodyKind: "user-key-signed",
-          signerKey: await checkUserKeySignedMove(
-            custody,
-            predecessor,
-            moveEntry,
-            managedKeys,
-            preMoveVerificationKeys,
-          ),
-        };
+  const verified = await verifyDepartureCustody(
+    db,
+    expected,
+    custody,
+    predecessor,
+    moveEntry,
+    managedKeys,
+    preMoveVerificationKeys,
+  );
   const managedOrigins = await fleetOrigins(db);
   requireQualification(
     lineage

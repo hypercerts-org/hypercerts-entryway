@@ -22,6 +22,14 @@ export async function loadConfig() {
   // Only a public reference enters runtime configuration. This says nothing
   // about independent private custody, backup or operational recoverability.
   publicRotationKey(config.plcRecoveryKeyDid);
+  validateHistoricalPlcKeyList(
+    config.historicalPlcRotationKeyDids,
+    "HISTORICAL_PLC_ROTATION_KEY_DIDS",
+  );
+  validateHistoricalPlcKeyList(
+    config.historicalPlcRecoveryKeyDids,
+    "HISTORICAL_PLC_RECOVERY_KEY_DIDS",
+  );
   Object.assign(config, loadOAuthClientPolicy(process.env));
   config.mail = loadSmtpConfiguration(process.env);
   config.database = loadDatabaseConfiguration(process.env);
@@ -61,6 +69,14 @@ export function loadServiceConfiguration(env, file) {
     if (env[name] !== undefined) config[key] = env[name];
   if (env.SERVICE_HANDLE_DOMAINS !== undefined)
     config.handleDomains = parseCommaSeparated(env.SERVICE_HANDLE_DOMAINS);
+  if (env.HISTORICAL_PLC_ROTATION_KEY_DIDS !== undefined)
+    config.historicalPlcRotationKeyDids = parseCommaSeparated(
+      env.HISTORICAL_PLC_ROTATION_KEY_DIDS,
+    );
+  if (env.HISTORICAL_PLC_RECOVERY_KEY_DIDS !== undefined)
+    config.historicalPlcRecoveryKeyDids = parseCommaSeparated(
+      env.HISTORICAL_PLC_RECOVERY_KEY_DIDS,
+    );
   if (env.JWT_SIGNING_KEY_JWK !== undefined)
     config.jwtJwk = parseJwtSigningKeyJwk(env.JWT_SIGNING_KEY_JWK);
   if (env.INVITE_CODE_REQUIRED !== undefined)
@@ -84,6 +100,23 @@ function parseCommaSeparated(value) {
     .split(",")
     .map((entry) => entry.trim())
     .filter(Boolean);
+}
+
+function validateHistoricalPlcKeyList(value, label) {
+  if (value === undefined) return;
+  if (!Array.isArray(value))
+    throw invalidServiceConfiguration(
+      `${label} must be an array of did:key strings`,
+    );
+  for (const entry of value) {
+    try {
+      publicRotationKey(entry);
+    } catch {
+      throw invalidServiceConfiguration(
+        `${label} must contain valid did:key public rotation keys`,
+      );
+    }
+  }
 }
 
 function parseJwtSigningKeyJwk(raw) {

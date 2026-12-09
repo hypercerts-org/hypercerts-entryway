@@ -159,11 +159,12 @@ const departureEntry = "database/drizzle/account-departure.ts";
 const departureEvidence = "database/drizzle/account-departure-evidence.ts";
 const departureExpectation =
   "database/drizzle/account-departure-expectation.ts";
+const departureQueries = "database/drizzle/account-departure-queries.ts";
 const departurePrivate = new Set([
   "database/drizzle/account-departure-cutoff.ts",
   departureEvidence,
   departureExpectation,
-  "database/drizzle/account-departure-queries.ts",
+  departureQueries,
 ]);
 
 // Operator scripts can import compiled modules. Resolve those to their real
@@ -207,7 +208,8 @@ function departureImportViolation(
       )) ||
     (departurePrivate.has(target) &&
       owner !== departureEntry &&
-      !(owner === departureEvidence && target === departureExpectation))
+      !(owner === departureEvidence && target === departureExpectation) &&
+      !(owner === departureExpectation && target === departureQueries))
   )
     return `${specifier}: account departure settlement may only be imported by ${departureComposition}`;
 }

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   createOperationOwnership,
   requestDigest,
@@ -2747,7 +2748,8 @@ test("D-8 Lane (b): user-key-signed departure settles atomically, passes referen
   const settlement = f.settle(async (expected, admit) => {
     await admit(await f.evidenceFor(expected));
   });
-  assert.equal((await settlement.observeAndSettle(f.did)).kind, "applied");
+  const settled = await settlement.observeAndSettle(f.did);
+  assert.equal(settled.kind, "applied");
   const whereReceipt = eq(f.db.tables.account_departures.did, f.did);
   for (const [label, override] of [
     ["malformed signer_key", { signer_key: "not-a-did-key" }],
@@ -2776,6 +2778,214 @@ test("D-8 Lane (b): user-key-signed departure settles atomically, passes referen
       );
     });
   }
+
+  // Consistently rewrite both custody_operations and the matching entry in
+  // custody_observations so assertObservation passes and assertUserKeySignedProvenance
+  // alone must catch the forged lineage/custody facts.
+  const rewriteObservedOp = async (db, did, observationId, cid, mutate) => {
+    const [opRow] = await db.read("custody_operations", {
+      where: and(
+        eq(db.tables.custody_operations.did, did),
+        eq(db.tables.custody_operations.cid, cid),
+      ),
+    });
+    const [obsRow] = await db.read("custody_observations", {
+      where: eq(db.tables.custody_observations.id, observationId),
+    });
+    const updatedOp = mutate(JSON.parse(opRow.operation));
+    const updatedObs = JSON.parse(obsRow.value);
+    updatedObs.entries = updatedObs.entries.map((entry) =>
+      entry.cid === cid ? { ...entry, operation: updatedOp } : entry,
+    );
+    await db.update(
+      "custody_operations",
+      { operation: canonicalJson(updatedOp) },
+      and(
+        eq(db.tables.custody_operations.did, did),
+        eq(db.tables.custody_operations.cid, cid),
+      ),
+    );
+    await db.update(
+      "custody_observations",
+      { value: JSON.stringify(updatedObs) },
+      eq(db.tables.custody_observations.id, observationId),
+    );
+  };
+
+  for (const [label, mutateMove] of [
+    [
+      "move_cid still points at source_plc_endpoint",
+      (op) => ({
+        ...op,
+        services: {
+          atproto_pds: {
+            type: "AtprotoPersonalDataServer",
+            endpoint: sourceOrigin,
+          },
+        },
+      }),
+    ],
+    [
+      "move_cid points at an associated managed fleet host",
+      (op) => ({
+        ...op,
+        services: {
+          atproto_pds: {
+            type: "AtprotoPersonalDataServer",
+            endpoint: new URL(unrelated.url).origin,
+          },
+        },
+      }),
+    ],
+    [
+      "move_cid retains Entryway hot key in rotationKeys",
+      (op) => ({ ...op, rotationKeys: [...op.rotationKeys, f.keys.hot] }),
+    ],
+    [
+      "move_cid retains operator offline key in rotationKeys",
+      (op) => ({ ...op, rotationKeys: [...op.rotationKeys, f.keys.offline] }),
+    ],
+    [
+      "move_cid places pre-move rotation key in verificationMethods",
+      (op) => ({
+        ...op,
+        verificationMethods: {
+          ...op.verificationMethods,
+          custom: f.keys.user,
+        },
+      }),
+    ],
+  ]) {
+    await t.test(`forged user-key-signed receipt (${label})`, async () => {
+      await assert.rejects(
+        f.db.transact(async () => {
+          await rewriteObservedOp(
+            f.db,
+            f.did,
+            settled.record.observation_id,
+            f.move.cid,
+            mutateMove,
+          );
+          await assertNoPdsHostReferences(f.db, unrelated.id);
+        }),
+        { message: /^PdsEnrollmentReferencesUnmapped$/ },
+        label,
+      );
+    });
+  }
+
+  await t.test(
+    "forged user-key-signed receipt (signer key appeared only in an earlier pre-move op verificationMethods)",
+    async (sub) => {
+      const f2 = await laneFixture(sub, {
+        moveSigner: "user",
+        moveCustodyKind: "user-key-signed",
+      });
+      // Build a 4-op chain [anchor, intermediate, prior2, move2] where
+      // intermediate is clean at settlement and later mutated to hold the
+      // signer key in verificationMethods (absent from prior2).
+      const intermediateOp = await plc.signOperation(
+        {
+          ...facts(f2.anchor.operation),
+          prev: f2.anchor.cid,
+          verificationMethods: {
+            atproto: f2.keys.oldRepo,
+            atproto_kem: f2.keys.oldKem,
+          },
+        },
+        f2.signers.hot,
+      );
+      const intermediate = await f2.envelope(intermediateOp);
+      const prior2Op = await plc.signOperation(
+        {
+          ...facts(f2.prior.operation),
+          prev: intermediate.cid,
+        },
+        f2.signers.hot,
+      );
+      const prior2 = await f2.envelope(prior2Op);
+      const move2Op = await plc.signOperation(
+        {
+          ...facts(f2.move.operation),
+          prev: prior2.cid,
+        },
+        f2.signers.user,
+      );
+      const move2 = await f2.envelope(move2Op);
+      const s2 = f2.settle(async (expected, admit) => {
+        const base = await f2.evidenceFor(expected, {
+          audit: [f2.anchor, intermediate, prior2, move2],
+          signedMoveOverride: move2.operation,
+        });
+        await admit({
+          ...base,
+          custody: {
+            ...base.custody,
+            predecessorCid: prior2.cid,
+            moveCid: move2.cid,
+          },
+        });
+      });
+      const r2 = await s2.observeAndSettle(f2.did);
+      assert.equal(r2.kind, "applied");
+      await f2.db.transact(() =>
+        assertNoPdsHostReferences(f2.db, unrelated.id),
+      );
+
+      await assert.rejects(
+        f2.db.transact(async () => {
+          await rewriteObservedOp(
+            f2.db,
+            f2.did,
+            r2.record.observation_id,
+            intermediate.cid,
+            (op) => ({
+              ...op,
+              verificationMethods: {
+                ...op.verificationMethods,
+                custom: f2.keys.user,
+              },
+            }),
+          );
+          await assertNoPdsHostReferences(f2.db, unrelated.id);
+        }),
+        { message: /^PdsEnrollmentReferencesUnmapped$/ },
+      );
+    },
+  );
+
+  await t.test(
+    "forged user-key-signed receipt (signer key recorded as managed in migration_custody_inventory)",
+    async () => {
+      await assert.rejects(
+        f.db.transact(async () => {
+          const [invRow] = await f.db.read("migration_custody_inventory", {
+            where: eq(f.db.tables.migration_custody_inventory.did, f.did),
+          });
+          const inventory = JSON.parse(invRow.value);
+          inventory.keys = [
+            ...inventory.keys.filter((item) => item.purpose !== "entryway-plc"),
+            {
+              keyReference: f.keys.user,
+              purpose: "entryway-plc",
+              custodian: "entryway",
+              algorithm: "secp256k1",
+              fingerprint: `sha256:${createHash("sha256").update(f.keys.user).digest("hex")}`,
+              lifecycle: "active",
+              provenance: "configured-public-reference",
+            },
+          ];
+          await f.db.update(
+            "migration_custody_inventory",
+            { value: JSON.stringify(inventory) },
+            eq(f.db.tables.migration_custody_inventory.did, f.did),
+          );
+          await assertNoPdsHostReferences(f.db, unrelated.id);
+        }),
+        { message: /^PdsEnrollmentReferencesUnmapped$/ },
+      );
+    },
+  );
 });
 
 test("D-8 Lane (b) negative cases: operator-offline-signed, hot-signed, forged, or key-retaining moves are refused", async (t) => {
