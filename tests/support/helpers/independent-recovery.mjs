@@ -1,0 +1,616 @@
+import { cidForCbor } from "@atproto/common";
+import { parseDidKey } from "@atproto/crypto";
+import { ensureValidHandle } from "@atproto/syntax";
+import * as plc from "@did-plc/lib";
+
+export const canonicalStringCompare = (a, b) => Number(a > b) - Number(a < b);
+
+/**
+ * Documented custody and data-availability limits for recovery without an
+ * available or cooperating Entryway (TECH-690 C, 7 Dec 2026 amendment).
+ */
+export const RECOVERY_DATA_LIMITS = Object.freeze({
+  provenByDidControlOnly: true,
+  operatorOfflineProvidesUserIndependence: false,
+  unavailableWithoutBackups: Object.freeze([
+    "repository-records-and-commits",
+    "repository-blobs",
+    "unpublished-or-in-flight-source-writes",
+    "appview-preferences",
+    "spaces-permissioned-data-deferred-to-tech-995",
+  ]),
+  unsupportedWithoutUserKey: Object.freeze([
+    "resisting-a-refusing-operator",
+    "self-directed-plc-update-when-entryway-is-offline",
+  ]),
+});
+
+const SECRET_KEY_PATTERN =
+  /(?:private|secret|password|token|jwt|otp|verificationCode|confirmationCode|hex|keypair|credential|cookie|authorization)/i;
+
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function assertDidKey(value, label = "did:key") {
+  if (typeof value !== "string" || !value.startsWith("did:key:")) {
+    throw new TypeError(`${label} must be a did:key string`);
+  }
+  try {
+    parseDidKey(value);
+  } catch {
+    throw new TypeError(`${label} must be a valid did:key`);
+  }
+  return value;
+}
+
+export function assertHttpsOrigin(value, label = "endpoint") {
+  if (typeof value !== "string") {
+    throw new TypeError(`${label} must be an HTTPS origin string`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new TypeError(`${label} must be a valid URL`);
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.pathname !== "/" ||
+    parsed.search ||
+    parsed.hash ||
+    value !== parsed.origin
+  ) {
+    throw new TypeError(
+      `${label} must be an exact HTTPS origin without credentials, path, query, or fragment`,
+    );
+  }
+  return parsed.origin;
+}
+
+export function assertRotationKeyList(keys, label = "rotationKeys") {
+  if (!Array.isArray(keys) || keys.length < 1 || keys.length > 5) {
+    throw new RangeError(`${label} must contain between 1 and 5 rotation keys`);
+  }
+  const validated = keys.map((key, index) =>
+    assertDidKey(key, `${label}[${index}]`),
+  );
+  if (new Set(validated).size !== validated.length) {
+    throw new Error(`${label} must not contain duplicate keys`);
+  }
+  return validated;
+}
+
+function assertNoRetiredKeys(rotationKeys, retiredKeys) {
+  const retired = new Set(
+    (retiredKeys ?? []).map((key, index) =>
+      assertDidKey(key, `retiredKeys[${index}]`),
+    ),
+  );
+  const remaining = rotationKeys.filter((key) => retired.has(key));
+  if (remaining.length > 0) {
+    const error = new Error(
+      "Retired managed or operator keys must be removed from destination rotationKeys",
+    );
+    error.code = "RetiredKeyStillPresent";
+    throw error;
+  }
+}
+
+export function relocatedVerificationMethods(
+  previous,
+  { signingKey, kemKey } = {},
+) {
+  if (!isPlainObject(previous)) {
+    throw new TypeError("previous verificationMethods must be an object");
+  }
+  const validatedSigningKey = assertDidKey(signingKey, "destinationSigningKey");
+  const { atproto_kem: _previousKem, ...retained } = previous;
+  const methods = {
+    ...retained,
+    atproto: validatedSigningKey,
+  };
+  if (kemKey !== undefined && kemKey !== null) {
+    methods.atproto_kem = assertDidKey(kemKey, "destinationKemKey");
+  }
+  return methods;
+}
+
+export function replacePrimaryHandle(alsoKnownAs, handle) {
+  if (!Array.isArray(alsoKnownAs)) {
+    throw new TypeError("alsoKnownAs must be an array");
+  }
+  if (handle === undefined) return [...alsoKnownAs];
+  if (typeof handle !== "string") {
+    throw new TypeError("handle must be a string");
+  }
+  const bare = handle.startsWith("at://") ? handle.slice(5) : handle;
+  ensureValidHandle(bare);
+  const primaryIndex = alsoKnownAs.findIndex(
+    (alias) => typeof alias === "string" && alias.startsWith("at://"),
+  );
+  return [
+    `at://${bare}`,
+    ...alsoKnownAs.filter((_, index) => index !== primaryIndex),
+  ];
+}
+
+function parseCompatiblePredecessor(op, label = "prevOp") {
+  const parsed = plc.def.compatibleOp.parse(op);
+  const normalized = plc.normalizeOp(parsed);
+  if (normalized.type !== "plc_operation") {
+    throw new Error(`${label} must normalize to a plc_operation`);
+  }
+  return { parsed, normalized };
+}
+
+function assertSignerHasDid(signer, label = "signer") {
+  if (!signer || typeof signer.did !== "function") {
+    throw new TypeError(`${label} must be an @atproto/crypto Keypair`);
+  }
+  return assertDidKey(signer.did(), `${label}.did()`);
+}
+
+/**
+ * Build and sign a user-key PLC recovery operation repointing `#atproto_pds`
+ * to an independent destination, replacing `#atproto` (and dropping any former
+ * `#atproto_kem` unless a destination KEM key is supplied), and rotating out
+ * retired Entryway hot and operator offline keys.
+ */
+export async function buildUserRecoveryOperation({
+  prevOp,
+  signer,
+  destinationEndpoint,
+  destinationSigningKey,
+  destinationKemKey,
+  destinationRotationKeys,
+  handle,
+  retiredKeys = [],
+}) {
+  const { parsed, normalized } = parseCompatiblePredecessor(prevOp, "prevOp");
+  const signerDid = assertSignerHasDid(signer, "signer");
+  if (!normalized.rotationKeys.includes(signerDid)) {
+    const error = new Error(
+      "Signer key is not authorized in prevOp.rotationKeys",
+    );
+    error.code = "UnauthorizedRecoverySigner";
+    throw error;
+  }
+  const endpoint = assertHttpsOrigin(
+    destinationEndpoint,
+    "destinationEndpoint",
+  );
+  const rotationKeys = assertRotationKeyList(
+    destinationRotationKeys,
+    "destinationRotationKeys",
+  );
+  assertNoRetiredKeys(rotationKeys, retiredKeys);
+
+  const prev = String(await cidForCbor(parsed));
+  const unsigned = {
+    type: "plc_operation",
+    rotationKeys,
+    verificationMethods: relocatedVerificationMethods(
+      normalized.verificationMethods,
+      { signingKey: destinationSigningKey, kemKey: destinationKemKey },
+    ),
+    alsoKnownAs: replacePrimaryHandle(normalized.alsoKnownAs, handle),
+    services: {
+      ...normalized.services,
+      atproto_pds: {
+        type: "AtprotoPersonalDataServer",
+        endpoint,
+      },
+    },
+    prev,
+  };
+  const operation = await plc.signOperation(unsigned, signer);
+  const cid = String(await cidForCbor(operation));
+  return { operation, cid, signerDid };
+}
+
+/**
+ * Build and sign an operation whose `prev` points to `baseOp` without
+ * pre-checking whether `signer` outranks a competing sibling. Useful for
+ * constructing competing hot-key operations and negative priority tests.
+ */
+export async function signCompetingOperation({
+  baseOp,
+  signer,
+  destinationEndpoint,
+  destinationSigningKey,
+  destinationKemKey,
+  destinationRotationKeys,
+  handle,
+}) {
+  const { parsed, normalized } = parseCompatiblePredecessor(baseOp, "baseOp");
+  const signerDid = assertSignerHasDid(signer, "signer");
+  const prev = String(await cidForCbor(parsed));
+  const rotationKeys =
+    destinationRotationKeys === undefined
+      ? [...normalized.rotationKeys]
+      : assertRotationKeyList(
+          destinationRotationKeys,
+          "destinationRotationKeys",
+        );
+  const verificationMethods =
+    destinationSigningKey === undefined
+      ? { ...normalized.verificationMethods }
+      : relocatedVerificationMethods(normalized.verificationMethods, {
+          signingKey: destinationSigningKey,
+          kemKey: destinationKemKey,
+        });
+  const services =
+    destinationEndpoint === undefined
+      ? { ...normalized.services }
+      : {
+          ...normalized.services,
+          atproto_pds: {
+            type: "AtprotoPersonalDataServer",
+            endpoint: assertHttpsOrigin(
+              destinationEndpoint,
+              "destinationEndpoint",
+            ),
+          },
+        };
+  const unsigned = {
+    type: "plc_operation",
+    rotationKeys,
+    verificationMethods,
+    alsoKnownAs: replacePrimaryHandle(normalized.alsoKnownAs, handle),
+    services,
+    prev,
+  };
+  const operation = await plc.signOperation(unsigned, signer);
+  const cid = String(await cidForCbor(operation));
+  return { operation, cid, signerDid };
+}
+
+/**
+ * Build and sign a higher-priority superseding PLC operation whose `prev`
+ * points to `baseOp` (before `disputedOp`), proving `signer` strictly outranks
+ * the key that signed `disputedOp` within PLC's recovery window.
+ */
+export async function buildSupersedingOperation({
+  baseOp,
+  disputedOp,
+  signer,
+  destinationEndpoint,
+  destinationSigningKey,
+  destinationKemKey,
+  destinationRotationKeys,
+  handle,
+  retiredKeys = [],
+}) {
+  const { parsed: baseParsed, normalized: baseNormalized } =
+    parseCompatiblePredecessor(baseOp, "baseOp");
+  const baseCid = String(await cidForCbor(baseParsed));
+  const disputed = plc.def.operation.parse(disputedOp);
+  if (disputed.prev !== baseCid) {
+    const error = new Error("disputedOp.prev does not point to baseOp");
+    error.code = "DisputedOperationMismatch";
+    throw error;
+  }
+  const disputedSigner = await plc.assureValidSig(
+    baseNormalized.rotationKeys,
+    disputed,
+  );
+  const signerDid = assertSignerHasDid(signer, "signer");
+  const signerIndex = baseNormalized.rotationKeys.indexOf(signerDid);
+  const disputedIndex = baseNormalized.rotationKeys.indexOf(disputedSigner);
+  if (signerIndex < 0) {
+    const error = new Error("Superseding signer is not in baseOp.rotationKeys");
+    error.code = "UnauthorizedRecoverySigner";
+    throw error;
+  }
+  if (signerIndex >= disputedIndex) {
+    const error = new Error(
+      "Superseding signer does not strictly outrank the disputed operation signer",
+    );
+    error.code = "InsufficientRecoveryPriority";
+    throw error;
+  }
+
+  const resolvedEndpoint =
+    destinationEndpoint ?? baseNormalized.services.atproto_pds?.endpoint;
+  const resolvedSigningKey =
+    destinationSigningKey ?? baseNormalized.verificationMethods.atproto;
+  const resolvedRotationKeys = destinationRotationKeys ?? [signerDid];
+
+  const { operation, cid } = await buildUserRecoveryOperation({
+    prevOp: baseParsed,
+    signer,
+    destinationEndpoint: resolvedEndpoint,
+    destinationSigningKey: resolvedSigningKey,
+    destinationKemKey,
+    destinationRotationKeys: resolvedRotationKeys,
+    handle,
+    retiredKeys,
+  });
+
+  return {
+    operation,
+    cid,
+    signerDid,
+    signerIndex,
+    disputedSigner,
+    disputedIndex,
+    supersededCid: String(await cidForCbor(disputed)),
+  };
+}
+
+/**
+ * Build and sign an operator-offline-key PLC recovery operation using an
+ * offline keypair held strictly outside Entryway config/env.
+ */
+export async function buildOperatorOfflineRecoveryOperation({
+  prevOp,
+  offlineSigner,
+  destinationEndpoint,
+  destinationSigningKey,
+  destinationKemKey,
+  destinationRotationKeys,
+  handle,
+  retiredHotKey,
+}) {
+  const { parsed, normalized } = parseCompatiblePredecessor(prevOp, "prevOp");
+  const signerDid = assertSignerHasDid(offlineSigner, "offlineSigner");
+  const signerIndex = normalized.rotationKeys.indexOf(signerDid);
+  if (signerIndex < 0) {
+    const error = new Error(
+      "Operator offline key is not present in prevOp.rotationKeys",
+    );
+    error.code = "OperatorOfflineKeyAbsent";
+    throw error;
+  }
+  const retiredKeys = retiredHotKey ? [retiredHotKey] : [];
+  const { operation, cid } = await buildUserRecoveryOperation({
+    prevOp: parsed,
+    signer: offlineSigner,
+    destinationEndpoint,
+    destinationSigningKey,
+    destinationKemKey,
+    destinationRotationKeys,
+    handle,
+    retiredKeys,
+  });
+  return {
+    operation,
+    cid,
+    signerDid,
+    signerIndex,
+    hasHigherPriorityUserKey: signerIndex > 0,
+  };
+}
+
+/**
+ * Convert a sequence of signed PLC operations into IndexedOperation entries
+ * suitable for `@did-plc/lib`'s `assureValidNextOp`.
+ */
+export async function indexOperationLog(
+  did,
+  ops,
+  { createdAt = new Date() } = {},
+) {
+  const indexed = [];
+  for (let index = 0; index < ops.length; index += 1) {
+    const operation = ops[index];
+    indexed.push({
+      did,
+      operation,
+      cid: await cidForCbor(operation),
+      nullified: false,
+      createdAt: new Date(createdAt.getTime() + index * 1000),
+    });
+  }
+  return indexed;
+}
+
+/**
+ * Apply a proposed PLC operation against an offline indexed operation log
+ * using `@did-plc/lib`'s `assureValidNextOp` and `validateOperationLog`.
+ */
+export async function applyPlcOperation(
+  did,
+  indexedOps,
+  proposed,
+  { now = new Date() } = {},
+) {
+  const activeOps = indexedOps.filter((entry) => !entry.nullified);
+  const { nullified } = await plc.assureValidNextOp(did, activeOps, proposed);
+  const nullifiedSet = new Set(nullified.map((cid) => String(cid)));
+  const updatedIndexed = [
+    ...indexedOps.map((entry) =>
+      nullifiedSet.has(String(entry.cid))
+        ? { ...entry, nullified: true }
+        : entry,
+    ),
+    {
+      did,
+      operation: proposed,
+      cid: await cidForCbor(proposed),
+      nullified: false,
+      createdAt: now,
+    },
+  ];
+  const canonicalOps = updatedIndexed
+    .filter((entry) => !entry.nullified)
+    .map((entry) => entry.operation);
+  const documentData = await plc.validateOperationLog(did, canonicalOps);
+  if (!documentData) {
+    throw new Error("PLC log resolved to tombstoned state");
+  }
+  const didDocument = plc.formatDidDoc(documentData);
+  return {
+    indexedOps: updatedIndexed,
+    canonicalOps,
+    nullifiedCids: [...nullifiedSet].sort(canonicalStringCompare),
+    documentData,
+    didDocument,
+  };
+}
+
+/**
+ * Assert that a proposed operation is rejected by `@did-plc/lib`'s
+ * `assureValidNextOp` against the active operation log.
+ */
+export async function assertPlcOperationRejected(did, indexedOps, proposed) {
+  const activeOps = indexedOps.filter((entry) => !entry.nullified);
+  try {
+    await plc.assureValidNextOp(did, activeOps, proposed);
+  } catch (error) {
+    return error;
+  }
+  throw new Error("Expected PLC operation to be rejected, but it was accepted");
+}
+
+/**
+ * Verify that canonical PLC document data (and optional resolved DID document)
+ * point to the independent destination with the expected keys and zero
+ * forbidden managed/former keys.
+ */
+export function verifyRecoveredDidState({
+  did,
+  documentData,
+  didDocument,
+  expectedEndpoint,
+  expectedSigningKey,
+  expectedKemKey,
+  expectedRotationKeys,
+  forbiddenRotationKeys = [],
+  forbiddenVerificationKeys = [],
+}) {
+  if (!isPlainObject(documentData) || documentData.did !== did) {
+    throw new Error("PLC documentData DID mismatch");
+  }
+  const pdsService = documentData.services?.atproto_pds;
+  if (
+    pdsService?.type !== "AtprotoPersonalDataServer" ||
+    pdsService?.endpoint !== expectedEndpoint
+  ) {
+    throw new Error(
+      `Expected atproto_pds endpoint ${expectedEndpoint}, received ${pdsService?.endpoint ?? "none"}`,
+    );
+  }
+  if (documentData.verificationMethods?.atproto !== expectedSigningKey) {
+    throw new Error("Recovered #atproto verification method mismatch");
+  }
+  if (expectedKemKey === undefined) {
+    if (documentData.verificationMethods?.atproto_kem !== undefined) {
+      throw new Error(
+        "Former #atproto_kem verification method must be absent after recovery",
+      );
+    }
+  } else if (documentData.verificationMethods?.atproto_kem !== expectedKemKey) {
+    throw new Error("Recovered #atproto_kem verification method mismatch");
+  }
+  if (
+    !Array.isArray(documentData.rotationKeys) ||
+    documentData.rotationKeys.length !== expectedRotationKeys.length ||
+    documentData.rotationKeys.some(
+      (key, index) => key !== expectedRotationKeys[index],
+    )
+  ) {
+    throw new Error("Recovered rotationKeys do not match expected key list");
+  }
+  for (const forbidden of forbiddenRotationKeys) {
+    if (documentData.rotationKeys.includes(forbidden)) {
+      throw new Error(
+        "Forbidden managed or operator rotation key remained in rotationKeys",
+      );
+    }
+  }
+  const methodValues = Object.values(documentData.verificationMethods ?? {});
+  for (const forbidden of forbiddenVerificationKeys) {
+    if (methodValues.includes(forbidden)) {
+      throw new Error(
+        "Forbidden former verification method key remained in verificationMethods",
+      );
+    }
+  }
+  if (didDocument !== undefined) {
+    if (!isPlainObject(didDocument) || didDocument.id !== did) {
+      throw new Error("Resolved DID document ID mismatch");
+    }
+    const services = Array.isArray(didDocument.service)
+      ? didDocument.service.filter(
+          (entry) =>
+            entry?.id === "#atproto_pds" || entry?.id === `${did}#atproto_pds`,
+        )
+      : [];
+    if (
+      services.length !== 1 ||
+      services[0].type !== "AtprotoPersonalDataServer" ||
+      services[0].serviceEndpoint !== expectedEndpoint
+    ) {
+      throw new Error("Resolved DID document #atproto_pds service mismatch");
+    }
+    const formatted = plc.formatDidDoc(documentData);
+    const expectedAtprotoMethod = formatted.verificationMethod?.find(
+      (entry) => entry.id === `${did}#atproto` || entry.id === "#atproto",
+    );
+    const actualAtprotoMethod = Array.isArray(didDocument.verificationMethod)
+      ? didDocument.verificationMethod.find(
+          (entry) => entry?.id === `${did}#atproto` || entry?.id === "#atproto",
+        )
+      : undefined;
+    if (
+      !expectedAtprotoMethod ||
+      !actualAtprotoMethod ||
+      actualAtprotoMethod.publicKeyMultibase !==
+        expectedAtprotoMethod.publicKeyMultibase
+    ) {
+      throw new Error("Resolved DID document #atproto key mismatch");
+    }
+  }
+  return {
+    did,
+    endpoint: pdsService.endpoint,
+    rotationKeys: [...documentData.rotationKeys],
+    verificationMethodIds: Object.keys(documentData.verificationMethods).sort(
+      canonicalStringCompare,
+    ),
+  };
+}
+
+/**
+ * Recursively verify that a recovery report object contains no secret-named
+ * keys or raw 64-hex private key material before archiving under tests/artifacts/.
+ */
+export function sanitizeRecoveryReport(value, path = "report") {
+  if (value === null || value === undefined) return value;
+  if (typeof value === "boolean" || typeof value === "number") return value;
+  if (typeof value === "string") {
+    if (/^[0-9a-f]{64}$/i.test(value)) {
+      const error = new Error(
+        `Refusing to archive 64-hex secret-shaped string at ${path}`,
+      );
+      error.code = "SecretMaterialInReport";
+      throw error;
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item, index) =>
+      sanitizeRecoveryReport(item, `${path}[${index}]`),
+    );
+  }
+  if (isPlainObject(value)) {
+    const entries = Object.keys(value)
+      .sort(canonicalStringCompare)
+      .map((key) => {
+        if (SECRET_KEY_PATTERN.test(key)) {
+          const error = new Error(
+            `Refusing to archive secret-named field ${path}.${key}`,
+          );
+          error.code = "SecretMaterialInReport";
+          throw error;
+        }
+        return [key, sanitizeRecoveryReport(value[key], `${path}.${key}`)];
+      });
+    return Object.fromEntries(entries);
+  }
+  throw new TypeError(`Unsupported report value type at ${path}`);
+}

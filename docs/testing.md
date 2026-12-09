@@ -412,6 +412,29 @@ docker --context "$DOCKER_CONTEXT" compose -f "$SANDBOX_CHECKOUT/compose.yaml" -
 
 This creates a source via browser signup and Mailpit, adds a user key via public PLC signing, prepares `pds3` with a method-bound service token and distinct destination email, submits recommendations without former-host authority, and checks exact CID/keys and old-signer rejection without SQL or private fixtures. It qualifies bounded PLC identity handoff only, not repository transfer or activation.
 
+### Independent recovery and operator offline recovery
+
+Run the offline PLC recovery helper unit tests natively on Node.js 24 (also included in `npm run test:transfer-helpers`):
+
+```sh
+node --test tests/support/independent-recovery.test.mjs
+```
+
+Run the live Atmosphere in a Box recovery acceptance drill (defaults to rootless Docker and honors `ENTRYWAY_DOCKER_CONTEXT`):
+
+```sh
+bash tests/support/run-independent-recovery.sh
+```
+
+The script allocates an isolated disposable project (`hypercerts-entryway-recovery-<timestamp>-<pid>`) so it never touches another worker's sandbox, generates an ephemeral operator offline recovery key strictly inside a private mode-`0700` drill directory (passing only the public `PLC_RECOVERY_KEY_DID` to Entryway and verifying no private key enters Entryway's environment or mounts), and executes four scenarios in three phases (`tests/contracts/independent-recovery-live.test.mjs`) against `plc.atmosbox.test`, `pds3.atmosbox.test`, and Entryway:
+
+1. **Recovery-key addition (`setup`):** Registers Account A via Entryway and adds a user recovery key via public XRPC (`requestPlcOperationSignature` -> `signPlcOperation` -> `submitPlcOperation`), verifying the PLC audit log places the user key at index 0; registers Account B with `recoveryKey` at `createAccount` time (`[user, offline, hot]`); registers Account C without a user key (`[offline, hot]`).
+2. **Entryway unavailable (`entryway-stopped` -> `after-restart`):** Stops only this project's `entryway` container, submits Account A's user-signed PLC recovery update directly to `plc.atmosbox.test` pointing to `pds3` with new keys and zero former managed/operator keys, restarts `entryway`, and verifies Entryway's hot key is rejected by both Entryway (`InvalidPlcOperation`) and `plc.atmosbox.test`.
+3. **Entryway refusing (`after-restart`):** Keeps Entryway running without calling `signPlcOperation`, publishes a competing hot-key operation on Account B, then submits Account B's higher-priority user-signed superseding operation directly to `plc.atmosbox.test`, proving the hot-key op is nullified in the audit log, canonical DID state points to `pds3`, and both Entryway's hot key and the lower-priority operator offline key are rejected.
+4. **Operator offline recovery control (`entryway-stopped` -> `after-restart`):** While Entryway is stopped, recovers Account C (`[offline, hot]`) at `plc.atmosbox.test` using the drill-held operator offline key, verifies DID control succeeds and Entryway's hot key is rejected after restart, and records explicitly that an account without a user key cannot resist a refusing operator and loses unbacked-up repository/blob data if the source PDS is unavailable.
+
+Expected evidence is written under `tests/artifacts/hypercerts-entryway-recovery-<run>/` (or `ACCEPTANCE_REPORT_DIR`): `independent-recovery-report.json` (sanitized to exclude private keys, passwords, OTP codes, and JWTs; lists public DIDs, public `did:key`s, operation CIDs, nullification status, and `PASS` verdicts for `scenario1` through `scenario4`), alongside `prepare.log`, `up.log`, and `phase-{setup,entryway-stopped,after-restart}.log`. Ephemeral private drill keys and the disposable sandbox are removed on exit. Recovery proves DID control only; see [Recovery without Entryway and data-availability limits](data-custody.md#recovery-without-entryway-and-data-availability-limits) for unsupported-account conditions and missing-data boundaries.
+
 ## Diagnostic suites
 
 The following local-only diagnostics are excluded from `fresh`, `all`, and CI. Both require rootless Docker (`DOCKER_CONTEXT=rootless`) and refuse `CI`, `GITHUB_ACTIONS`, `DOCKER_HOST`, or non-rootless contexts.

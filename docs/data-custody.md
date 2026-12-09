@@ -243,6 +243,22 @@ Normal departure uses standard PLC confirmation, signing, and publication: a val
 
 Legacy fixture inventory retains four-purpose validation and fixture-derived provenance. Directory observations accept account-mode inventories with any protocol-valid ordered rotation list and unknown custodians because public keys alone never prove who holds private keys. Configured public references and unknown directory-observed custody stay distinct assertions. Production key-management tooling, retention periods, and provisioning runbooks are outside this policy.
 
+### Recovery without Entryway and data-availability limits
+
+Recovery without a cooperating or available Entryway is proven strictly by **DID control** in the PLC directory: signing and submitting a valid PLC update that repoints `#atproto_pds` to an independent destination, replaces `#atproto` (dropping any former `#atproto_kem` or installing the destination's `#atproto_kem`), and rotates out former managed keys.
+
+- **Independent user recovery (Entryway unavailable or refusing).** An account holder who supplied a `recoveryKey` at registration or added one via public XRPC (`requestPlcOperationSignature` -> `signPlcOperation` -> `submitPlcOperation`) holds the highest-priority rotation key (index 0, ahead of `[offline, hot]`). With that key, the user can update the DID directly at the PLC directory while Entryway is stopped, and can supersede and nullify a competing Entryway hot-key operation within PLC's 72-hour recovery window when Entryway refuses cooperation.
+- **Operator offline recovery is not user independence.** Holding the private material for `plcRecoveryKeyDid` offline (never in Entryway's runtime configuration or environment) allows the operator to recover DID control when Entryway is unavailable. Because the operator controls that key, it does **not** protect a user against a refusing operator, and when a user recovery key sits at index 0, the operator offline key (index 1) cannot override a user-signed operation.
+- **Unsupported account conditions for recovery without Entryway.**
+  - **No user recovery key (`[offline, hot]`):** Accounts created without a user recovery key and never updated to add one cannot perform self-directed PLC recovery when Entryway is offline and cannot resist a refusing operator.
+  - **Lost key, expired recovery window, or tombstoned DID:** Independent recovery requires access to the private user recovery key; superseding a lower-priority hot-key operation must occur within PLC's 72-hour recovery window, and tombstoned DIDs cannot be updated.
+- **Missing-data inventory when source PDS and backups are unavailable.** Reclaiming DID control in PLC does not restore hosted data. Restoring repository and blob content is a separate backup-and-restore procedure; without a reachable source PDS or external backups (CAR export and blob copies), the following data is missing after recovery:
+  - **Repository records and commits:** All AT Protocol records not present in an external CAR backup.
+  - **Repository blobs:** Media and other binary blobs referenced by records when no external blob backup exists.
+  - **Unpublished or post-backup writes:** Any source-PDS changes made after the last external export.
+  - **AppView preferences and external state:** Preferences live outside Entryway and the PDS repository.
+  - **Spaces (permissioned data):** Not yet supported behind Entryway and deferred to `TECH-995`; recovery does not preserve or transfer Spaces data.
+
 ## Migration and whole-PDS joining
 
 The following table contrasts the four account-movement scenarios Entryway supports or targets.
