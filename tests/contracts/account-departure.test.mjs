@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   createOperationOwnership,
   requestDigest,
@@ -467,7 +467,9 @@ async function fixture(
   return {
     db,
     did,
+    seeded,
     ledger,
+    managedHistory,
     anchor,
     prior,
     move,
@@ -477,8 +479,9 @@ async function fixture(
     formerRepo: oldRepo.did(),
     formerCustom: formerCustom.did(),
     preSignObservation,
-    signingEventId,
+    registrationOperationId,
     signingOperationId,
+    signingEventId,
     build,
     openPeer,
     store,
@@ -1805,17 +1808,199 @@ test("the signature and the settlement are evidence the reference proof reads", 
   await referenceProof(f, source.id, new Set(["placement"]));
 });
 
+test("reference proof accepts settled departures with successor ops, nullified branches, and pre-move third-party edits while rejecting unclaimed custody", async (t) => {
+  const refused = { message: /^PdsEnrollmentReferencesExist$/ };
+  const unmapped = { message: /^PdsEnrollmentReferencesUnmapped$/ };
+
+  await t.test("post-move external successor op", async (st) => {
+    const f = await fixture(st);
+    const successor = await f.envelope(await f.suffix.harmless());
+    const settlement = f.build(async (expected, admit) => {
+      await admit(
+        await f.completeEvidence(expected, [
+          ...f.managedHistory,
+          f.move,
+          successor,
+        ]),
+      );
+    });
+    assert.equal((await settlement.observeAndSettle(f.did)).kind, "applied");
+    await referenceProof(f, unrelated.id);
+    await assert.rejects(referenceProof(f, source.id), refused);
+    await referenceProof(f, source.id, new Set(["placement"]));
+  });
+
+  await t.test(
+    "nullified superseded branch alongside surviving move",
+    async (st) => {
+      const f = await fixture(st);
+      const superseded = await f.envelope(
+        await f.suffix.replacementBranch(),
+        true,
+      );
+      const successor = await f.envelope(await f.suffix.harmless());
+      const settlement = f.build(async (expected, admit) => {
+        await admit(
+          await f.completeEvidence(expected, [
+            ...f.managedHistory,
+            superseded,
+            f.move,
+            successor,
+          ]),
+        );
+      });
+      assert.equal((await settlement.observeAndSettle(f.did)).kind, "applied");
+      await referenceProof(f, unrelated.id);
+      await assert.rejects(referenceProof(f, source.id), refused);
+      await referenceProof(f, source.id, new Set(["placement"]));
+    },
+  );
+
+  await t.test("pre-move third-party edit (alias-removal)", async (st) => {
+    const f = await fixture(st, "active", { managedEdit: "alias-removal" });
+    const settlement = f.build(async (expected, admit) => {
+      await admit(await f.completeEvidence(expected));
+    });
+    assert.equal((await settlement.observeAndSettle(f.did)).kind, "applied");
+    await referenceProof(f, unrelated.id);
+    await assert.rejects(referenceProof(f, source.id), refused);
+    await referenceProof(f, source.id, new Set(["placement"]));
+  });
+
+  await t.test(
+    "unclaimed custody_operations row still fails closed",
+    async (st) => {
+      const f = await fixture(st);
+      const settlement = f.build(async (expected, admit) => {
+        await admit(await f.completeEvidence(expected));
+      });
+      assert.equal((await settlement.observeAndSettle(f.did)).kind, "applied");
+      await assert.rejects(
+        f.db.transact(async () => {
+          await f.db.insert("custody_operations", {
+            did: f.did,
+            cid: "bafyreistraysignedoperationthatnoeventcites0000000000000000",
+            operation: JSON.stringify({
+              ...facts(f.move.operation),
+              prev: f.move.cid,
+            }),
+          });
+          await assertNoPdsHostReferences(f.db, unrelated.id);
+        }),
+        unmapped,
+      );
+      await referenceProof(f, unrelated.id);
+    },
+  );
+});
+
+test("a departure receipt attached to another decoded operation kind fails closed", async (t) => {
+  const f = await fixture(t);
+  const settlement = f.build(async (expected, admit) => {
+    await admit(await f.completeEvidence(expected));
+  });
+  const { record } = await settlement.observeAndSettle(f.did);
+  const unmapped = { message: /^PdsEnrollmentReferencesUnmapped$/ };
+  const { account_departures } = f.db.tables;
+  const receipt = eq(account_departures.did, f.did);
+  const [settlementOp] = await f.db.read("authority_operations", {
+    where: eq(
+      f.db.tables.authority_operations.id,
+      record.settlement_operation_id,
+    ),
+  });
+  // Insert completed unreserved operations of other decoded kinds that have
+  // no evidence of their own, plus reuse the existing `create` and `plc-sign`.
+  const otherKinds = [
+    ["create", f.registrationOperationId],
+    ["plc-sign", f.signingOperationId],
+    ["handle", "decoded-handle-op"],
+    ["status", "decoded-status-op"],
+    ["custody-observe", "decoded-observe-op"],
+  ];
+  for (const [kind, targetOpId] of otherKinds) {
+    await t.test(`receipt attached to ${kind}`, () =>
+      assert.rejects(
+        f.db.transact(async () => {
+          if (
+            targetOpId !== f.registrationOperationId &&
+            targetOpId !== f.signingOperationId
+          ) {
+            await f.db.insert("authority_operations", {
+              ...settlementOp,
+              id: targetOpId,
+              kind,
+            });
+          }
+          // Re-point the receipt to the other decoded operation and strip the
+          // settlement operation's own observation/history so only the receipt
+          // attachment is tested.
+          await f.db.update(
+            "account_departures",
+            { settlement_operation_id: targetOpId },
+            receipt,
+          );
+          await assertNoPdsHostReferences(f.db, unrelated.id);
+        }),
+        unmapped,
+      ),
+    );
+  }
+  await referenceProof(f, unrelated.id);
+});
+
+test("a departed account row without a matching decoded receipt fails closed", async (t) => {
+  const f = await fixture(t);
+  const refused = { message: /^PdsEnrollmentReferencesExist$/ };
+  const unmapped = { message: /^PdsEnrollmentReferencesUnmapped$/ };
+  const [live] = await f.db.read("accounts");
+  const departedData = JSON.stringify({
+    ...JSON.parse(live.data),
+    status: "departed",
+  });
+  await f.db.transact(async () => {
+    await f.updateAccount({ status: "departed", data: departedData });
+    // Unrelated host fails closed as unmapped; source with retention released
+    // also fails closed as unmapped; source with all kinds refusing answers Exist.
+    await assert.rejects(
+      assertNoPdsHostReferences(f.db, unrelated.id),
+      unmapped,
+    );
+    await assert.rejects(
+      assertNoPdsHostReferences(f.db, source.id, new Set(["placement"])),
+      unmapped,
+    );
+    await assert.rejects(assertNoPdsHostReferences(f.db, source.id), refused);
+    // Mismatched JSON status ("departed") on an "active" account row fails closed.
+    await f.updateAccount({ status: "active", data: departedData });
+    await assert.rejects(
+      assertNoPdsHostReferences(f.db, unrelated.id),
+      unmapped,
+    );
+    // Restore inside transaction before returning cleanly.
+    await f.updateAccount({ status: live.status, data: live.data });
+  });
+  await referenceProof(f, unrelated.id);
+});
+
 test("a receipt read without the settlement that wrote it keeps the authority unmapped", async (t) => {
   const f = await fixture(t);
   const settlement = f.build(async (expected, admit) => {
     await admit(await f.completeEvidence(expected));
   });
   const { record } = await settlement.observeAndSettle(f.did);
-  const { account_departures, authority_operations, custody_observations } =
-    f.db.tables;
+  const {
+    account_departures,
+    accounts,
+    authority_operations,
+    custody_observations,
+  } = f.db.tables;
   const receipt = eq(account_departures.did, f.did);
   const operation = (id) => eq(authority_operations.id, id);
   const unmapped = { message: /^PdsEnrollmentReferencesUnmapped$/ };
+  const [accountRow] = await f.db.read("accounts", {
+    where: eq(accounts.did, f.did),
+  });
   for (const [piece, alter] of Object.entries({
     "the settlement's observation names another operation": async () => {
       const where = eq(custody_observations.id, record.observation_id);
@@ -1843,6 +2028,131 @@ test("a receipt read without the settlement that wrote it keeps the authority un
         { head_before_cid: record.predecessor_cid },
         receipt,
       ),
+    "the receipt swaps placement anchor and predecessor CIDs": () =>
+      f.db.update(
+        "account_departures",
+        {
+          placement_anchor_cid: record.predecessor_cid,
+          predecessor_cid: record.placement_anchor_cid,
+        },
+        receipt,
+      ),
+    "the receipt points move_cid to the genesis anchor": () =>
+      f.db.update(
+        "account_departures",
+        { move_cid: record.placement_anchor_cid },
+        receipt,
+      ),
+    "the receipt's source_host_id disagrees with the account": async () => {
+      const [sourceHost] = await f.db.read("pds_hosts", {
+        where: eq(f.db.tables.pds_hosts.id, source.id),
+      });
+      const [sourceRev] = await f.db.read("pds_host_revisions", {
+        where: eq(f.db.tables.pds_host_revisions.host_id, source.id),
+      });
+      const [sourceAssoc] = await f.db.read("pds_host_enrollment_events", {
+        where: eq(f.db.tables.pds_host_enrollment_events.host_id, source.id),
+      });
+      const third = {
+        id: "third",
+        did: "did:web:third.example.test",
+        publicUrl: "https://third.example.test/",
+        internalUrl: "https://third-internal.example.test/",
+      };
+      await f.db.insert("pds_hosts", { ...sourceHost, id: third.id });
+      await f.db.insert("pds_host_revisions", {
+        ...sourceRev,
+        host_id: third.id,
+        service_did: third.did,
+        public_url: third.publicUrl,
+        internal_url: third.internalUrl,
+      });
+      await f.db.insert("pds_host_enrollment_events", {
+        ...sourceAssoc,
+        id: `${sourceAssoc.id}-third`,
+        host_id: third.id,
+      });
+      await f.db.update(
+        "account_departures",
+        {
+          source_host_id: third.id,
+          source_service_did: third.did,
+          source_plc_endpoint: new URL(third.publicUrl).origin,
+          inactive_request_origin: new URL(third.internalUrl).origin,
+        },
+        receipt,
+      );
+    },
+    "the receipt's source_service_did disagrees with the revision": () =>
+      f.db.update(
+        "account_departures",
+        { source_service_did: unrelated.did },
+        receipt,
+      ),
+    "the receipt's source_service_did is malformed": () =>
+      f.db.update(
+        "account_departures",
+        { source_service_did: "not-a-did" },
+        receipt,
+      ),
+    "the receipt's source_plc_endpoint disagrees with the revision": () =>
+      f.db.update(
+        "account_departures",
+        { source_plc_endpoint: "https://unrelated.example.test" },
+        receipt,
+      ),
+    "the receipt's source_plc_endpoint is malformed": () =>
+      f.db.update(
+        "account_departures",
+        { source_plc_endpoint: "not-a-url" },
+        receipt,
+      ),
+    "the receipt's inactive_request_origin disagrees with the revision": () =>
+      f.db.update(
+        "account_departures",
+        { inactive_request_origin: "https://unrelated.example.test" },
+        receipt,
+      ),
+    "the receipt's inactive_request_origin is malformed": () =>
+      f.db.update(
+        "account_departures",
+        { inactive_request_origin: "not-a-url" },
+        receipt,
+      ),
+    "the receipt's revision was never associated": () =>
+      f.db.remove(
+        "pds_host_enrollment_events",
+        sql`host_id = ${source.id} AND revision = ${record.source_effective_revision}`,
+      ),
+    "the receipt's registration_operation_id points to another operation": () =>
+      f.db.update(
+        "account_departures",
+        { registration_operation_id: record.signing_operation_id },
+        receipt,
+      ),
+    "the receipt's pre_sign_observation_id points to another observation": () =>
+      f.db.update(
+        "account_departures",
+        { pre_sign_observation_id: record.observation_id },
+        receipt,
+      ),
+    "the account row is not departed": () =>
+      f.updateAccount({
+        status: "active",
+        data: JSON.stringify({
+          ...JSON.parse(accountRow.data),
+          status: "active",
+        }),
+      }),
+    "the account row's JSON status disagrees with departed": () =>
+      f.updateAccount({
+        data: JSON.stringify({
+          ...JSON.parse(accountRow.data),
+          status: "active",
+        }),
+      }),
+    "the account row's hosting_generation disagrees with the receipt": () =>
+      f.updateAccount({ hosting_generation: 2 }),
     "the receipt's move was released by another kind of operation": () =>
       f.db.update(
         "authority_operations",
@@ -1855,6 +2165,12 @@ test("a receipt read without the settlement that wrote it keeps the authority un
         { state: "running" },
         operation(record.settlement_operation_id),
       ),
+    "a second receipt shares the settlement operation": () =>
+      f.db.insert("account_departures", {
+        ...record,
+        hosting_generation: 2,
+        source_host_id: unrelated.id,
+      }),
   }))
     await t.test(piece, () =>
       assert.rejects(
@@ -1867,4 +2183,70 @@ test("a receipt read without the settlement that wrote it keeps the authority un
     );
   // Every change was rolled back with its transaction.
   await referenceProof(f, unrelated.id);
+});
+
+test("departureSettlement checks and emits distinct source_saved_revision aliases", async (t) => {
+  const f = await fixture(t);
+  const settlement = f.build(async (expected, admit) => {
+    await admit(await f.completeEvidence(expected));
+  });
+  assert.equal((await settlement.observeAndSettle(f.did)).kind, "applied");
+  const { pds_host_revisions, pds_host_enrollment_events, account_departures } =
+    f.db.tables;
+  const [rev1] = await f.db.read("pds_host_revisions", {
+    where: eq(pds_host_revisions.host_id, source.id),
+  });
+  const [assoc1] = await f.db.read("pds_host_enrollment_events", {
+    where: eq(pds_host_enrollment_events.host_id, source.id),
+  });
+  // Promote source to revision 2 with a new internal URL while the account's
+  // saved revision stays at 1 (retaining revision 1's older internal URL).
+  const rev2Internal = "https://source-internal-v2.example.test/";
+  await f.db.transact(async () => {
+    await f.db.insert("pds_host_revisions", {
+      ...rev1,
+      revision: 2,
+      internal_url: rev2Internal,
+    });
+    await f.db.insert("pds_host_enrollment_events", {
+      ...assoc1,
+      id: `${assoc1.id}-promote-2`,
+      revision: 2,
+      kind: "promote",
+    });
+    await f.db.update(
+      "account_departures",
+      {
+        source_effective_revision: 2,
+        inactive_request_origin: new URL(rev2Internal).origin,
+      },
+      eq(account_departures.did, f.did),
+    );
+  });
+  // Unrelated host still passes cleanly with saved=1, effective=2.
+  await referenceProof(f, unrelated.id);
+  // A candidate whose internal URL aliases revision 1's older internal URL is
+  // refused as PdsEnrollmentReferencesExist via source_saved_revision.
+  await assert.rejects(
+    f.db.transact(async () => {
+      await f.db.update(
+        "pds_host_revisions",
+        { internal_url: rev1.internal_url },
+        eq(pds_host_revisions.host_id, unrelated.id),
+      );
+      await assertNoPdsHostReferences(f.db, unrelated.id);
+    }),
+    { message: /^PdsEnrollmentReferencesExist$/ },
+  );
+  // If saved revision 1 loses its association event, reference proof fails closed.
+  await assert.rejects(
+    f.db.transact(async () => {
+      await f.db.remove(
+        "pds_host_enrollment_events",
+        eq(pds_host_enrollment_events.id, assoc1.id),
+      );
+      await assertNoPdsHostReferences(f.db, unrelated.id);
+    }),
+    { message: /^PdsEnrollmentReferencesUnmapped$/ },
+  );
 });

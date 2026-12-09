@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { sql } from "drizzle-orm";
 import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
+import * as plc from "@did-plc/lib";
 import {
   Repo,
   MemoryBlockstore,
@@ -34,6 +35,7 @@ import {
   custodyOperationDecoders,
 } from "../../dist/src/database/drizzle/pds-custody-proof.js";
 import { canonicalJson } from "../../dist/src/plc/canonical.js";
+import { createPlcOperations } from "../../dist/src/plc/operations.js";
 import { approvalVersion } from "../../dist/src/database/oauth-approval.mjs";
 import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
 import { createLegacy } from "../../dist/src/oauth/legacy-credentials.mjs";
@@ -222,6 +224,8 @@ async function world(
   const f = {
     db,
     accounts,
+    config,
+    offline,
     signups,
     guard,
     proof,
@@ -2087,40 +2091,48 @@ test("an operator's custody refresh no longer blocks an unrelated host", async (
 });
 
 /**
- * A signature for an account's holder, as `signPlcOperation` leaves it: the
- * account's custody is observed first; a request refused after that signs
- * nothing; one that succeeds signs an update and records it as Entryway's. The
- * holder publishes the update, so nothing reaches a host or the directory.
+ * A signature for an account's holder, driven through the product
+ * `signPlcOperation` handler: the account's custody is observed first; a
+ * request refused after that throws (`InvalidToken` or `InvalidPlcOperation`),
+ * releasing the operation at `phase: "admitted"` with `last_error_code` and no
+ * signed update; one that succeeds signs an update and records it as
+ * Entryway's. The holder publishes the update, so nothing reaches a host or
+ * the directory.
  */
 async function signedFor(f, did, request, { refused = false } = {}) {
   const before = new Set(
     (await f.db.read("authority_operations")).map((row) => row.id),
   );
-  await f.accounts.serialized(
-    did,
-    async () => {
-      await f.accounts.observeCustody(did);
-      if (refused) return;
-      const current = await f.accounts.plcClient.getLastOp(did);
-      await f.accounts.plcSigner.signPublicUpdate(
-        current,
-        request,
-        async (facts, cid) => {
-          await f.accounts.custody.recordSigned({
-            id: randomUUID(),
-            did,
-            cid,
-            operation: facts,
-            kind: "signed",
-            operationId: f.accounts.ownership.currentClaim.operationId,
-            provenance: "entryway-authorized",
-            at: new Date().toISOString(),
-          });
-        },
-      );
+  const plcOps = createPlcOperations({
+    db: f.db,
+    custody: f.accounts.custody,
+    config: f.config,
+    accounts: f.accounts,
+    sendCode: async () => ({}),
+    consumeCode: async (_purpose, _subject, code) => code === "valid-token",
+    pdsCall: async () => {
+      throw new Error("signPlcOperation must not call a PDS");
     },
-    { kind: "plc-sign", request },
-  );
+  });
+  const account = await f.accounts.get(did);
+  assert.ok(account);
+  if (refused === "invalid-token" || refused === true) {
+    await assert.rejects(
+      plcOps.signPlcOperation(account, { token: "wrong-token", ...request }),
+      /InvalidToken|Code is invalid/,
+    );
+  } else if (refused === "invalid-operation") {
+    await assert.rejects(
+      plcOps.signPlcOperation(account, { token: "valid-token", ...request }),
+      /InvalidPlcOperation|invalid/,
+    );
+  } else {
+    const result = await plcOps.signPlcOperation(account, {
+      token: "valid-token",
+      ...request,
+    });
+    assert.ok(result?.operation);
+  }
   const [operation] = (await f.db.read("authority_operations")).filter(
     (row) => !before.has(row.id),
   );
@@ -2141,6 +2153,7 @@ async function signedFor(f, did, request, { refused = false } = {}) {
     signed,
     record,
     events: history.filter((row) => row.kind === "observed"),
+    nullifiedEvents: history.filter((row) => row.kind === "nullified"),
     observations,
   };
 }
@@ -2178,6 +2191,8 @@ test("a signature for an account's holder no longer blocks an unrelated host", a
   for (const release of [departure, addition]) {
     // The custody observed before the signature, then one signed update.
     assert.equal(release.operation.kind, "plc-sign");
+    assert.equal(release.operation.state, "complete");
+    assert.equal(release.operation.pending, false);
     assert.equal(release.observations.length, 1);
     assert.equal(release.events.length, 1);
     assert.equal(release.signed.kind, "signed");
@@ -2191,13 +2206,143 @@ test("a signature for an account's holder no longer blocks an unrelated host", a
 
 test("a signature refused after the custody was observed no longer blocks an unrelated host", async (t) => {
   const f = await world(t);
-  const refused = await signedFor(f, f.signups.two.did, {}, { refused: true });
-  assert.equal(refused.operation.kind, "plc-sign");
-  assert.equal(refused.observations.length, 1);
-  assert.equal(refused.signed, undefined);
+  const wrongToken = await signedFor(
+    f,
+    f.signups.two.did,
+    await departureRequest(f, f.signups.two.did),
+    { refused: "invalid-token" },
+  );
+  assert.equal(wrongToken.operation.kind, "plc-sign");
+  assert.equal(wrongToken.operation.state, "complete");
+  assert.equal(wrongToken.operation.pending, false);
+  assert.equal(wrongToken.operation.phase, "admitted");
+  assert.equal(wrongToken.observations.length, 1);
+  assert.equal(wrongToken.signed, undefined);
+  const invalidOp = await signedFor(
+    f,
+    f.signups.two.did,
+    { rotationKeys: [] },
+    { refused: "invalid-operation" },
+  );
+  assert.equal(invalidOp.operation.kind, "plc-sign");
+  assert.equal(invalidOp.operation.state, "complete");
+  assert.equal(invalidOp.operation.pending, false);
+  assert.equal(invalidOp.operation.phase, "admitted");
+  assert.equal(invalidOp.observations.length, 1);
+  assert.equal(invalidOp.signed, undefined);
+  // Also verify a refusal with a persisted `last_error_code` (e.g. a DomainError
+  // thrown after `observeCustody`) is decoded cleanly at `phase: "admitted"`.
+  await f.db.update(
+    "authority_operations",
+    { last_error_code: "InvalidToken" },
+    sql`id = ${wrongToken.operation.id}`,
+  );
   await f.guard("three");
   await f.proof("three");
   await assert.rejects(f.guard("two"), EXISTS);
+});
+
+test("an unpublished signature followed by another signature, a handle change, or a managed move does not block an unrelated host", async (t) => {
+  await t.test("followed by another unpublished signature", async (st) => {
+    const f = await world(st);
+    const { did } = f.signups.one;
+    const added = await Secp256k1Keypair.create();
+    const { rotationKeys } = await f.accounts.plcClient.getLastOp(did);
+    await signedFor(f, did, await departureRequest(f, did));
+    await signedFor(f, did, {
+      rotationKeys: [...rotationKeys, added.did()],
+    });
+    await f.guard("three");
+    await f.proof("three");
+    await assert.rejects(f.guard("one"), EXISTS);
+  });
+  await t.test("followed by a handle change", async (st) => {
+    const f = await world(st);
+    const { did } = f.signups.one;
+    await signedFor(f, did, await departureRequest(f, did));
+    await f.accounts.updateHandle(did, "renamed-after-sign.example");
+    await f.guard("three");
+    await f.proof("three");
+    await assert.rejects(f.guard("one"), EXISTS);
+  });
+  await t.test("followed by a managed move", async (st) => {
+    const f = await world(st, { moves: {} });
+    const { did } = f.signups.one;
+    await signedFor(f, did, await departureRequest(f, did));
+    await f.moveOwned("one", "two");
+    await f.guard("three");
+    await f.proof("three");
+    await assert.rejects(f.guard("one"), EXISTS);
+    await assert.rejects(f.guard("two"), EXISTS);
+  });
+});
+
+test("a signature after a PLC recovery nullifies a longer branch is decoded and shortens the surviving chain cleanly", async (t) => {
+  const f = await world(t);
+  const { did } = f.signups.one;
+  const first = await observed(f.db, () =>
+    f.accounts.updateHandle(did, "branch-one.example"),
+  );
+  const second = await observed(f.db, () =>
+    f.accounts.updateHandle(did, "branch-two.example"),
+  );
+  const priorLog = await f.accounts.plcClient.getAuditableLog(did);
+  assert.equal(priorLog.length, 3);
+  const [genesisEntry, firstEntry, secondEntry] = priorLog;
+  // Higher-priority offline recovery key nullifies the two handle updates and
+  // publishes a single replacement on top of genesis (chain length 2 < 3).
+  const recoveredOp = await plc.updateHandleOp(
+    genesisEntry.operation,
+    f.offline,
+    "recovered-user.example",
+  );
+  const recoveredCid = String(await cidForCbor(recoveredOp));
+  const recoveredLog = [
+    genesisEntry,
+    { ...firstEntry, nullified: true },
+    { ...secondEntry, nullified: true },
+    {
+      did,
+      operation: recoveredOp,
+      cid: recoveredCid,
+      nullified: false,
+      createdAt: new Date().toISOString(),
+    },
+  ];
+  const baseAuditLog = f.accounts.plcClient.getAuditableLog;
+  f.accounts.plcClient.getAuditableLog = async (target) =>
+    target === did ? recoveredLog : baseAuditLog(target);
+  const baseLastOp = f.accounts.plcClient.getLastOp;
+  f.accounts.plcClient.getLastOp = async (target) =>
+    target === did ? recoveredOp : baseLastOp(target);
+  const release = await signedFor(f, did, await departureRequest(f, did));
+  assert.equal(release.observations.length, 1);
+  const preSign = JSON.parse(release.observations[0].value);
+  assert.equal(preSign.snapshot.chain.length, 2);
+  assert.equal(preSign.snapshot.nullified.length, 2);
+  assert.equal(release.nullifiedEvents.length, 2);
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(f.guard("one"), EXISTS);
+  // Reverting the inventory to the superseded longer-chain observation fails closed.
+  const staleSnapshot = second.observations.at(-1).value.snapshot;
+  assert.equal(staleSnapshot.chain.length, 3);
+  assert.ok(first.observations.length >= 1);
+  await f.rolledBack(async () => {
+    const [inv] = (await f.db.read("migration_custody_inventory")).filter(
+      (row) => row.did === did,
+    );
+    await f.db.update(
+      "migration_custody_inventory",
+      {
+        value: JSON.stringify({
+          ...JSON.parse(inv.value),
+          observation: staleSnapshot,
+        }),
+      },
+      sql`did = ${did}`,
+    );
+  }, UNMAPPED);
 });
 
 test("a signature altered in any piece is unmapped beside a valid signup", async (t) => {
@@ -2209,6 +2354,9 @@ test("a signature altered in any piece is unmapped beside a valid signup", async
   const [observation] = release.observations;
   const [event] = release.events;
   const [attempt] = await f.db.read("external_operation_attempts");
+  const extraChange = await observed(f.db, () =>
+    f.accounts.updateHandle(did, "later-handle.example"),
+  );
   await t.test("unaltered", () => f.accepted(() => {}));
   for (const [piece, alter] of Object.entries({
     "the operation is not complete": () =>
@@ -2236,6 +2384,28 @@ test("a signature altered in any piece is unmapped beside a valid signup", async
         "custody_operations",
         sql`did = ${did} AND cid = ${signed.cid}`,
       ),
+    "the signed update is a tombstone": () =>
+      f.db.update(
+        "custody_operations",
+        {
+          operation: JSON.stringify({
+            type: "plc_tombstone",
+            prev: JSON.parse(record.operation).prev,
+          }),
+        },
+        sql`did = ${did} AND cid = ${signed.cid}`,
+      ),
+    "the signed update is malformed": () =>
+      f.db.update(
+        "custody_operations",
+        {
+          operation: JSON.stringify({
+            type: "plc_operation",
+            prev: JSON.parse(record.operation).prev,
+          }),
+        },
+        sql`did = ${did} AND cid = ${signed.cid}`,
+      ),
     "the signed update follows a record the account never had": () =>
       f.db.update(
         "custody_operations",
@@ -2247,6 +2417,35 @@ test("a signature altered in any piece is unmapped beside a valid signup", async
         },
         sql`did = ${did} AND cid = ${signed.cid}`,
       ),
+    "the signed update follows a record outside the pre-sign observation": () =>
+      f.db.update(
+        "custody_operations",
+        {
+          operation: JSON.stringify({
+            ...JSON.parse(record.operation),
+            prev: extraChange.signed.cid,
+          }),
+        },
+        sql`did = ${did} AND cid = ${signed.cid}`,
+      ),
+    "a second observation belongs to the signature": async () => {
+      const parsed = JSON.parse(observation.value);
+      const secondId = randomUUID();
+      await f.db.insert("custody_observations", {
+        ...observation,
+        id: secondId,
+        value: canonicalJson({
+          ...parsed,
+          id: secondId,
+          snapshot: { ...parsed.snapshot, eventId: secondId },
+        }),
+      });
+      await f.db.insert("custody_history", {
+        ...event,
+        id: `${secondId}:${event.cid}`,
+        supporting_observation_id: secondId,
+      });
+    },
     "a second update is signed": () =>
       f.db.insert("custody_history", { ...signed, id: "second-release" }),
     "the observed event of the custody is gone": () =>
