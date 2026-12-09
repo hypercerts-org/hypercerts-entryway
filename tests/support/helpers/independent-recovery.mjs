@@ -459,8 +459,13 @@ export async function assertPlcOperationRejected(
   did,
   indexedOps,
   proposed,
-  ExpectedError = plc.PlcError,
+  ExpectedError,
 ) {
+  if (typeof ExpectedError !== "function" || ExpectedError === plc.PlcError) {
+    throw new Error(
+      "assertPlcOperationRejected requires a specific PLC error subclass (not omitted or generic PlcError)",
+    );
+  }
   const activeOps = indexedOps.filter((entry) => !entry.nullified);
   try {
     await plc.assureValidNextOp(did, activeOps, proposed);

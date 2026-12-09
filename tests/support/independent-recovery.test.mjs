@@ -594,3 +594,37 @@ test("validation helpers and report sanitizer enforce strict contracts and block
     });
   }
 });
+
+test("assertPlcOperationRejected requires a specific PLC error subclass", async () => {
+  const fixture = await createGenesisFixture({ includeUserKey: true });
+  const outsider = await Secp256k1Keypair.create();
+  const forged = await signCompetingOperation({
+    baseOp: fixture.genesisOp,
+    signer: outsider,
+  });
+  await assert.rejects(
+    () =>
+      assertPlcOperationRejected(
+        fixture.did,
+        fixture.indexedOps,
+        forged.operation,
+      ),
+    /requires a specific PLC error subclass/,
+  );
+  await assert.rejects(
+    () =>
+      assertPlcOperationRejected(
+        fixture.did,
+        fixture.indexedOps,
+        forged.operation,
+        plc.PlcError,
+      ),
+    /requires a specific PLC error subclass/,
+  );
+  await assertPlcOperationRejected(
+    fixture.did,
+    fixture.indexedOps,
+    forged.operation,
+    plc.InvalidSignatureError,
+  );
+});
