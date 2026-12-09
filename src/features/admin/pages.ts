@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import express from "express";
 import type { Express, Request, Response } from "express";
+import { rateLimit } from "express-rate-limit";
 import {
   renderAdminLogin,
   renderAdminShell,
@@ -72,6 +73,34 @@ export function mountAdminPages(options: {
   const { app, auth, operations } = options;
   const handleDomains = options.handleDomains ?? [];
   const formParser = express.urlencoded({ extended: false, limit: "32kb" });
+  const adminLoginRateLimit = rateLimit({
+    windowMs: 15 * 60_000,
+    limit: 60,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    handler: (_req, _res, next) =>
+      next(
+        new HttpError(
+          429,
+          "RateLimitExceeded",
+          "Too many sign-in attempts; try again later",
+        ),
+      ),
+  });
+  const adminPageRateLimit = rateLimit({
+    windowMs: 60_000,
+    limit: 300,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    handler: (_req, _res, next) =>
+      next(
+        new HttpError(
+          429,
+          "RateLimitExceeded",
+          "Too many admin requests; try again later",
+        ),
+      ),
+  });
 
   // Standard AT Protocol OAuth 2.1 client metadata endpoint (public).
   app.get("/admin/oauth/client-metadata.json", (_req, res) => {
@@ -205,7 +234,7 @@ export function mountAdminPages(options: {
   };
 
   // --- Login / OAuth callback / Logout ---
-  app.get("/admin/login", async (req, res) => {
+  app.get("/admin/login", adminLoginRateLimit, async (req, res) => {
     const existing = await auth.readBrowserSession(req);
     if (existing) return res.redirect(303, "/admin");
     const csrf = auth.ensureLoginCsrf(req, res);
@@ -220,34 +249,39 @@ export function mountAdminPages(options: {
     );
   });
 
-  app.post("/admin/login", formParser, async (req, res) => {
-    const body = (
-      req.body && typeof req.body === "object" ? req.body : {}
-    ) as Record<string, unknown>;
-    const handle = stringField(body, "handle");
-    const phaseInfo = await currentPhase();
-    try {
-      auth.assertLoginCsrf(req, body.csrf);
-      const { redirectUrl } = await auth.beginLogin(handle, res);
-      return res.redirect(303, redirectUrl.href);
-    } catch (error) {
-      const csrf = auth.ensureLoginCsrf(req, res);
-      return renderStandalone(
-        res,
-        "Admin sign in",
-        renderAdminLogin({
-          csrf,
-          handle,
-          error: errorText(error),
-          phase: phaseInfo.phase,
-        }).body,
-        400,
-        "https:",
-      );
-    }
-  });
+  app.post(
+    "/admin/login",
+    adminLoginRateLimit,
+    formParser,
+    async (req, res) => {
+      const body = (
+        req.body && typeof req.body === "object" ? req.body : {}
+      ) as Record<string, unknown>;
+      const handle = stringField(body, "handle");
+      const phaseInfo = await currentPhase();
+      try {
+        auth.assertLoginCsrf(req, body.csrf);
+        const { redirectUrl } = await auth.beginLogin(handle, res);
+        return res.redirect(303, redirectUrl.href);
+      } catch (error) {
+        const csrf = auth.ensureLoginCsrf(req, res);
+        return renderStandalone(
+          res,
+          "Admin sign in",
+          renderAdminLogin({
+            csrf,
+            handle,
+            error: errorText(error),
+            phase: phaseInfo.phase,
+          }).body,
+          400,
+          "https:",
+        );
+      }
+    },
+  );
 
-  app.get("/admin/oauth/callback", async (req, res) => {
+  app.get("/admin/oauth/callback", adminLoginRateLimit, async (req, res) => {
     const phaseInfo = await currentPhase();
     try {
       const outcome = await auth.completeCallback(req, res);
@@ -282,25 +316,31 @@ export function mountAdminPages(options: {
     }
   });
 
-  app.post("/admin/logout", formParser, async (req, res) => {
-    const session = await auth.readBrowserSession(req);
-    const body = (
-      req.body && typeof req.body === "object" ? req.body : {}
-    ) as Record<string, unknown>;
-    if (session) {
-      try {
-        auth.assertSessionCsrf(session, body.csrf);
-      } catch {
-        return res.redirect(303, "/admin");
+  app.post(
+    "/admin/logout",
+    adminLoginRateLimit,
+    formParser,
+    async (req, res) => {
+      const session = await auth.readBrowserSession(req);
+      const body = (
+        req.body && typeof req.body === "object" ? req.body : {}
+      ) as Record<string, unknown>;
+      if (session) {
+        try {
+          auth.assertSessionCsrf(session, body.csrf);
+        } catch {
+          return res.redirect(303, "/admin");
+        }
       }
-    }
-    await auth.logout(req, res);
-    return res.redirect(303, "/admin/login");
-  });
+      await auth.logout(req, res);
+      return res.redirect(303, "/admin/login");
+    },
+  );
 
   // --- Fleet Overview & New PDS Stage ---
   app.get(
     "/admin",
+    adminPageRateLimit,
     requireAdminPage(async (req, res, session) => {
       const [phaseInfo, { hosts }] = await Promise.all([
         currentPhase(),
@@ -323,6 +363,7 @@ export function mountAdminPages(options: {
 
   app.get(
     "/admin/pds/new",
+    adminPageRateLimit,
     requireAdminPage(async (req, res, session) => {
       const suggestedInboundToken = randomBytes(32).toString("base64url");
       const content = renderPdsStageForm({
@@ -342,6 +383,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/pds/stage",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(
       () => "/admin/pds/new",
@@ -376,6 +418,7 @@ export function mountAdminPages(options: {
   // --- Per-PDS Detail & Actions ---
   app.get(
     "/admin/pds/:hostId",
+    adminPageRateLimit,
     requireAdminPage(async (req, res, session) => {
       const hostId = hostParam(req);
       const [detail, { hosts }, phaseInfo] = await Promise.all([
@@ -423,6 +466,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/pds/:hostId/stage",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
       const hostId = hostParam(req);
@@ -450,6 +494,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/pds/:hostId/check",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(hostRedirect, async (req, res, _session, body) => {
       const hostId = hostParam(req);
@@ -472,6 +517,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/pds/:hostId/attest",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
       const hostId = hostParam(req);
@@ -491,6 +537,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/pds/:hostId/associate",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
       const hostId = hostParam(req);
@@ -506,6 +553,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/pds/:hostId/promote",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
       const hostId = hostParam(req);
@@ -525,6 +573,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/pds/:hostId/withdraw",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
       const hostId = hostParam(req);
@@ -539,6 +588,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/pds/:hostId/lifecycle",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
       const hostId = hostParam(req);
@@ -556,6 +606,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/pds/:hostId/drain-start",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
       const hostId = hostParam(req);
@@ -573,6 +624,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/pds/:hostId/drain-cancel",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
       const hostId = hostParam(req);
@@ -587,6 +639,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/pds/:hostId/release-retention",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
       const hostId = hostParam(req);
@@ -614,6 +667,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/pds/:hostId/policy",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
       const hostId = hostParam(req);
@@ -629,6 +683,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/pds/:hostId/reauthorize",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
       const hostId = hostParam(req);
@@ -645,6 +700,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/pds/:hostId/revoke-callback",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
       const hostId = hostParam(req);
@@ -659,6 +715,7 @@ export function mountAdminPages(options: {
   // --- Authority & Keyring ---
   app.get(
     "/admin/authority",
+    adminPageRateLimit,
     requireAdminPage(async (req, res, session) => {
       const [phaseInfo, keyring, { hosts }] = await Promise.all([
         currentPhase(),
@@ -687,6 +744,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/authority/activate",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(
       () => "/admin/authority",
@@ -702,6 +760,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/authority/rewrap",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(
       () => "/admin/authority",
@@ -719,6 +778,7 @@ export function mountAdminPages(options: {
   // --- Administrator Roster ---
   app.get(
     "/admin/admins",
+    adminPageRateLimit,
     requireAdminPage(async (req, res, session) => {
       const { admins } = await operations.listAdmins();
       const content = renderAdminsPage({
@@ -737,6 +797,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/admins/resolve",
+    adminPageRateLimit,
     formParser,
     requireAdminPage(async (req, res, session) => {
       const body = (
@@ -768,6 +829,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/admins/add",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(
       () => "/admin/admins",
@@ -785,6 +847,7 @@ export function mountAdminPages(options: {
 
   app.post(
     "/admin/admins/remove",
+    adminPageRateLimit,
     formParser,
     requireAdminPost(
       () => "/admin/admins",

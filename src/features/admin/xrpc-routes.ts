@@ -1,5 +1,6 @@
 import express from "express";
 import type { Express, Request, Response, NextFunction } from "express";
+import { rateLimit } from "express-rate-limit";
 import { HttpError } from "../../http/http-error.mjs";
 import type { AdminPrincipal } from "./auth.js";
 import { mapAdminHttpError, type createAdminOperations } from "./operations.js";
@@ -34,19 +35,38 @@ export function mountAdminXrpcRoutes(options: {
     });
   };
 
+  const adminXrpcRateLimit = rateLimit({
+    windowMs: 60_000,
+    limit: 300,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    handler: (_req, _res, next) =>
+      next(
+        new HttpError(
+          429,
+          "RateLimitExceeded",
+          "Too many admin requests; try again later",
+        ),
+      ),
+  });
+
   const query = (
     method: string,
     handler: (req: Request, principal: AdminPrincipal) => Promise<unknown>,
   ) => {
-    app.get(`${NSID_PREFIX}${method}`, async (req, res, next) => {
-      try {
-        const principal = await authenticateXrpc(req, { requireCsrf: false });
-        res.set("Cache-Control", "no-store");
-        res.json((await handler(req, principal)) ?? {});
-      } catch (error) {
-        next(mapAdminHttpError(error));
-      }
-    });
+    app.get(
+      `${NSID_PREFIX}${method}`,
+      adminXrpcRateLimit,
+      async (req, res, next) => {
+        try {
+          const principal = await authenticateXrpc(req, { requireCsrf: false });
+          res.set("Cache-Control", "no-store");
+          res.json((await handler(req, principal)) ?? {});
+        } catch (error) {
+          next(mapAdminHttpError(error));
+        }
+      },
+    );
   };
 
   const procedure = (
@@ -58,6 +78,7 @@ export function mountAdminXrpcRoutes(options: {
   ) => {
     app.post(
       `${NSID_PREFIX}${method}`,
+      adminXrpcRateLimit,
       parseJsonBody,
       async (req, res, next) => {
         try {

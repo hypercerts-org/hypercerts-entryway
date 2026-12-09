@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { Request, Response } from "express";
 import { HandleResolver } from "@atproto/identity";
 import {
@@ -18,7 +18,7 @@ import { equalSecret } from "../../secret-equality.js";
 
 export const ADMIN_SESSION_COOKIE = "entryway_admin_session";
 export const ADMIN_LOGIN_CSRF_COOKIE = "entryway_admin_login_csrf";
-export const ADMIN_OAUTH_NONCE_COOKIE = "entryway_admin_oauth_nonce";
+export const ADMIN_FLOW_COOKIE = "entryway_admin_flow";
 
 export interface AdminPrincipal {
   kind: "admin-session" | "admin-password";
@@ -54,17 +54,24 @@ function opaqueToken(): string {
   return randomBytes(32).toString("base64url");
 }
 
-export function parseCookies(
-  header: string | undefined,
-): Record<string, string> {
-  const out: Record<string, string> = {};
+function digestFlowId(flowId: string): string {
+  return createHash("sha256").update(flowId).digest("base64url");
+}
+
+export function parseCookies(header: string | undefined): Map<string, string> {
+  const out = new Map<string, string>();
   if (!header) return out;
   for (const part of header.split(";")) {
     const idx = part.indexOf("=");
     if (idx <= 0) continue;
     const key = part.slice(0, idx).trim();
-    const value = part.slice(idx + 1).trim();
-    if (key) out[key] = decodeURIComponent(value);
+    const rawValue = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      out.set(key, decodeURIComponent(rawValue));
+    } catch {
+      out.set(key, rawValue);
+    }
   }
   return out;
 }
@@ -74,28 +81,30 @@ export function normalizeHandleInput(raw: unknown): string {
   return raw.trim().replace(/^@+/, "").toLowerCase();
 }
 
-function cookieAttributes(
-  config: AdminAuthConfig,
-  maxAgeSeconds?: number,
-): string {
-  const secure = new URL(config.issuer).protocol === "https:";
-  const parts = ["HttpOnly", "SameSite=Lax", "Path=/"];
-  if (secure) parts.push("Secure");
-  if (maxAgeSeconds !== undefined) parts.push(`Max-Age=${maxAgeSeconds}`);
-  return parts.join("; ");
-}
-
-function appendCookie(
+function setHttpCookie(
   res: Response,
   name: string,
   value: string,
   config: AdminAuthConfig,
   maxAgeSeconds?: number,
 ): void {
-  res.append(
-    "Set-Cookie",
-    `${name}=${encodeURIComponent(value)}; ${cookieAttributes(config, maxAgeSeconds)}`,
-  );
+  const secure = new URL(config.issuer).protocol === "https:";
+  if (maxAgeSeconds === 0) {
+    res.clearCookie(name, {
+      httpOnly: true,
+      sameSite: "lax",
+      path: "/",
+      secure,
+    });
+    return;
+  }
+  res.cookie(name, value, {
+    httpOnly: true,
+    sameSite: "lax",
+    path: "/",
+    secure,
+    ...(maxAgeSeconds !== undefined ? { maxAge: maxAgeSeconds * 1000 } : {}),
+  });
 }
 
 export function createAdminOAuthAdapter(options: {
@@ -229,16 +238,16 @@ export function createAdminAuth(options: {
           "InvalidIdentifier",
           "Enter a valid AT Protocol handle or DID",
         );
-      const nonce = opaqueToken();
+      const flowId = opaqueToken();
       const statePayload = JSON.stringify({
-        n: nonce,
+        d: digestFlowId(flowId),
         h: isValidHandle(normalized) ? normalized : null,
       });
       const redirectUrl = await oauth.authorize(normalized, {
         scope: "atproto",
         state: statePayload,
       });
-      appendCookie(res, ADMIN_OAUTH_NONCE_COOKIE, nonce, config, 15 * 60);
+      setHttpCookie(res, ADMIN_FLOW_COOKIE, flowId, config, 15 * 60);
       return { redirectUrl };
     },
 
@@ -250,8 +259,8 @@ export function createAdminAuth(options: {
       | { authorized: false; did: string; handle: string | null }
     > {
       const cookies = parseCookies(req.headers.cookie);
-      const expectedNonce = cookies[ADMIN_OAUTH_NONCE_COOKIE] ?? "";
-      appendCookie(res, ADMIN_OAUTH_NONCE_COOKIE, "", config, 0);
+      const expectedFlowId = cookies.get(ADMIN_FLOW_COOKIE) ?? "";
+      setHttpCookie(res, ADMIN_FLOW_COOKIE, "", config, 0);
       const queryIndex = req.originalUrl.indexOf("?");
       const params = new URLSearchParams(
         queryIndex >= 0 ? req.originalUrl.slice(queryIndex + 1) : "",
@@ -275,25 +284,25 @@ export function createAdminAuth(options: {
           "Could not verify the AT Protocol sign-in callback",
         );
       }
-      let parsedNonce = "";
+      let parsedDigest = "";
       let claimedHandle: string | null = null;
       if (result.state) {
         try {
           const parsed = JSON.parse(result.state) as {
-            n?: unknown;
+            d?: unknown;
             h?: unknown;
           };
-          if (typeof parsed.n === "string") parsedNonce = parsed.n;
+          if (typeof parsed.d === "string") parsedDigest = parsed.d;
           if (typeof parsed.h === "string" && isValidHandle(parsed.h))
             claimedHandle = parsed.h;
         } catch {
-          parsedNonce = "";
+          parsedDigest = "";
         }
       }
       if (
-        !expectedNonce ||
-        !parsedNonce ||
-        !equalSecret(expectedNonce, parsedNonce)
+        !expectedFlowId ||
+        !parsedDigest ||
+        !equalSecret(digestFlowId(expectedFlowId), parsedDigest)
       )
         throw new HttpError(
           400,
@@ -316,36 +325,42 @@ export function createAdminAuth(options: {
         did,
         handle: claimedHandle,
       });
-      appendCookie(res, ADMIN_SESSION_COOKIE, session.id, config, 12 * 60 * 60);
+      setHttpCookie(
+        res,
+        ADMIN_SESSION_COOKIE,
+        session.id,
+        config,
+        12 * 60 * 60,
+      );
       return { authorized: true, session };
     },
 
     async readBrowserSession(req: Request): Promise<AdminSession | null> {
       const cookies = parseCookies(req.headers.cookie);
-      const token = cookies[ADMIN_SESSION_COOKIE];
+      const token = cookies.get(ADMIN_SESSION_COOKIE);
       if (!token) return null;
       return adminStore.readSession(token);
     },
 
     async logout(req: Request, res: Response): Promise<void> {
       const cookies = parseCookies(req.headers.cookie);
-      const token = cookies[ADMIN_SESSION_COOKIE];
+      const token = cookies.get(ADMIN_SESSION_COOKIE);
       if (token) await adminStore.deleteSession(token);
-      appendCookie(res, ADMIN_SESSION_COOKIE, "", config, 0);
+      setHttpCookie(res, ADMIN_SESSION_COOKIE, "", config, 0);
     },
 
     ensureLoginCsrf(req: Request, res: Response): string {
       const cookies = parseCookies(req.headers.cookie);
-      const existing = cookies[ADMIN_LOGIN_CSRF_COOKIE];
+      const existing = cookies.get(ADMIN_LOGIN_CSRF_COOKIE);
       if (existing && /^[A-Za-z0-9_-]{32,128}$/.test(existing)) return existing;
       const fresh = opaqueToken();
-      appendCookie(res, ADMIN_LOGIN_CSRF_COOKIE, fresh, config, 60 * 60);
+      setHttpCookie(res, ADMIN_LOGIN_CSRF_COOKIE, fresh, config, 60 * 60);
       return fresh;
     },
 
     assertLoginCsrf(req: Request, supplied: unknown): void {
       const cookies = parseCookies(req.headers.cookie);
-      const expected = cookies[ADMIN_LOGIN_CSRF_COOKIE] ?? "";
+      const expected = cookies.get(ADMIN_LOGIN_CSRF_COOKIE) ?? "";
       if (
         typeof supplied !== "string" ||
         !expected ||
