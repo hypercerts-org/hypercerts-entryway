@@ -12,14 +12,18 @@ import { createHash } from "node:crypto";
 import {
   accessSync,
   chmodSync,
+  closeSync,
   constants,
   existsSync,
+  ftruncateSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -311,22 +315,42 @@ export function hasSnapshot({ root, project, subnet = "", profile }) {
   );
 }
 
+function rebindMountFile(file, from, to) {
+  let fd;
+  try {
+    fd = openSync(file, constants.O_RDWR | constants.O_NOFOLLOW);
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ENOENT") return;
+    throw error;
+  }
+  try {
+    const before = readFileSync(fd, "utf8");
+    if (!before.includes(from)) return;
+    const after = Buffer.from(before.replaceAll(from, to), "utf8");
+    ftruncateSync(fd, 0);
+    writeSync(fd, after, 0, after.length, 0);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function rebindReportMounts(sandbox, previousDir, currentDir) {
   if (!previousDir || !currentDir || previousDir === currentDir) return;
   const from = `${previousDir}:/app/artifacts:z`;
   const to = `${currentDir}:/app/artifacts:z`;
   const targets = [join(sandbox, "compose.yaml")];
   const stacksDir = join(sandbox, "stacks");
-  if (existsSync(stacksDir)) {
+  try {
     for (const name of readdirSync(stacksDir)) {
       if (name.endsWith(".yaml")) targets.push(join(stacksDir, name));
     }
+  } catch (error) {
+    if (!(error && typeof error === "object" && error.code === "ENOENT")) {
+      throw error;
+    }
   }
   for (const file of targets) {
-    if (!existsSync(file)) continue;
-    const before = readFileSync(file, "utf8");
-    if (!before.includes(from)) continue;
-    writeFileSync(file, before.replaceAll(from, to));
+    rebindMountFile(file, from, to);
   }
 }
 
