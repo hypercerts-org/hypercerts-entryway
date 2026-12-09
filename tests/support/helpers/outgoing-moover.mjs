@@ -268,6 +268,19 @@ export function isAuthRefusal(status, name) {
   );
 }
 
+function hasDpopError(wwwAuthenticate, errorCode) {
+  if (typeof wwwAuthenticate !== "string" || /[\r\n]/.test(wwwAuthenticate))
+    return false;
+  const trimmed = wwwAuthenticate.trimEnd();
+  if (trimmed.length < 5 || trimmed.slice(0, 4).toLowerCase() !== "dpop")
+    return false;
+  const rest = trimmed.slice(4);
+  if (rest[0] !== " " && rest[0] !== "\t") return false;
+  return rest
+    .split(",")
+    .some((param) => param.trim().toLowerCase() === `error="${errorCode}"`);
+}
+
 // Expected outcomes consume the request sequence, not just the set of completed
 // responses. A nonce challenge has no write effect and only qualifies with an
 // observed terminal response at the same method and endpoint.
@@ -276,7 +289,6 @@ export function matchDepartureAttempts(attempts, expected) {
   const nonceSignal = ({ error, wwwAuthenticate }) =>
     error === "use_dpop_nonce" ||
     /\buse_dpop_nonce\b/i.test(wwwAuthenticate ?? "");
-  const dpopNonceHeader = /^DPoP\s+[^\r\n]*\berror="use_dpop_nonce"(?:,|\s*$)/i;
   const terminal = expected.map(({ origin, pathname, method, outcome }) => {
     const take = () => {
       const attempt = attempts[index++];
@@ -296,7 +308,7 @@ export function matchDepartureAttempts(attempts, expected) {
         [400, 401].includes(status) &&
           nonce &&
           (error === "use_dpop_nonce" ||
-            dpopNonceHeader.test(wwwAuthenticate ?? "")),
+            hasDpopError(wwwAuthenticate, "use_dpop_nonce")),
       );
       attempt = take();
       assert.ok(!nonceSignal(attempt.result));
@@ -312,10 +324,7 @@ export function matchDepartureAttempts(attempts, expected) {
       // A bare nonce and a generic 401 cannot distinguish a terminal refusal
       // from a challenge whose WWW-Authenticate header was not observed.
       if (status === 401 && error === "InvalidToken" && nonce)
-        assert.match(
-          wwwAuthenticate ?? "",
-          /^DPoP\s+[^\r\n]*\berror="invalid_token"(?:,|\s*$)/i,
-        );
+        assert.ok(hasDpopError(wwwAuthenticate, "invalid_token"));
     } else assert.equal(status, outcome);
     return attempt;
   });

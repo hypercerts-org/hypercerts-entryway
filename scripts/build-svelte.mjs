@@ -14,8 +14,10 @@ async function collectPrimitives(directory) {
       for (const match of source.matchAll(
         /import\s*\{([^}]+)\}\s*from\s*["']@hypercerts-org\/ui-svelte["']/g,
       )) {
-        for (const part of match[1].split(","))
-          primitiveNames.add(part.trim().split(/\s+as\s+/)[0]);
+        for (const part of match[1].split(",")) {
+          const name = /^\w+/.exec(part.trim())?.[0];
+          if (name) primitiveNames.add(name);
+        }
       }
     }
   }

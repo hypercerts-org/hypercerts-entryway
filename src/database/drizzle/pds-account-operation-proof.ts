@@ -159,7 +159,7 @@ const administratorCall = (action: AccountAction): UnreservedDecoder => {
     }
     return [historyReference(group, action.method, context)];
   };
-  const evidence = async (group: OperationGroup): Promise<void> => {
+  const evidence = (group: OperationGroup): Promise<void> => {
     const {
       history,
       custody,
@@ -179,6 +179,7 @@ const administratorCall = (action: AccountAction): UnreservedDecoder => {
       unmapped();
     if (!group.attempts.length && !group.journals.length) unmapped();
     assertJournal(group, action, journalPhase(group, action));
+    return Promise.resolve();
   };
   return { references, evidence };
 };
