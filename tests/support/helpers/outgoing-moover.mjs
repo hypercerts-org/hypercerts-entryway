@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
+import { createHash, createPrivateKey, randomUUID, sign } from "node:crypto";
 import { cidForCbor } from "@atproto/common";
 import { parseDidKey } from "@atproto/crypto";
 import { getDidKeyFromMultibase } from "@atproto/identity";
+import {
+  NodeOAuthClient,
+  atprotoLoopbackClientMetadata,
+  buildAtprotoLoopbackClientId,
+} from "@atproto/oauth-client-node";
 import {
   def,
   ensureV3Commit,
@@ -13,6 +19,7 @@ import {
 import * as plc from "@did-plc/lib";
 import { httpsOrigin } from "../../atmosphere/project-incoming-access.mjs";
 import { call, errorName } from "./incoming-journey.mjs";
+import { waitForMailpitCode } from "./mailpit.mjs";
 import { repoStatus, responseBody } from "./outgoing-source.mjs";
 
 export async function strictGet(origin, path) {
@@ -34,11 +41,17 @@ const pdsService = (origin) => ({
 });
 
 function key(value) {
+  assert.equal(typeof value, "string");
   parseDidKey(value);
   return value;
 }
 
-export function assertPlcDocument(document, did, expected) {
+export function assertPlcDocument(
+  document,
+  did,
+  expected,
+  { retiredKeys = [] } = {},
+) {
   assert.equal(document.id, did);
   assert.deepEqual(document.alsoKnownAs, expected.alsoKnownAs);
   const localId = (id) =>
@@ -61,6 +74,39 @@ export function assertPlcDocument(document, did, expected) {
     getDidKeyFromMultibase(signing[0]),
     expected.verificationMethods.atproto,
   );
+  const kem = document.verificationMethod.filter(
+    ({ id }) => localId(id) === "#atproto_kem",
+  );
+  if (expected.verificationMethods.atproto_kem === undefined) {
+    assert.equal(kem.length, 0);
+  } else {
+    assert.equal(kem.length, 1);
+    assert.equal(kem[0].controller, did);
+    assert.equal(
+      getDidKeyFromMultibase(kem[0]),
+      expected.verificationMethods.atproto_kem,
+    );
+  }
+  if (document.rotationKeys !== undefined) {
+    assert.deepEqual(document.rotationKeys, expected.rotationKeys);
+  }
+  if (retiredKeys.length > 0) {
+    const retired = new Set(retiredKeys);
+    for (const method of document.verificationMethod) {
+      assert.ok(
+        !retired.has(getDidKeyFromMultibase(method)),
+        "published DID document must not retain any former managed key",
+      );
+    }
+    if (Array.isArray(document.rotationKeys)) {
+      for (const rotationKey of document.rotationKeys) {
+        assert.ok(
+          !retired.has(rotationKey),
+          "published DID document must not retain any former rotation key",
+        );
+      }
+    }
+  }
 }
 
 function operationSettings(operation) {
@@ -85,15 +131,26 @@ export async function sourceHead(read, { did, handle, source, config }) {
     key(config.plcRotationKeyDid),
   ];
   assert.deepEqual(operation.rotationKeys, rotationKeys);
-  assert.equal(
-    new Set([...rotationKeys, key(operation.verificationMethods.atproto)]).size,
-    3,
-  );
+  const repoKey = key(operation.verificationMethods.atproto);
+  const kemKey =
+    operation.verificationMethods.atproto_kem === undefined
+      ? null
+      : key(operation.verificationMethods.atproto_kem);
+  assert.deepEqual(operation.verificationMethods, {
+    atproto: repoKey,
+    ...(kemKey === null ? {} : { atproto_kem: kemKey }),
+  });
+  const uniqueKeys = [
+    ...rotationKeys,
+    repoKey,
+    ...(kemKey === null ? [] : [kemKey]),
+  ];
+  assert.equal(new Set(uniqueKeys).size, uniqueKeys.length);
   await plc.assureValidSig(rotationKeys, operation);
   const cid = String(await cidForCbor(operation));
   assertDepartureAudit(audit, did, [{ cid, operation }]);
   assertPlcDocument(document, did, operation);
-  return { cid, operation };
+  return { cid, operation, kemKey };
 }
 
 export function assertDepartureAudit(audit, did, history) {
@@ -113,35 +170,58 @@ export function assertDepartureAudit(audit, did, history) {
   );
 }
 
+function formerKemKey(initial) {
+  const opKem = initial.operation.verificationMethods?.atproto_kem;
+  if (initial.kemKey != null && opKem !== undefined)
+    assert.equal(initial.kemKey, opKem);
+  const raw = initial.kemKey ?? opKem ?? null;
+  return raw === null ? null : key(raw);
+}
+
 export function moveSettings(
   initial,
   recommendation,
-  { destination, handle, destinationRotationKey, selected },
+  {
+    destination,
+    handle,
+    destinationRotationKey,
+    selected,
+    cooperativeSettlement = false,
+  },
 ) {
   const [operatorOffline, formerHot] = initial.operation.rotationKeys;
+  const formerRepo = key(initial.operation.verificationMethods.atproto);
+  const formerKem = formerKemKey(initial);
   const repoKey = key(recommendation.verificationMethods.atproto);
+  const kemKey =
+    recommendation.verificationMethods.atproto_kem === undefined
+      ? null
+      : key(recommendation.verificationMethods.atproto_kem);
   assert.deepEqual(recommendation, {
-    verificationMethods: { atproto: repoKey },
+    verificationMethods: {
+      atproto: repoKey,
+      ...(kemKey === null ? {} : { atproto_kem: kemKey }),
+    },
     rotationKeys: [key(destinationRotationKey)],
     services: pdsService(destination),
     alsoKnownAs: [`at://${handle}`],
   });
-  const rotationKeys = [
-    key(selected[0]),
-    operatorOffline,
-    destinationRotationKey,
+  const rotationKeys = cooperativeSettlement
+    ? [key(selected[0]), destinationRotationKey]
+    : [key(selected[0]), operatorOffline, destinationRotationKey];
+  // The fresh generated key leads and every active or retired key role is
+  // distinct. Under cooperative settlement both formerHot and operatorOffline
+  // leave so B1/B2 settlement qualifies; otherwise only formerHot leaves.
+  const distinctKeys = [
+    ...rotationKeys,
+    ...(cooperativeSettlement ? [operatorOffline] : []),
+    formerHot,
+    repoKey,
+    formerRepo,
+    ...(kemKey === null ? [] : [kemKey]),
+    ...(formerKem === null ? [] : [formerKem]),
   ];
-  // The fresh generated key leads; the former host operator retains offline
-  // authority. Only its hot key leaves, and neither is a repo signing key.
-  assert.equal(
-    new Set([
-      ...rotationKeys,
-      formerHot,
-      repoKey,
-      initial.operation.verificationMethods.atproto,
-    ]).size,
-    6,
-  );
+  assert.equal(new Set(distinctKeys).size, distinctKeys.length);
   assert.deepEqual(selected, rotationKeys);
   return { ...recommendation, rotationKeys };
 }
@@ -153,6 +233,7 @@ export async function assertSuccessor({
   audit,
   did,
   document,
+  cooperativeSettlement = false,
 }) {
   assert.deepEqual(
     Object.keys(operation).sort((a, b) => Number(a > b) - Number(a < b)),
@@ -169,12 +250,42 @@ export async function assertSuccessor({
   assert.equal(operation.type, "plc_operation");
   assert.equal(operation.prev, initial.cid);
   assert.deepEqual(operationSettings(operation), expected);
+  const [operatorOffline, formerHot] = initial.operation.rotationKeys;
+  const formerVerificationKeys = Object.values(
+    initial.operation.verificationMethods ?? {},
+  );
+  const formerKem = formerKemKey(initial);
+  const retiredVerificationKeys = new Set([
+    ...initial.operation.rotationKeys,
+    ...formerVerificationKeys,
+    ...(formerKem === null ? [] : [formerKem]),
+  ]);
+  const retiredRotationKeys = new Set([
+    ...(cooperativeSettlement ? [operatorOffline] : []),
+    formerHot,
+    ...formerVerificationKeys,
+    ...(formerKem === null ? [] : [formerKem]),
+  ]);
+  for (const verificationKey of Object.values(operation.verificationMethods)) {
+    assert.ok(
+      !retiredVerificationKeys.has(verificationKey),
+      "successor operation verificationMethods must not retain any former managed key",
+    );
+  }
+  for (const rotationKey of operation.rotationKeys) {
+    assert.ok(
+      !retiredRotationKeys.has(rotationKey),
+      "successor operation rotationKeys must not retain any retired managed key",
+    );
+  }
   // The expected signer is the former host's hot key, not merely any key on
   // the old head (which also contains the operator-held offline key).
   await plc.assureValidSig([initial.operation.rotationKeys[1]], operation);
   const cid = String(await cidForCbor(operation));
   assertDepartureAudit(audit, did, [initial, { cid, operation }]);
-  assertPlcDocument(document, did, expected);
+  assertPlcDocument(document, did, expected, {
+    retiredKeys: [...retiredVerificationKeys],
+  });
 }
 
 export async function verifiedRepo(origin, did, inventory, signingKey, token) {
@@ -268,6 +379,314 @@ export function isAuthRefusal(status, name) {
   );
 }
 
+export function isDepartedPasswordLoginRefusal(status, name) {
+  return status === 401 && name === "AuthenticationRequired";
+}
+
+export function isDepartedRefreshRefusal(status, name) {
+  return status === 400 && name === "ExpiredToken";
+}
+
+export function isDepartedLegacyAccessRefusal(status, name) {
+  return (
+    (status === 401 && name === "InvalidToken") ||
+    (status === 403 && name === "AccountUnavailable")
+  );
+}
+
+export function isDeactivatedSourceWriteRefusal(status, name) {
+  return (
+    (status === 400 && name === "AccountDeactivated") ||
+    (status === 401 && name === "InvalidToken")
+  );
+}
+
+export function isDpopNonceChallenge(response) {
+  const status = response?.status;
+  const nonce = response?.headers?.get?.("dpop-nonce");
+  const wwwAuthenticate = response?.headers?.get?.("www-authenticate") ?? "";
+  return (
+    [400, 401].includes(status) &&
+    Boolean(nonce) &&
+    (/\buse_dpop_nonce\b/i.test(wwwAuthenticate) ||
+      errorName(response) === "use_dpop_nonce")
+  );
+}
+
+export function isRevokedOAuthRefusal(response) {
+  if (isDpopNonceChallenge(response)) return false;
+  return response?.status === 401 && errorName(response) === "InvalidToken";
+}
+
+export function isDepartedDeletionRefusal(status, name) {
+  return (
+    (status === 404 && name === "AccountNotFound") ||
+    (status === 401 && name === "AuthenticationRequired")
+  );
+}
+
+// Formats a bounded, lowercase, secret-free failure token for runner stdout.
+export function formatFailureSummary(error) {
+  const name = String(error?.name ?? "error")
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9_-]+/g, "-")
+    .replaceAll(/^-+|-+$/g, "");
+  const code =
+    typeof error?.code === "string"
+      ? error.code
+          .toLowerCase()
+          .replaceAll(/[^a-z0-9_-]+/g, "-")
+          .replaceAll(/^-+|-+$/g, "")
+      : "";
+  const rawMessage = String(error?.message ?? "")
+    .split(/\r?\n/, 1)[0]
+    .replaceAll(
+      /[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}/g,
+      "redacted-jwt",
+    )
+    .replaceAll(/\b[a-f0-9]{32,}\b/gi, "redacted-hex")
+    .replaceAll(/password\s*[=:]\s*\S+/gi, "password=redacted")
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9 =_.:/-]+/g, " ")
+    .replaceAll(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
+  const parts = [name || "error"];
+  if (code) parts.push(`code=${code}`);
+  if (rawMessage) parts.push(`msg=${rawMessage}`);
+  return parts.join(" ").slice(0, 160);
+}
+
+export function jwtExp(token) {
+  const parts = String(token).split(".");
+  assert.equal(parts.length, 3, "expected a compact JWT");
+  const payload = JSON.parse(
+    Buffer.from(parts[1], "base64url").toString("utf8"),
+  );
+  assert.ok(Number.isInteger(payload.exp), "JWT must carry an integer exp");
+  return payload.exp;
+}
+
+const base64url = (value) =>
+  Buffer.from(
+    typeof value === "string" ? value : JSON.stringify(value),
+  ).toString("base64url");
+
+// Signs ES256 DPoP proofs with the test-owned OAuth session's private key.
+export function createDpopSigner(privateJwk) {
+  assert.ok(
+    privateJwk?.kty === "EC" &&
+      privateJwk.crv === "P-256" &&
+      typeof privateJwk.d === "string",
+    "DPoP signer requires a private P-256 EC JWK",
+  );
+  const signingKey = createPrivateKey({ key: privateJwk, format: "jwk" });
+  const publicJwk = Object.freeze({
+    kty: privateJwk.kty,
+    crv: privateJwk.crv,
+    x: privateJwk.x,
+    y: privateJwk.y,
+  });
+  return Object.freeze({
+    publicJwk,
+    proof({ method, url, accessToken, nonce, nowMs = Date.now() }) {
+      const target = new URL(url);
+      const header = base64url({
+        typ: "dpop+jwt",
+        alg: "ES256",
+        jwk: publicJwk,
+      });
+      const payload = base64url({
+        jti: randomUUID(),
+        htm: method,
+        htu: `${target.origin}${target.pathname}`,
+        iat: Math.floor(nowMs / 1000),
+        ...(nonce ? { nonce } : {}),
+        ...(accessToken
+          ? {
+              ath: createHash("sha256").update(accessToken).digest("base64url"),
+            }
+          : {}),
+      });
+      const signature = sign("sha256", Buffer.from(`${header}.${payload}`), {
+        key: signingKey,
+        dsaEncoding: "ieee-p1363",
+      }).toString("base64url");
+      return `${header}.${payload}.${signature}`;
+    },
+  });
+}
+
+// Calls an XRPC endpoint using a DPoP-bound access token and its bound private
+// JWK, retrying once on a `use_dpop_nonce` challenge.
+export async function callWithDpop({
+  origin,
+  nsid,
+  method = "GET",
+  accessToken,
+  dpopJwk,
+  params,
+  body,
+  nonces = new Map(),
+  fetchImpl = globalThis.fetch,
+}) {
+  const signer = createDpopSigner(dpopJwk);
+  const url = new URL(`/xrpc/${nsid}`, origin);
+  for (const [paramName, value] of Object.entries(params ?? {}))
+    url.searchParams.set(paramName, String(value));
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const dpop = signer.proof({
+      method,
+      url: url.href,
+      accessToken,
+      nonce: nonces.get(origin),
+    });
+    const response = await fetchImpl(url, {
+      method,
+      headers: {
+        authorization: `DPoP ${accessToken}`,
+        dpop,
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+    });
+    const content = Buffer.from(await response.arrayBuffer());
+    const nextNonce = response.headers.get("dpop-nonce");
+    if (nextNonce) nonces.set(origin, nextNonce);
+    const result = {
+      status: response.status,
+      content,
+      headers: response.headers,
+    };
+    if (attempt === 0 && isDpopNonceChallenge(result)) continue;
+    return result;
+  }
+  throw new Error("DPoP nonce negotiation failed");
+}
+
+const loopbackRedirectUri = "http://127.0.0.1/";
+
+// Establishes a real test-owned DPoP-bound OAuth session through Entryway's
+// loopback client flow so the test holds the bound private JWK directly.
+export async function acquireLoopbackOAuthSession({
+  page,
+  issuer,
+  plcUrl,
+  mailpitUrl,
+  identity,
+  scope = "atproto",
+  excludeMailIds = [],
+  fetchImpl = globalThis.fetch,
+  callbackTimeoutMs = 60_000,
+}) {
+  const clientId = buildAtprotoLoopbackClientId({
+    scope,
+    redirect_uris: [loopbackRedirectUri],
+  });
+  const clientMetadata = atprotoLoopbackClientMetadata(clientId);
+  const state = new Map();
+  const sessions = new Map();
+  const mapStore = (map) => ({
+    async get(k) {
+      return map.get(k);
+    },
+    async set(k, value) {
+      map.set(k, value);
+    },
+    async del(k) {
+      map.delete(k);
+    },
+  });
+  const client = new NodeOAuthClient({
+    clientMetadata,
+    stateStore: mapStore(state),
+    sessionStore: mapStore(sessions),
+    handleResolver: {
+      async resolve() {
+        return null;
+      },
+    },
+    plcDirectoryUrl: plcUrl,
+    fetch: fetchImpl,
+    allowHttp: false,
+  });
+  let resolveCallback;
+  let rejectCallback;
+  const callback = new Promise((resolve, reject) => {
+    resolveCallback = resolve;
+    rejectCallback = reject;
+  });
+  callback.catch(() => {});
+  const timer = setTimeout(
+    () => rejectCallback(new Error("Loopback OAuth probe callback timed out")),
+    callbackTimeoutMs,
+  );
+  const loopbackPattern = `${loopbackRedirectUri}**`;
+  const onLoopbackRoute = async (route) => {
+    clearTimeout(timer);
+    resolveCallback(new URL(route.request().url()));
+    await route.abort();
+  };
+  let routeRegistered = false;
+  try {
+    await page.route(loopbackPattern, onLoopbackRoute);
+    routeRegistered = true;
+    const authUrl = await client.authorize(issuer, {
+      scope,
+      redirect_uri: loopbackRedirectUri,
+    });
+    await page.goto(authUrl.href);
+    await page.getByLabel("Email address").evaluate((input, value) => {
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }, identity.email);
+    const since = Date.now();
+    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    const mail = await waitForMailpitCode({
+      recipient: identity.email,
+      since,
+      excludeIds: excludeMailIds,
+      baseUrl: mailpitUrl,
+    });
+    await page.getByLabel("Sign-in code").evaluate((input, value) => {
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }, mail.code);
+    await page.getByRole("button", { name: "Verify code" }).click();
+    const consent = page.locator('form[action="/auth/consent"]').filter({
+      has: page.locator(`input[name="did"][value="${identity.did}"]`),
+    });
+    await consent.waitFor({ timeout: 30_000 });
+    await consent.getByRole("button", { name: "Allow access" }).click();
+    const redirected = await callback;
+    const { session } = await client.callback(redirected.searchParams);
+    assert.equal(session.sub, identity.did);
+    const stored = sessions.get(session.sub);
+    assert.ok(
+      typeof stored?.tokenSet?.access_token === "string" &&
+        stored.tokenSet.access_token.length > 0,
+      "loopback OAuth session must yield an access_token",
+    );
+    assert.ok(
+      typeof stored?.dpopJwk?.d === "string",
+      "loopback OAuth session must retain its private dpopJwk",
+    );
+    return {
+      clientId,
+      accessToken: stored.tokenSet.access_token,
+      refreshToken: stored.tokenSet.refresh_token ?? null,
+      dpopJwk: stored.dpopJwk,
+      mailMessageId: mail.messageId,
+    };
+  } finally {
+    clearTimeout(timer);
+    if (routeRegistered)
+      await page.unroute(loopbackPattern, onLoopbackRoute).catch(() => {});
+  }
+}
+
 function hasDpopError(wwwAuthenticate, errorCode) {
   if (typeof wwwAuthenticate !== "string" || /[\r\n]/.test(wwwAuthenticate))
     return false;
@@ -334,7 +753,11 @@ export function matchDepartureAttempts(attempts, expected) {
 
 export function sessionObservation(response, identity, needsCredentials) {
   if (response.status !== 200) {
-    assert.ok(isAuthRefusal(response.status, errorName(response)));
+    const name = errorName(response);
+    assert.ok(
+      isAuthRefusal(response.status, name) ||
+        ([401, 404].includes(response.status) && name === "AccountNotFound"),
+    );
     return { state: "denied" };
   }
   const session = responseBody(response);

@@ -417,8 +417,10 @@ export const forkSurface = deepFreeze({
     perLoadPerDestinationUrl: {
       // The wizard's one request to the chosen destination, decided by
       // plan 012 U-1 (supervisors, 2026-12-05): admitted exactly, matched on
-      // status and error name, never on the message. Admitted only for the
-      // A0' preflight runs (U-1), never for the departure run (C7).
+      // status and error name, never on the message. D-CR-2 (2026-12-07)
+      // extends outward departure to admit the A0' Spaces probes plus at most
+      // one refused unauthenticated destination probe inside migrate(), while
+      // the no-fallback control variant stays fail-closed.
       targetPost: {
         origin: "target",
         method: "POST",
@@ -622,6 +624,60 @@ export const forkSurface = deepFreeze({
         provenance: [pageAt("1661-1663")],
       },
     },
+    // Post-transfer signing panel (`form:has(#plc-token)`), used by the
+    // departure journey to remove `operatorOffline` before signing so
+    // cooperative departure qualifies for B1/B2 settlement.
+    signing: {
+      advancedTab: {
+        role: "tab",
+        name: "Advanced",
+        provenance: [
+          forkAt(
+            "web-ui/src/routes/moover/[[pds]]/SignThePapers.svelte",
+            "82-84",
+          ),
+        ],
+      },
+      rotationKeyRows: {
+        selector: "ol > li",
+        provenance: [
+          forkAt("web-ui/src/routes/moover/[[pds]]/SignThePapers.svelte", 340),
+          forkAt(
+            "web-ui/src/lib/components/RotationKeyEditor.svelte",
+            "90-137",
+          ),
+        ],
+      },
+      rotationKeyCode: {
+        selector: "code",
+        provenance: [
+          forkAt(
+            "web-ui/src/lib/components/RotationKeyEditor.svelte",
+            "90-137",
+          ),
+        ],
+      },
+      removeRotationKey: {
+        role: "button",
+        name: "Remove",
+        provenance: [
+          forkAt(
+            "web-ui/src/lib/components/RotationKeyEditor.svelte",
+            "90-137",
+          ),
+        ],
+      },
+      undoRotationKey: {
+        role: "button",
+        name: "Undo",
+        provenance: [
+          forkAt(
+            "web-ui/src/lib/components/RotationKeyEditor.svelte",
+            "90-137",
+          ),
+        ],
+      },
+    },
     // Controls that no A0' driver may press, ever.
     neverPress: [
       {
@@ -689,7 +745,7 @@ export const forkSurface = deepFreeze({
     },
     {
       id: "departure-spaces-admission",
-      risk: "the departure has no admission rule for the sign-in's managed Spaces probe or the wizard's destination probe; it refuses both before the move (zeroMoveLeg without spacesJudgedByRun), at the sign-in check and the pre-transfer check before transfer.click(), so it stops there until the departure's Spaces admission is decided; migrate()'s own pre-create destination probe is a separate window inside the transfer (see migrate-destination-probe)",
+      risk: "the departure opts into separate Spaces judgment at sign-in and pre-transfer (zeroMoveLeg with spacesJudgedByRun: true, judged by evaluateSpacesAdmission / spacesLeg), admitting the managed Spaces probe, the pre-transfer wizard destination probe, and at most one refused unauthenticated destination probe bounded inside the transfer window [transferStartSeq, transferEndSeq) (see migrate-destination-probe); the no-fallback control run keeps zeroMoveLeg without spacesJudgedByRun and fails closed on any Spaces request",
       provenance: [
         forkAt("packages/moover/lib/spaces.ts", "101-111"),
         forkAt("packages/moover/lib/spaces.ts", "260-274"),

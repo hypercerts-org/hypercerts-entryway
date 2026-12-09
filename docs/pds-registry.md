@@ -484,11 +484,13 @@ curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
 - `PdsDrainConflict` (HTTP 409) is returned when `commandKey` is reused with different parameters, `targetHostId` equals the source host, or a second run is started while one is active (when naming the current revision and lifecycle version).
 - `OperationConflict` (HTTP 409) is returned for a stale `revision` or `expectedLifecycleVersion`, an ineligible `targetHostId`, or an unknown host.
 
-After `drain-start`, Entryway moves active accounts one at a time without user action or further commands:
+After `startPdsDrain`, Entryway moves active accounts one at a time without user action or further commands:
 
-- Inactive accounts (such as deactivated accounts) are not moved and report `DrainAccountIneligible`.
+- Inactive accounts (such as deactivated or `provisioning` accounts) are not moved and report `DrainAccountIneligible`.
 - Host drains exclude accounts carrying a persisted departure hold (`account_departure_holds`) on their current hosting generation and refuse drain admission. Entryway cancels any pre-existing unstarted drain item without modifying the account row or revoking credentials.
-- A move starts only while the source host is healthy (`sourceReadable`) and the destination can accept accounts (`destinationEligible`). Until both hold, remaining accounts wait without contacting either PDS. When both hold, each unstarted item first runs a bounded departure pre-check (deferring transient in-flight partial-move states without persisting a terminal hold) so silently departed or held accounts cancel before a move starts.
+- A move starts only while the source host is healthy (`sourceReadable`) and the destination can accept accounts (`destinationEligible`). Until both hold, remaining accounts wait without contacting either PDS.
+- **Unreadable source hosts.** Planned draining requires a readable source PDS. Recovering from an unreadable host requires the separately approved disaster-recovery procedure; changing placement metadata or host lifecycle state cannot restore unavailable repositories.
+- **Staged incoming transfers.** Draining a staged destination stops new placements while preserving the pinned recovery path (session refresh, source-head reapproval, signed handoff, and activation) for any already-claimed incoming transfer. The unfinished transfer keeps its `provisioning` placement and reservation, blocking host retirement until all reservations and retention obligations are resolved.
 
 ### Monitor or cancel a drain run
 

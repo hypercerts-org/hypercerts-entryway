@@ -102,7 +102,7 @@ export SANDBOX_CHECKOUT="$sandbox"
 mkdir -p "$artifacts"
 # Phase identity comes from the controller, never from a command or request body.
 case "$command" in
-  fresh|departure-facts|_departure-facts-run|departure-facts-release|departure-facts-spare|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|snapshot-capture|snapshot-restore|managed-create-barrier|_incoming-late-cutover-run|_public-return-roundtrip-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|resilience-profiles|database-profile|browser|incoming-late-cutover|public-return-roundtrip|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change) ;;
+  fresh|departure-facts|_departure-facts-run|departure-facts-release|departure-facts-spare|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|snapshot-capture|snapshot-restore|managed-create-barrier|_incoming-late-cutover-run|_public-return-roundtrip-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|resilience-profiles|database-profile|browser|incoming-late-cutover|public-return-roundtrip|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|_incoming-staged-drain-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change|incoming-staged-drain) ;;
   *) echo 'code=UNKNOWN_PHASE'; exit 2 ;;
 esac
 printf 'phase=%s status=started\n' "$command"
@@ -613,7 +613,7 @@ JS
     (( $# > 0 )) || { echo 'fresh-group needs at least one step' >&2; exit 2; }
     for step in "$@"; do
       case "$step" in
-        _departure-facts-run|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|_managed-return-restart-run|registry-bootstrap|registry-operator|browser|contracts|incoming-late-cutover|public-return-roundtrip|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|registry-stock-check|registry-enroll|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change) ;;
+        _departure-facts-run|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|_managed-return-restart-run|registry-bootstrap|registry-operator|browser|contracts|incoming-late-cutover|public-return-roundtrip|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|registry-stock-check|registry-enroll|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change|incoming-staged-drain) ;;
         *) echo "Unknown fresh-group step: $step" >&2; exit 2 ;;
       esac
     done
@@ -645,8 +645,8 @@ JS
         (( $# == 1 )) || { echo 'public-return-roundtrip runs in its own fresh group' >&2; exit 2; }
         export ENTRYWAY_LATE_CUTOVER=1
       fi
-      if [[ "$step" == incoming-mode-change ]]; then
-        (( $# == 1 )) || { echo 'incoming-mode-change runs in its own fresh group' >&2; exit 2; }
+      if [[ "$step" == incoming-mode-change || "$step" == incoming-staged-drain ]]; then
+        (( $# == 1 )) || { echo "$step runs in its own fresh group" >&2; exit 2; }
         export ENTRYWAY_LATE_CUTOVER=1
       fi
       if [[ "$step" == incoming-two-node || "$step" == cross-entry-incoming-first || "$step" == cross-entry-managed-first || "$step" == account-lifecycle-two-node || "$step" == registry-placement-two-node ]]; then
@@ -948,6 +948,8 @@ JS
         "$root/tests/local.sh" _public-return-roundtrip-run
       elif [[ "$step" == incoming-mode-change ]]; then
         "$root/tests/local.sh" _incoming-mode-change-run
+      elif [[ "$step" == incoming-staged-drain ]]; then
+        "$root/tests/local.sh" _incoming-staged-drain-run
       else
         "$run_root/tests/local.sh" "$step"
       fi
@@ -1352,6 +1354,51 @@ JS
     registry_admin show pds1 activeRevision=3 staged=false lifecycle=enabled candidate=none
     mode_phase after-stock
     ;;
+  incoming-staged-drain)
+    exec "$root/tests/local.sh" fresh-group incoming-staged-drain
+    ;;
+  _incoming-staged-drain-run)
+    require_state
+    prepare_incoming_access
+    # Local acceptance on the pinned capability build (fresh-group exports
+    # ENTRYWAY_LATE_CUTOVER): drain pds1 while it holds an active account and a
+    # claimed deactivated staged arrival, exclude new placements, preserve the
+    # arrival's pinned recovery path across restart, and refuse retirement while
+    # the reservation or arrival retention obligation remains outstanding.
+    staged_drain_state=$(mktemp -d "$sandbox/.incoming-staged-drain.XXXXXX")
+    trap 'result=$?; rm -rf -- "$staged_drain_state" || (( result )) || result=1; printf "phase=%s status=finished exit=%s\n" "$command" "$result"; exit "$result"' EXIT
+    exit_on_signals
+    staged_drain_phase() {
+      local phase=$1
+      printf 'staged-drain-phase=%s status=started\n' "$phase"
+      compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" --volume "$staged_drain_state:/run/registry-staged-drain" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e REGISTRY_STAGED_DRAIN=1 -e "REGISTRY_STAGED_DRAIN_PHASE=$phase" -e REGISTRY_STAGED_DRAIN_STATE=/run/registry-staged-drain/state.json browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/incoming-staged-drain-$phase.log" | python3 "$root/scripts/ci-summary.py"
+    }
+    registry_admin show pds1 activeRevision=1 staged=false lifecycle=enabled candidate=none
+    registry_admin show pds2 lifecycle=enabled health=healthy
+    registry_admin stage pds1 mode staged
+    compose restart pds1
+    compose up -d --wait pds1
+    registry_admin promote pds1 --mode-declared
+    restart_entryway_observed
+    registry_admin wait-healthy pds1
+    registry_admin show pds1 activeRevision=2 staged=true lifecycle=enabled candidate=none
+    staged_drain_phase setup
+    registry_admin drain-start pds1 pds2
+    registry_admin drain-status pds1 state=active items=2
+    staged_drain_phase draining
+    registry_admin wait-drain pds1 state=active complete=1 admitted=1
+    registry_admin retirement-status pds1 references=blocked claimedArrivals=1 provisioning=1 active=0 retainedSources=1
+    registry_admin retire-refused pds1 PdsRetirementBlocked
+    registry_admin drain-cancel pds1
+    registry_admin wait-drain pds1 state=cancelled complete=1 cancelled=1 admitted=0 finishing=0
+    registry_admin show pds1 lifecycle=draining
+    registry_admin retire-refused pds1 PdsRetirementBlocked
+    restart_entryway_observed
+    staged_drain_phase recover
+    registry_admin show pds1 lifecycle=draining
+    registry_admin retirement-status pds1 references=blocked active=1 claimedArrivals=0 retainedSources=1
+    registry_admin retire-refused pds1 PdsRetirementBlocked
+    ;;
   registry-rotation)
     require_state
     prepare_incoming_access
@@ -1719,7 +1766,7 @@ JS
     aiab_cmd status
     ;;
   *)
-    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|snapshot-capture|snapshot-restore|transfer-history|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|managed-create-barrier -- <browser driver command...>|registry-enroll|browser|incoming-late-cutover|public-return-roundtrip|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-empty|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
+    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|snapshot-capture|snapshot-restore|transfer-history|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|managed-create-barrier -- <browser driver command...>|registry-enroll|browser|incoming-late-cutover|public-return-roundtrip|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change|incoming-staged-drain|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-empty|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
     echo 'all requires a fresh project fixture; down retains state and volumes. No implicit reset.'
     ;;
 esac

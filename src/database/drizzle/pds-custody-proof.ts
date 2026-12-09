@@ -302,10 +302,10 @@ export function assertAccountPlaced(context: ProofContext, did: string): void {
 }
 
 /**
- * A host's role for an account: `placement` when the account row is on it and
- * the account has not departed, otherwise the host keeps the account's
- * inactive copy, `retention`. A departed account's row stays on its source
- * host, which then holds only that copy.
+ * A host's role for an account: `placement` when a non-deleted, non-departed
+ * account row is on it, otherwise `retention` (the host keeps a deleted
+ * account's row, a departed account's inactive copy, or the inactive copy of
+ * an account now placed elsewhere).
  */
 export function hostRole(
   context: ProofContext,
@@ -314,7 +314,9 @@ export function hostRole(
 ): "placement" | "retention" {
   const account =
     typeof did === "string" ? context.accountsByDid.get(did) : undefined;
-  return account?.pds_id === hostId && account.status !== "departed"
+  return account?.pds_id === hostId &&
+    account.status !== "deleted" &&
+    account.status !== "departed"
     ? "placement"
     : "retention";
 }

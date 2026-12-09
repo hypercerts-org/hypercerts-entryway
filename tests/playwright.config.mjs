@@ -98,6 +98,12 @@ if (
   ].includes(drainPhase)
 )
   throw new Error("Unknown registry drain phase");
+// Staged-destination drain is selected only by `./tests/local.sh
+// incoming-staged-drain`, which runs each phase on the pinned capability build.
+const stagedDrain = process.env.REGISTRY_STAGED_DRAIN === "1";
+const stagedDrainPhase = process.env.REGISTRY_STAGED_DRAIN_PHASE ?? "";
+if (stagedDrain && !["setup", "draining", "recover"].includes(stagedDrainPhase))
+  throw new Error("Unknown registry staged-drain phase");
 // The mode-change gate is selected only by `./tests/local.sh
 // registry-mode-change`, which runs each phase separately and changes pds1's
 // mode and restarts services between them.
@@ -141,6 +147,7 @@ if (
   failures ||
   placement ||
   drain ||
+  stagedDrain ||
   modeChange ||
   departureFacts
 )
@@ -218,6 +225,11 @@ const selected = [
   ],
   [publicRun, "public-browser", "public-browser.spec.mjs"],
   [drain, `registry-drain-${drainPhase}`, "registry-drain.spec.mjs"],
+  [
+    stagedDrain,
+    `registry-staged-drain-${stagedDrainPhase}`,
+    "registry-staged-drain.spec.mjs",
+  ],
   // Last: every explicit selector above wins, so one suite runs at a time.
   [departureFacts, "departure-facts", "departure-facts.spec.mjs"],
 ].find(([active]) => active);
