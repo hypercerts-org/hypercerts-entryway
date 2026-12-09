@@ -441,6 +441,7 @@ async function assertPostSettlementRetainedSourceRefusals({
       () =>
         call(source, "com.atproto.server.refreshSession", {
           token: sourceSession.refreshJwt,
+          httpMethod: "POST",
         }),
       isDepartedRefreshRefusal,
     ],
@@ -631,6 +632,7 @@ async function assertUnsettledRetainedSourceObservation({
       () =>
         call(source, "com.atproto.server.refreshSession", {
           token: sourceSession.refreshJwt,
+          httpMethod: "POST",
         }),
     ],
     ["fresh-password", () => Promise.resolve(freshPasswordAttempt)],

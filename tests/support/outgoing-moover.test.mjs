@@ -1936,3 +1936,45 @@ test("a FIFO review path refuses the one-shot launch at once instead of hanging"
   assert.equal(result.error, undefined, "the launcher must not hang");
   assert.equal(result.status, 1);
 });
+
+test("incoming-journey call() sends refreshSession as bodiless POST and respects httpMethod", async (t) => {
+  const { call } = await import("./helpers/incoming-journey.mjs");
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  globalThis.fetch = async (url, init) => {
+    requests.push({
+      url: String(url),
+      method: init.method,
+      headers: init.headers,
+      body: init.body,
+    });
+    return new Response(JSON.stringify({ error: "ExpiredToken" }), {
+      status: 400,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  await call(routes.entrywayUrl, "com.atproto.server.refreshSession", {
+    token: "refresh-jwt-1",
+  });
+  await call(routes.entrywayUrl, "com.atproto.server.refreshSession", {
+    token: "refresh-jwt-2",
+    httpMethod: "POST",
+  });
+  await call(routes.entrywayUrl, "com.atproto.server.getSession", {
+    token: "access-jwt-1",
+  });
+
+  assert.equal(requests.length, 3);
+  assert.equal(requests[0].method, "POST");
+  assert.equal(requests[0].headers.authorization, "Bearer refresh-jwt-1");
+  assert.equal(requests[0].headers["content-type"], undefined);
+  assert.equal(requests[0].body, undefined);
+  assert.equal(requests[1].method, "POST");
+  assert.equal(requests[1].headers.authorization, "Bearer refresh-jwt-2");
+  assert.equal(requests[1].body, undefined);
+  assert.equal(requests[2].method, "GET");
+});
