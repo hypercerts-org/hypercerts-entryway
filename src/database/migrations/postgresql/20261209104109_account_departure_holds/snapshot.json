@@ -3,7 +3,7 @@
   "dialect": "postgres",
   "id": "0edc722e-4c7f-4683-9faf-cdf66592a25c",
   "prevIds": [
-    "ae4e4d16-5bd4-49ec-8e50-237ee7657dae"
+    "be2c4270-6ddc-450b-b48e-8e70e31fc398"
   ],
   "ddl": [
     {

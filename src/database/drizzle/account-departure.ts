@@ -558,6 +558,14 @@ export function createAccountDepartureSettlement(
     return { kind: "unqualified" };
   }
 
+  async function isOperationComplete(operationId: string): Promise<boolean> {
+    const [operation] = await db.read("authority_operations", {
+      where: eq(t.authority_operations.id, operationId),
+      limit: 1,
+    });
+    return operation?.state === "complete" && !operation.pending;
+  }
+
   async function readPriorSettlementOrHold(
     row: StoredRow<"accounts">,
   ): Promise<
@@ -621,7 +629,14 @@ export function createAccountDepartureSettlement(
         return { kind: "unqualified" };
       const prior = await db.transact(async () => {
         const row = await account(did);
-        return row ? readPriorSettlementOrHold(row) : null;
+        if (!row) return null;
+        const stored = await readPriorSettlementOrHold(row);
+        if (!stored) return null;
+        const operationId =
+          stored.kind === "held"
+            ? stored.hold.operation_id
+            : stored.record.settlement_operation_id;
+        return (await isOperationComplete(operationId)) ? stored : null;
       });
       if (prior) return prior;
       return ownership.accountStep(did, departureIntent(did), async () => {

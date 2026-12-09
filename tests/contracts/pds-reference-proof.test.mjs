@@ -7,7 +7,7 @@ import { Readable } from "node:stream";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
@@ -5623,4 +5623,55 @@ test("historical account_departures receipts decode on returned accounts while m
   };
   for (const [name, change] of Object.entries(alterations))
     await t.test(name, () => refusedThen(f, f.proof, change, UNMAPPED));
+});
+
+test("deleted and superseded held accounts decode cleanly for unrelated hosts while preserving the source-host placement reference", async (t) => {
+  for (const [label, worldOptions, mutateAccount] of [
+    [
+      "deleted held account",
+      { moves: {} },
+      async (db, did) => {
+        const [row] = await db.read("accounts", {
+          where: eq(db.tables.accounts.did, did),
+        });
+        const data = { ...JSON.parse(row.data), status: "deleted" };
+        await db.update(
+          "accounts",
+          { status: "deleted", data: JSON.stringify(data) },
+          eq(db.tables.accounts.did, did),
+        );
+      },
+    ],
+    [
+      "owner-migrated held account on newer hosting generation",
+      { moves: { one: "two" } },
+      async () => {},
+    ],
+  ]) {
+    await t.test(label, async (sub) => {
+      const f = await world(sub, worldOptions);
+      const { did } = f.signups.one;
+      const now = await f.db.databaseTime();
+      await f.db.insert(
+        "account_departure_holds",
+        await departureHold(f.db, {
+          did,
+          source: "one",
+          now,
+          observedHeadCid: "bafyreisupersededholdcid",
+          idPrefix: "hold-lifecycle",
+        }),
+      );
+      await mutateAccount(f.db, did);
+
+      await f.guard("three");
+      await f.proof("three");
+      await assert.rejects(
+        f.db.transact(() =>
+          assertNoPdsHostReferences(f.db, "one", new Set(["placement"])),
+        ),
+        EXISTS,
+      );
+    });
+  }
 });

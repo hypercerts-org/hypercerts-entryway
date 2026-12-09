@@ -1,13 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
 import { eq } from "drizzle-orm";
-import {
-  createOperationOwnership,
-  requestDigest,
-} from "../../dist/src/accounts/operation-ownership.js";
+import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
 import { createProtocolRouting } from "../../dist/src/http/protocol-authentication.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
@@ -15,12 +11,15 @@ import { createAccountStorage } from "../../dist/src/database/drizzle/account-st
 import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/migration-custody.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { assertNoPdsHostReferences } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
-import { validateAuditObservation } from "../../dist/src/plc/observations.js";
 import { createOpportunisticDepartureObserver } from "../../dist/src/plc/opportunistic-departure.js";
+import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 import {
-  testDatabaseConfiguration,
-  verifiedUser,
-} from "../support/database-fixture.mjs";
+  createPlcGenesis,
+  recordDeparturePlcSign,
+  seedDepartureRegistration,
+  seedDepartureUserState,
+  unsignedFacts as facts,
+} from "../support/departure-settlement-fixture.mjs";
 import {
   placementClaimVerifier,
   seedRegistry,
@@ -48,7 +47,6 @@ const deactivatedAt = "2026-01-02T04:05:06.000Z";
 const { origin: sourceOrigin } = new URL(source.url);
 const { origin: sourceInternalOrigin } = new URL(source.internalUrl);
 const expectedBasicAuth = `Basic ${Buffer.from(`admin:${source.adminPassword}`).toString("base64")}`;
-const facts = ({ sig: _signature, ...unsigned }) => unsigned;
 
 async function fixture(
   t,
@@ -125,22 +123,14 @@ async function fixture(
     recovery.did(),
     hot.did(),
   ];
-  const { did, op: genesis } = await plc.createOp({
+  const { did, genesis, envelope, anchor } = await createPlcGenesis({
     signingKey: oldRepo.did(),
     rotationKeys: genesisRotationKeys,
     handle,
     pds: sourceOrigin,
     signer: hot,
+    at,
   });
-  const envelope = async (operation, nullified = false) => ({
-    did,
-    operation,
-    cid: String(await cidForCbor(operation)),
-    nullified,
-    createdAt: at,
-  });
-
-  const anchor = await envelope(genesis);
   const predecessor = await plc.signOperation(
     {
       ...facts(genesis),
@@ -210,172 +200,48 @@ async function fixture(
   );
 
   // Seed real registration and (optionally) cooperative plc-sign history.
-  await ownership.run(
-    `email:${email}`,
-    {
-      kind: "create",
-      request: { email },
-      completeOnReturn: true,
-    },
-    async () => {
-      const claim = ownership.currentClaim;
-      const steps = ["reserve-signing-key", "create-account"];
-      const intent = { did };
-      const intentDigest = requestDigest(intent);
-      const placed = await placement.reserve(
-        claim,
-        "registration",
-        intentDigest,
-        steps,
-        source.id,
-      );
-      const first = await placement.beginFirstDispatch(claim, placed.id, {
-        step: steps[0],
-        target: placed.public_target,
-        method: "com.atproto.server.reserveSigningKey",
-        intent,
-        intentDigest,
-      });
-      assert.equal(first.kind, "dispatched");
-      await store.acknowledgeExternal(claim, first.attempt, null);
-      const second = await store.beginExternal(claim, {
-        step: steps[1],
-        target: placed.public_target,
-        method: "com.atproto.server.createAccount",
-        intentDigest,
-      });
-      await store.acknowledgeExternal(claim, second, null);
-      await db.transact(async () => {
-        await ownership.bindResource(did);
-        await storage.insertAccount({
-          did,
-          email,
-          handle,
-          pdsId: placed.host_id,
-          pdsRevision: placed.revision,
-          pdsUrl: placed.public_target,
-          status,
-          emailVerified: true,
-          ...(status === "deactivated"
-            ? { deleteAfter: "2027-01-01T00:00:00.000Z" }
-            : {}),
-        });
-        await db.set("operations", `create:${did}`, {
-          id: `create:${did}`,
-          did,
-          kind: "create",
-          phase: "complete",
-          at: new Date(at),
-          authorityOperationId: claim.operationId,
-        });
-        await db.set("registration:host-references", did, {
-          operationId: claim.operationId,
-          did,
-          hostId: placed.host_id,
-          revision: placed.revision,
-          publicTarget: placed.public_target,
-          internalTarget: placed.target,
-          signedGenesis: genesis,
-        });
-        await ledger.recordSigned({
-          id: `${claim.operationId}:genesis`,
-          did,
-          cid: anchor.cid,
-          operation: facts(genesis),
-          kind: "signed",
-          operationId: claim.operationId,
-          provenance: "entryway-authorized",
-          at,
-        });
-      });
-      await ledger.recordObservation(
-        await validateAuditObservation(
-          did,
-          [anchor],
-          claim.operationId,
-          directoryUrl,
-        ),
-      );
-    },
-  );
+  await seedDepartureRegistration({
+    db,
+    ownership,
+    placement,
+    store,
+    storage,
+    ledger,
+    sourceId: source.id,
+    did,
+    email,
+    handle,
+    status,
+    genesis,
+    anchor,
+    directoryUrl,
+    at,
+  });
 
   if (includePlcSign) {
     // Earlier managed plc-sign update on the source PDS before the move.
-    await ownership.accountStep(
+    await recordDeparturePlcSign({
+      ownership,
+      ledger,
       did,
-      { kind: "plc-sign", request: facts(prior.operation) },
-      async () => {
-        const operationId = ownership.currentClaim.operationId;
-        await ledger.recordObservation(
-          await validateAuditObservation(
-            did,
-            [anchor],
-            operationId,
-            directoryUrl,
-          ),
-        );
-        await ledger.recordSigned({
-          id: `${operationId}:release`,
-          did,
-          cid: prior.cid,
-          operation: facts(prior.operation),
-          kind: "signed",
-          operationId,
-          provenance: "entryway-authorized",
-          at,
-        });
-      },
-    );
+      entry: prior,
+      priorAudit: [anchor],
+      directoryUrl,
+      at,
+    });
     // Cooperative departure move plc-sign release.
-    await ownership.accountStep(
+    await recordDeparturePlcSign({
+      ownership,
+      ledger,
       did,
-      { kind: "plc-sign", request: facts(move.operation) },
-      async () => {
-        const operationId = ownership.currentClaim.operationId;
-        await ledger.recordObservation(
-          await validateAuditObservation(
-            did,
-            managedHistory,
-            operationId,
-            directoryUrl,
-          ),
-        );
-        await ledger.recordSigned({
-          id: `${operationId}:release`,
-          did,
-          cid: move.cid,
-          operation: facts(move.operation),
-          kind: "signed",
-          operationId,
-          provenance: "entryway-authorized",
-          at,
-        });
-      },
-    );
+      entry: move,
+      priorAudit: managedHistory,
+      directoryUrl,
+      at,
+    });
   }
 
-  await db.transact(async () => {
-    await verifiedUser(db, userId, email);
-    await db.insert("account_bindings", { did, user_id: userId });
-    await db.insert("backup_emails", {
-      did,
-      email: "backup@example.test",
-      created_at: at,
-    });
-    await db.insert("email_claims", {
-      did,
-      email: "backup@example.test",
-      purpose: "backup",
-    });
-    await db.insert("email_claims", {
-      did,
-      email: "pending@example.test",
-      purpose: "pending",
-    });
-    await db.set("security:versions", did, 3);
-    await db.set("oauth:grant-generations", did, "old-approval");
-    await db.set("legacy:passwords", did, { revision: "old-password" });
-  });
+  await seedDepartureUserState({ db, userId, email, did, at });
 
   const pdsCalls = [];
   const plcCalls = [];
@@ -1399,4 +1265,68 @@ test("opportunistic departure observer enforces maxInFlight cap, cleans up inFli
   syncNow += 61_000;
   assert.deepEqual(await syncObserver(didA), { kind: "skipped" });
   assert.equal(syncCalls, 3);
+});
+
+test("unfinished hold operation after crash is nominated and completed on retry without stranding unrelated hosts", async (t) => {
+  const f = await fixture(t);
+  f.setPdsReply(() =>
+    Response.json({
+      did: f.did,
+      handle: "account.example.test",
+      indexedAt: at,
+    }),
+  );
+
+  const initial = await f.accounts.observeDeparture(f.did);
+  assert.equal(initial.kind, "held");
+  const holdOpId = initial.hold.operation_id;
+
+  // Simulate worker crash after recordHold committed before accountStep completed.
+  await f.db.transact(async () => {
+    await f.db.update(
+      "authority_operations",
+      { state: "running", pending: false, lease_expires_at: 0 },
+      eq(f.db.tables.authority_operations.id, holdOpId),
+    );
+    await f.db.insert("operation_admissions", {
+      resource: f.did,
+      operation_id: holdOpId,
+    });
+  });
+
+  // Unfinished hold operation fails closed on unrelated host proof and stays nominated.
+  await assert.rejects(
+    f.db.transact(() => assertNoPdsHostReferences(f.db, unrelated.id)),
+    { message: "PdsEnrollmentReferencesUnmapped" },
+  );
+  assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), [
+    f.did,
+  ]);
+
+  // Reconciliation recovers the stranded hold operation without making new PLC/PDS calls.
+  const plcCallsBefore = f.plcCalls.length;
+  const pdsCallsBefore = f.pdsCalls.length;
+  const reconciled = await f.accounts.reconcile();
+  assert.deepEqual(
+    reconciled.filter((entry) => entry.id === `departure:${f.did}`),
+    [{ id: `departure:${f.did}`, status: "held" }],
+  );
+  assert.equal(f.plcCalls.length, plcCallsBefore);
+  assert.equal(f.pdsCalls.length, pdsCallsBefore);
+
+  const [completedOp] = await f.db.read("authority_operations", {
+    where: eq(f.db.tables.authority_operations.id, holdOpId),
+  });
+  assert.equal(completedOp.state, "complete");
+  assert.equal(completedOp.pending, false);
+  assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), []);
+
+  // Unrelated host now decodes cleanly while the source host remains blocked.
+  await f.db.transact(() => assertNoPdsHostReferences(f.db, unrelated.id));
+  await assert.rejects(
+    f.db.transact(() =>
+      assertNoPdsHostReferences(f.db, source.id, new Set(["placement"])),
+    ),
+    { message: "PdsEnrollmentReferencesExist" },
+  );
 });

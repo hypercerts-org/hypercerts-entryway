@@ -29,6 +29,10 @@ import { createPdsHealthSampler } from "../../dist/src/pds/registry-health-sampl
 import { snapshotPdsRegistryVerifier } from "../../dist/src/pds/registry-targets.mjs";
 import { validateAuditObservation } from "../../dist/src/plc/observations.js";
 import {
+  recordDeparturePlcSign,
+  seedDepartureRegistration,
+} from "../support/departure-settlement-fixture.mjs";
+import {
   placementClaimVerifier,
   seedRegistry,
 } from "../support/registry-fixture.mjs";
@@ -1213,115 +1217,32 @@ async function settleDeparture(f, hostId) {
     hostId,
     handle,
   );
-  const registrationOperationId = await ownership.run(
-    `email:${email}`,
-    { kind: "create", request: { email }, completeOnReturn: true },
-    async () => {
-      const claim = ownership.currentClaim;
-      const steps = ["reserve-signing-key", "create-account"];
-      const intent = { did };
-      const intentDigest = requestDigest(intent);
-      const placed = await placement.reserve(
-        claim,
-        "registration",
-        intentDigest,
-        steps,
-        hostId,
-      );
-      const first = await placement.beginFirstDispatch(claim, placed.id, {
-        step: steps[0],
-        target: placed.public_target,
-        method: "com.atproto.server.reserveSigningKey",
-        intent,
-        intentDigest,
-      });
-      assert.equal(first.kind, "dispatched");
-      await store.acknowledgeExternal(claim, first.attempt, null);
-      const second = await store.beginExternal(claim, {
-        step: steps[1],
-        target: placed.public_target,
-        method: "com.atproto.server.createAccount",
-        intentDigest,
-      });
-      await store.acknowledgeExternal(claim, second, null);
-      await db.transact(async () => {
-        await ownership.bindResource(did);
-        await storage.insertAccount({
-          did,
-          email,
-          handle,
-          pdsId: placed.host_id,
-          pdsRevision: placed.revision,
-          pdsUrl: placed.public_target,
-          status: "active",
-          emailVerified: true,
-        });
-        await db.set("operations", `create:${did}`, {
-          id: `create:${did}`,
-          did,
-          kind: "create",
-          phase: "complete",
-          at: new Date(departureAt),
-          authorityOperationId: claim.operationId,
-        });
-        await db.set("registration:host-references", did, {
-          operationId: claim.operationId,
-          did,
-          hostId: placed.host_id,
-          revision: placed.revision,
-          publicTarget: placed.public_target,
-          internalTarget: placed.target,
-          signedGenesis: genesis,
-        });
-        await ledger.recordSigned({
-          id: `${claim.operationId}:genesis`,
-          did,
-          cid: anchor.cid,
-          operation: unsignedFacts(genesis),
-          kind: "signed",
-          operationId: claim.operationId,
-          provenance: "entryway-authorized",
-          at: departureAt,
-        });
-      });
-      await ledger.recordObservation(
-        await validateAuditObservation(
-          did,
-          [anchor],
-          claim.operationId,
-          departureDirectoryUrl,
-        ),
-      );
-      return claim.operationId;
-    },
-  );
+  const registrationOperationId = await seedDepartureRegistration({
+    db,
+    ownership,
+    placement,
+    store,
+    storage,
+    ledger,
+    sourceId: hostId,
+    did,
+    email,
+    handle,
+    genesis,
+    anchor,
+    directoryUrl: departureDirectoryUrl,
+    at: departureAt,
+  });
   const { signingEventId, signingOperationId, preSignObservation } =
-    await ownership.accountStep(
+    await recordDeparturePlcSign({
+      ownership,
+      ledger,
       did,
-      { kind: "plc-sign", request: unsignedFacts(move.operation) },
-      async () => {
-        const signingOperationId = ownership.currentClaim.operationId;
-        const preSignObservation = await validateAuditObservation(
-          did,
-          [anchor],
-          signingOperationId,
-          departureDirectoryUrl,
-        );
-        await ledger.recordObservation(preSignObservation);
-        const signingEventId = `${signingOperationId}:release`;
-        await ledger.recordSigned({
-          id: signingEventId,
-          did,
-          cid: move.cid,
-          operation: unsignedFacts(move.operation),
-          kind: "signed",
-          operationId: signingOperationId,
-          provenance: "entryway-authorized",
-          at: departureAt,
-        });
-        return { signingEventId, signingOperationId, preSignObservation };
-      },
-    );
+      entry: move,
+      priorAudit: [anchor],
+      directoryUrl: departureDirectoryUrl,
+      at: departureAt,
+    });
   const hostRecord = hosts.find((item) => item.id === hostId);
   const settlement = createAccountDepartureSettlement(
     {

@@ -158,7 +158,7 @@ export function createAccountDepartureQueries(
       );
       const releasedDids = [
         ...new Set(releases.map((event) => event.did)),
-      ].sort();
+      ].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
       if (releasedDids.length === 0) return [];
 
       const accounts = await readInChunks(releasedDids, (chunk) =>
@@ -178,8 +178,28 @@ export function createAccountDepartureQueries(
           where: inArray(t.account_departure_holds.did, chunk),
         }),
       );
+      const holdOperationIds = [
+        ...new Set(holds.map((hold) => hold.operation_id)),
+      ];
+      const completedHoldOps =
+        holdOperationIds.length === 0
+          ? []
+          : await readInChunks(holdOperationIds, (chunk) =>
+              db.read("authority_operations", {
+                where: and(
+                  inArray(t.authority_operations.id, chunk),
+                  eq(t.authority_operations.state, "complete"),
+                  eq(t.authority_operations.pending, false),
+                ),
+              }),
+            );
+      const completedHoldOpIds = new Set(
+        completedHoldOps.map((operation) => operation.id),
+      );
       const heldKeys = new Set(
-        holds.map((hold) => `${hold.did}\0${hold.hosting_generation}`),
+        holds
+          .filter((hold) => completedHoldOpIds.has(hold.operation_id))
+          .map((hold) => `${hold.did}\0${hold.hosting_generation}`),
       );
       return accounts
         .filter((row) => !heldKeys.has(`${row.did}\0${row.hosting_generation}`))

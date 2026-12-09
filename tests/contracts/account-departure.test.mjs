@@ -25,6 +25,12 @@ import {
   verifiedUser,
 } from "../support/database-fixture.mjs";
 import {
+  createPlcGenesis,
+  recordDeparturePlcSign,
+  seedDepartureUserState,
+  unsignedFacts as facts,
+} from "../support/departure-settlement-fixture.mjs";
+import {
   placementClaimVerifier,
   seedRegistry,
 } from "../support/registry-fixture.mjs";
@@ -48,7 +54,6 @@ const unqualified = { kind: "unqualified" };
 const invalidAdmission = { code: "OperationNoLongerEligible" };
 const { origin: sourceOrigin } = new URL(source.url);
 const { origin: adminOrigin } = new URL(source.internalUrl);
-const facts = ({ sig: _signature, ...unsigned }) => unsigned;
 
 async function openDepartureHarness(t) {
   const configuration = await testDatabaseConfiguration();
@@ -238,21 +243,14 @@ async function fixture(
     Array.from({ length: 8 }, () => Secp256k1Keypair.create()),
   );
   const handle = "account.example.test";
-  const { did, op: genesis } = await plc.createOp({
+  const { did, genesis, envelope, anchor } = await createPlcGenesis({
     signingKey: oldRepo.did(),
     rotationKeys: [recovery.did(), hot.did()],
     handle,
     pds: sourceOrigin,
     signer: hot,
+    at,
   });
-  const envelope = async (operation, nullified = false) => ({
-    did,
-    operation,
-    cid: String(await cidForCbor(operation)),
-    nullified,
-    createdAt: at,
-  });
-  const anchor = await envelope(genesis);
   const managedHistory = [anchor];
   if (managedEdit || earlierKem) {
     const intermediate = {
@@ -362,56 +360,19 @@ async function fixture(
   // not issuable, so it stays an entry the directory published alone.
   for (const [index, entry] of managedHistory.slice(1).entries()) {
     if (managedEdit === "alias-removal" && index === 0) continue;
-    await ownership.accountStep(
+    await recordDeparturePlcSign({
+      ownership,
+      ledger,
       did,
-      { kind: "plc-sign", request: facts(entry.operation) },
-      async () => {
-        const operationId = ownership.currentClaim.operationId;
-        await ledger.recordObservation(
-          await validateAuditObservation(
-            did,
-            managedHistory.slice(0, index + 1),
-            operationId,
-            directoryUrl,
-          ),
-        );
-        await ledger.recordSigned({
-          id: `${operationId}:release`,
-          did,
-          cid: entry.cid,
-          operation: facts(entry.operation),
-          kind: "signed",
-          operationId,
-          provenance: "entryway-authorized",
-          at,
-        });
-      },
-    );
+      entry,
+      priorAudit: managedHistory.slice(0, index + 1),
+      directoryUrl,
+      at,
+    });
   }
   const { signingEventId, signingOperationId, preSignObservation } =
     await recordCooperativeRelease(harness, { did, managedHistory, move });
-  await db.transact(async () => {
-    await verifiedUser(db, userId, email);
-    await db.insert("account_bindings", { did, user_id: userId });
-    await db.insert("backup_emails", {
-      did,
-      email: "backup@example.test",
-      created_at: at,
-    });
-    await db.insert("email_claims", {
-      did,
-      email: "backup@example.test",
-      purpose: "backup",
-    });
-    await db.insert("email_claims", {
-      did,
-      email: "pending@example.test",
-      purpose: "pending",
-    });
-    await db.set("security:versions", did, 3);
-    await db.set("oauth:grant-generations", did, "old-approval");
-    await db.set("legacy:passwords", did, { revision: "old-password" });
-  });
+  await seedDepartureUserState({ db, userId, email, did, at });
 
   // Synthetic independent observations; the verifier never calls PLC or PDS.
   const completeEvidence = async (

@@ -1,9 +1,9 @@
 {
   "version": "8",
   "dialect": "postgres",
-  "id": "9e3dc90a-e814-4cf1-a385-22d33ed2d61b",
+  "id": "8215bc04-301a-4c90-836a-fbe6341abd5b",
   "prevIds": [
-    "00000000-0000-0000-0000-000000000000"
+    "cdff8e46-ae89-41c7-97cd-1b042311bf5d"
   ],
   "ddl": [
     {

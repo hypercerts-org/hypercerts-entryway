@@ -16,7 +16,7 @@ async function signIn(identifier, options = {}) {
     typeof resolved.did !== "string" ||
     !/^did:[a-z0-9]+:[^\s]+$/.test(resolved.did)
   ) {
-    throw Error("The identifier did not resolve to a valid DID");
+    throw new Error("The identifier did not resolve to a valid DID");
   }
   await client.signIn(resolved.did, {
     ...options,
@@ -43,7 +43,7 @@ async function verifyCallbackIdentity(result) {
   } catch {
     // A failed revoke cannot make an unexpected OAuth subject acceptable.
   }
-  throw Error("The authorized account did not match the requested account");
+  throw new Error("The authorized account did not match the requested account");
 }
 
 async function showSession(active) {
@@ -51,7 +51,7 @@ async function showSession(active) {
   agent = new Agent(active);
   const response = await agent.com.atproto.server.getSession();
   if (!response.success || response.data.did !== active.did) {
-    throw Error("The PDS session DID did not match the OAuth callback DID");
+    throw new Error("The PDS session DID did not match the OAuth callback DID");
   }
   element("verified-did").textContent = active.did;
   element("welcome-message").textContent = `@${response.data.handle}`;
@@ -65,7 +65,7 @@ async function init() {
   try {
     const response = await fetch("/sandbox-config.json");
     if (!response.ok)
-      throw Error("The browser application configuration is unavailable");
+      throw new Error("The browser application configuration is unavailable");
     const config = await response.json();
     client = await BrowserOAuthClient.load({
       clientId: `${config.appUrl}/oauth-client-metadata.json`,
@@ -113,7 +113,7 @@ element("post-form").onsubmit = async (event) => {
         createdAt: new Date().toISOString(),
       },
     });
-    if (!result.success) throw Error("The PDS did not create the post");
+    if (!result.success) throw new Error("The PDS did not create the post");
     const [repo, collection, rkey] = result.data.uri.split("/").slice(2);
     const pdsUrl = (await session.getTokenInfo()).aud;
     const recordUrl = new URL("/xrpc/com.atproto.repo.getRecord", pdsUrl);
@@ -171,4 +171,4 @@ element("logout-nav").onclick = async () => {
   }
 };
 
-init();
+void init();

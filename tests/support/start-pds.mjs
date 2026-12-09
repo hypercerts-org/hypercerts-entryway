@@ -48,7 +48,7 @@ const env = {
 // Published PDS code and supported configuration API only; no source patching.
 const server = await PDS.create(envToCfg(env), envToSecrets(env));
 await server.start();
-console.log(`${pds.id} started at ${pds.url}; entryway=${config.issuer}`);
+console.log("PDS started");
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.once(signal, async () => {
     await server.destroy();
