@@ -37,6 +37,94 @@ const conflict = (message: string): never => {
  * applied, certainly not applied (so a resend is safe), or neither. */
 type EffectState = "applied" | "unapplied" | "diverged";
 
+type ProvisionBackend = {
+  inspect(): Promise<{
+    did: string;
+    handle: string;
+    deactivated: boolean;
+  } | null>;
+  create(operation?: Record<string, unknown>): Promise<unknown>;
+  assertStagingEnabled(): void;
+  validate?(): Promise<void>;
+  authorizeAttempt?: Parameters<
+    OperationOwnership["dispatch"]
+  >[0]["authorizeAttempt"];
+  installedSigningKey(): Promise<string>;
+  installedKeys?(): Promise<{
+    signingKey: string;
+    kemKey: string | undefined;
+  }>;
+  checkAccountStatus?(): Promise<{ activated: boolean; validDid: boolean }>;
+  updateHandle?(handle: string): Promise<void>;
+  pause(): Promise<void>;
+  reserveSigningKey(): Promise<string>;
+  /** The destination's reserved KEM key; undefined when it holds none. */
+  reserveKemKey(): Promise<string | undefined>;
+};
+
+const adoptedKeysResult = {
+  project(value: unknown): { signingKey: string; kemKey: string | null } {
+    const { signingKey } = signingKeyResult.project(value);
+    const { kemKey } = kemKeyResult.project(value);
+    return { signingKey, kemKey };
+  },
+  resume(value: unknown): { signingKey: string; kemKey: string | null } {
+    return this.project(value);
+  },
+};
+
+async function readRetainedDestination(
+  target: ProvisionBackend,
+  saved: ArrivalRecord,
+): Promise<{ handle: string; signingKey: string; kemKey: string | undefined }> {
+  if (!target.checkAccountStatus || !target.installedKeys)
+    return pending("Retained destination inspection is unavailable");
+  const observed = await target.inspect();
+  if (!observed || observed.did !== saved.did)
+    return pending(
+      "The destination account identity differs from the saved arrival",
+    );
+  if (!observed.deactivated)
+    return pending("The retained destination account is not deactivated");
+  const status = await target.checkAccountStatus();
+  if (status.activated !== false)
+    return pending("The retained destination account is not deactivated");
+  const keys = await target.installedKeys();
+  return {
+    handle: observed.handle,
+    signingKey: keys.signingKey,
+    kemKey: keys.kemKey,
+  };
+}
+
+async function observeReusedDestination(
+  client: Plc.Client,
+  target: ProvisionBackend,
+  saved: ArrivalRecord,
+  creationHead: string,
+): Promise<EffectState> {
+  if (
+    (await readIncomingObservation(client, saved.did)).sourcePlcHead !==
+    creationHead
+  )
+    return "diverged";
+  if (!target.checkAccountStatus || !target.installedKeys) return "diverged";
+  const observed = await target.inspect();
+  if (!observed || observed.did !== saved.did || !observed.deactivated)
+    return "diverged";
+  const [status, keys] = await Promise.all([
+    target.checkAccountStatus(),
+    target.installedKeys(),
+  ]);
+  if (
+    status.activated !== false ||
+    keys.signingKey !== saved.signingKey ||
+    (keys.kemKey ?? undefined) !== saved.kemKey
+  )
+    return "diverged";
+  return observed.handle === saved.handle ? "applied" : "unapplied";
+}
+
 export function createDurableArrivalProvisioning({
   arrivals,
   ownership,
@@ -46,31 +134,18 @@ export function createDurableArrivalProvisioning({
   backend,
   bindPending,
   placement,
+  readAccount,
 }: {
   arrivals: ArrivalTransactor;
   ownership: OperationOwnership;
   receipts: Pick<OperationOwnershipStore, "readExternal">;
   client: Plc.Client;
   signer: Secp256k1MigrationPlcSigner;
-  backend: (saved: ArrivalRecord) => {
-    inspect(): Promise<{
-      did: string;
-      handle: string;
-      deactivated: boolean;
-    } | null>;
-    create(operation?: Record<string, unknown>): Promise<unknown>;
-    assertStagingEnabled(): void;
-    validate?(): Promise<void>;
-    authorizeAttempt?: Parameters<
-      OperationOwnership["dispatch"]
-    >[0]["authorizeAttempt"];
-    installedSigningKey(): Promise<string>;
-    pause(): Promise<void>;
-    reserveSigningKey(): Promise<string>;
-    /** The destination's reserved KEM key; undefined when it holds none. */
-    reserveKemKey(): Promise<string | undefined>;
-  };
+  backend: (saved: ArrivalRecord) => ProvisionBackend;
   bindPending: ArrivalTransactor["bindProvisionedArrival"];
+  readAccount?: (
+    did: string,
+  ) => Promise<{ status: string; pdsId: string } | null>;
   placement: {
     read(
       owner: OperationClaim,
@@ -156,7 +231,7 @@ export function createDurableArrivalProvisioning({
         "Canonical identity is neither the saved handoff nor the exact saved move",
       );
     const target = backend(saved);
-    if (!saved.signingKey) {
+    const prepareAllocation = async () => {
       if (saved.staged) target.assertStagingEnabled();
       // The key is reserved only now, under the claim, once the handoff is
       // canonical: a lost response is an operator-recoverable dispatch.
@@ -185,6 +260,81 @@ export function createDurableArrivalProvisioning({
         registryReservation.public_target !== saved.endpoint
       )
         return pending("The saved destination reservation is unavailable");
+      return registryReservation;
+    };
+    const recordDestinationKey = async (input: {
+      signingKey: string;
+      kemKey?: string;
+      reusedDestination?: boolean;
+    }) => {
+      const result = await arrivals.recordReservationResult(
+        owner,
+        (await read()).arrival.version,
+        {
+          operationId: saved.operationId,
+          did: saved.did,
+          pdsId: saved.pdsId,
+          endpoint: saved.endpoint,
+          signingKey: input.signingKey,
+          ...(input.kemKey ? { kemKey: input.kemKey } : {}),
+          ...(input.reusedDestination ? { reusedDestination: true } : {}),
+        },
+      );
+      if (result.kind === "reconciliation-required")
+        return pending("The reserved key requires recovery");
+      saved = (await read()).arrival;
+      if (!saved.signingKey)
+        return pending("The reserved repository key is not durable");
+    };
+    const adoptRetainedDestination = async () => {
+      const registryReservation = await prepareAllocation();
+      const validate = target.validate;
+      const adopted = await ownership.dispatch(
+        {
+          step: "incoming-reservation",
+          target: saved.endpoint,
+          method: "com.atproto.identity.getRecommendedDidCredentials",
+          intent: {
+            did: saved.did,
+            pdsId: saved.pdsId,
+            reuseRetainedActor: true,
+          },
+          ...(target.authorizeAttempt
+            ? { authorizeAttempt: target.authorizeAttempt }
+            : {}),
+          ...(validate ? { beforeFirst: () => validate() } : {}),
+          authorizeFirst: (
+            claim: OperationClaim,
+            descriptor: import("../../database/operation-ownership.port.js").ExternalAttemptInput,
+          ) =>
+            placement.beginFirstDispatch(
+              claim,
+              registryReservation.id,
+              descriptor,
+            ),
+        },
+        {
+          send: async () => {
+            const retained = await readRetainedDestination(target, saved);
+            return {
+              signingKey: retained.signingKey,
+              kemKey: retained.kemKey ?? null,
+            };
+          },
+          project: (value) => adoptedKeysResult.project(value),
+          resume: (value) => adoptedKeysResult.resume(value),
+          observe: async () => ({ state: "replay-safe" as const }),
+        },
+      );
+      await recordDestinationKey({
+        signingKey: adopted.signingKey,
+        ...(adopted.kemKey ? { kemKey: adopted.kemKey } : {}),
+        reusedDestination: true,
+      });
+    };
+    const reserveFreshDestination = async () => {
+      const registryReservation = await prepareAllocation();
+      const validate = target.validate;
       const reserved = await ownership.dispatch(
         {
           step: "incoming-reservation",
@@ -194,7 +344,7 @@ export function createDurableArrivalProvisioning({
           ...(target.authorizeAttempt
             ? { authorizeAttempt: target.authorizeAttempt }
             : {}),
-          ...(target.validate ? { beforeFirst: () => target.validate!() } : {}),
+          ...(validate ? { beforeFirst: () => validate() } : {}),
           authorizeFirst: (
             claim: OperationClaim,
             descriptor: import("../../database/operation-ownership.port.js").ExternalAttemptInput,
@@ -235,24 +385,24 @@ export function createDurableArrivalProvisioning({
               observe: async () => ({ state: "replay-safe" as const }),
             },
           );
-      const result = await arrivals.recordReservationResult(
-        owner,
-        (await read()).arrival.version,
-        {
-          operationId: saved.operationId,
-          did: saved.did,
-          pdsId: saved.pdsId,
-          endpoint: saved.endpoint,
-          signingKey: reserved.signingKey,
-          ...(reservedKem?.kemKey ? { kemKey: reservedKem.kemKey } : {}),
-        },
-      );
-      if (result.kind === "reconciliation-required")
-        return pending("The reserved key requires recovery");
-      saved = (await read()).arrival;
-      if (!saved.signingKey)
-        return pending("The reserved repository key is not durable");
+      await recordDestinationKey({
+        signingKey: reserved.signingKey,
+        ...(reservedKem?.kemKey ? { kemKey: reservedKem.kemKey } : {}),
+      });
+    };
+    if (!saved.signingKey) {
+      const existingAccount = readAccount ? await readAccount(saved.did) : null;
+      const sameHostDeparted =
+        saved.staged &&
+        existingAccount?.status === "departed" &&
+        existingAccount.pdsId === saved.pdsId;
+      const retainedActor = sameHostDeparted ? await target.inspect() : null;
+      if (retainedActor) await adoptRetainedDestination();
+      else await reserveFreshDestination();
     }
+    const signingKey = saved.signingKey;
+    if (!signingKey)
+      return pending("The reserved repository key is not durable");
     const inspect = async () => {
       const account = await target.inspect();
       if (
@@ -264,14 +414,14 @@ export function createDurableArrivalProvisioning({
         );
       return account;
     };
-    let account = await inspect();
+    let account = saved.staged?.reusedDestination ? null : await inspect();
     let effectCid = saved.staged?.creationPlcHead ?? creationHead;
     // dispatch owns isolation/drain approval. Association runs before the remote
     // send; after observed recovery the same generic acknowledged receipt settles.
     // `observe` must report "unapplied" only when the effect certainly did not
     // happen, which is what lets an operator's retry-if-safe resend it.
     const dispatch = async (
-      step: "incoming-creation" | "incoming-pause",
+      step: "incoming-creation" | "incoming-reuse-handle" | "incoming-pause",
       method: string,
       send: () => Promise<void>,
       observe: () => Promise<EffectState>,
@@ -356,7 +506,44 @@ export function createDurableArrivalProvisioning({
           },
         );
     };
-    if (saved.staged) {
+    if (saved.staged?.reusedDestination) {
+      const observeReuse = () =>
+        observeReusedDestination(client, target, saved, creationHead);
+      const retained = await readRetainedDestination(target, saved);
+      if (
+        retained.signingKey !== saved.signingKey ||
+        retained.kemKey !== saved.kemKey
+      )
+        return pending(
+          "The retained destination account no longer matches the adopted keys",
+        );
+      const unresolvedHandle = initial.attempts.some(
+        (item) => item.reason === "external:incoming-reuse-handle",
+      );
+      if (retained.handle !== saved.handle || unresolvedHandle) {
+        const updateHandle = target.updateHandle;
+        if (!updateHandle)
+          return pending("Retained destination handle update is unavailable");
+        await dispatch(
+          "incoming-reuse-handle",
+          "com.atproto.admin.updateAccountHandle",
+          async () => {
+            const state = await observeReuse();
+            if (state === "applied") return;
+            if (state !== "unapplied")
+              return pending(
+                "The retained destination account is not ready for handle update",
+              );
+            await updateHandle(saved.handle);
+          },
+          observeReuse,
+        );
+      }
+      if ((await observeReuse()) !== "applied")
+        return pending(
+          "The retained destination account is not ready for binding",
+        );
+    } else if (saved.staged) {
       if (!account) target.assertStagingEnabled();
       // An existing actor can only be reconciled against our earlier dispatch.
       const intent = {
@@ -418,7 +605,7 @@ export function createDurableArrivalProvisioning({
           {
             handoffOperation: handoff.operation,
             destination: {
-              repositoryKey: saved.signingKey,
+              repositoryKey: signingKey,
               kemKey: saved.kemKey,
             },
             endpoint: saved.plcEndpoint ?? saved.endpoint,
@@ -434,7 +621,7 @@ export function createDurableArrivalProvisioning({
                 kind: "destination-move",
                 operationId: saved.operationId,
                 did: saved.did,
-                repositoryKey: saved.signingKey!,
+                repositoryKey: signingKey,
                 operation: operation as unknown as Record<string, unknown>,
                 cid,
               },

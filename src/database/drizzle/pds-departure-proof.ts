@@ -12,6 +12,7 @@ import {
   assertObservation,
   assertOneAccount,
   entriesOf,
+  hostRole,
 } from "./pds-custody-proof.js";
 import {
   custodyKey,
@@ -187,8 +188,9 @@ function receiptReferences(
     receipt.source_saved_revision === receipt.source_effective_revision
       ? [effective]
       : [effective, saved];
+  const kind = hostRole(context, receipt.did, receipt.source_host_id);
   return revisions.map((revision) => ({
-    kind: "retention" as const,
+    kind,
     hostId: receipt.source_host_id,
     revision,
   }));
@@ -566,6 +568,26 @@ function assertReceiptProvenance(
   unmapped();
 }
 
+function assertReceiptAccountState(
+  receipt: StoredRow<"account_departures">,
+  account: StoredRow<"accounts"> | undefined,
+  accountData: Record<string, unknown> | undefined,
+): asserts accountData is Record<string, unknown> {
+  if (!account || !accountData) unmapped();
+  if (account.hosting_generation < receipt.hosting_generation) unmapped();
+  if (account.hosting_generation === receipt.hosting_generation) {
+    if (
+      account.pds_id !== receipt.source_host_id ||
+      account.status !== "departed" ||
+      accountData.status !== "departed" ||
+      accountData.pdsRevision !== receipt.source_saved_revision
+    )
+      unmapped();
+    return;
+  }
+  if (accountData.status !== account.status) unmapped();
+}
+
 function assertReceiptEvidence(
   group: OperationGroup,
   receipt: StoredRow<"account_departures">,
@@ -580,16 +602,7 @@ function assertReceiptEvidence(
   assertSourceMatchesRevision(receipt, effective, context);
   const account = context.accountsByDid.get(did);
   const accountData = account && object(account.data);
-  if (
-    !account ||
-    !accountData ||
-    account.pds_id !== receipt.source_host_id ||
-    account.status !== "departed" ||
-    accountData.status !== "departed" ||
-    accountData.pdsRevision !== receipt.source_saved_revision ||
-    account.hosting_generation !== receipt.hosting_generation
-  )
-    unmapped();
+  assertReceiptAccountState(receipt, account, accountData);
   const [entry] = group.observations;
   if (group.observations.length !== 1 || !entry) unmapped();
   // A departure is settled on the entries the directory did not nullify, so

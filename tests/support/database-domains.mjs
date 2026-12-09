@@ -44,6 +44,7 @@ export const databaseDomains = {
     "migration-boundary",
     "migration-custody",
     "incoming-arrival-storage",
+    "public-return",
   ],
   registry: [
     "admin-interface",

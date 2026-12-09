@@ -329,14 +329,33 @@ export function createArrivalActivation({
       );
     const inspect = () => observeBackend(() => target.inspect(), unobserved);
     const check = async () => {
-      const [directory, account, binding, observed, journaled] =
-        await Promise.all([
-          readDirectory(),
-          accounts.getByDid(saved.did),
-          accounts.getVerifiedBinding(saved.did),
-          inspect(),
-          receipts.readExternal(claim, descriptor),
-        ]);
+      const [
+        directory,
+        account,
+        binding,
+        observed,
+        journaled,
+        destinationKemKey,
+      ] = await Promise.all([
+        readDirectory(),
+        accounts.getByDid(saved.did),
+        accounts.getVerifiedBinding(saved.did),
+        inspect(),
+        receipts.readExternal(claim, descriptor),
+        saved.staged
+          ? observeBackend(() => target.installedKemKey(), unobserved)
+          : Promise.resolve(saved.kemKey),
+      ]);
+      if (
+        saved.staged &&
+        saved.staged.reusedDestination &&
+        (destinationKemKey ?? null) !== (saved.kemKey ?? null)
+      )
+        throw new DomainError(
+          "IdentityConflict",
+          409,
+          "The destination KEM key differs from the adopted key",
+        );
       assertActivationReady({
         arrival: saved,
         move,
@@ -347,6 +366,7 @@ export function createArrivalActivation({
           ?.url,
         backend: observed,
         activationJournaled: journaled !== null,
+        expectedKemKey: destinationKemKey ?? null,
       });
       if (saved.staged)
         await observeBackend(

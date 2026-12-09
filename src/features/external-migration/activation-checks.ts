@@ -36,6 +36,8 @@ export interface ActivationFacts {
   } | null;
   /** True when this arrival already journaled an activation attempt. */
   readonly activationJournaled: boolean;
+  /** Destination's expected `#atproto_kem` key (`null` when it holds none). */
+  readonly expectedKemKey?: string | null;
 }
 
 const identity = (message: string) =>
@@ -65,6 +67,17 @@ export function assertActivationReady(facts: ActivationFacts): void {
     directory.source.verificationMethods.atproto !== arrival.signingKey
   )
     throw identity("The canonical repository key is not the saved reservation");
+  if (
+    arrival.kemKey !== undefined &&
+    directory.source.verificationMethods.atproto_kem !== arrival.kemKey
+  )
+    throw identity("The canonical KEM key is not the saved destination key");
+  if (
+    facts.expectedKemKey !== undefined &&
+    (directory.source.verificationMethods.atproto_kem ?? null) !==
+      facts.expectedKemKey
+  )
+    throw identity("The canonical KEM key is not the destination key");
   // The approved list, preceded by the optional recovery key from the creation
   // admission: no other foreign key is ever accepted.
   const custody = destinationRotationKeys(arrival);

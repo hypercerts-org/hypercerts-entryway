@@ -203,6 +203,15 @@ export interface ArrivalAuthority {
     pdsRevision: number;
     userId: string;
   }): Promise<void>;
+  placeReturningAccount?(input: {
+    did: string;
+    email: string;
+    handle: string;
+    pdsId: string;
+    pdsUrl: string;
+    pdsRevision: number;
+    userId: string;
+  }): Promise<void>;
   recordSavedUserBinding(did: string, userId: string): Promise<void>;
   /** Moves the saved placed account from `provisioning` to `active` through the
    * reviewed account authority, as `activateImportedAccount` does for managed
@@ -226,6 +235,7 @@ const stagedCustody = z.strictObject({
   mode: z.literal("staged"),
   entrywayKey: z.string(),
   creationPlcHead: z.string().optional(),
+  reusedDestination: z.literal(true).optional(),
   retireRotationKeys: z.array(z.string()).max(5),
   approvedRotationKeys: z.array(z.string()).min(1).max(5),
 });
@@ -240,6 +250,7 @@ function readCustody(
     retireRotationKeys,
     approvedRotationKeys,
     creationPlcHead,
+    reusedDestination,
   } = stagedCustody.parse(value);
   return {
     approvedRotationKeys,
@@ -247,6 +258,7 @@ function readCustody(
       entrywayKey,
       retireRotationKeys,
       ...(creationPlcHead ? { creationPlcHead } : {}),
+      ...(reusedDestination ? { reusedDestination } : {}),
     },
   };
 }
@@ -500,10 +512,12 @@ export function createArrivalStorage(
     const method =
       input.step === "incoming-creation"
         ? "com.atproto.server.createAccount"
-        : input.step === "incoming-pause" ||
-            input.step === "incoming-activation"
-          ? "com.atproto.admin.updateSubjectStatus"
-          : null;
+        : input.step === "incoming-reuse-handle"
+          ? "com.atproto.admin.updateAccountHandle"
+          : input.step === "incoming-pause" ||
+              input.step === "incoming-activation"
+            ? "com.atproto.admin.updateSubjectStatus"
+            : null;
     if (
       !receipt ||
       receipt.operation_id !== owner.operationId ||
@@ -515,17 +529,54 @@ export function createArrivalStorage(
     return receipt;
   };
 
-  const assertFreeDestination = async (
-    email: string,
+  const isDepartedAccount = (value: unknown): boolean =>
+    typeof value === "object" &&
+    value !== null &&
+    "status" in value &&
+    value.status === "departed";
+
+  const assertFreeDid = async (
     did: string,
-    handle: string,
     ignoreOperationId: string,
-  ) => {
-    if (
-      (await authority.readAccount(did)) ||
-      (await authority.readBinding(did))
-    )
+  ): Promise<boolean> => {
+    const [existing, binding] = await Promise.all([
+      authority.readAccount(did),
+      authority.readBinding(did),
+    ]);
+    if (binding)
       throw new DomainError("IdentityConflict", 409, "Identity already hosted");
+    let returning = false;
+    if (existing !== null && existing !== undefined) {
+      if (!isDepartedAccount(existing))
+        throw new DomainError(
+          "IdentityConflict",
+          409,
+          "Identity already hosted",
+        );
+      const [stored, hold] = await Promise.all([
+        db.read("accounts", {
+          where: eq(db.tables.accounts.did, did),
+          limit: 1,
+        }),
+        db.read("account_departure_holds", {
+          where: eq(db.tables.account_departure_holds.did, did),
+          limit: 1,
+        }),
+      ]);
+      if (stored[0]?.status !== "departed")
+        throw new DomainError(
+          "IdentityConflict",
+          409,
+          "Identity already hosted",
+        );
+      if (hold.length > 0)
+        throw new DomainError(
+          "IdentityConflict",
+          409,
+          "Departure hold must be resolved before return",
+        );
+      returning = true;
+    }
     const didHolders = await db.read("arrivals", {
       where: eq(table.did_root, did),
     });
@@ -533,11 +584,24 @@ export function createArrivalStorage(
       didHolders.some(({ operation_id }) => operation_id !== ignoreOperationId)
     )
       throw operationPending();
+    return returning;
+  };
+
+  const assertFreeHandle = async (
+    did: string,
+    handle: string,
+    ignoreOperationId: string,
+    returning: boolean,
+  ): Promise<void> => {
     const hosted = await db.read("accounts", {
       where: eq(sql`lower(${db.tables.accounts.handle})`, handle),
       limit: 1,
     });
-    if (hosted.length > 0)
+    if (
+      hosted.some(
+        (item) => !returning || item.did !== did || item.status !== "departed",
+      )
+    )
       throw new DomainError(
         "HandleNotAvailable",
         409,
@@ -547,7 +611,7 @@ export function createArrivalStorage(
       where: eq(sql`lower(${db.tables.handle_claims.handle})`, handle),
       limit: 1,
     });
-    if (handleClaims.length > 0)
+    if (handleClaims.some((item) => !returning || item.did !== did))
       throw new DomainError("HandleNotAvailable", 409, "Handle is reserved");
     const migrationClaims = await db.read("migration_reservations", {
       where: and(
@@ -562,11 +626,40 @@ export function createArrivalStorage(
       throw new DomainError("IdentityConflict", 409, "Identity is reserved");
     if (migrationClaims.length > 0)
       throw new DomainError("HandleNotAvailable", 409, "Handle is reserved");
+    const handleHolders = await db.read("arrivals", {
+      where: and(
+        eq(sql`lower(${table.handle})`, handle),
+        eq(table.active, 1),
+        isNotNull(table.did_root),
+      ),
+    });
+    if (
+      handleHolders.some(
+        ({ operation_id, provisioned_at }) =>
+          operation_id !== ignoreOperationId && provisioned_at === null,
+      )
+    )
+      throw new DomainError(
+        "HandleNotAvailable",
+        409,
+        "Handle is reserved by another arrival",
+      );
+  };
+
+  const assertFreeEmail = async (
+    did: string,
+    email: string,
+    ignoreOperationId: string,
+    returning: boolean,
+  ): Promise<void> => {
     const emailAccounts = await db.read("accounts", {
       where: eq(sql`lower(${db.tables.accounts.email})`, email),
-      limit: 1,
     });
-    if (emailAccounts.length > 0)
+    if (
+      emailAccounts.some(
+        (item) => !returning || item.did !== did || item.status !== "departed",
+      )
+    )
       throw new DomainError(
         "EmailNotAvailable",
         409,
@@ -575,7 +668,7 @@ export function createArrivalStorage(
     const claims = await db.read("email_claims", {
       where: eq(sql`lower(${db.tables.email_claims.email})`, email),
     });
-    if (claims.length > 0)
+    if (claims.some((claim) => !returning || claim.did !== did))
       throw new DomainError(
         "EmailNotAvailable",
         409,
@@ -603,24 +696,18 @@ export function createArrivalStorage(
         409,
         "Destination email is reserved by another arrival",
       );
-    const handleHolders = await db.read("arrivals", {
-      where: and(
-        eq(sql`lower(${table.handle})`, handle),
-        eq(table.active, 1),
-        isNotNull(table.did_root),
-      ),
-    });
-    if (
-      handleHolders.some(
-        ({ operation_id, provisioned_at }) =>
-          operation_id !== ignoreOperationId && provisioned_at === null,
-      )
-    )
-      throw new DomainError(
-        "HandleNotAvailable",
-        409,
-        "Handle is reserved by another arrival",
-      );
+  };
+
+  const assertFreeDestination = async (
+    email: string,
+    did: string,
+    handle: string,
+    ignoreOperationId: string,
+  ): Promise<{ returning: boolean }> => {
+    const returning = await assertFreeDid(did, ignoreOperationId);
+    await assertFreeHandle(did, handle, ignoreOperationId, returning);
+    await assertFreeEmail(did, email, ignoreOperationId, returning);
+    return { returning };
   };
 
   const advance = async (
@@ -671,6 +758,7 @@ export function createArrivalStorage(
       if (input.staged) {
         if (
           input.staged.creationPlcHead !== undefined ||
+          input.staged.reusedDestination !== undefined ||
           input.stagedIncomingMigration !== true ||
           canonicalJson(
             stagedRotationKeys(
@@ -1298,11 +1386,16 @@ export function createArrivalStorage(
         return db.withOperationFence(owner, async () => {
           const existing = await reservation(input.operationId);
           if (!existing || existing.uncertain_reason) throw recoveryRequired();
+          const custody = readCustody(saved.approved_rotation_keys);
+          if (input.reusedDestination && !custody.staged)
+            throw immutableTuple();
           const now = await db.databaseTime();
           if (
             existing.signing_key &&
             (existing.signing_key !== input.signingKey ||
-              existing.kem_key !== (input.kemKey ?? null))
+              existing.kem_key !== (input.kemKey ?? null) ||
+              Boolean(custody.staged?.reusedDestination) !==
+                Boolean(input.reusedDestination))
           ) {
             // A divergent key is recorded, never overwritten or ignored, so
             // every later step refuses with OperationRecoveryRequired.
@@ -1334,6 +1427,18 @@ export function createArrivalStorage(
               reason: "saved-key-differs" as const,
             };
           }
+          const reuseUpdate =
+            !existing.signing_key && input.reusedDestination && custody.staged
+              ? {
+                  approved_rotation_keys: JSON.stringify({
+                    version: 1,
+                    mode: "staged",
+                    ...custody.staged,
+                    reusedDestination: true,
+                    approvedRotationKeys: custody.approvedRotationKeys,
+                  }),
+                }
+              : {};
           if (!existing.signing_key)
             await db.update(
               "arrival_reservations",
@@ -1348,7 +1453,7 @@ export function createArrivalStorage(
             );
           return {
             kind: "applied" as const,
-            version: await advance(saved, {}),
+            version: await advance(saved, reuseUpdate),
           };
         });
       });
@@ -1439,7 +1544,9 @@ export function createArrivalStorage(
               input.kind !== "destination-move" ||
               saved.bound_at === null ||
               key?.uncertain_reason ||
-              input.repositoryKey !== key?.signing_key
+              input.repositoryKey !== key?.signing_key ||
+              (custody.staged.reusedDestination &&
+                (input.kemKey ?? null) !== (key?.kem_key ?? null))
             )
               throw immutableTuple();
             try {
@@ -1931,7 +2038,7 @@ export function createArrivalStorage(
           if (!(await reservation(input.operationId))?.signing_key)
             throw recoveryRequired();
           const email = normalizeEmail(input.email);
-          await assertFreeDestination(
+          const { returning } = await assertFreeDestination(
             email,
             input.did,
             input.handle,
@@ -1945,23 +2052,41 @@ export function createArrivalStorage(
             { active: 0, did_root: null },
             eq(table.operation_id, input.operationId),
           );
-          await authority.insertPlacedAccount({
-            did: input.did,
-            email,
-            handle: input.handle,
-            pdsId: input.pdsId,
-            pdsUrl: saved.endpoint,
-            pdsRevision: savedRevision(saved),
-            userId: input.userId,
-          });
-          await authority.reserveEmailClaim(
-            email,
-            input.did,
-            "primary",
-            input.userId,
-          );
-          await authority.reserveHandleClaim(input.handle, input.did);
-          await authority.recordSavedUserBinding(input.did, input.userId);
+          if (returning) {
+            if (!authority.placeReturningAccount)
+              throw new DomainError(
+                "IdentityConflict",
+                409,
+                "Identity already hosted",
+              );
+            await authority.placeReturningAccount({
+              did: input.did,
+              email,
+              handle: input.handle,
+              pdsId: input.pdsId,
+              pdsUrl: saved.endpoint,
+              pdsRevision: savedRevision(saved),
+              userId: input.userId,
+            });
+          } else {
+            await authority.insertPlacedAccount({
+              did: input.did,
+              email,
+              handle: input.handle,
+              pdsId: input.pdsId,
+              pdsUrl: saved.endpoint,
+              pdsRevision: savedRevision(saved),
+              userId: input.userId,
+            });
+            await authority.reserveEmailClaim(
+              email,
+              input.did,
+              "primary",
+              input.userId,
+            );
+            await authority.reserveHandleClaim(input.handle, input.did);
+            await authority.recordSavedUserBinding(input.did, input.userId);
+          }
           const now = await db.databaseTime();
           return {
             kind: "applied" as const,

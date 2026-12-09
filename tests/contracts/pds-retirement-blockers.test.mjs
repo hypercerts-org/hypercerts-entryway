@@ -741,3 +741,89 @@ test("persisted departure holds are counted, sampled up to 20 ordered DIDs, isol
   assert.deepEqual(await report("target"), nothing);
   assert.deepEqual(await snapshot(), before);
 });
+
+test("same-host return clears source retainedSources once re-placed on source_host_id while different-host return retains it", async (t) => {
+  const { db, report, snapshot } = await fixture(t);
+  const [source] = hosts;
+  const now = await db.databaseTime();
+  const sameHostDid = didFor("same-return");
+  const otherHostDid = didFor("other-return");
+  await db.insert("accounts", {
+    did: sameHostDid,
+    email: "same@example.test",
+    handle: "same.example.test",
+    pds_id: "source",
+    status: "departed",
+    hosting_generation: 1,
+    data: "{}",
+    sequence: 3_000_001,
+  });
+  await db.insert("accounts", {
+    did: otherHostDid,
+    email: "other@example.test",
+    handle: "other.example.test",
+    pds_id: "source",
+    status: "departed",
+    hosting_generation: 1,
+    data: "{}",
+    sequence: 3_000_002,
+  });
+  await db.insert(
+    "account_departures",
+    await departureReceipt(db, {
+      did: sameHostDid,
+      source,
+      now,
+      idPrefix: "same-ret",
+    }),
+  );
+  await db.insert(
+    "account_departures",
+    await departureReceipt(db, {
+      did: otherHostDid,
+      source,
+      now,
+      idPrefix: "other-ret",
+    }),
+  );
+
+  // Before return, both departed DIDs count as retained sources on `source`.
+  const beforeReturn = await report("source");
+  assert.equal(beforeReturn.retention.retainedSources, 2);
+  assert.equal(beforeReturn.placements.active, 0);
+
+  // Re-place `sameHostDid` on `source` (gen 2, provisioning -> active) and
+  // `otherHostDid` on `target` (gen 2, active).
+  await db.update(
+    "accounts",
+    { status: "provisioning", hosting_generation: 2 },
+    eq(db.tables.accounts.did, sameHostDid),
+  );
+  await db.update(
+    "accounts",
+    { pds_id: "target", status: "active", hosting_generation: 2 },
+    eq(db.tables.accounts.did, otherHostDid),
+  );
+
+  const whileProvisioning = await report("source");
+  assert.equal(whileProvisioning.placements.provisioning, 1);
+  assert.equal(whileProvisioning.retention.retainedSources, 1);
+  assert.deepEqual(whileProvisioning.samples.retainedSources, [otherHostDid]);
+
+  await db.update(
+    "accounts",
+    { status: "active" },
+    eq(db.tables.accounts.did, sameHostDid),
+  );
+  const before = await snapshot();
+  const afterReturn = await report("source");
+  assert.equal(afterReturn.placements.active, 1);
+  assert.deepEqual(afterReturn.samples.placements, [sameHostDid]);
+  assert.equal(afterReturn.retention.retainedSources, 1);
+  assert.deepEqual(afterReturn.samples.retainedSources, [otherHostDid]);
+  const targetReport = await report("target");
+  assert.equal(targetReport.placements.active, 1);
+  assert.deepEqual(targetReport.samples.placements, [otherHostDid]);
+  assert.equal(targetReport.retention.retainedSources, 0);
+  assert.deepEqual(await snapshot(), before);
+});

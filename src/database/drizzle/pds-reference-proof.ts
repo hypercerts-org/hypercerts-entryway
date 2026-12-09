@@ -814,9 +814,38 @@ function assertDepartureHoldsOwned(group: OperationGroup): void {
     unmapped();
 }
 
+function assertAccountDepartureReceipts(
+  account: StoredRow<"accounts">,
+  receipts: readonly StoredRow<"account_departures">[],
+): void {
+  const data = object(account.data);
+  if (
+    receipts.some(
+      (receipt) => receipt.hosting_generation > account.hosting_generation,
+    )
+  )
+    unmapped();
+  const current = receipts.filter(
+    (receipt) => receipt.hosting_generation === account.hosting_generation,
+  );
+  if (account.status === "departed" || data.status === "departed") {
+    if (
+      account.status !== "departed" ||
+      data.status !== "departed" ||
+      current.length !== 1 ||
+      current[0]?.source_host_id !== account.pds_id
+    )
+      unmapped();
+    return;
+  }
+  if (current.length !== 0) unmapped();
+}
+
 /**
  * Every departed account row has a matching decoded departure receipt for its
  * current hosting generation and source host, and its JSON payload agrees.
+ * Returned accounts may keep historical receipts from earlier generations
+ * (`receipt.hosting_generation < account.hosting_generation`).
  */
 function assertDepartedAccountsDecoded(evidence: Evidence): void {
   const receiptsByDid = new Map<string, StoredRow<"account_departures">[]>();
@@ -825,22 +854,11 @@ function assertDepartedAccountsDecoded(evidence: Evidence): void {
     if (bucket === undefined) receiptsByDid.set(receipt.did, [receipt]);
     else bucket.push(receipt);
   }
-  for (const account of evidence.accounts) {
-    const data = object(account.data);
-    const receipts = receiptsByDid.get(account.did) ?? [];
-    if (account.status === "departed" || data.status === "departed") {
-      if (
-        account.status !== "departed" ||
-        data.status !== "departed" ||
-        receipts.length !== 1 ||
-        receipts[0]?.hosting_generation !== account.hosting_generation ||
-        receipts[0]?.source_host_id !== account.pds_id
-      )
-        unmapped();
-    } else if (receipts.length !== 0) {
-      unmapped();
-    }
-  }
+  for (const account of evidence.accounts)
+    assertAccountDepartureReceipts(
+      account,
+      receiptsByDid.get(account.did) ?? [],
+    );
 }
 
 /**

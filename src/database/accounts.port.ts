@@ -58,6 +58,18 @@ export interface AccountTransactor extends AccountReader {
   activateImportedAccount(input: ActivateImportedAccount): Promise<AccountRow>;
   /** Bind a placed incoming arrival account to its saved verified user. */
   bindPlacedAccount(did: string, userId: string): Promise<void>;
+  /** Atomically transition a departed DID back to `provisioning` on incoming
+   * arrival: increments `hosting_generation`, updates same-DID claims while
+   * rejecting foreign claims, and creates the saved verified user binding. */
+  placeReturningAccount(input: {
+    did: string;
+    email: string;
+    handle: string;
+    pdsId: string;
+    pdsUrl: string;
+    pdsRevision: number;
+    userId: string;
+  }): Promise<void>;
   /** Incoming-arrival completion: moves the saved placed account from
    * `provisioning` to `active` through `saveAccount`'s reviewed invariants. The
    * arrival storage calls this inside its completion transaction. */

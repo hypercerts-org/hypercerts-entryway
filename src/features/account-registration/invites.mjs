@@ -36,29 +36,51 @@ export async function createInvites({ db, config, accounts }) {
       )
       .map(({ remaining, ...code }) => code),
   });
+  const isReturningDepartedReservation = async (reserved) => {
+    if (!reserved.did || !accounts.storage?.getByDid) return false;
+    const prior = await accounts.storage.getByDid(reserved.did);
+    if (prior?.status !== "departed") return false;
+    return Boolean(
+      await accounts.storage.hasPendingExternalMigration?.(reserved.did),
+    );
+  };
+  const assertExistingReservationValid = async (reserved, code, email) => {
+    if (code && reserved.code !== code)
+      fail("InvalidInviteCode", "Signup already reserved another invite");
+    const original = await db.get("entryway:invites", reserved.code);
+    if (!original || original.disabled)
+      fail("InvalidInviteCode", "Invite code is invalid");
+    if (
+      reserved.did &&
+      !(await accounts.storage.listByEmail(email)).some(
+        ({ did }) => did === reserved.did,
+      )
+    )
+      fail(
+        "InvalidInviteCode",
+        "The invitation was already used by another account",
+      );
+  };
   const reserveInvite = async (code, email) =>
     await db.transact(async () => {
       email = emailAddress(email);
       const reserved = await db.get("entryway:invite-reservations", email);
       if (reserved) {
-        if (code && reserved.code !== code)
-          fail("InvalidInviteCode", "Signup already reserved another invite");
-        const original = await db.get("entryway:invites", reserved.code);
-        if (!original || original.disabled)
-          fail("InvalidInviteCode", "Invite code is invalid");
-        if (
-          reserved.did &&
-          !(await accounts.storage.listByEmail(email)).some(
-            ({ did }) => did === reserved.did,
-          )
-        )
-          fail(
-            "InvalidInviteCode",
-            "The invitation was already used by another account",
-          );
-        // A reconciliation retry has the verified email and recorded assignment,
-        // but need not retain or re-present its original invitation secret.
-        return;
+        if (await isReturningDepartedReservation(reserved)) {
+          // A departed DID's completed invite reservation belongs to its prior
+          // hosting generation; returning via incoming arrival may present a
+          // fresh invite code (or none when invite codes are not required).
+          if (!code && !config.inviteCodeRequired) {
+            await db.delete("entryway:invite-reservations", email);
+            return;
+          }
+          if (!code) fail("InvalidInviteCode", "An invite code is required");
+        } else {
+          await assertExistingReservationValid(reserved, code, email);
+          // A reconciliation retry has the verified email and recorded assignment,
+          // but need not retain or re-present its original invitation secret.
+          return;
+        }
       }
       if (!code && !config.inviteCodeRequired) return;
       if (!code) fail("InvalidInviteCode", "An invite code is required");

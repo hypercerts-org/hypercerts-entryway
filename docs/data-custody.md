@@ -322,7 +322,7 @@ The following rules define the approved target policy for an account's source st
 
 #### What is implemented
 
-The database, verification, and reconciliation layers implement departure storage, credential cutoff, atomic settlement, persisted holds, and host-drain exclusion across all three approved single-host settlement lanes.
+The database, verification, and reconciliation layers implement departure storage, credential cutoff, atomic settlement across all three approved single-host lanes, persisted holds, host-drain exclusion, and staged public return.
 
 - **Storage.** Accounts track an internal `departed` status and a `hosting_generation` counter that advances on each settled host change. Generic account writes cannot create or modify a `departed` row.
   - Settled departures write one receipt per DID and generation in `account_departures`, discriminated by `custody_kind` (`cooperative-plc-sign` or `user-key-signed`).
@@ -358,14 +358,19 @@ The database, verification, and reconciliation layers implement departure storag
   - **Exclusions and lifecycle.** Entryway excludes `provisioning` accounts, accounts with active transfers or reservations, and accounts on unassociated hosts without creating a hold. Holds never auto-resolve or auto-expire; operators must reconcile them explicitly.
 - **Hosts.** Departure receipts and active holds protect source hosts during drains and retirement:
   - **Drain exclusion.** Host drains never select `departed` accounts or accounts with an active hold on `(did, hosting_generation)`. Drain admission refuses held accounts and cancels pre-existing unstarted drain items without mutating the account row.
-  - **Retained copies.** A `departed` account row and its receipt count together as one `retention` copy. That copy blocks host retirement until an operator releases retention.
+  - **Retained copies.** A `departed` account row and its receipt count together as one `retention` copy. That copy blocks host retirement until an operator releases retention. Returning to the same source host reclaims the retained deactivated actor and clears `retention.retainedSources` on that host. Returning to a different managed host keeps the source host's retained copy until an operator releases retention.
   - **Hold blockers.** An active `account_departure_holds` row counts as a `placement` reference on its source host. Entryway reports holds in `retirement.departureHolds` and `retirement.samples.departureHolds`, blocking retirement even after drain completion or retention release.
+- **Public return.** Settled `departed` accounts can return to Entryway through the staged `#5831` incoming migration path:
+  - **DID-only history admission.** Incoming arrival admits an existing row only when `status` is `departed` with no login binding and no active `account_departure_holds` row. Entryway matches strictly by DID, never by email or handle, and refuses foreign claims.
+  - **Atomic return placement.** Binding updates the existing `accounts` row from `departed` to `provisioning` and increments `hosting_generation` on both same-host and different-host returns. It atomically replaces same-DID email and handle claims and writes a fresh `account_bindings` row.
+  - **Same-host actor reuse.** On a former host with a retained deactivated actor (`checkAccountStatus().activated === false`), Entryway adopts its `#atproto` and `#atproto_kem` keys. Entryway skips `reserveSigningKey` and `createAccount` and updates the actor handle if changed.
+  - **Different-host return and activation checks.** Returning to another managed host runs the standard staged `reserveSigningKey` and `createAccount` flow. Activation verifies the canonical DID endpoint, `#atproto` signing key, and `#atproto_kem` key before restoring `active` status.
 - **Limits and policy differences.** The current implementation differs from the preceding target policy and has the following boundaries:
   - **Stateless PDS access tokens.** Settlement does not invalidate an access token verified statelessly by a stock PDS, even if first presented after settlement. Stock PDS instances accept those tokens until expiry.
   - **Fail-closed responses.** Unlike the target policy, revoked Entryway credentials fail closed with HTTP 400, 401, or 403 rather than returning HTTP 200 with `active: false`.
   - **Shared browser sessions.** Browser cutoff removes only the departed DID's `account_bindings` row and leaves shared Better Auth `session` rows intact for sibling DIDs.
   - **Held account credentials.** Held accounts keep their Entryway credentials usable until an operator reconciles them. Meanwhile, host drains exclude them and host retirement remains blocked.
-  - **No return authorization.** Settling a departure does not authorize the account to return.
+  - **No implicit return proof.** A `departed` DID row is history, never proof of control. Returning still requires current-source service authentication, verified destination browser proof, and valid PLC cutover.
 
 ## Decisions and open requirements
 
