@@ -1073,6 +1073,7 @@ test("D-CR-2 admits one refused unauthenticated destination probe inside transfe
     const exchanges = fakeExchanges();
     const recorder = record(exchanges);
     let transferStartSeq = null;
+    let transferEndSeq = null;
     const api = {
       load: () =>
         exchanges.emitRequest(
@@ -1116,6 +1117,9 @@ test("D-CR-2 admits one refused unauthenticated destination probe inside transfe
       startTransfer: () => {
         transferStartSeq = recorder.position();
       },
+      endTransfer: () => {
+        transferEndSeq = recorder.position();
+      },
       targetPost: ({
         headers = {},
         status = 400,
@@ -1146,6 +1150,7 @@ test("D-CR-2 admits one refused unauthenticated destination probe inside transfe
     return evaluateSpacesAdmission(snapshot, marks, {
       ...options,
       ...(options.useTransferStartSeq ? { transferStartSeq } : {}),
+      ...(options.useTransferEndSeq ? { transferEndSeq } : {}),
     });
   };
 
@@ -1321,7 +1326,53 @@ test("D-CR-2 admits one refused unauthenticated destination probe inside transfe
     assert.deepEqual([verdict.ok, verdict.rule], [false, expectedRule], label);
   }
 
+  // Admitted: 1 pre-transfer probe + 1 refused probe bounded inside [start, end).
+  const boundedInTransfer = await runScenario(
+    (api) => {
+      api.load();
+      api.session();
+      api.managedPost();
+      api.managedRead();
+      api.chooseDestination();
+      api.targetPost();
+      api.startTransfer();
+      api.targetPost();
+      api.endTransfer();
+    },
+    { useTransferStartSeq: true, useTransferEndSeq: true },
+  );
+  assert.equal(boundedInTransfer.ok, true);
+  assert.equal(boundedInTransfer.counts.targetPosts, 2);
+
+  // Refused: destination probe sent AFTER transferEndSeq even when 0 probes
+  // occurred during the transfer window.
+  const postTransferProbe = await runScenario(
+    (api) => {
+      api.load();
+      api.session();
+      api.managedPost();
+      api.managedRead();
+      api.chooseDestination();
+      api.targetPost();
+      api.startTransfer();
+      api.endTransfer();
+      api.targetPost();
+    },
+    { useTransferStartSeq: true, useTransferEndSeq: true },
+  );
+  assert.deepEqual(
+    [postTransferProbe.ok, postTransferProbe.rule],
+    [false, "space-target-post-repeated"],
+  );
+
   assert.throws(() =>
     evaluateSpacesAdmission([], [], { transferStartSeq: "not-a-number" }),
+  );
+  assert.throws(() => evaluateSpacesAdmission([], [], { transferEndSeq: 10 }));
+  assert.throws(() =>
+    evaluateSpacesAdmission([], [], {
+      transferStartSeq: 10,
+      transferEndSeq: 9,
+    }),
   );
 });

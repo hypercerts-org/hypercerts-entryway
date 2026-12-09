@@ -367,7 +367,7 @@ function launch() {
   );
   spendHostDepartureGuard(hostGuard(sandbox), project, started);
   const expectSettled =
-    process.env.OUTGOING_MOOVER_EXPECT_SETTLED === "0" ? "0" : "1";
+    process.env.OUTGOING_MOOVER_EXPECT_SETTLED === "1" ? "1" : "0";
   // No arbitrary Playwright flags, no output of raw Docker/browser errors.
   const result = spawnSync(
     "docker",

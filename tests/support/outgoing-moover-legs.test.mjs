@@ -2614,6 +2614,7 @@ test("the wrong origin's answered read is a zero-move foreign response unless th
 async function recordDepartureTransfer({
   preTransferProbes = 1,
   inTransferProbes = [{}],
+  postTransferProbes = [],
   extraEmit,
 } = {}) {
   const ex = fakeExchanges();
@@ -2664,6 +2665,8 @@ async function recordDepartureTransfer({
     `${runtime.managed}/xrpc/com.atproto.identity.requestPlcOperationSignature`,
     { status: 200 },
   );
+  const transferEndSeq = recorder.position();
+  for (const probe of postTransferProbes) emitTargetProbe(probe);
   extraEmit?.(ex);
   const records = await recorder.snapshot();
   const operationAttempts = records
@@ -2682,6 +2685,7 @@ async function recordDepartureTransfer({
     records,
     destinationMarks: recorder.destinationMarks(),
     transferStartSeq,
+    transferEndSeq,
     operationAttempts,
   };
 }
@@ -2841,6 +2845,36 @@ test("D-CR-2 admitDepartureSpacesOperations strips only admitted Spaces probes a
         { transferStartSeq: extraSpace.transferStartSeq },
       ),
     /space-other-method/,
+  );
+
+  // Refused: destination probe sent after transferEndSeq even with 0 probes
+  // inside transfer.
+  const postTransfer = await recordDepartureTransfer({
+    inTransferProbes: [],
+    postTransferProbes: [{}],
+  });
+  const postTransferLeg = spacesLeg(
+    postTransfer.records,
+    postTransfer.destinationMarks,
+    {
+      transferStartSeq: postTransfer.transferStartSeq,
+      transferEndSeq: postTransfer.transferEndSeq,
+    },
+  );
+  assert.equal(postTransferLeg.ok, false);
+  assert.equal(postTransferLeg.step, "await-space-target-post-repeated");
+  assert.throws(
+    () =>
+      admitDepartureSpacesOperations(
+        postTransfer.operationAttempts,
+        postTransfer.records,
+        postTransfer.destinationMarks,
+        {
+          transferStartSeq: postTransfer.transferStartSeq,
+          transferEndSeq: postTransfer.transferEndSeq,
+        },
+      ),
+    /space-target-post-repeated/,
   );
 
   // Refused: control-style zeroMoveLeg (spacesJudgedByRun: false) stays fail-closed

@@ -116,6 +116,7 @@ function browserTraffic(page, access, source, did) {
   let foreignResponse = false;
   let signingStarted = false;
   let transferStartSeq = null;
+  let transferEndSeq = null;
   let statsRequests = 0;
   page.on("request", (request) => {
     const { origin, pathname } = new URL(request.url());
@@ -197,8 +198,12 @@ function browserTraffic(page, access, source, did) {
     markDestinationChosen: () => recorder.markDestinationChosen(),
     destinationMarks: () => recorder.destinationMarks(),
     transferStartSeq: () => transferStartSeq,
+    transferEndSeq: () => transferEndSeq,
     beginTransfer() {
       transferStartSeq = recorder.position();
+    },
+    endTransfer() {
+      transferEndSeq = recorder.position();
     },
     beginSigning() {
       signingStarted = true;
@@ -217,7 +222,7 @@ function browserTraffic(page, access, source, did) {
         operationRequests.map((attempt) => describe(attempt, records)),
         records,
         recorder.destinationMarks(),
-        { transferStartSeq },
+        { transferStartSeq, transferEndSeq },
       );
       assert.equal(foreignResponse, false);
       assert.equal(operationRequests.length, length);
@@ -392,7 +397,6 @@ async function assertPostSettlementRetainedSourceRefusals({
   sourceSession,
   appPassword,
   appPasswordSession,
-  preCutoverServiceAuth,
   oauthProbe,
   dpopNonces,
   deleteProofToken,
@@ -453,20 +457,10 @@ async function assertPostSettlementRetainedSourceRefusals({
   );
   note("post-settlement-credential=oauth-dpop state=denied");
 
-  // Service-auth JWTs targeting Entryway's authenticated checkAccountStatus
-  // endpoint (aud: entrywayServiceDid).
-  assert.ok(
-    jwtExp(preCutoverServiceAuth) * 1000 > Date.now(),
-    "pre-cutover service-auth token must still be unexpired when refused after settlement",
-  );
-  assertRefused(
-    await call(entryway, "com.atproto.server.checkAccountStatus", {
-      token: preCutoverServiceAuth,
-    }),
-    "pre-cutover-service-auth",
-  );
-  note("post-settlement-credential=pre-cutover-service-auth state=denied");
-
+  // Destination-issued service-auth JWT targeting Entryway's authenticated
+  // checkAccountStatus endpoint (aud: entrywayServiceDid). Signed by the
+  // active destination repository key so signature verification succeeds and
+  // exact 401 AccountNotFound proves the departed-account guard ran.
   const destServiceAuth = responseBody(
     await call(destination, "com.atproto.server.getServiceAuth", {
       token: destinationSession.accessJwt,
@@ -563,6 +557,20 @@ async function assertPostSettlementRetainedSourceRefusals({
 
   // Zero source or PLC mutations after every retained-source probe.
   assert.equal(await repoStatus(source, did), "deactivated");
+  const authenticatedRepo = await call(source, "com.atproto.sync.getRepo", {
+    token: sourceSession.accessJwt,
+    params: { did },
+  });
+  assert.ok(
+    isPostSettlementRefusal(
+      authenticatedRepo.status,
+      errorName(authenticatedRepo),
+    ) ||
+      (authenticatedRepo.status === 400 &&
+        errorName(authenticatedRepo) === "RepoDeactivated"),
+    `authenticated getRepo must refuse after settlement (status=${authenticatedRepo.status} error=${errorName(authenticatedRepo)})`,
+  );
+  note("post-settlement-export=authenticated state=denied");
   const publicRepo = await call(source, "com.atproto.sync.getRepo", {
     params: { did },
   });
@@ -866,6 +874,7 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
         exact: true,
       })
       .waitFor({ timeout: 90_000 });
+    traffic.endTransfer();
     const transferOperations = [
       [destination, "server.createAccount"],
       [destination, "repo.importRepo"],
@@ -1082,7 +1091,27 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       expected,
       { read, initial },
     );
-    const expectSettled = process.env.OUTGOING_MOOVER_EXPECT_SETTLED !== "0";
+    // The pre-cutover service-auth JWT was signed with the retired managed
+    // repository key. Entryway verifies its signature against the current PLC
+    // document before checking account status, so 401 InvalidToken is evidence
+    // of signing-key retirement rather than settlement.
+    assert.ok(
+      jwtExp(preCutoverServiceAuth) * 1000 > Date.now(),
+      "pre-cutover service-auth token must still be unexpired when verified for key retirement",
+    );
+    const retiredServiceAuthRefusal = await call(
+      access.entrywayUrl,
+      "com.atproto.server.checkAccountStatus",
+      { token: preCutoverServiceAuth },
+    );
+    assert.equal(
+      retiredServiceAuthRefusal.status,
+      401,
+      `pre-cutover service-auth must refuse as retired key (status=${retiredServiceAuthRefusal.status} error=${errorName(retiredServiceAuthRefusal)})`,
+    );
+    assert.equal(errorName(retiredServiceAuthRefusal), "InvalidToken");
+    note("post-cutover-key-retirement=pre-cutover-service-auth state=denied");
+    const expectSettled = process.env.OUTGOING_MOOVER_EXPECT_SETTLED === "1";
     const { settled, freshPasswordAttempt } = await waitForDepartureSettlement(
       source,
       did,
@@ -1101,7 +1130,6 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
         sourceSession,
         appPassword,
         appPasswordSession,
-        preCutoverServiceAuth,
         oauthProbe,
         dpopNonces,
         deleteProofToken,
@@ -1126,6 +1154,7 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     assert.ok(
       spacesLeg(await traffic.snapshot(), traffic.destinationMarks(), {
         transferStartSeq: traffic.transferStartSeq(),
+        transferEndSeq: traffic.transferEndSeq(),
       }).ok,
     );
     await browser.close();

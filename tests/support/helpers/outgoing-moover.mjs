@@ -569,12 +569,16 @@ export async function acquireLoopbackOAuthSession({
     () => rejectCallback(new Error("Loopback OAuth probe callback timed out")),
     callbackTimeoutMs,
   );
+  const loopbackPattern = `${loopbackRedirectUri}**`;
+  const onLoopbackRoute = async (route) => {
+    clearTimeout(timer);
+    resolveCallback(new URL(route.request().url()));
+    await route.abort();
+  };
+  let routeRegistered = false;
   try {
-    await page.route(`${loopbackRedirectUri}**`, async (route) => {
-      clearTimeout(timer);
-      resolveCallback(new URL(route.request().url()));
-      await route.abort();
-    });
+    await page.route(loopbackPattern, onLoopbackRoute);
+    routeRegistered = true;
     const authUrl = await client.authorize(issuer, {
       scope,
       redirect_uri: loopbackRedirectUri,
@@ -624,6 +628,8 @@ export async function acquireLoopbackOAuthSession({
     };
   } finally {
     clearTimeout(timer);
+    if (routeRegistered)
+      await page.unroute(loopbackPattern, onLoopbackRoute).catch(() => {});
   }
 }
 

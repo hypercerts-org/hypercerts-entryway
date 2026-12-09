@@ -495,7 +495,11 @@ export function resourceNonceLeg(records) {
 export function spacesLeg(
   records,
   destinationMarks,
-  { allowTransferDestinationProbe = false, transferStartSeq = null } = {},
+  {
+    allowTransferDestinationProbe = false,
+    transferStartSeq = null,
+    transferEndSeq = null,
+  } = {},
 ) {
   const ofKind = (kind) => records.filter((record) => record.kind === kind);
   const { mayBePrecededBy } = forkSurface.spaces.perLoadWithSession.managedRead;
@@ -513,6 +517,7 @@ export function spacesLeg(
     const admission = evaluateSpacesAdmission(records, destinationMarks, {
       allowTransferDestinationProbe,
       transferStartSeq,
+      transferEndSeq,
     });
     reach(admission.ok ? "await-spaces-admission" : `await-${admission.rule}`);
     assert.ok(admission.ok, "the per-load Spaces admission holds");
@@ -570,11 +575,12 @@ export function admitDepartureSpacesOperations(
   attempts,
   records,
   destinationMarks = [],
-  { transferStartSeq = null } = {},
+  { transferStartSeq = null, transferEndSeq = null } = {},
 ) {
   const admission = evaluateSpacesAdmission(records, destinationMarks, {
     allowTransferDestinationProbe: transferStartSeq !== null,
     transferStartSeq,
+    transferEndSeq,
   });
   assert.ok(
     admission.ok,

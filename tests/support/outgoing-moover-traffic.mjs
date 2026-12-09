@@ -438,15 +438,21 @@ const isNonceChallenge = (entry) =>
 // when a limit is exceeded, or null when the load conforms.
 function checkLoadTargetCounts(
   targets,
-  { allowTransferProbe, transferStartSeq, transferTargetPosts },
+  { allowTransferProbe, transferStartSeq, transferEndSeq, transferTargetPosts },
 ) {
   if (transferStartSeq !== null) {
     const preTransfer = targets.filter(
       (target) => target.seq < transferStartSeq,
     );
     const inTransfer = targets.filter(
-      (target) => target.seq >= transferStartSeq,
+      (target) =>
+        target.seq >= transferStartSeq &&
+        (transferEndSeq === null || target.seq < transferEndSeq),
     );
+    const postTransfer =
+      transferEndSeq === null
+        ? []
+        : targets.filter((target) => target.seq >= transferEndSeq);
     if (preTransfer.length > targetPost.maxPerDestinationUrl)
       return {
         offender: preTransfer[targetPost.maxPerDestinationUrl],
@@ -455,6 +461,11 @@ function checkLoadTargetCounts(
     if (transferTargetPosts + inTransfer.length > 1)
       return {
         offender: inTransfer[Math.max(0, 1 - transferTargetPosts)],
+        transferTargetPosts,
+      };
+    if (postTransfer.length > 0)
+      return {
+        offender: postTransfer[0],
         transferTargetPosts,
       };
     return {
@@ -494,13 +505,27 @@ function checkLoadTargetCounts(
 export function evaluateSpacesAdmission(
   records,
   destinationMarks = [],
-  { allowTransferDestinationProbe = false, transferStartSeq = null } = {},
+  {
+    allowTransferDestinationProbe = false,
+    transferStartSeq = null,
+    transferEndSeq = null,
+  } = {},
 ) {
   if (transferStartSeq !== null)
     assert.ok(
       Number.isInteger(transferStartSeq),
       "transferStartSeq must be an integer",
     );
+  if (transferEndSeq !== null) {
+    assert.ok(
+      Number.isInteger(transferEndSeq),
+      "transferEndSeq must be an integer",
+    );
+    assert.ok(
+      transferStartSeq !== null && transferEndSeq >= transferStartSeq,
+      "transferEndSeq requires transferStartSeq and must not precede it",
+    );
+  }
   const allowTransferProbe =
     allowTransferDestinationProbe || transferStartSeq !== null;
   const forkLoad = (entry) => entry.navigation && entry.role === "fork";
@@ -627,6 +652,7 @@ export function evaluateSpacesAdmission(
     const targetCheck = checkLoadTargetCounts(targets, {
       allowTransferProbe,
       transferStartSeq,
+      transferEndSeq,
       transferTargetPosts,
     });
     if (targetCheck.offender !== null)
