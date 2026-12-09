@@ -46,6 +46,9 @@ import { createAccounts } from "../../dist/src/compose-accounts.mjs";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 import { seedRegistry } from "../support/registry-fixture.mjs";
 import { departureHold } from "../support/departure-fixture-rows.mjs";
+import { createAccountDepartureSettlement } from "../../dist/src/database/drizzle/account-departure.js";
+import { snapshotPdsRegistryVerifier } from "../../dist/src/pds/registry-targets.mjs";
+import { validateAuditObservation } from "../../dist/src/plc/observations.js";
 import { createAccountMigration } from "../../dist/src/features/pds-migration/move-between-pds.mjs";
 import { createActiveDidTransferStore } from "../../dist/src/database/drizzle/active-did-transfer.js";
 import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.js";
@@ -2121,6 +2124,7 @@ async function signedFor(f, did, request, { refused = false } = {}) {
   });
   const account = await f.accounts.get(did);
   assert.ok(account);
+  let signedOperation;
   if (refused === "invalid-token" || refused === true) {
     await assert.rejects(
       plcOps.signPlcOperation(account, { token: "wrong-token", ...request }),
@@ -2137,6 +2141,7 @@ async function signedFor(f, did, request, { refused = false } = {}) {
       ...request,
     });
     assert.ok(result?.operation);
+    signedOperation = result.operation;
   }
   const [operation] = (await f.db.read("authority_operations")).filter(
     (row) => !before.has(row.id),
@@ -2156,6 +2161,7 @@ async function signedFor(f, did, request, { refused = false } = {}) {
   return {
     operation,
     signed,
+    signedOperation,
     record,
     events: history.filter((row) => row.kind === "observed"),
     nullifiedEvents: history.filter((row) => row.kind === "nullified"),
@@ -5501,6 +5507,252 @@ test("persisted departure holds emit a placement reference, refuse moveForDrain,
       ),
     "account is departed while hold exists": () =>
       f.run(sql`UPDATE accounts SET status = 'departed' WHERE did = ${did}`),
+  };
+  for (const [name, change] of Object.entries(alterations))
+    await t.test(name, () => refusedThen(f, f.proof, change, UNMAPPED));
+});
+
+test("historical account_departures receipts decode on returned accounts while missing current-gen or future-gen receipts fail closed", async (t) => {
+  const f = await world(t, { moves: {} });
+  const { did } = f.signups.one;
+  const [initialBinding] = await f.db.read("account_bindings", {
+    where: sql`did = ${did}`,
+    limit: 1,
+  });
+  const [externalRotation, externalRepo] = await Promise.all([
+    Secp256k1Keypair.create(),
+    Secp256k1Keypair.create(),
+  ]);
+  const release = await signedFor(f, did, {
+    rotationKeys: [externalRotation.did()],
+    verificationMethods: { atproto: externalRepo.did() },
+    services: {
+      atproto_pds: {
+        type: "AtprotoPersonalDataServer",
+        endpoint: "https://outside.example",
+      },
+    },
+  });
+  const moveOp = release.signedOperation;
+  const moveCid = String(await cidForCbor(moveOp));
+  const log = await f.accounts.plcClient.getAuditableLog(did);
+  await f.accounts.plcClient.sendOperation(did, moveOp);
+  const departedLog = await f.accounts.plcClient.getAuditableLog(did);
+  const [regRef] = await f.db.read("key_value_state", {
+    where: sql`namespace = 'registration:host-references' AND key = ${did}`,
+    limit: 1,
+  });
+  const regOpId = JSON.parse(regRef.value).operationId;
+  const [hostRev] = await f.db.read("pds_host_revisions", {
+    where: sql`host_id = 'one' AND revision = 1`,
+    limit: 1,
+  });
+  const settlement = createAccountDepartureSettlement(
+    {
+      db: f.db,
+      ownership: f.accounts.ownership,
+      directoryUrl: f.accounts.plcClient.url,
+      placement: f.accounts.placement,
+      registryVerifier: snapshotPdsRegistryVerifier(f.seeded.verifier),
+    },
+    async (expected, admit) => {
+      const now = await f.db.databaseTime();
+      const observation = await validateAuditObservation(
+        did,
+        departedLog,
+        expected.claim.operationId,
+        f.accounts.plcClient.url,
+      );
+      await admit({
+        did,
+        hostingGeneration: expected.hostingGeneration,
+        custody: {
+          kind: "cooperative-plc-sign",
+          registrationOperationId: regOpId,
+          placementAnchorCid: log[0].cid,
+          signingEventId: release.signed.id,
+          signingOperationId: release.operation.id,
+          preSignObservationId: release.observations[0].id,
+          predecessorCid: log.at(-1).cid,
+          moveCid,
+          observation,
+        },
+        inactive: {
+          method: "com.atproto.admin.getAccountInfo",
+          did,
+          hostId: "one",
+          effectiveRevision: 1,
+          serviceDid: hostRev.service_did,
+          requestOrigin: new URL(hostRev.internal_url).origin,
+          verifierPolicyGeneration: expected.source.verifierPolicyGeneration,
+          verifierPolicyFingerprint: expected.source.verifierPolicyFingerprint,
+          deactivatedAt: new Date(now).toISOString(),
+        },
+        bracket: {
+          headBefore: observation.snapshot.headCid,
+          headAfter: observation.snapshot.headCid,
+          beforeReadAtMs: now,
+          inactiveReadAtMs: now,
+          afterReadAtMs: now,
+        },
+      });
+    },
+  );
+  const settled = await settlement.observeAndSettle(did);
+  assert.equal(settled.kind, "applied");
+
+  // Simulate same-host public return to `one` at hosting_generation 2, with a
+  // real PLC return operation restoring Entryway's custody on `one`.
+  const { sig: _anchorSig, ...anchorUnsigned } = log[0].operation;
+  const returnOp = await plc.signOperation(
+    { ...anchorUnsigned, prev: moveCid },
+    externalRotation,
+  );
+  await f.accounts.plcClient.sendOperation(did, returnOp);
+
+  const [departedRow] = await f.db.read("accounts", {
+    where: sql`did = ${did}`,
+    limit: 1,
+  });
+  // Historical gen-1 receipt decodes cleanly on different-host public return
+  // (`one` -> departed gen 1 -> returned to `two` at gen 2): unrelated host
+  // `three` passes, `one` is retention only, and `two` refuses as placement.
+  const diffHostData = {
+    ...JSON.parse(departedRow.data),
+    pdsId: "two",
+    pdsUrl: "https://two.example/",
+    pdsRevision: 1,
+    status: "active",
+  };
+  await f.db.update(
+    "accounts",
+    {
+      pds_id: "two",
+      status: "active",
+      hosting_generation: 2,
+      data: JSON.stringify(diffHostData),
+    },
+    sql`did = ${did}`,
+  );
+  await f.guard("three");
+  await f.proof("three");
+  await f.db.transact(() =>
+    assertNoPdsHostReferences(f.db, "one", new Set(["placement"])),
+  );
+  await assert.rejects(
+    f.db.transact(() =>
+      assertNoPdsHostReferences(
+        f.db,
+        "one",
+        new Set(["placement", "retention"]),
+      ),
+    ),
+    EXISTS,
+  );
+  await assert.rejects(
+    f.db.transact(() =>
+      assertNoPdsHostReferences(f.db, "two", new Set(["placement"])),
+    ),
+    EXISTS,
+  );
+  // Tampering host revision or URL on a different-host return still fails closed.
+  await refusedThen(
+    f,
+    f.proof,
+    () =>
+      f.db.update(
+        "accounts",
+        {
+          data: JSON.stringify({
+            ...diffHostData,
+            pdsUrl: "https://wrong.example/",
+          }),
+        },
+        sql`did = ${did}`,
+      ),
+    UNMAPPED,
+  );
+
+  // Restore same-host public return on `one` at hosting_generation 2.
+  const returnedData = {
+    ...JSON.parse(departedRow.data),
+    status: "active",
+  };
+  await f.db.update(
+    "accounts",
+    {
+      pds_id: "one",
+      status: "active",
+      hosting_generation: 2,
+      data: JSON.stringify(returnedData),
+    },
+    sql`did = ${did}`,
+  );
+  if (initialBinding)
+    await f.db.insert("account_bindings", {
+      did,
+      user_id: initialBinding.user_id,
+    });
+  // Historical gen-1 receipt decodes cleanly on same-host return: unrelated host `three`
+  // passes, and `one` refuses as `placement` (not separate retention).
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(
+    f.db.transact(() =>
+      assertNoPdsHostReferences(f.db, "one", new Set(["placement"])),
+    ),
+    EXISTS,
+  );
+
+  // Move the returned account from `one` to `two` via a real managed move (gen 3),
+  // exercising a historical gen-1 receipt whose source_host_id (`one`) differs from
+  // the account's current host (`two`).
+  await f.migration.importAccount(f.owner(did), { did, pdsId: "two" });
+  const [movedRow] = await f.db.read("accounts", {
+    where: sql`did = ${did}`,
+    limit: 1,
+  });
+  assert.equal(movedRow.pds_id, "two");
+  assert.equal(movedRow.hosting_generation, 3);
+  const movedData = JSON.parse(movedRow.data);
+  await f.guard("three");
+  await f.proof("three");
+  await f.db.transact(() =>
+    assertNoPdsHostReferences(f.db, "one", new Set(["placement"])),
+  );
+  await assert.rejects(
+    f.db.transact(() =>
+      assertNoPdsHostReferences(
+        f.db,
+        "one",
+        new Set(["placement", "retention"]),
+      ),
+    ),
+    EXISTS,
+  );
+  await assert.rejects(
+    f.db.transact(() =>
+      assertNoPdsHostReferences(f.db, "two", new Set(["placement"])),
+    ),
+    EXISTS,
+  );
+
+  // Tampering cases fail closed as UNMAPPED.
+  const alterations = {
+    "active account at same hosting_generation as receipt": () =>
+      f.run(sql`UPDATE accounts SET hosting_generation = 1 WHERE did = ${did}`),
+    "departed account missing current-generation receipt": () =>
+      f.run(
+        sql`UPDATE accounts SET status = 'departed', data = ${JSON.stringify({ ...movedData, status: "departed" })} WHERE did = ${did}`,
+      ),
+    "receipt has future hosting_generation": () =>
+      f.run(
+        sql`UPDATE account_departures SET hosting_generation = 4 WHERE did = ${did}`,
+      ),
+    "account data status disagrees with column on returned account": () =>
+      f.run(
+        sql`UPDATE accounts SET data = ${JSON.stringify({ ...movedData, status: "deactivated" })} WHERE did = ${did}`,
+      ),
   };
   for (const [name, change] of Object.entries(alterations))
     await t.test(name, () => refusedThen(f, f.proof, change, UNMAPPED));

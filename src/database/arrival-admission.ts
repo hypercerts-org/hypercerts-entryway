@@ -15,7 +15,11 @@ export function createArrivalAdmission({
   readonly db: DatabaseExecutor;
   readonly arrivals: ArrivalTransactor;
   readonly invitation: {
-    reserveInvite(code: unknown, email: string): Promise<void>;
+    reserveInvite(
+      code: unknown,
+      email: string,
+      options?: { readonly returningDid?: string },
+    ): Promise<void>;
     completeInvite(account: { email: string; did: string }): Promise<void>;
   };
 }) {
@@ -60,6 +64,7 @@ export function createArrivalAdmission({
             await invitation.reserveInvite(
               input.inviteCode,
               aggregate.arrival.email,
+              { returningDid: aggregate.arrival.did },
             );
           return result;
         }),

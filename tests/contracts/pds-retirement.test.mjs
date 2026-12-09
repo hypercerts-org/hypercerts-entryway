@@ -1718,3 +1718,53 @@ test(
     await f.db.transact(() => assertNoPdsHostReferences(f.db, "other"));
   },
 );
+
+test(
+  "a settled departure receipt remains proof-decodable as historical after same-host return and clears source retainedSources",
+  { timeout },
+  async (t) => {
+    const f = await fixture(t);
+    const receipt = await settleDeparture(f, "host");
+    // Same-host return to `host` at hosting_generation 2.
+    await f.db.update(
+      "accounts",
+      {
+        pds_id: "host",
+        status: "active",
+        hosting_generation: 2,
+        data: JSON.stringify({
+          did: receipt.did,
+          email: "leaver@example.test",
+          handle: "leaver.example.test",
+          pdsId: "host",
+          pdsUrl: `${urlFor("host")}/`,
+          pdsRevision: 1,
+          status: "active",
+        }),
+      },
+      eq(f.db.tables.accounts.did, receipt.did),
+    );
+    const sourceReport = await f.report("host");
+    assert.equal(sourceReport.placements.active, 1);
+    assert.equal(sourceReport.retention.retainedSources, 0);
+    assert.deepEqual(sourceReport.samples.retainedSources, []);
+    // Unrelated host decodes the historical receipt cleanly; `host` refuses as placement.
+    await f.db.transact(() => assertNoPdsHostReferences(f.db, "other"));
+    await assert.rejects(
+      f.db.transact(() =>
+        assertNoPdsHostReferences(f.db, "host", new Set(["placement"])),
+      ),
+      EXISTS,
+    );
+    // Reverting hosting_generation to match the receipt while active fails closed as unmapped.
+    await f.db.update(
+      "accounts",
+      { hosting_generation: 1 },
+      eq(f.db.tables.accounts.did, receipt.did),
+    );
+    await assert.rejects(
+      f.db.transact(() => assertNoPdsHostReferences(f.db, "other")),
+      UNMAPPED_REFERENCES,
+    );
+  },
+);

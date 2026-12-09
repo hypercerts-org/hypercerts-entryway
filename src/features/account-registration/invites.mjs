@@ -36,30 +36,83 @@ export async function createInvites({ db, config, accounts }) {
       )
       .map(({ remaining, ...code }) => code),
   });
-  const reserveInvite = async (code, email) =>
+  const isReturningDepartedReservation = async (reserved, returningDid) => {
+    if (!returningDid || reserved.did !== returningDid) return false;
+    if (!accounts.storage?.getByDid) return false;
+    const prior = await accounts.storage.getByDid(reserved.did);
+    if (prior?.status !== "departed") return false;
+    return Boolean(
+      await accounts.storage.hasPendingExternalMigration?.(reserved.did),
+    );
+  };
+  const assertExistingReservationValid = async (reserved, code, email) => {
+    if (code && reserved.code !== code)
+      fail("InvalidInviteCode", "Signup already reserved another invite");
+    const original = await db.get("entryway:invites", reserved.code);
+    if (!original || original.disabled)
+      fail("InvalidInviteCode", "Invite code is invalid");
+    if (
+      reserved.did &&
+      !(await accounts.storage.listByEmail(email)).some(
+        ({ did }) => did === reserved.did,
+      )
+    )
+      fail(
+        "InvalidInviteCode",
+        "The invitation was already used by another account",
+      );
+  };
+  const handleExistingReservation = async (
+    reserved,
+    code,
+    email,
+    returningDid,
+  ) => {
+    if (await isReturningDepartedReservation(reserved, returningDid)) {
+      // A departed DID's completed invite reservation belongs to its prior
+      // hosting generation; delete it inside the transaction and fall through
+      // so any later invite error rolls the delete back.
+      await db.delete("entryway:invite-reservations", email);
+      return "cleared";
+    }
+    await assertExistingReservationValid(reserved, code, email);
+    // A reconciliation retry has the verified email and recorded assignment,
+    // but need not retain or re-present its original invitation secret.
+    return "reused";
+  };
+  const clearStaleReturningReservations = async (
+    returningDid,
+    currentEmail,
+  ) => {
+    if (!returningDid || !accounts.storage?.getByDid) return;
+    const prior = await accounts.storage.getByDid(returningDid);
+    if (prior?.status !== "departed") return;
+    if (!(await accounts.storage.hasPendingExternalMigration?.(returningDid)))
+      return;
+    const staleKeys = (await db.list("entryway:invite-reservations"))
+      .filter(
+        ({ key, value }) => key !== currentEmail && value?.did === returningDid,
+      )
+      .map(({ key }) => key);
+    if (staleKeys.length > 0)
+      await db.deleteMany("entryway:invite-reservations", staleKeys);
+  };
+  const reserveInvite = async (code, email, { returningDid } = {}) =>
     await db.transact(async () => {
       email = emailAddress(email);
       const reserved = await db.get("entryway:invite-reservations", email);
-      if (reserved) {
-        if (code && reserved.code !== code)
-          fail("InvalidInviteCode", "Signup already reserved another invite");
-        const original = await db.get("entryway:invites", reserved.code);
-        if (!original || original.disabled)
-          fail("InvalidInviteCode", "Invite code is invalid");
-        if (
-          reserved.did &&
-          !(await accounts.storage.listByEmail(email)).some(
-            ({ did }) => did === reserved.did,
-          )
-        )
-          fail(
-            "InvalidInviteCode",
-            "The invitation was already used by another account",
-          );
-        // A reconciliation retry has the verified email and recorded assignment,
-        // but need not retain or re-present its original invitation secret.
+      if (
+        reserved &&
+        (await handleExistingReservation(
+          reserved,
+          code,
+          email,
+          returningDid,
+        )) === "reused"
+      )
         return;
-      }
+      if (returningDid)
+        await clearStaleReturningReservations(returningDid, email);
       if (!code && !config.inviteCodeRequired) return;
       if (!code) fail("InvalidInviteCode", "An invite code is required");
       const row = await db.get("entryway:invites", code);

@@ -4,6 +4,7 @@ import {
   custodyKey,
   object,
   only,
+  revisionKey,
   unmapped,
   type HostReference,
   type ObservationEntry,
@@ -207,19 +208,92 @@ function placingReservation(context: ProofContext, did: string): Reservation {
   return unmapped();
 }
 
+function hasManagedMoveAfterDeparture(
+  context: ProofContext,
+  did: string,
+  reservation: Reservation,
+  departureMoveCid: string,
+): boolean {
+  if (reservation.purpose === "registration") return false;
+  // Walk backward from the current surviving head: if we hit the reservation's
+  // signed custody record before reaching the departure move CID, a managed
+  // move placed the account after that departure.
+  const surviving = survivingCustodyRecords(context, did);
+  const survivingByCid = new Map(
+    surviving.map((record) => [record.cid, record]),
+  );
+  const named = new Set(
+    surviving.map((record) => object(record.operation).prev),
+  );
+  const heads = surviving.filter((record) => !named.has(record.cid));
+  const seen = new Set<string>();
+  let record = heads.length === 1 ? heads[0] : undefined;
+  while (record && !seen.has(record.cid)) {
+    if (record.cid === departureMoveCid) return false;
+    seen.add(record.cid);
+    const operationId = context.signedByKey.get(
+      custodyKey(did, record.cid),
+    )?.operation_id;
+    if (operationId === reservation.operation_id) return true;
+    const { prev } = object(record.operation);
+    record = typeof prev === "string" ? survivingByCid.get(prev) : undefined;
+  }
+  return false;
+}
+
 /**
  * The account row is on the host of the operation that placed the account,
- * with the revision and public target that operation reserved.
+ * with the revision and public target that operation reserved. When a decoded
+ * historical departure receipt exists from an earlier hosting generation and
+ * no subsequent managed move replaced it, the account returned publicly at a
+ * higher generation and must still point to an associated host revision whose
+ * saved fields agree.
  */
 export function assertAccountPlaced(context: ProofContext, did: string): void {
   const reservation = placingReservation(context, did);
   const account = context.accountsByDid.get(did);
   const data = account && object(account.data);
+  if (!account || !data || data.did !== did) unmapped();
+  let latestHistoricalDeparture: StoredRow<"account_departures"> | undefined;
+  for (const receipt of context.departures) {
+    if (
+      receipt.did !== did ||
+      receipt.hosting_generation >= account.hosting_generation
+    )
+      continue;
+    if (
+      !latestHistoricalDeparture ||
+      receipt.hosting_generation > latestHistoricalDeparture.hosting_generation
+    )
+      latestHistoricalDeparture = receipt;
+  }
   if (
-    !account ||
-    !data ||
+    latestHistoricalDeparture &&
+    !hasManagedMoveAfterDeparture(
+      context,
+      did,
+      reservation,
+      latestHistoricalDeparture.move_cid,
+    )
+  ) {
+    const revision =
+      typeof data.pdsRevision === "number" &&
+      Number.isSafeInteger(data.pdsRevision)
+        ? context.revisionsByKey.get(
+            revisionKey(account.pds_id, data.pdsRevision),
+          )
+        : undefined;
+    if (
+      !revision ||
+      !context.associated.has(revisionKey(account.pds_id, revision.revision)) ||
+      data.pdsId !== account.pds_id ||
+      data.pdsUrl !== revision.public_url
+    )
+      unmapped();
+    return;
+  }
+  if (
     account.pds_id !== reservation.host_id ||
-    data.did !== did ||
     data.pdsId !== reservation.host_id ||
     data.pdsRevision !== reservation.revision ||
     data.pdsUrl !== reservation.public_target

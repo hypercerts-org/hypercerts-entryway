@@ -194,6 +194,7 @@ export function createAuthenticatedArrival({
           "incoming-reservation",
           "incoming-kem-reservation",
           "incoming-creation",
+          "incoming-reuse-handle",
           "incoming-pause",
           "incoming-activation",
         ],

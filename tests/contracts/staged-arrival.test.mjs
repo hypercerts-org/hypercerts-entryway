@@ -660,6 +660,31 @@ test("a staged submit names the KEM key the destination reports and refuses the 
     destinationKem,
   );
   assert.equal(f.publicationAttempts.length, 1);
+  // Activation also verifies canonical #atproto_kem against the destination's reported key.
+  const wrongKem = (await P256Keypair.create()).did();
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const method = new URL(url).pathname.split("/").at(-1);
+    if (method === "com.atproto.identity.getRecommendedDidCredentials")
+      return Response.json({
+        verificationMethods: {
+          atproto: f.repository.did(),
+          atproto_kem: wrongKem,
+        },
+      });
+    return savedFetch(url, options);
+  };
+  try {
+    await assert.rejects(
+      f.composed.activateArrivalAsUser(f.request, "fresh-otp", {
+        operationId: prepared.operationId,
+        expectedVersion: (await f.arrivals.readArrivalAccess(f.did)).version,
+      }),
+      { code: "IdentityConflict" },
+    );
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
 });
 
 test("a staged arrival offered before a credential-only promotion is refused as a changed destination", async (t) => {

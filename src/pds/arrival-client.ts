@@ -142,6 +142,25 @@ export class ArrivalPdsClient {
   ): Promise<void> {
     await this.#setDeactivated(authorization, false);
   }
+  /** Updates a retained deactivated actor's handle before returning to active
+   * placement on the same managed PDS. */
+  public async updateAccountHandle(
+    authorization: () => string | Promise<string>,
+    handle: string,
+  ): Promise<void> {
+    const method = "com.atproto.admin.updateAccountHandle";
+    const response = await (this.options.fetch ?? fetch)(this.#url(method), {
+      method: "POST",
+      headers: {
+        authorization: await authorization(),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ did: this.options.did, handle }),
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+    });
+    rejectAdminCredentials(await readPublicJson(response, method), method);
+  }
   async #setDeactivated(
     authorization: () => string | Promise<string>,
     applied: boolean,
@@ -257,7 +276,7 @@ export class ArrivalPdsClient {
     return (await this.installedKeys(authorization)).kemKey;
   }
 
-  async installedKeys(
+  public async installedKeys(
     authorization: string,
   ): Promise<{ signingKey: string; kemKey: string | undefined }> {
     const method = "com.atproto.identity.getRecommendedDidCredentials";
@@ -275,6 +294,19 @@ export class ArrivalPdsClient {
     };
   }
 
+  public async checkAccountStatus(
+    authorization: string,
+  ): Promise<{ activated: boolean; validDid: boolean }> {
+    const method = "com.atproto.server.checkAccountStatus";
+    const status = await this.#query(method, authorization);
+    if (
+      typeof status.activated !== "boolean" ||
+      typeof status.validDid !== "boolean"
+    )
+      throw invalidResponse(method);
+    return { activated: status.activated, validDid: status.validDid };
+  }
+
   /** The destination checks its own repository and PLC resolution. The client
    * independently compares the transferred data with its retained source. */
   public async checkStagedReadiness(
@@ -289,11 +321,19 @@ export class ArrivalPdsClient {
       this.#query(missing, authorization, new URLSearchParams({ limit: "1" })),
     ]);
     if (!Array.isArray(blobs)) throw invalidResponse(missing);
+    const incompleteBlobs =
+      typeof status.expectedBlobs === "number" &&
+      typeof status.importedBlobs === "number" &&
+      status.importedBlobs < status.expectedBlobs;
+    const emptyCommit =
+      typeof status.repoCommit === "string" && status.repoCommit.length === 0;
     if (
       status.validDid !== afterCutover ||
       (!afterCutover && status.activated !== false) ||
       key !== signingKey ||
-      blobs.length > 0
+      blobs.length > 0 ||
+      incompleteBlobs ||
+      emptyCommit
     )
       throw new DomainError(
         "OperationConflict",

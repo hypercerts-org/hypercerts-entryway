@@ -211,7 +211,8 @@ async function readReservedKeys(
  * union of DIDs with a source copy left on the host: completed managed moves
  * while the account is not placed on the host (a move away and back leaves
  * none), `departed` account rows on the host, and `account_departures`
- * receipts naming the host as `source_host_id`.
+ * receipts naming the host as `source_host_id` while the account is not placed
+ * back on that host (same-host return reclaims the retained deactivated actor).
  */
 async function retentionObligations(
   db: DatabaseExecutor,
@@ -225,7 +226,8 @@ async function retentionObligations(
   const retainedSet = new Set<string>(accounts.departed);
   for (const did of moves.departed)
     if (!accounts.placed.has(did)) retainedSet.add(did);
-  for (const row of departures) retainedSet.add(row.did);
+  for (const row of departures)
+    if (!accounts.placed.has(row.did)) retainedSet.add(row.did);
   const retained = [...retainedSet].sort(byOrder);
   const reservedKeys = (await readReservedKeys(db, hostId)).sort(byOrder);
   const deletedAccounts = accounts.deleted.sort(byOrder);

@@ -53,6 +53,7 @@ export function createIncomingArrivalStorage({ db, accounts }) {
           },
           input.userId,
         ),
+      placeReturningAccount: (input) => storage.placeReturningAccount(input),
     },
     (hostId, revision) => accounts.placement.offer(hostId, revision),
   );
@@ -218,6 +219,18 @@ export async function composeIncomingArrival({
         withClient(async ({ transport, bearer }) =>
           transport.installedKemKey(await bearer()),
         ),
+      installedKeys: () =>
+        withClient(async ({ transport, bearer }) =>
+          transport.installedKeys(await bearer()),
+        ),
+      checkAccountStatus: () =>
+        withClient(async ({ transport, bearer }) =>
+          transport.checkAccountStatus(await bearer()),
+        ),
+      updateHandle: (handle) =>
+        withClient(({ transport, authorization }) =>
+          transport.updateAccountHandle(authorization, handle),
+        ),
       checkStagedReadiness: (afterCutover) =>
         withClient(async ({ transport, bearer }) =>
           transport.checkStagedReadiness(
@@ -317,6 +330,7 @@ export async function composeIncomingArrival({
       bindPending: admission.bindPending,
       backend: arrivalBackend,
       placement: accounts.placement,
+      readAccount: (did) => accounts.storage.getByDid(did),
     }),
     verify,
     client: accounts.plcClient,

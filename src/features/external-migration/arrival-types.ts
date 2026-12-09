@@ -48,6 +48,7 @@ export interface ArrivalPreparationAuthority {
   readonly staged?: {
     readonly entrywayKey: string;
     readonly creationPlcHead?: string;
+    readonly reusedDestination?: true;
     readonly retireRotationKeys: readonly string[];
   };
   readonly sourcePredecessor: Record<string, unknown>;
@@ -109,6 +110,8 @@ export interface ArrivalReservationResult extends ArrivalAllocationIntent {
   readonly signingKey: string;
   /** The destination's reserved `#atproto_kem` key; absent when it holds none. */
   readonly kemKey?: string;
+  /** True when a staged same-host return adopted a retained deactivated actor's keys. */
+  readonly reusedDestination?: boolean;
 }
 
 export interface ArrivalUncertainAttempt extends ArrivalAllocationIntent {
@@ -120,7 +123,11 @@ export interface ArrivalExternalAttempt {
   readonly operationId: string;
   readonly did: string;
   readonly externalAttemptId: string;
-  readonly step: "incoming-creation" | "incoming-pause" | "incoming-activation";
+  readonly step:
+    | "incoming-creation"
+    | "incoming-reuse-handle"
+    | "incoming-pause"
+    | "incoming-activation";
 }
 
 /** One credential family tracked against an arrival. Metadata only: the

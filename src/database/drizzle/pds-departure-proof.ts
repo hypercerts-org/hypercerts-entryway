@@ -17,6 +17,7 @@ import {
   assertObservation,
   assertOneAccount,
   entriesOf,
+  hostRole,
 } from "./pds-custody-proof.js";
 import {
   custodyKey,
@@ -192,8 +193,9 @@ function receiptReferences(
     receipt.source_saved_revision === receipt.source_effective_revision
       ? [effective]
       : [effective, saved];
+  const kind = hostRole(context, receipt.did, receipt.source_host_id);
   return revisions.map((revision) => ({
-    kind: "retention" as const,
+    kind,
     hostId: receipt.source_host_id,
     revision,
   }));
@@ -554,6 +556,26 @@ function assertReceiptProvenance(
   unmapped();
 }
 
+function assertReceiptAccountState(
+  receipt: StoredRow<"account_departures">,
+  account: StoredRow<"accounts"> | undefined,
+  accountData: Record<string, unknown> | undefined,
+): asserts accountData is Record<string, unknown> {
+  if (!account || !accountData) unmapped();
+  if (account.hosting_generation < receipt.hosting_generation) unmapped();
+  if (account.hosting_generation === receipt.hosting_generation) {
+    if (
+      account.pds_id !== receipt.source_host_id ||
+      account.status !== "departed" ||
+      accountData.status !== "departed" ||
+      accountData.pdsRevision !== receipt.source_saved_revision
+    )
+      unmapped();
+    return;
+  }
+  if (accountData.status !== account.status) unmapped();
+}
+
 function assertReceiptEvidence(
   group: OperationGroup,
   receipt: StoredRow<"account_departures">,
@@ -568,16 +590,7 @@ function assertReceiptEvidence(
   assertSourceMatchesRevision(receipt, effective, context);
   const account = context.accountsByDid.get(did);
   const accountData = account && object(account.data);
-  if (
-    !account ||
-    !accountData ||
-    account.pds_id !== receipt.source_host_id ||
-    account.status !== "departed" ||
-    accountData.status !== "departed" ||
-    accountData.pdsRevision !== receipt.source_saved_revision ||
-    account.hosting_generation !== receipt.hosting_generation
-  )
-    unmapped();
+  assertReceiptAccountState(receipt, account, accountData);
   const [entry] = group.observations;
   if (group.observations.length !== 1 || !entry) unmapped();
   // A departure is settled on the entries the directory did not nullify, so
@@ -608,10 +621,11 @@ function assertReceiptEvidence(
 
 /**
  * A settled public departure or a persisted departure hold.
- * - A settled departure receipt names the source host, which keeps the
- *   account's inactive copy: a `retention` reference. Its observation is the
- *   lineage the departure was settled on, and its move is either an update
- *   released by a `plc-sign` operation of the same account
+ * - A settled departure receipt names its `source_host_id`: `receiptReferences`
+ *   emits `placement` when a returning account is re-placed on `source_host_id`
+ *   (reclaiming its retained copy) and `retention` otherwise. Its observation
+ *   is the lineage the departure was settled on, and its move is either an
+ *   update released by a `plc-sign` operation of the same account
  *   (`cooperative-plc-sign`) or an external move signed by an attributed user
  *   rotation key (`user-key-signed`) that leaves the managed fleet and retires
  *   all managed and pre-move verification keys.

@@ -130,6 +130,20 @@ test("browser.spec.mjs routes to browser-account and browser-oauth.spec.mjs rout
   assert.equal(oauthPlan.run_browser_account, false);
 });
 
+test("public-return-roundtrip.spec.mjs routes to incoming-and-migration", () => {
+  const plan = classifyChanges({
+    event: "pull_request",
+    files: ["tests/browser/public-return-roundtrip.spec.mjs"],
+  });
+  assert.equal(plan.full, false);
+  assert.equal(plan.run_database_pg, true);
+  assert.deepEqual(plan.database_domains, ["migration"]);
+  assert.equal(plan.run_incoming, true);
+  assert.equal(plan.run_migration, true);
+  assert.equal(plan.run_build_images, true);
+  assert.equal(plan.run_registry, false);
+});
+
 test("shared core and unknown paths fail closed to the full suite", () => {
   for (const file of [
     "src/database/connection.ts",
