@@ -5,11 +5,11 @@ Commands: `./tests/local.sh fresh-group registry-drain`,
 `./tests/local.sh incoming-staged-drain`. Local and release acceptance; the
 per-PR `registry` job does not run them.
 
-**Prerequisite:** a disposable project that `fresh-group` creates for the run
-(leave `SANDBOX_PROJECT` unset); both hosts `pds1` and `pds2` enabled and
-healthy. Retirement and cancellation are final, so each target runs alone in
-its own group and refuses any project without that run's private ownership
-record. The controller (`registry-admin`) drives the hosts through the admin
+**Prerequisite:** a disposable project that `fresh-group` or the staged drain
+target creates for the run (leave `SANDBOX_PROJECT` unset); both hosts `pds1`
+and `pds2` enabled and healthy. Retirement and cancellation are final, so each
+target runs alone in its own group; `registry-drain` and `registry-drain-cancel`
+also refuse any project without that run's private ownership record. The controller (`registry-admin`) drives the hosts through the admin
 XRPC interface (`/xrpc/org.hypercerts.entryway.admin.*`) between browser
 phases; a phase only reads public pages and XRPC. The worker moves one account
 per 30-second pass on each node, so each stock drain target uses six accounts

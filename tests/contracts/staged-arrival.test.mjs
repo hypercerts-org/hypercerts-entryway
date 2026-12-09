@@ -916,7 +916,7 @@ test("staged custody retains non-ATProto services, methods and aliases and rejec
   await assert.rejects(validate({}, entryway));
 });
 
-function installStagedDestinationFetch(t, f, savedEndpoint, state) {
+function installStagedDestinationFetch(f, savedEndpoint, state) {
   const ordinaryFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
     const method = new URL(url).pathname.split("/").at(-1);
@@ -955,9 +955,6 @@ function installStagedDestinationFetch(t, f, savedEndpoint, state) {
       });
     return ordinaryFetch(url, options);
   };
-  t.after(() => {
-    globalThis.fetch = ordinaryFetch;
-  });
 }
 
 test("draining a staged destination excludes new placements, preserves a claimed arrival's pinned recovery path, and refuses retirement", async (t) => {
@@ -972,7 +969,7 @@ test("draining a staged destination excludes new placements, preserves a claimed
   const target = f.hosts[0];
   const savedEndpoint = new URL(endpoint).origin;
   const state = { creates: 0, missing: true };
-  installStagedDestinationFetch(t, f, savedEndpoint, state);
+  installStagedDestinationFetch(f, savedEndpoint, state);
 
   // Seed one active existing account on pds1 so the drain has real work to move
   // alongside the unfinished staged arrival (`status: "provisioning"`).
@@ -1205,7 +1202,7 @@ test("draining a host with an unclaimed staged offer refuses claim while allowin
   });
   const savedEndpoint = new URL(endpoint).origin;
   const state = { creates: 0, missing: true };
-  installStagedDestinationFetch(t, f, savedEndpoint, state);
+  installStagedDestinationFetch(f, savedEndpoint, state);
 
   const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
     did: f.did,
