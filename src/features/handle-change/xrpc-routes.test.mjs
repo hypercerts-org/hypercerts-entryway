@@ -46,3 +46,38 @@ test("resolveHandle forwards a rejected reader through Express and serves the ne
   assert.equal(recovered.status, 200);
   assert.deepEqual(await recovered.json(), { did });
 });
+
+test("resolveHandle returns HandleNotFound for departed accounts", async (t) => {
+  const app = express();
+  const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+  mountHandleChangeXrpc({
+    app,
+    accounts: {
+      storage: {
+        async getByHandle(handle) {
+          if (handle === "departed.test")
+            return { did, handle, status: "departed" };
+          return null;
+        },
+      },
+    },
+  });
+  // eslint-disable-next-line no-unused-vars -- Express requires four-argument error middleware.
+  app.use((error, _req, res, _next) => {
+    res
+      .status(error.status ?? 500)
+      .json({ error: error.error ?? "RequestFailed" });
+  });
+  const server = app.listen(0, "127.0.0.1");
+  t.after(
+    () =>
+      new Promise((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      ),
+  );
+  await once(server, "listening");
+  const url = `http://127.0.0.1:${server.address().port}/xrpc/com.atproto.identity.resolveHandle?handle=departed.test`;
+  const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { error: "HandleNotFound" });
+});

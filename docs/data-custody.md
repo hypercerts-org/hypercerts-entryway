@@ -308,17 +308,48 @@ Operators recovering a synthetic external import must note that the first-target
 
 Spaces (permissioned data) is not yet supported behind Entryway. An Entryway-run move between hosts copies repository records and blobs only and does not carry Spaces data. This is a documented limit rather than a refusal: the move proceeds without transferring Spaces data.
 
-### Retained source after public departure (target policy)
+### Retained source after public departure
 
-The rules in this section define approved target policy for retaining source state after an account departs through public migration. This policy is not yet implemented:
+The following rules define the approved target policy for the source state of an account that departs through public migration. Departure storage, credential cutoff, and atomic settlement exist in code, but no detector or settlement trigger is mounted yet. Until a producer is mounted, no account becomes `departed`. For current behavior and differences from target policy (revoked-credential responses, shared browser sessions, and unpersisted holds), see the [What is implemented](#what-is-implemented) section of this document.
 
-- **Verified departure criteria.** A departure is verified only when both conditions hold: a validated canonical PLC update points away from the managed host with approved replacement custody, and the source PDS is independently observed as deactivated. Either fact alone indicates a partial move and is held for operator reconciliation.
-- **Immediate credential revocation.** Once departure is verified, all old credentials—browser sessions, OTPs, app passwords, legacy access and refresh tokens, and OAuth DPoP access and refresh tokens—are revoked immediately with no grace window. Metadata and session reads return HTTP 200 with `active: false`. Side effects (write, sign, activate, app-password issuance, and OTP reclaim) are refused, and old credentials never reactivate the source.
-- **Reserved handle and email claims.** The handle and email claims remain reserved for the same DID and are not released to other accounts. A returning DID reclaims them only through the supported return path; a matching inactive same-DID row is history, never authority.
-- **Data retention and explicit erasure.** Repository data, blobs, and backups are kept by default. Erasure requires an operator-authorized procedure with explicit per-DID authority when no move, retry, return, or conflicting hold is unresolved and the operator explicitly acknowledges which copies will be lost. There is no automatic deletion, timer, or auto-purge of shared bytes.
-- **Indefinite hold on partial moves.** Partial or uncertain moves stay held indefinitely for operator reconciliation and are never automatically retried, completed, or reverted.
-- **AppView preferences excluded.** Preferences are AppView state outside this policy. Departure verification must not require, fabricate, bypass, or claim preferences transfer; a client warning about skipped preferences is expected behavior.
-- **Staged return path.** The adopted incoming and return path uses staged deferred cutover: the destination account is created deactivated, the client transfers and verifies data while the DID still points at the source with its original rotation keys, and one source-signed PLC operation moves the DID and retires only explicitly selected keys (see [Stage the transfer before moving the DID](incoming-migration.md#stage-the-transfer-before-moving-the-did)). The staged test profile runs the recorded Atmosphere in a Box PDS image plus the committed port of [upstream PDS PR #5831](https://github.com/bluesky-social/atproto/pull/5831), superseding early PLC cutover for public return.
+- **Verified departure criteria.** A departure is verified only when two independent conditions hold. First, a validated canonical PLC update points away from the managed host with approved replacement custody. Second, the source PDS is independently observed as deactivated. Either fact alone indicates a partial move and is held for operator reconciliation.
+- **Immediate credential revocation.** Once departure is verified, all old credentials are revoked immediately with no grace window. Revoked credentials include browser sessions, OTPs, app passwords, legacy access and refresh tokens, and OAuth Demonstrating Proof of Possession (DPoP) access and refresh tokens. Metadata and session reads return HTTP 200 with `active: false`. Side effects (write, sign, activate, app-password issuance, and OTP reclaim) are refused, and old credentials never reactivate the source.
+- **Reserved handle and email claims.** Handle and email claims stay reserved for the same DID and are not released to other accounts. A returning DID reclaims them only through the supported return path. A matching inactive same-DID row is history, never authority.
+- **Data retention and explicit erasure.** Repository data, blobs, and backups are kept by default. Erasure requires an operator-authorized procedure with explicit per-DID authority when no move, retry, return, or conflicting hold is unresolved. The operator must explicitly acknowledge which copies will be lost. There is no automatic deletion, timer, or auto-purge of shared bytes.
+- **Indefinite hold on partial moves.** Partial or uncertain moves stay held indefinitely for operator reconciliation. Entryway never automatically retries, completes, or reverts them.
+- **AppView preferences excluded.** Preferences are AppView state outside this policy. Departure verification must not require, fabricate, bypass, or claim preferences transfer. A client warning about skipped preferences is expected behavior.
+- **Staged return path.** The adopted incoming and return path uses staged deferred cutover, superseding early PLC cutover for public return. The destination account is created deactivated while the DID still points at the source with its original rotation keys. After the client transfers and verifies data, one source-signed PLC operation moves the DID and retires only explicitly selected keys. For details, see [Stage the transfer before moving the DID](incoming-migration.md#stage-the-transfer-before-moving-the-did). The staged test profile runs the recorded Atmosphere in a Box PDS image plus the committed port of [upstream PDS PR #5831](https://github.com/bluesky-social/atproto/pull/5831).
+
+#### What is implemented
+
+The database layer implements departure storage, credential cutoff, atomic settlement, and host-drain integration. External PLC and PDS verification, departure detection, and persisted holds are not built yet.
+
+- **Storage.** Accounts have an internal `departed` status and a hosting generation counter (`hosting_generation`) that advances on each settled host change. A settled departure writes one receipt per DID and generation in `account_departures`, storing the custody evidence used to settle it. Generic account writes cannot create or modify a `departed` row.
+- **Settlement.** One internal, unmounted settlement adapter accepts a one-use evidence admission from an injected verifier. External verification runs outside the commit transaction. The adapter re-validates that projection against local authority and commits the observation, `departed` status, credential cutoff, and receipt in one atomic transaction (or leaves state unchanged). A departure qualifies for settlement only when all five conditions hold:
+  - The account was registered on its current host.
+  - Entryway signed the departure move.
+  - The source PDS was independently observed as deactivated.
+  - The move and every surviving successor retain no pre-move rotation key or verification method key (including repository and KEM keys).
+  - The move and every surviving successor name no endpoint belonging to an associated host in the managed fleet.
+- **Cutoff.** Inside the settlement transaction, Entryway removes or withdraws all local credentials and active flows for the departed DID:
+  - Removes the login binding (`account_bindings`), ending browser access to that DID.
+  - Removes backup emails, the main legacy password, app passwords, and password-session families.
+  - Removes OAuth grants, requests, tokens, approvals, and device memberships (`oauth:device-accounts`), and withdraws remembered consent.
+  - Removes sign-in flows, pending email-change state, deletion authorizations, and proof challenges.
+
+  Entryway retains primary and backup email claims (`email_claims`) and handle claims (`handle_claims`) for the departed DID. Once an account is `departed`, Entryway refuses later credential issuance, proof consumption, and service-auth JWTs.
+- **Non-settling departures.** Only accounts meeting the preceding settlement conditions settle and revoke old credentials. Every other departure is held without revoking credentials or changing the account row, including:
+  - Accounts previously moved between managed hosts (including drained accounts), incoming arrivals, synthetic external imports, and accounts that returned and departed again.
+  - Accounts in `provisioning` status, or accounts with active transfers, arrivals, or migration reservations.
+  - Accounts on retired or unassociated hosts, or on hosts whose PLC directory endpoint (`plcEndpoint`) changed since registration.
+  - Departures that retain a user recovery key, or departures signed with the user's own key. Both are approved classes not yet implemented (owner decision, 7 December 2026).
+- **Hosts.** Host drains never select a `departed` account. If an active drain already tracks an account that becomes `departed`, it closes that item the same way it closes a deleted account's item. The `departed` account row and its receipt count together as one retained source copy. That copy blocks host retirement until an operator releases retention.
+- **Limits and policy differences.** The current implementation differs from the preceding target policy and has the following boundaries:
+  - **Stateless PDS access tokens.** Settlement does not invalidate an access token verified statelessly by a stock PDS, even if first presented after settlement. Those tokens remain accepted until they expire.
+  - **Fail-closed responses.** Unlike the target policy, revoked Entryway credentials fail closed with HTTP 400, 401, or 403 rather than returning HTTP 200 with `active: false`.
+  - **Shared browser sessions.** Browser cutoff removes only the departed DID's `account_bindings` row and leaves shared Better Auth `session` rows intact for sibling DIDs.
+  - **Unpersisted holds.** No persisted hold state exists yet. Non-qualifying departures return `unqualified` without writing a hold record. As a result, the account keeps its current status (such as `active`) and host drains do not exclude it. Its Entryway credentials remain usable until an operator reconciles the account.
+  - **No return authorization.** Settling a departure does not authorize the account to return.
 
 ## Decisions and open requirements
 

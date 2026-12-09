@@ -35,9 +35,11 @@ export function createOAuthStores(db, accounts) {
       "Use the entryway email sign-in and account settings pages",
     );
   };
+  const isDeparted = async (did) =>
+    Boolean(did && (await accounts.get(did))?.status === "departed");
   const account = async (did) => {
     const row = await accounts.get(did);
-    if (!row || row.status === "deleted")
+    if (!row || ["deleted", "departed"].includes(row.status))
       throw new InvalidRequestError("Unknown account");
     const pds = await accounts.resourceFor(row);
     if (!pds) throw new InvalidRequestError("Unknown account PDS");
@@ -196,7 +198,8 @@ export function createOAuthStores(db, accounts) {
         operation,
       );
     },
-    setAuthorizationFlow(flow, previousId) {
+    setAuthorizationFlow(input, previousId) {
+      const flow = { ...input };
       // Its own transaction (a savepoint inside the caller's), so the check and
       // the bind stay atomic for any caller.
       return transaction(async () => {
@@ -206,7 +209,9 @@ export function createOAuthStores(db, accounts) {
           row.entryOwner !== flow.requestOwner ||
           row.entryDevice !== flow.deviceId ||
           row.clientId !== flow.clientId ||
-          (previousId ? row.entryFlowId !== previousId : row.entryFlowId)
+          (previousId ? row.entryFlowId !== previousId : row.entryFlowId) ||
+          (await isDeparted(flow.authDid)) ||
+          (await isDeparted(flow.consentDid))
         )
           throw new InvalidRequestError(
             "Authorization attempt is no longer active",
@@ -240,6 +245,8 @@ export function createOAuthStores(db, accounts) {
     },
     async setAuthorizedClient(did, clientId, data) {
       await transaction(async () => {
+        if (await isDeparted(did))
+          throw new InvalidRequestError("Unknown account");
         const map = await authorized(did);
         map.set(clientId, data);
         await set("grants", did, [...map]);
@@ -335,15 +342,25 @@ export function createOAuthStores(db, accounts) {
           await del("device-accounts", key);
       });
     },
-    async createRequest(id, data) {
-      await set("requests", id, data);
+    async createRequest(id, input) {
+      const data = { ...input };
+      if (!data.did) {
+        await set("requests", id, data);
+        return;
+      }
+      await transaction(async () => {
+        if (await isDeparted(data.did))
+          throw new InvalidRequestError("Unknown account");
+        await set("requests", id, data);
+      });
     },
     readRequest: (id) => {
       const context = admission.getStore();
       if (context && !context.requestId) context.requestId = id;
       return get("requests", id);
     },
-    async updateRequest(id, data) {
+    async updateRequest(id, input) {
+      const data = { ...input };
       await transaction(async () => {
         const current = await get("requests", id);
         if (!current)
@@ -353,6 +370,11 @@ export function createOAuthStores(db, accounts) {
           throw new InvalidRequestError(
             "Authorization attempt is no longer active",
           );
+        if (
+          (await isDeparted(current.did)) ||
+          (data.did !== current.did && (await isDeparted(data.did)))
+        )
+          throw new InvalidRequestError("Unknown account");
         const context = authorization.getStore();
         let version = current.approvalVersion;
         if (data.code && data.did) {
@@ -414,7 +436,7 @@ export function createOAuthStores(db, accounts) {
         const found = (await list("requests")).find(
           ({ value }) => value.code === code,
         );
-        if (!found) return null;
+        if (!found || (await isDeparted(found.value.did))) return null;
         await del("requests", found.key);
         const context = exchange.getStore();
         if (context)
@@ -427,7 +449,8 @@ export function createOAuthStores(db, accounts) {
         return { requestId: found.key, data: found.value };
       });
     },
-    async createToken(id, data, refreshToken) {
+    async createToken(id, input, refreshToken) {
+      const data = { ...input };
       await transaction(async () => {
         const approval = exchange.getStore()?.approval;
         const version = await approvalVersion(db, data.did, data.clientId);
@@ -436,7 +459,8 @@ export function createOAuthStores(db, accounts) {
           approval.code !== data.code ||
           approval.did !== data.did ||
           approval.clientId !== data.clientId ||
-          !sameApprovalVersion(approval.version, version)
+          !sameApprovalVersion(approval.version, version) ||
+          (await isDeparted(data.did))
         )
           throw new InvalidGrantError("Approval no longer exists");
         await set("tokens", id, {
@@ -449,10 +473,15 @@ export function createOAuthStores(db, accounts) {
     },
     readToken: (id) => tokenInfo(id),
     deleteToken,
-    async rotateToken(id, newId, refreshToken, newData) {
+    async rotateToken(id, newId, refreshToken, input) {
+      const newData = { ...input };
       await transaction(async () => {
         const old = await get("tokens", id);
-        if (!old)
+        if (
+          !old ||
+          (await isDeparted(old.data.did)) ||
+          (newData.did !== old.data.did && (await isDeparted(newData.did)))
+        )
           throw new InvalidGrantError(
             "Session was revoked or refreshed concurrently",
           );

@@ -6,12 +6,11 @@ export async function createInvites({ db, config, accounts }) {
   const createInviteCode = async ({ useCount, forAccount = "admin" }) => {
     if (!Number.isInteger(useCount) || useCount < 1 || useCount > 1000)
       fail("InvalidRequest", "useCount must be between 1 and 1000");
-    if (
-      forAccount !== "admin" &&
-      (!(await accounts.get(forAccount)) ||
-        (await accounts.get(forAccount)).status === "deleted")
-    )
-      fail("AccountNotFound", "Account not found");
+    if (forAccount !== "admin") {
+      const target = await accounts.get(forAccount);
+      if (!target || ["deleted", "departed"].includes(target.status))
+        fail("AccountNotFound", "Account not found");
+    }
     const code = `spike-${randomBytes(12).toString("hex")}`;
     await db.set("entryway:invites", code, {
       code,

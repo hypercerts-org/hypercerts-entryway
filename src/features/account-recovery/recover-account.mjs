@@ -32,7 +32,7 @@ export function createAccountRecovery({
       if (
         !row ||
         !verified ||
-        ["deleted", "provisioning"].includes(row.status)
+        ["deleted", "provisioning", "departed"].includes(row.status)
       ) {
         await rate(email);
         return {};
@@ -71,7 +71,10 @@ export function createAccountRecovery({
         return {};
       }
       const row = await accounts.get(backup.did);
-      if (!row || ["deleted", "provisioning"].includes(row.status)) {
+      if (
+        !row ||
+        ["deleted", "provisioning", "departed"].includes(row.status)
+      ) {
         await rate(email);
         return {};
       }

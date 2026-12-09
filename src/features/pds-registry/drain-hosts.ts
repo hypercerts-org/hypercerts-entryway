@@ -86,9 +86,9 @@ function collect(failures: unknown[], error: unknown): void {
  * others back.
  *
  * A call that leaves no move may belong to an account that is no longer a
- * live account on the host, because it was deleted or placed elsewhere. The
- * store closes that item as `cancelled`. The worker asks for that only when
- * no move exists under the id, so a move that exists is left to
+ * live account on the host, because it was deleted, departed or placed
+ * elsewhere. The store closes that item as `cancelled`. The worker asks for
+ * that only when no move exists under the id, so a move that exists is left to
  * reconciliation.
  *
  * A cancelled run gives up the moves that have not started and is otherwise

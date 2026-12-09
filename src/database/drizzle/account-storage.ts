@@ -1,5 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, isNotNull, ne, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import {
   assertAccountShape,
   assertBindingMatchesAccount,
@@ -18,6 +28,14 @@ import type {
 } from "../../accounts/types.js";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 
+// Hosting generation belongs to the indexed row, never the account payload.
+function withoutHostingGeneration(account: object) {
+  const payload = { ...account } as Record<string, unknown>;
+  delete payload.hostingGeneration;
+  delete payload.hosting_generation;
+  return payload;
+}
+
 function parseAccount(
   row: StoredRow<"accounts"> | undefined,
 ): AccountRow | null {
@@ -31,7 +49,7 @@ function parseAccount(
   if (!data || typeof data !== "object" || Array.isArray(data))
     throw new DomainError("SchemaConflict", 500, "Account payload is invalid");
   const result = {
-    ...data,
+    ...withoutHostingGeneration(data),
     did: row.did,
     email: row.email,
     handle: row.handle,
@@ -75,8 +93,17 @@ export function createAccountStorage(
     name: K,
     where: Parameters<DatabaseExecutor["update"]>[2],
   ) => (await db.read(name, { where, limit: 1 }))[0];
-  const getByDid = async (did: string) =>
-    parseAccount(await one("accounts", eq(t.accounts.did, did)));
+  const accountByDid = (did: string) =>
+    one("accounts", eq(t.accounts.did, did));
+  const assertNotDeparted = (status: string | undefined) => {
+    if (status === "departed")
+      throw new DomainError(
+        "IdentityConflict",
+        409,
+        "Generic account writes cannot change departed authority",
+      );
+  };
+  const getByDid = async (did: string) => parseAccount(await accountByDid(did));
   const listBoundAccounts = async (userId: string) =>
     db.transact(async () => {
       const bindings = await db.read("account_bindings", {
@@ -219,6 +246,28 @@ export function createAccountStorage(
     if (arrivals.length > 0)
       throw new DomainError("HandleNotAvailable", 409, "Handle is reserved");
   };
+  // Primary sharing cannot extend a departed reservation to a new DID.
+  const hasForeignDepartedPrimary = async (
+    claims: readonly { did: string; purpose: string }[],
+    did: string,
+  ) => {
+    const foreignPrimaryDids = [
+      ...new Set(
+        claims
+          .filter((claim) => claim.did !== did && claim.purpose === "primary")
+          .map((claim) => claim.did),
+      ),
+    ];
+    if (!foreignPrimaryDids.length) return false;
+    const rows = await db.read("accounts", {
+      where: and(
+        inArray(t.accounts.did, foreignPrimaryDids),
+        eq(t.accounts.status, "departed"),
+      ),
+      limit: 1,
+    });
+    return rows.length > 0;
+  };
   const reserveEmail = async (
     email: string,
     did: string,
@@ -228,6 +277,7 @@ export function createAccountStorage(
     db.transact(async () => {
       email = normalizeEmail(email);
       await assertNoActiveArrival(email, did);
+      assertNotDeparted((await accountByDid(did))?.status);
       const [claims, reservations] = await Promise.all([
         db.read("email_claims", {
           where: eq(sql`lower(${t.email_claims.email})`, email),
@@ -257,7 +307,8 @@ export function createAccountStorage(
       if (
         conflictsWithOtherClaim ||
         conflictingReservation ||
-        (own && own.purpose !== purpose)
+        (own && own.purpose !== purpose) ||
+        (!own && (await hasForeignDepartedPrimary(claims, did)))
       )
         throw new DomainError(
           "EmailNotAvailable",
@@ -274,6 +325,7 @@ export function createAccountStorage(
     });
   const reserveHandle = async (handle: string, did: string) =>
     db.transact(async () => {
+      assertNotDeparted((await accountByDid(did))?.status);
       handle = handle.trim().toLowerCase();
       const arrival = await one(
         "arrivals",
@@ -312,31 +364,32 @@ export function createAccountStorage(
         }
       }
     });
-  const assertPds = async (row: AccountRow, allowExisting = false) => {
+  const assertPds = async (row: AccountRow, previous?: AccountRow | null) => {
     if (!Number.isSafeInteger(row.pdsRevision) || Number(row.pdsRevision) < 1)
       throw new DomainError("InvalidAccount", 400, "Unknown account data host");
-    if (allowExisting) {
-      const previous = await getByDid(row.did);
-      if (
-        previous?.pdsId === row.pdsId &&
-        previous.pdsUrl === row.pdsUrl &&
-        previous.pdsRevision === row.pdsRevision
-      )
-        return;
-    }
+    if (
+      previous?.pdsId === row.pdsId &&
+      previous.pdsUrl === row.pdsUrl &&
+      previous.pdsRevision === row.pdsRevision
+    )
+      return;
     if (await registryPds(row)) return;
     throw new DomainError("InvalidAccount", 400, "Unknown account data host");
   };
-  const indexed = (row: AccountRow) => ({
+  const indexed = (row: AccountRow, data: string) => ({
     did: row.did,
     email: row.email,
     handle: row.handle,
     pds_id: row.pdsId,
     status: row.status,
-    data: JSON.stringify(row),
+    data,
   });
-  const insertAccount = async (row: AccountRow, ownerUserId?: string) => {
+  const insertAccount = async (input: AccountRow, ownerUserId?: string) => {
+    // Validate and commit the same authority payload, even while SQL waits.
+    const row = withoutHostingGeneration(input) as AccountRow;
     assertAccountShape(row);
+    assertNotDeparted(row.status);
+    const serialized = JSON.stringify(row);
     try {
       await db.transact(async () => {
         await assertPds(row);
@@ -348,7 +401,7 @@ export function createAccountStorage(
           })
         )[0];
         await db.insert("accounts", {
-          ...indexed(row),
+          ...indexed(row, serialized),
           sequence: (previous?.sequence ?? 0) + 1,
         });
         await reserveEmail(row.email, row.did, "primary", ownerUserId);
@@ -359,19 +412,24 @@ export function createAccountStorage(
     }
   };
   const saveAccount = async (
-    row: AccountRow,
+    input: AccountRow,
     ownerUserId?: string,
     {
       allowSameOwnerActiveMigrationReservation = false,
     }: { allowSameOwnerActiveMigrationReservation?: boolean } = {},
   ) => {
+    const row = withoutHostingGeneration(input) as AccountRow;
     assertAccountShape(row);
+    assertNotDeparted(row.status);
+    const serialized = JSON.stringify(row);
     try {
       await db.transact(async () => {
-        await assertPds(row, true);
+        const stored = await accountByDid(row.did);
+        const previous = parseAccount(stored);
+        if (previous) assertNotDeparted(previous.status);
+        await assertPds(row, previous);
         await assertNoActiveArrival(row.email, row.did, row.handle);
-        const previous = await getByDid(row.did);
-        if (!previous)
+        if (!stored || !previous)
           throw new DomainError("AccountNotFound", 404, "Account not found");
         if (previous.email !== row.email) {
           const claims = await listEmailClaims(row.email);
@@ -391,6 +449,10 @@ export function createAccountStorage(
               ? new Set(activeReservations.map(({ did }) => did))
               : new Set<string>();
           if (
+            (!claims.some(
+              ({ did, purpose }) => did === row.did && purpose === "primary",
+            ) &&
+              (await hasForeignDepartedPrimary(claims, row.did))) ||
             claims.some(
               (claim) =>
                 claim.did !== row.did &&
@@ -430,7 +492,16 @@ export function createAccountStorage(
             409,
             "Handle is reserved",
           );
-        await db.update("accounts", indexed(row), eq(t.accounts.did, row.did));
+        await db.update(
+          "accounts",
+          {
+            ...indexed(row, serialized),
+            ...(stored.pds_id !== row.pdsId
+              ? { hosting_generation: stored.hosting_generation + 1 }
+              : {}),
+          },
+          eq(t.accounts.did, row.did),
+        );
       });
     } catch (error) {
       translateConstraint(error, "IdentityConflict");
@@ -575,6 +646,7 @@ export function createAccountStorage(
       ]);
       const sharedEmailConflict =
         emailClaims.some((claim) => claim.purpose !== "primary") ||
+        (await hasForeignDepartedPrimary(emailClaims, input.did)) ||
         emailReservations.some(
           (reservation) =>
             reservation.state !== "complete" &&
@@ -730,26 +802,32 @@ export function createAccountStorage(
     reserveEmail,
     reserveHandle,
     async releaseEmail(email, did, purpose) {
-      await db.remove(
-        "email_claims",
-        and(
-          eq(sql`lower(${t.email_claims.email})`, normalizeEmail(email)),
-          eq(t.email_claims.did, did),
-          eq(t.email_claims.purpose, purpose),
-        )!,
-      );
+      await db.transact(async () => {
+        assertNotDeparted((await accountByDid(did))?.status);
+        await db.remove(
+          "email_claims",
+          and(
+            eq(sql`lower(${t.email_claims.email})`, normalizeEmail(email)),
+            eq(t.email_claims.did, did),
+            eq(t.email_claims.purpose, purpose),
+          )!,
+        );
+      });
     },
     async releaseHandle(handle, did) {
-      await db.remove(
-        "handle_claims",
-        and(
-          eq(
-            sql`lower(${t.handle_claims.handle})`,
-            handle.trim().toLowerCase(),
-          ),
-          eq(t.handle_claims.did, did),
-        )!,
-      );
+      await db.transact(async () => {
+        assertNotDeparted((await accountByDid(did))?.status);
+        await db.remove(
+          "handle_claims",
+          and(
+            eq(
+              sql`lower(${t.handle_claims.handle})`,
+              handle.trim().toLowerCase(),
+            ),
+            eq(t.handle_claims.did, did),
+          )!,
+        );
+      });
     },
     async finalizeImportedAccount(input) {
       return db.transact(async () => {
@@ -836,6 +914,7 @@ export function createAccountStorage(
      * nothing); a binding to a different user is a conflict and changes nothing. */
     async bindPlacedAccount(did, userId) {
       await db.transact(async () => {
+        assertNotDeparted((await accountByDid(did))?.status);
         const existing = await one(
           "account_bindings",
           eq(t.account_bindings.did, did),

@@ -152,7 +152,7 @@ export function createSecurityPrimitives({
         !current ||
         current.did !== row.did ||
         current.email !== row.email ||
-        ["deleted", "provisioning"].includes(current.status)
+        ["deleted", "provisioning", "departed"].includes(current.status)
       )
         return false;
       const record = {

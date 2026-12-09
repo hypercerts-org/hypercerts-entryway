@@ -1,7 +1,7 @@
 {
   "version": "8",
   "dialect": "postgres",
-  "id": "edc671fa-49cc-447a-84ba-b214797aa9fe",
+  "id": "9e3dc90a-e814-4cf1-a385-22d33ed2d61b",
   "prevIds": [
     "00000000-0000-0000-0000-000000000000"
   ],
@@ -15,6 +15,12 @@
     {
       "isRlsEnabled": false,
       "name": "account_bindings",
+      "entityType": "tables",
+      "schema": "public"
+    },
+    {
+      "isRlsEnabled": false,
+      "name": "account_departures",
       "entityType": "tables",
       "schema": "public"
     },
@@ -512,6 +518,383 @@
       "name": "did",
       "entityType": "columns",
       "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "bigint",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "hosting_generation",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "source_host_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "bigint",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "source_saved_revision",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "bigint",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "source_effective_revision",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "source_service_did",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "source_plc_endpoint",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "inactive_request_origin",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "bigint",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "verifier_policy_generation",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "verifier_policy_fingerprint",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "inactive_deactivated_at",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "placement_anchor_cid",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "predecessor_cid",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "move_cid",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "registration_operation_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "signing_operation_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "settlement_operation_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "signing_event_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "pre_sign_observation_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "observation_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "head_before_cid",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "head_after_cid",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "bigint",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "before_read_at_ms",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "bigint",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "inactive_read_at_ms",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "bigint",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "after_read_at_ms",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "settlement_attempt_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "bigint",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "settlement_fence",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "bigint",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "cutoff_at_ms",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "bigint",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "proof_version",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "did",
+      "entityType": "columns",
+      "schema": "public",
       "table": "accounts"
     },
     {
@@ -588,6 +971,19 @@
       "generated": null,
       "identity": null,
       "name": "sequence",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "accounts"
+    },
+    {
+      "type": "bigint",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "1",
+      "generated": null,
+      "identity": null,
+      "name": "hosting_generation",
       "entityType": "columns",
       "schema": "public",
       "table": "accounts"
@@ -5457,6 +5853,27 @@
       "nameExplicit": true,
       "columns": [
         {
+          "value": "source_host_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "with": "",
+      "method": "btree",
+      "concurrently": false,
+      "name": "account_departures_source_host",
+      "entityType": "indexes",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        {
           "value": "lower(\"email\")",
           "isExpression": true,
           "asc": true,
@@ -6627,6 +7044,226 @@
     {
       "nameExplicit": false,
       "columns": [
+        "did"
+      ],
+      "schemaTo": "public",
+      "tableTo": "accounts",
+      "columnsTo": [
+        "did"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "name": "account_departures_did_accounts_did_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "nameExplicit": false,
+      "columns": [
+        "registration_operation_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "authority_operations",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "name": "account_departures_dym56cn8hi06_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "nameExplicit": false,
+      "columns": [
+        "signing_operation_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "authority_operations",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "name": "account_departures_tUT1l6CuXaDM_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "nameExplicit": false,
+      "columns": [
+        "settlement_operation_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "authority_operations",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "name": "account_departures_jctE6r8MqWCU_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "source_host_id",
+        "source_saved_revision"
+      ],
+      "schemaTo": "public",
+      "tableTo": "pds_host_revisions",
+      "columnsTo": [
+        "host_id",
+        "revision"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "name": "departure_source_saved_revision_fk",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "source_host_id",
+        "source_effective_revision"
+      ],
+      "schemaTo": "public",
+      "tableTo": "pds_host_revisions",
+      "columnsTo": [
+        "host_id",
+        "revision"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "name": "departure_source_effective_revision_fk",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "did",
+        "placement_anchor_cid"
+      ],
+      "schemaTo": "public",
+      "tableTo": "custody_operations",
+      "columnsTo": [
+        "did",
+        "cid"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "name": "departure_placement_anchor_cid_fk",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "did",
+        "predecessor_cid"
+      ],
+      "schemaTo": "public",
+      "tableTo": "custody_operations",
+      "columnsTo": [
+        "did",
+        "cid"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "name": "departure_predecessor_cid_fk",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "did",
+        "move_cid"
+      ],
+      "schemaTo": "public",
+      "tableTo": "custody_operations",
+      "columnsTo": [
+        "did",
+        "cid"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "name": "departure_move_cid_fk",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "did",
+        "signing_event_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "custody_history",
+      "columnsTo": [
+        "did",
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "name": "departure_signing_event_id_fk",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "did",
+        "pre_sign_observation_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "custody_observations",
+      "columnsTo": [
+        "did",
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "name": "departure_pre_sign_observation_id_fk",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "did",
+        "observation_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "custody_observations",
+      "columnsTo": [
+        "did",
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "name": "departure_observation_id_fk",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "nameExplicit": false,
+      "columns": [
         "operation_id"
       ],
       "schemaTo": "public",
@@ -7170,6 +7807,17 @@
     },
     {
       "columns": [
+        "did",
+        "hosting_generation"
+      ],
+      "nameExplicit": false,
+      "name": "account_departures_pkey",
+      "entityType": "pks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "columns": [
         "operation_id",
         "method"
       ],
@@ -7680,6 +8328,30 @@
       "entityType": "pks"
     },
     {
+      "nameExplicit": true,
+      "columns": [
+        "did",
+        "id"
+      ],
+      "nullsNotDistinct": false,
+      "name": "custody_history_did_id",
+      "entityType": "uniques",
+      "schema": "public",
+      "table": "custody_history"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "did",
+        "id"
+      ],
+      "nullsNotDistinct": false,
+      "name": "custody_observations_did_id",
+      "entityType": "uniques",
+      "schema": "public",
+      "table": "custody_observations"
+    },
+    {
       "nameExplicit": false,
       "columns": [
         "sequence"
@@ -7733,6 +8405,48 @@
       "schema": "public",
       "table": "user",
       "entityType": "uniques"
+    },
+    {
+      "value": "\"hosting_generation\" between 1 and 9007199254740991",
+      "name": "departure_hosting_generation",
+      "entityType": "checks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "value": "\"verifier_policy_generation\" between 1 and 9007199254740991",
+      "name": "departure_verifier_policy_generation",
+      "entityType": "checks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "value": "\"settlement_fence\" between 1 and 9007199254740991",
+      "name": "departure_settlement_fence",
+      "entityType": "checks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "value": "\"proof_version\" between 1 and 9007199254740991",
+      "name": "departure_proof_version",
+      "entityType": "checks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "value": "0 <= \"before_read_at_ms\" and \"before_read_at_ms\" <= \"inactive_read_at_ms\" and \"inactive_read_at_ms\" <= \"after_read_at_ms\" and \"after_read_at_ms\" <= \"cutoff_at_ms\" and \"cutoff_at_ms\" <= 9007199254740991",
+      "name": "departure_sample_order",
+      "entityType": "checks",
+      "schema": "public",
+      "table": "account_departures"
+    },
+    {
+      "value": "\"hosting_generation\" between 1 and 9007199254740991",
+      "name": "accounts_hosting_generation",
+      "entityType": "checks",
+      "schema": "public",
+      "table": "accounts"
     },
     {
       "value": "\"expires_at\" > \"issued_at\"",

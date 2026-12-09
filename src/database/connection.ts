@@ -793,6 +793,42 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
     )[0];
     return row ? deserialize(row.value) : null;
   };
+  const runChunks = async <T>(
+    items: readonly T[],
+    size: number,
+    run: (chunk: readonly T[]) => Promise<void>,
+  ): Promise<void> => {
+    const step = async (offset: number): Promise<void> => {
+      if (offset >= items.length) return;
+      await run(items.slice(offset, offset + size));
+      await step(offset + size);
+    };
+    await step(0);
+  };
+  const getMany = async (
+    namespace: string,
+    keys: Iterable<unknown>,
+  ): Promise<{ key: string; value: unknown }[]> => {
+    const unique = [...new Set(Array.from(keys, String))];
+    if (!unique.length) return [];
+    const collected: { key: string; value: unknown }[] = [];
+    await runChunks(unique, 500, async (chunk) => {
+      const rows = await executor.read("key_value_state", {
+        where: and(
+          eq(tables.key_value_state.namespace, namespace),
+          inArray(tables.key_value_state.key, [...chunk]),
+        ),
+        orderBy: [asc(tables.key_value_state.key)],
+      });
+      collected.push(
+        ...rows.map((row) => ({
+          key: row.key,
+          value: deserialize(row.value),
+        })),
+      );
+    });
+    return collected;
+  };
   const list = async (
     namespace: string,
   ): Promise<{ key: string; value: unknown }[]> =>
@@ -880,6 +916,7 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
     },
     deviceAccountMemberships: createDeviceAccountMemberships(executor),
     get,
+    getMany,
     list,
     async set(namespace: string, key: unknown, value: unknown) {
       await mutation(async (current) => {
@@ -908,8 +945,62 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
             });
       });
     },
+    async setMany(
+      namespace: string,
+      entries: Iterable<{ key: unknown; value: unknown }>,
+    ) {
+      const unique = Array.from(
+        new Map(
+          Array.from(entries, ({ key, value }) => [
+            String(key),
+            { namespace, key: String(key), value: serialize(value) },
+          ]),
+        ).values(),
+      );
+      if (!unique.length) return;
+      await runChunks(unique, 500, async (chunk) => {
+        await mutation(async (current) => {
+          const rows = [...chunk];
+          if (current.backend === "sqlite")
+            await current.orm
+              .insert(sqliteSchema.key_value_state)
+              .values(rows)
+              .onConflictDoUpdate({
+                target: [
+                  sqliteSchema.key_value_state.namespace,
+                  sqliteSchema.key_value_state.key,
+                ],
+                set: { value: sql`excluded.value` },
+              });
+          else
+            await current.orm
+              .insert(postgresSchema.key_value_state)
+              .values(rows)
+              .onConflictDoUpdate({
+                target: [
+                  postgresSchema.key_value_state.namespace,
+                  postgresSchema.key_value_state.key,
+                ],
+                set: { value: sql`excluded.value` },
+              });
+        });
+      });
+    },
     async delete(namespace: string, key: unknown) {
       await executor.remove("key_value_state", stateWhere(namespace, key));
+    },
+    async deleteMany(namespace: string, keys: Iterable<unknown>) {
+      const unique = [...new Set(Array.from(keys, String))];
+      if (!unique.length) return;
+      await runChunks(unique, 500, async (chunk) => {
+        await executor.remove(
+          "key_value_state",
+          and(
+            eq(tables.key_value_state.namespace, namespace),
+            inArray(tables.key_value_state.key, [...chunk]),
+          )!,
+        );
+      });
     },
     /** Delete, in one statement, a namespace's rows whose numeric JSON `field`
      * is below `cutoff`. Rows without that field are kept. */

@@ -22,7 +22,7 @@ export function mountMailXrpc({
           "Expected recipient-bound PDS service authorization",
         );
     }
-    if (!a || a.status === "deleted")
+    if (!a || a.status === "deleted" || a.status === "departed")
       throw new HttpError(
         404,
         "AccountNotFound",

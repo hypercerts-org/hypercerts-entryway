@@ -458,7 +458,7 @@ To retire a PDS host cleanly, drain its accounts onto an eligible destination ho
 You have two draining options:
 
 - **Stop new placements only (`lifecycle` with `"command": "drain"`).** Immediately prevents new accounts from landing on the host without moving existing accounts. Existing accounts and operations keep their saved target.
-- **Start an automated host drain (`startPdsDrain`, `POST /xrpc/org.hypercerts.entryway.admin.startPdsDrain` or `/admin/pds/<hostId>`).** Transitions the host to `draining` (stopping new placements) and creates a drain run with one item per account on the host.
+- **Start an automated host drain (`startPdsDrain`, `POST /xrpc/org.hypercerts.entryway.admin.startPdsDrain` or `/admin/pds/<hostId>`).** Transitions the host to `draining` (stopping new placements) and creates a drain run with one item per live account on the host (excluding `deleted` and `departed` rows).
 
 To start a managed drain, write a `0600` request file containing these exact four fields:
 
@@ -554,16 +554,17 @@ The `retire` lifecycle command fails with `PdsRetirementBlocked` (HTTP 409) whil
 
 - Any placed account (`placements`: active, deactivated, or provisioning).
 - Any unfinished operation (`operations`): reserved or claimed signup, import, or arrival; unfinished move into the host; outbound move neither complete nor refused; unfinished standalone signing-key reservation; request to the host with unknown outcome; or an active drain run. (A cancelled drain run does not block by itself, though any `finishing` move it left does.)
-- Any unreleased retained obligation: inactive source copies of accounts that moved away (`retention.retainedSources`), unused reserved keys including unused keys left by recovered moves into the host and completed standalone signing-key reservations (`retention.reservedKeys`), or rows of deleted accounts (`deletedAccounts`).
+- Any unreleased retained obligation: inactive source copies of accounts that moved away or publicly departed (`retention.retainedSources`), unused reserved keys including unused keys left by recovered moves into the host and completed standalone signing-key reservations (`retention.reservedKeys`), or rows of deleted accounts (`deletedAccounts`).
 
 Reference reconciliation governs how authority records affect both associating new hosts and retiring existing hosts once the registry is serving:
 
 - **Records that do not block unrelated hosts.** Reference checks skip moved-account repository and blob copy payloads and session state so cost does not scale with moved account data. None of the following block associating or retiring unrelated hosts:
   - Ordinary sign-in flows, OAuth requests, tokens, and grants, password sessions, security challenges, versions, and limits, email-change and invite records, rate limits, queued mail of any purpose, and sandbox synthetic test-client rows (`client:`).
   - Completed password or email changes and operator custody refreshes (which write no host reference).
-  - Completed registry signups with signed genesis and linked custody evidence, signups refused by an ineligible host (settled on refusal with no pending operation), completed handle changes, completed account status changes or deletions, completed managed moves (owner-initiated, drain-initiated, return moves, or recovered moves), and managed moves refused at admission or abandoned before starting.
+  - Completed registry signups with signed genesis and linked custody evidence, signups refused by an ineligible host (settled on refusal with no pending operation), completed handle changes, completed account status changes or deletions, signatures made for an account's holder (completed or refused after its custody was observed), completed managed moves (owner-initiated, drain-initiated, return moves, or recovered moves), and managed moves refused at admission or abandoned before starting.
 - **Host history asymmetry.** Completed handle changes, status changes, deletions, post-reservation refused signups, and refused or abandoned moves count as history on the host they involved. They do not block retiring that host, but they keep blocking association of a new host with that historical identity or address.
 - **Completed managed moves.** The destination counts as the account's current host (blocking both association and retirement while the account remains placed), and the source stays blocked until its inactive copy (`retainedSources`) is released. If a destination move recovered with a second key after publishing, the first unused key counts under `retention.reservedKeys` on the destination until released.
+- **Settled public departures.** After a public departure is settled, the account's row stays on its source host with status `departed`, and a receipt names that host. The reference proof decodes both as retention references on the source host: they do not block associating or retiring unrelated hosts, and they continue to refuse the source host whenever retention references are checked.
 - **Records that still fail closed.** Associating or retiring any host remains blocked (HTTP 409 `OperationConflict`, internally `PdsEnrollmentReferencesUnmapped` when unrecognized) while any of these exist:
   - An unfinished managed move.
   - A recorded incoming arrival claim or external import. Entryway-signed moves also call `reserveKemKey` right after `reserveSigningKey` under the same operation (`incoming-kem-reservation`, `external-target-kem-key`, `reserve-target-kem-key:<head>`), and arrivals store the reserved key in `arrival_reservations.kem_key`.

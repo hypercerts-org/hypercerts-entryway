@@ -29,6 +29,7 @@ type Evidence = {
   inventories: Rows<"migration_custody_inventory">;
   states: Rows<"key_value_state">;
   accounts: Rows<"accounts">;
+  departures: Rows<"account_departures">;
   revisions: Rows<"pds_host_revisions">;
   associations: Rows<"pds_host_enrollment_events">;
 };
@@ -36,15 +37,21 @@ type Indexes = {
   revisionsByKey: Map<string, HostRevision>;
   associated: Set<string>;
   accountsByDid: Map<string, StoredRow<"accounts">>;
+  operationsById: Map<string, StoredRow<"authority_operations">>;
+  historyById: Map<string, StoredRow<"custody_history">>;
+  observationsById: Map<string, StoredRow<"custody_observations">>;
   custodyByKey: Map<string, StoredRow<"custody_operations">>;
   custodyByDid: Map<string, StoredRow<"custody_operations">[]>;
   /** The signed history event of each custody record, by `custodyKey`. */
   signedByKey: Map<string, StoredRow<"custody_history">>;
   reservationsByOperation: Map<string, Reservation>;
 };
-/** What a decoder may use: the evidence and how to compare endpoints. */
+/** What a decoder may use: the evidence and how to compare identities and endpoints. */
 export type ProofContext = Evidence &
-  Indexes & { canonicalEndpoint: (value: string) => string };
+  Indexes & {
+    canonicalDid: (value: string) => string;
+    canonicalEndpoint: (value: string) => string;
+  };
 type CustodyObservation = ReturnType<typeof validateCustodyObservation>;
 type CustodyInventory = ReturnType<typeof validateCustodyInventory>;
 
@@ -81,6 +88,8 @@ export type OperationGroup = {
   observations: ObservationEntry[];
   /** Inventories whose snapshot names one of the group's observations. */
   inventories: InventoryEntry[];
+  /** Departure receipts (`settlement_operation_id`), one per settled departure. */
+  departures: StoredRow<"account_departures">[];
 };
 export type ReservedGroup = OperationGroup & { reservation: Reservation };
 
@@ -215,6 +224,7 @@ async function readEvidence(db: DatabaseExecutor): Promise<Evidence> {
     where: outsideHostFreeState(db),
   });
   const accounts = await db.read("accounts");
+  const departures = await db.read("account_departures");
   const revisions = await db.read("pds_host_revisions");
   const associations = await db.read("pds_host_enrollment_events");
   return {
@@ -228,6 +238,7 @@ async function readEvidence(db: DatabaseExecutor): Promise<Evidence> {
     inventories,
     states,
     accounts,
+    departures,
     revisions,
     associations,
   };
@@ -253,6 +264,11 @@ function indexEvidence(evidence: Evidence): Indexes {
         .map((row) => revisionKey(row.host_id, row.revision)),
     ),
     accountsByDid: new Map(evidence.accounts.map((row) => [row.did, row])),
+    operationsById: new Map(evidence.operations.map((row) => [row.id, row])),
+    historyById: new Map(evidence.history.map((row) => [row.id, row])),
+    observationsById: new Map(
+      evidence.observations.map((row) => [row.id, row]),
+    ),
     custodyByKey: new Map(
       evidence.custody.map((row) => [custodyKey(row.did, row.cid), row]),
     ),
@@ -317,8 +333,9 @@ function placeAttempts(evidence: Evidence, groupFor: GroupFor): void {
 }
 
 /**
- * Custody history events, and the custody records their signed events cite.
- * A record that no signed event cites belongs to no operation.
+ * Custody history events, and the custody records their events cite. A record
+ * that no signed, observed or nullified event cites belongs to no operation.
+ * `group.custody` holds the records of the group's signed events.
  */
 function placeCustody(
   evidence: Evidence,
@@ -334,13 +351,16 @@ function placeCustody(
     }
     const group = groupFor(event.operation_id);
     group.history.push(event);
-    const record =
-      event.kind === "signed"
-        ? indexes.custodyByKey.get(custodyKey(event.did, event.cid))
-        : undefined;
+    const record = indexes.custodyByKey.get(custodyKey(event.did, event.cid));
     if (record) {
-      claimed.add(record);
-      if (!group.custody.includes(record)) group.custody.push(record);
+      if (
+        event.kind === "signed" ||
+        event.kind === "observed" ||
+        event.kind === "nullified"
+      )
+        claimed.add(record);
+      if (event.kind === "signed" && !group.custody.includes(record))
+        group.custody.push(record);
     }
   }
   if (evidence.custody.some((row) => !claimed.has(row))) stray = true;
@@ -428,6 +448,15 @@ function placeState(
 }
 
 /**
+ * Departure receipts. Each belongs to the operation that settled its
+ * departure, as its `settlement_operation_id` names.
+ */
+function placeDepartures(evidence: Evidence, groupFor: GroupFor): void {
+  for (const row of evidence.departures)
+    groupFor(row.settlement_operation_id).departures.push(row);
+}
+
+/**
  * Group the evidence by authority operation id. Never refuses what it cannot
  * place: a row that belongs to no operation is reported in `stray`, and the
  * caller refuses it only after every reservation was checked, as before.
@@ -457,6 +486,7 @@ function partitionEvidence(evidence: Evidence, indexes: Indexes): Partition {
         moveOperations: [],
         observations: [],
         inventories: [],
+        departures: [],
       };
       groups.set(id, group);
     }
@@ -472,6 +502,7 @@ function partitionEvidence(evidence: Evidence, indexes: Indexes): Partition {
     groupFor,
   );
   const state = placeState(evidence, groupFor);
+  placeDepartures(evidence, groupFor);
   stray = stray || observations.stray || inventoryStray || state.stray;
   return { groups, otherState: state.otherState, stray };
 }
@@ -615,7 +646,8 @@ function namesNoHost(group: OperationGroup): boolean {
     group.hostReferences.length === 0 &&
     group.moveHistory.length === 0 &&
     group.moveOperations.length === 0 &&
-    group.refreshPending.length === 0,
+    group.refreshPending.length === 0 &&
+    group.departures.length === 0,
   );
 }
 
@@ -662,38 +694,69 @@ async function assertUnreservedEvidence(
 }
 
 /**
- * The inventory is one row per account: every account with an observation has
- * one, and it names an observation whose chain is the account's longest. An
- * observation is recorded only when it extends the previous one, and the
- * inventory is saved with it, so an equally long chain may be an older one.
+ * Whether `next` extends `previous`: every surviving entry of `previous`
+ * (including its head) is either retained or nullified in `next`, and every
+ * nullification of `previous` is preserved in `next`. Matches
+ * `validateObservationExtension` in `migration-custody.ts`.
  */
+function extendsSnapshot(
+  previous: CustodyObservation["snapshot"],
+  next: CustodyObservation["snapshot"],
+): boolean {
+  const retainsOrNullifies = (cid: string): boolean =>
+    next.chain.includes(cid) || next.nullified.includes(cid);
+  return (
+    retainsOrNullifies(previous.headCid) &&
+    previous.nullified.every((cid) => next.nullified.includes(cid)) &&
+    previous.chain.every(retainsOrNullifies)
+  );
+}
+
+/**
+ * The inventory is one row per account: every account with an observation has
+ * one, and it names an observation that extends every recorded observation of
+ * that account (including when a recovery nullified a longer branch). An
+ * observation is recorded only when it extends the previous one, and the
+ * inventory is saved with it, so an equivalent snapshot may be an older one.
+ */
+function collectObservationSnapshots(groups: Map<string, OperationGroup>) {
+  const byId = new Map<string, CustodyObservation["snapshot"]>();
+  const byDid = new Map<string, CustodyObservation["snapshot"][]>();
+  for (const { observations } of groups.values())
+    for (const { row, observation } of observations) {
+      byId.set(row.id, observation.snapshot);
+      const bucket = byDid.get(row.did);
+      if (bucket === undefined) byDid.set(row.did, [observation.snapshot]);
+      else bucket.push(observation.snapshot);
+    }
+  return { byId, byDid };
+}
+
 function assertInventories(
   evidence: Evidence,
   groups: Map<string, OperationGroup>,
 ): void {
   const inventoried = new Set(evidence.inventories.map((row) => row.did));
-  for (const { did } of evidence.observations)
-    if (!inventoried.has(did)) unmapped();
-  const chain = new Map<string, number>();
-  const longest = new Map<string, number>();
-  for (const { observations } of groups.values())
-    for (const { row, observation } of observations) {
-      chain.set(row.id, observation.snapshot.chain.length);
-      longest.set(
-        row.did,
-        Math.max(observation.snapshot.chain.length, longest.get(row.did) ?? 0),
-      );
-    }
-  for (const { inventories } of groups.values())
-    for (const { row, inventory } of inventories) {
-      const named =
-        inventory.observation && chain.get(inventory.observation.eventId);
-      if (!named || named < (longest.get(row.did) ?? 0)) unmapped();
-    }
+  if (evidence.observations.some(({ did }) => !inventoried.has(did)))
+    unmapped();
+  const { byId, byDid } = collectObservationSnapshots(groups);
+  const allInventories = [...groups.values()].flatMap(
+    (group) => group.inventories,
+  );
+  for (const { row, inventory } of allInventories) {
+    const named =
+      inventory.observation && byId.get(inventory.observation.eventId);
+    const all = byDid.get(row.did) ?? [];
+    if (!named || !all.every((snapshot) => extendsSnapshot(snapshot, named)))
+      unmapped();
+  }
 }
 
 /** The kind of authority operation that moves an account between hosts. */
 export const managedMoveKind = "managed-migration";
+
+/** The kind of authority operation that settles a public departure. */
+export const departureSettlementKind = "account-departure";
 
 /**
  * Rows of the move journals belong to a managed move and to no other kind of
@@ -705,6 +768,48 @@ function assertMoveJournalsOwned(group: OperationGroup): void {
     group.operation?.kind !== managedMoveKind
   )
     unmapped();
+}
+
+/**
+ * Departure receipts belong to an unreserved account-departure settlement and
+ * to no other kind of operation; only the departure decoder reads them.
+ */
+function assertDeparturesOwned(group: OperationGroup): void {
+  if (
+    group.departures.length > 0 &&
+    (group.reservation !== undefined ||
+      group.operation?.kind !== departureSettlementKind)
+  )
+    unmapped();
+}
+
+/**
+ * Every departed account row has a matching decoded departure receipt for its
+ * current hosting generation and source host, and its JSON payload agrees.
+ */
+function assertDepartedAccountsDecoded(evidence: Evidence): void {
+  const receiptsByDid = new Map<string, StoredRow<"account_departures">[]>();
+  for (const receipt of evidence.departures) {
+    const bucket = receiptsByDid.get(receipt.did);
+    if (bucket === undefined) receiptsByDid.set(receipt.did, [receipt]);
+    else bucket.push(receipt);
+  }
+  for (const account of evidence.accounts) {
+    const data = object(account.data);
+    const receipts = receiptsByDid.get(account.did) ?? [];
+    if (account.status === "departed" || data.status === "departed") {
+      if (
+        account.status !== "departed" ||
+        data.status !== "departed" ||
+        receipts.length !== 1 ||
+        receipts[0]?.hosting_generation !== account.hosting_generation ||
+        receipts[0]?.source_host_id !== account.pds_id
+      )
+        unmapped();
+    } else if (receipts.length !== 0) {
+      unmapped();
+    }
+  }
 }
 
 /**
@@ -723,6 +828,7 @@ export async function assertOperationsDecoded(
   const context: ProofContext = {
     ...evidence,
     ...indexes,
+    canonicalDid: candidate.canonicalDid,
     canonicalEndpoint: candidate.canonicalEndpoint,
   };
   const { groups, otherState, stray } = partitionEvidence(evidence, indexes);
@@ -758,6 +864,7 @@ export async function assertOperationsDecoded(
   if (stray || evidence.admissions.length !== 0) unmapped();
   for (const group of groups.values()) {
     assertMoveJournalsOwned(group);
+    assertDeparturesOwned(group);
     if (reserved(group)) {
       // Evidence of a reservation's operation belongs to the decoder of its kind.
       if (!group.operation) return unmapped();
@@ -768,6 +875,7 @@ export async function assertOperationsDecoded(
     assertInventoryPairs(group);
   }
   assertInventories(evidence, groups);
+  assertDepartedAccountsDecoded(evidence);
   // Rows of a host-free namespace are skipped, unparsed; any other is unmapped.
   for (const { namespace } of otherState)
     if (

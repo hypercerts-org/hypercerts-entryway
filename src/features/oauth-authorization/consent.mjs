@@ -205,7 +205,7 @@ export function createConsent({
       // account console requires it, and it is the only place to reactivate
       // or settle a migration. Authorization choosers skip deactivated
       // device accounts, so this does not make the account usable for OAuth.
-      if (account.status !== "deleted")
+      if (!["deleted", "departed"].includes(account.status))
         await provider.accountManager.upsertDeviceAccount(
           browser.deviceId,
           account.did,
@@ -215,13 +215,15 @@ export function createConsent({
       else await save(current);
       return { current, account };
     });
-    // Deleted accounts cannot be restored, so verification must not leave a
-    // browser session or point the user at reactivation.
-    if (authorized.account.status === "deleted")
+    // Deleted or departed accounts cannot be restored, so verification must not
+    // leave a browser session or point the user at reactivation.
+    if (["deleted", "departed"].includes(authorized.account.status))
       return pageForFlow(
         res,
         "Account unavailable",
-        "<p>This account is deleted and cannot be used to sign in.</p>",
+        authorized.account.status === "deleted"
+          ? "<p>This account is deleted and cannot be used to sign in.</p>"
+          : "<p>This account is no longer hosted here and cannot be used to sign in.</p>",
         authorized.current,
         403,
       );

@@ -38,6 +38,7 @@ const productTables: TableName[] = [
   "account",
   "verification",
   "accounts",
+  "account_departures",
   "handle_claims",
   "email_claims",
   "account_bindings",
@@ -298,9 +299,13 @@ async function assertAccountHostReference(
   refusing: ReadonlySet<ReferenceKind> | undefined,
 ): Promise<void> {
   const reference = accountHostReference(account);
-  // A deleted account's row on the host is a retention reference (DR-1 class
-  // R3): it refuses only when `retention` refuses.
-  if (account.pds_id === hostId && account.status === "deleted") {
+  // A deleted or departed account's row on the host is a retention reference
+  // (DR-1 class R3 for a deleted account, R1 for a departed one): it refuses
+  // only when `retention` refuses.
+  if (
+    account.pds_id === hostId &&
+    (account.status === "deleted" || account.status === "departed")
+  ) {
     if ((refusing ?? allReferenceKinds).has("retention"))
       throw new Error("PdsEnrollmentReferencesExist");
     return;
@@ -346,15 +351,15 @@ async function assertAccountHostReference(
     throw new Error("PdsEnrollmentReferencesExist");
 }
 
-// These tables contain identity and authentication state only; the account
-// rows own their DID-to-host mapping. Every other product table remains
-// fail-closed until its retained host references have an explicit decoder.
-const accountOnlyTables = new Set<TableName>([
+// These tables either have no independent host mapping or are checked by
+// assertNoPdsHostReferences. All other product tables remain fail-closed.
+const decodedProductTables = new Set<TableName>([
   "user",
   "session",
   "account",
   "verification",
   "accounts",
+  "account_departures",
   "handle_claims",
   "email_claims",
   "account_bindings",
@@ -373,7 +378,7 @@ const accountOnlyTables = new Set<TableName>([
 async function assertNoUndecodedProductRows(db: DatabaseExecutor) {
   for (const table of productTables) {
     if (
-      !accountOnlyTables.has(table) &&
+      !decodedProductTables.has(table) &&
       (await db.read(table, { limit: 1 })).length
     )
       throw new Error("PdsEnrollmentReferencesUnmapped");
@@ -413,6 +418,8 @@ export async function assertNoPdsHostReferences(
       endpoints,
       refusing,
     );
+  // Departure receipts are read with their settlement's operation, which
+  // names the source host as a retention reference.
   await assertCompletedSignupReferences(
     db,
     hostId,

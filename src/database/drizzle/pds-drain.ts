@@ -1,5 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNull, ne } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  inArray,
+  isNull,
+  ne,
+  notInArray,
+} from "drizzle-orm";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import type { PdsLifecycleStore } from "../pds-lifecycle.port.js";
 import type {
@@ -19,6 +28,10 @@ const outcomeStates: readonly string[] = [
   "complete",
   "abandoned",
 ];
+
+/** Account rows a drain treats as gone from the host: they get no item, and
+ * an item they still have is released. */
+const goneStatuses: string[] = ["deleted", "departed"];
 
 const validText = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= 128;
@@ -134,8 +147,9 @@ export function createPdsDrainStore(
     });
     return last;
   }
-  /** Live accounts on the run's host that have no item for the run. Reading
-   * every item and filtering in memory needs no dialect-specific SQL. */
+  /** Live accounts on the run's host that have no item for the run: `deleted`
+   * and `departed` rows are left out. Reading every item and filtering in
+   * memory needs no dialect-specific SQL. */
   async function untrackedAccounts(
     run: StoredRow<"pds_host_drains">,
   ): Promise<StoredRow<"accounts">[]> {
@@ -149,7 +163,7 @@ export function createPdsDrainStore(
     const live = await db.read("accounts", {
       where: and(
         eq(accounts.pds_id, run.host_id),
-        ne(accounts.status, "deleted"),
+        notInArray(accounts.status, goneStatuses),
       ),
       orderBy: [asc(accounts.sequence)],
     });
@@ -522,7 +536,7 @@ export function createPdsDrainStore(
           where: and(
             eq(accounts.did, did),
             eq(accounts.pds_id, run.host_id),
-            ne(accounts.status, "deleted"),
+            notInArray(accounts.status, goneStatuses),
           ),
           limit: 1,
         });

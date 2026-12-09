@@ -1,3 +1,5 @@
+import { HttpError } from "../../http/http-error.mjs";
+
 export function createDeletion({
   db,
   get,
@@ -16,6 +18,8 @@ export function createDeletion({
     await assertNoMigration(did);
     const row = await get(did);
     if (!row || row.status === "deleted") return;
+    if (row.status === "departed")
+      throw new HttpError(404, "AccountNotFound", "Account not found");
     const op = {
       id: `delete:${did}`,
       kind: "delete",

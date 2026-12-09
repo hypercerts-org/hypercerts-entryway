@@ -14,6 +14,14 @@ import { createLifecycle } from "../dist/src/http/lifecycle.js";
 import { createApp } from "../dist/src/app.mjs";
 import { createMailFeature } from "../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../dist/src/database/drizzle/mail-outbox.js";
+import { eq } from "drizzle-orm";
+import {
+  insertPlacedAccount,
+  placementClaimVerifier,
+} from "../tests/support/registry-fixture.mjs";
+import { createOperationOwnership } from "../dist/src/accounts/operation-ownership.js";
+import { createOperationOwnershipStore } from "../dist/src/database/drizzle/operation-ownership.js";
+import { createAccountStorage } from "../dist/src/database/drizzle/account-storage.js";
 
 /** The real application assembly (registration order, composition, error
  * handling) over an in-memory authority database. Nothing is stubbed except
@@ -120,6 +128,7 @@ async function application(t, authorityState, seedOptions = {}) {
               status: response.statusCode,
               headers: response.headers,
               body,
+              text,
             });
           });
         },
@@ -140,7 +149,7 @@ async function application(t, authorityState, seedOptions = {}) {
       .setIssuedAt(issuedAt)
       .setExpirationTime(issuedAt + (typ === "at+jwt" ? 300 : 3600))
       .sign(await importJWK(jwtJwk, "ES256K"));
-  return { call, config, hosts, sign, db };
+  return { call, config, hosts, sign, db, seeded };
 }
 
 test("through the real application, requests without an incoming selector keep the ordinary routes", async (t) => {
@@ -327,4 +336,55 @@ test("through the real application, an ineligible host's enable is a conflict na
     }),
     [{ status: 409, code: "OperationConflict" }],
   );
+});
+
+test("through the real application, /.well-known/atproto-did and resolveHandle refuse departed accounts", async (t) => {
+  const { call, db, seeded } = await application(t);
+  const placement = seeded.placement();
+  const ownership = createOperationOwnership({
+    store: createOperationOwnershipStore(db),
+    workerId: "app-departed-fixture",
+  });
+  const storage = createAccountStorage(
+    db,
+    placementClaimVerifier(placement, ownership),
+  );
+  const did = "did:plc:dddddddddddddddddddddddd";
+  const handle = "departed.example.test";
+  await insertPlacedAccount(
+    { db, placement, ownership, storage },
+    {
+      did,
+      handle,
+      pdsId: "pds1",
+      email: "departed@example.test",
+      emailVerified: true,
+      status: "active",
+    },
+  );
+  const activeWellKnown = await call("/.well-known/atproto-did", {
+    method: "GET",
+    headers: { host: handle },
+  });
+  assert.equal(activeWellKnown.status, 200);
+  assert.equal(activeWellKnown.text, did);
+
+  await db.update(
+    "accounts",
+    { status: "departed" },
+    eq(db.tables.accounts.did, did),
+  );
+
+  const departedWellKnown = await call("/.well-known/atproto-did", {
+    method: "GET",
+    headers: { host: handle },
+  });
+  assert.equal(departedWellKnown.status, 404);
+
+  const departedResolve = await call(
+    `/xrpc/com.atproto.identity.resolveHandle?handle=${encodeURIComponent(handle)}`,
+    { method: "GET" },
+  );
+  assert.equal(departedResolve.status, 400);
+  assert.equal(departedResolve.body.error, "HandleNotFound");
 });
