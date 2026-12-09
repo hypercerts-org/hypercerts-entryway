@@ -48,6 +48,7 @@ import { seedRegistry } from "../support/registry-fixture.mjs";
 import { createAccountMigration } from "../../dist/src/features/pds-migration/move-between-pds.mjs";
 import { createActiveDidTransferStore } from "../../dist/src/database/drizzle/active-did-transfer.js";
 import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.js";
+import { createPdsRetention } from "../../dist/src/database/drizzle/pds-retention.js";
 import { createHostDrainer } from "../../dist/src/features/pds-registry/drain-hosts.js";
 
 // Read through the namespace: a build without the decoder of a move refused at
@@ -409,6 +410,9 @@ async function referenceHosts({
       if (authorization !== admin) throw new Error("Not the admin credential");
       if (!node()) return json({ error: "AccountNotFound" }, 404);
       node().active = !body.deactivated.applied;
+    } else if (method === "com.atproto.admin.deleteAccount") {
+      if (authorization !== admin) throw new Error("Not the admin credential");
+      held.delete(`${id}/${did}`);
     } else if (method === "com.atproto.admin.updateAccountHandle")
       node().handle = body.handle;
     else if (method === "com.atproto.server.checkAccountStatus")
@@ -5365,4 +5369,111 @@ test("a move from a host that holds a KEM key to one that holds none drops the r
     UNMAPPED,
     "one",
   );
+});
+
+test("a host whose registered account was deleted classifies that signup as retention and retires after release", async (t) => {
+  const f = await world(t, { activate: true });
+  const retention = createPdsRetention(f.db);
+  await f.accounts.deleteAccount(f.signups.one.did);
+  await f.lifecycle.transition("one", "drain", 1, 1, "drain-one");
+
+  // Both the deleted account row and its signup reservation classify as retention.
+  await assert.rejects(
+    f.db.transact(() =>
+      assertNoPdsHostReferences(
+        f.db,
+        "one",
+        new Set(["placement", "retention"]),
+      ),
+    ),
+    EXISTS,
+  );
+  await f.db.transact(() =>
+    assertNoPdsHostReferences(f.db, "one", new Set(["placement"])),
+  );
+
+  const before = await retention.status("one");
+  assert.equal(before.references, "blocked");
+  assert.equal(before.report.deletedAccounts, 1);
+  assert.deepEqual(before.report.placements, {
+    active: 0,
+    deactivated: 0,
+    provisioning: 0,
+    other: 0,
+  });
+  await assert.rejects(
+    f.lifecycle.transition("one", "retire", 1, 2, "retire-before"),
+    /PdsRetirementBlocked/,
+  );
+
+  await retention.release("one", {
+    expectedLifecycleVersion: 2,
+    expectedObligations: {
+      retainedSources: 0,
+      reservedKeys: 0,
+      deletedAccounts: 1,
+    },
+    commandKey: "release-deleted-signup",
+  });
+
+  const after = await retention.status("one");
+  assert.equal(after.references, "mapped");
+  assert.equal(after.report.retention.released?.current, true);
+  assert.equal(
+    (await f.lifecycle.transition("one", "retire", 1, 2, "retire-after"))
+      .lifecycle,
+    "retired",
+  );
+  // Full association check still refuses reusing the retired host's identity/address.
+  await assert.rejects(f.guard("one"), EXISTS);
+});
+
+test("a host whose moved-in account was deleted classifies that move destination as retention and retires after release", async (t) => {
+  const f = await world(t, { moves: {}, activate: true });
+  const retention = createPdsRetention(f.db);
+  await f.moveOwned("one", "three");
+  await f.accounts.deleteAccount(f.signups.one.did);
+  await f.lifecycle.transition("three", "drain", 1, 1, "drain-three");
+
+  // Both the deleted account row and the move's destination reservation classify as retention.
+  await assert.rejects(
+    f.db.transact(() =>
+      assertNoPdsHostReferences(
+        f.db,
+        "three",
+        new Set(["placement", "retention"]),
+      ),
+    ),
+    EXISTS,
+  );
+  await f.db.transact(() =>
+    assertNoPdsHostReferences(f.db, "three", new Set(["placement"])),
+  );
+
+  const before = await retention.status("three");
+  assert.equal(before.references, "blocked");
+  assert.equal(before.report.deletedAccounts, 1);
+  await assert.rejects(
+    f.lifecycle.transition("three", "retire", 1, 2, "retire-before"),
+    /PdsRetirementBlocked/,
+  );
+
+  await retention.release("three", {
+    expectedLifecycleVersion: 2,
+    expectedObligations: {
+      retainedSources: 0,
+      reservedKeys: 0,
+      deletedAccounts: 1,
+    },
+    commandKey: "release-deleted-moved",
+  });
+
+  const after = await retention.status("three");
+  assert.equal(after.references, "mapped");
+  assert.equal(
+    (await f.lifecycle.transition("three", "retire", 1, 2, "retire-after"))
+      .lifecycle,
+    "retired",
+  );
+  await assert.rejects(f.guard("three"), EXISTS);
 });
