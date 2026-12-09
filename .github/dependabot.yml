@@ -13,6 +13,14 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    ignore:
+      # Coupled to mcr.microsoft.com/playwright:v1.58.2-noble in
+      # tests/support/Dockerfile.browser.
+      - dependency-name: "@playwright/test"
+      # Pinned by AGENTS.md (Drizzle 1.0.0-rc.4) and tests/atmosphere/pds-release.json.
+      - dependency-name: "drizzle-orm"
+      - dependency-name: "drizzle-kit"
+      - dependency-name: "@atproto/pds"
     groups:
       npm-minor-and-patch:
         patterns:
@@ -23,6 +31,8 @@ updates:
 
   - package-ecosystem: docker
     directories:
+      - /
+      - /ingress
       - /tests/atmosphere/examples/entryway-oauth-web-app
       - /tests/support
       - /tests/support/goat
@@ -31,6 +41,10 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    ignore:
+      # Coupled to @playwright/test 1.58.2 in package.json; bumping the image
+      # independently breaks every browser CI job.
+      - dependency-name: "mcr.microsoft.com/playwright"
     groups:
       docker-minor-and-patch:
         patterns:
