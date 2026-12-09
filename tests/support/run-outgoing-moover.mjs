@@ -330,6 +330,18 @@ function inspect(sandbox, project, variant = "main") {
 // the separate no-move preflight launcher. Export-only; behavior is untouched.
 export { inspect as inspectOutwardRuntime };
 
+export function resolveExpectSettled(env = process.env) {
+  const raw = env.OUTGOING_MOOVER_EXPECT_SETTLED;
+  if (raw === undefined || raw === "" || raw === "1") return "1";
+  if (raw === "0") return "0";
+  throw new Error(
+    `Invalid OUTGOING_MOOVER_EXPECT_SETTLED value: expected "1" or "0"`,
+  );
+}
+
+export const SAFE_OUTGOING_MOOVER_LINE =
+  /^outgoing-moover [a-z0-9 =_.:/-]{1,220}$/;
+
 function launch() {
   const [mode, path, project, reviewPath, ...extra] = process.argv.slice(2);
   // Only an inspection may name the control variant: --inspect PATH PROJECT
@@ -365,9 +377,8 @@ function launch() {
   const { started } = snapshot.containers.find(
     ({ role }) => role === "browser",
   );
+  const expectSettled = resolveExpectSettled(process.env);
   spendHostDepartureGuard(hostGuard(sandbox), project, started);
-  const expectSettled =
-    process.env.OUTGOING_MOOVER_EXPECT_SETTLED === "1" ? "1" : "0";
   // No arbitrary Playwright flags, no output of raw Docker/browser errors.
   const result = spawnSync(
     "docker",
@@ -395,7 +406,7 @@ function launch() {
     },
   );
   for (const line of (result.stdout ?? "").split(/\r?\n/))
-    if (/^outgoing-moover [a-z0-9 =_-]{1,220}$/.test(line)) console.log(line);
+    if (SAFE_OUTGOING_MOOVER_LINE.test(line)) console.log(line);
   console.log(`outgoing-moover runner-exit=${result.status ?? "unavailable"}`);
   if (result.status !== 0) process.exitCode = 1;
 }

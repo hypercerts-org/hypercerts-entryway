@@ -48,10 +48,14 @@ import {
   assertSuccessor,
   callWithDpop,
   createDpopSigner,
+  formatFailureSummary,
   isAuthRefusal,
+  isDeactivatedSourceWriteRefusal,
   isDepartedDeletionRefusal,
+  isDepartedLegacyAccessRefusal,
+  isDepartedPasswordLoginRefusal,
+  isDepartedRefreshRefusal,
   isDpopNonceChallenge,
-  isPostSettlementRefusal,
   isRevokedOAuthRefusal,
   jwtExp,
   matchDepartureAttempts,
@@ -60,6 +64,10 @@ import {
   sessionObservation,
   sourceHead,
 } from "./helpers/outgoing-moover.mjs";
+import {
+  resolveExpectSettled,
+  SAFE_OUTGOING_MOOVER_LINE,
+} from "./run-outgoing-moover.mjs";
 import { consumeRunnerDeparture } from "./run-outgoing-moover.mjs";
 
 const project = "hypercerts-entryway-tech690-departure-abcdefghijkl";
@@ -1014,6 +1022,29 @@ test("sourceHead, moveSettings, assertSuccessor and assertPlcDocument enforce #a
     ),
   );
 
+  // Document carrying rotationKeys is checked against expected and retired keys.
+  assertPlcDocument(
+    { ...signedWithKem.document, rotationKeys: expectedWithKem.rotationKeys },
+    withSourceKem.did,
+    expectedWithKem,
+    { retiredKeys: [sourceKem, sourceRepo, hot, offline] },
+  );
+  assert.throws(() =>
+    assertPlcDocument(
+      { ...signedWithKem.document, rotationKeys: [generated, offline] },
+      withSourceKem.did,
+      expectedWithKem,
+      { retiredKeys: [sourceKem, sourceRepo, hot, offline] },
+    ),
+  );
+  assert.throws(() =>
+    assertPlcDocument(
+      { ...signedWithKem.document, rotationKeys: [generated, extra] },
+      withSourceKem.did,
+      expectedWithKem,
+    ),
+  );
+
   // (d) Destination retaining operatorOffline fails under cooperative-settlement mode.
   for (const badSelected of [
     [generated, offline, stockKey],
@@ -1586,36 +1617,104 @@ test("the launcher takes the control variant only for an inspection", () => {
   assert.match(launcher, /control \? "control" : "main"/);
 });
 
-test("post-settlement refusal helpers accept Entryway departed codes and reject vacuous or nonce responses", () => {
+test("post-settlement refusal helpers require exact probe-specific codes and reject pre-settlement or vacuous responses", () => {
+  // Default settlement enforcement is ON; opt-out requires explicit "0".
+  assert.equal(resolveExpectSettled({}), "1");
+  assert.equal(
+    resolveExpectSettled({ OUTGOING_MOOVER_EXPECT_SETTLED: "" }),
+    "1",
+  );
+  assert.equal(
+    resolveExpectSettled({ OUTGOING_MOOVER_EXPECT_SETTLED: "1" }),
+    "1",
+  );
+  assert.equal(
+    resolveExpectSettled({ OUTGOING_MOOVER_EXPECT_SETTLED: "0" }),
+    "0",
+  );
+  assert.throws(() =>
+    resolveExpectSettled({ OUTGOING_MOOVER_EXPECT_SETTLED: "false" }),
+  );
+
+  // Password login probes (waitForDepartureSettlement / fresh-password / app-password-login).
+  assert.equal(
+    isDepartedPasswordLoginRefusal(401, "AuthenticationRequired"),
+    true,
+  );
   for (const [status, error] of [
+    [400, "AccountDeactivated"],
+    [403, "AccountUnavailable"],
+    [400, "ExpiredToken"],
+    [401, "InvalidToken"],
+    [401, "AuthRequired"],
+    [403, "Forbidden"],
     [401, "AccountNotFound"],
     [404, "AccountNotFound"],
+  ]) {
+    assert.equal(
+      isDepartedPasswordLoginRefusal(status, error),
+      false,
+      `password login probe must reject ${status} ${error}`,
+    );
+  }
+
+  // Legacy refresh probes (asserted unexpired beforehand).
+  assert.equal(isDepartedRefreshRefusal(400, "ExpiredToken"), true);
+  for (const [status, error] of [
+    [400, "AccountDeactivated"],
+    [400, "InvalidToken"],
     [401, "InvalidToken"],
     [403, "AccountUnavailable"],
     [401, "AuthenticationRequired"],
-    [400, "ExpiredToken"],
   ]) {
     assert.equal(
-      isPostSettlementRefusal(status, error),
-      true,
-      `expected post-settlement refusal for ${status} ${error}`,
+      isDepartedRefreshRefusal(status, error),
+      false,
+      `refresh probe must reject ${status} ${error}`,
     );
   }
+
+  // Legacy access-token probes on Entryway-served methods and authenticated export.
+  assert.equal(isDepartedLegacyAccessRefusal(401, "InvalidToken"), true);
+  assert.equal(isDepartedLegacyAccessRefusal(403, "AccountUnavailable"), true);
+  for (const [status, error] of [
+    [400, "AccountDeactivated"],
+    [400, "RepoDeactivated"],
+    [400, "ExpiredToken"],
+    [400, "InvalidToken"],
+    [401, "AuthRequired"],
+    [403, "Forbidden"],
+    [404, "AccountNotFound"],
+    [500, "InvalidToken"],
+  ]) {
+    assert.equal(
+      isDepartedLegacyAccessRefusal(status, error),
+      false,
+      `legacy access probe must reject ${status} ${error}`,
+    );
+  }
+
+  // Retained-source PDS-direct write probes (createRecord, uploadBlob).
+  assert.equal(
+    isDeactivatedSourceWriteRefusal(400, "AccountDeactivated"),
+    true,
+  );
+  assert.equal(isDeactivatedSourceWriteRefusal(401, "InvalidToken"), true);
+  for (const [status, error] of [
+    [400, "ExpiredToken"],
+    [401, "AuthRequired"],
+    [403, "Forbidden"],
+    [400, "InvalidRequest"],
+  ]) {
+    assert.equal(
+      isDeactivatedSourceWriteRefusal(status, error),
+      false,
+      `source write probe must reject ${status} ${error}`,
+    );
+  }
+
   assert.equal(isAuthRefusal(401, "AccountNotFound"), false);
   assert.equal(isAuthRefusal(404, "AccountNotFound"), false);
-  for (const [status, error] of [
-    [400, "AccountNotFound"],
-    [400, "InvalidRequest"],
-    [404, "InvalidToken"],
-    [500, "AccountNotFound"],
-    [200, "AccountNotFound"],
-  ]) {
-    assert.equal(
-      isPostSettlementRefusal(status, error),
-      false,
-      `must reject ${status} ${error} as post-settlement refusal`,
-    );
-  }
 
   assert.equal(isDepartedDeletionRefusal(404, "AccountNotFound"), true);
   assert.equal(isDepartedDeletionRefusal(401, "AuthenticationRequired"), true);
@@ -1657,7 +1756,7 @@ test("post-settlement refusal helpers accept Entryway departed codes and reject 
   );
   assert.equal(
     isRevokedOAuthRefusal(makeResponse(403, { error: "AccountUnavailable" })),
-    true,
+    false,
   );
   assert.equal(
     isRevokedOAuthRefusal(makeResponse(400, { error: "InvalidToken" })),
@@ -1670,6 +1769,27 @@ test("post-settlement refusal helpers accept Entryway departed codes and reject 
   assert.equal(
     isRevokedOAuthRefusal(makeResponse(500, { error: "InvalidToken" })),
     false,
+  );
+
+  // Failure summaries preserve assertion context while redacting tokens/secrets
+  // and passing the runner's safe stdout filter.
+  const summary = formatFailureSummary(
+    Object.assign(
+      new Error(
+        "existing-access failed status=200 token=eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJkaWQ6cGxjOmFhYSJ9.c2lnbmF0dXJlMTIz password=supersecret hex=0123456789abcdef0123456789abcdef",
+      ),
+      { name: "AssertionError", code: "ERR_ASSERTION" },
+    ),
+  );
+  assert.match(summary, /assertionerror/);
+  assert.match(summary, /code=err_assertion/);
+  assert.match(summary, /existing-access failed status=200/);
+  assert.ok(!summary.includes("supersecret"));
+  assert.ok(!summary.includes("eyJhbGci"));
+  assert.ok(!summary.includes("0123456789abcdef"));
+  assert.match(
+    `outgoing-moover failure-stage=destination ${summary}`,
+    SAFE_OUTGOING_MOOVER_LINE,
   );
 });
 

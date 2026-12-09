@@ -87,6 +87,9 @@ export function assertPlcDocument(
       expected.verificationMethods.atproto_kem,
     );
   }
+  if (document.rotationKeys !== undefined) {
+    assert.deepEqual(document.rotationKeys, expected.rotationKeys);
+  }
   if (retiredKeys.length > 0) {
     const retired = new Set(retiredKeys);
     for (const method of document.verificationMethod) {
@@ -94,6 +97,14 @@ export function assertPlcDocument(
         !retired.has(getDidKeyFromMultibase(method)),
         "published DID document must not retain any former managed key",
       );
+    }
+    if (Array.isArray(document.rotationKeys)) {
+      for (const rotationKey of document.rotationKeys) {
+        assert.ok(
+          !retired.has(rotationKey),
+          "published DID document must not retain any former rotation key",
+        );
+      }
     }
   }
 }
@@ -368,10 +379,25 @@ export function isAuthRefusal(status, name) {
   );
 }
 
-export function isPostSettlementRefusal(status, name) {
+export function isDepartedPasswordLoginRefusal(status, name) {
+  return status === 401 && name === "AuthenticationRequired";
+}
+
+export function isDepartedRefreshRefusal(status, name) {
+  return status === 400 && name === "ExpiredToken";
+}
+
+export function isDepartedLegacyAccessRefusal(status, name) {
   return (
-    isAuthRefusal(status, name) ||
-    ([401, 404].includes(status) && name === "AccountNotFound")
+    (status === 401 && name === "InvalidToken") ||
+    (status === 403 && name === "AccountUnavailable")
+  );
+}
+
+export function isDeactivatedSourceWriteRefusal(status, name) {
+  return (
+    (status === 400 && name === "AccountDeactivated") ||
+    (status === 401 && name === "InvalidToken")
   );
 }
 
@@ -389,11 +415,7 @@ export function isDpopNonceChallenge(response) {
 
 export function isRevokedOAuthRefusal(response) {
   if (isDpopNonceChallenge(response)) return false;
-  const error = errorName(response);
-  return (
-    (response?.status === 401 && error === "InvalidToken") ||
-    (response?.status === 403 && error === "AccountUnavailable")
-  );
+  return response?.status === 401 && errorName(response) === "InvalidToken";
 }
 
 export function isDepartedDeletionRefusal(status, name) {
@@ -401,6 +423,38 @@ export function isDepartedDeletionRefusal(status, name) {
     (status === 404 && name === "AccountNotFound") ||
     (status === 401 && name === "AuthenticationRequired")
   );
+}
+
+// Formats a bounded, lowercase, secret-free failure token for runner stdout.
+export function formatFailureSummary(error) {
+  const name = String(error?.name ?? "error")
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9_-]+/g, "-")
+    .replaceAll(/^-+|-+$/g, "");
+  const code =
+    typeof error?.code === "string"
+      ? error.code
+          .toLowerCase()
+          .replaceAll(/[^a-z0-9_-]+/g, "-")
+          .replaceAll(/^-+|-+$/g, "")
+      : "";
+  const rawMessage = String(error?.message ?? "")
+    .split(/\r?\n/, 1)[0]
+    .replaceAll(
+      /[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}/g,
+      "redacted-jwt",
+    )
+    .replaceAll(/\b[a-f0-9]{32,}\b/gi, "redacted-hex")
+    .replaceAll(/password\s*[=:]\s*\S+/gi, "password=redacted")
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9 =_.:/-]+/g, " ")
+    .replaceAll(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
+  const parts = [name || "error"];
+  if (code) parts.push(`code=${code}`);
+  if (rawMessage) parts.push(`msg=${rawMessage}`);
+  return parts.join(" ").slice(0, 160);
 }
 
 export function jwtExp(token) {
@@ -699,7 +753,11 @@ export function matchDepartureAttempts(attempts, expected) {
 
 export function sessionObservation(response, identity, needsCredentials) {
   if (response.status !== 200) {
-    assert.ok(isPostSettlementRefusal(response.status, errorName(response)));
+    const name = errorName(response);
+    assert.ok(
+      isAuthRefusal(response.status, name) ||
+        ([401, 404].includes(response.status) && name === "AccountNotFound"),
+    );
     return { state: "denied" };
   }
   const session = responseBody(response);

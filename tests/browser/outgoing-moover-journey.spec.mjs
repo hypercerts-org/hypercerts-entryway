@@ -23,9 +23,13 @@ import {
   assertSuccessor,
   callWithDpop,
   checkPausedImport,
+  formatFailureSummary,
   isAuthRefusal,
+  isDeactivatedSourceWriteRefusal,
   isDepartedDeletionRefusal,
-  isPostSettlementRefusal,
+  isDepartedLegacyAccessRefusal,
+  isDepartedPasswordLoginRefusal,
+  isDepartedRefreshRefusal,
   isRevokedOAuthRefusal,
   jwtExp,
   matchDepartureAttempts,
@@ -403,20 +407,34 @@ async function assertPostSettlementRetainedSourceRefusals({
   cutover,
   verifyMove,
 }) {
-  const assertRefused = (response, label) => {
+  const assertRefusedBy = (response, label, predicate) => {
     assert.ok(
-      isPostSettlementRefusal(response.status, errorName(response)),
+      predicate(response.status, errorName(response)),
       `${label} must refuse after settlement (status=${response.status} error=${errorName(response)})`,
     );
   };
+  // Verify every token class is still unexpired so refusals cannot be satisfied
+  // by natural JWT expiry during a slow run.
+  for (const [label, token] of [
+    ["source-access", sourceSession.accessJwt],
+    ["source-refresh", sourceSession.refreshJwt],
+    ["app-password-access", appPasswordSession.accessJwt],
+    ["oauth-dpop", oauthProbe.accessToken],
+  ]) {
+    assert.ok(
+      jwtExp(token) * 1000 > Date.now(),
+      `${label} token must still be unexpired when refused after settlement`,
+    );
+  }
   // Old legacy access/refresh, fresh password login, and app password credentials.
-  for (const [label, attempt] of [
+  for (const [label, attempt, predicate] of [
     [
       "existing-access",
       () =>
         call(source, "com.atproto.server.getSession", {
           token: sourceSession.accessJwt,
         }),
+      isDepartedLegacyAccessRefusal,
     ],
     [
       "existing-refresh",
@@ -424,26 +442,32 @@ async function assertPostSettlementRetainedSourceRefusals({
         call(source, "com.atproto.server.refreshSession", {
           token: sourceSession.refreshJwt,
         }),
+      isDepartedRefreshRefusal,
     ],
-    ["fresh-password", () => login(source, did, sourcePassword)],
-    ["app-password-login", () => login(source, did, appPassword)],
+    [
+      "fresh-password",
+      () => login(source, did, sourcePassword),
+      isDepartedPasswordLoginRefusal,
+    ],
+    [
+      "app-password-login",
+      () => login(source, did, appPassword),
+      isDepartedPasswordLoginRefusal,
+    ],
     [
       "app-password-access",
       () =>
         call(source, "com.atproto.server.getSession", {
           token: appPasswordSession.accessJwt,
         }),
+      isDepartedLegacyAccessRefusal,
     ],
   ]) {
-    assertRefused(await attempt(), label);
+    assertRefusedBy(await attempt(), label, predicate);
     note(`post-settlement-credential=${label} state=denied`);
   }
 
   // Test-owned DPoP-bound OAuth session probe on Entryway (unconditional).
-  assert.ok(
-    jwtExp(oauthProbe.accessToken) * 1000 > Date.now(),
-    "oauth-dpop probe token must still be unexpired when refused after settlement",
-  );
   const oauthRefusal = await callWithDpop({
     origin: entryway,
     nsid: "com.atproto.server.getSession",
@@ -453,7 +477,7 @@ async function assertPostSettlementRetainedSourceRefusals({
   });
   assert.ok(
     isRevokedOAuthRefusal(oauthRefusal),
-    `oauth-dpop must refuse as revoked/departed after settlement (status=${oauthRefusal.status} error=${errorName(oauthRefusal)})`,
+    `oauth-dpop must refuse as revoked after settlement (status=${oauthRefusal.status} error=${errorName(oauthRefusal)})`,
   );
   note("post-settlement-credential=oauth-dpop state=denied");
 
@@ -485,13 +509,14 @@ async function assertPostSettlementRetainedSourceRefusals({
   note("post-settlement-credential=destination-service-auth state=denied");
 
   // Lifecycle, PLC, deletion-request, and repo/blob write side effects on the retained source.
-  for (const [label, attempt] of [
+  for (const [label, attempt, predicate] of [
     [
       "activateAccount",
       () =>
         call(source, "com.atproto.server.activateAccount", {
           token: sourceSession.accessJwt,
         }),
+      isDepartedLegacyAccessRefusal,
     ],
     [
       "requestAccountDelete",
@@ -500,6 +525,7 @@ async function assertPostSettlementRetainedSourceRefusals({
           token: sourceSession.accessJwt,
           body: {},
         }),
+      isDepartedLegacyAccessRefusal,
     ],
     [
       "signPlcOperation",
@@ -508,6 +534,7 @@ async function assertPostSettlementRetainedSourceRefusals({
           token: sourceSession.accessJwt,
           body: { token: "00000000" },
         }),
+      isDepartedLegacyAccessRefusal,
     ],
     [
       "submitPlcOperation",
@@ -516,6 +543,7 @@ async function assertPostSettlementRetainedSourceRefusals({
           token: sourceSession.accessJwt,
           body: { operation: cutover },
         }),
+      isDepartedLegacyAccessRefusal,
     ],
     [
       "createRecord",
@@ -528,6 +556,7 @@ async function assertPostSettlementRetainedSourceRefusals({
             record: post("Post-settlement legacy write must refuse"),
           },
         }),
+      isDeactivatedSourceWriteRefusal,
     ],
     [
       "uploadBlob",
@@ -537,9 +566,10 @@ async function assertPostSettlementRetainedSourceRefusals({
           bytes: pixel,
           type: "image/png",
         }),
+      isDeactivatedSourceWriteRefusal,
     ],
   ]) {
-    assertRefused(await attempt(), label);
+    assertRefusedBy(await attempt(), label, predicate);
     note(`post-settlement-side-effect=${label} state=denied`);
   }
 
@@ -562,13 +592,11 @@ async function assertPostSettlementRetainedSourceRefusals({
     params: { did },
   });
   assert.ok(
-    isPostSettlementRefusal(
+    isDepartedLegacyAccessRefusal(
       authenticatedRepo.status,
       errorName(authenticatedRepo),
-    ) ||
-      (authenticatedRepo.status === 400 &&
-        errorName(authenticatedRepo) === "RepoDeactivated"),
-    `authenticated getRepo must refuse after settlement (status=${authenticatedRepo.status} error=${errorName(authenticatedRepo)})`,
+    ),
+    `authenticated getRepo must refuse with departed token refusal after settlement (status=${authenticatedRepo.status} error=${errorName(authenticatedRepo)})`,
   );
   note("post-settlement-export=authenticated state=denied");
   const publicRepo = await call(source, "com.atproto.sync.getRepo", {
@@ -662,7 +690,10 @@ async function waitForDepartureSettlement(
   while (true) {
     const attempt = await login(source, did, sourcePassword);
     if (attempt.status !== 200) {
-      assert.ok(isPostSettlementRefusal(attempt.status, errorName(attempt)));
+      assert.ok(
+        isDepartedPasswordLoginRefusal(attempt.status, errorName(attempt)),
+        `settlement login probe must refuse with 401 AuthenticationRequired (status=${attempt.status} error=${errorName(attempt)})`,
+      );
       return { settled: true, freshPasswordAttempt: attempt };
     }
     if (!expectSettled || Date.now() >= deadline) {
@@ -1111,7 +1142,7 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     );
     assert.equal(errorName(retiredServiceAuthRefusal), "InvalidToken");
     note("post-cutover-key-retirement=pre-cutover-service-auth state=denied");
-    const expectSettled = process.env.OUTGOING_MOOVER_EXPECT_SETTLED === "1";
+    const expectSettled = process.env.OUTGOING_MOOVER_EXPECT_SETTLED !== "0";
     const { settled, freshPasswordAttempt } = await waitForDepartureSettlement(
       source,
       did,
@@ -1162,7 +1193,7 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     // Nothing may have been sent while the browser shut down either.
     await traffic.onlyOperations(cutoverOperations);
     note("stage=destination-access-and-source-observation status=passed");
-  } catch {
+  } catch (error) {
     // Stop browser-driven activity before bounded, passive reads. Do not turn
     // any observed partial state into success, recovery or a second attempt.
     await browser?.close().catch(() => {});
@@ -1178,6 +1209,9 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
         `partial-head=${head} did-host=${host} source=${old} destination=${next}`,
       );
     }
-    throw new Error(`outgoing-moover stage=${stage} status=failed no-replay`);
+    note(`failure-stage=${stage} ${formatFailureSummary(error)}`);
+    throw new Error(`outgoing-moover stage=${stage} status=failed no-replay`, {
+      cause: error,
+    });
   }
 });
