@@ -321,11 +321,19 @@ export class ArrivalPdsClient {
       this.#query(missing, authorization, new URLSearchParams({ limit: "1" })),
     ]);
     if (!Array.isArray(blobs)) throw invalidResponse(missing);
+    const incompleteBlobs =
+      typeof status.expectedBlobs === "number" &&
+      typeof status.importedBlobs === "number" &&
+      status.importedBlobs < status.expectedBlobs;
+    const emptyCommit =
+      typeof status.repoCommit === "string" && status.repoCommit.length === 0;
     if (
       status.validDid !== afterCutover ||
       (!afterCutover && status.activated !== false) ||
       key !== signingKey ||
-      blobs.length > 0
+      blobs.length > 0 ||
+      incompleteBlobs ||
+      emptyCommit
     )
       throw new DomainError(
         "OperationConflict",

@@ -118,6 +118,7 @@ export function createArrivalActivation({
       deactivated: boolean;
     } | null>;
     activate(): Promise<void>;
+    updateHandle?: (handle: string) => Promise<void>;
     authorizeAttempt?: Parameters<
       OperationOwnership["dispatch"]
     >[0]["authorizeAttempt"];
@@ -317,6 +318,25 @@ export function createArrivalActivation({
         409,
         "The destination KEM key differs from the adopted key",
       );
+    let backendObserved = observed;
+    if (
+      saved.staged?.reusedDestination &&
+      backendObserved?.did === saved.did &&
+      backendObserved.handle !== saved.handle &&
+      directory.sourcePlcHead === move.cid &&
+      directory.source.alsoKnownAs.includes(`at://${saved.handle}`) &&
+      target.updateHandle
+    ) {
+      // Stock @atproto/pds 0.6.0 requires the DID document to name the handle
+      // before admin.updateAccountHandle succeeds, so synchronize a reused
+      // actor's changed handle only after the canonical PLC cutover is observed.
+      const updateHandle = target.updateHandle;
+      await observeBackend(() => updateHandle(saved.handle), unobserved);
+      backendObserved = await observeBackend(
+        () => target.inspect(),
+        unobserved,
+      );
+    }
     assertActivationReady({
       arrival: saved,
       move,
@@ -325,13 +345,13 @@ export function createArrivalActivation({
       binding,
       configuredEndpoint: (await placement(saved.pdsId, saved.pdsRevision))
         ?.url,
-      backend: observed,
+      backend: backendObserved,
       activationJournaled: journaled !== null,
       expectedKemKey: destinationKemKey ?? null,
     });
     if (saved.staged)
       await observeBackend(() => target.checkStagedReadiness(true), unobserved);
-    return observed;
+    return backendObserved;
   };
 
   const settleEarlierActivationAttempts = async (

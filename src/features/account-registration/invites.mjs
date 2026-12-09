@@ -80,6 +80,23 @@ export async function createInvites({ db, config, accounts }) {
     // but need not retain or re-present its original invitation secret.
     return "reused";
   };
+  const clearStaleReturningReservations = async (
+    returningDid,
+    currentEmail,
+  ) => {
+    if (!returningDid || !accounts.storage?.getByDid) return;
+    const prior = await accounts.storage.getByDid(returningDid);
+    if (prior?.status !== "departed") return;
+    if (!(await accounts.storage.hasPendingExternalMigration?.(returningDid)))
+      return;
+    const staleKeys = (await db.list("entryway:invite-reservations"))
+      .filter(
+        ({ key, value }) => key !== currentEmail && value?.did === returningDid,
+      )
+      .map(({ key }) => key);
+    if (staleKeys.length > 0)
+      await db.deleteMany("entryway:invite-reservations", staleKeys);
+  };
   const reserveInvite = async (code, email, { returningDid } = {}) =>
     await db.transact(async () => {
       email = emailAddress(email);
@@ -94,6 +111,8 @@ export async function createInvites({ db, config, accounts }) {
         )) === "reused"
       )
         return;
+      if (returningDid)
+        await clearStaleReturningReservations(returningDid, email);
       if (!code && !config.inviteCodeRequired) return;
       if (!code) fail("InvalidInviteCode", "An invite code is required");
       const row = await db.get("entryway:invites", code);

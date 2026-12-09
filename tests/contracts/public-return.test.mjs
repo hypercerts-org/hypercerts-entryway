@@ -18,6 +18,7 @@ import { departureHold } from "../support/departure-fixture-rows.mjs";
 
 const createMethod = "com.atproto.server.createAccount";
 const savedEndpoint = new URL(endpoint).origin;
+let nextAccountSequence = 100;
 
 async function seedDepartedAccount(
   f,
@@ -51,7 +52,7 @@ async function seedDepartedAccount(
       status,
       createdAt: "2026-01-01T00:00:00.000Z",
     }),
-    sequence: 100 + Math.floor(Math.random() * 900_000),
+    sequence: nextAccountSequence++,
   });
   await f.db.insert("email_claims", {
     email: accountEmail,
@@ -67,8 +68,11 @@ async function seedDepartedAccount(
   await f.db.insert("handle_claims", { handle: accountHandle, did });
 }
 
-function installStagedBackendStub(f, state) {
+function installStagedBackendStub(t, f, state) {
   const ordinaryFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = ordinaryFetch;
+  });
   const counts = {
     reserveSigningKey: 0,
     createAccount: 0,
@@ -110,6 +114,18 @@ function installStagedBackendStub(f, state) {
       counts.updateAccountHandle++;
       const body = JSON.parse(options.body);
       assert.equal(body.did, f.did);
+      // Mirror stock @atproto/pds 0.6.0: admin.updateAccountHandle verifies
+      // that the DID document already names the handle before updating it.
+      const headOp = f.audit.at(-1)?.operation;
+      if (!headOp?.alsoKnownAs?.includes(`at://${body.handle}`)) {
+        return Response.json(
+          {
+            error: "InvalidRequest",
+            message: "Handle does not match DID doc",
+          },
+          { status: 400 },
+        );
+      }
       state.handle = body.handle;
       updatedHandles.push(body.handle);
       return Response.json({});
@@ -233,7 +249,7 @@ async function assertRecoveryRequiredOnReturn(st, { seedOptions, state }) {
     stagedIncomingMigration: true,
   });
   await seedDepartedAccount(f, seedOptions);
-  installStagedBackendStub(f, {
+  installStagedBackendStub(st, f, {
     ...state,
     handle,
     signingKey: (await Secp256k1Keypair.create()).did(),
@@ -276,7 +292,7 @@ test("same-host staged return reuses retained deactivated actor, increments host
     kemKey: retainedKem,
     missingBlobs: false,
   };
-  const { counts } = installStagedBackendStub(f, state);
+  const { counts } = installStagedBackendStub(t, f, state);
 
   const userKey = (await Secp256k1Keypair.create()).did();
   const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
@@ -297,6 +313,7 @@ test("same-host staged return reuses retained deactivated actor, increments host
       ),
       body: { did: f.did, handle, inviteCode: code, recoveryKey: userKey },
     }),
+    { status: 403, error: "AccountMismatch" },
   );
 
   const session = await f.composed.createIncomingAccount({
@@ -416,15 +433,16 @@ test("same-host staged return updates retained actor handle and replaces retaine
     kemKey: retainedKem,
     missingBlobs: false,
   };
-  const { counts, updatedHandles } = installStagedBackendStub(f, state);
+  const { counts, updatedHandles } = installStagedBackendStub(t, f, state);
 
   const { userKey, prepared, session } = await prepareAndCreateStagedReturn(f, {
     retireRotationKeys: f.predecessor.rotationKeys,
   });
   assert.equal(counts.reserveSigningKey, 0);
   assert.equal(counts.createAccount, 0);
-  assert.equal(counts.updateAccountHandle, 1);
-  assert.deepEqual(updatedHandles, [handle]);
+  // Handle synchronization must wait until PLC cutover updates the DID doc.
+  assert.equal(counts.updateAccountHandle, 0);
+  assert.deepEqual(updatedHandles, []);
 
   // Old retained claims were atomically replaced by the new claims.
   assert.equal(await f.storage.getHandleClaim(oldHandle), null);
@@ -449,6 +467,8 @@ test("same-host staged return updates retained actor handle and replaces retaine
     session.accessJwt,
   );
   assert.equal(activated.state, "active");
+  assert.equal(counts.updateAccountHandle, 1);
+  assert.deepEqual(updatedHandles, [handle]);
   const row = await readAccountRow(f);
   assert.equal(row.status, "active");
   assert.equal(row.hosting_generation, 2);
@@ -478,7 +498,7 @@ test("different-host staged return runs standard reserveSigningKey and createAcc
     kemKey: freshKem,
     missingBlobs: false,
   };
-  const { counts } = installStagedBackendStub(f, state);
+  const { counts } = installStagedBackendStub(t, f, state);
 
   const { userKey, prepared, session } = await prepareAndCreateStagedReturn(f, {
     retireRotationKeys: f.predecessor.rotationKeys,
@@ -728,7 +748,7 @@ test("returning departed DID succeeds without an invite code when inviteCodeRequ
   );
 
   const retainedRepo = (await Secp256k1Keypair.create()).did();
-  installStagedBackendStub(f, {
+  installStagedBackendStub(t, f, {
     exists: true,
     deactivated: true,
     handle,
@@ -992,4 +1012,68 @@ test("reserveInvite requires matching returningDid and never clears a departed D
     freshCode,
   );
   assert.equal((await f.db.get("entryway:invites", freshCode)).remaining, 1);
+});
+
+test("same-host return on a stock (non-staged) destination is refused at preparation without mutating account or leaving arrivals", async (t) => {
+  const f = await fixture(t, "modern", "distinct-handle", "", {
+    stagedIncomingMigration: false,
+  });
+  await seedDepartedAccount(f, { pdsId: "pds1" });
+  await assert.rejects(
+    f.composed.prepareArrival(f.request, "fresh-otp", {
+      did: f.did,
+      handle,
+    }),
+    { code: "PdsLifecycleIneligible", status: 409 },
+  );
+  assert.equal((await readAccountRow(f)).status, "departed");
+  assert.deepEqual(await f.db.read("arrivals"), []);
+});
+
+test("returning with a new email clears the departed DID's stale invite reservation under its old email", async (t) => {
+  const f = await fixture(t, "modern", "distinct-handle", "", {
+    stagedIncomingMigration: true,
+  });
+  const oldEmail = "prior-invite@example.test";
+  await seedDepartedAccount(f, { pdsId: "pds1", accountEmail: oldEmail });
+  await f.db.set("entryway:invite-reservations", oldEmail, {
+    code: "spike-old-email",
+    email: oldEmail,
+    at: new Date("2026-01-01T00:00:00.000Z"),
+    did: f.did,
+  });
+  const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
+    did: f.did,
+    handle,
+    retireRotationKeys: f.predecessor.rotationKeys,
+  });
+  const aggregate = await f.arrivals.readArrivalAggregate(
+    prepared.operationId,
+    f.principal.userId,
+  );
+  await f.ownership.run(
+    `arrival:${f.did}`,
+    arrivalClaimInput({ operationId: prepared.operationId, did: f.did }),
+    async () => {
+      await f.arrivals.claimArrival(
+        f.ownership.currentClaim,
+        aggregate.arrival.version,
+        { operationId: prepared.operationId, did: f.did },
+      );
+    },
+  );
+  const invitation = await createInvites({
+    db: f.db,
+    config: f.config,
+    accounts: { get: async () => null, storage: f.storage },
+  });
+  const { code: freshCode } = await invitation.createInviteCode({
+    useCount: 1,
+  });
+  await invitation.reserveInvite(freshCode, email, { returningDid: f.did });
+  assert.equal(await f.db.get("entryway:invite-reservations", oldEmail), null);
+  assert.equal(
+    (await f.db.get("entryway:invite-reservations", email)).code,
+    freshCode,
+  );
 });

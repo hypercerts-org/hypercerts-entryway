@@ -5542,6 +5542,66 @@ test("historical account_departures receipts decode on returned accounts while m
     where: sql`did = ${did}`,
     limit: 1,
   });
+  // Historical gen-1 receipt decodes cleanly on different-host public return
+  // (`one` -> departed gen 1 -> returned to `two` at gen 2): unrelated host
+  // `three` passes, `one` is retention only, and `two` refuses as placement.
+  const diffHostData = {
+    ...JSON.parse(departedRow.data),
+    pdsId: "two",
+    pdsUrl: "https://two.example/",
+    pdsRevision: 1,
+    status: "active",
+  };
+  await f.db.update(
+    "accounts",
+    {
+      pds_id: "two",
+      status: "active",
+      hosting_generation: 2,
+      data: JSON.stringify(diffHostData),
+    },
+    sql`did = ${did}`,
+  );
+  await f.guard("three");
+  await f.proof("three");
+  await f.db.transact(() =>
+    assertNoPdsHostReferences(f.db, "one", new Set(["placement"])),
+  );
+  await assert.rejects(
+    f.db.transact(() =>
+      assertNoPdsHostReferences(
+        f.db,
+        "one",
+        new Set(["placement", "retention"]),
+      ),
+    ),
+    EXISTS,
+  );
+  await assert.rejects(
+    f.db.transact(() =>
+      assertNoPdsHostReferences(f.db, "two", new Set(["placement"])),
+    ),
+    EXISTS,
+  );
+  // Tampering host revision or URL on a different-host return still fails closed.
+  await refusedThen(
+    f,
+    f.proof,
+    () =>
+      f.db.update(
+        "accounts",
+        {
+          data: JSON.stringify({
+            ...diffHostData,
+            pdsUrl: "https://wrong.example/",
+          }),
+        },
+        sql`did = ${did}`,
+      ),
+    UNMAPPED,
+  );
+
+  // Restore same-host public return on `one` at hosting_generation 2.
   const returnedData = {
     ...JSON.parse(departedRow.data),
     status: "active",
@@ -5549,6 +5609,7 @@ test("historical account_departures receipts decode on returned accounts while m
   await f.db.update(
     "accounts",
     {
+      pds_id: "one",
       status: "active",
       hosting_generation: 2,
       data: JSON.stringify(returnedData),

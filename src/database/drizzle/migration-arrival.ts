@@ -701,6 +701,7 @@ export function createArrivalStorage(
   const assertFreeDid = async (
     did: string,
     ignoreOperationId: string,
+    destination: { pdsId: string; stagedIncomingMigration: boolean },
   ): Promise<boolean> => {
     const [existing, binding] = await Promise.all([
       authority.readAccount(did),
@@ -737,6 +738,15 @@ export function createArrivalStorage(
           "IdentityConflict",
           409,
           "Departure hold must be resolved before return",
+        );
+      if (
+        stored[0].pds_id === destination.pdsId &&
+        !destination.stagedIncomingMigration
+      )
+        throw new DomainError(
+          "PdsLifecycleIneligible",
+          409,
+          "Same-host public return requires a staged destination host",
         );
       returning = true;
     }
@@ -866,8 +876,9 @@ export function createArrivalStorage(
     did: string,
     handle: string,
     ignoreOperationId: string,
+    destination: { pdsId: string; stagedIncomingMigration: boolean },
   ): Promise<{ returning: boolean }> => {
-    const returning = await assertFreeDid(did, ignoreOperationId);
+    const returning = await assertFreeDid(did, ignoreOperationId, destination);
     await assertFreeHandle(did, handle, ignoreOperationId, returning);
     await assertFreeEmail(did, email, ignoreOperationId, returning);
     return { returning };
@@ -1154,6 +1165,10 @@ export function createArrivalStorage(
           input.did,
           input.handle,
           input.operationId,
+          {
+            pdsId: offer.id,
+            stagedIncomingMigration: offer.stagedIncomingMigration,
+          },
         );
         const now = await db.databaseTime();
         // A new preparation replaces the user's earlier unclaimed one. Both
@@ -1478,6 +1493,10 @@ export function createArrivalStorage(
             saved.did,
             saved.handle,
             saved.operation_id,
+            {
+              pdsId: saved.pds_id,
+              stagedIncomingMigration: saved.staged_incoming_migration,
+            },
           );
           await claimTransfer(saved.did, saved.operation_id);
           try {
@@ -2136,6 +2155,10 @@ export function createArrivalStorage(
             input.did,
             input.handle,
             input.operationId,
+            {
+              pdsId: saved.pds_id,
+              stagedIncomingMigration: saved.staged_incoming_migration,
+            },
           );
           // Convert only this exact, validated arrival's claims under the same
           // transaction lock and owner fence. No other writer can observe the

@@ -561,12 +561,13 @@ test("same-host public round trip leaves pds1 for pds3, writes external records 
     label: "same",
   });
 
+  const returnedHandle = journey.initialHandle.replace(/^same-/, "same-ret-");
   const staged = await prepareAndStageReturn(page, {
     access,
     config,
     source: journey.external,
     returnEmail: journey.initialEmail,
-    returnHandle: journey.initialHandle,
+    returnHandle: returnedHandle,
     returnPassword: journey.returnPassword,
   });
   expect(staged.endpoint).toBe(originalEndpoint);
@@ -582,7 +583,7 @@ test("same-host public round trip leaves pds1 for pds3, writes external records 
     staged,
     external: journey.external,
     externalEmail: journey.externalEmail,
-    returnHandle: journey.initialHandle,
+    returnHandle: returnedHandle,
     returnPassword: journey.returnPassword,
     externalInventory: journey.externalInventory,
     expectedAtprotoKey: journey.initialAtprotoKey,

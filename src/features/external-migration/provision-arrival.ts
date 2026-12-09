@@ -162,7 +162,10 @@ async function observeReusedDestination(
     keys.kemKey !== saved.kemKey
   )
     return "diverged";
-  return observed.handle === saved.handle ? "applied" : "unapplied";
+  // On stock @atproto/pds 0.6.0, admin.updateAccountHandle verifies that the
+  // DID document already names the new handle. For a retained reused actor,
+  // handle synchronization therefore runs after PLC cutover during activation.
+  return "applied";
 }
 
 async function resolveCreationHead(
@@ -548,10 +551,8 @@ async function dispatchDestinationEffect(
 
 async function provisionReusedDestination(
   ctx: ProvisionContext,
-  initial: ArrivalAggregate,
   saved: ArrivalRecord,
   creationHead: string,
-  effectCid: string,
 ): Promise<void> {
   const observeReuse = () =>
     observeReusedDestination(ctx.client, ctx.target, saved, creationHead);
@@ -563,31 +564,6 @@ async function provisionReusedDestination(
     return pending(
       "The retained destination account no longer matches the adopted keys",
     );
-  const unresolvedHandle = initial.attempts.some(
-    (item) => item.reason === "external:incoming-reuse-handle",
-  );
-  if (retained.handle !== saved.handle || unresolvedHandle) {
-    const updateHandle = ctx.target.updateHandle;
-    if (!updateHandle)
-      return pending("Retained destination handle update is unavailable");
-    await dispatchDestinationEffect(
-      ctx,
-      saved,
-      effectCid,
-      "incoming-reuse-handle",
-      "com.atproto.admin.updateAccountHandle",
-      async () => {
-        const state = await observeReuse();
-        if (state === "applied") return;
-        if (state !== "unapplied")
-          return pending(
-            "The retained destination account is not ready for handle update",
-          );
-        await updateHandle(saved.handle);
-      },
-      observeReuse,
-    );
-  }
   if ((await observeReuse()) !== "applied")
     return pending("The retained destination account is not ready for binding");
 }
@@ -961,13 +937,7 @@ async function runArrivalProvisioning(
     : await inspectDestinationAccount(ctx.target, saved);
   const effectCid = saved.staged?.creationPlcHead ?? creationHead;
   if (saved.staged?.reusedDestination)
-    await provisionReusedDestination(
-      ctx,
-      initial,
-      saved,
-      creationHead,
-      effectCid,
-    );
+    await provisionReusedDestination(ctx, saved, creationHead);
   else if (saved.staged)
     await provisionStagedDestination(
       ctx,

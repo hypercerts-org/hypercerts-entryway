@@ -23,6 +23,7 @@ EXPECTED_LIVE_JOBS = {
     "registry",
     "incoming-journey",
     "incoming-failures",
+    "public-return",
     "profiles",
 }
 
@@ -153,16 +154,22 @@ esac
                      "run: bash tests/local.sh up", "run: bash tests/local.sh incoming-public-journey",
                      "ci-ownership.py cleanup"]:
             self.assertIn(step, incoming_j)
-        incoming_f = workflow.split("\n  incoming-failures:\n", 1)[1].split("\n  profiles:\n", 1)[0]
+        incoming_f = workflow.split("\n  incoming-failures:\n", 1)[1].split("\n  public-return:\n", 1)[0]
         for step in ["ci-ownership.py register", "run: bash tests/local.sh prepare",
                      "run: bash tests/local.sh up", "run: bash tests/local.sh incoming-public-failures",
                      "ci-ownership.py cleanup"]:
             self.assertIn(step, incoming_f)
+        public_ret = workflow.split("\n  public-return:\n", 1)[1].split("\n  profiles:\n", 1)[0]
+        for step in ["ENTRYWAY_LATE_CUTOVER: \"1\"", "ci-ownership.py register",
+                     "run: bash tests/local.sh prepare", "run: bash tests/local.sh up",
+                     "run: bash tests/local.sh _public-return-roundtrip-run",
+                     "ci-ownership.py cleanup"]:
+            self.assertIn(step, public_ret)
         gate = workflow.split("\n  ci-gate:\n", 1)[1]
         for job in ["changes", "checks", "unit-tests", "transfer-helpers",
                     "database-pg", "browser-account", "browser-oauth",
                     "migration", "faults", "process-crash", "registry", "incoming-journey",
-                    "incoming-failures", "profiles", "profiles-assert", "image"]:
+                    "incoming-failures", "public-return", "profiles", "profiles-assert", "image"]:
             self.assertIn(job, gate)
 
     def test_incoming_failure_phases_and_restart_proof(self):
