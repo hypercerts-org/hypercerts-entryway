@@ -81,7 +81,7 @@ export function createAccountDepartureQueries(
       );
       const releasedDids = [
         ...new Set(releases.map((event) => event.did)),
-      ].sort();
+      ].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
       if (releasedDids.length === 0) return [];
 
       const accounts = await readInChunks(releasedDids, (chunk) =>

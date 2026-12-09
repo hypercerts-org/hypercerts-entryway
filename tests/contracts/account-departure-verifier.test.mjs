@@ -1,24 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
 import { eq } from "drizzle-orm";
-import {
-  createOperationOwnership,
-  requestDigest,
-} from "../../dist/src/accounts/operation-ownership.js";
+import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/migration-custody.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { assertNoPdsHostReferences } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
-import { validateAuditObservation } from "../../dist/src/plc/observations.js";
+import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 import {
-  testDatabaseConfiguration,
-  verifiedUser,
-} from "../support/database-fixture.mjs";
+  createPlcGenesis,
+  recordDeparturePlcSign,
+  seedDepartureRegistration,
+  seedDepartureUserState,
+  unsignedFacts as facts,
+} from "../support/departure-settlement-fixture.mjs";
 import {
   placementClaimVerifier,
   seedRegistry,
@@ -46,7 +45,6 @@ const deactivatedAt = "2026-01-02T04:05:06.000Z";
 const { origin: sourceOrigin } = new URL(source.url);
 const { origin: sourceInternalOrigin } = new URL(source.internalUrl);
 const expectedBasicAuth = `Basic ${Buffer.from(`admin:${source.adminPassword}`).toString("base64")}`;
-const facts = ({ sig: _signature, ...unsigned }) => unsigned;
 
 async function fixture(
   t,
@@ -91,22 +89,14 @@ async function fixture(
   };
 
   const handle = "account.example.test";
-  const { did, op: genesis } = await plc.createOp({
+  const { did, genesis, envelope, anchor } = await createPlcGenesis({
     signingKey: oldRepo.did(),
     rotationKeys: [recovery.did(), hot.did()],
     handle,
     pds: sourceOrigin,
     signer: hot,
+    at,
   });
-  const envelope = async (operation, nullified = false) => ({
-    did,
-    operation,
-    cid: String(await cidForCbor(operation)),
-    nullified,
-    createdAt: at,
-  });
-
-  const anchor = await envelope(genesis);
   const predecessor = await plc.signOperation(
     {
       ...facts(genesis),
@@ -154,172 +144,48 @@ async function fixture(
   );
 
   // Seed real registration and (optionally) cooperative plc-sign history.
-  await ownership.run(
-    `email:${email}`,
-    {
-      kind: "create",
-      request: { email },
-      completeOnReturn: true,
-    },
-    async () => {
-      const claim = ownership.currentClaim;
-      const steps = ["reserve-signing-key", "create-account"];
-      const intent = { did };
-      const intentDigest = requestDigest(intent);
-      const placed = await placement.reserve(
-        claim,
-        "registration",
-        intentDigest,
-        steps,
-        source.id,
-      );
-      const first = await placement.beginFirstDispatch(claim, placed.id, {
-        step: steps[0],
-        target: placed.public_target,
-        method: "com.atproto.server.reserveSigningKey",
-        intent,
-        intentDigest,
-      });
-      assert.equal(first.kind, "dispatched");
-      await store.acknowledgeExternal(claim, first.attempt, null);
-      const second = await store.beginExternal(claim, {
-        step: steps[1],
-        target: placed.public_target,
-        method: "com.atproto.server.createAccount",
-        intentDigest,
-      });
-      await store.acknowledgeExternal(claim, second, null);
-      await db.transact(async () => {
-        await ownership.bindResource(did);
-        await storage.insertAccount({
-          did,
-          email,
-          handle,
-          pdsId: placed.host_id,
-          pdsRevision: placed.revision,
-          pdsUrl: placed.public_target,
-          status,
-          emailVerified: true,
-          ...(status === "deactivated"
-            ? { deleteAfter: "2027-01-01T00:00:00.000Z" }
-            : {}),
-        });
-        await db.set("operations", `create:${did}`, {
-          id: `create:${did}`,
-          did,
-          kind: "create",
-          phase: "complete",
-          at: new Date(at),
-          authorityOperationId: claim.operationId,
-        });
-        await db.set("registration:host-references", did, {
-          operationId: claim.operationId,
-          did,
-          hostId: placed.host_id,
-          revision: placed.revision,
-          publicTarget: placed.public_target,
-          internalTarget: placed.target,
-          signedGenesis: genesis,
-        });
-        await ledger.recordSigned({
-          id: `${claim.operationId}:genesis`,
-          did,
-          cid: anchor.cid,
-          operation: facts(genesis),
-          kind: "signed",
-          operationId: claim.operationId,
-          provenance: "entryway-authorized",
-          at,
-        });
-      });
-      await ledger.recordObservation(
-        await validateAuditObservation(
-          did,
-          [anchor],
-          claim.operationId,
-          directoryUrl,
-        ),
-      );
-    },
-  );
+  await seedDepartureRegistration({
+    db,
+    ownership,
+    placement,
+    store,
+    storage,
+    ledger,
+    sourceId: source.id,
+    did,
+    email,
+    handle,
+    status,
+    genesis,
+    anchor,
+    directoryUrl,
+    at,
+  });
 
   if (includePlcSign) {
     // Earlier managed plc-sign update on the source PDS before the move.
-    await ownership.accountStep(
+    await recordDeparturePlcSign({
+      ownership,
+      ledger,
       did,
-      { kind: "plc-sign", request: facts(prior.operation) },
-      async () => {
-        const operationId = ownership.currentClaim.operationId;
-        await ledger.recordObservation(
-          await validateAuditObservation(
-            did,
-            [anchor],
-            operationId,
-            directoryUrl,
-          ),
-        );
-        await ledger.recordSigned({
-          id: `${operationId}:release`,
-          did,
-          cid: prior.cid,
-          operation: facts(prior.operation),
-          kind: "signed",
-          operationId,
-          provenance: "entryway-authorized",
-          at,
-        });
-      },
-    );
+      entry: prior,
+      priorAudit: [anchor],
+      directoryUrl,
+      at,
+    });
     // Cooperative departure move plc-sign release.
-    await ownership.accountStep(
+    await recordDeparturePlcSign({
+      ownership,
+      ledger,
       did,
-      { kind: "plc-sign", request: facts(move.operation) },
-      async () => {
-        const operationId = ownership.currentClaim.operationId;
-        await ledger.recordObservation(
-          await validateAuditObservation(
-            did,
-            managedHistory,
-            operationId,
-            directoryUrl,
-          ),
-        );
-        await ledger.recordSigned({
-          id: `${operationId}:release`,
-          did,
-          cid: move.cid,
-          operation: facts(move.operation),
-          kind: "signed",
-          operationId,
-          provenance: "entryway-authorized",
-          at,
-        });
-      },
-    );
+      entry: move,
+      priorAudit: managedHistory,
+      directoryUrl,
+      at,
+    });
   }
 
-  await db.transact(async () => {
-    await verifiedUser(db, userId, email);
-    await db.insert("account_bindings", { did, user_id: userId });
-    await db.insert("backup_emails", {
-      did,
-      email: "backup@example.test",
-      created_at: at,
-    });
-    await db.insert("email_claims", {
-      did,
-      email: "backup@example.test",
-      purpose: "backup",
-    });
-    await db.insert("email_claims", {
-      did,
-      email: "pending@example.test",
-      purpose: "pending",
-    });
-    await db.set("security:versions", did, 3);
-    await db.set("oauth:grant-generations", did, "old-approval");
-    await db.set("legacy:passwords", did, { revision: "old-password" });
-  });
+  await seedDepartureUserState({ db, userId, email, did, at });
 
   const pdsCalls = [];
   const plcCalls = [];
