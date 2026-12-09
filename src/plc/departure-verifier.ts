@@ -203,191 +203,239 @@ function plcPointsToManagedHost(
   );
 }
 
+type RegistrationAnchor = {
+  registrationOperationId: string;
+  placementAnchorCid: string;
+};
+
+function probeDepartureSourcePds(
+  deps: DepartureVerifierDependencies,
+  expected: ReadonlyDepartureExpectation,
+) {
+  return readDepartureSourceAccountInfo({
+    placement: deps.placement,
+    registryVerifier: deps.registryVerifier,
+    registryTransport: deps.registryTransport,
+    did: expected.did,
+    hostId: expected.source.hostId,
+    effectiveRevision: expected.source.effectiveRevision,
+    serviceDid: expected.source.serviceDid,
+    publicUrl: expected.source.publicUrl,
+    internalUrl: expected.source.internalUrl,
+  });
+}
+
+async function checkUnmovedSourcePds(
+  deps: DepartureVerifierDependencies,
+  expected: ReadonlyDepartureExpectation,
+  headCid: string,
+  hold: (input: DepartureHoldInput) => Promise<DepartureHoldRecord>,
+): Promise<void> {
+  // No PLC departure signal. A deactivated account in Entryway matching a
+  // deactivated source PDS is ordinary state; an active account whose
+  // source PDS is already deactivated is a partial move signal.
+  if (expected.status === "deactivated") return;
+  const info = await probeDepartureSourcePds(deps, expected);
+  if (info.deactivatedAt) {
+    await hold({
+      reason: "source-pds-deactivated-without-plc-move",
+      observedHeadCid: headCid,
+    });
+  }
+}
+
+function preQualificationHoldReason(
+  hostingGeneration: number,
+  anchor: RegistrationAnchor | null,
+  transition: MoveTransition | null,
+): string | null {
+  if (hostingGeneration !== 1) return "non-initial-hosting-generation";
+  if (!anchor) return "missing-registration-anchor";
+  if (!transition) return "unqualified-plc-lineage";
+  return null;
+}
+
+async function resolveCooperativeRelease(
+  queries: AccountDepartureQueries,
+  expected: ReadonlyDepartureExpectation,
+  transition: MoveTransition,
+): Promise<CooperativeReleaseCandidate | null> {
+  const signedReleases = await queries.listCompletedPlcSignReleases(
+    expected.did,
+  );
+  const matchingReleases = signedReleases.filter(
+    (event) => event.cid === transition.moveCid,
+  );
+  if (matchingReleases.length === 0) return null;
+  const preSignRows = await queries.listPreSignObservations(
+    expected.did,
+    expected.custodyBaseline.directoryUrl,
+  );
+  return matchSignedRelease(
+    transition,
+    expected,
+    matchingReleases,
+    indexPreSignObservations(preSignRows),
+  );
+}
+
+async function admitOrHoldUnqualified(
+  evidence: DepartureEvidence,
+  headCid: string,
+  admit: (evidence: DepartureEvidence) => Promise<DepartureRecord>,
+  hold: (input: DepartureHoldInput) => Promise<DepartureHoldRecord>,
+): Promise<void> {
+  try {
+    await admit(evidence);
+  } catch (error) {
+    if (
+      error instanceof DomainError &&
+      error.code === "OperationNoLongerEligible"
+    ) {
+      await hold({
+        reason: "departure-evidence-unqualified",
+        observedHeadCid: headCid,
+      });
+      return;
+    }
+    throw error;
+  }
+}
+
+async function verifyDeparture(
+  deps: DepartureVerifierDependencies,
+  expected: ReadonlyDepartureExpectation,
+  admit: (evidence: DepartureEvidence) => Promise<DepartureRecord>,
+  hold: (input: DepartureHoldInput) => Promise<DepartureHoldRecord>,
+): Promise<void> {
+  const { queries, plcClient } = deps;
+  const beforeReadAtMs = await queries.databaseTime();
+  const obsBefore = await readCustodyObservation(
+    plcClient,
+    expected.did,
+    expected.claim.operationId,
+  );
+  const headCid = obsBefore.snapshot.headCid;
+  const anchor = await readRegistrationAnchor(queries, expected.did);
+  const transition =
+    expected.hostingGeneration === 1 && anchor
+      ? findMoveTransition(
+          obsBefore,
+          expected.source.plcEndpoint,
+          anchor.placementAnchorCid,
+        )
+      : null;
+  const plcLeftManagedHost =
+    !plcPointsToManagedHost(obsBefore, expected.source.plcEndpoint) ||
+    transition !== null;
+
+  if (!plcLeftManagedHost) {
+    await checkUnmovedSourcePds(deps, expected, headCid, hold);
+    return;
+  }
+
+  const preHoldReason = preQualificationHoldReason(
+    expected.hostingGeneration,
+    anchor,
+    transition,
+  );
+  if (preHoldReason || !anchor || !transition) {
+    await hold({
+      reason: preHoldReason ?? "unqualified-plc-lineage",
+      observedHeadCid: headCid,
+    });
+    return;
+  }
+
+  const release = await resolveCooperativeRelease(
+    queries,
+    expected,
+    transition,
+  );
+  if (!release) {
+    await hold({
+      reason: "unverified-cooperative-release",
+      observedHeadCid: headCid,
+    });
+    return;
+  }
+
+  const info = await probeDepartureSourcePds(deps, expected);
+  const inactiveReadAtMs = await queries.databaseTime();
+  if (!info.deactivatedAt) {
+    await hold({
+      reason: "source-pds-not-deactivated",
+      observedHeadCid: headCid,
+    });
+    return;
+  }
+
+  const obsAfter = await readCustodyObservation(
+    plcClient,
+    expected.did,
+    expected.claim.operationId,
+  );
+  const afterReadAtMs = await queries.databaseTime();
+  if (obsAfter.snapshot.headCid !== headCid) {
+    await hold({
+      reason: "plc-bracket-mismatch",
+      observedHeadCid: obsAfter.snapshot.headCid,
+    });
+    return;
+  }
+
+  await admitOrHoldUnqualified(
+    {
+      did: expected.did,
+      hostingGeneration: expected.hostingGeneration,
+      custody: {
+        kind: "cooperative-plc-sign",
+        registrationOperationId: anchor.registrationOperationId,
+        placementAnchorCid: anchor.placementAnchorCid,
+        signingEventId: release.signingEventId,
+        signingOperationId: release.signingOperationId,
+        preSignObservationId: release.preSignObservationId,
+        predecessorCid: release.predecessorCid,
+        moveCid: release.moveCid,
+        observation: obsBefore,
+      },
+      inactive: {
+        method: "com.atproto.admin.getAccountInfo",
+        did: expected.did,
+        hostId: expected.source.hostId,
+        effectiveRevision: expected.source.effectiveRevision,
+        serviceDid: expected.source.serviceDid,
+        requestOrigin: info.requestOrigin,
+        verifierPolicyGeneration: expected.source.verifierPolicyGeneration,
+        verifierPolicyFingerprint: expected.source.verifierPolicyFingerprint,
+        deactivatedAt: info.deactivatedAt,
+      },
+      bracket: {
+        headBefore: headCid,
+        headAfter: obsAfter.snapshot.headCid,
+        beforeReadAtMs,
+        inactiveReadAtMs,
+        afterReadAtMs,
+      },
+    },
+    headCid,
+    admit,
+    hold,
+  );
+}
+
 /** Concrete two-read PLC + pinned source-PDS departure verifier for
  * createAccountDepartureSettlement. Performs read-only PLC and PDS calls
  * directly without creating nested claims or external_operation_attempts.
  * Persists a D-8 departure hold when a real departure signal fails local
  * settlement qualification, while never holding ordinary active accounts. */
-export function createDepartureVerifier({
-  queries,
-  plcClient,
-  placement,
-  registryVerifier,
-  registryTransport,
-}: DepartureVerifierDependencies): (
+export function createDepartureVerifier(
+  deps: DepartureVerifierDependencies,
+): (
   expected: ReadonlyDepartureExpectation,
   admit: (evidence: DepartureEvidence) => Promise<DepartureRecord>,
   hold: (input: DepartureHoldInput) => Promise<DepartureHoldRecord>,
 ) => Promise<void> {
-  return async (expected, admit, hold) => {
-    const beforeReadAtMs = await queries.databaseTime();
-    const obsBefore = await readCustodyObservation(
-      plcClient,
-      expected.did,
-      expected.claim.operationId,
-    );
-    const headCid = obsBefore.snapshot.headCid;
-    const probeSourcePds = () =>
-      readDepartureSourceAccountInfo({
-        placement,
-        registryVerifier,
-        registryTransport,
-        did: expected.did,
-        hostId: expected.source.hostId,
-        effectiveRevision: expected.source.effectiveRevision,
-        serviceDid: expected.source.serviceDid,
-        publicUrl: expected.source.publicUrl,
-        internalUrl: expected.source.internalUrl,
-      });
-
-    const anchor = await readRegistrationAnchor(queries, expected.did);
-    const transition =
-      expected.hostingGeneration === 1 && anchor
-        ? findMoveTransition(
-            obsBefore,
-            expected.source.plcEndpoint,
-            anchor.placementAnchorCid,
-          )
-        : null;
-    const plcLeftManagedHost =
-      !plcPointsToManagedHost(obsBefore, expected.source.plcEndpoint) ||
-      transition !== null;
-
-    if (!plcLeftManagedHost) {
-      // No PLC departure signal. A deactivated account in Entryway matching a
-      // deactivated source PDS is ordinary state; an active account whose
-      // source PDS is already deactivated is a partial move signal.
-      if (expected.status === "deactivated") return;
-      const info = await probeSourcePds();
-      if (info.deactivatedAt)
-        await hold({
-          reason: "source-pds-deactivated-without-plc-move",
-          observedHeadCid: headCid,
-        });
-      return;
-    }
-
-    if (expected.hostingGeneration !== 1) {
-      await hold({
-        reason: "non-initial-hosting-generation",
-        observedHeadCid: headCid,
-      });
-      return;
-    }
-    if (!anchor) {
-      await hold({
-        reason: "missing-registration-anchor",
-        observedHeadCid: headCid,
-      });
-      return;
-    }
-    if (!transition) {
-      await hold({
-        reason: "unqualified-plc-lineage",
-        observedHeadCid: headCid,
-      });
-      return;
-    }
-
-    const signedReleases = await queries.listCompletedPlcSignReleases(
-      expected.did,
-    );
-    const matchingReleases = signedReleases.filter(
-      (event) => event.cid === transition.moveCid,
-    );
-    const observationsByOperationId =
-      matchingReleases.length > 0
-        ? indexPreSignObservations(
-            await queries.listPreSignObservations(
-              expected.did,
-              expected.custodyBaseline.directoryUrl,
-            ),
-          )
-        : new Map<string, PreSignObservationRow[]>();
-    const release = matchSignedRelease(
-      transition,
-      expected,
-      matchingReleases,
-      observationsByOperationId,
-    );
-    if (!release) {
-      await hold({
-        reason: "unverified-cooperative-release",
-        observedHeadCid: headCid,
-      });
-      return;
-    }
-
-    const info = await probeSourcePds();
-    const inactiveReadAtMs = await queries.databaseTime();
-    if (!info.deactivatedAt) {
-      await hold({
-        reason: "source-pds-not-deactivated",
-        observedHeadCid: headCid,
-      });
-      return;
-    }
-
-    const obsAfter = await readCustodyObservation(
-      plcClient,
-      expected.did,
-      expected.claim.operationId,
-    );
-    const afterReadAtMs = await queries.databaseTime();
-    if (obsAfter.snapshot.headCid !== headCid) {
-      await hold({
-        reason: "plc-bracket-mismatch",
-        observedHeadCid: obsAfter.snapshot.headCid,
-      });
-      return;
-    }
-
-    try {
-      await admit({
-        did: expected.did,
-        hostingGeneration: expected.hostingGeneration,
-        custody: {
-          kind: "cooperative-plc-sign",
-          registrationOperationId: anchor.registrationOperationId,
-          placementAnchorCid: anchor.placementAnchorCid,
-          signingEventId: release.signingEventId,
-          signingOperationId: release.signingOperationId,
-          preSignObservationId: release.preSignObservationId,
-          predecessorCid: release.predecessorCid,
-          moveCid: release.moveCid,
-          observation: obsBefore,
-        },
-        inactive: {
-          method: "com.atproto.admin.getAccountInfo",
-          did: expected.did,
-          hostId: expected.source.hostId,
-          effectiveRevision: expected.source.effectiveRevision,
-          serviceDid: expected.source.serviceDid,
-          requestOrigin: info.requestOrigin,
-          verifierPolicyGeneration: expected.source.verifierPolicyGeneration,
-          verifierPolicyFingerprint: expected.source.verifierPolicyFingerprint,
-          deactivatedAt: info.deactivatedAt,
-        },
-        bracket: {
-          headBefore: headCid,
-          headAfter: obsAfter.snapshot.headCid,
-          beforeReadAtMs,
-          inactiveReadAtMs,
-          afterReadAtMs,
-        },
-      });
-    } catch (error) {
-      if (
-        error instanceof DomainError &&
-        error.code === "OperationNoLongerEligible"
-      ) {
-        await hold({
-          reason: "departure-evidence-unqualified",
-          observedHeadCid: headCid,
-        });
-        return;
-      }
-      throw error;
-    }
-  };
+  return (expected, admit, hold) =>
+    verifyDeparture(deps, expected, admit, hold);
 }

@@ -2124,18 +2124,13 @@ export async function createAccountMigration({
     return row;
   };
   const isDepartureHeld = async (did) => {
-    if (typeof accounts.readCurrentDepartureHold === "function")
-      return Boolean(await accounts.readCurrentDepartureHold(did));
-    if (typeof db.read !== "function") return false;
-    const account = (await db.read("accounts")).find(
-      (entry) => entry.did === did,
-    );
-    if (!account) return false;
-    return (await db.read("account_departure_holds")).some(
-      (hold) =>
-        hold.did === did &&
-        hold.hosting_generation === account.hosting_generation,
-    );
+    if (typeof accounts.readCurrentDepartureHold !== "function")
+      throw error(
+        "PdsDrainConflict",
+        "A drain move requires departure hold verification",
+        409,
+      );
+    return Boolean(await accounts.readCurrentDepartureHold(did));
   };
   /** What a drain move for this id must do. One id names one move for good: a
    * replay answers that move's saved outcome and never admits a second move. */
@@ -2368,6 +2363,12 @@ export async function createAccountMigration({
         throw error(
           "PdsDrainConflict",
           "A drain move is not admitted without its drain run",
+          409,
+        );
+      if (typeof accounts.readCurrentDepartureHold !== "function")
+        throw error(
+          "PdsDrainConflict",
+          "A drain move requires departure hold verification",
           409,
         );
       const early = await planDrainMove({

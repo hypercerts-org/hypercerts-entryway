@@ -487,7 +487,7 @@ curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
 After `drain-start`, Entryway moves active accounts one at a time without user action or further commands:
 
 - Inactive accounts (such as deactivated accounts) are not moved and report `DrainAccountIneligible`.
-- Accounts carrying a persisted departure hold (`account_departure_holds`) on their current hosting generation are excluded from drain selection, refused by drain admission, and have any pre-existing unstarted drain item released as `cancelled` without modifying the account row or revoking credentials.
+- Host drains exclude accounts carrying a persisted departure hold (`account_departure_holds`) on their current hosting generation and refuse drain admission. Entryway cancels any pre-existing unstarted drain item without modifying the account row or revoking credentials.
 - A move starts only while the source host is healthy (`sourceReadable`) and the destination can accept accounts (`destinationEligible`). Until both hold, remaining accounts wait without contacting either PDS.
 
 ### Monitor or cancel a drain run
@@ -548,7 +548,7 @@ curl -fsS -u "admin:$ADMIN_PASSWORD" \
 - `operations`: counts of `claimedArrivals`, `outboundMoves`, `uncertainAttempts`, and `drain` (`none` or `active`).
 - `obligations`: retained counts for `retainedSources`, `reservedKeys`, and `deletedAccounts`.
 - `released`: the latest retention release record (including `current: true` or `false`), or `null`.
-- `references`: `mapped` (reference check passes), `blocked` (a placement, departure hold, or unreleased retained obligation blocks retirement; flips to `mapped` after `release-retention` if only retained obligations blocked it), or `unmapped` (unrecognized authority records remain).
+- `references`: `mapped` when checks pass, `blocked` when placements, departure holds, or retained obligations block retirement, or `unmapped` when unrecognized records remain. Releasing retention clears `blocked` to `mapped` only when retained obligations alone block the host.
 
 `show --host <host-id>` includes `retirement` with counts plus up to 20 sample DIDs for placed accounts, outbound moves, retained copies, and departure holds.
 
@@ -566,7 +566,9 @@ Reference reconciliation governs how authority records affect both associating n
   - Completed registry signups with signed genesis and linked custody evidence, signups refused by an ineligible host (settled on refusal with no pending operation), completed handle changes, completed account status changes or deletions, signatures made for an account's holder (completed or refused after its custody was observed), completed managed moves (owner-initiated, drain-initiated, return moves, or recovered moves), and managed moves refused at admission or abandoned before starting.
 - **Host history asymmetry.** Completed handle changes, status changes, deletions, post-reservation refused signups, and refused or abandoned moves count as history on the host they involved. They do not block retiring that host, but they keep blocking association of a new host with that historical identity or address.
 - **Completed managed moves.** The destination counts as the account's current host (blocking both association and retirement while the account remains placed), and the source stays blocked until its inactive copy (`retainedSources`) is released. If a destination move recovered with a second key after publishing, the first unused key counts under `retention.reservedKeys` on the destination until released.
-- **Settled public departures and persisted departure holds.** After a public departure is settled, the account's row stays on its source host with status `departed`, and a receipt names that host. The reference proof decodes both as retention references on the source host: they do not block associating or retiring unrelated hosts, and they continue to refuse the source host whenever retention references are checked. When a non-qualifying or partial departure records a persisted hold in `account_departure_holds`, the reference proof decodes it as a `placement` reference on its source host: it does not block associating or retiring unrelated hosts, and it blocks retiring the source host unconditionally even after a retention release.
+- **Settled public departures and persisted departure holds.** Departure receipts and active holds apply only to their source host and never block unrelated hosts:
+  - **Settled departures.** After settlement, the account row stays on its source host with status `departed`, paired with a departure receipt. The reference proof decodes both as `retention` references, refusing source-host retirement until an operator releases retention.
+  - **Persisted departure holds.** When a partial or non-qualifying departure writes an `account_departure_holds` row, the reference proof decodes it as a `placement` reference on its source host. An active hold blocks retiring the source host unconditionally, even after a retention release.
 - **Records that still fail closed.** Associating or retiring any host remains blocked (HTTP 409 `OperationConflict`, internally `PdsEnrollmentReferencesUnmapped` when unrecognized) while any of these exist:
   - An unfinished managed move.
   - A recorded incoming arrival claim or external import. Entryway-signed moves also call `reserveKemKey` right after `reserveSigningKey` under the same operation (`incoming-kem-reservation`, `external-target-kem-key`, `reserve-target-kem-key:<head>`), and arrivals store the reserved key in `arrival_reservations.kem_key`.
