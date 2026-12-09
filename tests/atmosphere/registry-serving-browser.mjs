@@ -3,12 +3,11 @@ import {
   registryRequest,
   validateRegistryOrigin,
 } from "./registry-http.mjs";
+import { openRegistryCli } from "../support/registry-cli.mjs";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
 import { chromium } from "playwright";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
 
@@ -20,7 +19,6 @@ const context = await browser.newContext({
   extraHTTPHeaders: { "x-bootstrap-node": "bootstrap-a" },
 });
 const page = await context.newPage();
-const directory = await mkdtemp(join(tmpdir(), "registry-browser-cli-"));
 try {
   const email = `registry-${randomUUID()}@example.test`;
   const handle = `reg-${randomUUID().replaceAll("-", "").slice(0, 12)}.entryway.atmosbox.test`;
@@ -136,37 +134,24 @@ try {
     { encoding: "utf8", timeout: 30000, env: process.env },
   );
   assert.equal(proof.status, 0, "Signup reference adversarial checks failed");
-  const authFile = join(directory, "auth");
-  const requestFile = join(directory, "request");
-  await writeFile(authFile, config.adminPassword, { mode: 0o600 });
-  await writeFile(
-    requestFile,
-    JSON.stringify({
-      command: "drain",
-      revision: 1,
-      expectedLifecycleVersion: 1,
-      commandKey: "drain",
-    }),
-    { mode: 0o600 },
-  );
-  const drained = spawnSync(
-    process.execPath,
-    [
-      "scripts/pds-registry.mjs",
-      "lifecycle",
-      "--url",
-      config.issuer,
-      "--auth-file",
-      authFile,
-      "--host",
-      "pds-serving",
-      "--request-file",
-      requestFile,
-    ],
-    { encoding: "utf8", timeout: 15000 },
-  );
-  assert.equal(drained.status, 0);
-  assert.equal(JSON.parse(drained.stdout).lifecycle, "draining");
+  const cli = await openRegistryCli({
+    issuer: config.issuer,
+    adminPassword: config.adminPassword,
+  });
+  try {
+    const drained = await cli.run("lifecycle", {
+      host: "pds-serving",
+      body: {
+        command: "drain",
+        revision: 1,
+        expectedLifecycleVersion: 1,
+        commandKey: "drain",
+      },
+    });
+    assert.equal(drained.lifecycle, "draining");
+  } finally {
+    await cli.close();
+  }
   await context.setExtraHTTPHeaders({ "x-bootstrap-node": "bootstrap-b" });
   await page.reload();
   await page.getByRole("heading", { name: "Home", exact: true }).waitFor();
@@ -203,5 +188,4 @@ try {
 } finally {
   await context.close();
   await browser.close();
-  await rm(directory, { recursive: true, force: true });
 }

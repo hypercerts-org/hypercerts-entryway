@@ -2,7 +2,7 @@
 
 Entryway uses Drizzle ORM and Drizzle Kit `1.0.0-rc.4`, `pg` `8.16.3`, and Better Auth `1.7.3`. Existing account password and app-password APIs remain active.
 
-For PDS registry CLI procedures — staging, verifier policies, empty-stock association, activation, health monitoring, host updates, draining, retirement, and keyring rotation — see [PDS registry operations](pds-registry.md).
+For PDS registry admin procedures — staging, verifier policies, empty-stock association, activation, health monitoring, host updates, draining, retirement, and keyring rotation — see [PDS registry operations](pds-registry.md).
 
 ## Configuration
 
@@ -25,13 +25,18 @@ Related operational contracts live in dedicated guides:
 
 ## Schema and transactions
 
-Entryway uses fresh, explicit SQL dialect assets under `src/database/schema/` with no legacy database upgrade chain. Public account migration and conversion of an existing ePDS deployment are separate capabilities rather than schema upgrades.
+Entryway manages schema evolution with native Drizzle Kit `1.0.0-rc.4` migrations under `src/database/migrations/{sqlite,postgresql}/` and Drizzle ORM's `migrate()` runner, alongside exported schema snapshots under `src/database/schema/` for verification and `schema_identity` checks. Public account migration and conversion of an existing ePDS deployment remain separate capabilities.
 
-### Schema initialization and exports
+### Schema initialization, Drizzle migrations, and exports
 
-- **Startup verification.** Startup serializes schema initialization, records the schema asset hash in `schema_identity`, and rejects startup if an existing database has a mismatched identity. Better Auth never runs independent schema mutations.
-- **Reproducible exports.** Inside an owned Atmosphere in a Box tooling or test container, run `npm run schema:export` to regenerate the two checked-in SQL assets, or `npm run schema:check` to verify fresh exports without modifying files. Each invocation writes to a fresh ignored scratch directory.
-- **Build artifacts.** `npm run build` copies both SQL assets into `dist/src/database/schema/`. Runtime receipts hash the source and copied SQL, package pins, schema configurations, and export and copy scripts.
+- **Startup verification & Drizzle migrations.** Startup serializes initialization (via `runConnection` on SQLite and a schema-scoped `pg_advisory_lock` on PostgreSQL) and runs Drizzle's native `migrate()` (`drizzle-orm/better-sqlite3/migrator` / `drizzle-orm/node-postgres/migrator`) into `__drizzle_migrations` in the active schema. Fresh databases run the full migration history and record `schema_identity`. Existing pre-migrator databases whose `schema_identity` matches the exact `baseline` migration hash are automatically bridged into `__drizzle_migrations` and upgraded forward. Any unknown, diverged, tampered, or future schema identity fails closed with `SchemaConflict`. Better Auth never runs independent schema mutations.
+- **Adding a future schema change.**
+  1. Edit `src/database/schema/sqlite.ts` and `src/database/schema/postgresql.ts`.
+  2. Run `npm run db:generate` (or `npx drizzle-kit generate --config=drizzle.<dialect>.config.ts --name=<slug>` for both dialects) so Drizzle Kit diffs the checked-in `snapshot.json` history and writes the new migrations under `src/database/migrations/{sqlite,postgresql}/`.
+  3. Run `npm run schema:export` to update `src/database/schema/{sqlite,postgresql}.sql`.
+  4. Verify with `npm run schema:check` and `tests/contracts/schema-migrations.test.mjs` on both SQLite and PostgreSQL (which asserts zero drift between Drizzle's migrated tables/indexes and the exported schema).
+- **Reproducible exports.** Run `npm run schema:export` to regenerate the two checked-in SQL assets, or `npm run schema:check` to verify fresh exports without modifying files. Each invocation writes to a fresh ignored scratch directory.
+- **Build artifacts.** `npm run build` copies `src/database/schema/*.sql` and `src/database/migrations/` into `dist/src/database/`. Runtime receipts hash the source and copied SQL, package pins, schema configurations, and export and copy scripts.
 
 ### Async boundaries and dialect locking
 

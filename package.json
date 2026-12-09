@@ -30,6 +30,7 @@
     "test:e2e:atmosphere": "bash tests/local.sh fresh",
     "schema:export": "node scripts/export-database-schema.mjs",
     "schema:check": "node scripts/export-database-schema.mjs --check",
+    "db:generate": "drizzle-kit generate --config=drizzle.sqlite.config.ts && drizzle-kit generate --config=drizzle.postgresql.config.ts",
     "changeset": "changeset",
     "changeset:check": "changeset status",
     "version-packages": "changeset version && npm install --package-lock-only --ignore-scripts --offline --no-audit --no-fund",

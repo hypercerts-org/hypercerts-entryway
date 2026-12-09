@@ -1,0 +1,803 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import express from "express";
+import type { Express, Request, Response } from "express";
+import {
+  renderAdminLogin,
+  renderAdminShell,
+  renderAdminsPage,
+  renderAuthorityPage,
+  renderFleetOverview,
+  renderPdsDetail,
+  renderPdsStageForm,
+} from "#entryway-ssr/admin";
+import type { AdminSession } from "../../database/admin-store.port.js";
+import { HttpError } from "../../http/http-error.mjs";
+import { page } from "../../ui/html.mjs";
+import type { createAdminAuth } from "./auth.js";
+import { mapAdminHttpError, type createAdminOperations } from "./operations.js";
+import type { AdminFlashMessage } from "./types.js";
+
+type AdminAuth = ReturnType<typeof createAdminAuth>;
+type AdminOperations = ReturnType<typeof createAdminOperations>;
+
+function redirectWithFlash(
+  res: Response,
+  path: string,
+  kind: "notice" | "error",
+  message: string,
+): void {
+  const separator = path.includes("?") ? "&" : "?";
+  const safe = message.slice(0, 300);
+  res.redirect(303, `${path}${separator}${kind}=${encodeURIComponent(safe)}`);
+}
+
+function readFlash(req: Request): AdminFlashMessage | null {
+  if (typeof req.query.error === "string" && req.query.error)
+    return { kind: "error", text: req.query.error.slice(0, 300) };
+  if (typeof req.query.notice === "string" && req.query.notice)
+    return { kind: "success", text: req.query.notice.slice(0, 300) };
+  return null;
+}
+
+function errorText(error: unknown): string {
+  const mapped = mapAdminHttpError(error);
+  if (mapped instanceof HttpError) return mapped.message;
+  if (mapped instanceof Error && mapped.message) return mapped.message;
+  return "The admin action could not be completed.";
+}
+
+function stringField(body: Record<string, unknown>, name: string): string {
+  return typeof body[name] === "string" ? body[name].trim() : "";
+}
+
+function intField(body: Record<string, unknown>, name: string): number {
+  return Number(stringField(body, name));
+}
+
+function boolField(body: Record<string, unknown>, name: string): boolean {
+  return body[name] === "true" || body[name] === "on";
+}
+
+function hostParam(req: Request): string {
+  const raw = req.params.hostId;
+  return typeof raw === "string" ? raw : "";
+}
+
+export function mountAdminPages(options: {
+  app: Express;
+  auth: AdminAuth;
+  operations: AdminOperations;
+  handleDomains?: string[];
+}): void {
+  const { app, auth, operations } = options;
+  const handleDomains = options.handleDomains ?? [];
+  const formParser = express.urlencoded({ extended: false, limit: "32kb" });
+
+  // Standard AT Protocol OAuth 2.1 client metadata endpoint (public).
+  app.get("/admin/oauth/client-metadata.json", (_req, res) => {
+    res.set("Cache-Control", "public, max-age=300");
+    res.json(auth.clientMetadata());
+  });
+
+  const currentPhase = async () => {
+    try {
+      return await operations.getAuthorityPhase();
+    } catch {
+      return { phase: "bootstrap", generation: 1 };
+    }
+  };
+
+  const renderStandalone = (
+    res: Response,
+    title: string,
+    body: string,
+    status = 200,
+    formOrigin?: string,
+  ) =>
+    page(res, title, body, status, {
+      layout: "standalone",
+      ...(formOrigin ? { formOrigin } : {}),
+    });
+
+  const renderShell = async (
+    req: Request,
+    res: Response,
+    session: AdminSession,
+    opts: {
+      title: string;
+      heading: string;
+      section: "fleet" | "authority" | "admins";
+      content: string;
+      backHref?: string;
+      backLabel?: string;
+      flash?: AdminFlashMessage | null;
+      status?: number;
+    },
+  ) => {
+    const phaseInfo = await currentPhase();
+    const html = renderAdminShell({
+      section: opts.section,
+      heading: opts.heading,
+      phase: phaseInfo.phase,
+      adminDid: session.did,
+      adminHandle: session.handle,
+      csrf: session.csrf,
+      flash: opts.flash !== undefined ? opts.flash : readFlash(req),
+      backHref: opts.backHref ?? null,
+      backLabel: opts.backLabel ?? "PDS Fleet",
+      content: opts.content,
+    }).body;
+    return page(res, opts.title, html, opts.status ?? 200, {
+      layout: "account",
+    });
+  };
+
+  const requireAdminPage = (
+    handler: (
+      req: Request,
+      res: Response,
+      session: AdminSession,
+    ) => Promise<unknown>,
+  ) => {
+    return async (req: Request, res: Response) => {
+      try {
+        const session = await auth.readBrowserSession(req);
+        if (!session) return res.redirect(303, "/admin/login");
+        await handler(req, res, session);
+      } catch (error) {
+        const mapped = mapAdminHttpError(error);
+        const status = mapped instanceof HttpError ? mapped.status : 500;
+        const message =
+          status < 500
+            ? errorText(mapped)
+            : "An unexpected error occurred while loading the admin view.";
+        const session = await auth.readBrowserSession(req);
+        if (!session) return res.redirect(303, "/admin/login");
+        await renderShell(req, res, session, {
+          title: "Admin error",
+          heading: "Error",
+          section: "fleet",
+          content: `<p role="alert">${message}</p><p><a href="/admin">Back to PDS Fleet</a></p>`,
+          status,
+          flash: null,
+        });
+      }
+    };
+  };
+
+  const requireAdminPost = (
+    redirectTarget: (req: Request) => string,
+    handler: (
+      req: Request,
+      res: Response,
+      session: AdminSession,
+      body: Record<string, unknown>,
+    ) => Promise<string | void>,
+  ) => {
+    return async (req: Request, res: Response) => {
+      const session = await auth.readBrowserSession(req);
+      if (!session) return res.redirect(303, "/admin/login");
+      const body = (
+        req.body && typeof req.body === "object" ? req.body : {}
+      ) as Record<string, unknown>;
+      try {
+        auth.assertSessionCsrf(session, body.csrf);
+        const notice = await handler(req, res, session, body);
+        if (!res.headersSent) {
+          redirectWithFlash(
+            res,
+            redirectTarget(req),
+            "notice",
+            notice ?? "Changes saved.",
+          );
+        }
+      } catch (error) {
+        if (!res.headersSent) {
+          redirectWithFlash(
+            res,
+            redirectTarget(req),
+            "error",
+            errorText(error),
+          );
+        }
+      }
+    };
+  };
+
+  // --- Login / OAuth callback / Logout ---
+  app.get("/admin/login", async (req, res) => {
+    const existing = await auth.readBrowserSession(req);
+    if (existing) return res.redirect(303, "/admin");
+    const csrf = auth.ensureLoginCsrf(req, res);
+    const phaseInfo = await currentPhase();
+    const error = typeof req.query.error === "string" ? req.query.error : null;
+    renderStandalone(
+      res,
+      "Admin sign in",
+      renderAdminLogin({ csrf, error, phase: phaseInfo.phase }).body,
+      200,
+      "https:",
+    );
+  });
+
+  app.post("/admin/login", formParser, async (req, res) => {
+    const body = (
+      req.body && typeof req.body === "object" ? req.body : {}
+    ) as Record<string, unknown>;
+    const handle = stringField(body, "handle");
+    const phaseInfo = await currentPhase();
+    try {
+      auth.assertLoginCsrf(req, body.csrf);
+      const { redirectUrl } = await auth.beginLogin(handle, res);
+      return res.redirect(303, redirectUrl.href);
+    } catch (error) {
+      const csrf = auth.ensureLoginCsrf(req, res);
+      return renderStandalone(
+        res,
+        "Admin sign in",
+        renderAdminLogin({
+          csrf,
+          handle,
+          error: errorText(error),
+          phase: phaseInfo.phase,
+        }).body,
+        400,
+        "https:",
+      );
+    }
+  });
+
+  app.get("/admin/oauth/callback", async (req, res) => {
+    const phaseInfo = await currentPhase();
+    try {
+      const outcome = await auth.completeCallback(req, res);
+      if (!outcome.authorized) {
+        const csrf = auth.ensureLoginCsrf(req, res);
+        return renderStandalone(
+          res,
+          "Not authorized",
+          renderAdminLogin({
+            csrf,
+            unauthorizedDid: outcome.did,
+            unauthorizedHandle: outcome.handle,
+            phase: phaseInfo.phase,
+          }).body,
+          403,
+        );
+      }
+      return res.redirect(303, "/admin");
+    } catch (error) {
+      const csrf = auth.ensureLoginCsrf(req, res);
+      return renderStandalone(
+        res,
+        "Admin sign in",
+        renderAdminLogin({
+          csrf,
+          error: errorText(error),
+          phase: phaseInfo.phase,
+        }).body,
+        400,
+        "https:",
+      );
+    }
+  });
+
+  app.post("/admin/logout", formParser, async (req, res) => {
+    const session = await auth.readBrowserSession(req);
+    const body = (
+      req.body && typeof req.body === "object" ? req.body : {}
+    ) as Record<string, unknown>;
+    if (session) {
+      try {
+        auth.assertSessionCsrf(session, body.csrf);
+      } catch {
+        return res.redirect(303, "/admin");
+      }
+    }
+    await auth.logout(req, res);
+    return res.redirect(303, "/admin/login");
+  });
+
+  // --- Fleet Overview & New PDS Stage ---
+  app.get(
+    "/admin",
+    requireAdminPage(async (req, res, session) => {
+      const [phaseInfo, { hosts }] = await Promise.all([
+        currentPhase(),
+        operations.listPdsHosts(),
+      ]);
+      const content = renderFleetOverview({
+        phase: phaseInfo.phase,
+        generation: phaseInfo.generation,
+        hosts,
+        csrf: session.csrf,
+      }).body;
+      await renderShell(req, res, session, {
+        title: "PDS Fleet · Admin",
+        heading: "PDS Fleet",
+        section: "fleet",
+        content,
+      });
+    }),
+  );
+
+  app.get(
+    "/admin/pds/new",
+    requireAdminPage(async (req, res, session) => {
+      const suggestedInboundToken = randomBytes(32).toString("base64url");
+      const content = renderPdsStageForm({
+        csrf: session.csrf,
+        suggestedInboundToken,
+        trust: operations.getPublicTrust(),
+      }).body;
+      await renderShell(req, res, session, {
+        title: "Add PDS · Admin",
+        heading: "Add PDS",
+        section: "fleet",
+        backHref: "/admin",
+        content,
+      });
+    }),
+  );
+
+  app.post(
+    "/admin/pds/stage",
+    formParser,
+    requireAdminPost(
+      () => "/admin/pds/new",
+      async (_req, res, _session, body) => {
+        const hostId = stringField(body, "hostId");
+        const result = await operations.stagePdsHost({
+          host: {
+            hostId,
+            serviceDid: stringField(body, "serviceDid"),
+            publicUrl: stringField(body, "publicUrl"),
+            internalUrl: stringField(body, "internalUrl"),
+            order: intField(body, "order"),
+            stagedIncomingMigration: boolField(body, "stagedIncomingMigration"),
+          },
+          credentials: {
+            outboundPassword: stringField(body, "outboundPassword"),
+            inboundToken: stringField(body, "inboundToken"),
+          },
+          expectedRevision: intField(body, "expectedRevision"),
+          idempotencyKey: randomUUID(),
+        });
+        redirectWithFlash(
+          res,
+          `/admin/pds/${encodeURIComponent(result.staged.hostId)}`,
+          "notice",
+          `Staged ${result.staged.hostId} revision ${result.staged.revision}.`,
+        );
+      },
+    ),
+  );
+
+  // --- Per-PDS Detail & Actions ---
+  app.get(
+    "/admin/pds/:hostId",
+    requireAdminPage(async (req, res, session) => {
+      const hostId = hostParam(req);
+      const [detail, { hosts }, phaseInfo] = await Promise.all([
+        operations.getPdsHost(hostId),
+        operations.listPdsHosts(),
+        currentPhase(),
+      ]);
+      const drainTargets = hosts.filter(
+        (candidate) =>
+          candidate.hostId !== hostId &&
+          candidate.association === "associated" &&
+          candidate.lifecycle === "enabled",
+      );
+      const content = renderPdsDetail({
+        csrf: session.csrf,
+        phase: phaseInfo.phase,
+        handleDomains,
+        trust: operations.getPublicTrust(),
+        host: detail.host,
+        staged: detail.staged,
+        active: detail.active,
+        candidate: detail.candidate,
+        unfinished: detail.unfinished,
+        outbound: detail.outbound,
+        health: detail.health,
+        incident: detail.incident,
+        attestation: detail.attestation,
+        policy: detail.policy,
+        drain: detail.drain,
+        retention: detail.retention,
+        drainTargets,
+      }).body;
+      await renderShell(req, res, session, {
+        title: `${detail.host.hostId} · Admin`,
+        heading: detail.host.hostId,
+        section: "fleet",
+        backHref: "/admin",
+        content,
+      });
+    }),
+  );
+
+  const hostRedirect = (req: Request) =>
+    `/admin/pds/${encodeURIComponent(hostParam(req))}`;
+
+  app.post(
+    "/admin/pds/:hostId/stage",
+    formParser,
+    requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
+      const hostId = hostParam(req);
+      const credentials: Record<string, string> = {};
+      const outboundPassword = stringField(body, "outboundPassword");
+      const inboundToken = stringField(body, "inboundToken");
+      if (outboundPassword) credentials.outboundPassword = outboundPassword;
+      if (inboundToken) credentials.inboundToken = inboundToken;
+      const result = await operations.stagePdsHost({
+        host: {
+          hostId,
+          serviceDid: stringField(body, "serviceDid"),
+          publicUrl: stringField(body, "publicUrl"),
+          internalUrl: stringField(body, "internalUrl"),
+          order: intField(body, "order"),
+          stagedIncomingMigration: boolField(body, "stagedIncomingMigration"),
+        },
+        credentials,
+        expectedRevision: intField(body, "expectedRevision"),
+        idempotencyKey: randomUUID(),
+      });
+      return `Staged revision ${result.staged.revision} for ${hostId}.`;
+    }),
+  );
+
+  app.post(
+    "/admin/pds/:hostId/check",
+    formParser,
+    requireAdminPost(hostRedirect, async (req, res, _session, body) => {
+      const hostId = hostParam(req);
+      const result = await operations.checkPdsHost({
+        hostId,
+        expectedRevision: intField(body, "expectedRevision"),
+      });
+      const last = result.outbound?.last as { reason?: string } | null;
+      if (last?.reason === "ok") {
+        return `Outbound check passed for ${hostId}.`;
+      }
+      redirectWithFlash(
+        res,
+        hostRedirect(req),
+        "error",
+        `Outbound check failed: ${last?.reason ?? "unknown error"}`,
+      );
+    }),
+  );
+
+  app.post(
+    "/admin/pds/:hostId/attest",
+    formParser,
+    requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
+      const hostId = hostParam(req);
+      await operations.attestPdsHost({
+        hostId,
+        revision: intField(body, "revision"),
+        receiptId: stringField(body, "receiptId"),
+        idempotencyKey: randomUUID(),
+        emptyStock: boolField(body, "emptyStock"),
+        manifestApplied: boolField(body, "manifestApplied"),
+        callbackCredentialApplied: boolField(body, "callbackCredentialApplied"),
+        restartedBeforeCheck: boolField(body, "restartedBeforeCheck"),
+      });
+      return `Attestation recorded for ${hostId}.`;
+    }),
+  );
+
+  app.post(
+    "/admin/pds/:hostId/associate",
+    formParser,
+    requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
+      const hostId = hostParam(req);
+      await operations.associatePdsHost({
+        hostId,
+        revision: intField(body, "revision"),
+        attestationId: stringField(body, "attestationId"),
+        idempotencyKey: randomUUID(),
+      });
+      return `Associated ${hostId} (placement starts disabled).`;
+    }),
+  );
+
+  app.post(
+    "/admin/pds/:hostId/promote",
+    formParser,
+    requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
+      const hostId = hostParam(req);
+      const payload: Record<string, unknown> = {
+        hostId,
+        revision: intField(body, "revision"),
+        receiptId: stringField(body, "receiptId"),
+        idempotencyKey: randomUUID(),
+        configurationApplied: boolField(body, "configurationApplied"),
+        restartedBeforeCheck: boolField(body, "restartedBeforeCheck"),
+      };
+      if (boolField(body, "modeDeclared")) payload.modeDeclared = true;
+      await operations.promotePdsHost(payload);
+      return `Promoted revision ${String(payload.revision)} on ${hostId}.`;
+    }),
+  );
+
+  app.post(
+    "/admin/pds/:hostId/withdraw",
+    formParser,
+    requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
+      const hostId = hostParam(req);
+      await operations.withdrawPdsHost({
+        hostId,
+        revision: intField(body, "revision"),
+        commandKey: randomUUID(),
+      });
+      return `Withdrew candidate successor revision on ${hostId}.`;
+    }),
+  );
+
+  app.post(
+    "/admin/pds/:hostId/lifecycle",
+    formParser,
+    requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
+      const hostId = hostParam(req);
+      const command = stringField(body, "command");
+      const result = (await operations.transitionPdsLifecycle({
+        hostId,
+        command,
+        revision: intField(body, "revision"),
+        expectedLifecycleVersion: intField(body, "expectedLifecycleVersion"),
+        commandKey: randomUUID(),
+      })) as { lifecycle?: string };
+      return `Updated ${hostId} lifecycle to ${result.lifecycle ?? command}.`;
+    }),
+  );
+
+  app.post(
+    "/admin/pds/:hostId/drain-start",
+    formParser,
+    requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
+      const hostId = hostParam(req);
+      const targetHostId = stringField(body, "targetHostId");
+      await operations.startPdsDrain({
+        hostId,
+        revision: intField(body, "revision"),
+        expectedLifecycleVersion: intField(body, "expectedLifecycleVersion"),
+        targetHostId,
+        commandKey: randomUUID(),
+      });
+      return `Started draining ${hostId} to ${targetHostId}.`;
+    }),
+  );
+
+  app.post(
+    "/admin/pds/:hostId/drain-cancel",
+    formParser,
+    requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
+      const hostId = hostParam(req);
+      await operations.cancelPdsDrain({
+        hostId,
+        drainId: stringField(body, "drainId"),
+        expectedVersion: intField(body, "expectedVersion"),
+      });
+      return `Cancelled active drain on ${hostId}.`;
+    }),
+  );
+
+  app.post(
+    "/admin/pds/:hostId/release-retention",
+    formParser,
+    requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
+      const hostId = hostParam(req);
+      await operations.releasePdsRetention({
+        hostId,
+        expectedLifecycleVersion: intField(body, "expectedLifecycleVersion"),
+        expectedObligations: {
+          retainedSources: intField(body, "retainedSources"),
+          reservedKeys: intField(body, "reservedKeys"),
+          deletedAccounts: intField(body, "deletedAccounts"),
+        },
+        acknowledgements: {
+          returnNoLongerPossible: boolField(body, "returnNoLongerPossible"),
+          operatorOwnsPdsDataAndBackups: boolField(
+            body,
+            "operatorOwnsPdsDataAndBackups",
+          ),
+          spacesDataNotCarried: boolField(body, "spacesDataNotCarried"),
+        },
+        commandKey: randomUUID(),
+      });
+      return `Recorded retention release for ${hostId}.`;
+    }),
+  );
+
+  app.post(
+    "/admin/pds/:hostId/policy",
+    formParser,
+    requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
+      const hostId = hostParam(req);
+      await operations.transitionPdsPolicy({
+        hostId,
+        revision: intField(body, "revision"),
+        expectedGeneration: intField(body, "expectedGeneration"),
+        fingerprint: stringField(body, "fingerprint"),
+      });
+      return `Advanced outbound verifier policy for ${hostId}.`;
+    }),
+  );
+
+  app.post(
+    "/admin/pds/:hostId/reauthorize",
+    formParser,
+    requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
+      const hostId = hostParam(req);
+      await operations.reauthorizePdsHost({
+        hostId,
+        revision: intField(body, "revision"),
+        policyGeneration: intField(body, "policyGeneration"),
+        receiptId: stringField(body, "receiptId"),
+        idempotencyKey: randomUUID(),
+      });
+      return `Reauthorized ${hostId} under the new verifier policy.`;
+    }),
+  );
+
+  app.post(
+    "/admin/pds/:hostId/revoke-callback",
+    formParser,
+    requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
+      const hostId = hostParam(req);
+      await operations.revokePdsCallback({
+        hostId,
+        revision: intField(body, "revision"),
+      });
+      return `Revoked inbound callback token for ${hostId}.`;
+    }),
+  );
+
+  // --- Authority & Keyring ---
+  app.get(
+    "/admin/authority",
+    requireAdminPage(async (req, res, session) => {
+      const [phaseInfo, keyring, { hosts }] = await Promise.all([
+        currentPhase(),
+        operations.getKeyringStatus(),
+        operations.listPdsHosts(),
+      ]);
+      const associatedCount = hosts.filter(
+        (host) => host.association === "associated",
+      ).length;
+      const content = renderAuthorityPage({
+        csrf: session.csrf,
+        phase: phaseInfo.phase,
+        generation: phaseInfo.generation,
+        trust: operations.getPublicTrust(),
+        keyring,
+        associatedCount,
+      }).body;
+      await renderShell(req, res, session, {
+        title: "Authority & Keyring · Admin",
+        heading: "Authority & Keyring",
+        section: "authority",
+        content,
+      });
+    }),
+  );
+
+  app.post(
+    "/admin/authority/activate",
+    formParser,
+    requireAdminPost(
+      () => "/admin/authority",
+      async (_req, _res, _session, body) => {
+        await operations.activateAuthority({
+          expectedGeneration: intField(body, "expectedGeneration"),
+          commandKey: randomUUID(),
+        });
+        return "Authority activated to registry-serving. Restart Entryway nodes to begin serving account and OAuth traffic.";
+      },
+    ),
+  );
+
+  app.post(
+    "/admin/authority/rewrap",
+    formParser,
+    requireAdminPost(
+      () => "/admin/authority",
+      async (_req, _res, _session, body) => {
+        const activeKeyId = stringField(body, "activeKeyId");
+        const result = (await operations.rewrapKeyring({ activeKeyId })) as {
+          rewrapped?: number;
+          alreadyCurrent?: number;
+        };
+        return `Keyring rewrap complete (${result.rewrapped ?? 0} rewrapped, ${result.alreadyCurrent ?? 0} already current).`;
+      },
+    ),
+  );
+
+  // --- Administrator Roster ---
+  app.get(
+    "/admin/admins",
+    requireAdminPage(async (req, res, session) => {
+      const { admins } = await operations.listAdmins();
+      const content = renderAdminsPage({
+        csrf: session.csrf,
+        currentAdminDid: session.did,
+        admins,
+      }).body;
+      await renderShell(req, res, session, {
+        title: "Administrators · Admin",
+        heading: "Administrators",
+        section: "admins",
+        content,
+      });
+    }),
+  );
+
+  app.post(
+    "/admin/admins/resolve",
+    formParser,
+    requireAdminPage(async (req, res, session) => {
+      const body = (
+        req.body && typeof req.body === "object" ? req.body : {}
+      ) as Record<string, unknown>;
+      auth.assertSessionCsrf(session, body.csrf);
+      const identifier = stringField(body, "identifier");
+      const { admins } = await operations.listAdmins();
+      try {
+        const lookupPreview = await operations.resolveAtprotoHandle(identifier);
+        const content = renderAdminsPage({
+          csrf: session.csrf,
+          currentAdminDid: session.did,
+          admins,
+          lookupPreview,
+        }).body;
+        await renderShell(req, res, session, {
+          title: "Administrators · Admin",
+          heading: "Administrators",
+          section: "admins",
+          content,
+          flash: null,
+        });
+      } catch (error) {
+        redirectWithFlash(res, "/admin/admins", "error", errorText(error));
+      }
+    }),
+  );
+
+  app.post(
+    "/admin/admins/add",
+    formParser,
+    requireAdminPost(
+      () => "/admin/admins",
+      async (_req, _res, session, body) => {
+        const explicitDid = stringField(body, "did");
+        const identifier = explicitDid || stringField(body, "identifier");
+        const payload = identifier.startsWith("did:")
+          ? { did: identifier }
+          : { handle: identifier };
+        const result = await operations.addAdmin(payload, session.did);
+        return `Added administrator ${result.admin.did}${result.resolvedHandle ? ` (${result.resolvedHandle})` : ""}.`;
+      },
+    ),
+  );
+
+  app.post(
+    "/admin/admins/remove",
+    formParser,
+    requireAdminPost(
+      () => "/admin/admins",
+      async (req, res, session, body) => {
+        const did = stringField(body, "did");
+        await operations.removeAdmin({ did });
+        if (did === session.did) {
+          await auth.logout(req, res);
+          res.redirect(303, "/admin/login");
+          return;
+        }
+        return `Removed administrator ${did}.`;
+      },
+    ),
+  );
+}

@@ -69,6 +69,17 @@ test("registry-only PR runs registry DB domain and registry E2E", () => {
   assert.equal(plan.run_profiles, false);
 });
 
+test("admin feature PR runs registry DB domain and registry E2E", () => {
+  const plan = classifyChanges({
+    event: "pull_request",
+    files: ["src/features/admin/operations.ts"],
+  });
+  assert.equal(plan.full, false);
+  assert.equal(plan.run_database_pg, true);
+  assert.deepEqual(plan.database_domains, ["registry"]);
+  assert.equal(plan.run_registry, true);
+});
+
 test("UI/Svelte PR runs browser suites without database or registry suites", () => {
   const plan = classifyChanges({
     event: "pull_request",

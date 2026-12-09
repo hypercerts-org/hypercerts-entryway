@@ -107,11 +107,13 @@ health=$(await_request /_health)
 step "2 readiness returns ready"
 [[ "$(await_request /_readyz)" == 200$'\t'* ]] || { echo "entryway-smoke: /_readyz is not ready" >&2; exit 1; }
 
-step "3 the phase is bootstrap"
-[[ "$(request /admin/pds-registry/phase admin)" == 200$'\t'*'"phase":"bootstrap"'* ]] || { echo "entryway-smoke: unexpected phase" >&2; exit 1; }
+step "3 the phase is bootstrap (XRPC admin endpoint)"
+[[ "$(request /xrpc/org.hypercerts.entryway.admin.getAuthorityPhase admin)" == 200$'\t'*'"phase":"bootstrap"'* ]] || { echo "entryway-smoke: unexpected phase" >&2; exit 1; }
 
-step "4 the registry keyring is configured"
-[[ "$(request /admin/pds-registry/status admin)" == 200$'\t'*'"configured":true'* ]] || { echo "entryway-smoke: unexpected status" >&2; exit 1; }
+step "4 the registry keyring is configured and admin UI login renders"
+[[ "$(request /xrpc/org.hypercerts.entryway.admin.getKeyringStatus admin)" == 200$'\t'*'"configured":true'* ]] || { echo "entryway-smoke: unexpected status" >&2; exit 1; }
+[[ "$(request /admin/oauth/client-metadata.json)" == 200$'\t'*'"scope":"atproto"'* ]] || { echo "entryway-smoke: unexpected admin oauth metadata" >&2; exit 1; }
+[[ "$(request /admin/login)" == 200$'\t'*'Continue with AT Protocol'* ]] || { echo "entryway-smoke: unexpected /admin/login" >&2; exit 1; }
 
 step "5 the process runs as uid 1000 over 0600 files"
 [[ "$(docker exec "$entryway" id -u)" == 1000 ]] || { echo "entryway-smoke: unexpected uid" >&2; exit 1; }

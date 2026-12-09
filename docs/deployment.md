@@ -10,7 +10,7 @@ Prerequisites depend on whether you are running a local Docker verification cont
 
 ### Common requirements
 
-- A Node.js 24 or newer checkout of this repository to run the registry CLI (`scripts/pds-registry.mjs`).
+- An AT Protocol handle/DID to set as `ADMIN_SEED_DID` for signing into the web admin interface at `/admin`.
 - Docker to build the image and run containers locally (add `--context rootless` to every `docker` command when using rootless Docker).
 
 ### Local Docker
@@ -62,14 +62,15 @@ The following table lists the core identity, signing, and administrator environm
 | `PLC_RECOVERY_KEY_DID` | yes | no | from the generator | Keep the private key offline. |
 | `OAUTH_DPOP_SECRET` | yes | yes | from the generator | |
 | `BETTER_AUTH_SECRET` | yes | yes | from the generator | |
-| `ADMIN_PASSWORD` | yes | yes | from the generator | Also stored in the CLI `--auth-file`. |
+| `ADMIN_PASSWORD` | yes | yes | from the generator | Headless/bootstrap XRPC fallback and `com.atproto.admin.*` / `/_ready` / `/_operations/*`. |
+| `ADMIN_SEED_DID` | no | no | `did:plc:…` | Initial administrator DID seeded once for `/admin` AT Protocol handle sign-in (removable once another admin is added). |
 | `INVITE_CODE_REQUIRED` | no | no | `false` | Exactly `true` or `false`. |
 
 Startup fails fast on invalid configuration:
 
 - Missing or empty required service settings, a non-object `JWT_SIGNING_KEY_JWK`, or an `INVITE_CODE_REQUIRED` value other than `true` or `false` stop startup with `InvalidServiceConfiguration`. These messages name the variable and never print its value.
 - Incomplete or invalid SMTP settings stop startup with `InvalidSmtpConfiguration` (fixed text).
-- An empty or invalid merged `adminPassword` stops startup with `InvalidAdministratorConfiguration` (fixed text).
+- An empty or invalid merged `adminPassword`, or a malformed `ADMIN_SEED_DID` (`adminSeedDid`), stops startup with `InvalidAdministratorConfiguration` (fixed text).
 - Leaving every `MAIL_SMTP_*` variable unset does **not** fail startup: Entryway falls back to the sandbox default `mail-capture:2525`, boots into `ready`, and fails only when mail delivery is attempted.
 
 ### Database, mail and tuning
@@ -175,7 +176,7 @@ docker run -d --name entryway-ingress --network entryway \
   -e PORT=8080 -e ENTRYWAY_UPSTREAM=entryway:3000 -p 127.0.0.1:8080:8080 entryway-ingress:local
 ```
 
-- **Verification scope on plain HTTP.** Against this local plain-HTTP container, use `curl` to verify startup, `/_health`, and `/_readyz` (and `/_ready` once the authority is activated). Because `scripts/pds-registry.mjs` requires an `https` origin, running the registry CLI and completing the first-run enrollment require a TLS origin such as Railway or a local TLS proxy.
+- **Verification scope on plain HTTP.** Against this local plain-HTTP container, use `curl` to verify startup, `/_health`, and `/_readyz` (and `/_ready` once the authority is activated). Signing into `/admin` with an external AT Protocol handle and completing first-run enrollment require a TLS origin such as Railway or a local TLS proxy.
 
 ## Deploy on Railway
 
@@ -297,19 +298,15 @@ railway link --project <project> --environment <environment>
 
 ## First run to a serving registry
 
-Run the registry CLI from a Node.js 24 or newer checkout. Store the administrator password in a `0600` file rather than passing it as an argument:
+Set `ADMIN_SEED_DID` to your AT Protocol DID before starting Entryway. On first boot, Entryway seeds that DID once into the `admins` table (after adding another administrator in `/admin/admins`, you can remove the seed DID and it will stay removed across restarts).
 
-```sh
-umask 077
-sed -n 's/^ADMIN_PASSWORD=//p' entryway.env > admin
-registry() { node scripts/pds-registry.mjs "$@" --url https://entryway.example.org --auth-file admin; }
-```
+Open `https://entryway.example.org/admin` in a browser and sign in with your AT Protocol handle (works with handles hosted on any external PDS even while Entryway is in `bootstrap` phase). For headless automation, every admin operation is also available under `/xrpc/org.hypercerts.entryway.admin.*` using `Authorization: Basic admin:<ADMIN_PASSWORD>`.
 
-1. Confirm `registry phase` prints `"phase":"bootstrap"`.
+1. Confirm the **Authority & Keyring** page (`/admin/authority`, or `GET /xrpc/org.hypercerts.entryway.admin.getAuthorityPhase`) reports `bootstrap` (generation `1`).
 
-2. Run `registry trust` to print Entryway's public trust settings as JSON, have the PDS operator apply them to the PDS, and restart the PDS. The following table maps each `registry trust` field to its Bluesky reference PDS variable:
+2. Copy Entryway's public trust settings from `/admin/authority` (or `GET /xrpc/org.hypercerts.entryway.admin.getPublicTrust`), have the PDS operator apply them to the PDS, and restart the PDS. The following table maps each trust field to its Bluesky reference PDS variable:
 
-   | `registry trust` field | Bluesky reference PDS variable |
+   | Public trust field | Bluesky reference PDS variable |
    | --- | --- |
    | `issuer` | `PDS_ENTRYWAY_URL` |
    | `serviceDid` | `PDS_ENTRYWAY_DID` |
@@ -319,19 +316,14 @@ registry() { node scripts/pds-registry.mjs "$@" --url https://entryway.example.o
 3. Set `PDS_REGISTRY_TARGETS` on `entryway` to the approved IP addresses of the PDS public and internal origins (from `dig +short A <pds-host>` or `getent ahostsv4 <pds-host>`), set `PDS_REGISTRY_CA_FILE=/etc/ssl/certs/ca-certificates.crt`, and redeploy:
 
    - **Railway-hosted PDS.** Entryway requires HTTPS on both `publicUrl` and `internalUrl`, whereas Railway's `*.railway.internal` serves plain HTTP only. Set `internalUrl` equal to `publicUrl` so Entryway connects over the public HTTPS origin.
-   - **Dynamic edge IPs.** Railway does not guarantee static ingress IPs. If a pinned Railway edge IP changes, PDS calls and health checks fail until you update `PDS_REGISTRY_TARGETS`, redeploy, and run the verifier policy-transition sequence (`policy-status`, `policy`, `check`, `reauthorize`).
+   - **Dynamic edge IPs.** Railway does not guarantee static ingress IPs. If a pinned Railway edge IP changes, PDS calls and health checks fail until you update `PDS_REGISTRY_TARGETS`, redeploy, and run the verifier policy-transition sequence from the host's detail page (`/admin/pds/<hostId>`).
 
-4. Stage the host and coordinate verification with the PDS operator. For complete request-file formats, see [Stage a PDS configuration](pds-registry.md#stage-a-pds-configuration) and [Associate an empty stock PDS](pds-registry.md#associate-an-empty-stock-pds):
+4. Open **Add PDS** (`/admin/pds/new`) to stage the host with structured fields (host ID, service DID, public/internal URLs, placement order, outbound PDS admin password, and the generated inbound callback token). For complete workflow details, see [PDS registry operations](pds-registry.md):
 
-   ```sh
-   registry stage --request-file stage.json
-   registry show --host pds-new
-   ```
+   - Leave **Staged incoming migration** unchecked for initial empty-stock association, even when running the staged `#5831` PDS image. Enable it afterward by staging and promoting a successor revision on `/admin/pds/<hostId>`.
+   - Copy the generated 32-byte base64url `inboundToken` to the PDS operator for `PDS_ENTRYWAY_ADMIN_TOKEN` before submitting—it is stored encrypted and never displayed again.
 
-   - Set `"stagedIncomingMigration": false` for initial empty-stock association, even when running the staged `#5831` PDS image. Enable staged incoming migration afterward using `stage-successor` and `promote` with `"modeDeclared": true` (see [Change an associated host](pds-registry.md#change-an-associated-host)).
-   - Generate `inboundToken` as 32 random bytes in unpadded base64url, distinct from `ADMIN_PASSWORD`, `outboundPassword`, and every other host's inbound token. On the PDS it maps to `PDS_ENTRYWAY_ADMIN_TOKEN` (unused on stock PDS, still required in `stage.json`).
-
-   Deliver the staged manifest from `show` and the inbound token from `stage.json` to the PDS operator through a protected channel. Wait for confirmation that the host is empty, the exact manifest and inbound credential version were applied, and the PDS restarted. Then run `check`, `attest`, and `associate`:
+   Wait for confirmation that the host is empty, the exact trust settings and inbound token were applied, and the PDS restarted. Then on `/admin/pds/<hostId>`, run **Run outbound check**, complete **Attest**, click **Associate**, and activate the authority on `/admin/authority`.
 
    ```sh
    registry check --host pds-new --revision 1

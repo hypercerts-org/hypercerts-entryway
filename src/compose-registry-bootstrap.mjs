@@ -22,6 +22,8 @@ import { createPdsOutboundCheckStore } from "./database/drizzle/pds-registry-che
 import { pdsRegistryKeyStatus } from "./database/pds-registry-bootstrap.js";
 import { pdsPublicTrust } from "./features/pds-registry/trust.mjs";
 import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
+import { mountAdminFeature } from "./features/admin/index.js";
+import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
 import { validateRegistryServingConfiguration } from "./pds/registry-serving-config.mjs";
 
@@ -48,6 +50,8 @@ export function createRegistryBootstrap({
   registryTargets,
   healthContacts,
   workerId,
+  adminOAuthAdapter,
+  adminHandleResolver,
 }) {
   registryTargets = snapshotPdsRegistryVerifier(registryTargets);
   const app = express();
@@ -141,6 +145,29 @@ export function createRegistryBootstrap({
     verifier: registryTargets,
     ...config.pdsHealth,
   });
+  const adminStore = createAdminStore(db);
+  const seedAdmin = async () => {
+    if (config.adminSeedDid)
+      await adminStore.seedInitialAdmin(config.adminSeedDid);
+  };
+  mountAdminFeature({
+    app,
+    config,
+    adminStore,
+    trust: () => pdsPublicTrust(config),
+    keyring: registryKeyring,
+    registry,
+    enrollment,
+    health,
+    incidents,
+    phase,
+    keyStatus: () => pdsRegistryKeyStatus(db, registryKeyring),
+    checks,
+    outboundCheck: (revision, password) =>
+      checkPdsOutbound(revision, config.issuer, password, registryTargets),
+    ...(adminOAuthAdapter ? { oauthAdapter: adminOAuthAdapter } : {}),
+    ...(adminHandleResolver ? { handleResolver: adminHandleResolver } : {}),
+  });
   mountPdsRegistryRoutes({
     app,
     config,
@@ -190,5 +217,7 @@ export function createRegistryBootstrap({
     pdsLifecycle,
     retirement,
     registryTargets,
+    adminStore,
+    seedAdmin,
   };
 }

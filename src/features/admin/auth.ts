@@ -1,0 +1,407 @@
+import { randomBytes } from "node:crypto";
+import type { Request, Response } from "express";
+import { HandleResolver } from "@atproto/identity";
+import {
+  NodeOAuthClient,
+  requestLocalLock,
+  type NodeSavedSession,
+  type NodeSavedState,
+} from "@atproto/oauth-client-node";
+import { isValidDid, isValidHandle } from "@atproto/syntax";
+import type {
+  AdminSession,
+  AdminStore,
+} from "../../database/admin-store.port.js";
+import { canonicalBasic } from "../../http/authorization-scheme.js";
+import { HttpError } from "../../http/http-error.mjs";
+import { equalSecret } from "../../secret-equality.js";
+
+export const ADMIN_SESSION_COOKIE = "entryway_admin_session";
+export const ADMIN_LOGIN_CSRF_COOKIE = "entryway_admin_login_csrf";
+export const ADMIN_OAUTH_NONCE_COOKIE = "entryway_admin_oauth_nonce";
+
+export interface AdminPrincipal {
+  kind: "admin-session" | "admin-password";
+  did: string | null;
+  handle: string | null;
+  session: AdminSession | null;
+}
+
+export interface AdminOAuthAdapter {
+  clientMetadata: Record<string, unknown>;
+  authorize(
+    input: string,
+    options?: { scope?: string; state?: string },
+  ): Promise<URL>;
+  callback(params: URLSearchParams): Promise<{
+    session: { did: string; signOut?: () => Promise<void> };
+    state: string | null;
+  }>;
+}
+
+export interface AdminHandleLookup {
+  resolve(handle: string): Promise<string | undefined>;
+}
+
+export interface AdminAuthConfig {
+  issuer: string;
+  plcUrl?: string;
+  adminPassword: string;
+  adminSeedDid?: string;
+}
+
+function opaqueToken(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+export function parseCookies(
+  header: string | undefined,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const value = part.slice(idx + 1).trim();
+    if (key) out[key] = decodeURIComponent(value);
+  }
+  return out;
+}
+
+export function normalizeHandleInput(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw.trim().replace(/^@+/, "").toLowerCase();
+}
+
+function cookieAttributes(
+  config: AdminAuthConfig,
+  maxAgeSeconds?: number,
+): string {
+  const secure = new URL(config.issuer).protocol === "https:";
+  const parts = ["HttpOnly", "SameSite=Lax", "Path=/"];
+  if (secure) parts.push("Secure");
+  if (maxAgeSeconds !== undefined) parts.push(`Max-Age=${maxAgeSeconds}`);
+  return parts.join("; ");
+}
+
+function appendCookie(
+  res: Response,
+  name: string,
+  value: string,
+  config: AdminAuthConfig,
+  maxAgeSeconds?: number,
+): void {
+  res.append(
+    "Set-Cookie",
+    `${name}=${encodeURIComponent(value)}; ${cookieAttributes(config, maxAgeSeconds)}`,
+  );
+}
+
+export function createAdminOAuthAdapter(options: {
+  config: AdminAuthConfig;
+  adminStore: AdminStore;
+  fetchImpl?: typeof fetch;
+  handleResolver?: AdminHandleLookup;
+}): AdminOAuthAdapter {
+  const { config, adminStore, fetchImpl, handleResolver } = options;
+  const issuerOrigin = new URL(config.issuer).origin;
+  const isHttp = new URL(config.issuer).protocol === "http:";
+  const clientMetadata = {
+    client_id: `${issuerOrigin}/admin/oauth/client-metadata.json`,
+    client_name: "Entryway Admin",
+    client_uri: `${issuerOrigin}/admin`,
+    redirect_uris: [`${issuerOrigin}/admin/oauth/callback`] as [string],
+    scope: "atproto",
+    grant_types: ["authorization_code", "refresh_token"] as [
+      "authorization_code",
+      "refresh_token",
+    ],
+    response_types: ["code"] as ["code"],
+    application_type: "web" as const,
+    token_endpoint_auth_method: "none" as const,
+    dpop_bound_access_tokens: true,
+  };
+  const client = new NodeOAuthClient({
+    clientMetadata,
+    stateStore: adminStore.oauthStateStore<NodeSavedState>(),
+    sessionStore: adminStore.oauthSessionStore<NodeSavedSession>(),
+    requestLock: (name, fn) => requestLocalLock(`admin-oauth:${name}`, fn),
+    ...(config.plcUrl ? { plcDirectoryUrl: config.plcUrl } : {}),
+    allowHttp: isHttp,
+    ...(fetchImpl ? { fetch: fetchImpl } : {}),
+    ...(handleResolver
+      ? {
+          handleResolver: {
+            resolve: async (handle: string) => {
+              const resolved = await handleResolver.resolve(handle);
+              if (
+                resolved &&
+                (resolved.startsWith("did:plc:") ||
+                  resolved.startsWith("did:web:"))
+              ) {
+                return resolved as `did:plc:${string}` | `did:web:${string}`;
+              }
+              return null;
+            },
+          },
+        }
+      : {}),
+  });
+  return {
+    clientMetadata,
+    authorize: (input, opts) => client.authorize(input, opts),
+    callback: (params) => client.callback(params),
+  };
+}
+
+export function createAdminAuth(options: {
+  config: AdminAuthConfig;
+  adminStore: AdminStore;
+  oauthAdapter?: AdminOAuthAdapter;
+  handleResolver?: AdminHandleLookup;
+  fetchImpl?: typeof fetch;
+}) {
+  const { config, adminStore, fetchImpl } = options;
+  const defaultResolver = new HandleResolver();
+  const handleLookup: AdminHandleLookup = options.handleResolver ?? {
+    resolve: (handle: string) => defaultResolver.resolve(handle),
+  };
+  const oauth =
+    options.oauthAdapter ??
+    createAdminOAuthAdapter({
+      config,
+      adminStore,
+      ...(fetchImpl ? { fetchImpl } : {}),
+      ...(options.handleResolver
+        ? { handleResolver: options.handleResolver }
+        : {}),
+    });
+
+  const expectedBasic = () =>
+    `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+
+  return {
+    clientMetadata(): Record<string, unknown> {
+      return oauth.clientMetadata;
+    },
+
+    async resolveHandle(
+      raw: unknown,
+    ): Promise<{ handle: string; did: string }> {
+      const handle = normalizeHandleInput(raw);
+      if (!handle || !isValidHandle(handle))
+        throw new HttpError(
+          400,
+          "InvalidHandle",
+          "Enter a valid AT Protocol handle (for example, alice.bsky.social)",
+        );
+      let did: string | undefined;
+      try {
+        did = await handleLookup.resolve(handle);
+      } catch {
+        throw new HttpError(
+          502,
+          "HandleResolutionFailed",
+          "Could not resolve that AT Protocol handle",
+        );
+      }
+      if (!did || !isValidDid(did))
+        throw new HttpError(
+          404,
+          "HandleNotFound",
+          "No AT Protocol account was found for that handle",
+        );
+      return { handle, did };
+    },
+
+    async beginLogin(
+      rawIdentifier: unknown,
+      res: Response,
+    ): Promise<{ redirectUrl: URL }> {
+      const normalized = normalizeHandleInput(rawIdentifier);
+      if (
+        !normalized ||
+        (!isValidHandle(normalized) && !isValidDid(normalized))
+      )
+        throw new HttpError(
+          400,
+          "InvalidIdentifier",
+          "Enter a valid AT Protocol handle or DID",
+        );
+      const nonce = opaqueToken();
+      const statePayload = JSON.stringify({
+        n: nonce,
+        h: isValidHandle(normalized) ? normalized : null,
+      });
+      const redirectUrl = await oauth.authorize(normalized, {
+        scope: "atproto",
+        state: statePayload,
+      });
+      appendCookie(res, ADMIN_OAUTH_NONCE_COOKIE, nonce, config, 15 * 60);
+      return { redirectUrl };
+    },
+
+    async completeCallback(
+      req: Request,
+      res: Response,
+    ): Promise<
+      | { authorized: true; session: AdminSession }
+      | { authorized: false; did: string; handle: string | null }
+    > {
+      const cookies = parseCookies(req.headers.cookie);
+      const expectedNonce = cookies[ADMIN_OAUTH_NONCE_COOKIE] ?? "";
+      appendCookie(res, ADMIN_OAUTH_NONCE_COOKIE, "", config, 0);
+      const queryIndex = req.originalUrl.indexOf("?");
+      const params = new URLSearchParams(
+        queryIndex >= 0 ? req.originalUrl.slice(queryIndex + 1) : "",
+      );
+      if (!params.get("code") || !params.get("state"))
+        throw new HttpError(
+          400,
+          "InvalidOAuthCallback",
+          "Sign-in was cancelled or incomplete",
+        );
+      let result: {
+        session: { did: string; signOut?: () => Promise<void> };
+        state: string | null;
+      };
+      try {
+        result = await oauth.callback(params);
+      } catch {
+        throw new HttpError(
+          400,
+          "OAuthCallbackFailed",
+          "Could not verify the AT Protocol sign-in callback",
+        );
+      }
+      let parsedNonce = "";
+      let claimedHandle: string | null = null;
+      if (result.state) {
+        try {
+          const parsed = JSON.parse(result.state) as {
+            n?: unknown;
+            h?: unknown;
+          };
+          if (typeof parsed.n === "string") parsedNonce = parsed.n;
+          if (typeof parsed.h === "string" && isValidHandle(parsed.h))
+            claimedHandle = parsed.h;
+        } catch {
+          parsedNonce = "";
+        }
+      }
+      if (
+        !expectedNonce ||
+        !parsedNonce ||
+        !equalSecret(expectedNonce, parsedNonce)
+      )
+        throw new HttpError(
+          400,
+          "InvalidOAuthState",
+          "Sign-in state expired or did not match this browser. Try signing in again.",
+        );
+      const did = result.session.did;
+      const allowed = await adminStore.isAdmin(did);
+      if (!allowed) {
+        if (typeof result.session.signOut === "function") {
+          try {
+            await result.session.signOut();
+          } catch {
+            // Best-effort cleanup for unauthorized identity.
+          }
+        }
+        return { authorized: false, did, handle: claimedHandle };
+      }
+      const session = await adminStore.createSession({
+        did,
+        handle: claimedHandle,
+      });
+      appendCookie(res, ADMIN_SESSION_COOKIE, session.id, config, 12 * 60 * 60);
+      return { authorized: true, session };
+    },
+
+    async readBrowserSession(req: Request): Promise<AdminSession | null> {
+      const cookies = parseCookies(req.headers.cookie);
+      const token = cookies[ADMIN_SESSION_COOKIE];
+      if (!token) return null;
+      return adminStore.readSession(token);
+    },
+
+    async logout(req: Request, res: Response): Promise<void> {
+      const cookies = parseCookies(req.headers.cookie);
+      const token = cookies[ADMIN_SESSION_COOKIE];
+      if (token) await adminStore.deleteSession(token);
+      appendCookie(res, ADMIN_SESSION_COOKIE, "", config, 0);
+    },
+
+    ensureLoginCsrf(req: Request, res: Response): string {
+      const cookies = parseCookies(req.headers.cookie);
+      const existing = cookies[ADMIN_LOGIN_CSRF_COOKIE];
+      if (existing && /^[A-Za-z0-9_-]{32,128}$/.test(existing)) return existing;
+      const fresh = opaqueToken();
+      appendCookie(res, ADMIN_LOGIN_CSRF_COOKIE, fresh, config, 60 * 60);
+      return fresh;
+    },
+
+    assertLoginCsrf(req: Request, supplied: unknown): void {
+      const cookies = parseCookies(req.headers.cookie);
+      const expected = cookies[ADMIN_LOGIN_CSRF_COOKIE] ?? "";
+      if (
+        typeof supplied !== "string" ||
+        !expected ||
+        !equalSecret(expected, supplied)
+      )
+        throw new HttpError(
+          403,
+          "InvalidCsrf",
+          "Refresh the sign-in page and try again",
+        );
+    },
+
+    assertSessionCsrf(session: AdminSession, supplied: unknown): void {
+      if (typeof supplied !== "string" || !equalSecret(session.csrf, supplied))
+        throw new HttpError(
+          403,
+          "InvalidCsrf",
+          "Invalid or expired session token. Reload the page and retry.",
+        );
+    },
+
+    async authenticateXrpc(
+      req: Request,
+      options: { requireCsrf: boolean },
+    ): Promise<AdminPrincipal> {
+      const session = await this.readBrowserSession(req);
+      if (session) {
+        if (options.requireCsrf) {
+          const headerToken = req.get("x-admin-csrf");
+          const bodyToken =
+            req.body && typeof req.body === "object" && !Array.isArray(req.body)
+              ? (req.body as Record<string, unknown>)._csrf
+              : undefined;
+          this.assertSessionCsrf(session, headerToken ?? bodyToken);
+        }
+        return {
+          kind: "admin-session",
+          did: session.did,
+          handle: session.handle,
+          session,
+        };
+      }
+      const suppliedBasic = canonicalBasic(req.headers.authorization);
+      if (suppliedBasic && equalSecret(suppliedBasic, expectedBasic())) {
+        return {
+          kind: "admin-password",
+          did: null,
+          handle: null,
+          session: null,
+        };
+      }
+      throw new HttpError(
+        401,
+        "AuthRequired",
+        "Administrator authentication required",
+      );
+    },
+  };
+}

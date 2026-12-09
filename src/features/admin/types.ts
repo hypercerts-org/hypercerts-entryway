@@ -1,0 +1,161 @@
+export interface AdminFlashMessage {
+  kind: "success" | "error";
+  text: string;
+}
+
+export interface AdminHealthSummary {
+  revision: number;
+  state: "unknown" | "healthy" | "unhealthy";
+  fresh: boolean;
+  split: boolean;
+  publicOk: boolean | null;
+  internalOk: boolean | null;
+  failures: number;
+  successes: number;
+  observedAt: number | null;
+  completedAt: number | null;
+}
+
+export interface AdminIncidentSummary {
+  id?: string;
+  state?: string;
+  cause?: string;
+  openedAt?: number;
+  resolvedAt?: number | null;
+  open?: boolean;
+}
+
+export interface AdminDrainRunSummary {
+  hostId: string;
+  id: string;
+  state: "active" | "cancelled" | "complete";
+  targetHostId: string | null;
+  version: number;
+  finishing: number;
+  counts: {
+    pending: number;
+    admitted: number;
+    complete: number;
+    cancelled: number;
+    abandoned: number;
+  };
+  errors?: { did: string; errorCode: string }[];
+}
+
+export interface AdminDrainStatusView {
+  drain: AdminDrainRunSummary | null;
+  gate: {
+    sourceReadable: boolean;
+    destinationEligible: boolean;
+  } | null;
+}
+
+export interface AdminHostListItem {
+  hostId: string;
+  revision: number;
+  order: number;
+  association: "unassociated" | "associated";
+  lifecycle: "disabled" | "enabled" | "draining" | "retired";
+  lifecycleVersion: number;
+  activeRevision: number | null;
+  stagedRevision: number;
+  serviceDid: string | null;
+  publicUrl: string | null;
+  internalUrl: string | null;
+  stagedIncomingMigration: boolean;
+  hasPendingSuccessor: boolean;
+  health: AdminHealthSummary | null;
+  incident: AdminIncidentSummary | null;
+  drain: AdminDrainStatusView | null;
+}
+
+export interface AdminHostRevisionView {
+  hostId: string;
+  revision: number;
+  serviceDid: string;
+  publicUrl: string;
+  internalUrl: string;
+  stagedIncomingMigration: boolean;
+  order: number;
+}
+
+export interface AdminOutboundCheckReceipt {
+  revision: number;
+  direction?: string;
+  receiptId: string;
+  generation: number;
+  manifestFingerprint?: string;
+  verifierPolicyGeneration?: number;
+  verifierPolicyFingerprint?: string;
+  observedAt?: number;
+  completedAt?: number;
+  expiresAt?: number;
+  expired?: boolean;
+  publicDidOk?: boolean;
+  internalDidOk?: boolean;
+  publicMetadataOk?: boolean;
+  internalMetadataOk?: boolean;
+  adminAttempted?: boolean;
+  adminOk?: boolean;
+  reason?: string;
+}
+
+export interface AdminPolicySide {
+  revision: number;
+  generation: number;
+  fingerprint: string;
+}
+
+export interface AdminRetentionStatusView {
+  report: {
+    placements: {
+      active: number;
+      deactivated: number;
+      provisioning: number;
+      other?: number;
+    };
+    operations: {
+      claimedArrivals: number;
+      outboundMoves: number;
+      uncertainAttempts: number;
+      drain: "none" | "active";
+    };
+    retention: {
+      retainedSources: number;
+      reservedKeys: number;
+      deletedAccounts: number;
+      released: {
+        releasedBy: string;
+        releasedAt: number;
+        current: boolean;
+        obligations: {
+          retainedSources: number;
+          reservedKeys: number;
+          deletedAccounts: number;
+        };
+      } | null;
+    };
+  };
+  references: "mapped" | "blocked" | "unmapped";
+}
+
+export interface AdminPublicTrustView {
+  issuer: string;
+  serviceDid: string;
+  jwtPublicKeyHex: string;
+  plcRotationKeyDid: string;
+}
+
+export interface AdminKeyringStatusView {
+  configured: boolean;
+  ready: boolean;
+  missingCount: number | null;
+  activeKeyId: string | null;
+  referencedKeyIds: string[];
+}
+
+export interface AdminRosterEntry {
+  did: string;
+  addedByDid: string | null;
+  createdAt: number;
+}

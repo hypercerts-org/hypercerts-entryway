@@ -13,10 +13,10 @@ import {
   uniqueKey,
 } from "./registry-admin.mjs";
 import {
-  commandArguments,
   commandTimeout,
   failureMessage,
   parseFailure,
+  xrpcRequestSpec,
 } from "./registry-cli.mjs";
 
 const detail = {
@@ -159,44 +159,38 @@ test("failure codes come only from the fixed stderr shape", () => {
   );
 });
 
-test("CLI arguments carry the host, revision and request file", () => {
+test("XRPC specs map harness commands to admin NSIDs with host and revision", () => {
   assert.deepEqual(
-    commandArguments("promote", {
-      url: "https://entryway.example.test",
-      authFile: "/tmp/auth",
-      requestFile: "/tmp/request",
+    xrpcRequestSpec("promote", {
       host: "pds1",
+      body: { revision: 2, receiptId: "r1" },
     }),
-    [
-      "scripts/pds-registry.mjs",
-      "promote",
-      "--url",
-      "https://entryway.example.test",
-      "--auth-file",
-      "/tmp/auth",
-      "--host",
-      "pds1",
-      "--request-file",
-      "/tmp/request",
-    ],
+    {
+      method: "POST",
+      path: "/xrpc/org.hypercerts.entryway.admin.promotePdsHost",
+      body: { hostId: "pds1", revision: 2, receiptId: "r1" },
+    },
   );
   assert.deepEqual(
-    commandArguments("rewrap", {
-      url: "https://e.example.test",
-      authFile: "/tmp/auth",
+    xrpcRequestSpec("rewrap", {
       args: ["--active-key-id", "sandbox-2"],
-    }).slice(-2),
-    ["--active-key-id", "sandbox-2"],
+    }),
+    {
+      method: "POST",
+      path: "/xrpc/org.hypercerts.entryway.admin.rewrapKeyring",
+      body: { activeKeyId: "sandbox-2" },
+    },
   );
-  assert.ok(
-    commandArguments("check", {
-      url: "u",
-      authFile: "a",
+  assert.deepEqual(
+    xrpcRequestSpec("check", {
       host: "pds1",
       revision: 2,
-    })
-      .join(" ")
-      .includes("--revision 2"),
+    }),
+    {
+      method: "POST",
+      path: "/xrpc/org.hypercerts.entryway.admin.checkPdsHost",
+      body: { hostId: "pds1", expectedRevision: 2 },
+    },
   );
 });
 
@@ -317,7 +311,7 @@ test("an inbound rotation's expected verifier answers follow its stages", () => 
 });
 
 // The drain commands against a fake CLI answering in the shape of
-// scripts/pds-registry.mjs. Nothing global is replaced.
+// tests/support/registry-cli.mjs. Nothing global is replaced.
 function fakeCli(answers) {
   const calls = [];
   const answer = async (command, options = {}) => {

@@ -57,6 +57,7 @@ let app,
     workerId: lifecycle.instanceId,
   });
   ({ sampleHealth, processHealthNotices, sweepHealth } = runtime);
+  await runtime.seedAdmin();
   if ((await runtime.phase.read()).phase === "bootstrap") app = runtime.app;
   else {
     mail = createMailFeature({

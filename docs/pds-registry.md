@@ -10,9 +10,9 @@ The registry is the only authority mode in Entryway:
 
 - **No static host list.** Service configuration carries no `pds` list, and startup refuses any configuration file containing a `pds` key (`StaticPdsConfigurationUnsupported`). The former mode environment variable is no longer read. Hosts exist only as registry records.
 - **Bootstrap and serving phases.** The schema stores a single authority phase row: `bootstrap` until an operator explicitly activates the authority, and `registry-serving` afterward. A missing, duplicated, or unrecognized phase fails startup. There is no static-to-registry conversion; start any new registry authority from a fresh database.
-- **Bootstrap runtime surface.** Before activation, Entryway starts only health, readiness, and globally authenticated registry administration routes, plus the health notification worker. Account routes, synthetic clients, product mail, and reconciliation workers do not start until the authority enters `registry-serving` and nodes restart.
-- **Global administrator authentication.** Every registry CLI command uses the global Entryway administrator password (`ADMIN_PASSWORD`) via `--auth-file`. There is no narrower credential tier, and host callback credentials never grant administrator access.
-- **Protected CLI inputs.** `scripts/pds-registry.mjs` requires a verified `https` origin, rejects HTTP redirects, and reads secrets and JSON request payloads only from regular files with mode `0600` (unreadable and unwritable by group and others, up to 64 KiB) — never from command-line arguments.
+- **Bootstrap runtime surface.** Before activation, Entryway starts health, readiness, the web admin interface (`/admin`), admin AT Protocol OAuth login (`/admin/oauth/*`), admin XRPC routes (`/xrpc/org.hypercerts.entryway.admin.*`), and the health notification worker. Account routes, synthetic clients, product mail, and reconciliation workers do not start until the authority enters `registry-serving` and nodes restart.
+- **Administrator authentication (AT Protocol handle + seed DID).** Operators manage the PDS fleet through the web admin interface at `/admin` by signing in with their AT Protocol handle via standard AT Protocol OAuth 2.1 (`@atproto/oauth-client-node`). Set `ADMIN_SEED_DID` (`adminSeedDid`) to seed the initial administrator DID once into the durable `admins` table; any active administrator can add or remove administrators at `/admin/admins` (including removing the seed DID), while an atomic guard prevents removing the last remaining administrator.
+- **XRPC admin API & headless fallback.** Every registry and administrator roster operation is exposed under `/xrpc/org.hypercerts.entryway.admin.*` (`getAuthorityPhase`, `activateAuthority`, `getPublicTrust`, `getKeyringStatus`, `rewrapKeyring`, `listPdsHosts`, `getPdsHost`, `stagePdsHost`, `checkPdsHost`, `attestPdsHost`, `associatePdsHost`, `promotePdsHost`, `withdrawPdsHost`, `reauthorizePdsHost`, `getPdsPolicy`, `transitionPdsPolicy`, `revokePdsCallback`, `transitionPdsLifecycle`, `getPdsDrain`, `startPdsDrain`, `cancelPdsDrain`, `getPdsRetirement`, `releasePdsRetention`, `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle`). Browser sessions require an authenticated admin DID cookie plus CSRF validation on procedures; `ADMIN_PASSWORD` remains accepted only as a headless/bootstrap automation fallback on XRPC endpoints and never grants browser `/admin` access. Host callback credentials never grant administrator access.
 
 ## Stage a PDS configuration
 
@@ -73,12 +73,16 @@ Observe these rules when populating the stage request:
 - **Capability flag.** Omitting `stagedIncomingMigration` defaults to `false`. Setting it to `true` is only an untrusted candidate claim and does not verify staged-migration support.
 - **No authority granted.** Staged credentials grant no callback authority and no global administrator access.
 
-To stage the host and inspect registry status and host listings, run:
+To stage a host in the web admin UI, open `/admin/pds/stage` and fill out the structured form. For headless automation, call the admin XRPC endpoints with Basic auth (`admin:<ADMIN_PASSWORD>`):
 
 ```sh
-node scripts/pds-registry.mjs stage --url https://entryway.example.org --auth-file /secure/admin --request-file /secure/stage.json
-node scripts/pds-registry.mjs status --url https://entryway.example.org --auth-file /secure/admin
-node scripts/pds-registry.mjs list --url https://entryway.example.org --auth-file /secure/admin
+curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+  --data @/secure/stage.json \
+  https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.stagePdsHost
+curl -fsS -u "admin:$ADMIN_PASSWORD" \
+  https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.getKeyringStatus
+curl -fsS -u "admin:$ADMIN_PASSWORD" \
+  https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.listPdsHosts
 ```
 
 ### Configure the outbound verifier policy
@@ -98,20 +102,26 @@ Before running an outbound check, mount a protected JSON target allowlist on eve
 - **Startup snapshot and linearization.** Each process loads a startup snapshot of its target allowlist and CA bytes; edits take effect only after restart. Outbound registry calls authorize the saved host revision against the database verifier-policy generation and consumed association evidence immediately before dispatch. That check is the linearization point: a later policy transition blocks new authorizations without cancelling an already-authorized request.
 - **Policy generations and transitions.** The target allowlist, CA bundle, and fixed verification settings form a fingerprint. The first check initializes generation `1`. Changing verifier policy, or restaging an unassociated host, requires an explicit transition that invalidates pending and previous checks (including returning to an older fingerprint). A successor of an associated host is checked under the serving revision's policy without a transition.
 
-To inspect the current database policy generation and a node's intended fingerprint, then commit a policy transition, run:
+To inspect the current database policy generation and a node's intended fingerprint, then commit a policy transition, open `/admin/pds/pds-new` or call the XRPC endpoints:
 
 ```sh
-node scripts/pds-registry.mjs policy-status --url https://entryway.example.org --auth-file /secure/admin --host pds-new
-node scripts/pds-registry.mjs policy --url https://entryway.example.org --auth-file /secure/admin --host pds-new --revision 1 --expected-generation <current-generation> --fingerprint <intended-fingerprint>
+curl -fsS -u "admin:$ADMIN_PASSWORD" \
+  "https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.getPdsPolicy?hostId=pds-new"
+curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+  --data '{"hostId":"pds-new","revision":1,"expectedGeneration":<current-generation>,"fingerprint":"<intended-fingerprint>"}' \
+  https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.transitionPdsPolicy
 ```
 
 ### Export trust settings and run the outbound check
 
-Export Entryway's public trust settings for the PDS operator, wait for the operator to apply them and restart the PDS, and then check the exact staged revision:
+Export Entryway's public trust settings for the PDS operator (from `/admin/authority` or `getPublicTrust`), wait for the operator to apply them and restart the PDS, and then check the exact staged revision (from `/admin/pds/pds-new` or `checkPdsHost`):
 
 ```sh
-node scripts/pds-registry.mjs trust --url https://entryway.example.org --auth-file /secure/admin
-node scripts/pds-registry.mjs check --url https://entryway.example.org --auth-file /secure/admin --host pds-new --revision 1
+curl -fsS -u "admin:$ADMIN_PASSWORD" \
+  https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.getPublicTrust
+curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+  --data '{"hostId":"pds-new","revision":1}' \
+  https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.checkPdsHost
 ```
 
 The staged revision binds a public manifest fingerprint to both endpoints, the trust settings, the capability claim, and the credential versions.
@@ -143,10 +153,12 @@ After changing the verifier policy (`PDS_REGISTRY_TARGETS` or `PDS_REGISTRY_CA`)
    }
    ```
 
-5. Run `reauthorize`:
+5. Submit reauthorization from `/admin/pds/pds-new` or via `reauthorizePdsHost` (include `"hostId": "pds-new"` in the JSON payload):
 
    ```sh
-   node scripts/pds-registry.mjs reauthorize --url https://entryway.example.org --auth-file /secure/admin --host pds-new --request-file /secure/reauthorize.json
+   curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+     --data @/secure/reauthorize.json \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.reauthorizePdsHost
    ```
 
 Reauthorization restores outbound authorization for the existing revision while retaining its association, credentials, account targets, and lifecycle. New account placement also requires fresh passing health samples under the new policy. If another policy transition invalidates the receipt before reauthorization, run a new `check` and use a new `idempotencyKey`.
@@ -155,10 +167,11 @@ Reauthorization restores outbound authorization for the existing revision while 
 
 Association records host membership in the registry after explicit operator attestation. Attestation alone grants no membership or callback authority, and association leaves account placement disabled.
 
-1. Inspect the staged host to verify its service DID, both endpoints, manifest fingerprint, outbound check results, and receipt expiry:
+1. Inspect the staged host at `/admin/pds/pds-new` or via `getPdsHost` to verify its service DID, both endpoints, manifest fingerprint, outbound check results, and receipt expiry:
 
    ```sh
-   node scripts/pds-registry.mjs show --url https://entryway.example.org --auth-file /secure/admin --host pds-new
+   curl -fsS -u "admin:$ADMIN_PASSWORD" \
+     "https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.getPdsHost?hostId=pds-new"
    ```
 
 2. Confirm four facts with the PDS operator through your out-of-band relationship:
@@ -183,10 +196,12 @@ Association records host membership in the registry after explicit operator atte
    }
    ```
 
-4. Record the attestation:
+4. Record the attestation from `/admin/pds/pds-new` or via `attestPdsHost` (include `"hostId": "pds-new"` in the JSON payload):
 
    ```sh
-   node scripts/pds-registry.mjs attest --url https://entryway.example.org --auth-file /secure/admin --host pds-new --request-file /secure/attest.json
+   curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+     --data @/secure/attest.json \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.attestPdsHost
    ```
 
 5. Prepare a separate `0600` JSON association file with `revision`, the returned `attestationId`, and a unique `idempotencyKey`:
@@ -199,11 +214,14 @@ Association records host membership in the registry after explicit operator atte
    }
    ```
 
-6. Associate the host and verify the result:
+6. Associate the host from `/admin/pds/pds-new` or via `associatePdsHost` (include `"hostId": "pds-new"` in the JSON payload) and verify the result:
 
    ```sh
-   node scripts/pds-registry.mjs associate --url https://entryway.example.org --auth-file /secure/admin --host pds-new --request-file /secure/associate.json
-   node scripts/pds-registry.mjs show --url https://entryway.example.org --auth-file /secure/admin --host pds-new
+   curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+     --data @/secure/associate.json \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.associatePdsHost
+   curl -fsS -u "admin:$ADMIN_PASSWORD" \
+     "https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.getPdsHost?hostId=pds-new"
    ```
 
 The association transaction verifies the current passing receipt for the exact host and revision, rechecks the manifest, verifier policy, and expiry, and saves the association with placement disabled:
@@ -217,11 +235,14 @@ The association transaction verifies the current passing receipt for the exact h
 
 Before activating a fresh, empty registry authority, stage, check, attest, and associate at least one empty stock PDS host.
 
-1. Write `{"expectedGeneration":1,"commandKey":"<unique-key>"}` to a `0600` file, then activate the authority and confirm the phase transition:
+1. Activate the authority from `/admin/authority` or write `{"expectedGeneration":1,"commandKey":"<unique-key>"}` to a `0600` file, then call `activateAuthority` and confirm the phase transition:
 
    ```sh
-   node scripts/pds-registry.mjs activate --url https://entryway.example.org --auth-file /secure/admin --request-file /secure/activate.json
-   node scripts/pds-registry.mjs phase --url https://entryway.example.org --auth-file /secure/admin
+   curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+     --data @/secure/activate.json \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.activateAuthority
+   curl -fsS -u "admin:$ADMIN_PASSWORD" \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.getAuthorityPhase
    ```
 
    `activate` switches the shared authority phase from `bootstrap` to `registry-serving` once.
@@ -240,8 +261,11 @@ Before activating a fresh, empty registry authority, stage, check, attest, and a
    ```
 
    ```sh
-   node scripts/pds-registry.mjs lifecycle --url https://entryway.example.org --auth-file /secure/admin --host pds-new --request-file /secure/lifecycle.json
+   curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+     --data @/secure/lifecycle.json \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.transitionPdsLifecycle
    ```
+   (Include `"hostId": "pds-new"` in the JSON payload, or enable placement from `/admin/pds/pds-new`.)
 
 Key serving and placement rules:
 
@@ -298,8 +322,11 @@ To update an already associated host — rotating its outbound PDS admin passwor
 1. **Stage a successor.** Write a `0600` request file like a `stage` request with `hostId`, `serviceDid`, `publicUrl`, `internalUrl`, and `order` unchanged (changing any of them fails with `PdsSuccessorIdentityChanged`, HTTP 409). Set `expectedRevision` to the host's current `revision` from `show`, supply a new `idempotencyKey`, include only changed secrets (omitted secrets carry forward from the serving revision, including a revoked inbound token carried forward as revoked), and state `stagedIncomingMigration` explicitly (omitting it sets `false`). A successor that changes nothing is refused as an invalid request. Run:
 
    ```sh
-   node scripts/pds-registry.mjs stage-successor --url https://entryway.example.org --auth-file /secure/admin --request-file /secure/successor.json
+   curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+     --data @/secure/successor.json \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.stagePdsHost
    ```
+   (Or submit the **Stage Successor Revision** form on `/admin/pds/pds-new`.)
 
    Staging leaves the serving revision, lifecycle, verifier policy, and health untouched.
 
@@ -308,7 +335,9 @@ To update an already associated host — rotating its outbound PDS admin passwor
 3. **Check the candidate revision.** Run `check` on the candidate revision using the serving verifier policy:
 
    ```sh
-   node scripts/pds-registry.mjs check --url https://entryway.example.org --auth-file /secure/admin --host pds-new --revision <candidate-revision>
+   curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+     --data '{"hostId":"pds-new","revision":<candidate-revision>}' \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.checkPdsHost
    ```
 
    Entryway performs no test write. Verifier policy transitions and reauthorization are refused while a candidate revision is pending.
@@ -333,15 +362,20 @@ To update an already associated host — rotating its outbound PDS admin passwor
    Add `"modeDeclared": true` if and only if `stagedIncomingMigration` changes; a missing or surplus `modeDeclared` fails as an invalid request. Then run:
 
    ```sh
-   node scripts/pds-registry.mjs promote --url https://entryway.example.org --auth-file /secure/admin --host pds-new --request-file /secure/promote.json
+   curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+     --data @/secure/promote.json \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.promotePdsHost
    ```
+   (Include `"hostId": "pds-new"` in the JSON payload, or promote from `/admin/pds/pds-new`.)
 
    Promotion updates only the serving revision and the verifier policy's revision. Lifecycle stays unchanged, and health does not carry forward: the host is excluded from new placements until two passing health samples arrive under the new revision (about two health intervals; a single-host fleet refuses signups meanwhile). Between the PDS restart and promotion, administrator calls for existing accounts still use the old credential and may fail.
 
-6. **Optional: Withdraw a pending candidate.** To abandon an unpromoted candidate, write `{"revision":2,"commandKey":"<unique-key>"}` to a `0600` file and run:
+6. **Optional: Withdraw a pending candidate.** To abandon an unpromoted candidate, use `/admin/pds/pds-new` or write `{"hostId":"pds-new","revision":2,"commandKey":"<unique-key>"}` to a `0600` file and call `withdrawPdsHost`:
 
    ```sh
-   node scripts/pds-registry.mjs withdraw --url https://entryway.example.org --auth-file /secure/admin --host pds-new --request-file /secure/withdraw.json
+   curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+     --data @/secure/withdraw.json \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.withdrawPdsHost
    ```
 
    Withdrawal is safe to repeat and restores the serving revision as the staged revision. A withdrawn candidate cannot be checked or promoted.
@@ -383,7 +417,9 @@ The old token verifies until promotion and the new token verifies afterward. Bec
 Entryway does not automatically revoke the superseded token. Once nothing needs it, permanently revoke it:
 
 ```sh
-node scripts/pds-registry.mjs revoke-callback --url https://entryway.example.org --auth-file /secure/admin --host pds-new --revision <revision>
+curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+  --data '{"hostId":"pds-new","revision":<revision>}' \
+  https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.revokePdsCallback
 ```
 
 Revocation applies by token across the host:
@@ -406,7 +442,7 @@ To retire a PDS host cleanly, drain its accounts onto an eligible destination ho
 You have two draining options:
 
 - **Stop new placements only (`lifecycle` with `"command": "drain"`).** Immediately prevents new accounts from landing on the host without moving existing accounts. Existing accounts and operations keep their saved target.
-- **Start an automated host drain (`drain-start`, `POST /admin/pds-registry/hosts/:hostId/drain`).** Transitions the host to `draining` (stopping new placements) and creates a drain run with one item per account on the host.
+- **Start an automated host drain (`startPdsDrain`, `POST /xrpc/org.hypercerts.entryway.admin.startPdsDrain` or `/admin/pds/<hostId>`).** Transitions the host to `draining` (stopping new placements) and creates a drain run with one item per account on the host.
 
 To start a managed drain, write a `0600` request file containing these exact four fields:
 
@@ -419,10 +455,12 @@ To start a managed drain, write a `0600` request file containing these exact fou
 }
 ```
 
-Run `drain-start`:
+Call `startPdsDrain` (including `"hostId": "pds-old"` in the JSON payload) or start the drain from `/admin/pds/pds-old`:
 
 ```sh
-node scripts/pds-registry.mjs drain-start --url https://entryway.example.org --auth-file /secure/admin --host pds-old --request-file /secure/drain-start.json
+curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+  --data @/secure/drain-start.json \
+  https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.startPdsDrain
 ```
 
 `targetHostId` must name an enabled, eligible destination host that can accept accounts immediately. Sending the exact same request again returns the original run.
@@ -437,10 +475,11 @@ After `drain-start`, Entryway moves active accounts one at a time without user a
 
 ### Monitor or cancel a drain run
 
-Inspect the active run (or the most recent run if none is active) with `drain-status` (`GET /admin/pds-registry/hosts/:hostId/drain`):
+Inspect the active run (or the most recent run if none is active) on `/admin/pds/pds-old` or with `getPdsDrain` (`GET /xrpc/org.hypercerts.entryway.admin.getPdsDrain?hostId=pds-old`):
 
 ```sh
-node scripts/pds-registry.mjs drain-status --url https://entryway.example.org --auth-file /secure/admin --host pds-old
+curl -fsS -u "admin:$ADMIN_PASSWORD" \
+  "https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.getPdsDrain?hostId=pds-old"
 ```
 
 A host with no drain run returns `{"drain":null}`. Otherwise, the response includes:
@@ -453,17 +492,20 @@ A host with no drain run returns `{"drain":null}`. Otherwise, the response inclu
 
 `show --host <host-id>` includes the same `drain` status alongside `retirement`.
 
-To cancel an active drain run (`drain-cancel`, `POST /admin/pds-registry/hosts/:hostId/drain/cancel`), write a `0600` file with the run's exact `drainId` and current `expectedVersion`:
+To cancel an active drain run (`cancelPdsDrain`, `POST /xrpc/org.hypercerts.entryway.admin.cancelPdsDrain` or `/admin/pds/pds-old`), write a `0600` file with `"hostId"`, the run's exact `drainId`, and current `expectedVersion`:
 
 ```json
 {
+  "hostId": "pds-old",
   "drainId": "<run-id>",
   "expectedVersion": 1
 }
 ```
 
 ```sh
-node scripts/pds-registry.mjs drain-cancel --url https://entryway.example.org --auth-file /secure/admin --host pds-old --request-file /secure/drain-cancel.json
+curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+  --data @/secure/drain-cancel.json \
+  https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.cancelPdsDrain
 ```
 
 Cancellation is forward-only and bound to the named run:
@@ -475,10 +517,11 @@ Cancellation is forward-only and bound to the named run:
 
 ### Inspect retirement blockers and reference reconciliation
 
-Before releasing retention or retiring a host, inspect blockers with `retirement-status` (`GET /admin/pds-registry/hosts/:hostId/retirement`):
+Before releasing retention or retiring a host, inspect blockers on `/admin/pds/pds-old` or with `getPdsRetirement` (`GET /xrpc/org.hypercerts.entryway.admin.getPdsRetirement?hostId=pds-old`):
 
 ```sh
-node scripts/pds-registry.mjs retirement-status --url https://entryway.example.org --auth-file /secure/admin --host pds-old
+curl -fsS -u "admin:$ADMIN_PASSWORD" \
+  "https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.getPdsRetirement?hostId=pds-old"
 ```
 
 `retirement-status` reports:
@@ -541,10 +584,12 @@ Before releasing retention, confirm the host is in `draining` or `disabled` stat
 
    Missing fields, extra fields, or non-`true` acknowledgements fail with HTTP 400.
 
-2. Run `release-retention` (`POST /admin/pds-registry/hosts/:hostId/retention/release`):
+2. Call `releasePdsRetention` (`POST /xrpc/org.hypercerts.entryway.admin.releasePdsRetention`, including `"hostId": "pds-old"` in the JSON payload) or submit the retention release form on `/admin/pds/pds-old`:
 
    ```sh
-   node scripts/pds-registry.mjs release-retention --url https://entryway.example.org --auth-file /secure/admin --host pds-old --request-file /secure/release-retention.json
+   curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+     --data @/secure/release-retention.json \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.releasePdsRetention
    ```
 
    Exact retries return the first release record. `PdsRetentionConflict` (HTTP 409) is returned (writing nothing) if any count differs from current host state, the host is not `draining` or `disabled`, placements or open operations remain, `expectedLifecycleVersion` is stale, or `commandKey` was reused with another request.
@@ -568,8 +613,11 @@ Before releasing retention, confirm the host is in `draining` or `disabled` stat
    ```
 
    ```sh
-   node scripts/pds-registry.mjs lifecycle --url https://entryway.example.org --auth-file /secure/admin --host pds-old --request-file /secure/retire.json
+   curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+     --data @/secure/retire.json \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.transitionPdsLifecycle
    ```
+   (Include `"hostId": "pds-old"` in the JSON payload, or retire from `/admin/pds/pds-old`.)
 
 Retirement stops new health probes and stale-monitoring sweeps for the host while preserving prior incident records. Neither `release-retention` nor `retire` sends requests to any PDS or deletes data. Inactive copies of moved accounts and their backups stay on the PDS, and deleted-account rows stay in Entryway; managing or deleting PDS data and backups remains the operator's responsibility.
 
@@ -579,18 +627,21 @@ To retire an old registry encryption key without disrupting health, lifecycle, o
 
 1. Add the new 32-byte base64 key to the keyring file (or `PDS_REGISTRY_KEYRING` variable) on every Entryway node, keep the old key in `keys`, set `activeKeyId` to the new key ID, and restart every node. Restart every node before rewrapping; any node still running the old active key encrypts new stage requests with it.
 
-2. Run `rewrap` once against any node (it re-encrypts the shared authority rows across every host and revision):
+2. Run `rewrapKeyring` once against any node from `/admin/authority` or via XRPC (it re-encrypts the shared authority rows across every host and revision):
 
    ```sh
-   node scripts/pds-registry.mjs rewrap --url https://entryway.example.org --auth-file /secure/admin --active-key-id <new-key-id>
+   curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+     --data '{"activeKeyId":"<new-key-id>"}' \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.rewrapKeyring
    ```
 
-   `rewrap` prints `rewrapped`, `alreadyCurrent`, `conflicts`, and `retiredReplays`. It is safe to repeat or run concurrently. If the target node's loaded active key differs from `--active-key-id`, `rewrap` fails with `PdsRegistryKeyringMismatch` (HTTP 409). If `conflicts` is nonzero (a row changed during re-encryption), run `rewrap` again.
+   `rewrapKeyring` returns `rewrapped`, `alreadyCurrent`, `conflicts`, and `retiredReplays`. It is safe to repeat or run concurrently. If the target node's loaded active key differs from `activeKeyId`, `rewrapKeyring` fails with `PdsRegistryKeyringMismatch` (HTTP 409). If `conflicts` is nonzero (a row changed during re-encryption), run `rewrapKeyring` again.
 
-3. Inspect `status` until `referencedKeyIds` lists only the new key:
+3. Inspect keyring status on `/admin/authority` or via `getKeyringStatus` until `referencedKeyIds` lists only the new key:
 
    ```sh
-   node scripts/pds-registry.mjs status --url https://entryway.example.org --auth-file /secure/admin
+   curl -fsS -u "admin:$ADMIN_PASSWORD" \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.getKeyringStatus
    ```
 
 4. Remove the old key from the keyring on every node and restart every node.

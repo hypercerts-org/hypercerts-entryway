@@ -22,6 +22,7 @@ export const databaseDomains = {
   protocol: [
     "oauth-stores",
     "database-boundary",
+    "schema-migrations",
     "lifecycle",
     "legacy",
     "service-auth",
@@ -41,6 +42,8 @@ export const databaseDomains = {
     "incoming-arrival-storage",
   ],
   registry: [
+    "admin-interface",
+    "admin-store",
     "authority-phase",
     "pds-registry",
     "pds-registry-enrollment",

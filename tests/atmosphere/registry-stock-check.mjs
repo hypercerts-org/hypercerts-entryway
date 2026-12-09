@@ -3,12 +3,10 @@ import {
   registryRequest,
   validateRegistryOrigin,
 } from "./registry-http.mjs";
+import { openRegistryCli } from "../support/registry-cli.mjs";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
 
 const config = JSON.parse(
   await readFile(process.env.SERVICE_CONFIG_PATH, "utf8"),
@@ -18,28 +16,12 @@ const alternate = JSON.parse(
   await readFile("/config/outbound-pds1.json", "utf8"),
 );
 const pds = alternate.pds.find((host) => host.id === "pds1");
-const directory = await mkdtemp(join(tmpdir(), "entryway-stock-check-"));
+const cli = await openRegistryCli({
+  issuer: config.issuer,
+  adminPassword: config.adminPassword,
+});
 try {
-  const authFile = join(directory, "auth"),
-    requestFile = join(directory, "request");
-  await writeFile(authFile, config.adminPassword, { mode: 0o600 });
-  const cli = (command, extra = []) =>
-    spawnSync(
-      process.execPath,
-      [
-        "scripts/pds-registry.mjs",
-        command,
-        "--url",
-        config.issuer,
-        "--auth-file",
-        authFile,
-        ...extra,
-      ],
-      { encoding: "utf8", env: process.env, timeout: 20_000 },
-    );
-  const trust = cli("trust");
-  assert.equal(trust.status, 0);
-  assert.deepEqual(JSON.parse(trust.stdout), {
+  assert.deepEqual(await cli.run("trust"), {
     issuer: config.issuer,
     serviceDid: config.serviceDid,
     jwtPublicKeyHex: config.jwtPublicHex,
@@ -60,52 +42,44 @@ try {
       expectedRevision,
       idempotencyKey: randomBytes(16).toString("hex"),
     };
-    await writeFile(requestFile, JSON.stringify(body), { mode: 0o600 });
-    assert.equal(cli("stage", ["--request-file", requestFile]).status, 0);
+    await cli.run("stage", { body });
     if (expectedRevision > 0) {
-      const status = cli("policy-status", ["--host", good]);
-      assert.equal(status.status, 0);
-      const { current, intended } = JSON.parse(status.stdout);
+      const { current, intended } = await cli.run("policy-status", {
+        host: good,
+      });
       assert.equal(intended.revision, expectedRevision + 1);
-      assert.equal(
-        cli("policy", [
-          "--host",
-          good,
-          "--revision",
-          String(intended.revision),
-          "--expected-generation",
-          String(current.generation),
-          "--fingerprint",
-          intended.fingerprint,
-        ]).status,
-        0,
-      );
+      await cli.run("policy", {
+        host: good,
+        revision: intended.revision,
+        body: {
+          expectedGeneration: current.generation,
+          fingerprint: intended.fingerprint,
+        },
+      });
     }
   }
-  const check = (revision) =>
-    cli("check", ["--host", good, "--revision", String(revision)]);
+  const check = (revision) => cli.runRaw("check", { host: good, revision });
+
   await stage("did:web:wrong.example", pds.adminPassword, 0);
-  const refused = check(1);
+  const refused = await check(1);
   assert.notEqual(refused.status, 0);
-  const failed = JSON.parse(refused.stdout);
+  const failed = refused.data;
   assert.equal(failed.outbound.last.reason, "did-mismatch");
   assert.equal(failed.outbound.last.adminAttempted, false);
   assert.equal(failed.inbound, "unproven");
 
   await stage(pds.did, randomBytes(32).toString("base64url"), 1);
-  const rejected = check(2);
+  const rejected = await check(2);
   assert.notEqual(rejected.status, 0);
-  const unauthenticated = JSON.parse(rejected.stdout).outbound.last;
+  const unauthenticated = rejected.data.outbound.last;
   assert.equal(unauthenticated.reason, "admin-rejected");
   assert.equal(unauthenticated.adminAttempted, true);
   assert.equal(unauthenticated.adminOk, false);
 
-  const enrollment = (command) =>
-    cli(command, ["--host", good, "--request-file", requestFile]);
-  const attest = async (revision, receiptId) => {
-    await writeFile(
-      requestFile,
-      JSON.stringify({
+  const attest = (revision, receiptId) =>
+    cli.runRaw("attest", {
+      host: good,
+      body: {
         revision,
         receiptId,
         idempotencyKey: randomBytes(16).toString("hex"),
@@ -113,15 +87,14 @@ try {
         manifestApplied: true,
         callbackCredentialApplied: true,
         restartedBeforeCheck: true,
-      }),
-    );
-    return enrollment("attest");
-  };
+      },
+    });
   assert.notEqual((await attest(2, unauthenticated.receiptId)).status, 0);
+
   await stage(pds.did, pds.adminPassword, 2);
-  const passed = check(3);
+  const passed = await check(3);
   assert.equal(passed.status, 0);
-  const successful = JSON.parse(passed.stdout);
+  const successful = passed.data;
   assert.equal(successful.outbound.last.reason, "ok");
   assert.equal(successful.outbound.last.publicDidOk, true);
   assert.equal(successful.outbound.last.internalDidOk, true);
@@ -131,39 +104,32 @@ try {
   assert.equal(successful.outbound.last.adminOk, true);
   assert.equal(successful.inbound, "unproven");
   assert.equal(successful.association, "unassociated");
-  const policyStatus = cli("policy-status", ["--host", good]);
-  assert.equal(policyStatus.status, 0);
-  const policy = JSON.parse(policyStatus.stdout);
+
+  const policy = await cli.run("policy-status", { host: good });
   assert.equal(policy.current.generation, 3);
   assert.equal(policy.current.fingerprint, policy.intended.fingerprint);
-  const transition = cli("policy", [
-    "--host",
-    good,
-    "--revision",
-    "3",
-    "--expected-generation",
-    "3",
-    "--fingerprint",
-    policy.intended.fingerprint,
-  ]);
-  assert.equal(transition.status, 0);
-  assert.equal(JSON.parse(transition.stdout).policy.generation, 3);
+  const transition = await cli.run("policy", {
+    host: good,
+    revision: 3,
+    body: {
+      expectedGeneration: 3,
+      fingerprint: policy.intended.fingerprint,
+    },
+  });
+  assert.equal(transition.policy.generation, 3);
   const wrongFingerprint =
     "0".repeat(64) === policy.intended.fingerprint
       ? "1".repeat(64)
       : "0".repeat(64);
-  assert.notEqual(
-    cli("policy", [
-      "--host",
-      good,
-      "--revision",
-      "3",
-      "--expected-generation",
-      "3",
-      "--fingerprint",
-      wrongFingerprint,
-    ]).status,
-    0,
+  assert.equal(
+    (
+      await cli.runExpectingFailure("policy", {
+        host: good,
+        revision: 3,
+        body: { expectedGeneration: 3, fingerprint: wrongFingerprint },
+      })
+    ).status,
+    409,
   );
   assert.equal(successful.outbound.last.direction, "entryway-to-pds");
   assert.equal(successful.outbound.last.revision, 3);
@@ -177,17 +143,8 @@ try {
     successful.outbound.last.expiresAt - successful.outbound.last.observedAt,
     600_000,
   );
-  const detailResponse = await registryRequest(
-    config.issuer,
-    `/admin/pds-registry/hosts/${good}`,
-    {
-      headers: {
-        authorization: adminAuthorization(config.adminPassword),
-      },
-    },
-  );
-  assert.equal(detailResponse.status, 200);
-  const detail = await detailResponse.json();
+
+  const detail = await cli.run("show", { host: good });
   assert.equal(
     detail.manifest.fingerprint,
     successful.outbound.last.manifestFingerprint,
@@ -197,18 +154,17 @@ try {
   assert.equal(detail.manifest.manifest.outboundCredentialVersion, 3);
   assert.equal(detail.manifest.manifest.inboundCredentialVersion, 3);
   assert.equal(detail.inbound, "unproven");
-  assert.notEqual(check(2).status, 0);
+  assert.notEqual((await check(2)).status, 0);
   assert.notEqual((await attest(3, unauthenticated.receiptId)).status, 0);
+
   const attested = await attest(3, successful.outbound.last.receiptId);
   assert.equal(attested.status, 0);
-  const { attestationId } = JSON.parse(attested.stdout);
-  await writeFile(
-    requestFile,
-    JSON.stringify({ revision: 3, attestationId, idempotencyKey: "associate" }),
-  );
-  const associated = enrollment("associate");
-  assert.equal(associated.status, 0);
-  assert.deepEqual(JSON.parse(associated.stdout), {
+  const { attestationId } = attested.data;
+  const associated = await cli.run("associate", {
+    host: good,
+    body: { revision: 3, attestationId, idempotencyKey: "associate" },
+  });
+  assert.deepEqual(associated, {
     hostId: good,
     revision: 3,
     attestationId,
@@ -216,28 +172,31 @@ try {
     lifecycle: "disabled",
     inbound: "unproven",
   });
+
   const callbackAuth = adminAuthorization(inboundToken);
   const forbidden = await registryRequest(
     config.issuer,
-    `/admin/pds-registry/hosts/${good}/callback/revoke`,
+    "/xrpc/org.hypercerts.entryway.admin.revokePdsCallback",
     {
       method: "POST",
       headers: {
         authorization: callbackAuth,
         "content-type": "application/json",
       },
-      body: JSON.stringify({ revision: 3 }),
+      body: JSON.stringify({ hostId: good, revision: 3 }),
     },
   );
   assert.equal(forbidden.status, 401);
   for (let attempt = 0; attempt < 2; attempt++) {
-    const result = cli("revoke-callback", ["--host", good, "--revision", "3"]);
-    assert.equal(result.status, 0);
-    assert.deepEqual(JSON.parse(result.stdout), { revoked: true });
+    const result = await cli.run("revoke-callback", {
+      host: good,
+      revision: 3,
+    });
+    assert.deepEqual(result, { revoked: true });
   }
   console.log(
     "stock registry readiness: authenticated revision associated disabled; wrong DID, password and revision refused; inbound unobserved",
   );
 } finally {
-  await rm(directory, { recursive: true, force: true });
+  await cli.close();
 }

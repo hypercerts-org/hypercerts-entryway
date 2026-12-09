@@ -15,7 +15,7 @@ WORKDIR /app
 COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
-COPY --from=build /app/scripts/pds-registry.mjs /app/scripts/generate-secrets.mjs /app/scripts/container-entrypoint.sh ./scripts/
+COPY --from=build /app/scripts/generate-secrets.mjs /app/scripts/container-entrypoint.sh ./scripts/
 ENV NODE_ENV=production \
     PORT=3000 \
     STATE_DIRECTORY=/data

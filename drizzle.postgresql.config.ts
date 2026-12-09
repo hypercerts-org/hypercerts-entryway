@@ -4,5 +4,5 @@ export default defineConfig({
   schema: "./src/database/schema/postgresql.ts",
   out:
     process.env.DRIZZLE_EXPORT_DIRECTORY ??
-    "./.runtime/schema-export/postgresql",
+    "./src/database/migrations/postgresql",
 });

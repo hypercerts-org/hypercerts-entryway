@@ -3,59 +3,41 @@ import {
   registryRequest,
   validateRegistryOrigin,
 } from "./registry-http.mjs";
+import { openRegistryCli } from "../support/registry-cli.mjs";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
 
 const config = JSON.parse(
   await readFile(process.env.SERVICE_CONFIG_PATH, "utf8"),
 );
 validateRegistryOrigin(config.issuer);
-const directory = await mkdtemp(join(tmpdir(), "entryway-registry-operator-"));
+const inbound = randomBytes(32).toString("base64url"),
+  outbound = randomBytes(32).toString("base64url");
+const hostId = `operator-${randomBytes(6).toString("hex")}`;
+const body = {
+  host: {
+    hostId,
+    serviceDid: "did:web:operator-probe.example",
+    publicUrl: "https://operator-probe.example",
+    internalUrl: "https://operator-probe.internal",
+    order: 1,
+  },
+  credentials: { outboundPassword: outbound, inboundToken: inbound },
+  expectedRevision: 0,
+  idempotencyKey: randomBytes(16).toString("hex"),
+};
+const adminCli = await openRegistryCli({
+  issuer: config.issuer,
+  adminPassword: config.adminPassword,
+});
+const wrongCli = await openRegistryCli({
+  issuer: config.issuer,
+  adminPassword: inbound,
+});
 try {
-  const authFile = join(directory, "auth"),
-    requestFile = join(directory, "request.json"),
-    wrongFile = join(directory, "wrong");
-  const inbound = randomBytes(32).toString("base64url"),
-    outbound = randomBytes(32).toString("base64url");
-  await writeFile(authFile, config.adminPassword, { mode: 0o600 });
-  await writeFile(wrongFile, inbound, { mode: 0o600 });
-  const hostId = `operator-${randomBytes(6).toString("hex")}`;
-  const body = {
-    host: {
-      hostId,
-      serviceDid: "did:web:operator-probe.example",
-      publicUrl: "https://operator-probe.example",
-      internalUrl: "https://operator-probe.internal",
-      order: 1,
-    },
-    credentials: { outboundPassword: outbound, inboundToken: inbound },
-    expectedRevision: 0,
-    idempotencyKey: randomBytes(16).toString("hex"),
-  };
-  await writeFile(requestFile, JSON.stringify(body), { mode: 0o600 });
-  const call = (command, file, extra = []) =>
-    spawnSync(
-      process.execPath,
-      [
-        "scripts/pds-registry.mjs",
-        command,
-        "--url",
-        config.issuer,
-        "--auth-file",
-        file,
-        ...extra,
-      ],
-      { encoding: "utf8", env: process.env, timeout: 15_000 },
-    );
-  const status = call("status", authFile);
-  assert.equal(status.status, 0);
-  const { activeKeyId, referencedKeyIds, ...keyStatus } = JSON.parse(
-    status.stdout,
-  );
+  const { activeKeyId, referencedKeyIds, ...keyStatus } =
+    await adminCli.run("status");
   assert.deepEqual(keyStatus, {
     configured: true,
     ready: true,
@@ -63,18 +45,17 @@ try {
   });
   assert.equal(typeof activeKeyId, "string");
   assert.equal(Array.isArray(referencedKeyIds), true);
-  const stage = () => call("stage", authFile, ["--request-file", requestFile]);
-  const first = stage(),
-    retry = stage();
-  assert.equal(first.status, 0);
-  assert.equal(retry.status, 0);
-  assert.deepEqual(JSON.parse(first.stdout), JSON.parse(retry.stdout));
-  assert.equal(first.stdout.includes(inbound), false);
-  assert.equal(first.stdout.includes(outbound), false);
-  const listed = call("list", authFile);
-  assert.equal(listed.status, 0);
+
+  const first = await adminCli.run("stage", { body });
+  const retry = await adminCli.run("stage", { body });
+  assert.deepEqual(first, retry);
+  const serialized = JSON.stringify(first);
+  assert.equal(serialized.includes(inbound), false);
+  assert.equal(serialized.includes(outbound), false);
+
+  const listed = await adminCli.run("list");
   assert.equal(
-    JSON.parse(listed.stdout).hosts.some(
+    listed.hosts.some(
       (host) =>
         host.hostId === hostId &&
         host.association === "unassociated" &&
@@ -82,13 +63,14 @@ try {
     ),
     true,
   );
-  assert.notEqual(call("status", wrongFile).status, 0);
+  assert.equal((await wrongCli.runExpectingFailure("status")).status, 401);
+
   const global = adminAuthorization(config.adminPassword);
   const staged = adminAuthorization(inbound);
   for (const path of [
+    "/xrpc/org.hypercerts.entryway.admin.stagePdsHost",
     "/admin/pds-registry/hosts",
     "/ADMIN/PDS-REGISTRY/HOSTS",
-    "/AdMiN/PdS-ReGiStRy/HoStS",
   ]) {
     const malformedMarker = `not-json-${randomBytes(12).toString("hex")}`;
     const malformed = await registryRequest(config.issuer, path, {
@@ -99,10 +81,7 @@ try {
     assert.equal(malformed.status, 400);
     const malformedResponse = await malformed.text();
     assert.equal(malformedResponse.includes(malformedMarker), false);
-    assert.deepEqual(JSON.parse(malformedResponse), {
-      error: "InvalidRequest",
-      message: "Invalid registry request",
-    });
+    assert.equal(JSON.parse(malformedResponse).error, "InvalidRequest");
   }
   const globalRecovery = await registryRequest(
     config.issuer,
@@ -124,22 +103,22 @@ try {
   );
   assert.equal(globalRecovery.status, 200);
   assert.equal(stagedRecovery.status, 401);
-  await writeFile(
-    requestFile,
-    JSON.stringify({
+
+  const collision = await adminCli.runExpectingFailure("stage", {
+    body: {
       ...body,
       host: { ...body.host, hostId: "collision" },
       credentials: {
         ...body.credentials,
         outboundPassword: config.adminPassword,
       },
-    }),
-    { mode: 0o600 },
-  );
-  assert.notEqual(stage().status, 0);
+    },
+  });
+  assert.equal(collision.status, 409);
   console.log(
     "registry operator: status, stage, replay, collision and staged-authority refusal passed",
   );
 } finally {
-  await rm(directory, { recursive: true, force: true });
+  await adminCli.close();
+  await wrongCli.close();
 }

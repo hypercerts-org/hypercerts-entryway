@@ -951,3 +951,46 @@ export const active_did_transfers = table("active_did_transfers", {
   operation_id: text("operation_id").notNull(),
   transfer_kind: text("transfer_kind").notNull(),
 });
+
+export const admins = table("admins", {
+  did: text("did").primaryKey(),
+  added_by_did: text("added_by_did"),
+  created_at: count("created_at").notNull(),
+});
+
+export const admin_seed_state = table(
+  "admin_seed_state",
+  {
+    id: integer("id").primaryKey(),
+    seed_did: text("seed_did").notNull(),
+    seeded_at: count("seeded_at").notNull(),
+  },
+  (t) => [check("admin_seed_state_singleton", sql`${t.id} = 1`)],
+);
+
+export const admin_sessions = table(
+  "admin_sessions",
+  {
+    id: text("id").primaryKey(),
+    did: text("did").notNull(),
+    handle: text("handle"),
+    csrf: text("csrf").notNull(),
+    created_at: count("created_at").notNull(),
+    expires_at: count("expires_at").notNull(),
+  },
+  (t) => [index("admin_sessions_did").on(t.did)],
+);
+
+export const admin_oauth_store = table(
+  "admin_oauth_store",
+  {
+    kind: text("kind").notNull(),
+    key: text("key").notNull(),
+    value: text("value").notNull(),
+    expires_at: count("expires_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.kind, t.key] }),
+    check("admin_oauth_store_kind", sql`${t.kind} IN ('state','session')`),
+  ],
+);

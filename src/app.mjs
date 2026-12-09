@@ -23,7 +23,10 @@ import { createIncomingArrival } from "./compose-incoming-arrival.mjs";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
 import { pdsRegistryKeyStatus } from "./database/pds-registry-bootstrap.js";
 import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
+import { pdsPublicTrust } from "./features/pds-registry/trust.mjs";
 import { createHostDrainer } from "./features/pds-registry/drain-hosts.js";
+import { mountAdminFeature } from "./features/admin/index.js";
+import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { mountIncomingRoutes } from "./features/external-migration/routes.js";
 import { validateRegistryServingConfiguration } from "./pds/registry-serving-config.mjs";
 
@@ -36,6 +39,8 @@ export async function createApp({
   registryTargets,
   registryRuntime,
   testClient,
+  adminOAuthAdapter,
+  adminHandleResolver,
 }) {
   if (
     !registryRuntime ||
@@ -292,6 +297,37 @@ export async function createApp({
     migration,
     reconcile,
   });
+  const adminStore = registryRuntime.adminStore ?? createAdminStore(db);
+  if (config.adminSeedDid)
+    await adminStore.seedInitialAdmin(config.adminSeedDid);
+  const retention = createPdsRetention(db);
+  const drainApi = {
+    start: (hostId, request) => drains.start(hostId, request),
+    status: drainStatus,
+    cancel: (hostId, drainId, expectedVersion) =>
+      drains.cancel(hostId, drainId, expectedVersion),
+  };
+  mountAdminFeature({
+    app,
+    config,
+    adminStore,
+    trust: () => pdsPublicTrust(config),
+    keyring: registryKeyring,
+    registry: registryRuntime.registry,
+    enrollment: registryRuntime.enrollment,
+    health: registryRuntime.health,
+    incidents: registryRuntime.incidents,
+    retirement: registryRuntime.retirement,
+    drain: drainApi,
+    phase: registryRuntime.phase,
+    keyStatus: () => pdsRegistryKeyStatus(db, registryKeyring),
+    checks: registryRuntime.checks,
+    retention,
+    outboundCheck: (revision, password) =>
+      checkPdsOutbound(revision, config.issuer, password, registryTargets),
+    ...(adminOAuthAdapter ? { oauthAdapter: adminOAuthAdapter } : {}),
+    ...(adminHandleResolver ? { handleResolver: adminHandleResolver } : {}),
+  });
   mountPdsRegistryRoutes({
     app,
     config,
@@ -302,16 +338,11 @@ export async function createApp({
     health: registryRuntime.health,
     incidents: registryRuntime.incidents,
     retirement: registryRuntime.retirement,
-    drain: {
-      start: (hostId, request) => drains.start(hostId, request),
-      status: drainStatus,
-      cancel: (hostId, drainId, expectedVersion) =>
-        drains.cancel(hostId, drainId, expectedVersion),
-    },
+    drain: drainApi,
     phase: registryRuntime.phase,
     keyStatus: () => pdsRegistryKeyStatus(db, registryKeyring),
     checks: registryRuntime.checks,
-    retention: createPdsRetention(db),
+    retention,
     outboundCheck: (revision, password) =>
       checkPdsOutbound(revision, config.issuer, password, registryTargets),
   });
