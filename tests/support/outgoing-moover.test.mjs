@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
 import {
+  createHash,
+  createPublicKey,
+  generateKeyPairSync,
+  verify,
+} from "node:crypto";
+import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -40,6 +46,14 @@ import {
   assertPausedInventory,
   assertPlcDocument,
   assertSuccessor,
+  callWithDpop,
+  createDpopSigner,
+  isAuthRefusal,
+  isDepartedDeletionRefusal,
+  isDpopNonceChallenge,
+  isPostSettlementRefusal,
+  isRevokedOAuthRefusal,
+  jwtExp,
   matchDepartureAttempts,
   moveSettings,
   observePartial,
@@ -1455,6 +1469,15 @@ test("the departure wires D-CR-2 Spaces admission, cooperative rotation-key remo
   assert.equal(journey.match(/cooperativeSettlement: true/g)?.length, 2);
   assert.match(journey, /atproto_kem/);
   assert.match(journey, /assertPostSettlementRetainedSourceRefusals/);
+  assert.match(journey, /assertUnsettledRetainedSourceObservation/);
+  assert.match(journey, /acquireLoopbackOAuthSession/);
+  assert.match(journey, /callWithDpop/);
+  assert.match(journey, /isRevokedOAuthRefusal/);
+  assert.match(journey, /isDepartedDeletionRefusal/);
+  assert.doesNotMatch(
+    journey,
+    /generateKeyPairSync|if \(oauthAccessToken\)|oauthGrantResponse/,
+  );
   // m3: the operation check refuses a recorder-classified unexpected write.
   assert.match(journey, /kind === "write-unexpected"/);
   // m4: the final check also runs after the browser has closed.
@@ -1561,6 +1584,222 @@ test("the launcher takes the control variant only for an inspection", () => {
   );
   assert.match(launcher, /mode === "--inspect" && reviewPath === "--variant"/);
   assert.match(launcher, /control \? "control" : "main"/);
+});
+
+test("post-settlement refusal helpers accept Entryway departed codes and reject vacuous or nonce responses", () => {
+  for (const [status, error] of [
+    [401, "AccountNotFound"],
+    [404, "AccountNotFound"],
+    [401, "InvalidToken"],
+    [403, "AccountUnavailable"],
+    [401, "AuthenticationRequired"],
+    [400, "ExpiredToken"],
+  ]) {
+    assert.equal(
+      isPostSettlementRefusal(status, error),
+      true,
+      `expected post-settlement refusal for ${status} ${error}`,
+    );
+  }
+  assert.equal(isAuthRefusal(401, "AccountNotFound"), false);
+  assert.equal(isAuthRefusal(404, "AccountNotFound"), false);
+  for (const [status, error] of [
+    [400, "AccountNotFound"],
+    [400, "InvalidRequest"],
+    [404, "InvalidToken"],
+    [500, "AccountNotFound"],
+    [200, "AccountNotFound"],
+  ]) {
+    assert.equal(
+      isPostSettlementRefusal(status, error),
+      false,
+      `must reject ${status} ${error} as post-settlement refusal`,
+    );
+  }
+
+  assert.equal(isDepartedDeletionRefusal(404, "AccountNotFound"), true);
+  assert.equal(isDepartedDeletionRefusal(401, "AuthenticationRequired"), true);
+  for (const [status, error] of [
+    [400, "InvalidToken"],
+    [400, "InvalidRequest"],
+    [400, "ExpiredToken"],
+    [401, "AccountNotFound"],
+    [403, "Forbidden"],
+    [500, "AccountNotFound"],
+  ]) {
+    assert.equal(
+      isDepartedDeletionRefusal(status, error),
+      false,
+      `deleteAccount must not accept ${status} ${error} as departed refusal`,
+    );
+  }
+
+  const makeResponse = (status, body, headers = {}) => ({
+    status,
+    content: Buffer.from(JSON.stringify(body)),
+    headers: new Headers(headers),
+  });
+  const nonceChallenge = makeResponse(
+    401,
+    { error: "InvalidToken" },
+    {
+      "dpop-nonce": "nonce-1",
+      "www-authenticate": 'DPoP error="use_dpop_nonce"',
+    },
+  );
+  assert.equal(isDpopNonceChallenge(nonceChallenge), true);
+  assert.equal(isRevokedOAuthRefusal(nonceChallenge), false);
+  assert.equal(
+    isRevokedOAuthRefusal(
+      makeResponse(401, { error: "InvalidToken" }, { "dpop-nonce": "nonce-2" }),
+    ),
+    true,
+  );
+  assert.equal(
+    isRevokedOAuthRefusal(makeResponse(403, { error: "AccountUnavailable" })),
+    true,
+  );
+  assert.equal(
+    isRevokedOAuthRefusal(makeResponse(400, { error: "InvalidToken" })),
+    false,
+  );
+  assert.equal(
+    isRevokedOAuthRefusal(makeResponse(401, { error: "AccountNotFound" })),
+    false,
+  );
+  assert.equal(
+    isRevokedOAuthRefusal(makeResponse(500, { error: "InvalidToken" })),
+    false,
+  );
+});
+
+test("createDpopSigner, callWithDpop and jwtExp verify proofs and retry use_dpop_nonce challenges", async () => {
+  const { privateKey, publicKey } = generateKeyPairSync("ec", {
+    namedCurve: "prime256v1",
+  });
+  const privateJwk = privateKey.export({ format: "jwk" });
+  const publicOnly = { ...privateJwk, d: undefined };
+  assert.throws(() => createDpopSigner(publicOnly));
+
+  const signer = createDpopSigner(privateJwk);
+  const accessToken = `${Buffer.from('{"alg":"ES256"}').toString("base64url")}.${Buffer.from('{"exp":1893456000}').toString("base64url")}.sig`;
+  assert.equal(jwtExp(accessToken), 1893456000);
+  assert.throws(() => jwtExp("not-a-jwt"));
+  assert.throws(() =>
+    jwtExp(
+      `${Buffer.from("{}").toString("base64url")}.${Buffer.from("{}").toString("base64url")}.sig`,
+    ),
+  );
+
+  const proof = signer.proof({
+    method: "GET",
+    url: `${routes.entrywayUrl}/xrpc/com.atproto.server.getSession?foo=bar`,
+    accessToken,
+    nonce: "n-1",
+    nowMs: 1_700_000_000_000,
+  });
+  const [rawHeader, rawPayload, rawSig] = proof.split(".");
+  const header = JSON.parse(Buffer.from(rawHeader, "base64url").toString());
+  const payload = JSON.parse(Buffer.from(rawPayload, "base64url").toString());
+  assert.equal(header.typ, "dpop+jwt");
+  assert.equal(header.alg, "ES256");
+  assert.equal(payload.htm, "GET");
+  assert.equal(
+    payload.htu,
+    `${routes.entrywayUrl}/xrpc/com.atproto.server.getSession`,
+  );
+  assert.equal(payload.nonce, "n-1");
+  assert.equal(
+    payload.ath,
+    createHash("sha256").update(accessToken).digest("base64url"),
+  );
+  assert.deepEqual(header.jwk, {
+    kty: publicKey.export({ format: "jwk" }).kty,
+    crv: publicKey.export({ format: "jwk" }).crv,
+    x: publicKey.export({ format: "jwk" }).x,
+    y: publicKey.export({ format: "jwk" }).y,
+  });
+  assert.equal(
+    verify(
+      "sha256",
+      Buffer.from(`${rawHeader}.${rawPayload}`),
+      {
+        key: createPublicKey({ key: header.jwk, format: "jwk" }),
+        dsaEncoding: "ieee-p1363",
+      },
+      Buffer.from(rawSig, "base64url"),
+    ),
+    true,
+  );
+
+  const seenNonces = [];
+  const nonces = new Map();
+  let calls = 0;
+  const mockFetch = async (_url, init) => {
+    calls += 1;
+    const [, payloadB64] = init.headers.dpop.split(".");
+    const parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString());
+    seenNonces.push(parsed.nonce ?? null);
+    if (calls === 1) {
+      return new Response(JSON.stringify({ error: "InvalidToken" }), {
+        status: 401,
+        headers: {
+          "content-type": "application/json",
+          "dpop-nonce": "fresh-nonce-1",
+          "www-authenticate": 'DPoP error="use_dpop_nonce"',
+        },
+      });
+    }
+    if (calls === 2) {
+      return new Response(
+        JSON.stringify({ did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa" }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "dpop-nonce": "fresh-nonce-2",
+          },
+        },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        error: "InvalidToken",
+        message: "Token has been revoked",
+      }),
+      {
+        status: 401,
+        headers: {
+          "content-type": "application/json",
+          "dpop-nonce": "fresh-nonce-3",
+        },
+      },
+    );
+  };
+
+  const preCutover = await callWithDpop({
+    origin: routes.entrywayUrl,
+    nsid: "com.atproto.server.getSession",
+    accessToken,
+    dpopJwk: privateJwk,
+    nonces,
+    fetchImpl: mockFetch,
+  });
+  assert.equal(preCutover.status, 200);
+  assert.deepEqual(seenNonces, [null, "fresh-nonce-1"]);
+  assert.equal(nonces.get(routes.entrywayUrl), "fresh-nonce-2");
+
+  const postSettlement = await callWithDpop({
+    origin: routes.entrywayUrl,
+    nsid: "com.atproto.server.getSession",
+    accessToken,
+    dpopJwk: privateJwk,
+    nonces,
+    fetchImpl: mockFetch,
+  });
+  assert.equal(calls, 3);
+  assert.deepEqual(seenNonces, [null, "fresh-nonce-1", "fresh-nonce-2"]);
+  assert.equal(isRevokedOAuthRefusal(postSettlement), true);
 });
 
 test("a FIFO review path refuses the one-shot launch at once instead of hanging", (t) => {

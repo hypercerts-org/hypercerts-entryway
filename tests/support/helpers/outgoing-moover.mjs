@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
+import { createHash, createPrivateKey, randomUUID, sign } from "node:crypto";
 import { cidForCbor } from "@atproto/common";
 import { parseDidKey } from "@atproto/crypto";
 import { getDidKeyFromMultibase } from "@atproto/identity";
+import {
+  NodeOAuthClient,
+  atprotoLoopbackClientMetadata,
+  buildAtprotoLoopbackClientId,
+} from "@atproto/oauth-client-node";
 import {
   def,
   ensureV3Commit,
@@ -13,6 +19,7 @@ import {
 import * as plc from "@did-plc/lib";
 import { httpsOrigin } from "../../atmosphere/project-incoming-access.mjs";
 import { call, errorName } from "./incoming-journey.mjs";
+import { waitForMailpitCode } from "./mailpit.mjs";
 import { repoStatus, responseBody } from "./outgoing-source.mjs";
 
 export async function strictGet(origin, path) {
@@ -359,6 +366,265 @@ export function isAuthRefusal(status, name) {
       "InvalidToken",
     ].includes(name)
   );
+}
+
+export function isPostSettlementRefusal(status, name) {
+  return (
+    isAuthRefusal(status, name) ||
+    ([401, 404].includes(status) && name === "AccountNotFound")
+  );
+}
+
+export function isDpopNonceChallenge(response) {
+  const status = response?.status;
+  const nonce = response?.headers?.get?.("dpop-nonce");
+  const wwwAuthenticate = response?.headers?.get?.("www-authenticate") ?? "";
+  return (
+    [400, 401].includes(status) &&
+    Boolean(nonce) &&
+    (/\buse_dpop_nonce\b/i.test(wwwAuthenticate) ||
+      errorName(response) === "use_dpop_nonce")
+  );
+}
+
+export function isRevokedOAuthRefusal(response) {
+  if (isDpopNonceChallenge(response)) return false;
+  const error = errorName(response);
+  return (
+    (response?.status === 401 && error === "InvalidToken") ||
+    (response?.status === 403 && error === "AccountUnavailable")
+  );
+}
+
+export function isDepartedDeletionRefusal(status, name) {
+  return (
+    (status === 404 && name === "AccountNotFound") ||
+    (status === 401 && name === "AuthenticationRequired")
+  );
+}
+
+export function jwtExp(token) {
+  const parts = String(token).split(".");
+  assert.equal(parts.length, 3, "expected a compact JWT");
+  const payload = JSON.parse(
+    Buffer.from(parts[1], "base64url").toString("utf8"),
+  );
+  assert.ok(Number.isInteger(payload.exp), "JWT must carry an integer exp");
+  return payload.exp;
+}
+
+const base64url = (value) =>
+  Buffer.from(
+    typeof value === "string" ? value : JSON.stringify(value),
+  ).toString("base64url");
+
+// Signs ES256 DPoP proofs with the test-owned OAuth session's private key.
+export function createDpopSigner(privateJwk) {
+  assert.ok(
+    privateJwk?.kty === "EC" &&
+      privateJwk.crv === "P-256" &&
+      typeof privateJwk.d === "string",
+    "DPoP signer requires a private P-256 EC JWK",
+  );
+  const signingKey = createPrivateKey({ key: privateJwk, format: "jwk" });
+  const publicJwk = Object.freeze({
+    kty: privateJwk.kty,
+    crv: privateJwk.crv,
+    x: privateJwk.x,
+    y: privateJwk.y,
+  });
+  return Object.freeze({
+    publicJwk,
+    proof({ method, url, accessToken, nonce, nowMs = Date.now() }) {
+      const target = new URL(url);
+      const header = base64url({
+        typ: "dpop+jwt",
+        alg: "ES256",
+        jwk: publicJwk,
+      });
+      const payload = base64url({
+        jti: randomUUID(),
+        htm: method,
+        htu: `${target.origin}${target.pathname}`,
+        iat: Math.floor(nowMs / 1000),
+        ...(nonce ? { nonce } : {}),
+        ...(accessToken
+          ? {
+              ath: createHash("sha256").update(accessToken).digest("base64url"),
+            }
+          : {}),
+      });
+      const signature = sign("sha256", Buffer.from(`${header}.${payload}`), {
+        key: signingKey,
+        dsaEncoding: "ieee-p1363",
+      }).toString("base64url");
+      return `${header}.${payload}.${signature}`;
+    },
+  });
+}
+
+// Calls an XRPC endpoint using a DPoP-bound access token and its bound private
+// JWK, retrying once on a `use_dpop_nonce` challenge.
+export async function callWithDpop({
+  origin,
+  nsid,
+  method = "GET",
+  accessToken,
+  dpopJwk,
+  params,
+  body,
+  nonces = new Map(),
+  fetchImpl = globalThis.fetch,
+}) {
+  const signer = createDpopSigner(dpopJwk);
+  const url = new URL(`/xrpc/${nsid}`, origin);
+  for (const [paramName, value] of Object.entries(params ?? {}))
+    url.searchParams.set(paramName, String(value));
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const dpop = signer.proof({
+      method,
+      url: url.href,
+      accessToken,
+      nonce: nonces.get(origin),
+    });
+    const response = await fetchImpl(url, {
+      method,
+      headers: {
+        authorization: `DPoP ${accessToken}`,
+        dpop,
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+    });
+    const content = Buffer.from(await response.arrayBuffer());
+    const nextNonce = response.headers.get("dpop-nonce");
+    if (nextNonce) nonces.set(origin, nextNonce);
+    const result = {
+      status: response.status,
+      content,
+      headers: response.headers,
+    };
+    if (attempt === 0 && isDpopNonceChallenge(result)) continue;
+    return result;
+  }
+  throw new Error("DPoP nonce negotiation failed");
+}
+
+const loopbackRedirectUri = "http://127.0.0.1/";
+
+// Establishes a real test-owned DPoP-bound OAuth session through Entryway's
+// loopback client flow so the test holds the bound private JWK directly.
+export async function acquireLoopbackOAuthSession({
+  page,
+  issuer,
+  plcUrl,
+  mailpitUrl,
+  identity,
+  scope = "atproto",
+  excludeMailIds = [],
+  fetchImpl = globalThis.fetch,
+  callbackTimeoutMs = 60_000,
+}) {
+  const clientId = buildAtprotoLoopbackClientId({
+    scope,
+    redirect_uris: [loopbackRedirectUri],
+  });
+  const clientMetadata = atprotoLoopbackClientMetadata(clientId);
+  const state = new Map();
+  const sessions = new Map();
+  const mapStore = (map) => ({
+    async get(k) {
+      return map.get(k);
+    },
+    async set(k, value) {
+      map.set(k, value);
+    },
+    async del(k) {
+      map.delete(k);
+    },
+  });
+  const client = new NodeOAuthClient({
+    clientMetadata,
+    stateStore: mapStore(state),
+    sessionStore: mapStore(sessions),
+    handleResolver: {
+      async resolve() {
+        return null;
+      },
+    },
+    plcDirectoryUrl: plcUrl,
+    fetch: fetchImpl,
+    allowHttp: false,
+  });
+  let resolveCallback;
+  let rejectCallback;
+  const callback = new Promise((resolve, reject) => {
+    resolveCallback = resolve;
+    rejectCallback = reject;
+  });
+  callback.catch(() => {});
+  const timer = setTimeout(
+    () => rejectCallback(new Error("Loopback OAuth probe callback timed out")),
+    callbackTimeoutMs,
+  );
+  try {
+    await page.route(`${loopbackRedirectUri}**`, async (route) => {
+      clearTimeout(timer);
+      resolveCallback(new URL(route.request().url()));
+      await route.abort();
+    });
+    const authUrl = await client.authorize(issuer, {
+      scope,
+      redirect_uri: loopbackRedirectUri,
+    });
+    await page.goto(authUrl.href);
+    await page.getByLabel("Email address").evaluate((input, value) => {
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }, identity.email);
+    const since = Date.now();
+    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    const mail = await waitForMailpitCode({
+      recipient: identity.email,
+      since,
+      excludeIds: excludeMailIds,
+      baseUrl: mailpitUrl,
+    });
+    await page.getByLabel("Sign-in code").evaluate((input, value) => {
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }, mail.code);
+    await page.getByRole("button", { name: "Verify code" }).click();
+    const consent = page.locator('form[action="/auth/consent"]').filter({
+      has: page.locator(`input[name="did"][value="${identity.did}"]`),
+    });
+    await consent.waitFor({ timeout: 30_000 });
+    await consent.getByRole("button", { name: "Allow access" }).click();
+    const redirected = await callback;
+    const { session } = await client.callback(redirected.searchParams);
+    assert.equal(session.sub, identity.did);
+    const stored = sessions.get(session.sub);
+    assert.ok(
+      typeof stored?.tokenSet?.access_token === "string" &&
+        stored.tokenSet.access_token.length > 0,
+      "loopback OAuth session must yield an access_token",
+    );
+    assert.ok(
+      typeof stored?.dpopJwk?.d === "string",
+      "loopback OAuth session must retain its private dpopJwk",
+    );
+    return {
+      clientId,
+      accessToken: stored.tokenSet.access_token,
+      refreshToken: stored.tokenSet.refresh_token ?? null,
+      dpopJwk: stored.dpopJwk,
+      mailMessageId: mail.messageId,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // Expected outcomes consume the request sequence, not just the set of completed
