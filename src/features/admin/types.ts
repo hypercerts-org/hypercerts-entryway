@@ -115,6 +115,7 @@ export interface AdminRetentionStatusView {
       other?: number;
     };
     deletedAccounts: number;
+    departureHolds?: number;
     operations: {
       claimedArrivals: number;
       outboundMoves: number;

@@ -134,9 +134,13 @@ export function createAccountReconciler({
   async function reconcileDeparture(did) {
     try {
       const outcome = await observeDeparture(did);
+      const status =
+        outcome.kind === "unqualified" || outcome.kind === "held"
+          ? outcome.kind
+          : "complete";
       return {
         id: `departure:${did}`,
-        status: outcome.kind === "unqualified" ? "unqualified" : "complete",
+        status,
       };
     } catch (error) {
       return {

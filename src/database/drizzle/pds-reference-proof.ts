@@ -30,6 +30,7 @@ type Evidence = {
   states: Rows<"key_value_state">;
   accounts: Rows<"accounts">;
   departures: Rows<"account_departures">;
+  departureHolds: Rows<"account_departure_holds">;
   revisions: Rows<"pds_host_revisions">;
   associations: Rows<"pds_host_enrollment_events">;
 };
@@ -90,6 +91,8 @@ export type OperationGroup = {
   inventories: InventoryEntry[];
   /** Departure receipts (`settlement_operation_id`), one per settled departure. */
   departures: StoredRow<"account_departures">[];
+  /** Persisted departure holds (`operation_id`), one per held departure. */
+  departureHolds: StoredRow<"account_departure_holds">[];
 };
 export type ReservedGroup = OperationGroup & { reservation: Reservation };
 
@@ -225,6 +228,7 @@ async function readEvidence(db: DatabaseExecutor): Promise<Evidence> {
   });
   const accounts = await db.read("accounts");
   const departures = await db.read("account_departures");
+  const departureHolds = await db.read("account_departure_holds");
   const revisions = await db.read("pds_host_revisions");
   const associations = await db.read("pds_host_enrollment_events");
   return {
@@ -239,6 +243,7 @@ async function readEvidence(db: DatabaseExecutor): Promise<Evidence> {
     states,
     accounts,
     departures,
+    departureHolds,
     revisions,
     associations,
   };
@@ -457,6 +462,15 @@ function placeDepartures(evidence: Evidence, groupFor: GroupFor): void {
 }
 
 /**
+ * Persisted departure holds. Each belongs to the account-departure operation
+ * that recorded it, as its `operation_id` names.
+ */
+function placeDepartureHolds(evidence: Evidence, groupFor: GroupFor): void {
+  for (const row of evidence.departureHolds)
+    groupFor(row.operation_id).departureHolds.push(row);
+}
+
+/**
  * Group the evidence by authority operation id. Never refuses what it cannot
  * place: a row that belongs to no operation is reported in `stray`, and the
  * caller refuses it only after every reservation was checked, as before.
@@ -487,6 +501,7 @@ function partitionEvidence(evidence: Evidence, indexes: Indexes): Partition {
         observations: [],
         inventories: [],
         departures: [],
+        departureHolds: [],
       };
       groups.set(id, group);
     }
@@ -503,6 +518,7 @@ function partitionEvidence(evidence: Evidence, indexes: Indexes): Partition {
   );
   const state = placeState(evidence, groupFor);
   placeDepartures(evidence, groupFor);
+  placeDepartureHolds(evidence, groupFor);
   stray = stray || observations.stray || inventoryStray || state.stray;
   return { groups, otherState: state.otherState, stray };
 }
@@ -647,7 +663,8 @@ function namesNoHost(group: OperationGroup): boolean {
     group.moveHistory.length === 0 &&
     group.moveOperations.length === 0 &&
     group.refreshPending.length === 0 &&
-    group.departures.length === 0,
+    group.departures.length === 0 &&
+    group.departureHolds.length === 0,
   );
 }
 
@@ -784,6 +801,20 @@ function assertDeparturesOwned(group: OperationGroup): void {
 }
 
 /**
+ * Persisted departure holds belong to an unreserved account-departure
+ * operation and to no other kind of operation; only the departure decoder
+ * reads them.
+ */
+function assertDepartureHoldsOwned(group: OperationGroup): void {
+  if (
+    group.departureHolds.length > 0 &&
+    (group.reservation !== undefined ||
+      group.operation?.kind !== departureSettlementKind)
+  )
+    unmapped();
+}
+
+/**
  * Every departed account row has a matching decoded departure receipt for its
  * current hosting generation and source host, and its JSON payload agrees.
  */
@@ -865,6 +896,7 @@ export async function assertOperationsDecoded(
   for (const group of groups.values()) {
     assertMoveJournalsOwned(group);
     assertDeparturesOwned(group);
+    assertDepartureHoldsOwned(group);
     if (reserved(group)) {
       // Evidence of a reservation's operation belongs to the decoder of its kind.
       if (!group.operation) return unmapped();

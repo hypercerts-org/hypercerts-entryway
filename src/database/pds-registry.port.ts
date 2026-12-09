@@ -68,6 +68,10 @@ export interface PdsRetirementBlockers {
     other: number;
   };
   deletedAccounts: number;
+  /** Distinct DIDs carrying an active departure hold on this host. Held
+   * accounts stay placed and block retirement unconditionally even after drain
+   * completes or retention is released. */
+  departureHolds: number;
   operations: {
     claimedArrivals: number;
     reservations: Record<PdsModeWorkPurpose, number>;
@@ -98,6 +102,7 @@ export interface PdsRetirementBlockers {
     placements: string[];
     outboundMoves: string[];
     retainedSources: string[];
+    departureHolds: string[];
   };
 }
 

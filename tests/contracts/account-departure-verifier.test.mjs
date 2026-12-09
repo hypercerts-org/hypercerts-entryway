@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
+import { eq } from "drizzle-orm";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
@@ -232,6 +233,7 @@ async function fixture(
     const tables = [
       "accounts",
       "account_departures",
+      "account_departure_holds",
       "custody_observations",
       "custody_operations",
       "custody_history",
@@ -395,20 +397,64 @@ for (const [label, reply] of [
     () => () => Response.json({ error: "AccountNotFound" }, { status: 400 }),
   ],
 ]) {
-  test(`partial move (${label}) is unqualified and writes nothing`, async (t) => {
+  test(`partial move (${label}) persists a departure hold without revoking credentials`, async (t) => {
     const f = await fixture(t);
     f.setPdsReply(reply(f.did));
     const before = await f.snapshot();
     const result = await f.accounts.observeDeparture(f.did);
-    assert.deepEqual(result, { kind: "unqualified" });
+    assert.equal(result.kind, "held");
+    assert.equal(result.hold.did, f.did);
+    assert.equal(result.hold.hosting_generation, 1);
+    assert.equal(result.hold.source_host_id, source.id);
+    assert.equal(result.hold.source_revision, 1);
+    assert.equal(result.hold.reason, "source-pds-not-deactivated");
+    assert.equal(result.hold.observed_head_cid, f.move.cid);
     assert.equal(f.plcCalls.length, 1);
     assert.equal(f.pdsCalls.length, 1);
-    assert.deepEqual(await f.snapshot(), before);
+
+    const after = await f.snapshot();
+    assert.deepEqual(after.account_departure_holds, [result.hold]);
+    assert.deepEqual(
+      { ...after, account_departure_holds: [] },
+      before,
+      "accounts, credentials, bindings, and custody must remain untouched",
+    );
     assert.equal(await f.accounts.readDeparture(f.did, 1), null);
+    assert.deepEqual(await f.accounts.readDepartureHold(f.did, 1), result.hold);
+    assert.deepEqual(
+      await f.accounts.readCurrentDepartureHold(f.did),
+      result.hold,
+    );
+
+    // Reference proof: unrelated host passes; source host stays blocked as a placement.
+    await f.db.transact(() => assertNoPdsHostReferences(f.db, unrelated.id));
+    await assert.rejects(
+      f.db.transact(() =>
+        assertNoPdsHostReferences(f.db, source.id, new Set(["placement"])),
+      ),
+      { message: /^PdsEnrollmentReferencesExist$/ },
+    );
+
+    // Holds never auto-resolve or auto-settle even if source PDS later deactivates.
+    f.setPdsReply(() =>
+      Response.json({
+        did: f.did,
+        handle: "account.example.test",
+        indexedAt: at,
+        deactivatedAt,
+      }),
+    );
+    assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), []);
+    assert.deepEqual(await f.accounts.observeDeparture(f.did), {
+      kind: "held",
+      hold: result.hold,
+    });
+    assert.equal(f.plcCalls.length, 1);
+    assert.equal(f.pdsCalls.length, 1);
   });
 }
 
-test("bracket mismatch (PLC head moved between before and after reads) is unqualified and writes nothing", async (t) => {
+test("bracket mismatch (PLC head moved between before and after reads) persists a departure hold without revoking credentials", async (t) => {
   const f = await fixture(t);
   f.setPlcReply(({ callIndex }) =>
     callIndex === 1
@@ -418,27 +464,158 @@ test("bracket mismatch (PLC head moved between before and after reads) is unqual
   const before = await f.snapshot();
 
   const result = await f.accounts.observeDeparture(f.did);
-  assert.deepEqual(result, { kind: "unqualified" });
+  assert.equal(result.kind, "held");
+  assert.equal(result.hold.reason, "plc-bracket-mismatch");
+  assert.equal(result.hold.observed_head_cid, f.postMoveHandleUpdate.cid);
   assert.equal(f.plcCalls.length, 2);
   assert.equal(f.pdsCalls.length, 1);
-  assert.deepEqual(await f.snapshot(), before);
+  const after = await f.snapshot();
+  assert.deepEqual(after.account_departure_holds, [result.hold]);
+  assert.deepEqual({ ...after, account_departure_holds: [] }, before);
 });
 
 for (const [label, options] of [
   ["retains former KEM key", { retainKemAtMove: true }],
   ["retains former rotation key", { retainRotationAtMove: true }],
 ]) {
-  test(`non-qualifying move (${label}) is unqualified and writes nothing`, async (t) => {
+  test(`non-qualifying move (${label}) persists a departure hold without revoking credentials`, async (t) => {
     const f = await fixture(t, options);
     const before = await f.snapshot();
     const result = await f.accounts.observeDeparture(f.did);
-    assert.deepEqual(result, { kind: "unqualified" });
+    assert.equal(result.kind, "held");
+    assert.equal(result.hold.reason, "departure-evidence-unqualified");
+    assert.equal(result.hold.observed_head_cid, f.move.cid);
     assert.equal(f.plcCalls.length, 2);
     assert.equal(f.pdsCalls.length, 1);
-    assert.deepEqual(await f.snapshot(), before);
+    const after = await f.snapshot();
+    assert.deepEqual(after.account_departure_holds, [result.hold]);
+    assert.deepEqual({ ...after, account_departure_holds: [] }, before);
     assert.equal(await f.accounts.readDeparture(f.did, 1), null);
   });
 }
+
+test("ordinary active and deactivated accounts with no departure signal return unqualified and write no hold", async (t) => {
+  await t.test("ordinary active account", async (st) => {
+    const f = await fixture(st);
+    f.setPlcReply(() => [...f.managedHistory]);
+    f.setPdsReply(() =>
+      Response.json({
+        did: f.did,
+        handle: "account.example.test",
+        indexedAt: at,
+      }),
+    );
+    const before = await f.snapshot();
+    assert.deepEqual(await f.accounts.observeDeparture(f.did), {
+      kind: "unqualified",
+    });
+    assert.equal(f.plcCalls.length, 1);
+    assert.equal(f.pdsCalls.length, 1);
+    assert.deepEqual(await f.snapshot(), before);
+    assert.equal(await f.accounts.readCurrentDepartureHold(f.did), null);
+  });
+
+  await t.test("ordinary deactivated account", async (st) => {
+    const f = await fixture(st, { status: "deactivated" });
+    f.setPlcReply(() => [...f.managedHistory]);
+    const before = await f.snapshot();
+    assert.deepEqual(await f.accounts.observeDeparture(f.did), {
+      kind: "unqualified",
+    });
+    assert.equal(f.plcCalls.length, 1);
+    assert.equal(f.pdsCalls.length, 0);
+    assert.deepEqual(await f.snapshot(), before);
+    assert.equal(await f.accounts.readCurrentDepartureHold(f.did), null);
+  });
+});
+
+test("partial move (source PDS deactivated while PLC still points at managed host) persists a hold and reconciles as held", async (t) => {
+  const f = await fixture(t);
+  f.setPlcReply(() => [...f.managedHistory]);
+  const before = await f.snapshot();
+
+  const results = await f.accounts.reconcile();
+  assert.deepEqual(
+    results.filter((item) => item.id === `departure:${f.did}`),
+    [{ id: `departure:${f.did}`, status: "held" }],
+  );
+  const hold = await f.accounts.readCurrentDepartureHold(f.did);
+  assert.ok(hold);
+  assert.equal(hold.reason, "source-pds-deactivated-without-plc-move");
+  assert.equal(hold.observed_head_cid, f.prior.cid);
+  const after = await f.snapshot();
+  assert.deepEqual({ ...after, account_departure_holds: [] }, before);
+  // Once held, subsequent reconcile passes do not re-poll PLC or PDS.
+  assert.deepEqual(await f.accounts.reconcile(), []);
+  assert.equal(f.plcCalls.length, 1);
+  assert.equal(f.pdsCalls.length, 1);
+});
+
+test("non-qualifying account classes (moved/returned, incoming arrival, user-signed) persist a hold on departure signal without revoking credentials", async (t) => {
+  await t.test(
+    "moved or returned account (hosting_generation > 1)",
+    async (st) => {
+      const f = await fixture(st);
+      await f.db.update(
+        "accounts",
+        { hosting_generation: 2 },
+        eq(f.db.tables.accounts.did, f.did),
+      );
+      // Active on managed host writes no hold.
+      f.setPlcReply(() => [...f.managedHistory]);
+      f.setPdsReply(() =>
+        Response.json({
+          did: f.did,
+          handle: "account.example.test",
+          indexedAt: at,
+        }),
+      );
+      const before = await f.snapshot();
+      assert.deepEqual(await f.accounts.observeDeparture(f.did), {
+        kind: "unqualified",
+      });
+      assert.deepEqual(await f.snapshot(), before);
+
+      // PLC departure signal persists a hold on generation 2.
+      f.setPlcReply(() => [...f.managedHistory, f.move]);
+      const result = await f.accounts.observeDeparture(f.did);
+      assert.equal(result.kind, "held");
+      assert.equal(result.hold.hosting_generation, 2);
+      assert.equal(result.hold.reason, "non-initial-hosting-generation");
+      assert.equal(result.hold.observed_head_cid, f.move.cid);
+      const after = await f.snapshot();
+      assert.deepEqual({ ...after, account_departure_holds: [] }, before);
+    },
+  );
+
+  await t.test("incoming arrival (missing registration anchor)", async (st) => {
+    const f = await fixture(st, { includePlcSign: false });
+    await f.db.delete("registration:host-references", f.did);
+    const before = await f.snapshot();
+
+    const result = await f.accounts.observeDeparture(f.did);
+    assert.equal(result.kind, "held");
+    assert.equal(result.hold.reason, "missing-registration-anchor");
+    assert.equal(result.hold.observed_head_cid, f.move.cid);
+    const after = await f.snapshot();
+    assert.deepEqual({ ...after, account_departure_holds: [] }, before);
+  });
+
+  await t.test(
+    "user-signed departure (no Entryway plc-sign release)",
+    async (st) => {
+      const f = await fixture(st, { includePlcSign: false });
+      const before = await f.snapshot();
+
+      const result = await f.accounts.observeDeparture(f.did);
+      assert.equal(result.kind, "held");
+      assert.equal(result.hold.reason, "unverified-cooperative-release");
+      assert.equal(result.hold.observed_head_cid, f.move.cid);
+      const after = await f.snapshot();
+      assert.deepEqual({ ...after, account_departure_holds: [] }, before);
+    },
+  );
+});
 
 test("transient PLC and PDS outages surface as pending in reconcile without mutating authority or leaving stuck claims", async (t) => {
   await t.test("PLC 503 CustodyEvidenceUnavailable", async (st) => {
@@ -608,9 +785,16 @@ for (const [label, reply] of [
   });
 }
 
-test("active account whose PLC head has not moved skips pre-sign observation reads and PDS probes", async (t) => {
+test("active account whose PLC head has not moved and source PDS stays active skips pre-sign observation reads and writes no hold", async (t) => {
   const f = await fixture(t);
   f.setPlcReply(() => [...f.managedHistory]);
+  f.setPdsReply(() =>
+    Response.json({
+      did: f.did,
+      handle: "account.example.test",
+      indexedAt: at,
+    }),
+  );
   const before = await f.snapshot();
   const readTables = [];
   const originalRead = f.db.read;
@@ -625,7 +809,7 @@ test("active account whose PLC head has not moved skips pre-sign observation rea
     f.db.read = originalRead;
   }
   assert.equal(f.plcCalls.length, 1);
-  assert.equal(f.pdsCalls.length, 0);
+  assert.equal(f.pdsCalls.length, 1);
   assert.ok(
     !readTables.includes("custody_observations"),
     `expected deferred pre-sign observation read to be skipped, saw tables: ${readTables.join(", ")}`,
@@ -642,4 +826,68 @@ test("account without a plc-sign operation is not nominated by listCooperativeDe
   assert.equal(f.plcCalls.length, 0);
   assert.equal(f.pdsCalls.length, 0);
   assert.deepEqual(await f.snapshot(), before);
+});
+
+test("unfinished hold operation after crash is nominated and completed on retry without stranding unrelated hosts", async (t) => {
+  const f = await fixture(t);
+  f.setPdsReply(() =>
+    Response.json({
+      did: f.did,
+      handle: "account.example.test",
+      indexedAt: at,
+    }),
+  );
+
+  const initial = await f.accounts.observeDeparture(f.did);
+  assert.equal(initial.kind, "held");
+  const holdOpId = initial.hold.operation_id;
+
+  // Simulate worker crash after recordHold committed before accountStep completed.
+  await f.db.transact(async () => {
+    await f.db.update(
+      "authority_operations",
+      { state: "running", pending: false, lease_expires_at: 0 },
+      eq(f.db.tables.authority_operations.id, holdOpId),
+    );
+    await f.db.insert("operation_admissions", {
+      resource: f.did,
+      operation_id: holdOpId,
+    });
+  });
+
+  // Unfinished hold operation fails closed on unrelated host proof and stays nominated.
+  await assert.rejects(
+    f.db.transact(() => assertNoPdsHostReferences(f.db, unrelated.id)),
+    { message: "PdsEnrollmentReferencesUnmapped" },
+  );
+  assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), [
+    f.did,
+  ]);
+
+  // Reconciliation recovers the stranded hold operation without making new PLC/PDS calls.
+  const plcCallsBefore = f.plcCalls.length;
+  const pdsCallsBefore = f.pdsCalls.length;
+  const reconciled = await f.accounts.reconcile();
+  assert.deepEqual(
+    reconciled.filter((entry) => entry.id === `departure:${f.did}`),
+    [{ id: `departure:${f.did}`, status: "held" }],
+  );
+  assert.equal(f.plcCalls.length, plcCallsBefore);
+  assert.equal(f.pdsCalls.length, pdsCallsBefore);
+
+  const [completedOp] = await f.db.read("authority_operations", {
+    where: eq(f.db.tables.authority_operations.id, holdOpId),
+  });
+  assert.equal(completedOp.state, "complete");
+  assert.equal(completedOp.pending, false);
+  assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), []);
+
+  // Unrelated host now decodes cleanly while the source host remains blocked.
+  await f.db.transact(() => assertNoPdsHostReferences(f.db, unrelated.id));
+  await assert.rejects(
+    f.db.transact(() =>
+      assertNoPdsHostReferences(f.db, source.id, new Set(["placement"])),
+    ),
+    { message: "PdsEnrollmentReferencesExist" },
+  );
 });

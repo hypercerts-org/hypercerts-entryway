@@ -21,7 +21,10 @@ import {
   placementClaimVerifier,
 } from "../support/registry-fixture.mjs";
 import { retirementFixtureRows } from "../support/retirement-fixture-rows.mjs";
-import { departureReceipt } from "../support/departure-fixture-rows.mjs";
+import {
+  departureHold,
+  departureReceipt,
+} from "../support/departure-fixture-rows.mjs";
 
 const hosts = [
   {
@@ -54,6 +57,7 @@ const noReservations = Object.fromEntries(
 const nothing = {
   placements: { active: 0, deactivated: 0, provisioning: 0, other: 0 },
   deletedAccounts: 0,
+  departureHolds: 0,
   operations: {
     claimedArrivals: 0,
     reservations: noReservations,
@@ -62,7 +66,12 @@ const nothing = {
     drain: "none",
   },
   retention: { retainedSources: 0, reservedKeys: 0, released: null },
-  samples: { placements: [], outboundMoves: [], retainedSources: [] },
+  samples: {
+    placements: [],
+    outboundMoves: [],
+    retainedSources: [],
+    departureHolds: [],
+  },
 };
 const stableJson = (value) =>
   JSON.stringify(value, (_key, item) =>
@@ -504,6 +513,7 @@ test("the report writes nothing: every table holds the same rows before and afte
       placements: [didFor("alice")],
       outboundMoves: [didFor("alice")],
       retainedSources: [didFor("carol")],
+      departureHolds: [],
     },
   });
   assert.deepEqual(await f.snapshot(), before);
@@ -541,6 +551,7 @@ test("samples hold at most 20 DIDs, ordered, and the other host's stay empty", a
     placements: dids.slice(0, 20),
     outboundMoves: dids.slice(0, 20),
     retainedSources: away.slice(0, 20),
+    departureHolds: [],
   });
   // The destination of every move above shows none of them.
   assert.deepEqual(await report("target"), nothing);
@@ -683,4 +694,50 @@ test("departed accounts and departure receipts order retained-source samples by 
   assert.equal(mine.retention.retainedSources, 23);
   assert.equal(mine.samples.retainedSources.length, 20);
   assert.deepEqual(mine.samples.retainedSources, expected.slice(0, 20));
+});
+
+test("persisted departure holds are counted, sampled up to 20 ordered DIDs, isolated per host, and block retirement as open work", async (t) => {
+  const { db, place, report, snapshot } = await fixture(t);
+  const byOrder = (a, b) => Number(a > b) - Number(a < b);
+  const now = await db.databaseTime();
+  const names = Array.from(
+    { length: 23 },
+    (_value, index) => `hold${String.fromCharCode(97 + index)}`,
+  );
+  const dids = [];
+  for (const name of names.toReversed()) {
+    const did = didFor(name);
+    await place("source", name);
+    dids.push(did);
+    await db.insert(
+      "account_departure_holds",
+      await departureHold(db, {
+        did,
+        source: "source",
+        now,
+        idPrefix: name,
+      }),
+    );
+  }
+  // A second hold row for an existing DID (gen 2) deduplicates cleanly.
+  await db.insert(
+    "account_departure_holds",
+    await departureHold(db, {
+      did: dids[0],
+      source: "source",
+      now,
+      hostingGeneration: 2,
+      idPrefix: "dup-gen2",
+    }),
+  );
+
+  const before = await snapshot();
+  const mine = await report("source");
+  const expected = [...dids].sort(byOrder);
+  assert.equal(mine.departureHolds, 23);
+  assert.equal(mine.samples.departureHolds.length, 20);
+  assert.deepEqual(mine.samples.departureHolds, expected.slice(0, 20));
+  assert.equal(blocksRetirement(mine), true);
+  assert.deepEqual(await report("target"), nothing);
+  assert.deepEqual(await snapshot(), before);
 });

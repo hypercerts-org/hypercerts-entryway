@@ -2,6 +2,8 @@ import { placementClaimVerifier } from "./database/drizzle/pds-placement.js";
 import {
   createAccountDepartureQueries,
   createAccountDepartureSettlement,
+  readCurrentDepartureHold,
+  readDepartureHold,
 } from "./database/drizzle/account-departure.js";
 import { snapshotPdsRegistryVerifier } from "./pds/registry-targets.mjs";
 import { registryPdsFetch } from "./pds/registry-transport.mjs";
@@ -147,6 +149,9 @@ export async function createAccounts({
     custody,
     observeDeparture: departureSettlement.observeAndSettle,
     readDeparture: departureSettlement.readDeparture,
+    readDepartureHold: (did, hostingGeneration) =>
+      readDepartureHold(db, did, hostingGeneration),
+    readCurrentDepartureHold: (did) => readCurrentDepartureHold(db, did),
     listCooperativeDepartureCandidates,
     // Internal operator harness only. Observation never settles pending dispatch
     // and admission rejects a conflicting operation, including uncertain writes.

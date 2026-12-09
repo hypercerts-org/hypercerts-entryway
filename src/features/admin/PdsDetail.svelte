@@ -762,7 +762,9 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY_K256_PUBLIC_KEY_DID=${trust.plcRotationKeyDid}`}</
         <dd>
           Active: {retention.report.placements.active} · Deactivated: {retention
             .report.placements.deactivated} · Provisioning: {retention.report
-            .placements.provisioning}
+            .placements
+            .provisioning}{#if (retention.report.departureHolds ?? 0) > 0}
+            · Departure holds: {retention.report.departureHolds}{/if}
         </dd>
         <dt>Open operations</dt>
         <dd>

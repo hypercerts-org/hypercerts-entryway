@@ -29,6 +29,7 @@ import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/m
 import { pdsVerifierPolicy } from "../../dist/src/pds/registry-targets.mjs";
 import { readCustodyObservation } from "../../dist/src/plc/observations.js";
 import { createActiveDidTransferStore } from "../../dist/src/database/drizzle/active-did-transfer.js";
+import { readCurrentDepartureHold } from "../../dist/src/database/drizzle/account-departure.js";
 import { createAccountMigration } from "../../dist/src/features/pds-migration/move-between-pds.mjs";
 import { publishRetainedReturn } from "../../dist/src/features/pds-migration/publish-retained-return.mjs";
 
@@ -183,6 +184,7 @@ async function fixture(
       ownership.accountStep(did, intent, perform),
     get: async (did) => await db.get("accounts", did),
     save: async (value) => await db.set("accounts", value.did, value),
+    readCurrentDepartureHold: (did) => readCurrentDepartureHold(db, did),
     plcSigner: await Secp256k1MigrationPlcSigner.fromHex(
       Buffer.from(await rotation.export()).toString("hex"),
     ),
@@ -934,6 +936,8 @@ async function fixture(
                 accountOwnership.accountStep(did, intent, perform),
               get: (did) => connection.get("accounts", did),
               save: (value) => connection.set("accounts", value.did, value),
+              readCurrentDepartureHold: (did) =>
+                readCurrentDepartureHold(connection, did),
             },
       security,
       placement: registeredPlacement(connection),
@@ -4293,6 +4297,19 @@ test("a drain move whose run does not admit it is refused before anything is wri
 test("a drain move is refused before anything is written when the migration has nobody to ask about its run", async (t) => {
   // A migration built without the drain store's answer admits no drain move.
   const f = await fixture(t, { drainAdmission: false });
+  const untouched = await effects(f);
+  await assert.rejects(f.migration.moveForDrain(drainMove(f)), {
+    error: "PdsDrainConflict",
+    status: 409,
+  });
+  assert.equal(await effects(f), untouched);
+  assert.deepEqual(f.state.calls, []);
+  assert.equal(await f.migration.transferStatus("transfer-1"), null);
+});
+
+test("a drain move fails closed before anything is written when accounts lacks readCurrentDepartureHold", async (t) => {
+  const f = await fixture(t);
+  delete f.accounts.readCurrentDepartureHold;
   const untouched = await effects(f);
   await assert.rejects(f.migration.moveForDrain(drainMove(f)), {
     error: "PdsDrainConflict",
