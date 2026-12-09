@@ -65,10 +65,24 @@ compose_override() {
 }
 
 assert_manifest_owner() {
+  [[ ! -L "$sandbox/compose.yaml" && -f "$sandbox/compose.yaml" ]] || {
+    echo "Refusing missing or symlinked sandbox compose.yaml" >&2
+    return 1
+  }
   node --input-type=module - "$sandbox/state/manifest.json" "$project" <<'JS'
-import { readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 const [manifestPath, expected] = process.argv.slice(2);
-const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+const fd = openSync(manifestPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+let raw;
+try {
+  if (!fstatSync(fd).isFile()) {
+    throw new Error("Expected regular sandbox manifest file");
+  }
+  raw = readFileSync(fd, "utf8");
+} finally {
+  closeSync(fd);
+}
+const manifest = JSON.parse(raw);
 if (manifest.project !== expected) {
   throw new Error("Refusing to operate on an unowned sandbox project");
 }
@@ -155,7 +169,7 @@ cleanup() {
     echo "KEEP_FAILED_SANDBOX=1 set; retaining disposable sandbox $sandbox (project $project)" >&2
     exit "$code"
   fi
-  if [[ -f "$sandbox/compose.yaml" && -f "$sandbox/state/manifest.json" ]]; then
+  if [[ ! -L "$sandbox/compose.yaml" && -f "$sandbox/compose.yaml" && ! -L "$sandbox/state/manifest.json" && -f "$sandbox/state/manifest.json" ]]; then
     if assert_manifest_owner 2>/dev/null; then
       compose_base --profile '*' down --volumes --remove-orphans >/dev/null 2>&1 || code=1
       local leftover
@@ -234,29 +248,53 @@ if [[ "$entryway_project" != "$project" ]]; then
 fi
 
 # Verify Entryway received only the public PLC_RECOVERY_KEY_DID and zero private
-# drill-key mounts or environment values.
+# drill-key mounts, environment values, or raw offline private key hex.
+# Runs inside the test container so non-root hosts on ENTRYWAY_DOCKER_CONTEXT=default
+# can read the container-written 0o600 drill key without EACCES.
 entryway_inspect=$(docker --context "$DOCKER_CONTEXT" inspect "$entryway_id")
-node --input-type=module - "$offline_did" <<'JS' <<<"$entryway_inspect"
-import { readFileSync } from "node:fs";
-const [expectedDid] = process.argv.slice(2);
-const [container] = JSON.parse(readFileSync(0, "utf8"));
-const env = container?.Config?.Env ?? [];
-const mounts = container?.Mounts ?? [];
-if (!env.includes(`PLC_RECOVERY_KEY_DID=${expectedDid}`)) {
-  throw new Error("Entryway container is missing public PLC_RECOVERY_KEY_DID");
-}
-for (const entry of env) {
-  if (/offline-recovery|drill-keys/i.test(entry)) {
-    throw new Error("Entryway environment must never reference drill key material");
-  }
-}
-for (const mount of mounts) {
-  const paths = `${mount?.Source ?? ""} ${mount?.Destination ?? ""}`;
-  if (/drill-keys|offline-recovery/i.test(paths)) {
-    throw new Error("Entryway container must never mount drill key material");
-  }
-}
-JS
+printf '%s' "$entryway_inspect" | compose_base run --rm --no-deps -T \
+  --volume "$drill_keys_dir:/run/drill-keys:ro" \
+  test node --input-type=module -e '
+    import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+    const [expectedDid] = process.argv.slice(1);
+    const rawInspect = readFileSync(0, "utf8");
+    const keyFd = openSync(
+      "/run/drill-keys/offline-recovery.hex",
+      constants.O_RDONLY | constants.O_NOFOLLOW,
+    );
+    let offlineHex;
+    try {
+      if (!fstatSync(keyFd).isFile()) {
+        throw new Error("Expected regular offline-recovery.hex file");
+      }
+      offlineHex = readFileSync(keyFd, "utf8").trim();
+    } finally {
+      closeSync(keyFd);
+    }
+    if (!/^[0-9a-f]{64}$/i.test(offlineHex)) {
+      throw new Error("Invalid drill offline key format");
+    }
+    if (rawInspect.toLowerCase().includes(offlineHex.toLowerCase())) {
+      throw new Error("Entryway container inspect output leaked offline private key hex");
+    }
+    const [container] = JSON.parse(rawInspect);
+    const env = container?.Config?.Env ?? [];
+    const mounts = container?.Mounts ?? [];
+    if (!env.includes(`PLC_RECOVERY_KEY_DID=${expectedDid}`)) {
+      throw new Error("Entryway container is missing public PLC_RECOVERY_KEY_DID");
+    }
+    for (const entry of env) {
+      if (/offline-recovery|drill-keys/i.test(entry)) {
+        throw new Error("Entryway environment must never reference drill key material");
+      }
+    }
+    for (const mount of mounts) {
+      const paths = `${mount?.Source ?? ""} ${mount?.Destination ?? ""}`;
+      if (/drill-keys|offline-recovery/i.test(paths)) {
+        throw new Error("Entryway container must never mount drill key material");
+      }
+    }
+  ' "$offline_did"
 
 project_recovery_access
 
@@ -308,16 +346,17 @@ wait_entryway_healthy
 # and 4b (post-restart operator offline hot-key rejection).
 run_phase after-restart
 
-# Final verification that the archived sanitized report exists and contains no
-# raw offline private key material.
+# Final verification inside the test container (avoids EACCES on non-root hosts
+# using ENTRYWAY_DOCKER_CONTEXT=default) that the archived sanitized report
+# exists, passes sanitizeRecoveryReport, contains no raw offline private key
+# material, and records PASS for all 4 scenarios.
 report_file="$report_dir/independent-recovery-report.json"
-if [[ ! -f "$report_file" ]]; then
-  echo "Missing sanitized recovery report at $report_file" >&2
-  exit 1
-fi
-node --input-type=module - "$report_file" "$drill_keys_dir/offline-recovery.hex" <<'JS'
+compose_override run --rm --no-deps -T \
+  --volume "$drill_keys_dir:/run/drill-keys:ro" \
+  --volume "$report_dir:/run/recovery-report:ro,z" \
+  test node --input-type=module <<'JS'
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
-const [reportPath, offlineKeyPath] = process.argv.slice(2);
+import { sanitizeRecoveryReport } from "./tests/support/helpers/independent-recovery.mjs";
 const readSafe = (path) => {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
@@ -327,29 +366,13 @@ const readSafe = (path) => {
     closeSync(fd);
   }
 };
-const rawReport = readSafe(reportPath);
-const offlineHex = readSafe(offlineKeyPath).trim();
-if (rawReport.includes(offlineHex)) {
+const rawReport = readSafe("/run/recovery-report/independent-recovery-report.json");
+const offlineHex = readSafe("/run/drill-keys/offline-recovery.hex").trim();
+if (rawReport.toLowerCase().includes(offlineHex.toLowerCase())) {
   throw new Error("Sanitized recovery report leaked offline private key hex");
 }
-const secretKey = /(?:private|secret|password|token|jwt|otp|verificationCode|confirmationCode|hex|keypair|credential|cookie|authorization)/i;
-const checkClean = (value, path = "report") => {
-  if (typeof value === "string" && /^[0-9a-f]{64}$/i.test(value)) {
-    throw new Error(`Sanitized report contains 64-hex secret-shaped string at ${path}`);
-  }
-  if (Array.isArray(value)) {
-    value.forEach((item, index) => checkClean(item, `${path}[${index}]`));
-  } else if (value && typeof value === "object") {
-    for (const [key, item] of Object.entries(value)) {
-      if (secretKey.test(key)) {
-        throw new Error(`Sanitized report contains secret-named field ${path}.${key}`);
-      }
-      checkClean(item, `${path}.${key}`);
-    }
-  }
-};
 const parsed = JSON.parse(rawReport);
-checkClean(parsed);
+sanitizeRecoveryReport(parsed);
 for (const scenario of ["scenario1", "scenario2", "scenario3", "scenario4"]) {
   if (parsed?.scenarios?.[scenario]?.status !== "PASS") {
     throw new Error(`Expected ${scenario} to report PASS`);

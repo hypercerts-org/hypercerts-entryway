@@ -46,14 +46,14 @@ function readPrivateText(filePath) {
   }
 }
 
-function writePrivateText(filePath, content) {
+function writePrivateText(filePath, content, mode = 0o600) {
   const fd = openSync(
     filePath,
     fsConstants.O_WRONLY |
       fsConstants.O_CREAT |
       fsConstants.O_TRUNC |
       fsConstants.O_NOFOLLOW,
-    0o600,
+    mode,
   );
   try {
     if (!fstatSync(fd).isFile()) {
@@ -210,7 +210,7 @@ async function importKeyHex(hex) {
 
 async function loadDrillOfflineSigner(ctx) {
   const hex = readPrivateText(ctx.offlineKeyPath).trim();
-  assert.match(hex, /^[0-9a-f]{64}$/i, "drill offline key hex format");
+  assert.ok(/^[0-9a-f]{64}$/i.test(hex), "drill offline key hex format");
   const signer = await importKeyHex(hex);
   assert.equal(
     signer.did(),
@@ -757,7 +757,11 @@ test(
         entrywayHotDid: state.entrywayHotDid,
         scenarios: state.receipts,
       });
-      writePrivateText(reportPath, `${JSON.stringify(sanitized, null, 2)}\n`);
+      writePrivateText(
+        reportPath,
+        `${JSON.stringify(sanitized, null, 2)}\n`,
+        0o644,
+      );
     }
   },
 );

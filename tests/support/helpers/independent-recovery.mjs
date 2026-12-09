@@ -394,18 +394,15 @@ export async function indexOperationLog(
   ops,
   { createdAt = new Date() } = {},
 ) {
-  const indexed = [];
-  for (let index = 0; index < ops.length; index += 1) {
-    const operation = ops[index];
-    indexed.push({
+  return Promise.all(
+    ops.map(async (operation, index) => ({
       did,
       operation,
       cid: await cidForCbor(operation),
       nullified: false,
       createdAt: new Date(createdAt.getTime() + index * 1000),
-    });
-  }
-  return indexed;
+    })),
+  );
 }
 
 /**
@@ -466,21 +463,36 @@ export async function assertPlcOperationRejected(did, indexedOps, proposed) {
   throw new Error("Expected PLC operation to be rejected, but it was accepted");
 }
 
-/**
- * Verify that canonical PLC document data (and optional resolved DID document)
- * point to the independent destination with the expected keys and zero
- * forbidden managed/former keys.
- */
-export function verifyRecoveredDidState({
+function assertNoForbiddenKeys(actualKeys, forbiddenKeys, message) {
+  const actual = new Set(actualKeys);
+  if (forbiddenKeys.some((key) => actual.has(key))) {
+    throw new Error(message);
+  }
+}
+
+function assertRecoveredKemMethod(actualKem, expectedKemKey) {
+  if (expectedKemKey === undefined) {
+    if (actualKem !== undefined) {
+      throw new Error(
+        "Former #atproto_kem verification method must be absent after recovery",
+      );
+    }
+    return;
+  }
+  if (actualKem !== expectedKemKey) {
+    throw new Error("Recovered #atproto_kem verification method mismatch");
+  }
+}
+
+function verifyRecoveredDocumentData({
   did,
   documentData,
-  didDocument,
   expectedEndpoint,
   expectedSigningKey,
   expectedKemKey,
   expectedRotationKeys,
-  forbiddenRotationKeys = [],
-  forbiddenVerificationKeys = [],
+  forbiddenRotationKeys,
+  forbiddenVerificationKeys,
 }) {
   if (!isPlainObject(documentData) || documentData.did !== did) {
     throw new Error("PLC documentData DID mismatch");
@@ -497,77 +509,116 @@ export function verifyRecoveredDidState({
   if (documentData.verificationMethods?.atproto !== expectedSigningKey) {
     throw new Error("Recovered #atproto verification method mismatch");
   }
-  if (expectedKemKey === undefined) {
-    if (documentData.verificationMethods?.atproto_kem !== undefined) {
-      throw new Error(
-        "Former #atproto_kem verification method must be absent after recovery",
-      );
-    }
-  } else if (documentData.verificationMethods?.atproto_kem !== expectedKemKey) {
-    throw new Error("Recovered #atproto_kem verification method mismatch");
-  }
-  if (
-    !Array.isArray(documentData.rotationKeys) ||
-    documentData.rotationKeys.length !== expectedRotationKeys.length ||
-    documentData.rotationKeys.some(
-      (key, index) => key !== expectedRotationKeys[index],
-    )
-  ) {
+  assertRecoveredKemMethod(
+    documentData.verificationMethods?.atproto_kem,
+    expectedKemKey,
+  );
+  const matchesRotation =
+    Array.isArray(documentData.rotationKeys) &&
+    documentData.rotationKeys.length === expectedRotationKeys.length &&
+    documentData.rotationKeys.every(
+      (key, index) => key === expectedRotationKeys[index],
+    );
+  if (!matchesRotation) {
     throw new Error("Recovered rotationKeys do not match expected key list");
   }
-  for (const forbidden of forbiddenRotationKeys) {
-    if (documentData.rotationKeys.includes(forbidden)) {
-      throw new Error(
-        "Forbidden managed or operator rotation key remained in rotationKeys",
-      );
-    }
+  assertNoForbiddenKeys(
+    documentData.rotationKeys,
+    forbiddenRotationKeys,
+    "Forbidden managed or operator rotation key remained in rotationKeys",
+  );
+  assertNoForbiddenKeys(
+    Object.values(documentData.verificationMethods ?? {}),
+    forbiddenVerificationKeys,
+    "Forbidden former verification method key remained in verificationMethods",
+  );
+  return pdsService.endpoint;
+}
+
+function isAtprotoServiceEntry(entry, did) {
+  return entry?.id === "#atproto_pds" || entry?.id === `${did}#atproto_pds`;
+}
+
+function isAtprotoVerificationMethod(entry, did) {
+  return entry?.id === "#atproto" || entry?.id === `${did}#atproto`;
+}
+
+function verifyResolvedDidDocument({
+  did,
+  documentData,
+  didDocument,
+  expectedEndpoint,
+}) {
+  if (!isPlainObject(didDocument) || didDocument.id !== did) {
+    throw new Error("Resolved DID document ID mismatch");
   }
-  const methodValues = Object.values(documentData.verificationMethods ?? {});
-  for (const forbidden of forbiddenVerificationKeys) {
-    if (methodValues.includes(forbidden)) {
-      throw new Error(
-        "Forbidden former verification method key remained in verificationMethods",
-      );
-    }
+  const services = Array.isArray(didDocument.service)
+    ? didDocument.service.filter((entry) => isAtprotoServiceEntry(entry, did))
+    : [];
+  if (
+    services.length !== 1 ||
+    services[0].type !== "AtprotoPersonalDataServer" ||
+    services[0].serviceEndpoint !== expectedEndpoint
+  ) {
+    throw new Error("Resolved DID document #atproto_pds service mismatch");
   }
+  const formatted = plc.formatDidDoc(documentData);
+  const expectedAtprotoMethod = formatted.verificationMethod?.find((entry) =>
+    isAtprotoVerificationMethod(entry, did),
+  );
+  const actualMethods = Array.isArray(didDocument.verificationMethod)
+    ? didDocument.verificationMethod
+    : [];
+  const actualAtprotoMethod = actualMethods.find((entry) =>
+    isAtprotoVerificationMethod(entry, did),
+  );
+  if (
+    !expectedAtprotoMethod ||
+    !actualAtprotoMethod ||
+    actualAtprotoMethod.publicKeyMultibase !==
+      expectedAtprotoMethod.publicKeyMultibase
+  ) {
+    throw new Error("Resolved DID document #atproto key mismatch");
+  }
+}
+
+/**
+ * Verify that canonical PLC document data (and optional resolved DID document)
+ * point to the independent destination with the expected keys and zero
+ * forbidden managed/former keys.
+ */
+export function verifyRecoveredDidState({
+  did,
+  documentData,
+  didDocument,
+  expectedEndpoint,
+  expectedSigningKey,
+  expectedKemKey,
+  expectedRotationKeys,
+  forbiddenRotationKeys = [],
+  forbiddenVerificationKeys = [],
+}) {
+  const endpoint = verifyRecoveredDocumentData({
+    did,
+    documentData,
+    expectedEndpoint,
+    expectedSigningKey,
+    expectedKemKey,
+    expectedRotationKeys,
+    forbiddenRotationKeys,
+    forbiddenVerificationKeys,
+  });
   if (didDocument !== undefined) {
-    if (!isPlainObject(didDocument) || didDocument.id !== did) {
-      throw new Error("Resolved DID document ID mismatch");
-    }
-    const services = Array.isArray(didDocument.service)
-      ? didDocument.service.filter(
-          (entry) =>
-            entry?.id === "#atproto_pds" || entry?.id === `${did}#atproto_pds`,
-        )
-      : [];
-    if (
-      services.length !== 1 ||
-      services[0].type !== "AtprotoPersonalDataServer" ||
-      services[0].serviceEndpoint !== expectedEndpoint
-    ) {
-      throw new Error("Resolved DID document #atproto_pds service mismatch");
-    }
-    const formatted = plc.formatDidDoc(documentData);
-    const expectedAtprotoMethod = formatted.verificationMethod?.find(
-      (entry) => entry.id === `${did}#atproto` || entry.id === "#atproto",
-    );
-    const actualAtprotoMethod = Array.isArray(didDocument.verificationMethod)
-      ? didDocument.verificationMethod.find(
-          (entry) => entry?.id === `${did}#atproto` || entry?.id === "#atproto",
-        )
-      : undefined;
-    if (
-      !expectedAtprotoMethod ||
-      !actualAtprotoMethod ||
-      actualAtprotoMethod.publicKeyMultibase !==
-        expectedAtprotoMethod.publicKeyMultibase
-    ) {
-      throw new Error("Resolved DID document #atproto key mismatch");
-    }
+    verifyResolvedDidDocument({
+      did,
+      documentData,
+      didDocument,
+      expectedEndpoint,
+    });
   }
   return {
     did,
-    endpoint: pdsService.endpoint,
+    endpoint,
     rotationKeys: [...documentData.rotationKeys],
     verificationMethodIds: Object.keys(documentData.verificationMethods).sort(
       canonicalStringCompare,
