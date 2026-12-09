@@ -12,6 +12,8 @@ export function createAccountReconciler({
   deleteAccount,
   deleteScheduledAccount,
   refreshCustodyObservation,
+  observeDeparture,
+  listCooperativeDepartureCandidates,
 }) {
   const noLongerPending = () =>
     new DomainError(
@@ -151,6 +153,23 @@ export function createAccountReconciler({
           status: "pending",
           error: error.code ?? error.error ?? error.name,
         });
+      }
+    }
+    if (observeDeparture && listCooperativeDepartureCandidates) {
+      for (const did of await listCooperativeDepartureCandidates()) {
+        try {
+          const outcome = await observeDeparture(did);
+          results.push({
+            id: `departure:${did}`,
+            status: outcome.kind === "unqualified" ? "unqualified" : "complete",
+          });
+        } catch (error) {
+          results.push({
+            id: `departure:${did}`,
+            status: "pending",
+            error: error?.code ?? error?.error ?? error?.name ?? "UnknownError",
+          });
+        }
       }
     }
     return results;

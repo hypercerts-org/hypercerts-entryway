@@ -1,9 +1,11 @@
 import { placementClaimVerifier } from "./database/drizzle/pds-placement.js";
+import { createAccountDepartureSettlement } from "./database/drizzle/account-departure.js";
 import { snapshotPdsRegistryVerifier } from "./pds/registry-targets.mjs";
 import { registryPdsFetch } from "./pds/registry-transport.mjs";
 import { createOperationOwnership } from "./accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "./database/drizzle/operation-ownership.js";
 import { genesisRotationKeys } from "./plc/policy.js";
+import { createDepartureVerifier } from "./plc/departure-verifier.js";
 import {
   CustodyPlcClient,
   readCustodyObservation,
@@ -99,6 +101,67 @@ export async function createAccounts({
       kind: "custody-observe",
       request: {},
     });
+  const departureVerifier = createDepartureVerifier({
+    db,
+    plcClient,
+    placement,
+    registryVerifier,
+    registryTransport,
+  });
+  const departureSettlement = createAccountDepartureSettlement(
+    {
+      db,
+      ownership,
+      directoryUrl: config.plcUrl,
+      placement,
+      registryVerifier,
+    },
+    departureVerifier,
+  );
+  // Select only durable cooperative-departure candidates: active or deactivated
+  // accounts that already have a completed Entryway-authorized plc-sign release.
+  const listCooperativeDepartureCandidates = async () => {
+    const operations = await db.read("authority_operations");
+    const completedPlcSignIds = new Set(
+      operations
+        .filter(
+          (operation) =>
+            operation.kind === "plc-sign" &&
+            operation.state === "complete" &&
+            !operation.pending,
+        )
+        .map((operation) => operation.id),
+    );
+    if (!completedPlcSignIds.size) return [];
+    const history = await db.read("custody_history");
+    const releasedDids = new Set(
+      history
+        .filter(
+          (event) =>
+            event.kind === "signed" &&
+            event.provenance === "entryway-authorized" &&
+            event.supporting_observation_id === null &&
+            event.operation_id !== null &&
+            completedPlcSignIds.has(event.operation_id),
+        )
+        .map((event) => event.did),
+    );
+    if (!releasedDids.size) return [];
+    const rows = await db.read("accounts");
+    const candidates = [];
+    const seen = new Set();
+    for (const row of rows) {
+      if (
+        (row.status === "active" || row.status === "deactivated") &&
+        releasedDids.has(row.did) &&
+        !seen.has(row.did)
+      ) {
+        seen.add(row.did);
+        candidates.push(row.did);
+      }
+    }
+    return candidates;
+  };
   return {
     ...shared,
     ...operations,
@@ -120,6 +183,9 @@ export async function createAccounts({
     plcClient,
     observeCustody,
     custody,
+    observeDeparture: departureSettlement.observeAndSettle,
+    readDeparture: departureSettlement.readDeparture,
+    listCooperativeDepartureCandidates,
     // Internal operator harness only. Observation never settles pending dispatch
     // and admission rejects a conflicting operation, including uncertain writes.
     refreshCustodyObservation,
@@ -128,6 +194,8 @@ export async function createAccounts({
       ...shared,
       ...operations,
       refreshCustodyObservation,
+      observeDeparture: departureSettlement.observeAndSettle,
+      listCooperativeDepartureCandidates,
     }),
   };
 }

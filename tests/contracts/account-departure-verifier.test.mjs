@@ -1,0 +1,681 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { cidForCbor } from "@atproto/common";
+import { Secp256k1Keypair } from "@atproto/crypto";
+import * as plc from "@did-plc/lib";
+import {
+  createOperationOwnership,
+  requestDigest,
+} from "../../dist/src/accounts/operation-ownership.js";
+import { createAccounts } from "../../dist/src/compose-accounts.mjs";
+import { openDatabase } from "../../dist/src/database/connection.js";
+import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
+import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/migration-custody.js";
+import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
+import { assertNoPdsHostReferences } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
+import { validateAuditObservation } from "../../dist/src/plc/observations.js";
+import {
+  testDatabaseConfiguration,
+  verifiedUser,
+} from "../support/database-fixture.mjs";
+import {
+  placementClaimVerifier,
+  seedRegistry,
+} from "../support/registry-fixture.mjs";
+
+const source = {
+  id: "source",
+  did: "did:web:source.example.test",
+  url: "https://source.example.test/",
+  internalUrl: "https://source-internal.example.test/",
+  adminPassword: "source-secret-admin-password",
+};
+const unrelated = {
+  id: "unrelated",
+  did: "did:web:unrelated.example.test",
+  url: "https://unrelated.example.test/",
+  internalUrl: "https://unrelated-internal.example.test/",
+  adminPassword: "unrelated-secret-admin-password",
+};
+const directoryUrl = "https://plc.example.test";
+const email = "departing@example.test";
+const userId = "verifier-fixture-user";
+const at = "2026-01-02T03:04:05.000Z";
+const deactivatedAt = "2026-01-02T04:05:06.000Z";
+const { origin: sourceOrigin } = new URL(source.url);
+const { origin: sourceInternalOrigin } = new URL(source.internalUrl);
+const expectedBasicAuth = `Basic ${Buffer.from(`admin:${source.adminPassword}`).toString("base64")}`;
+const facts = ({ sig: _signature, ...unsigned }) => unsigned;
+
+async function fixture(
+  t,
+  {
+    status = "active",
+    includePlcSign = true,
+    retainKemAtMove = false,
+    retainRotationAtMove = false,
+    pdsReply,
+    plcReply,
+  } = {},
+) {
+  const configuration = await testDatabaseConfiguration();
+  const db = await openDatabase(configuration);
+  t.after(() => db.close());
+
+  const seeded = await seedRegistry(db, [source, unrelated]);
+  const placement = seeded.placement(db);
+  const store = createOperationOwnershipStore(db);
+  const ownership = createOperationOwnership({ store, heartbeatMs: 0 });
+  const storage = createAccountStorage(
+    db,
+    placementClaimVerifier(placement, ownership),
+  );
+  const ledger = createCustodyInventoryStorage(db);
+
+  const [hot, recovery, oldRepo, newRotation, newRepo, kem, otherKem] =
+    await Promise.all([
+      Secp256k1Keypair.create({ exportable: true }),
+      Secp256k1Keypair.create(),
+      Secp256k1Keypair.create(),
+      Secp256k1Keypair.create(),
+      Secp256k1Keypair.create(),
+      Secp256k1Keypair.create(),
+      Secp256k1Keypair.create(),
+    ]);
+
+  const config = {
+    plcRecoveryKeyDid: recovery.did(),
+    plcRotationKeyHex: Buffer.from(await hot.export()).toString("hex"),
+    plcUrl: directoryUrl,
+    handleDomains: [".example.test"],
+    operationLease: { heartbeatMs: 0 },
+  };
+
+  const handle = "account.example.test";
+  const { did, op: genesis } = await plc.createOp({
+    signingKey: oldRepo.did(),
+    rotationKeys: [recovery.did(), hot.did()],
+    handle,
+    pds: sourceOrigin,
+    signer: hot,
+  });
+  const envelope = async (operation, nullified = false) => ({
+    did,
+    operation,
+    cid: String(await cidForCbor(operation)),
+    nullified,
+    createdAt: at,
+  });
+
+  const anchor = await envelope(genesis);
+  const predecessor = await plc.signOperation(
+    {
+      ...facts(genesis),
+      prev: anchor.cid,
+      alsoKnownAs: ["at://updated.example.test"],
+      verificationMethods: {
+        ...facts(genesis).verificationMethods,
+        atproto_kem: kem.did(),
+      },
+    },
+    hot,
+  );
+  const prior = await envelope(predecessor);
+  const managedHistory = [anchor, prior];
+
+  const move = await envelope(
+    await plc.signOperation(
+      {
+        ...facts(predecessor),
+        prev: prior.cid,
+        rotationKeys: [
+          newRotation.did(),
+          ...(retainRotationAtMove ? [hot.did()] : []),
+        ],
+        verificationMethods: {
+          atproto: newRepo.did(),
+          atproto_kem: retainKemAtMove ? kem.did() : otherKem.did(),
+        },
+        services: {
+          atproto_pds: {
+            type: "AtprotoPersonalDataServer",
+            endpoint: "https://outside.example.test",
+          },
+        },
+      },
+      hot,
+    ),
+  );
+  const postMoveHandleUpdate = await envelope(
+    await plc.updateHandleOp(
+      move.operation,
+      newRotation,
+      "outside.example.test",
+    ),
+  );
+
+  // Seed real registration and (optionally) cooperative plc-sign history.
+  await ownership.run(
+    `email:${email}`,
+    {
+      kind: "create",
+      request: { email },
+      completeOnReturn: true,
+    },
+    async () => {
+      const claim = ownership.currentClaim;
+      const steps = ["reserve-signing-key", "create-account"];
+      const intent = { did };
+      const intentDigest = requestDigest(intent);
+      const placed = await placement.reserve(
+        claim,
+        "registration",
+        intentDigest,
+        steps,
+        source.id,
+      );
+      const first = await placement.beginFirstDispatch(claim, placed.id, {
+        step: steps[0],
+        target: placed.public_target,
+        method: "com.atproto.server.reserveSigningKey",
+        intent,
+        intentDigest,
+      });
+      assert.equal(first.kind, "dispatched");
+      await store.acknowledgeExternal(claim, first.attempt, null);
+      const second = await store.beginExternal(claim, {
+        step: steps[1],
+        target: placed.public_target,
+        method: "com.atproto.server.createAccount",
+        intentDigest,
+      });
+      await store.acknowledgeExternal(claim, second, null);
+      await db.transact(async () => {
+        await ownership.bindResource(did);
+        await storage.insertAccount({
+          did,
+          email,
+          handle,
+          pdsId: placed.host_id,
+          pdsRevision: placed.revision,
+          pdsUrl: placed.public_target,
+          status,
+          emailVerified: true,
+          ...(status === "deactivated"
+            ? { deleteAfter: "2027-01-01T00:00:00.000Z" }
+            : {}),
+        });
+        await db.set("operations", `create:${did}`, {
+          id: `create:${did}`,
+          did,
+          kind: "create",
+          phase: "complete",
+          at: new Date(at),
+          authorityOperationId: claim.operationId,
+        });
+        await db.set("registration:host-references", did, {
+          operationId: claim.operationId,
+          did,
+          hostId: placed.host_id,
+          revision: placed.revision,
+          publicTarget: placed.public_target,
+          internalTarget: placed.target,
+          signedGenesis: genesis,
+        });
+        await ledger.recordSigned({
+          id: `${claim.operationId}:genesis`,
+          did,
+          cid: anchor.cid,
+          operation: facts(genesis),
+          kind: "signed",
+          operationId: claim.operationId,
+          provenance: "entryway-authorized",
+          at,
+        });
+      });
+      await ledger.recordObservation(
+        await validateAuditObservation(
+          did,
+          [anchor],
+          claim.operationId,
+          directoryUrl,
+        ),
+      );
+    },
+  );
+
+  if (includePlcSign) {
+    // Earlier managed plc-sign update on the source PDS before the move.
+    await ownership.accountStep(
+      did,
+      { kind: "plc-sign", request: facts(prior.operation) },
+      async () => {
+        const operationId = ownership.currentClaim.operationId;
+        await ledger.recordObservation(
+          await validateAuditObservation(
+            did,
+            [anchor],
+            operationId,
+            directoryUrl,
+          ),
+        );
+        await ledger.recordSigned({
+          id: `${operationId}:release`,
+          did,
+          cid: prior.cid,
+          operation: facts(prior.operation),
+          kind: "signed",
+          operationId,
+          provenance: "entryway-authorized",
+          at,
+        });
+      },
+    );
+    // Cooperative departure move plc-sign release.
+    await ownership.accountStep(
+      did,
+      { kind: "plc-sign", request: facts(move.operation) },
+      async () => {
+        const operationId = ownership.currentClaim.operationId;
+        await ledger.recordObservation(
+          await validateAuditObservation(
+            did,
+            managedHistory,
+            operationId,
+            directoryUrl,
+          ),
+        );
+        await ledger.recordSigned({
+          id: `${operationId}:release`,
+          did,
+          cid: move.cid,
+          operation: facts(move.operation),
+          kind: "signed",
+          operationId,
+          provenance: "entryway-authorized",
+          at,
+        });
+      },
+    );
+  }
+
+  await db.transact(async () => {
+    await verifiedUser(db, userId, email);
+    await db.insert("account_bindings", { did, user_id: userId });
+    await db.insert("backup_emails", {
+      did,
+      email: "backup@example.test",
+      created_at: at,
+    });
+    await db.insert("email_claims", {
+      did,
+      email: "backup@example.test",
+      purpose: "backup",
+    });
+    await db.insert("email_claims", {
+      did,
+      email: "pending@example.test",
+      purpose: "pending",
+    });
+    await db.set("security:versions", did, 3);
+    await db.set("oauth:grant-generations", did, "old-approval");
+    await db.set("legacy:passwords", did, { revision: "old-password" });
+  });
+
+  const pdsCalls = [];
+  const plcCalls = [];
+  let activePdsReply =
+    pdsReply ??
+    (() =>
+      Response.json({
+        did,
+        handle,
+        indexedAt: at,
+        deactivatedAt,
+      }));
+  let activePlcReply = plcReply ?? (() => [...managedHistory, move]);
+
+  const accounts = await createAccounts({
+    db,
+    config,
+    ownership,
+    placement,
+    registryVerifier: seeded.verifier,
+    registryTransport: async (url, options, verifier, maxBytes) => {
+      const parsed = new URL(url);
+      pdsCalls.push({
+        url: parsed.href,
+        origin: parsed.origin,
+        pathname: parsed.pathname,
+        did: parsed.searchParams.get("did"),
+        method: options.method,
+        authorization: options.headers?.authorization,
+        hasVerifier: Boolean(verifier),
+        maxBytes,
+      });
+      return activePdsReply({
+        url: parsed,
+        options,
+        callIndex: pdsCalls.length,
+      });
+    },
+  });
+
+  accounts.plcClient.getAuditableLog = async (targetDid) => {
+    plcCalls.push({ did: targetDid, callIndex: plcCalls.length + 1 });
+    return activePlcReply({ did: targetDid, callIndex: plcCalls.length });
+  };
+
+  const snapshot = async () => {
+    const tables = [
+      "accounts",
+      "account_departures",
+      "custody_observations",
+      "custody_operations",
+      "custody_history",
+      "migration_custody_inventory",
+      "account_bindings",
+      "backup_emails",
+      "email_claims",
+      "handle_claims",
+      "key_value_state",
+    ];
+    const entries = await Promise.all(
+      tables.map(async (table) => [
+        table,
+        (await db.read(table)).sort((left, right) =>
+          JSON.stringify(left).localeCompare(JSON.stringify(right)),
+        ),
+      ]),
+    );
+    return Object.fromEntries(entries);
+  };
+
+  return {
+    db,
+    did,
+    accounts,
+    ledger,
+    anchor,
+    prior,
+    move,
+    managedHistory,
+    postMoveHandleUpdate,
+    pdsCalls,
+    plcCalls,
+    snapshot,
+    setPdsReply(fn) {
+      activePdsReply = fn;
+    },
+    setPlcReply(fn) {
+      activePlcReply = fn;
+    },
+  };
+}
+
+for (const mode of ["observeDeparture", "reconcile"]) {
+  test(`qualified cooperative departure settles atomically via ${mode} and is idempotent`, async (t) => {
+    const f = await fixture(t);
+    const initial = await f.snapshot();
+    const initialExternalAttempts = (
+      await f.db.read("external_operation_attempts")
+    ).length;
+
+    assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), [
+      f.did,
+    ]);
+
+    let record;
+    if (mode === "observeDeparture") {
+      const result = await f.accounts.observeDeparture(f.did);
+      assert.equal(result.kind, "applied");
+      record = result.record;
+    } else {
+      const results = await f.accounts.reconcile();
+      assert.deepEqual(
+        results.filter((item) => item.id === `departure:${f.did}`),
+        [{ id: `departure:${f.did}`, status: "complete" }],
+      );
+      record = await f.accounts.readDeparture(f.did, 1);
+      assert.ok(record);
+    }
+
+    // Verify pinned internalUrl + Basic auth on the single PDS read and two PLC reads.
+    assert.equal(f.plcCalls.length, 2);
+    assert.equal(f.pdsCalls.length, 1);
+    assert.equal(f.pdsCalls[0].origin, sourceInternalOrigin);
+    assert.equal(
+      f.pdsCalls[0].pathname,
+      "/xrpc/com.atproto.admin.getAccountInfo",
+    );
+    assert.equal(f.pdsCalls[0].did, f.did);
+    assert.equal(f.pdsCalls[0].method, "GET");
+    assert.equal(f.pdsCalls[0].authorization, expectedBasicAuth);
+    assert.equal(f.pdsCalls[0].hasVerifier, true);
+
+    // Zero external_operation_attempts written for read-only departure verification.
+    assert.equal(
+      (await f.db.read("external_operation_attempts")).length,
+      initialExternalAttempts,
+    );
+
+    // Verify atomic state transition, immutable receipt, and credential cutoff.
+    assert.equal(record.did, f.did);
+    assert.equal(record.hosting_generation, 1);
+    assert.equal(record.move_cid, f.move.cid);
+    assert.equal(record.inactive_request_origin, sourceInternalOrigin);
+    assert.equal(record.inactive_deactivated_at, deactivatedAt);
+    assert.equal(record.proof_version, 4);
+    assert.ok(
+      !JSON.stringify(record).includes(source.adminPassword),
+      "receipt must never leak admin password",
+    );
+
+    const committed = await f.snapshot();
+    const [account] = committed.accounts;
+    assert.equal(account.status, "departed");
+    assert.equal(JSON.parse(account.data).status, "departed");
+    assert.deepEqual(committed.account_bindings, []);
+    assert.deepEqual(committed.backup_emails, []);
+    assert.equal(await f.db.get("legacy:passwords", f.did), null);
+    assert.equal(await f.db.get("security:versions", f.did), 4);
+    assert.notEqual(
+      await f.db.get("oauth:grant-generations", f.did),
+      "old-approval",
+    );
+    assert.deepEqual(committed.handle_claims, initial.handle_claims);
+    assert.deepEqual(
+      committed.email_claims,
+      initial.email_claims.filter(({ purpose }) => purpose !== "pending"),
+    );
+
+    // Reference proof: unrelated host passes; source host is retained copy only.
+    await f.db.transact(() => assertNoPdsHostReferences(f.db, unrelated.id));
+    await assert.rejects(
+      f.db.transact(() => assertNoPdsHostReferences(f.db, source.id)),
+      { message: /^PdsEnrollmentReferencesExist$/ },
+    );
+    await f.db.transact(() =>
+      assertNoPdsHostReferences(f.db, source.id, new Set(["placement"])),
+    );
+
+    // Second observeDeparture is idempotent (already-settled) with no network calls;
+    // departed account is excluded from future reconcile candidates.
+    assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), []);
+    assert.deepEqual(await f.accounts.observeDeparture(f.did), {
+      kind: "already-settled",
+      record,
+    });
+    assert.deepEqual(await f.accounts.reconcile(), []);
+    assert.equal(f.plcCalls.length, 2);
+    assert.equal(f.pdsCalls.length, 1);
+    assert.deepEqual(await f.snapshot(), committed);
+  });
+}
+
+test("partial move (PLC moved, source PDS still active or absent) is unqualified and writes nothing", async (t) => {
+  for (const [label, reply] of [
+    [
+      "source PDS still active",
+      (did) => () =>
+        Response.json({
+          did,
+          handle: "account.example.test",
+          indexedAt: at,
+        }),
+    ],
+    [
+      "source PDS returns 404",
+      () => () => Response.json({ error: "NotFound" }, { status: 404 }),
+    ],
+    [
+      "source PDS returns 400 AccountNotFound",
+      () => () => Response.json({ error: "AccountNotFound" }, { status: 400 }),
+    ],
+  ]) {
+    await t.test(label, async (st) => {
+      const f = await fixture(st);
+      f.setPdsReply(reply(f.did));
+      const before = await f.snapshot();
+      const result = await f.accounts.observeDeparture(f.did);
+      assert.deepEqual(result, { kind: "unqualified" });
+      assert.equal(f.plcCalls.length, 1);
+      assert.equal(f.pdsCalls.length, 1);
+      assert.deepEqual(await f.snapshot(), before);
+      assert.equal(await f.accounts.readDeparture(f.did, 1), null);
+    });
+  }
+});
+
+test("bracket mismatch (PLC head moved between before and after reads) is unqualified and writes nothing", async (t) => {
+  const f = await fixture(t);
+  f.setPlcReply(({ callIndex }) =>
+    callIndex === 1
+      ? [...f.managedHistory, f.move]
+      : [...f.managedHistory, f.move, f.postMoveHandleUpdate],
+  );
+  const before = await f.snapshot();
+
+  const result = await f.accounts.observeDeparture(f.did);
+  assert.deepEqual(result, { kind: "unqualified" });
+  assert.equal(f.plcCalls.length, 2);
+  assert.equal(f.pdsCalls.length, 1);
+  assert.deepEqual(await f.snapshot(), before);
+});
+
+test("non-qualifying move retaining former KEM or rotation key is unqualified and writes nothing", async (t) => {
+  for (const [label, options] of [
+    ["retains former KEM key", { retainKemAtMove: true }],
+    ["retains former rotation key", { retainRotationAtMove: true }],
+  ]) {
+    await t.test(label, async (st) => {
+      const f = await fixture(st, options);
+      const before = await f.snapshot();
+      const result = await f.accounts.observeDeparture(f.did);
+      assert.deepEqual(result, { kind: "unqualified" });
+      assert.equal(f.plcCalls.length, 2);
+      assert.equal(f.pdsCalls.length, 1);
+      assert.deepEqual(await f.snapshot(), before);
+      assert.equal(await f.accounts.readDeparture(f.did, 1), null);
+    });
+  }
+});
+
+test("transient PLC and PDS outages surface as pending in reconcile without mutating authority or leaving stuck claims", async (t) => {
+  await t.test("PLC 503 CustodyEvidenceUnavailable", async (st) => {
+    const f = await fixture(st);
+    f.setPlcReply(() => {
+      throw new plc.PlcClientError(
+        503,
+        { message: "Service Unavailable" },
+        "PLC temporarily unavailable",
+      );
+    });
+    const before = await f.snapshot();
+
+    const results = await f.accounts.reconcile();
+    assert.deepEqual(results, [
+      {
+        id: `departure:${f.did}`,
+        status: "pending",
+        error: "CustodyEvidenceUnavailable",
+      },
+    ]);
+    assert.deepEqual(await f.snapshot(), before);
+    assert.deepEqual(await f.db.read("operation_admissions"), []);
+
+    // Recovery on the next reconcile succeeds cleanly.
+    f.setPlcReply(() => [...f.managedHistory, f.move]);
+    const recovered = await f.accounts.reconcile();
+    assert.deepEqual(recovered, [
+      { id: `departure:${f.did}`, status: "complete" },
+    ]);
+    assert.equal((await f.db.read("accounts"))[0].status, "departed");
+  });
+
+  await t.test("source PDS 503 outage", async (st) => {
+    const f = await fixture(st);
+    f.setPdsReply(() =>
+      Response.json({ error: "UpstreamUnavailable" }, { status: 503 }),
+    );
+    const before = await f.snapshot();
+
+    const results = await f.accounts.reconcile();
+    assert.deepEqual(results, [
+      {
+        id: `departure:${f.did}`,
+        status: "pending",
+        error: "UpstreamUnavailable",
+      },
+    ]);
+    assert.deepEqual(await f.snapshot(), before);
+    assert.deepEqual(await f.db.read("operation_admissions"), []);
+  });
+});
+
+test("credential-bearing source PDS getAccountInfo response is rejected fail-closed", async (t) => {
+  for (const [label, extra] of [
+    ["top-level password", { password: "leaked-password" }],
+    ["top-level accessJwt", { accessJwt: "eyJ.leaked.jwt" }],
+    [
+      "nested privateKey in relatedRecords",
+      { relatedRecords: [{ privateKey: "leaked-key" }] },
+    ],
+  ]) {
+    await t.test(label, async (st) => {
+      const f = await fixture(st);
+      f.setPdsReply(() =>
+        Response.json({
+          did: f.did,
+          handle: "account.example.test",
+          indexedAt: at,
+          deactivatedAt,
+          ...extra,
+        }),
+      );
+      const before = await f.snapshot();
+
+      await assert.rejects(f.accounts.observeDeparture(f.did), (error) => {
+        assert.equal(error.code, "AccountUnavailable");
+        assert.ok(
+          !error.message.includes(source.adminPassword),
+          "error must not leak admin password",
+        );
+        return true;
+      });
+      assert.deepEqual(await f.snapshot(), before);
+      assert.deepEqual(await f.db.read("operation_admissions"), []);
+    });
+  }
+});
+
+test("account without a plc-sign operation is not nominated by listCooperativeDepartureCandidates", async (t) => {
+  const f = await fixture(t, { includePlcSign: false });
+  const before = await f.snapshot();
+
+  assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), []);
+  assert.deepEqual(await f.accounts.reconcile(), []);
+  assert.equal(f.plcCalls.length, 0);
+  assert.equal(f.pdsCalls.length, 0);
+  assert.deepEqual(await f.snapshot(), before);
+});

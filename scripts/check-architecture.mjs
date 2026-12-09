@@ -153,6 +153,8 @@ function resolveReference(specifier, filename, appRoot, options) {
     : resolved;
 }
 
+const departureComposition = "compose-accounts.mjs";
+const departureVerifier = "plc/departure-verifier.ts";
 const departureEntry = "database/drizzle/account-departure.ts";
 const departureEvidence = "database/drizzle/account-departure-evidence.ts";
 const departureExpectation =
@@ -195,14 +197,18 @@ function departureImportViolation(
   const owner = normalize(relative(sourceRoot, file));
   if (
     (target === departureEntry &&
+      owner !== departureComposition &&
       !(
-        typeOnly && [departureEvidence, departureExpectation].includes(owner)
+        typeOnly &&
+        [departureVerifier, departureEvidence, departureExpectation].includes(
+          owner,
+        )
       )) ||
     (departurePrivate.has(target) &&
       owner !== departureEntry &&
       !(owner === departureEvidence && target === departureExpectation))
   )
-    return `${specifier}: account departure settlement is unmounted`;
+    return `${specifier}: account departure settlement may only be imported by ${departureComposition}`;
 }
 
 export function moduleViolations(source, filename, appRoot, options) {
