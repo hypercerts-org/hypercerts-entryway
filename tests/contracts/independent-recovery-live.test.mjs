@@ -225,15 +225,13 @@ async function assertPlcSendRejected(client, did, operation, description) {
     () => client.sendOperation(did, operation),
     (error) => {
       assert.ok(
-        error instanceof Error,
-        `${description}: expected Error from PLC`,
+        error instanceof plc.PlcClientError,
+        `${description}: expected PlcClientError from PLC`,
       );
-      if ("status" in error && typeof error.status === "number") {
-        assert.ok(
-          error.status >= 400 && error.status < 500,
-          `${description}: expected 4xx from PLC, got ${error.status}`,
-        );
-      }
+      assert.ok(
+        error.status >= 400 && error.status < 500,
+        `${description}: expected 4xx from PLC, got ${error.status}`,
+      );
       return true;
     },
     description,

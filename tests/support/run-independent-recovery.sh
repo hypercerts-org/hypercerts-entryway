@@ -29,6 +29,7 @@ if [[ -n "$existing" ]]; then
 fi
 
 mkdir -p "$report_dir"
+report_dir=$(cd -- "$report_dir" && pwd)
 
 export SANDBOX_PROJECT="$project"
 export SANDBOX_CHECKOUT="$sandbox"

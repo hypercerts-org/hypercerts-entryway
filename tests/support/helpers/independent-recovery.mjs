@@ -25,6 +25,8 @@ export const RECOVERY_DATA_LIMITS = Object.freeze({
   ]),
 });
 
+const ATPROTO_PDS_SERVICE_TYPE = "AtprotoPersonalDataServer";
+
 const SECRET_KEY_PATTERN =
   /(?:private|secret|password|token|jwt|otp|verificationCode|confirmationCode|hex|keypair|credential|cookie|authorization)/i;
 
@@ -200,7 +202,7 @@ export async function buildUserRecoveryOperation({
     services: {
       ...normalized.services,
       atproto_pds: {
-        type: "AtprotoPersonalDataServer",
+        type: ATPROTO_PDS_SERVICE_TYPE,
         endpoint,
       },
     },
@@ -248,7 +250,7 @@ export async function signCompetingOperation({
       : {
           ...normalized.services,
           atproto_pds: {
-            type: "AtprotoPersonalDataServer",
+            type: ATPROTO_PDS_SERVICE_TYPE,
             endpoint: assertHttpsOrigin(
               destinationEndpoint,
               "destinationEndpoint",
@@ -453,11 +455,23 @@ export async function applyPlcOperation(
  * Assert that a proposed operation is rejected by `@did-plc/lib`'s
  * `assureValidNextOp` against the active operation log.
  */
-export async function assertPlcOperationRejected(did, indexedOps, proposed) {
+export async function assertPlcOperationRejected(
+  did,
+  indexedOps,
+  proposed,
+  ExpectedError = plc.PlcError,
+) {
   const activeOps = indexedOps.filter((entry) => !entry.nullified);
   try {
     await plc.assureValidNextOp(did, activeOps, proposed);
   } catch (error) {
+    if (!(error instanceof ExpectedError)) {
+      const actualName = error?.constructor?.name ?? typeof error;
+      throw new Error(
+        `Expected PLC operation rejection with ${ExpectedError.name}, received ${actualName}`,
+        { cause: error },
+      );
+    }
     return error;
   }
   throw new Error("Expected PLC operation to be rejected, but it was accepted");
@@ -499,7 +513,7 @@ function verifyRecoveredDocumentData({
   }
   const pdsService = documentData.services?.atproto_pds;
   if (
-    pdsService?.type !== "AtprotoPersonalDataServer" ||
+    pdsService?.type !== ATPROTO_PDS_SERVICE_TYPE ||
     pdsService?.endpoint !== expectedEndpoint
   ) {
     throw new Error(
@@ -557,7 +571,7 @@ function verifyResolvedDidDocument({
     : [];
   if (
     services.length !== 1 ||
-    services[0].type !== "AtprotoPersonalDataServer" ||
+    services[0].type !== ATPROTO_PDS_SERVICE_TYPE ||
     services[0].serviceEndpoint !== expectedEndpoint
   ) {
     throw new Error("Resolved DID document #atproto_pds service mismatch");

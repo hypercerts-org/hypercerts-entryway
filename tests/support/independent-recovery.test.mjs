@@ -132,6 +132,7 @@ test("user-key recovery repoints to pds3, drops former KEM key, rotates out mana
     fixture.did,
     applied.indexedOps,
     staleHotAttempt.operation,
+    plc.InvalidSignatureError,
   );
 
   // Operator offline key is also rejected after rotation.
@@ -144,6 +145,7 @@ test("user-key recovery repoints to pds3, drops former KEM key, rotates out mana
     fixture.did,
     applied.indexedOps,
     staleOfflineAttempt.operation,
+    plc.InvalidSignatureError,
   );
 });
 
@@ -307,6 +309,7 @@ test("higher-priority user key supersedes and nullifies a competing Entryway hot
     fixture.did,
     afterSupersede.indexedOps,
     hotAfterSupersede.operation,
+    plc.InvalidSignatureError,
   );
 
   const offlineForkAttempt = await signCompetingOperation({
@@ -318,6 +321,7 @@ test("higher-priority user key supersedes and nullifies a competing Entryway hot
     fixture.did,
     afterSupersede.indexedOps,
     offlineForkAttempt.operation,
+    plc.InvalidSignatureError,
   );
 });
 
@@ -368,6 +372,7 @@ test("operator offline key cannot override a higher-priority user key at index 0
     fixture.did,
     afterUser.indexedOps,
     rawOfflineFork.operation,
+    plc.InvalidSignatureError,
   );
 });
 
@@ -418,6 +423,7 @@ test("superseding helper rejects mismatched predecessor and PLC rejects expired 
     fixture.did,
     oldIndexed,
     lateSupersede.operation,
+    plc.LateRecoveryError,
   );
 });
 
@@ -473,6 +479,7 @@ test("operator offline recovery succeeds for account without user key and report
     fixture.did,
     applied.indexedOps,
     oldHotAttempt.operation,
+    plc.InvalidSignatureError,
   );
 
   // Operator offline recovery refuses keeping the retired hot key or using a
