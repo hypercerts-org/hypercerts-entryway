@@ -79,15 +79,35 @@ test("Drizzle migration folders are present and match between SQLite and Postgre
   const pgMigrations = readMigrationFiles({
     migrationsFolder: "src/database/migrations/postgresql",
   });
-  assert.ok(sqliteMigrations.length >= 2);
+  assert.ok(sqliteMigrations.length >= 3);
   assert.equal(sqliteMigrations.length, pgMigrations.length);
   for (let i = 0; i < sqliteMigrations.length; i++) {
     assert.ok(sqliteMigrations[i].sql.length > 0);
     assert.ok(pgMigrations[i].sql.length > 0);
   }
+  for (const [dialect, migrations] of [
+    ["sqlite", sqliteMigrations],
+    ["postgresql", pgMigrations],
+  ]) {
+    let expectedPrevId = "00000000-0000-0000-0000-000000000000";
+    for (const migration of migrations) {
+      const snapshot = JSON.parse(
+        readFileSync(
+          `src/database/migrations/${dialect}/${migration.name}/snapshot.json`,
+          "utf8",
+        ),
+      );
+      assert.deepEqual(
+        snapshot.prevIds,
+        [expectedPrevId],
+        `${dialect} snapshot ${migration.name} must link to its parent snapshot`,
+      );
+      expectedPrevId = snapshot.id;
+    }
+  }
 });
 
-test("pre-migrator baseline database upgrades via Drizzle migrate() under concurrent startup, preserves data, and matches fresh schema", async (t) => {
+test("pre-migrator PR #101 baseline database upgrades via Drizzle migrate() under concurrent startup, preserves FK-linked data, and matches fresh schema", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "entryway-drizzle-upgrade-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -110,28 +130,21 @@ test("pre-migrator baseline database upgrades via Drizzle migrate() under concur
     readFileSync(`src/database/schema/${backend}.sql`, "utf8"),
   );
 
-  // Simulate an existing pre-migrator database initialized on `main` (no __drizzle_migrations yet),
-  // including a populated cooperative account_departures row that must survive table evolution.
-  const baselineDid = "did:plc:existinguser123456789012";
-  const boolFalse = backend === "postgresql" ? "FALSE" : "0";
+  // Simulate an existing pre-migrator database initialized on 104c7d17..a7c8ee9f (PR #88..#101)
+  // with populated parent and child foreign-key rows (no __drizzle_migrations yet).
   await runRawStatements(upgradedConfig, [
     "CREATE TABLE schema_identity (version INTEGER PRIMARY KEY, identity TEXT NOT NULL)",
     ...splitStatements(baselineDdl),
     "INSERT INTO authority_phase(id, phase, generation) VALUES (1, 'registry-serving', 2)",
     `INSERT INTO schema_identity(version, identity) VALUES (1, '${baseline.hash}')`,
     "INSERT INTO pds_hosts(id, revision, configured_order, association, lifecycle, lifecycle_version, active_revision, staged_revision) VALUES ('pds-legacy', 1, 10, 'associated', 'enabled', 1, 1, 1)",
-    `INSERT INTO pds_host_revisions(host_id, revision, service_did, public_url, internal_url, staged_incoming_migration, configured_order) VALUES ('pds-legacy', 1, 'did:web:legacy.example', 'https://legacy.example/', 'https://legacy-internal.example/', ${boolFalse}, 10)`,
-    `INSERT INTO accounts(did, email, handle, pds_id, status, data, sequence) VALUES ('${baselineDid}', 'existing@example.test', 'existing.test', 'pds-legacy', 'departed', '{"status":"departed"}', 1)`,
-    `INSERT INTO authority_operations(id, kind, request_digest, state, fence, attempt_count, pending, phase, created_at, updated_at) VALUES ('reg-1', 'create', 'd', 'complete', 1, 1, ${boolFalse}, 'complete', 1000, 1000)`,
-    `INSERT INTO authority_operations(id, kind, request_digest, state, fence, attempt_count, pending, phase, created_at, updated_at) VALUES ('sign-1', 'plc-sign', 'd', 'complete', 1, 1, ${boolFalse}, 'complete', 1000, 1000)`,
-    `INSERT INTO authority_operations(id, kind, request_digest, state, fence, attempt_count, pending, phase, created_at, updated_at) VALUES ('settle-1', 'account-departure', 'd', 'complete', 1, 1, ${boolFalse}, 'complete', 1000, 1000)`,
-    `INSERT INTO custody_operations(did, cid, operation) VALUES ('${baselineDid}', 'cid-anchor', '{}')`,
-    `INSERT INTO custody_operations(did, cid, operation) VALUES ('${baselineDid}', 'cid-pred', '{}')`,
-    `INSERT INTO custody_operations(did, cid, operation) VALUES ('${baselineDid}', 'cid-move', '{}')`,
-    `INSERT INTO custody_observations(id, did, directory, value) VALUES ('obs-presign', '${baselineDid}', 'https://plc.example/', '{}')`,
-    `INSERT INTO custody_observations(id, did, directory, value) VALUES ('obs-settle', '${baselineDid}', 'https://plc.example/', '{}')`,
-    `INSERT INTO custody_history(id, did, cid, kind, provenance, at) VALUES ('hist-sign', '${baselineDid}', 'cid-move', 'signed', 'entryway-authorized', '2026-01-01T00:00:00.000Z')`,
-    `INSERT INTO account_departures(did, hosting_generation, source_host_id, source_saved_revision, source_effective_revision, source_service_did, source_plc_endpoint, inactive_request_origin, verifier_policy_generation, verifier_policy_fingerprint, inactive_deactivated_at, placement_anchor_cid, predecessor_cid, move_cid, registration_operation_id, signing_operation_id, settlement_operation_id, signing_event_id, pre_sign_observation_id, observation_id, head_before_cid, head_after_cid, before_read_at_ms, inactive_read_at_ms, after_read_at_ms, settlement_attempt_id, settlement_fence, cutoff_at_ms, proof_version) VALUES ('${baselineDid}', 1, 'pds-legacy', 1, 1, 'did:web:legacy.example', 'https://legacy.example', 'https://legacy-internal.example', 1, 'fp', '2026-01-01T00:00:00.000Z', 'cid-anchor', 'cid-pred', 'cid-move', 'reg-1', 'sign-1', 'settle-1', 'hist-sign', 'obs-presign', 'obs-settle', 'cid-move', 'cid-move', 1000, 1001, 1002, 'attempt-1', 1, 1003, 1)`,
+    "INSERT INTO accounts(did, email, handle, pds_id, status, data, sequence) VALUES ('did:plc:existinguser123456789012', 'existing@example.test', 'existing.test', 'pds-legacy', 'active', '{}', 1)",
+    backend === "sqlite"
+      ? "INSERT INTO \"user\"(id, name, email, emailVerified, createdAt, updatedAt) VALUES ('usr-legacy-1', 'Existing User', 'existing@example.test', 1, 1700000000000, 1700000000000)"
+      : 'INSERT INTO "user"(id, name, email, "emailVerified", "createdAt", "updatedAt") VALUES (\'usr-legacy-1\', \'Existing User\', \'existing@example.test\', true, 1700000000000, 1700000000000)',
+    "INSERT INTO account_bindings(did, user_id) VALUES ('did:plc:existinguser123456789012', 'usr-legacy-1')",
+    "INSERT INTO custody_observations(id, did, directory, value) VALUES ('obs-legacy-1', 'did:plc:existinguser123456789012', 'https://plc.directory', '{}')",
+    "INSERT INTO custody_history(id, did, cid, kind, supporting_observation_id, operation_id, provenance, at) VALUES ('hist-legacy-1', 'did:plc:existinguser123456789012', 'bafyreilegacycid000000000000000000000000000000000000000000', 'genesis', 'obs-legacy-1', NULL, 'observed', '2026-01-01T00:00:00.000Z')",
   ]);
 
   // Two replicas boot concurrently against the pre-migration database.
@@ -162,31 +175,33 @@ test("pre-migrator baseline database upgrades via Drizzle migrate() under concur
     migrations.map((m) => ({ hash: m.hash, name: m.name })),
   );
 
-  // Pre-existing authority phase, PDS host, and account rows survived intact.
+  // Pre-existing authority phase, PDS host, account, binding, and custody rows survived intact.
   const phases = await first.read("authority_phase");
   assert.deepEqual(
     phases.map(({ id, phase, generation }) => ({ id, phase, generation })),
     [{ id: 1, phase: "registry-serving", generation: 2 }],
   );
   assert.equal((await first.read("pds_hosts")).length, 1);
-  assert.equal((await first.read("accounts")).length, 1);
-  const migratedDepartures = await first.read("account_departures");
-  assert.equal(migratedDepartures.length, 1);
-  assert.equal(migratedDepartures[0].did, baselineDid);
-  assert.equal(migratedDepartures[0].custody_kind, "cooperative-plc-sign");
-  assert.equal(migratedDepartures[0].signer_key, null);
-  assert.equal(migratedDepartures[0].signing_operation_id, "sign-1");
-  // User-key-signed departure receipts work immediately on the upgraded schema.
-  await first.insert("account_departures", {
-    ...migratedDepartures[0],
-    hosting_generation: 2,
-    custody_kind: "user-key-signed",
-    signer_key: "did:key:zQ3shokFTS3brHcDQrn82RUDfCZESWL1ZdCEJwekUDPQiYBme",
-    signing_operation_id: null,
-    signing_event_id: null,
-    pre_sign_observation_id: null,
-  });
-  assert.equal((await first.read("account_departures")).length, 2);
+  const accounts = await first.read("accounts");
+  assert.equal(accounts.length, 1);
+  assert.equal(accounts[0].hosting_generation, 1);
+  assert.equal((await first.read("account_bindings")).length, 1);
+  assert.equal((await first.read("custody_observations")).length, 1);
+  assert.equal((await first.read("custody_history")).length, 1);
+
+  // Foreign-key and check constraints remain enforced after migration.
+  await assert.rejects(() =>
+    first.execute(
+      sql`INSERT INTO account_bindings(did, user_id) VALUES ('did:plc:missing000000000000000000', 'usr-legacy-1')`,
+      "run",
+    ),
+  );
+  await assert.rejects(() =>
+    first.execute(
+      sql`UPDATE accounts SET hosting_generation = 0 WHERE did = 'did:plc:existinguser123456789012'`,
+      "run",
+    ),
+  );
 
   // New admin tables work immediately.
   const adminStore = createAdminStore(first);
@@ -268,6 +283,97 @@ test("pre-migrator baseline database upgrades via Drizzle migrate() under concur
   );
 });
 
+test("pre-migrator TECH-690 B1 database bridges into Drizzle migrations without re-running account_departures", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "entryway-drizzle-b1-upgrade-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const config = await testDatabaseConfiguration(join(dir, "b1.sqlite"));
+  const backend = config.backend;
+  const migrations = readMigrationFiles({
+    migrationsFolder: `src/database/migrations/${backend}`,
+  });
+  const baselineDdl = readFileSync(
+    `src/database/migrations/${backend}/${migrations[0].name}/migration.sql`,
+    "utf8",
+  );
+  const departuresDdl = readFileSync(
+    `src/database/migrations/${backend}/${migrations[1].name}/migration.sql`,
+    "utf8",
+  );
+  const b1Hash =
+    backend === "sqlite"
+      ? "1fb66f2d39d0c8fe435014fa16417e86a0539fbc8fa4841e8ba8c934825a43c6"
+      : "c9f51408aa9eae2d6a41772af9df82a191e2dba46054c8292cba79be54a9b8ec";
+  const currentHash = sha256(
+    readFileSync(`src/database/schema/${backend}.sql`, "utf8"),
+  );
+
+  const b1Did = "did:plc:b1user1234567890123456";
+  const boolFalse = backend === "postgresql" ? "FALSE" : "0";
+  await runRawStatements(config, [
+    "CREATE TABLE schema_identity (version INTEGER PRIMARY KEY, identity TEXT NOT NULL)",
+    ...splitStatements(baselineDdl),
+    ...(backend === "sqlite" ? ["PRAGMA foreign_keys = OFF"] : []),
+    ...splitStatements(departuresDdl),
+    ...(backend === "sqlite" ? ["PRAGMA foreign_keys = ON"] : []),
+    "INSERT INTO authority_phase(id, phase, generation) VALUES (1, 'registry-serving', 2)",
+    `INSERT INTO schema_identity(version, identity) VALUES (1, '${b1Hash}')`,
+    "INSERT INTO pds_hosts(id, revision, configured_order, association, lifecycle, lifecycle_version, active_revision, staged_revision) VALUES ('pds-b1', 1, 10, 'associated', 'enabled', 1, 1, 1)",
+    `INSERT INTO pds_host_revisions(host_id, revision, service_did, public_url, internal_url, staged_incoming_migration, configured_order) VALUES ('pds-b1', 1, 'did:web:b1.example', 'https://b1.example/', 'https://b1-internal.example/', ${boolFalse}, 10)`,
+    `INSERT INTO accounts(did, email, handle, pds_id, status, data, sequence, hosting_generation) VALUES ('${b1Did}', 'b1@example.test', 'b1.test', 'pds-b1', 'departed', '{"status":"departed"}', 1, 2)`,
+    `INSERT INTO authority_operations(id, kind, request_digest, state, fence, attempt_count, pending, phase, created_at, updated_at) VALUES ('reg-1', 'create', 'd', 'complete', 1, 1, ${boolFalse}, 'complete', 1000, 1000)`,
+    `INSERT INTO authority_operations(id, kind, request_digest, state, fence, attempt_count, pending, phase, created_at, updated_at) VALUES ('sign-1', 'plc-sign', 'd', 'complete', 1, 1, ${boolFalse}, 'complete', 1000, 1000)`,
+    `INSERT INTO authority_operations(id, kind, request_digest, state, fence, attempt_count, pending, phase, created_at, updated_at) VALUES ('settle-1', 'account-departure', 'd', 'complete', 1, 1, ${boolFalse}, 'complete', 1000, 1000)`,
+    `INSERT INTO custody_operations(did, cid, operation) VALUES ('${b1Did}', 'cid-anchor', '{}')`,
+    `INSERT INTO custody_operations(did, cid, operation) VALUES ('${b1Did}', 'cid-pred', '{}')`,
+    `INSERT INTO custody_operations(did, cid, operation) VALUES ('${b1Did}', 'cid-move', '{}')`,
+    `INSERT INTO custody_observations(id, did, directory, value) VALUES ('obs-presign', '${b1Did}', 'https://plc.example/', '{}')`,
+    `INSERT INTO custody_observations(id, did, directory, value) VALUES ('obs-settle', '${b1Did}', 'https://plc.example/', '{}')`,
+    `INSERT INTO custody_history(id, did, cid, kind, provenance, at) VALUES ('hist-sign', '${b1Did}', 'cid-move', 'signed', 'entryway-authorized', '2026-01-01T00:00:00.000Z')`,
+    `INSERT INTO account_departures(did, hosting_generation, source_host_id, source_saved_revision, source_effective_revision, source_service_did, source_plc_endpoint, inactive_request_origin, verifier_policy_generation, verifier_policy_fingerprint, inactive_deactivated_at, placement_anchor_cid, predecessor_cid, move_cid, registration_operation_id, signing_operation_id, settlement_operation_id, signing_event_id, pre_sign_observation_id, observation_id, head_before_cid, head_after_cid, before_read_at_ms, inactive_read_at_ms, after_read_at_ms, settlement_attempt_id, settlement_fence, cutoff_at_ms, proof_version) VALUES ('${b1Did}', 1, 'pds-b1', 1, 1, 'did:web:b1.example', 'https://b1.example', 'https://b1-internal.example', 1, 'fp', '2026-01-01T00:00:00.000Z', 'cid-anchor', 'cid-pred', 'cid-move', 'reg-1', 'sign-1', 'settle-1', 'hist-sign', 'obs-presign', 'obs-settle', 'cid-move', 'cid-move', 1000, 1001, 1002, 'attempt-1', 1, 1003, 1)`,
+  ]);
+
+  const db = await openDatabase(config);
+  t.after(() => db.close());
+
+  const idRows = (
+    await db.execute(sql`SELECT version, identity FROM schema_identity`, "all")
+  ).rows;
+  assert.deepEqual(idRows, [{ version: 1, identity: currentHash }]);
+
+  const appliedRows = (
+    await db.execute(
+      sql`SELECT hash, name FROM __drizzle_migrations ORDER BY id`,
+      "all",
+    )
+  ).rows;
+  assert.deepEqual(
+    appliedRows.map((row) => ({ hash: row.hash, name: row.name })),
+    migrations.map((m) => ({ hash: m.hash, name: m.name })),
+  );
+
+  const accounts = await db.read("accounts");
+  assert.equal(accounts.length, 1);
+  assert.equal(accounts[0].hosting_generation, 2);
+  const migratedDepartures = await db.read("account_departures");
+  assert.equal(migratedDepartures.length, 1);
+  assert.equal(migratedDepartures[0].did, b1Did);
+  assert.equal(migratedDepartures[0].custody_kind, "cooperative-plc-sign");
+  assert.equal(migratedDepartures[0].signer_key, null);
+  assert.equal(migratedDepartures[0].signing_operation_id, "sign-1");
+  // User-key-signed departure receipts work immediately on the upgraded schema.
+  await db.insert("account_departures", {
+    ...migratedDepartures[0],
+    hosting_generation: 2,
+    custody_kind: "user-key-signed",
+    signer_key: "did:key:zQ3shokFTS3brHcDQrn82RUDfCZESWL1ZdCEJwekUDPQiYBme",
+    signing_operation_id: null,
+    signing_event_id: null,
+    pre_sign_observation_id: null,
+  });
+  assert.equal((await db.read("account_departures")).length, 2);
+});
+
 test("unknown or tampered schema_identity fails closed with SchemaConflict", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "entryway-drizzle-unknown-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -340,4 +446,209 @@ test("interrupted baseline upgrade and interrupted fresh initialization recover 
     )
   ).rows;
   assert.deepEqual(freshIdRows, [{ version: 1, identity: currentHash }]);
+});
+
+test("databases initialized on PR #102 two-record ledger start cleanly and normalize to the canonical history without replaying earlier DDL", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "entryway-drizzle-pr102-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const config = await testDatabaseConfiguration(join(dir, "pr102.sqlite"));
+  const backend = config.backend;
+  const migrations = readMigrationFiles({
+    migrationsFolder: `src/database/migrations/${backend}`,
+  });
+  const pr102ExportedIdentity =
+    backend === "sqlite"
+      ? "95def1b10da9cba740ca7fe57ca8093c48ff9fead5ce161f826c3566273ec9b3"
+      : "7e98da4259e81f867dbe3178e463a29e12ead3e6dee139ae9471fc6f54852926";
+  const currentHash = sha256(
+    readFileSync(`src/database/schema/${backend}.sql`, "utf8"),
+  );
+  const pr102Ddls = migrations
+    .slice(0, 3)
+    .flatMap((migration) =>
+      splitStatements(
+        readFileSync(
+          `src/database/migrations/${backend}/${migration.name}/migration.sql`,
+          "utf8",
+        ),
+      ),
+    );
+  const legacyEntries =
+    backend === "sqlite"
+      ? [
+          {
+            name: "20261209095345_baseline",
+            hash: "1fb66f2d39d0c8fe435014fa16417e86a0539fbc8fa4841e8ba8c934825a43c6",
+            createdAt: 1796810025000,
+          },
+          {
+            name: "20261209095348_admin_interface",
+            hash: "2caebf599c3bba949615bee9e384638c8dcae3c92900d7adffb0832fd1033d2d",
+            createdAt: 1796810028000,
+          },
+        ]
+      : [
+          {
+            name: "20261209095346_baseline",
+            hash: "c9f51408aa9eae2d6a41772af9df82a191e2dba46054c8292cba79be54a9b8ec",
+            createdAt: 1796810026000,
+          },
+          {
+            name: "20261209095349_admin_interface",
+            hash: "f50e2d7b5bdc8a54f4a23e65b6e674e87a73101cfc6654081ecca95e53403b98",
+            createdAt: 1796810029000,
+          },
+        ];
+
+  const seedPr102Database = async (targetConfig, entries) => {
+    const ledgerDdl =
+      backend === "sqlite"
+        ? "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash text NOT NULL, created_at numeric, name text, applied_at TEXT)"
+        : "CREATE TABLE __drizzle_migrations (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint, name text, applied_at timestamp with time zone DEFAULT now())";
+    const ledgerInsert =
+      backend === "sqlite"
+        ? `INSERT INTO __drizzle_migrations ("hash", "created_at", "name", "applied_at") VALUES ('${entries[0].hash}', ${entries[0].createdAt}, '${entries[0].name}', '2026-12-09T10:28:57.000Z'), ('${entries[1].hash}', ${entries[1].createdAt}, '${entries[1].name}', '2026-12-09T10:28:57.000Z')`
+        : `INSERT INTO __drizzle_migrations ("hash", "created_at", "name") VALUES ('${entries[0].hash}', ${entries[0].createdAt}, '${entries[0].name}'), ('${entries[1].hash}', ${entries[1].createdAt}, '${entries[1].name}')`;
+    await runRawStatements(targetConfig, [
+      "CREATE TABLE schema_identity (version INTEGER PRIMARY KEY, identity TEXT NOT NULL)",
+      ...pr102Ddls,
+      "INSERT INTO authority_phase(id, phase, generation) VALUES (1, 'registry-serving', 2)",
+      `INSERT INTO schema_identity(version, identity) VALUES (1, '${pr102ExportedIdentity}')`,
+      ledgerDdl,
+      ledgerInsert,
+      "INSERT INTO admins(did, added_by_did, created_at) VALUES ('did:plc:pr102admin12345678901234', NULL, 1796810029000)",
+      "INSERT INTO pds_hosts(id, revision, configured_order, association, lifecycle, lifecycle_version, active_revision, staged_revision) VALUES ('pds-pr102', 1, 10, 'associated', 'enabled', 1, 1, 1)",
+      "INSERT INTO accounts(did, email, handle, pds_id, status, data, sequence, hosting_generation) VALUES ('did:plc:pr102user123456789012345', 'pr102@example.test', 'pr102.test', 'pds-pr102', 'active', '{}', 1, 3)",
+    ]);
+  };
+
+  await seedPr102Database(config, legacyEntries);
+
+  // Two replicas boot concurrently against the PR #102 database.
+  const [first, second] = await Promise.all([
+    openDatabase(config),
+    openDatabase(config),
+  ]);
+  t.after(() => first.close());
+  t.after(() => second.close());
+
+  const idRows = (
+    await first.execute(
+      sql`SELECT version, identity FROM schema_identity`,
+      "all",
+    )
+  ).rows;
+  assert.deepEqual(idRows, [{ version: 1, identity: currentHash }]);
+
+  const appliedRows = (
+    await first.execute(
+      sql`SELECT hash, name FROM __drizzle_migrations ORDER BY id`,
+      "all",
+    )
+  ).rows;
+  assert.deepEqual(
+    appliedRows.map((row) => ({ hash: row.hash, name: row.name })),
+    migrations.map((m) => ({ hash: m.hash, name: m.name })),
+  );
+  const accounts = await first.read("accounts");
+  assert.equal(accounts.length, 1);
+  assert.equal(accounts[0].hosting_generation, 3);
+  assert.equal(
+    (await first.read("admins"))[0]?.did,
+    "did:plc:pr102admin12345678901234",
+  );
+  assert.equal((await first.read("account_departure_holds")).length, 0);
+
+  // Tampering with either PR #102 ledger entry still fails closed.
+  const tamperedConfig = await testDatabaseConfiguration(
+    join(dir, "pr102-tampered.sqlite"),
+  );
+  await seedPr102Database(tamperedConfig, [
+    legacyEntries[0],
+    { ...legacyEntries[1], hash: "0".repeat(64) },
+  ]);
+  await assert.rejects(() => openDatabase(tamperedConfig), {
+    code: "SchemaConflict",
+  });
+});
+
+test("SQLite refuses pre-migrator and interrupted upgrades when foreign-key violations exist", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "entryway-drizzle-fk-corrupt-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const legacyConfig = await testDatabaseConfiguration(
+    join(dir, "legacy-corrupt.sqlite"),
+  );
+  if (legacyConfig.backend !== "sqlite") {
+    t.skip("SQLite-only foreign-key pragma regression test");
+    return;
+  }
+
+  const migrations = readMigrationFiles({
+    migrationsFolder: "src/database/migrations/sqlite",
+  });
+  const baseline = migrations[0];
+  const baselineDdl = readFileSync(
+    `src/database/migrations/sqlite/${baseline.name}/migration.sql`,
+    "utf8",
+  );
+
+  // Case 1: Pre-existing orphaned session row in a PR #101 database fails closed before mutating the DB.
+  await runRawStatements(legacyConfig, [
+    "CREATE TABLE schema_identity (version INTEGER PRIMARY KEY, identity TEXT NOT NULL)",
+    ...splitStatements(baselineDdl),
+    "INSERT INTO authority_phase(id, phase, generation) VALUES (1, 'registry-serving', 2)",
+    `INSERT INTO schema_identity(version, identity) VALUES (1, '${baseline.hash}')`,
+    "PRAGMA foreign_keys = OFF",
+    "INSERT INTO session(id, expiresAt, token, createdAt, updatedAt, userId) VALUES ('sess-orphan', 1900000000000, 'tok-orphan', 1700000000000, 1700000000000, 'usr-missing')",
+    "PRAGMA foreign_keys = ON",
+  ]);
+  await assert.rejects(() => openDatabase(legacyConfig), {
+    code: "SchemaConflict",
+  });
+  const rawLegacy = new Database(legacyConfig.path);
+  try {
+    assert.equal(
+      rawLegacy
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '__drizzle_migrations'",
+        )
+        .all().length,
+      0,
+    );
+    assert.deepEqual(
+      rawLegacy.prepare("SELECT version, identity FROM schema_identity").all(),
+      [{ version: 1, identity: baseline.hash }],
+    );
+  } finally {
+    rawLegacy.close();
+  }
+
+  // Case 2: An interrupted upgrade whose migrations committed while an orphan exists must not finalize on restart.
+  const interruptedConfig = await testDatabaseConfiguration(
+    join(dir, "interrupted-corrupt.sqlite"),
+  );
+  const db = await openDatabase(interruptedConfig);
+  await db.close();
+  await runRawStatements(interruptedConfig, [
+    "PRAGMA foreign_keys = OFF",
+    "INSERT INTO session(id, expiresAt, token, createdAt, updatedAt, userId) VALUES ('sess-orphan', 1900000000000, 'tok-orphan', 1700000000000, 1700000000000, 'usr-missing')",
+    "PRAGMA foreign_keys = ON",
+    `UPDATE schema_identity SET identity = '${baseline.hash}' WHERE version = 1`,
+  ]);
+  await assert.rejects(() => openDatabase(interruptedConfig), {
+    code: "SchemaConflict",
+  });
+  const rawInterrupted = new Database(interruptedConfig.path);
+  try {
+    assert.deepEqual(
+      rawInterrupted
+        .prepare("SELECT version, identity FROM schema_identity")
+        .all(),
+      [{ version: 1, identity: baseline.hash }],
+    );
+  } finally {
+    rawInterrupted.close();
+  }
 });

@@ -110,8 +110,7 @@ export async function readDepartureSourceAccountInfo({
     effectiveRevision,
   );
   if (
-    !credentials ||
-    credentials.url !== authorized.url ||
+    credentials?.url !== authorized.url ||
     credentials.internalUrl !== authorized.internalUrl ||
     credentials.did !== authorized.did ||
     typeof credentials.adminPassword !== "string" ||

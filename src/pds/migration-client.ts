@@ -232,7 +232,7 @@ export class PdsMigrationClient {
         },
         // An isolated, drained allocation has no published identity binding. A new
         // public key may be allocated; the original secret never leaves its PDS.
-        observe: async () => ({ state: "replay-safe" }),
+        observe: () => Promise.resolve({ state: "replay-safe" }),
       },
     );
     return result.signingKey;
@@ -271,7 +271,7 @@ export class PdsMigrationClient {
             return invalid();
           return { kemKey: value.kemKey };
         },
-        observe: async () => ({ state: "replay-safe" }),
+        observe: () => Promise.resolve({ state: "replay-safe" }),
       },
     );
     return result.kemKey ?? undefined;

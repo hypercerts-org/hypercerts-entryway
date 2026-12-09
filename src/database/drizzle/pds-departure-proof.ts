@@ -218,19 +218,40 @@ function assertHoldEvidence(
     unmapped();
   const account = context.accountsByDid.get(hold.did);
   const accountData = account && object(account.data);
-  const validStatus =
-    account?.status === "active" || account?.status === "deactivated";
   if (
     !account ||
     !accountData ||
-    !validStatus ||
-    account.pds_id !== hold.source_host_id ||
-    account.hosting_generation !== hold.hosting_generation ||
     accountData.status !== account.status ||
-    accountData.pdsId !== hold.source_host_id ||
-    accountData.pdsRevision !== hold.source_revision
+    hold.hosting_generation < 1 ||
+    hold.hosting_generation > account.hosting_generation
   )
     unmapped();
+  if (hold.hosting_generation === account.hosting_generation) {
+    // Current-generation hold: active, deactivated, or later deleted on the
+    // held host. Settled departure and hold cannot coexist on one generation.
+    const validCurrentStatus =
+      account.status === "active" ||
+      account.status === "deactivated" ||
+      account.status === "deleted";
+    if (
+      !validCurrentStatus ||
+      account.pds_id !== hold.source_host_id ||
+      accountData.pdsId !== hold.source_host_id ||
+      accountData.pdsRevision !== hold.source_revision
+    )
+      unmapped();
+    return;
+  }
+  // Historical hold superseded by a newer hosting generation (for example, an
+  // owner-authorized migration): preserve the source-host placement reference
+  // without failing unrelated hosts.
+  const validHistoricalStatus =
+    account.status === "active" ||
+    account.status === "deactivated" ||
+    account.status === "deleted" ||
+    account.status === "departed" ||
+    account.status === "provisioning";
+  if (!validHistoricalStatus) unmapped();
 }
 
 function assertCooperativeProvenance(

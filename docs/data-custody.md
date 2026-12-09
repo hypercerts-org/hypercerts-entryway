@@ -338,7 +338,7 @@ The database, verification, and reconciliation layers implement departure storag
   - Configure retired managed keys with `historicalPlcRotationKeyDids` (`HISTORICAL_PLC_ROTATION_KEY_DIDS`) and `historicalPlcRecoveryKeyDids` (`HISTORICAL_PLC_RECOVERY_KEY_DIDS`).
   - Any active pre-move rotation key outside managed keys and pre-move verification methods qualifies as a user rotation key.
   - Cooperative and user-key-signed departures may retain attributed user rotation keys in post-move `rotationKeys`, never in post-move verification methods.
-  - Moves signed with an operator offline key or unrecorded hot key never settle as `user-key-signed` and persist a hold instead.
+  - Moves signed with an operator offline key or a known managed hot key without an Entryway signing record never settle as `user-key-signed` and persist a hold instead. Retired post-genesis managed hot keys must be listed in `HISTORICAL_PLC_ROTATION_KEY_DIDS` so they are excluded from user-key attribution.
 - **Detection triggers.** Entryway detects silent departures without fleet-wide PLC polling:
   - **Operator on-demand.** `observeDeparture(did)` verifies both cooperative and user-key-signed departures for any nominated DID.
   - **Host-drain pre-check.** The drain worker runs a bounded per-account departure check before starting an unstarted drain move. Silently departed or held accounts cancel out of the drain before migration runs.
@@ -354,7 +354,7 @@ The database, verification, and reconciliation layers implement departure storag
   - **Qualifying signals.** A signal occurs when the PLC endpoint leaves the managed host, or when an `active` account's source PDS is deactivated.
   - **Partial moves.** Verification holds accounts whose PLC moved while the source PDS stays active or absent, or whose PLC head changes during the bracket. It also holds active accounts whose source PDS deactivates while PLC still points at the managed host.
   - **Non-initial generations.** Verification holds accounts moved between managed hosts (including drained accounts), incoming arrivals, external imports, and accounts that return and depart again.
-  - **Unqualified signers and retained keys.** Verification holds operator-offline-key-signed moves, unrecorded hot-key moves, and departures retaining any managed key or pre-move verification method key.
+  - **Unqualified signers and retained keys.** Verification holds operator-offline-key-signed moves, moves signed by a known managed hot key without an Entryway signing record, and departures retaining any managed key or pre-move verification method key.
   - **Exclusions and lifecycle.** Entryway excludes `provisioning` accounts, accounts with active transfers or reservations, and accounts on unassociated hosts without creating a hold. Holds never auto-resolve or auto-expire; operators must reconcile them explicitly.
 - **Hosts.** Departure receipts and active holds protect source hosts during drains and retirement:
   - **Drain exclusion.** Host drains never select `departed` accounts or accounts with an active hold on `(did, hosting_generation)`. Drain admission refuses held accounts and cancels pre-existing unstarted drain items without mutating the account row.
