@@ -287,10 +287,11 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
         active: true,
         savepoint: 0,
         execute: async (query) => {
-          const result = await orm.execute(query);
-          // Drizzle supplies its own parser for raw execute results. Normalize
-          // bounded int8 counters/clocks here as well as schema-decoded reads.
-          const rows = (result.rows as Record<string, unknown>[]).map((row) =>
+          const result = await orm.execute<Record<string, unknown>>(query);
+          // Drizzle rc.6+ honors the pool's oid 20 parser on raw execute;
+          // retain the safe-integer check so int8 counters/clocks stay
+          // normalized even if a string or bigint value arrives.
+          const rows = result.rows.map((row) =>
             Object.fromEntries(
               result.fields.map((field) => {
                 const value = row[field.name];
@@ -523,12 +524,12 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
                 .update(sqliteSchema[name] as SQLiteTable)
                 .set(value)
                 .where(where)
-                .returning({ changed: sql<number>`1` })
+                .returning({ changed: sql<number>`1`.mapWith(Number) })
             : await current.orm
                 .update(postgresSchema[name] as PgTable)
                 .set(value)
                 .where(where)
-                .returning({ changed: sql<number>`1` });
+                .returning({ changed: sql<number>`1`.mapWith(Number) });
         return result.length;
       });
     },
@@ -539,11 +540,11 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
             ? await current.orm
                 .delete(sqliteSchema[name] as SQLiteTable)
                 .where(where)
-                .returning({ changed: sql<number>`1` })
+                .returning({ changed: sql<number>`1`.mapWith(Number) })
             : await current.orm
                 .delete(postgresSchema[name] as PgTable)
                 .where(where)
-                .returning({ changed: sql<number>`1` });
+                .returning({ changed: sql<number>`1`.mapWith(Number) });
         return result.length;
       });
     },
