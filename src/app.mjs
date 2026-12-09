@@ -82,7 +82,10 @@ export async function createApp({
   app.get("/.well-known/atproto-did", async (req, res, next) => {
     try {
       const account = await accounts.get(req.hostname);
-      if (!account || ["deleted", "provisioning"].includes(account.status))
+      if (
+        !account ||
+        ["deleted", "provisioning", "departed"].includes(account.status)
+      )
         return res.sendStatus(404);
       res.type("text/plain").send(account.did);
     } catch (error) {

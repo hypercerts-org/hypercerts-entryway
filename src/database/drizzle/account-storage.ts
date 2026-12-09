@@ -1,5 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, isNotNull, ne, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import {
   assertAccountShape,
   assertBindingMatchesAccount,
@@ -241,14 +251,22 @@ export function createAccountStorage(
     claims: readonly { did: string; purpose: string }[],
     did: string,
   ) => {
-    for (const claim of claims)
-      if (
-        claim.did !== did &&
-        claim.purpose === "primary" &&
-        (await accountByDid(claim.did))?.status === "departed"
-      )
-        return true;
-    return false;
+    const foreignPrimaryDids = [
+      ...new Set(
+        claims
+          .filter((claim) => claim.did !== did && claim.purpose === "primary")
+          .map((claim) => claim.did),
+      ),
+    ];
+    if (!foreignPrimaryDids.length) return false;
+    const rows = await db.read("accounts", {
+      where: and(
+        inArray(t.accounts.did, foreignPrimaryDids),
+        eq(t.accounts.status, "departed"),
+      ),
+      limit: 1,
+    });
+    return rows.length > 0;
   };
   const reserveEmail = async (
     email: string,
@@ -494,7 +512,6 @@ export function createAccountStorage(
   ): Promise<string> =>
     db.transact(async () => {
       const row = assertBindingMatchesAccount(await getByDid(input.did), input);
-      assertNotDeparted(row.status);
       const user = await one("user", eq(t.user.id, input.userId));
       if (!user || user.email !== row.email || !user.emailVerified)
         throw new DomainError(
@@ -539,7 +556,6 @@ export function createAccountStorage(
   const rebindVerifiedIdentity = async (input: BindVerifiedIdentity) =>
     db.transact(async () => {
       const row = assertBindingMatchesAccount(await getByDid(input.did), input);
-      assertNotDeparted(row.status);
       const user = await one("user", eq(t.user.id, input.userId));
       if (!user?.emailVerified || user.email !== row.email)
         throw new DomainError(
@@ -593,7 +609,6 @@ export function createAccountStorage(
   ): Promise<string> =>
     db.transact(async () => {
       const row = assertBindingMatchesAccount(await getByDid(input.did), input);
-      assertNotDeparted(row.status);
       const userId = await ensureVerifiedEmailUser(row.email);
       return bindVerifiedIdentity({
         did: row.did,
@@ -631,6 +646,7 @@ export function createAccountStorage(
       ]);
       const sharedEmailConflict =
         emailClaims.some((claim) => claim.purpose !== "primary") ||
+        (await hasForeignDepartedPrimary(emailClaims, input.did)) ||
         emailReservations.some(
           (reservation) =>
             reservation.state !== "complete" &&

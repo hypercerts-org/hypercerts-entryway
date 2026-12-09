@@ -6,6 +6,7 @@ import {
 import { importJWK, jwtVerify, SignJWT } from "jose";
 import { HttpError } from "../http/http-error.mjs";
 import {
+  invalidateLegacyFamilies,
   invalidateLegacyFamily,
   listLegacyApps,
   removeLegacyApps,
@@ -271,7 +272,7 @@ export async function createLegacy({ db, config, accounts }) {
     emailConfirmed: account.emailVerified !== false,
     didDoc: await accounts.plcClient.getDocument(account.did),
     active: account.status === "active",
-    ...(account.status !== "active" ? { status: account.status } : {}),
+    ...(account.status === "deactivated" ? { status: "deactivated" } : {}),
   });
   const tokensFor = async (family, refreshId, issuedAt) => {
     const base = (scope, typ, audience, id, expiresAt) =>
@@ -566,12 +567,7 @@ export async function createLegacy({ db, config, accounts }) {
     ).join("");
     const createdAt = new Date().toISOString();
     await transaction(async () => {
-      if ((await accounts.get(did))?.status === "departed")
-        throw new HttpError(
-          403,
-          "AccountUnavailable",
-          "Account is unavailable",
-        );
+      await accountFor(did);
       const existing = await appsFor(did);
       if (existing.some(({ value }) => value.name === normalizedName))
         throw new HttpError(
@@ -708,8 +704,12 @@ export async function createLegacy({ db, config, accounts }) {
     },
     /** Must run inside the caller's authority transaction. */
     async revoke(familyIds, reason) {
-      for (const id of familyIds)
-        await invalidateLegacyFamily(db, await get("sessions", id), reason);
+      const rows = await db.getMany("legacy:sessions", familyIds);
+      await invalidateLegacyFamilies(
+        db,
+        rows.map(({ value }) => value),
+        reason,
+      );
     },
     /** Signature, type, issuer and audience only, tolerating expiry: names the
      * family a genuine credential claims, so the caller can tell whether it is

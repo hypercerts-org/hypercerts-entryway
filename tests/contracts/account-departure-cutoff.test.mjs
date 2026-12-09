@@ -1,18 +1,26 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import test from "node:test";
+import { Secp256k1Keypair } from "@atproto/crypto";
+import { createServiceJwt } from "@atproto/xrpc-server";
+import * as plc from "@did-plc/lib";
 import { asc, eq } from "drizzle-orm";
 import { decodeJwt } from "jose";
 import { createProtocolChallenges } from "../../dist/src/accounts/challenges.mjs";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createSecurityPrimitives } from "../../dist/src/accounts/security-primitives.mjs";
+import { mountXrpc } from "../../dist/src/compose-protocol.mjs";
 import { createAccountAuthority } from "../../dist/src/database/drizzle/account-authority.mjs";
 import { revokeDepartedAccountAuthority } from "../../dist/src/database/drizzle/account-departure-cutoff.js";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
+import { createDeletion } from "../../dist/src/features/account-deletion/delete-account.mjs";
 import { createAccountRecovery } from "../../dist/src/features/account-recovery/recover-account.mjs";
+import { createInvites } from "../../dist/src/features/account-registration/invites.mjs";
+import { createStatusChange } from "../../dist/src/features/account-settings/change-status.mjs";
 import { createLegacy } from "../../dist/src/oauth/legacy-credentials.mjs";
+import { createPlcOperations } from "../../dist/src/plc/operations.js";
 import { createApprovedOAuthToken } from "../support/approved-oauth-token.mjs";
 import {
   browserSession,
@@ -171,6 +179,9 @@ async function fixture(t) {
   });
   return {
     db,
+    config,
+    seeded,
+    ownership,
     storage,
     insert,
     accounts,
@@ -203,6 +214,9 @@ async function seedAuthority(f, row, backupAddress, destination) {
   } = f;
   await db.set("security:versions", did, 3);
   await db.set("security:revoked-at", did, 1);
+  await db.set("security:deletion-authorizations", did, {
+    operationId: `del-op/${did}`,
+  });
   await authority.addBackupEmail(did, backupAddress);
   await authority.reservePendingEmail({
     did,
@@ -213,6 +227,9 @@ async function seedAuthority(f, row, backupAddress, destination) {
   });
   await legacy.setPassword(did, password);
   const app = await legacy.createAppPassword(did, { name: "Fixture app" });
+  const secondApp = await legacy.createAppPassword(did, {
+    name: "Second fixture app",
+  });
   const mainSession = await legacy.createSession({ identifier: did, password });
   const appSession = await legacy.createSession({
     identifier: did,
@@ -222,11 +239,14 @@ async function seedAuthority(f, row, backupAddress, destination) {
   await stores.setAuthorizedClient(did, clientId, {
     authorizedScopes: ["atproto"],
   });
+  await stores.setAuthorizedClient(did, `${clientId}-2`, {
+    authorizedScopes: ["atproto"],
+  });
   await db.set("oauth:grant-generations", did, `initial/${did}`);
   await createApprovedOAuthToken(
     stores,
     `token/${did}`,
-    { did, clientId },
+    { did, clientId, code: `token-code/${did}` },
     `refresh/${did}`,
   );
   await stores.rotateToken(
@@ -255,6 +275,8 @@ async function seedAuthority(f, row, backupAddress, destination) {
   const subject = `${did}:${row.email}`;
   await protocol.sendCode("plc-operation", subject, row.email, "email", did);
   return {
+    app,
+    secondApp,
     mainSession,
     appSession,
     tokens,
@@ -419,6 +441,7 @@ test("DID cutoff commits only local selected authority and preserves shared stat
     ["oauth:grants", did],
     ["oauth:grant-generations", did],
     ["legacy:passwords", did],
+    ["security:deletion-authorizations", did],
     ["security:pending-email", did],
     ["security:versions", did],
   ]);
@@ -482,6 +505,36 @@ test("DID cutoff commits only local selected authority and preserves shared stat
       error: "ExpiredToken",
     });
   }
+  await assert.rejects(f.legacy.createSession({ identifier: did, password }), {
+    error: "AuthenticationRequired",
+  });
+  await assert.rejects(
+    f.legacy.createSession({
+      identifier: did,
+      password: departingAuthority.app.password,
+    }),
+    { error: "AuthenticationRequired" },
+  );
+  assert.equal(await f.legacy.verifyPassword(did, password), false);
+  assert.equal(await db.get("security:deletion-authorizations", did), null);
+  assert.deepEqual(
+    await db.get("security:deletion-authorizations", sibling.did),
+    { operationId: `del-op/${sibling.did}` },
+  );
+  const browserActor = (targetDid) => ({
+    did: targetDid,
+    kind: "better-auth",
+    userId,
+    sessionId,
+    authenticatedAt: new Date(),
+  });
+  await assert.rejects(f.proofs.principal(browserActor(did)), {
+    error: "AccountNotFound",
+  });
+  assert.equal(
+    (await f.proofs.principal(browserActor(sibling.did))).did,
+    sibling.did,
+  );
   await assertProofsRefused(f, departingAuthority, did);
   assert.equal(
     (await f.legacy.refreshSession(siblingAuthority.mainSession.refreshJwt))
@@ -590,7 +643,7 @@ test("normal deactivation is not departure and an existing sibling retains its c
   assert.equal(await legacy.hasPassword(departing.did), true);
   assert.equal(
     (await legacy.listAppPasswords(departing.did)).passwords.length,
-    1,
+    2,
   );
   assert.equal(await stores.getDeviceAccount(deviceId, departing.did), null);
   assert.equal(await authority.hasLiveSession(sessionId, userId), false);
@@ -637,7 +690,7 @@ test("ordinary local revocation refuses missing targets without mutating authori
     await db.set("security:versions", did, 3);
   }
   const before = await snapshot(db);
-  for (const did of ["", undefined]) {
+  for (const did of ["", undefined, departing.handle]) {
     await assert.rejects(authority.revokeLocal(did), {
       error: "AccountNotFound",
     });
@@ -686,6 +739,7 @@ test("persisted departed status fences even intact DID proofs and authority writ
   const {
     db,
     departing,
+    sibling,
     storage,
     authority,
     legacy,
@@ -695,6 +749,10 @@ test("persisted departed status fences even intact DID proofs and authority writ
   } = f;
   const { did } = departing;
   const issued = await seedAuthority(f, departing, backup, pendingEmail);
+  await stores.upsertDeviceAccount(deviceId, sibling.did);
+  const verifiedAccess = await legacy.verifyAccess(
+    issued.mainSession.accessJwt,
+  );
   const prepared = await legacy.arrivalSessions.prepare({
     did,
     pdsId: source.id,
@@ -705,8 +763,30 @@ test("persisted departed status fences even intact DID proofs and authority writ
     entryDevice: deviceId,
   });
   assert.equal((await authority.pendingEmail(did)).email, pendingEmail);
+  const limitsBefore = await db.list("security:limits");
   await f.markDeparted(did); // No cutoff; proofs remain current and unconsumed.
+  assert.equal(await authority.pendingEmail(did), null);
+  assert.equal(
+    (await db.get("security:pending-email", did)).email,
+    pendingEmail,
+  );
+  assert.deepEqual(await storage.getEmailClaim(pendingEmail), {
+    did,
+    purpose: "pending",
+  });
+  // Expired pending email on a departed DID also returns null without mutating.
+  await db.set("security:pending-email", did, {
+    ...(await db.get("security:pending-email", did)),
+    expiresAt: Date.now() - 10_000,
+  });
+  assert.equal(await authority.pendingEmail(did), null);
+  assert.ok(await db.get("security:pending-email", did));
+  assert.deepEqual(await storage.getEmailClaim(pendingEmail), {
+    did,
+    purpose: "pending",
+  });
   await assertProofsRefused(f, issued, did);
+  assert.deepEqual(await db.list("security:limits"), limitsBefore);
   const forbidden = { error: "AccountNotFound" };
   await assert.rejects(
     authority.addBackupEmail(did, "late@example.test"),
@@ -717,21 +797,79 @@ test("persisted departed status fences even intact DID proofs and authority writ
     authority.reservePendingEmail({ did, email: "late@example.test" }),
     forbidden,
   );
+  await assert.rejects(
+    authority.commitEmailChange({
+      did,
+      email: "late-commit@example.test",
+      previousEmail: email,
+      recovery: false,
+      verified: true,
+    }),
+    forbidden,
+  );
+  await assert.rejects(authority.confirmEmail({ did, email }), forbidden);
   await assert.rejects(authority.revokeLocal(did), forbidden);
   await assert.rejects(authority.clearDeletedAccountRecovery(did), forbidden);
+  const departingActor = {
+    did,
+    kind: "better-auth",
+    userId,
+    sessionId,
+    authenticatedAt: new Date(),
+  };
+  await assert.rejects(proofs.principal(departingActor), forbidden);
+  await assert.rejects(
+    proofs.completeReconfirm(departingActor, issued.tokens["password-reset"]),
+    forbidden,
+  );
+  await assert.rejects(
+    storage.reserveExternalMigration({
+      workflowId: "wf-foreign-departed",
+      did: "did:plc:eeeeeeeeeeeeeeeeeeeeeeee",
+      handle: "foreign.example.test",
+      userId,
+      sessionId,
+      targetPdsId: source.id,
+      targetPdsUrl: source.url,
+      targetPdsRevision: (await f.seeded.registry.readHost(source.id))
+        .activeRevision,
+      sourcePds: "https://external.example.test",
+    }),
+    { code: "EmailNotAvailable" },
+  );
   await assert.rejects(storage.bindVerifiedIdentity({ did, email, userId }), {
-    code: "IdentityConflict",
+    code: "AccountNotFound",
   });
   await assert.rejects(storage.rebindVerifiedIdentity({ did, email, userId }), {
-    code: "IdentityConflict",
+    code: "AccountNotFound",
   });
   await assert.rejects(storage.bindAccountToVerifiedEmailUser({ did, email }), {
-    code: "IdentityConflict",
+    code: "AccountNotFound",
   });
   await assert.rejects(storage.bindPlacedAccount(did, userId), {
     code: "IdentityConflict",
   });
   await assert.rejects(legacy.setPassword(did, password), {
+    error: "AccountUnavailable",
+  });
+  await assert.rejects(legacy.verifyAccess(issued.mainSession.accessJwt), {
+    error: "AccountUnavailable",
+  });
+  await assert.rejects(legacy.assertAccessCurrent(verifiedAccess), {
+    error: "AccountUnavailable",
+  });
+  await assert.rejects(legacy.createSession({ identifier: did, password }), {
+    error: "AccountUnavailable",
+  });
+  await assert.rejects(
+    legacy.createSession({
+      identifier: did,
+      password: issued.app.password,
+    }),
+    { error: "AccountUnavailable" },
+  );
+  assert.equal(await legacy.verifyPassword(did, password), false);
+  await assert.rejects(legacy.createAccountSession(did), {
     error: "AccountUnavailable",
   });
   await assert.rejects(legacy.refreshSession(issued.mainSession.refreshJwt), {
@@ -745,6 +883,20 @@ test("persisted departed status fences even intact DID proofs and authority writ
     await db.get("legacy:refresh", prepared.family.currentJti),
     null,
   );
+  assert.equal(
+    await stores.findTokenByRefreshToken(`rotated-refresh/${did}`),
+    null,
+  );
+  assert.equal(await stores.findTokenByCode(`token-code/${did}`), null);
+  assert.deepEqual(await stores.listAccountTokens(did), []);
+  assert.equal(await stores.getDeviceAccount(deviceId, did), null);
+  assert.deepEqual(
+    (await stores.listDeviceAccounts({ deviceId })).map(
+      ({ account }) => account.did,
+    ),
+    [sibling.did],
+  );
+  await assert.rejects(stores.getAccount(did), { error: "invalid_request" });
   await assert.rejects(stores.upsertDeviceAccount(deviceId, did), {
     error: "invalid_request",
   });
@@ -853,4 +1005,372 @@ test("a legacy app password whose first read won cannot persist after the cutoff
   assert.deepEqual(await legacy.listAppPasswords(departing.did), {
     passwords: [],
   });
+});
+
+test("revokeDepartedAccountAuthority validates DIDs, is repeatable, and runs under withOperationFence", async (t) => {
+  const f = await fixture(t);
+  const { db, ownership, stores, departing, sibling } = f;
+  await seedAuthority(f, departing, backup, pendingEmail);
+  await stores.createDevice("second-device", { lastSeenAt: new Date() });
+  await stores.upsertDeviceAccount("second-device", departing.did);
+  await stores.upsertDeviceAccount("second-device", sibling.did);
+  const before = await snapshot(db);
+  for (const invalidDid of ["", undefined, null, 123, departing.handle]) {
+    await assert.rejects(revokeDepartedAccountAuthority(db, invalidDid), {
+      code: "IdentityConflict",
+    });
+    assert.deepEqual(await snapshot(db), before);
+  }
+  const proofVersion = await ownership.accountStep(
+    departing.did,
+    { kind: "departure-cutoff-test", request: {} },
+    () =>
+      db.transact(async () => {
+        await f.markDeparted(departing.did);
+        return await revokeDepartedAccountAuthority(db, departing.did);
+      }),
+  );
+  assert.equal(proofVersion, 4);
+  assert.equal(
+    await db.get("security:deletion-authorizations", departing.did),
+    null,
+  );
+  assert.equal(
+    await stores.getDeviceAccount("second-device", departing.did),
+    null,
+  );
+  assert.ok(await stores.getDeviceAccount("second-device", sibling.did));
+  assert.equal(await revokeDepartedAccountAuthority(db, departing.did), 5);
+});
+
+test("service-auth JWT, DPoP, and remote-PDS/mail/invite/recovery handlers refuse departed accounts without side effects", async (t) => {
+  const f = await fixture(t);
+  const { db, config, seeded, ownership, storage, accounts, legacy, stores } =
+    f;
+  const signer = await Secp256k1Keypair.create();
+  const { did: signerDid, op } = await plc.createOp({
+    signingKey: signer.did(),
+    rotationKeys: [signer.did()],
+    handle: "departed-xrpc.example.test",
+    pds: "https://new-pds.example.test",
+    signer,
+  });
+  await insertPlacedAccount(
+    { db, placement: seeded.placement(), ownership, storage },
+    {
+      did: signerDid,
+      handle: "departed-xrpc.example.test",
+      pdsId: source.id,
+      email: "solo-departed@example.test",
+      emailVerified: true,
+      status: "active",
+    },
+  );
+  await f.authority.addBackupEmail(signerDid, "solo-backup@example.test");
+  await f.markDeparted(signerDid);
+  const departedRow = await storage.getByDid(signerDid);
+  assert.equal(departedRow.status, "departed");
+
+  // 1. Service-auth JWT and DPoP defense-in-depth refusal in protocol-authentication
+  const sideEffects = [];
+  const xrpcAccounts = {
+    ...accounts,
+    plcClient: {
+      async getDocument(id) {
+        assert.equal(id, signerDid);
+        return plc.formatDidDoc({ did: signerDid, ...op });
+      },
+    },
+    async setStatus(did, status) {
+      sideEffects.push({ kind: "setStatus", did, status });
+    },
+    async deleteAccount(did) {
+      sideEffects.push({ kind: "deleteAccount", did });
+    },
+    serialized: (did, operation, intent) =>
+      ownership.accountStep(did, intent, operation),
+  };
+  const routes = new Map();
+  const app = Object.fromEntries(
+    ["get", "post", "all"].map((method) => [
+      method,
+      (path, handler) => routes.set(`${method}:${path}`, handler),
+    ]),
+  );
+  const xrpcConfig = { ...config, adminPassword: "fixture-admin-password" };
+  let readTokenOverride = null;
+  await mountXrpc({
+    app,
+    db,
+    config: xrpcConfig,
+    accounts: xrpcAccounts,
+    legacy,
+    security: {
+      async requestAccountDelete() {
+        sideEffects.push({ kind: "requestAccountDelete" });
+      },
+      async deleteAccount() {
+        sideEffects.push({ kind: "security.deleteAccount" });
+      },
+    },
+    oauth: {
+      provider: {
+        nextDpopNonce: () => "nonce-1",
+        async authenticateRequest() {
+          return {
+            sub: signerDid,
+            jti: "dpop-jti-1",
+            aud: source.did,
+            scope: "atproto",
+            iat: Math.floor(Date.now() / 1000),
+          };
+        },
+      },
+      stores: {
+        async readToken(jti) {
+          return readTokenOverride
+            ? readTokenOverride(jti)
+            : stores.readToken(jti);
+        },
+      },
+    },
+    protocolOperations: {
+      async submitPlcOperation(a, body) {
+        sideEffects.push({ kind: "submitPlcOperation", did: a.did, body });
+      },
+      async sendEmail(a, body) {
+        sideEffects.push({ kind: "sendEmail", did: a.did, body });
+      },
+      async checkAccountStatus(a) {
+        sideEffects.push({ kind: "checkAccountStatus", did: a.did });
+        return {};
+      },
+    },
+  });
+  const invoke = (
+    name,
+    { method = "post", body, query = {}, authorization } = {},
+  ) =>
+    new Promise((resolve, reject) => {
+      const path = `/xrpc/com.atproto.${name}`;
+      const req = {
+        method: method.toUpperCase(),
+        originalUrl: path,
+        headers: authorization ? { authorization } : {},
+        body,
+        query,
+      };
+      const res = {
+        set() {
+          return this;
+        },
+        json: resolve,
+      };
+      req.res = res;
+      const handler = routes.get(`${method}:${path}`);
+      if (!handler) throw new Error(`Missing mounted route ${name}`);
+      Promise.resolve(handler(req, res, reject)).catch(reject);
+    });
+  const serviceJwt = (name) =>
+    createServiceJwt({
+      iss: signerDid,
+      aud: xrpcConfig.serviceDid,
+      lxm: `com.atproto.${name}`,
+      keypair: signer,
+    });
+  for (const [name, method, body] of [
+    ["server.activateAccount", "post", {}],
+    ["server.deactivateAccount", "post", {}],
+    ["identity.submitPlcOperation", "post", { operation: {} }],
+    [
+      "admin.sendEmail",
+      "post",
+      {
+        recipientDid: signerDid,
+        content: "hi",
+        senderDid: signerDid,
+      },
+    ],
+    ["server.checkAccountStatus", "get", undefined],
+  ]) {
+    await assert.rejects(
+      invoke(name, {
+        method,
+        body,
+        authorization: `Bearer ${await serviceJwt(name)}`,
+      }),
+      { status: 401, error: "AccountNotFound" },
+    );
+  }
+  // DPoP defense-in-depth: even if readToken returns a stored token, departed is refused with 403.
+  readTokenOverride = () => ({ data: { did: signerDid } });
+  await assert.rejects(
+    invoke("server.checkAccountStatus", {
+      method: "get",
+      authorization: "DPoP dpop-token-1",
+    }),
+    { status: 403, error: "AccountUnavailable" },
+  );
+  // Admin sendEmail also refuses departed recipient without sending mail.
+  const basicAdmin = `Basic ${Buffer.from(`admin:${xrpcConfig.adminPassword}`).toString("base64")}`;
+  await assert.rejects(
+    invoke("admin.sendEmail", {
+      body: {
+        recipientDid: signerDid,
+        content: "hi",
+        senderDid: "did:web:admin.example.test",
+      },
+      authorization: basicAdmin,
+    }),
+    { status: 404, error: "AccountNotFound" },
+  );
+  // resolveHandle refuses departed handle.
+  await assert.rejects(
+    invoke("identity.resolveHandle", {
+      method: "get",
+      query: { handle: departedRow.handle },
+    }),
+    { status: 400, error: "HandleNotFound" },
+  );
+  assert.deepEqual(sideEffects, []);
+
+  // 2. change-status and delete-account refuse departed before writing journal or calling PDS
+  const journalCalls = [];
+  const pdsAdminCalls = [];
+  const setStatus = createStatusChange({
+    db,
+    get: (did) => storage.getByDid(did),
+    save: () => assert.fail("save must not run for departed"),
+    journal: async (op) => journalCalls.push(op),
+    serialized: (_did, fn) => fn(),
+    assertNoMigration: async () => {},
+    admin: async (...args) => pdsAdminCalls.push(args),
+  });
+  await assert.rejects(setStatus(signerDid, "active"), {
+    status: 404,
+    error: "AccountNotFound",
+  });
+  await assert.rejects(setStatus(signerDid, "deactivated"), {
+    status: 404,
+    error: "AccountNotFound",
+  });
+  const { deleteAccount } = createDeletion({
+    db,
+    get: (did) => storage.getByDid(did),
+    save: () => assert.fail("save must not run for departed"),
+    journal: async (op) => journalCalls.push(op),
+    serialized: (_did, fn) => fn(),
+    ownership,
+    assertNoMigration: async () => {},
+    admin: async (...args) => pdsAdminCalls.push(args),
+  });
+  await assert.rejects(deleteAccount(signerDid), {
+    status: 404,
+    error: "AccountNotFound",
+  });
+  assert.deepEqual(journalCalls, []);
+  assert.deepEqual(pdsAdminCalls, []);
+
+  // 3. signPlcOperation & submitPlcOperation refuse departed without touching PDS or custody
+  const plcSideEffects = [];
+  const plcOps = createPlcOperations({
+    db,
+    custody: {
+      async recordSigned() {
+        plcSideEffects.push("recordSigned");
+      },
+    },
+    config: xrpcConfig,
+    accounts: {
+      ...accounts,
+      ownership,
+      placement: seeded.placement(),
+      registryVerifier: seeded.verifier,
+      serialized: (did, operation, intent) =>
+        ownership.accountStep(did, intent, operation),
+      plcClient: {
+        async getLastOp() {
+          return {
+            type: "plc_operation",
+            rotationKeys: [signer.did()],
+            verificationMethods: { atproto: signer.did() },
+            alsoKnownAs: [`at://${departedRow.handle}`],
+            services: {
+              atproto_pds: {
+                type: "AtprotoPersonalDataServer",
+                endpoint: source.url,
+              },
+            },
+            prev: null,
+          };
+        },
+      },
+      plcSigner: {
+        async signPublicUpdate(_current, _replacement, authorize) {
+          await authorize({}, "bafy-fixture");
+          plcSideEffects.push("signed");
+          return {};
+        },
+      },
+      pdsFor() {
+        plcSideEffects.push("pdsFor");
+        throw new Error("pdsFor must not run for departed");
+      },
+      async observeCustody() {
+        plcSideEffects.push("observeCustody");
+      },
+    },
+    sendCode: async () => {
+      plcSideEffects.push("sendCode");
+      return {};
+    },
+    consumeCode: async () => {
+      plcSideEffects.push("consumeCode");
+      return true;
+    },
+  });
+  await assert.rejects(
+    plcOps.signPlcOperation(departedRow, { token: "123456" }),
+    { error: "InvalidToken" },
+  );
+  await assert.rejects(
+    plcOps.submitPlcOperation(departedRow, {
+      operation: { type: "plc_operation" },
+    }),
+    { status: 404, code: "AccountNotFound" },
+  );
+  assert.deepEqual(plcSideEffects, []);
+
+  // 4. createInviteCode refuses departed accounts without writing an invite
+  const invites = await createInvites({ db, config: xrpcConfig, accounts });
+  await assert.rejects(
+    invites.createInviteCode({ useCount: 1, forAccount: signerDid }),
+    { error: "AccountNotFound" },
+  );
+  assert.deepEqual(await db.list("entryway:invites"), []);
+
+  // 5. recover-account takes early-exit rate-limited path for departed without sending mail
+  const mailBefore = f.proofMail.length;
+  assert.deepEqual(
+    await f.recovery.requestPasswordReset({
+      email: "solo-departed@example.test",
+    }),
+    {},
+  );
+  assert.deepEqual(
+    await f.recovery.requestRecovery({ email: "solo-backup@example.test" }),
+    {},
+  );
+  assert.equal(f.proofMail.length, mailBefore);
+  const limitKeys = (await db.list("security:limits")).map(({ key }) => key);
+  assert.ok(
+    limitKeys.some((key) =>
+      key.startsWith("request/solo-departed@example.test/"),
+    ),
+  );
+  assert.ok(
+    limitKeys.some((key) =>
+      key.startsWith("request/solo-backup@example.test/"),
+    ),
+  );
 });

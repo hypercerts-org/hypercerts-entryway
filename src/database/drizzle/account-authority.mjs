@@ -12,7 +12,7 @@ const constantTimeEqualHex = (left, right) => {
 };
 
 function requireRevocationDid(did) {
-  if (typeof did !== "string" || !did)
+  if (typeof did !== "string" || !did.startsWith("did:"))
     throw fail(404, "AccountNotFound", "Account not found");
 }
 
@@ -37,23 +37,33 @@ export async function revokeDidAuthority(
   { authenticatedFlowsOnly = false } = {},
 ) {
   requireRevocationDid(did);
+  const tokenKeys = [];
+  const successorKeys = [];
   for (const { key, value } of await db.list("oauth:tokens")) {
     if (value.data.did !== did) continue;
-    await db.delete("oauth:tokens", key);
+    tokenKeys.push(key);
     for (const previous of value.previousIds ?? [])
-      await db.delete("oauth:token-successors", previous);
+      successorKeys.push(previous);
   }
+  await db.deleteMany("oauth:tokens", tokenKeys);
+  await db.deleteMany("oauth:token-successors", successorKeys);
   await invalidateAccountApprovals(db, did);
-  for (const key of await db.deviceAccountMemberships.findKeys({ did }))
-    await db.delete("oauth:device-accounts", key);
-  for (const { key, value } of await db.list("oauth:requests"))
-    if (value.did === did) await db.delete("oauth:requests", key);
-  for (const { key, value } of await db.list("auth-flows"))
-    if (
-      value.authDid === did ||
-      (!authenticatedFlowsOnly && value.consentDid === did)
+  await db.deleteMany(
+    "oauth:device-accounts",
+    await db.deviceAccountMemberships.findKeys({ did }),
+  );
+  const requestKeys = (await db.list("oauth:requests"))
+    .filter(({ value }) => value.did === did)
+    .map(({ key }) => key);
+  await db.deleteMany("oauth:requests", requestKeys);
+  const flowKeys = (await db.list("auth-flows"))
+    .filter(
+      ({ value }) =>
+        value.authDid === did ||
+        (!authenticatedFlowsOnly && value.consentDid === did),
     )
-      await db.delete("auth-flows", key);
+    .map(({ key }) => key);
+  await db.deleteMany("auth-flows", flowKeys);
   await db.delete("oauth:grants", did);
   const proofVersion = (await readProofVersion(db, did)) + 1;
   await db.set("security:versions", did, proofVersion);
@@ -100,6 +110,7 @@ export function createAccountAuthority({ db, accounts }) {
     await accounts.storage.reserveEmail(email, did, purpose, userId);
   };
   const pendingEmail = async (did) => {
+    if ((await accounts.get(did))?.status === "departed") return null;
     const value = await db.get("security:pending-email", did);
     if (
       value &&
@@ -487,7 +498,7 @@ export function createAccountAuthority({ db, accounts }) {
         if (
           !current ||
           current.did !== row.did ||
-          ["deleted", "provisioning"].includes(current.status)
+          ["deleted", "provisioning", "departed"].includes(current.status)
         )
           return bad();
         row.consumedAt = Date.now();

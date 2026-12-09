@@ -18,21 +18,52 @@ export async function listLegacyApps(db: AuthorityDatabase, did: string) {
   );
 }
 
+function revokedFamilyEntry(
+  family: unknown,
+  reason: string,
+  revokedAt: number,
+): { key: string; value: Record<string, unknown> } | null {
+  if (!family) return null;
+  if (typeof family !== "object") throw new Error("InvalidLegacyFamily");
+  if ("revokedAt" in family && family.revokedAt) return null;
+  if (!("id" in family) || typeof family.id !== "string")
+    throw new Error("InvalidLegacyFamily");
+  return {
+    key: family.id,
+    value: {
+      ...family,
+      revokedAt,
+      revocationReason: reason,
+    },
+  };
+}
+
 export async function invalidateLegacyFamily(
   db: AuthorityDatabase,
   family: unknown,
   reason: string,
 ) {
-  if (!family) return;
-  if (typeof family !== "object") throw new Error("InvalidLegacyFamily");
-  if ("revokedAt" in family && family.revokedAt) return;
-  if (!("id" in family) || typeof family.id !== "string")
-    throw new Error("InvalidLegacyFamily");
-  await db.set("legacy:sessions", family.id, {
-    ...family,
-    revokedAt: Math.floor(Date.now() / 1000),
-    revocationReason: reason,
-  });
+  const entry = revokedFamilyEntry(
+    family,
+    reason,
+    Math.floor(Date.now() / 1000),
+  );
+  if (!entry) return;
+  await db.set("legacy:sessions", entry.key, entry.value);
+}
+
+export async function invalidateLegacyFamilies(
+  db: AuthorityDatabase,
+  families: Iterable<unknown>,
+  reason: string,
+) {
+  const revokedAt = Math.floor(Date.now() / 1000);
+  const entries: { key: string; value: Record<string, unknown> }[] = [];
+  for (const family of families) {
+    const entry = revokedFamilyEntry(family, reason, revokedAt);
+    if (entry) entries.push(entry);
+  }
+  await db.setMany("legacy:sessions", entries);
 }
 
 export async function revokeLegacyFamilies(
@@ -41,17 +72,19 @@ export async function revokeLegacyFamilies(
   reason: string,
   appPasswordId?: string,
 ) {
-  for (const { value } of await db.list("legacy:sessions"))
-    if (
-      belongsToDid(value, did) &&
-      (!appPasswordId || value.appPasswordId === appPasswordId)
-    )
-      await invalidateLegacyFamily(db, value, reason);
+  const matching = (await db.list("legacy:sessions"))
+    .map(({ value }) => value)
+    .filter(
+      (value) =>
+        belongsToDid(value, did) &&
+        (!appPasswordId || value.appPasswordId === appPasswordId),
+    );
+  await invalidateLegacyFamilies(db, matching, reason);
 }
 
 export async function removeLegacyApps(db: AuthorityDatabase, did: string) {
-  for (const { key } of await listLegacyApps(db, did))
-    await db.delete("legacy:apps", key);
+  const keys = (await listLegacyApps(db, did)).map(({ key }) => key);
+  await db.deleteMany("legacy:apps", keys);
 }
 
 /** Caller owns the transaction: suppress password and app-password authority
