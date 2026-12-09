@@ -187,13 +187,16 @@ try {
     },
   );
   assert.equal(forbidden.status, 401);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const result = await cli.run("revoke-callback", {
-      host: good,
-      revision: 3,
-    });
-    assert.deepEqual(result, { revoked: true });
-  }
+  const firstRevoke = await cli.run("revoke-callback", {
+    host: good,
+    revision: 3,
+  });
+  assert.deepEqual(firstRevoke, { revoked: true });
+  const repeatRevoke = await cli.run("revoke-callback", {
+    host: good,
+    revision: 3,
+  });
+  assert.deepEqual(repeatRevoke, { revoked: true });
   console.log(
     "stock registry readiness: authenticated revision associated disabled; wrong DID, password and revision refused; inbound unobserved",
   );

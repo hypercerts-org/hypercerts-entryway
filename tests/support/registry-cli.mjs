@@ -295,7 +295,8 @@ export async function openRegistryCli({ issuer, adminPassword }) {
         /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(parsed.error)
           ? parsed.error
           : "";
-      const stderr = `Registry request failed (${response.status}${code ? ` ${code}` : ""})`;
+      const codeSuffix = code ? ` ${code}` : "";
+      const stderr = `Registry request failed (${response.status}${codeSuffix})`;
       return {
         status: 1,
         stdout: text,

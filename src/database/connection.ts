@@ -564,96 +564,156 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
   );
   const migrationsTable = "__drizzle_migrations";
   const localMigrations = readMigrationFiles({ migrationsFolder });
+  const schemaConflict = (
+    message = "Database schema does not match this application",
+  ) => new DomainError("SchemaConflict", 500, message);
+  const assertAppliedMigrationsPrefix = (
+    applied: { hash: string; name: string | null }[],
+  ) => {
+    if (applied.length >= localMigrations.length) throw schemaConflict();
+    for (let index = 0; index < applied.length; index++) {
+      const expected = localMigrations[index];
+      const found = applied[index];
+      const mismatch =
+        !expected ||
+        !found ||
+        found.hash !== expected.hash ||
+        (found.name !== null && found.name !== expected.name);
+      if (mismatch) throw schemaConflict();
+    }
+  };
+  const isValidAuthorityPhase = (
+    phases: { id: number; phase: string; generation: number }[],
+  ): boolean => {
+    if (phases.length !== 1 || phases[0]?.id !== 1) return false;
+    const generation = Number(phases[0].generation);
+    return (
+      (phases[0].phase === "bootstrap" && generation === 1) ||
+      (phases[0].phase === "registry-serving" && generation === 2)
+    );
+  };
+  const acquirePgMigrationLock = async (
+    current: Context,
+  ): Promise<string | undefined> => {
+    if (current.backend !== "postgresql") return undefined;
+    const schemaRows = (
+      await current.execute(sql`SELECT current_schema() AS schema`, "all")
+    ).rows as { schema: string }[];
+    const pgSchema = schemaRows[0]?.schema;
+    if (!pgSchema)
+      throw schemaConflict("Database schema could not be resolved");
+    await current.execute(
+      sql`SELECT pg_advisory_lock(727014682, hashtext(coalesce(current_schema(), '')))`,
+      "all",
+    );
+    return pgSchema;
+  };
+  const releasePgMigrationLock = async (current: Context) => {
+    if (current.backend !== "postgresql") return;
+    await current
+      .execute(
+        sql`SELECT pg_advisory_unlock(727014682, hashtext(coalesce(current_schema(), '')))`,
+        "all",
+      )
+      .catch(() => {});
+  };
+  const runDrizzleMigrate = async (current: Context, pgSchema?: string) => {
+    if (current.backend === "sqlite") {
+      sqliteMigrate(current.orm, { migrationsFolder, migrationsTable });
+      return;
+    }
+    await postgresMigrate(current.orm, {
+      migrationsFolder,
+      migrationsSchema: pgSchema!,
+      migrationsTable,
+    });
+  };
+  const readAppliedDrizzleMigrations = async (
+    current: Context,
+    pgSchema?: string,
+  ): Promise<{ hash: string; name: string | null }[] | null> => {
+    const checkSql =
+      current.backend === "sqlite"
+        ? sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${migrationsTable}`
+        : sql`SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ${migrationsTable}`;
+    const check = (await current.execute(checkSql, "all")).rows;
+    if (!check.length) return null;
+    const selectSql =
+      current.backend === "sqlite"
+        ? sql`SELECT hash, name FROM ${sql.identifier(migrationsTable)} ORDER BY id`
+        : sql`SELECT hash, name FROM ${sql.identifier(pgSchema!)}.${sql.identifier(migrationsTable)} ORDER BY id`;
+    return (await current.execute(selectSql, "all")).rows as {
+      hash: string;
+      name: string | null;
+    }[];
+  };
+  const seedBaselineMigrationRecord = async (
+    current: Context,
+    pgSchema?: string,
+  ) => {
+    const baseline = localMigrations[0];
+    if (!baseline)
+      throw schemaConflict("Database baseline migration is missing");
+    if (current.backend === "sqlite") {
+      await current.execute(
+        sql`CREATE TABLE IF NOT EXISTS ${sql.identifier(migrationsTable)} (id INTEGER PRIMARY KEY, hash text NOT NULL, created_at numeric, name text, applied_at TEXT)`,
+        "run",
+      );
+      await current.execute(
+        sql`INSERT INTO ${sql.identifier(migrationsTable)} ("hash", "created_at", "name", "applied_at") VALUES (${baseline.hash}, ${baseline.folderMillis}, ${baseline.name}, ${new Date().toISOString()})`,
+        "run",
+      );
+      return;
+    }
+    await current.execute(
+      sql`CREATE TABLE IF NOT EXISTS ${sql.identifier(pgSchema!)}.${sql.identifier(migrationsTable)} (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint, name text, applied_at timestamp with time zone DEFAULT now())`,
+      "run",
+    );
+    await current.execute(
+      sql`INSERT INTO ${sql.identifier(pgSchema!)}.${sql.identifier(migrationsTable)} ("hash", "created_at", "name") VALUES (${baseline.hash}, ${baseline.folderMillis}, ${baseline.name})`,
+      "run",
+    );
+  };
+  const upgradeExistingSchema = async (
+    current: Context,
+    currentIdentity: string,
+    pgSchema?: string,
+  ) => {
+    const applied = await readAppliedDrizzleMigrations(current, pgSchema);
+    if (!applied?.length) {
+      if (currentIdentity !== localMigrations[0]?.hash) throw schemaConflict();
+      await seedBaselineMigrationRecord(current, pgSchema);
+    } else {
+      assertAppliedMigrationsPrefix(applied);
+    }
+    await runDrizzleMigrate(current, pgSchema);
+    await current.execute(
+      sql`UPDATE schema_identity SET identity = ${identity} WHERE version = 1 AND identity = ${currentIdentity}`,
+      "run",
+    );
+  };
+  const reconcileExistingDatabase = async (
+    current: Context,
+    existing: { version: number; identity: string }[],
+    pgSchema?: string,
+  ) => {
+    if (existing.length !== 1 || existing[0]?.version !== 1)
+      throw schemaConflict();
+    const currentIdentity = existing[0].identity;
+    if (currentIdentity !== identity)
+      await upgradeExistingSchema(current, currentIdentity, pgSchema);
+    const phases = (
+      await current.execute(
+        sql`SELECT id,phase,generation FROM authority_phase`,
+        "all",
+      )
+    ).rows as { id: number; phase: string; generation: number }[];
+    if (!isValidAuthorityPhase(phases))
+      throw schemaConflict("Database authority phase is invalid");
+  };
   try {
     await runConnection(async (current) => {
-      let pgSchema: string | undefined;
-      if (current.backend === "postgresql") {
-        const schemaRows = (
-          await current.execute(sql`SELECT current_schema() AS schema`, "all")
-        ).rows as { schema: string }[];
-        pgSchema = schemaRows[0]?.schema;
-        if (!pgSchema)
-          throw new DomainError(
-            "SchemaConflict",
-            500,
-            "Database schema could not be resolved",
-          );
-        await current.execute(
-          sql`SELECT pg_advisory_lock(727014682, hashtext(coalesce(current_schema(), '')))`,
-          "all",
-        );
-      }
-      const runDrizzleMigrate = async () => {
-        if (current.backend === "sqlite") {
-          sqliteMigrate(current.orm, { migrationsFolder, migrationsTable });
-        } else {
-          await postgresMigrate(current.orm, {
-            migrationsFolder,
-            migrationsSchema: pgSchema!,
-            migrationsTable,
-          });
-        }
-      };
-      const readAppliedDrizzleMigrations = async (): Promise<
-        { hash: string; name: string | null }[] | null
-      > => {
-        if (current.backend === "sqlite") {
-          const check = (
-            await current.execute(
-              sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${migrationsTable}`,
-              "all",
-            )
-          ).rows;
-          if (!check.length) return null;
-          return (
-            await current.execute(
-              sql`SELECT hash, name FROM ${sql.identifier(migrationsTable)} ORDER BY id`,
-              "all",
-            )
-          ).rows as { hash: string; name: string | null }[];
-        }
-        const check = (
-          await current.execute(
-            sql`SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ${migrationsTable}`,
-            "all",
-          )
-        ).rows;
-        if (!check.length) return null;
-        return (
-          await current.execute(
-            sql`SELECT hash, name FROM ${sql.identifier(pgSchema!)}.${sql.identifier(migrationsTable)} ORDER BY id`,
-            "all",
-          )
-        ).rows as { hash: string; name: string | null }[];
-      };
-      const seedBaselineMigrationRecord = async () => {
-        const baseline = localMigrations[0];
-        if (!baseline)
-          throw new DomainError(
-            "SchemaConflict",
-            500,
-            "Database baseline migration is missing",
-          );
-        if (current.backend === "sqlite") {
-          await current.execute(
-            sql`CREATE TABLE IF NOT EXISTS ${sql.identifier(migrationsTable)} (id INTEGER PRIMARY KEY, hash text NOT NULL, created_at numeric, name text, applied_at TEXT)`,
-            "run",
-          );
-          await current.execute(
-            sql`INSERT INTO ${sql.identifier(migrationsTable)} ("hash", "created_at", "name", "applied_at") VALUES (${baseline.hash}, ${baseline.folderMillis}, ${baseline.name}, ${new Date().toISOString()})`,
-            "run",
-          );
-        } else {
-          await current.execute(
-            sql`CREATE TABLE IF NOT EXISTS ${sql.identifier(pgSchema!)}.${sql.identifier(migrationsTable)} (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint, name text, applied_at timestamp with time zone DEFAULT now())`,
-            "run",
-          );
-          await current.execute(
-            sql`INSERT INTO ${sql.identifier(pgSchema!)}.${sql.identifier(migrationsTable)} ("hash", "created_at", "name") VALUES (${baseline.hash}, ${baseline.folderMillis}, ${baseline.name})`,
-            "run",
-          );
-        }
-      };
+      const pgSchema = await acquirePgMigrationLock(current);
       try {
         await current.execute(
           sql`CREATE TABLE IF NOT EXISTS schema_identity (version INTEGER PRIMARY KEY, identity TEXT NOT NULL)`,
@@ -666,80 +726,10 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
           )
         ).rows as { version: number; identity: string }[];
         if (existing.length) {
-          if (existing.length !== 1 || existing[0]?.version !== 1)
-            throw new DomainError(
-              "SchemaConflict",
-              500,
-              "Database schema does not match this application",
-            );
-          const currentIdentity = existing[0].identity;
-          if (currentIdentity !== identity) {
-            const applied = await readAppliedDrizzleMigrations();
-            if (applied === null || applied.length === 0) {
-              // Legacy pre-migrator database: admit only the exact baseline hash.
-              const baseline = localMigrations[0];
-              if (!baseline || currentIdentity !== baseline.hash)
-                throw new DomainError(
-                  "SchemaConflict",
-                  500,
-                  "Database schema does not match this application",
-                );
-              await seedBaselineMigrationRecord();
-            } else {
-              // Drizzle-managed database: applied rows must be a strict prefix
-              // of localMigrations (fail closed on downgrades or divergence).
-              if (applied.length >= localMigrations.length)
-                throw new DomainError(
-                  "SchemaConflict",
-                  500,
-                  "Database schema does not match this application",
-                );
-              for (let index = 0; index < applied.length; index++) {
-                const expected = localMigrations[index];
-                const found = applied[index];
-                if (
-                  !expected ||
-                  !found ||
-                  found.hash !== expected.hash ||
-                  (found.name !== null && found.name !== expected.name)
-                )
-                  throw new DomainError(
-                    "SchemaConflict",
-                    500,
-                    "Database schema does not match this application",
-                  );
-              }
-            }
-            await runDrizzleMigrate();
-            await current.execute(
-              sql`UPDATE schema_identity SET identity = ${identity} WHERE version = 1 AND identity = ${currentIdentity}`,
-              "run",
-            );
-          }
-          const phases = (
-            await current.execute(
-              sql`SELECT id,phase,generation FROM authority_phase`,
-              "all",
-            )
-          ).rows as { id: number; phase: string; generation: number }[];
-          if (
-            phases.length !== 1 ||
-            phases[0]?.id !== 1 ||
-            !(
-              (phases[0].phase === "bootstrap" &&
-                Number(phases[0].generation) === 1) ||
-              (phases[0].phase === "registry-serving" &&
-                Number(phases[0].generation) === 2)
-            )
-          )
-            throw new DomainError(
-              "SchemaConflict",
-              500,
-              "Database authority phase is invalid",
-            );
+          await reconcileExistingDatabase(current, existing, pgSchema);
           return;
         }
-        await runDrizzleMigrate();
+        await runDrizzleMigrate(current, pgSchema);
         await current.execute(
           sql`INSERT INTO authority_phase(id,phase,generation) VALUES (1,'bootstrap',1)`,
           "run",
@@ -749,14 +739,7 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
           "run",
         );
       } finally {
-        if (current.backend === "postgresql") {
-          await current
-            .execute(
-              sql`SELECT pg_advisory_unlock(727014682, hashtext(coalesce(current_schema(), '')))`,
-              "all",
-            )
-            .catch(() => {});
-        }
+        await releasePgMigrationLock(current);
       }
     });
   } catch (error) {

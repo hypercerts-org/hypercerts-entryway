@@ -58,6 +58,33 @@ function digestFlowId(flowId: string): string {
   return createHash("sha256").update(flowId).digest("base64url");
 }
 
+function parseCallbackState(rawState: string | null): {
+  digest: string;
+  handle: string | null;
+} {
+  if (!rawState) return { digest: "", handle: null };
+  try {
+    const parsed = JSON.parse(rawState) as { d?: unknown; h?: unknown };
+    const digest = typeof parsed.d === "string" ? parsed.d : "";
+    const handle =
+      typeof parsed.h === "string" && isValidHandle(parsed.h) ? parsed.h : null;
+    return { digest, handle };
+  } catch {
+    return { digest: "", handle: null };
+  }
+}
+
+async function signOutUnauthorizedSession(session: {
+  signOut?: () => Promise<void>;
+}): Promise<void> {
+  if (typeof session.signOut !== "function") return;
+  try {
+    await session.signOut();
+  } catch {
+    // Best-effort cleanup for unauthorized identity.
+  }
+}
+
 export function parseCookies(header: string | undefined): Map<string, string> {
   const out = new Map<string, string>();
   if (!header) return out;
@@ -187,8 +214,12 @@ export function createAdminAuth(options: {
         : {}),
     });
 
-  const expectedBasic = () =>
-    `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+  const expectedBasic = () => {
+    const encoded = Buffer.from(`admin:${config.adminPassword}`).toString(
+      "base64",
+    );
+    return `Basic ${encoded}`;
+  };
 
   return {
     clientMetadata(): Record<string, unknown> {
@@ -284,21 +315,8 @@ export function createAdminAuth(options: {
           "Could not verify the AT Protocol sign-in callback",
         );
       }
-      let parsedDigest = "";
-      let claimedHandle: string | null = null;
-      if (result.state) {
-        try {
-          const parsed = JSON.parse(result.state) as {
-            d?: unknown;
-            h?: unknown;
-          };
-          if (typeof parsed.d === "string") parsedDigest = parsed.d;
-          if (typeof parsed.h === "string" && isValidHandle(parsed.h))
-            claimedHandle = parsed.h;
-        } catch {
-          parsedDigest = "";
-        }
-      }
+      const { digest: parsedDigest, handle: claimedHandle } =
+        parseCallbackState(result.state);
       if (
         !expectedFlowId ||
         !parsedDigest ||
@@ -312,13 +330,7 @@ export function createAdminAuth(options: {
       const did = result.session.did;
       const allowed = await adminStore.isAdmin(did);
       if (!allowed) {
-        if (typeof result.session.signOut === "function") {
-          try {
-            await result.session.signOut();
-          } catch {
-            // Best-effort cleanup for unauthorized identity.
-          }
-        }
+        await signOutUnauthorizedSession(result.session);
         return { authorized: false, did, handle: claimedHandle };
       }
       const session = await adminStore.createSession({

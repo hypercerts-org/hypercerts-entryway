@@ -840,7 +840,10 @@ export function mountAdminPages(options: {
           ? { did: identifier }
           : { handle: identifier };
         const result = await operations.addAdmin(payload, session.did);
-        return `Added administrator ${result.admin.did}${result.resolvedHandle ? ` (${result.resolvedHandle})` : ""}.`;
+        const handleSuffix = result.resolvedHandle
+          ? ` (${result.resolvedHandle})`
+          : "";
+        return `Added administrator ${result.admin.did}${handleSuffix}.`;
       },
     ),
   );

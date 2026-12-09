@@ -287,13 +287,16 @@ try {
     },
   );
   assert.equal(callbackDenied.status, 401);
-  for (let index = 0; index < 2; index++) {
-    const revoked = await cli.run("revoke-callback", {
-      host: id,
-      revision: 1,
-    });
-    assert.deepEqual(revoked, { revoked: true });
-  }
+  const firstRevoke = await cli.run("revoke-callback", {
+    host: id,
+    revision: 1,
+  });
+  assert.deepEqual(firstRevoke, { revoked: true });
+  const repeatRevoke = await cli.run("revoke-callback", {
+    host: id,
+    revision: 1,
+  });
+  assert.deepEqual(repeatRevoke, { revoked: true });
   console.log(
     "operator XRPC: callback token refused, global revocation persisted over verified TLS",
   );
