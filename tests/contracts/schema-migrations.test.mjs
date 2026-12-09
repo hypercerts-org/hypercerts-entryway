@@ -85,6 +85,26 @@ test("Drizzle migration folders are present and match between SQLite and Postgre
     assert.ok(sqliteMigrations[i].sql.length > 0);
     assert.ok(pgMigrations[i].sql.length > 0);
   }
+  for (const [dialect, migrations] of [
+    ["sqlite", sqliteMigrations],
+    ["postgresql", pgMigrations],
+  ]) {
+    let expectedPrevId = "00000000-0000-0000-0000-000000000000";
+    for (const migration of migrations) {
+      const snapshot = JSON.parse(
+        readFileSync(
+          `src/database/migrations/${dialect}/${migration.name}/snapshot.json`,
+          "utf8",
+        ),
+      );
+      assert.deepEqual(
+        snapshot.prevIds,
+        [expectedPrevId],
+        `${dialect} snapshot ${migration.name} must link to its parent snapshot`,
+      );
+      expectedPrevId = snapshot.id;
+    }
+  }
 });
 
 test("pre-migrator PR #101 baseline database upgrades via Drizzle migrate() under concurrent startup, preserves FK-linked data, and matches fresh schema", async (t) => {
@@ -398,7 +418,7 @@ test("interrupted baseline upgrade and interrupted fresh initialization recover 
   assert.deepEqual(freshIdRows, [{ version: 1, identity: currentHash }]);
 });
 
-test("databases initialized on PR #102 two-record ledger start cleanly and normalize to the three-entry history without replaying DDL", async (t) => {
+test("databases initialized on PR #102 two-record ledger start cleanly and normalize to the canonical history without replaying earlier DDL", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "entryway-drizzle-pr102-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -407,6 +427,23 @@ test("databases initialized on PR #102 two-record ledger start cleanly and norma
   const migrations = readMigrationFiles({
     migrationsFolder: `src/database/migrations/${backend}`,
   });
+  const pr102ExportedIdentity =
+    backend === "sqlite"
+      ? "95def1b10da9cba740ca7fe57ca8093c48ff9fead5ce161f826c3566273ec9b3"
+      : "7e98da4259e81f867dbe3178e463a29e12ead3e6dee139ae9471fc6f54852926";
+  const currentHash = sha256(
+    readFileSync(`src/database/schema/${backend}.sql`, "utf8"),
+  );
+  const pr102Ddls = migrations
+    .slice(0, 3)
+    .flatMap((migration) =>
+      splitStatements(
+        readFileSync(
+          `src/database/migrations/${backend}/${migration.name}/migration.sql`,
+          "utf8",
+        ),
+      ),
+    );
   const legacyEntries =
     backend === "sqlite"
       ? [
@@ -434,25 +471,29 @@ test("databases initialized on PR #102 two-record ledger start cleanly and norma
           },
         ];
 
-  const initial = await openDatabase(config);
-  const adminStore = createAdminStore(initial);
-  await adminStore.seedInitialAdmin("did:plc:pr102admin12345678901234");
-  await initial.execute(
-    sql`INSERT INTO pds_hosts(id, revision, configured_order, association, lifecycle, lifecycle_version, active_revision, staged_revision) VALUES ('pds-pr102', 1, 10, 'associated', 'enabled', 1, 1, 1)`,
-    "run",
-  );
-  await initial.execute(
-    sql`INSERT INTO accounts(did, email, handle, pds_id, status, data, sequence, hosting_generation) VALUES ('did:plc:pr102user123456789012345', 'pr102@example.test', 'pr102.test', 'pds-pr102', 'active', '{}', 1, 3)`,
-    "run",
-  );
-  await initial.execute(sql`DELETE FROM __drizzle_migrations`, "run");
-  await initial.execute(
-    backend === "sqlite"
-      ? sql`INSERT INTO __drizzle_migrations ("hash", "created_at", "name", "applied_at") VALUES (${legacyEntries[0].hash}, ${legacyEntries[0].createdAt}, ${legacyEntries[0].name}, ${"2026-12-09T10:28:57.000Z"}), (${legacyEntries[1].hash}, ${legacyEntries[1].createdAt}, ${legacyEntries[1].name}, ${"2026-12-09T10:28:57.000Z"})`
-      : sql`INSERT INTO __drizzle_migrations ("hash", "created_at", "name") VALUES (${legacyEntries[0].hash}, ${legacyEntries[0].createdAt}, ${legacyEntries[0].name}), (${legacyEntries[1].hash}, ${legacyEntries[1].createdAt}, ${legacyEntries[1].name})`,
-    "run",
-  );
-  await initial.close();
+  const seedPr102Database = async (targetConfig, entries) => {
+    const ledgerDdl =
+      backend === "sqlite"
+        ? "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash text NOT NULL, created_at numeric, name text, applied_at TEXT)"
+        : "CREATE TABLE __drizzle_migrations (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint, name text, applied_at timestamp with time zone DEFAULT now())";
+    const ledgerInsert =
+      backend === "sqlite"
+        ? `INSERT INTO __drizzle_migrations ("hash", "created_at", "name", "applied_at") VALUES ('${entries[0].hash}', ${entries[0].createdAt}, '${entries[0].name}', '2026-12-09T10:28:57.000Z'), ('${entries[1].hash}', ${entries[1].createdAt}, '${entries[1].name}', '2026-12-09T10:28:57.000Z')`
+        : `INSERT INTO __drizzle_migrations ("hash", "created_at", "name") VALUES ('${entries[0].hash}', ${entries[0].createdAt}, '${entries[0].name}'), ('${entries[1].hash}', ${entries[1].createdAt}, '${entries[1].name}')`;
+    await runRawStatements(targetConfig, [
+      "CREATE TABLE schema_identity (version INTEGER PRIMARY KEY, identity TEXT NOT NULL)",
+      ...pr102Ddls,
+      "INSERT INTO authority_phase(id, phase, generation) VALUES (1, 'registry-serving', 2)",
+      `INSERT INTO schema_identity(version, identity) VALUES (1, '${pr102ExportedIdentity}')`,
+      ledgerDdl,
+      ledgerInsert,
+      "INSERT INTO admins(did, added_by_did, created_at) VALUES ('did:plc:pr102admin12345678901234', NULL, 1796810029000)",
+      "INSERT INTO pds_hosts(id, revision, configured_order, association, lifecycle, lifecycle_version, active_revision, staged_revision) VALUES ('pds-pr102', 1, 10, 'associated', 'enabled', 1, 1, 1)",
+      "INSERT INTO accounts(did, email, handle, pds_id, status, data, sequence, hosting_generation) VALUES ('did:plc:pr102user123456789012345', 'pr102@example.test', 'pr102.test', 'pds-pr102', 'active', '{}', 1, 3)",
+    ]);
+  };
+
+  await seedPr102Database(config, legacyEntries);
 
   // Two replicas boot concurrently against the PR #102 database.
   const [first, second] = await Promise.all([
@@ -461,6 +502,14 @@ test("databases initialized on PR #102 two-record ledger start cleanly and norma
   ]);
   t.after(() => first.close());
   t.after(() => second.close());
+
+  const idRows = (
+    await first.execute(
+      sql`SELECT version, identity FROM schema_identity`,
+      "all",
+    )
+  ).rows;
+  assert.deepEqual(idRows, [{ version: 1, identity: currentHash }]);
 
   const appliedRows = (
     await first.execute(
@@ -479,20 +528,16 @@ test("databases initialized on PR #102 two-record ledger start cleanly and norma
     (await first.read("admins"))[0]?.did,
     "did:plc:pr102admin12345678901234",
   );
+  assert.equal((await first.read("account_departure_holds")).length, 0);
 
   // Tampering with either PR #102 ledger entry still fails closed.
   const tamperedConfig = await testDatabaseConfiguration(
     join(dir, "pr102-tampered.sqlite"),
   );
-  const tampered = await openDatabase(tamperedConfig);
-  await tampered.execute(sql`DELETE FROM __drizzle_migrations`, "run");
-  await tampered.execute(
-    backend === "sqlite"
-      ? sql`INSERT INTO __drizzle_migrations ("hash", "created_at", "name", "applied_at") VALUES (${legacyEntries[0].hash}, ${legacyEntries[0].createdAt}, ${legacyEntries[0].name}, ${"2026-12-09T10:28:57.000Z"}), (${"0".repeat(64)}, ${legacyEntries[1].createdAt}, ${legacyEntries[1].name}, ${"2026-12-09T10:28:57.000Z"})`
-      : sql`INSERT INTO __drizzle_migrations ("hash", "created_at", "name") VALUES (${legacyEntries[0].hash}, ${legacyEntries[0].createdAt}, ${legacyEntries[0].name}), (${"0".repeat(64)}, ${legacyEntries[1].createdAt}, ${legacyEntries[1].name})`,
-    "run",
-  );
-  await tampered.close();
+  await seedPr102Database(tamperedConfig, [
+    legacyEntries[0],
+    { ...legacyEntries[1], hash: "0".repeat(64) },
+  ]);
   await assert.rejects(() => openDatabase(tamperedConfig), {
     code: "SchemaConflict",
   });

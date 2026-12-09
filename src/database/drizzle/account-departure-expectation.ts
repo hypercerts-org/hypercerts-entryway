@@ -150,7 +150,8 @@ export async function departureFacts(
     pds_id: hostId,
   } = row;
   requireQualification(
-    hostingGeneration === 1 &&
+    Number.isSafeInteger(hostingGeneration) &&
+      hostingGeneration >= 1 &&
       (status === "active" || status === "deactivated"),
   );
   await assertNoTransfer(db, did);

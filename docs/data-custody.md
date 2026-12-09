@@ -310,7 +310,7 @@ Spaces (permissioned data) is not yet supported behind Entryway. An Entryway-run
 
 ### Retained source after public departure
 
-The following rules define the approved target policy for the source state of an account that departs through public migration. Departure storage, credential cutoff, and atomic settlement exist in code, but no detector or settlement trigger is mounted yet. Until a producer is mounted, no account becomes `departed`. For current behavior and differences from target policy (revoked-credential responses, shared browser sessions, and unpersisted holds), see the [What is implemented](#what-is-implemented) section of this document.
+The following rules define the approved target policy for an account's source state after public migration. Entryway implements departure storage, credential cutoff, atomic settlement, cooperative verification, and persisted departure holds. For current behavior and differences from target policy, see [What is implemented](#what-is-implemented).
 
 - **Verified departure criteria.** A departure is verified only when two independent conditions hold. First, a validated canonical PLC update points away from the managed host with approved replacement custody. Second, the source PDS is independently observed as deactivated. Either fact alone indicates a partial move and is held for operator reconciliation.
 - **Immediate credential revocation.** Once departure is verified, all old credentials are revoked immediately with no grace window. Revoked credentials include browser sessions, OTPs, app passwords, legacy access and refresh tokens, and OAuth Demonstrating Proof of Possession (DPoP) access and refresh tokens. Metadata and session reads return HTTP 200 with `active: false`. Side effects (write, sign, activate, app-password issuance, and OTP reclaim) are refused, and old credentials never reactivate the source.
@@ -322,15 +322,18 @@ The following rules define the approved target policy for the source state of an
 
 #### What is implemented
 
-The database layer implements departure storage, credential cutoff, atomic settlement, and host-drain integration. External PLC and PDS verification, departure detection, and persisted holds are not built yet.
+The database and reconciliation layers implement departure storage, credential cutoff, atomic settlement, cooperative PLC/PDS verification, persisted departure holds, and host-drain exclusion.
 
-- **Storage.** Accounts have an internal `departed` status and a hosting generation counter (`hosting_generation`) that advances on each settled host change. A settled departure writes one receipt per DID and generation in `account_departures`, storing the custody evidence used to settle it. Generic account writes cannot create or modify a `departed` row.
-- **Settlement.** One internal, unmounted settlement adapter accepts a one-use evidence admission from an injected verifier. External verification runs outside the commit transaction. The adapter re-validates that projection against local authority and commits the observation, `departed` status, credential cutoff, and receipt in one atomic transaction (or leaves state unchanged). A departure qualifies for settlement only when all five conditions hold:
-  - The account was registered on its current host.
-  - Entryway signed the departure move.
-  - The source PDS was independently observed as deactivated.
-  - The move and every surviving successor retain no pre-move rotation key or verification method key (including repository and KEM keys).
-  - The move and every surviving successor name no endpoint belonging to an associated host in the managed fleet.
+- **Storage.** Accounts track an internal `departed` status and a `hosting_generation` counter that advances on each settled host change. Generic account writes cannot create or modify a `departed` row.
+  - Settled departures write one receipt per DID and generation in `account_departures`, storing the custody evidence used to settle them.
+  - Non-qualifying or partial departures persist one hold per DID and generation in `account_departure_holds` without changing `accounts.status`.
+- **Settlement and verification.** Cooperative verification brackets a pinned `com.atproto.admin.getAccountInfo` read against the source PDS (`internalUrl`) with two PLC audit reads outside the commit transaction. The settlement adapter then re-validates that projection against local authority and commits the observation, `departed` status, cutoff, and receipt atomically.
+  - A departure qualifies for settlement only when all five conditions hold:
+    - The account originates on its current host (`hosting_generation = 1`).
+    - Entryway signs the departure move.
+    - The verifier observes the source PDS as deactivated.
+    - The move and every surviving successor retain no pre-move rotation key or verification method key (including repository and KEM keys).
+    - The move and every surviving successor name no endpoint belonging to an associated host in the managed fleet.
 - **Cutoff.** Inside the settlement transaction, Entryway removes or withdraws all local credentials and active flows for the departed DID:
   - Removes the login binding (`account_bindings`), ending browser access to that DID.
   - Removes backup emails, the main legacy password, app passwords, and password-session families.
@@ -338,17 +341,21 @@ The database layer implements departure storage, credential cutoff, atomic settl
   - Removes sign-in flows, pending email-change state, deletion authorizations, and proof challenges.
 
   Entryway retains primary and backup email claims (`email_claims`) and handle claims (`handle_claims`) for the departed DID. Once an account is `departed`, Entryway refuses later credential issuance, proof consumption, and service-auth JWTs.
-- **Non-settling departures.** Only accounts meeting the preceding settlement conditions settle and revoke old credentials. Every other departure is held without revoking credentials or changing the account row, including:
-  - Accounts previously moved between managed hosts (including drained accounts), incoming arrivals, synthetic external imports, and accounts that returned and departed again.
-  - Accounts in `provisioning` status, or accounts with active transfers, arrivals, or migration reservations.
-  - Accounts on retired or unassociated hosts, or on hosts whose PLC directory endpoint (`plcEndpoint`) changed since registration.
-  - Departures that retain a user recovery key, or departures signed with the user's own key. Both are approved classes not yet implemented (owner decision, 7 December 2026).
-- **Hosts.** Host drains never select a `departed` account. If an active drain already tracks an account that becomes `departed`, it closes that item the same way it closes a deleted account's item. The `departed` account row and its receipt count together as one retained source copy. That copy blocks host retirement until an operator releases retention.
+- **Persisted departure holds.** When verification observes a departure signal that fails local qualification, Entryway records a hold in `account_departure_holds` keyed by `(did, hosting_generation)`. Entryway leaves `accounts.status` and credentials unchanged, and never holds ordinary accounts or transient PLC/PDS outages.
+  - **Qualifying signals.** A signal occurs when the PLC endpoint leaves the managed host, or when an `active` account's source PDS is deactivated.
+  - **Partial moves.** Verification holds accounts whose PLC moved while the source PDS stays active or absent, or whose PLC head changes during the bracket. It also holds active accounts whose source PDS deactivates while PLC still points at the managed host.
+  - **Non-initial generations.** Verification holds accounts moved between managed hosts (including drained accounts), incoming arrivals, external imports, and accounts that return and depart again.
+  - **Unbuilt lanes.** Verification holds departures that retain a user recovery or former key, and departures signed with the user's own key (owner decision, 7 December 2026).
+  - **Exclusions and lifecycle.** Entryway excludes `provisioning` accounts, accounts with active transfers or reservations, and accounts on unassociated hosts without creating a hold. Holds never auto-resolve or auto-expire; operators must reconcile them explicitly.
+- **Hosts.** Departure receipts and active holds protect source hosts during drains and retirement:
+  - **Drain exclusion.** Host drains never select `departed` accounts or accounts with an active hold on `(did, hosting_generation)`. Drain admission refuses held accounts and cancels pre-existing unstarted drain items without mutating the account row.
+  - **Retained copies.** A `departed` account row and its receipt count together as one `retention` copy. That copy blocks host retirement until an operator releases retention.
+  - **Hold blockers.** An active `account_departure_holds` row counts as a `placement` reference on its source host. Entryway reports holds in `retirement.departureHolds` and `retirement.samples.departureHolds`, blocking retirement even after drain completion or retention release.
 - **Limits and policy differences.** The current implementation differs from the preceding target policy and has the following boundaries:
-  - **Stateless PDS access tokens.** Settlement does not invalidate an access token verified statelessly by a stock PDS, even if first presented after settlement. Those tokens remain accepted until they expire.
+  - **Stateless PDS access tokens.** Settlement does not invalidate an access token verified statelessly by a stock PDS, even if first presented after settlement. Stock PDS instances accept those tokens until expiry.
   - **Fail-closed responses.** Unlike the target policy, revoked Entryway credentials fail closed with HTTP 400, 401, or 403 rather than returning HTTP 200 with `active: false`.
   - **Shared browser sessions.** Browser cutoff removes only the departed DID's `account_bindings` row and leaves shared Better Auth `session` rows intact for sibling DIDs.
-  - **Unpersisted holds.** No persisted hold state exists yet. Non-qualifying departures return `unqualified` without writing a hold record. As a result, the account keeps its current status (such as `active`) and host drains do not exclude it. Its Entryway credentials remain usable until an operator reconciles the account.
+  - **Held account credentials.** Held accounts keep their Entryway credentials usable until an operator reconciles them. Meanwhile, host drains exclude them and host retirement remains blocked.
   - **No return authorization.** Settling a departure does not authorize the account to return.
 
 ## Decisions and open requirements
