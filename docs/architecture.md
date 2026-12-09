@@ -310,7 +310,14 @@ The Entryway operator supplies public configuration values that the PDS operator
 
 Protected registry staging, public trust export, and outbound checks are implemented. For a fresh authority, a global administrator records the PDS operator's empty-stock configuration confirmation and associates the exact checked revision with placement disabled; inbound use remains unobserved (`inbound: "unproven"`), and attestation does not grant inbound authority. Whole-PDS conversion additionally requires its [account and custody import](data-custody.md#migration-and-whole-pds-joining) without waiving this onboarding gate.
 
-An associated host changes only through a successor revision: stage the successor, apply settings on the PDS, run the stock check, and promote. Changing `stagedIncomingMigration` relies on the operator's `modeDeclared` flag—Entryway reruns the stock check without performing a test write. Operators manage hosts through the web admin interface at `/admin` (authenticated via AT Protocol handle OAuth login against the durable `admins` table seeded once by `ADMIN_SEED_DID`) and the `/xrpc/org.hypercerts.entryway.admin.*` endpoints (`ADMIN_PASSWORD` remains a headless/bootstrap XRPC fallback only). For full procedures and limits, see [Change an associated host](pds-registry.md#change-an-associated-host).
+An associated host changes only through a successor revision: stage the successor, apply settings on the PDS, run the stock check, and promote. Changing `stagedIncomingMigration` relies on the operator's `modeDeclared` flag, and Entryway reruns the stock check without performing a test write.
+
+Operators manage hosts in two ways:
+
+- **Web admin interface (`/admin`).** Administrators sign in with an AT Protocol handle via OAuth 2.1. Access is checked against the `admins` table, seeded once from `ADMIN_SEED_DID`.
+- **Admin XRPC API (`/xrpc/org.hypercerts.entryway.admin.*`).** Automation and bootstrap scripts can call the same operations with `ADMIN_PASSWORD` HTTP Basic authentication.
+
+For full procedures and limits, see [Change an associated host](pds-registry.md#change-an-associated-host).
 
 ### Registry lifecycle
 

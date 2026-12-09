@@ -6,13 +6,29 @@ For database backend configuration and schema details, see [Database configurati
 
 ## Registry authority model
 
-The registry is the only authority mode in Entryway:
+Entryway stores every Personal Data Server (PDS) host in its database registry:
 
-- **No static host list.** Service configuration carries no `pds` list, and startup refuses any configuration file containing a `pds` key (`StaticPdsConfigurationUnsupported`). The former mode environment variable is no longer read. Hosts exist only as registry records.
-- **Bootstrap and serving phases.** The schema stores a single authority phase row: `bootstrap` until an operator explicitly activates the authority, and `registry-serving` afterward. A missing, duplicated, or unrecognized phase fails startup. There is no static-to-registry conversion; start any new registry authority from a fresh database.
-- **Bootstrap runtime surface.** Before activation, Entryway starts health, readiness, the web admin interface (`/admin`), admin AT Protocol OAuth login (`/admin/oauth/*`), admin XRPC routes (`/xrpc/org.hypercerts.entryway.admin.*`), and the health notification worker. Account routes, synthetic clients, product mail, and reconciliation workers do not start until the authority enters `registry-serving` and nodes restart.
-- **Administrator authentication (AT Protocol handle + seed DID).** Operators manage the PDS fleet through the web admin interface at `/admin` by signing in with their AT Protocol handle via standard AT Protocol OAuth 2.1 (`@atproto/oauth-client-node`). Set `ADMIN_SEED_DID` (`adminSeedDid`) to seed the initial administrator DID once into the durable `admins` table; any active administrator can add or remove administrators at `/admin/admins` (including removing the seed DID), while an atomic guard prevents removing the last remaining administrator.
-- **XRPC admin API & headless fallback.** Every registry and administrator roster operation is exposed under `/xrpc/org.hypercerts.entryway.admin.*` (`getAuthorityPhase`, `activateAuthority`, `getPublicTrust`, `getKeyringStatus`, `rewrapKeyring`, `listPdsHosts`, `getPdsHost`, `stagePdsHost`, `checkPdsHost`, `attestPdsHost`, `associatePdsHost`, `promotePdsHost`, `withdrawPdsHost`, `reauthorizePdsHost`, `getPdsPolicy`, `transitionPdsPolicy`, `revokePdsCallback`, `transitionPdsLifecycle`, `getPdsDrain`, `startPdsDrain`, `cancelPdsDrain`, `getPdsRetirement`, `releasePdsRetention`, `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle`). Browser sessions require an authenticated admin DID cookie plus CSRF validation on procedures; `ADMIN_PASSWORD` remains accepted only as a headless/bootstrap automation fallback on XRPC endpoints and never grants browser `/admin` access. Host callback credentials never grant administrator access.
+- **No static host list.** Startup rejects any configuration file containing a `pds` key (`StaticPdsConfigurationUnsupported`).
+- **Two authority phases.** New databases start in `bootstrap` and switch to `registry-serving` once activated. Missing or unknown phase rows fail startup.
+- **Bootstrap routes.** Before activation, Entryway serves `/_health`, `/_readyz`, `/admin` (including AT Protocol OAuth login), `/xrpc/org.hypercerts.entryway.admin.*`, and the health notification worker. Account and mail routes start only after activation and node restart.
+
+### Administrator access and XRPC surface
+
+Operators manage the fleet through the web UI at `/admin` by signing in with an AT Protocol handle (OAuth 2.1). Access is verified against the `admins` table:
+
+- **Initial seed (`ADMIN_SEED_DID`).** Entryway seeds `ADMIN_SEED_DID` (`adminSeedDid`) once on startup. Any admin can add or remove admins at `/admin/admins`, including removing the seed DID; removing the last admin is refused atomically.
+- **Headless fallback (`ADMIN_PASSWORD`).** Automation scripts can call `/xrpc/org.hypercerts.entryway.admin.*` with HTTP Basic authentication (`admin:<ADMIN_PASSWORD>`). `ADMIN_PASSWORD` never grants browser `/admin` access, and host callback credentials never grant admin access.
+
+The following table maps each admin area to its web page and XRPC endpoints under `/xrpc/org.hypercerts.entryway.admin.*`:
+
+| Area | Web page | XRPC endpoints |
+| --- | --- | --- |
+| Authority and keyring | `/admin/authority` | `getAuthorityPhase`, `activateAuthority`, `getPublicTrust`, `getKeyringStatus`, `rewrapKeyring` |
+| PDS fleet and staging | `/admin`, `/admin/pds/new` | `listPdsHosts`, `getPdsHost`, `stagePdsHost` |
+| Onboarding and updates | `/admin/pds/<hostId>` | `checkPdsHost`, `attestPdsHost`, `associatePdsHost`, `promotePdsHost`, `withdrawPdsHost`, `reauthorizePdsHost` |
+| Policy and credentials | `/admin/pds/<hostId>` | `getPdsPolicy`, `transitionPdsPolicy`, `revokePdsCallback` |
+| Lifecycle, drain, and retirement | `/admin/pds/<hostId>` | `transitionPdsLifecycle`, `getPdsDrain`, `startPdsDrain`, `cancelPdsDrain`, `getPdsRetirement`, `releasePdsRetention` |
+| Administrators | `/admin/admins` | `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle` |
 
 ## Stage a PDS configuration
 
@@ -45,7 +61,7 @@ Retain every referenced encryption and request-replay key on every node, includi
 
 ### Stage and inspect the host
 
-Write the global administrator password to a `0600` file, then write the stage request to a second `0600` JSON file:
+In the web admin UI, open `/admin/pds/new` and fill in the structured form fields. For headless automation, write a `0600` JSON request file:
 
 ```json
 {
@@ -73,7 +89,7 @@ Observe these rules when populating the stage request:
 - **Capability flag.** Omitting `stagedIncomingMigration` defaults to `false`. Setting it to `true` is only an untrusted candidate claim and does not verify staged-migration support.
 - **No authority granted.** Staged credentials grant no callback authority and no global administrator access.
 
-To stage a host in the web admin UI, open `/admin/pds/stage` and fill out the structured form. For headless automation, call the admin XRPC endpoints with Basic auth (`admin:<ADMIN_PASSWORD>`):
+To submit the stage request and inspect status from a script, call the XRPC endpoints with HTTP Basic authentication (`admin:<ADMIN_PASSWORD>`):
 
 ```sh
 curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
