@@ -370,21 +370,20 @@ export async function checkDepartureEvidence(
   await checkCooperativeMove(db, expected, custody, move);
   const managed = await fleetOrigins(db);
   // No key the account held on the managed host outlives the move, in any
-  // role: its repository key, its rotation keys and every KEM key named
-  // before the move. A successor names the destination's own keys, or none.
-  const retired = new Set<string>([
-    repoKey,
-    ...lineage.slice(0, moveIndex).flatMap((op) => op.rotationKeys),
-    ...lineage
+  // role: any rotation key or verification method key named before the move.
+  // A successor names the destination's own keys, or none.
+  const retired = new Set<string>(
+    lineage
       .slice(0, moveIndex)
-      .map((op) => op.verificationMethods.atproto_kem)
-      .filter((key) => key !== undefined),
-  ]);
+      .flatMap((op) => [
+        ...op.rotationKeys,
+        ...Object.values(op.verificationMethods),
+      ]),
+  );
   requireQualification(
     lineage.slice(moveIndex).every((op) => {
       const service = op.services.atproto_pds;
       const activeRepo = op.verificationMethods.atproto;
-      const kem = op.verificationMethods.atproto_kem;
       if (
         service?.type !== "AtprotoPersonalDataServer" ||
         !URL.canParse(service.endpoint)
@@ -398,9 +397,10 @@ export async function checkDepartureEvidence(
         !endpoint.hash &&
         !endpoint.search &&
         !managed.has(endpoint.origin) &&
-        activeRepo &&
-        !retired.has(activeRepo) &&
-        (kem === undefined || !retired.has(kem)) &&
+        Boolean(activeRepo) &&
+        Object.values(op.verificationMethods).every(
+          (key) => !retired.has(key),
+        ) &&
         new Set(op.rotationKeys).size === op.rotationKeys.length &&
         op.rotationKeys.every((key) => !retired.has(key))
       );

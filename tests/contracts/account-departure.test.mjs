@@ -55,6 +55,8 @@ async function fixture(
     kemRole,
     managedKem = true,
     earlierKem,
+    managedCustom = false,
+    customMethodAtMove,
   } = {},
 ) {
   const configuration = await testDatabaseConfiguration();
@@ -70,10 +72,18 @@ async function fixture(
     placementClaimVerifier(placement, ownership),
   );
   const ledger = createCustodyInventoryStorage(db);
-  const [hot, recovery, oldRepo, newRotation, newRepo, kem, otherKem] =
-    await Promise.all(
-      Array.from({ length: 7 }, () => Secp256k1Keypair.create()),
-    );
+  const [
+    hot,
+    recovery,
+    oldRepo,
+    newRotation,
+    newRepo,
+    kem,
+    otherKem,
+    formerCustom,
+  ] = await Promise.all(
+    Array.from({ length: 8 }, () => Secp256k1Keypair.create()),
+  );
   const handle = "account.example.test";
   const { did, op: genesis } = await plc.createOp({
     signingKey: oldRepo.did(),
@@ -121,11 +131,12 @@ async function fixture(
       prev: managedHistory.at(-1).cid,
       ...(dropRecoveryBeforeMove ? { rotationKeys: [hot.did()] } : {}),
       alsoKnownAs: ["at://updated.example.test"],
-      ...(managedKem
+      ...(managedKem || managedCustom
         ? {
             verificationMethods: {
               ...facts(genesis).verificationMethods,
-              atproto_kem: kem.did(),
+              ...(managedKem ? { atproto_kem: kem.did() } : {}),
+              ...(managedCustom ? { custom: formerCustom.did() } : {}),
             },
           }
         : {}),
@@ -145,6 +156,13 @@ async function fixture(
     "repository-key-as-kem": oldRepo.did(),
     "rotation-key-as-kem": hot.did(),
   }[kemAtMove];
+  const movedCustom = {
+    formerKem: kem.did(),
+    hot: hot.did(),
+    oldRepo: oldRepo.did(),
+    formerCustom: formerCustom.did(),
+    destination: otherKem.did(),
+  }[customMethodAtMove];
   const move = await envelope(
     await plc.signOperation(
       {
@@ -158,6 +176,7 @@ async function fixture(
         verificationMethods: {
           atproto: moveRepository,
           ...(movedKem ? { atproto_kem: movedKem } : {}),
+          ...(movedCustom ? { custom: movedCustom } : {}),
         },
         services: {
           atproto_pds: {
@@ -408,6 +427,9 @@ async function fixture(
     move,
     formerKem: kem.did(),
     destinationKem: otherKem.did(),
+    formerHot: hot.did(),
+    formerRepo: oldRepo.did(),
+    formerCustom: formerCustom.did(),
     preSignObservation,
     signingEventId,
     signingOperationId,
@@ -445,6 +467,42 @@ async function fixture(
             verificationMethods: {
               ...facts(move.operation).verificationMethods,
               atproto_kem: kem.did(),
+            },
+          },
+          newRotation,
+        ),
+      customFormerKem: () =>
+        plc.signOperation(
+          {
+            ...facts(move.operation),
+            prev: move.cid,
+            verificationMethods: {
+              ...facts(move.operation).verificationMethods,
+              custom: kem.did(),
+            },
+          },
+          newRotation,
+        ),
+      customHot: () =>
+        plc.signOperation(
+          {
+            ...facts(move.operation),
+            prev: move.cid,
+            verificationMethods: {
+              ...facts(move.operation).verificationMethods,
+              custom: hot.did(),
+            },
+          },
+          newRotation,
+        ),
+      customOldRepo: () =>
+        plc.signOperation(
+          {
+            ...facts(move.operation),
+            prev: move.cid,
+            verificationMethods: {
+              ...facts(move.operation).verificationMethods,
+              custom: oldRepo.did(),
             },
           },
           newRotation,
@@ -1025,21 +1083,22 @@ test("a departure settles when the move names the destination's KEM key or none"
 
 test("a departure settles when the move names a KEM key and the account had none", async (t) => {
   const { f, read, result } = await kemSettlement(t, {
-    kemAtMove: "retained",
+    kemAtMove: "replaced",
     managedKem: false,
   });
   assert.equal(read.former.atproto_kem, undefined);
-  assert.equal(read.move.atproto_kem, f.formerKem);
+  assert.equal(read.move.atproto_kem, f.destinationKem);
   assert.equal(result.kind, "applied");
 });
 
 test("no key the account held on the managed host outlives the move, in any role", async (t) => {
-  const refused = async (label, options, named) => {
-    const { f, before, read, result } = await kemSettlement(t, options);
-    await named(f, read);
-    assert.deepEqual(result, unqualified, label);
-    assert.deepEqual(await f.snapshot(), before, label);
-  };
+  const refused = (label, options, named) =>
+    t.test(label, async (sub) => {
+      const { f, before, read, result } = await kemSettlement(sub, options);
+      await named(f, read);
+      assert.deepEqual(result, unqualified, label);
+      assert.deepEqual(await f.snapshot(), before, label);
+    });
   await refused(
     "the move keeps the KEM key",
     { kemAtMove: "retained" },
@@ -1080,6 +1139,40 @@ test("no key the account held on the managed host outlives the move, in any role
     (f, { former, move }) => {
       assert.ok(former.rotationKeys.includes(move.atproto_kem));
       assert.ok(!move.rotationKeys.includes(move.atproto_kem));
+    },
+  );
+  for (const [customMethodAtMove, expectedKey] of [
+    ["formerKem", (f) => f.formerKem],
+    ["hot", (f) => f.formerHot],
+    ["oldRepo", (f) => f.formerRepo],
+  ]) {
+    await refused(
+      `retired ${customMethodAtMove} placed under custom verification method at move`,
+      { kemAtMove: "removed", customMethodAtMove },
+      (f, { move }) => assert.equal(move.custom, expectedKey(f)),
+    );
+  }
+  await refused(
+    "retired pre-move custom verification method key retained at move",
+    {
+      kemAtMove: "removed",
+      managedCustom: true,
+      customMethodAtMove: "formerCustom",
+    },
+    (f, { former, move }) => {
+      assert.equal(former.custom, f.formerCustom);
+      assert.equal(move.custom, f.formerCustom);
+    },
+  );
+  await t.test(
+    "brand-new destination key under custom verification method settles",
+    async (sub) => {
+      const { f, read, result } = await kemSettlement(sub, {
+        kemAtMove: "removed",
+        customMethodAtMove: "destination",
+      });
+      assert.equal(read.move.custom, f.destinationKem);
+      assert.equal(result.kind, "applied");
     },
   );
 });
