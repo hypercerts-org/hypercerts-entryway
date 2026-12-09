@@ -102,12 +102,20 @@ export SANDBOX_CHECKOUT="$sandbox"
 mkdir -p "$artifacts"
 # Phase identity comes from the controller, never from a command or request body.
 case "$command" in
-  fresh|departure-facts|_departure-facts-run|departure-facts-release|departure-facts-spare|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|managed-create-barrier|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change) ;;
+  fresh|departure-facts|_departure-facts-run|departure-facts-release|departure-facts-spare|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|snapshot-capture|snapshot-restore|managed-create-barrier|_incoming-late-cutover-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|resilience-profiles|database-profile|browser|incoming-late-cutover|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change) ;;
   *) echo 'code=UNKNOWN_PHASE'; exit 2 ;;
 esac
 printf 'phase=%s status=started\n' "$command"
 trap 'result=$?; printf "phase=%s status=finished exit=%s\n" "$command" "$result"' EXIT
 source "$root/tests/support/rootless-docker.sh"
+_resolved_aiab_bin=''
+aiab_cmd() {
+  if [[ -z "$_resolved_aiab_bin" ]]; then
+    source "$root/tests/atmosphere/aiab-bin.sh"
+    _resolved_aiab_bin=$(resolve_aiab_bin "$root") || return 1
+  fi
+  "$_resolved_aiab_bin" "$@"
+}
 compose() { docker --context "$DOCKER_CONTEXT" compose --project-name "$project" -f "$sandbox/compose.yaml" -f "$root/tests/atmosphere/stacks/incoming-source-mail.yaml" "$@"; }
 # The moover service sits behind a compose profile, and `down` without that
 # profile leaves it running while still exiting 0.
@@ -180,45 +188,33 @@ verify_pds_release_image() {
   rm -rf "$scratch"
   return $result
 }
-# The late-cutover profile's pds1 image: the recorded image plus the committed
-# #5831 port. Built here, before the sandbox starts, so the check below sees an
-# image no container has run. Containers are created, exported and removed,
-# never started.
-staged_pds_tag() { printf '%s-late-cutover-pds:local' "$project"; }
+# The late-cutover profile's pds1 image: the prebuilt, digest-pinned staged PDS
+# image recorded in pds-release.json (carrying the #5831 port on 0.6.0).
+staged_pds_image() { node -p 'require(process.argv[1]).stagedImage' "$pds_release_record"; }
 verify_staged_pds_image() {
-  local scratch image staged result=1
-  image=$(node -p 'require(process.argv[1]).image' "$pds_release_record") || return 1
-  staged=$(staged_pds_tag)
-  compose build pds1 || return 1
+  local staged scratch container copied result
+  staged=$(staged_pds_image) || return 1
+  docker --context "$DOCKER_CONTEXT" image inspect "$staged" > /dev/null 2>&1 || docker --context "$DOCKER_CONTEXT" pull --quiet "$staged" > /dev/null || return 1
   scratch=$(mktemp -d) || return 1
-  if docker --context "$DOCKER_CONTEXT" image inspect "$image" --format '{{json .RootFS.Layers}}' > "$scratch/recorded-layers.json" \
-    && docker --context "$DOCKER_CONTEXT" image inspect "$staged" --format '{{json .RootFS.Layers}}' > "$scratch/staged-layers.json" \
-    && docker --context "$DOCKER_CONTEXT" image inspect "$staged" --format '{{json .Config.Labels}}' > "$scratch/labels.json" \
-    && export_image_filesystem "$image" "$scratch/recorded.tar" \
-    && export_image_filesystem "$staged" "$scratch/staged.tar"; then
-    python3 "$root/tests/atmosphere/stage_image.py" "$pds_release_record" "$root/tests/support/pds-stage/stage.json" \
-      "$scratch/recorded.tar" "$scratch/staged.tar" "$scratch/labels.json" "$scratch/recorded-layers.json" "$scratch/staged-layers.json" && result=0
-  fi
+  container=$(docker --context "$DOCKER_CONTEXT" create "$staged" true) || { rm -rf "$scratch"; return 1; }
+  copied=0
+  docker --context "$DOCKER_CONTEXT" cp "$container:/app/package.json" "$scratch/package.json" > /dev/null || copied=1
+  docker --context "$DOCKER_CONTEXT" rm "$container" > /dev/null || copied=1
+  result=1
+  [[ $copied == 0 ]] && { pds_release image-version "$scratch/package.json" && result=0; }
   rm -rf "$scratch"
   return $result
 }
-export_image_filesystem() {
-  local container status
-  container=$(docker --context "$DOCKER_CONTEXT" create "$1" true) || return 1
-  status=0
-  docker --context "$DOCKER_CONTEXT" export "$container" > "$2" || status=1
-  docker --context "$DOCKER_CONTEXT" rm "$container" > /dev/null || status=1
-  return $status
-}
 # Every PDS container resolves to its expected image (pds1 in the late-cutover
-# profile runs the staged image) and reports the recorded library version.
+# profile runs the prebuilt staged image) and reports the recorded library version.
 verify_pds_release_running() {
-  local image image_id staged_id='' host expected role scratch result=0 pairs=()
+  local image image_id staged staged_id='' host expected role scratch result=0 pairs=()
   image=$(node -p 'require(process.argv[1]).image' "$pds_release_record") || return 1
   image_id=$(docker --context "$DOCKER_CONTEXT" image inspect "$image" --format '{{.Id}}') || return 1
-  # Only the late-cutover profile builds the staged image; other profiles never have it.
+  # Only the late-cutover profile runs the staged image; other profiles never inspect it.
   if [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 ]]; then
-    staged_id=$(docker --context "$DOCKER_CONTEXT" image inspect "$(staged_pds_tag)" --format '{{.Id}}') || return 1
+    staged=$(staged_pds_image) || return 1
+    staged_id=$(docker --context "$DOCKER_CONTEXT" image inspect "$staged" --format '{{.Id}}') || return 1
   fi
   scratch=$(mktemp -d) || return 1
   while IFS= read -r host; do
@@ -265,7 +261,7 @@ JS
   ) || return
   local -a origins
   read -r -a origins <<< "$routes"
-  deno task sandbox access --json > "$sandbox/access.json"
+  aiab_cmd access --json > "$sandbox/access.json"
   node "$root/tests/atmosphere/validate-access.mjs" "$sandbox/access.json" "$project"
   temporary=$(mktemp "$sandbox/.incoming-access.XXXXXX")
   if ! node "$root/tests/atmosphere/project-incoming-access.mjs" "$sandbox/access.json" "$project" "${origins[@]}" > "$temporary"; then
@@ -285,6 +281,12 @@ browser() {
     gallery="$artifacts/visual-gallery"
     mkdir -- "$gallery" || return
     options=(-e VISUAL_GALLERY_DIR=/app/artifacts/visual-gallery -e "VISUAL_GALLERY_CANDIDATE_ID=$candidate" -e "VISUAL_GALLERY_RUN_ID=$VISUAL_GALLERY_RUN_ID")
+  fi
+  if [[ -n ${BROWSER_GROUP:-} ]]; then
+    options+=(-e "BROWSER_GROUP=$BROWSER_GROUP")
+  fi
+  if [[ -n ${PLAYWRIGHT_WORKERS:-} ]]; then
+    options+=(-e "PLAYWRIGHT_WORKERS=$PLAYWRIGHT_WORKERS")
   fi
   compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" -e INCOMING_ACCESS_PATH=/run/incoming-access.json "${options[@]}" browser npx --no-install playwright test --config tests/playwright.config.mjs "$@" || return
   if [[ -n ${VISUAL_GALLERY_RUN_ID:-} ]]; then
@@ -547,18 +549,36 @@ JS
     ;;
   fresh)
     # Each group gets its own sandbox, so groups run in parallel without sharing
-    # state. Steps inside a group stay sequential because later steps read state
-    # earlier steps created (contracts and resilience read browser-made accounts)
-    # or stop and restart shared containers.
+    # state. Pre-build shared local images once before forking groups so five
+    # parallel sandboxes do not race five identical Docker builds.
     run_id="hypercerts-entryway-$(date +%s)-$$"
     report_root="$root/tests/artifacts/$run_id"
     mkdir -p "$report_root" "$root/tests/.runtime"
+    shared_runtime="${run_id}-shared:local"
+    shared_browser="${run_id}-shared-browser:local"
+    shared_oauth="${run_id}-shared-oauth:local"
+    cleanup_shared_images() {
+      docker --context "$DOCKER_CONTEXT" image rm -f "$shared_runtime" "$shared_browser" "$shared_oauth" >/dev/null 2>&1 || true
+    }
+    echo "Pre-building shared sandbox images..."
+    docker --context "$DOCKER_CONTEXT" build --quiet -f "$root/tests/support/Dockerfile" -t "$shared_runtime" "$root"
+    docker --context "$DOCKER_CONTEXT" build --quiet -f "$root/tests/support/Dockerfile.browser" -t "$shared_browser" "$root"
+    docker --context "$DOCKER_CONTEXT" build --quiet -t "$shared_oauth" "$root/tests/atmosphere/examples/entryway-oauth-web-app"
     pids=() names=()
     # setsid gives each group its own process group, so cancellation reaches the
     # step a group is running, not only the group shell waiting on it.
     start_group() {
-      local name=$1; shift
-      SANDBOX_PROJECT="$run_id-$name" ACCEPTANCE_REPORT_DIR="$report_root/$name" \
+      local name=$1 subnet=$2; shift 2
+      local group_project="$run_id-$name"
+      local group_subnet=''
+      if [[ "${SANDBOX_SNAPSHOT:-0}" == 1 && -z "${CI:-}" && -z "${GITHUB_ACTIONS:-}" ]]; then
+        group_project="hypercerts-entryway-slot-$name"
+        group_subnet="$subnet"
+      fi
+      ENTRYWAY_RUNTIME_IMAGE="$shared_runtime" ENTRYWAY_BROWSER_IMAGE="$shared_browser" \
+        ENTRYWAY_OAUTH_APP_IMAGE="$shared_oauth" ENTRYWAY_NO_BUILD=1 \
+        SANDBOX_PROJECT="$group_project" SANDBOX_SUBNET="$group_subnet" \
+        ACCEPTANCE_REPORT_DIR="$report_root/$name" \
         setsid "$root/tests/local.sh" fresh-group "$@" > "$report_root/$name.log" 2>&1 &
       pids+=("$!") names+=("$name")
       echo "Started $name (log: $report_root/$name.log)"
@@ -567,14 +587,15 @@ JS
       local pid
       for pid in "${pids[@]}"; do kill -TERM -- "-$pid" 2>/dev/null || true; done
       wait
+      cleanup_shared_images
     }
     trap 'stop_groups; exit 130' INT
     trap 'stop_groups; exit 143' TERM
-    start_group incoming incoming-public-journey incoming-public-failures
-    start_group journeys browser contracts resilience
-    start_group migration migration interop-acceptance
-    start_group registry registry-placement registry-mode-change registry-rotation
-    start_group faults plc-recovery process-crash managed-recovery authority-drills
+    start_group incoming 172.30.241.0/24 incoming-public-journey incoming-public-failures
+    start_group journeys 172.30.242.0/24 browser contracts resilience
+    start_group migration 172.30.243.0/24 migration interop-acceptance
+    start_group registry 172.30.244.0/24 registry-placement registry-mode-change registry-rotation
+    start_group faults 172.30.245.0/24 plc-recovery process-crash managed-recovery authority-drills
     result=0
     for i in "${!pids[@]}"; do
       status=0
@@ -582,6 +603,7 @@ JS
       echo "${names[$i]}: exit $status"
       (( status == 0 )) || result=1
     done
+    cleanup_shared_images
     echo "Run exit: $result; reports: $report_root"
     exit "$result"
     ;;
@@ -888,14 +910,30 @@ JS
     }
     if [[ "$*" == _managed-return-restart-run ]]; then guard_managed_return || exit 1; fi
     if (( departure_owned )); then guard_departure_owner || exit 75; fi
-    "$run_root/tests/local.sh" prepare
-    if [[ "$*" == _managed-return-restart-run ]]; then guard_managed_return || exit 1; fi
-    if (( departure_owned )); then guard_departure_owner state || exit 75; fi
-    if (( incoming_owned )); then
-      guard_incoming_owner state || exit 75
-      guard_incoming_compose || exit 75
+    snapshot_eligible() {
+      [[ "${SANDBOX_SNAPSHOT:-0}" == 1 && -z "${CI:-}" && -z "${GITHUB_ACTIONS:-}" && "${ENTRYWAY_INCOMING_RESTART:-0}" != 1 && "${departure_owned:-0}" != 1 && "$1" != _managed-return-restart-run ]]
+    }
+    snapshot_restored=0
+    if snapshot_eligible "$*" && SOURCE_CHECKOUT="$run_root" node "$run_root/tests/support/sandbox-snapshot.mjs" exists; then
+      "$run_root/tests/local.sh" snapshot-restore
+      snapshot_restored=1
     fi
-    "$run_root/tests/local.sh" up
+    if (( ! snapshot_restored )); then
+      "$run_root/tests/local.sh" prepare
+      if [[ "$*" == _managed-return-restart-run ]]; then guard_managed_return || exit 1; fi
+      if (( departure_owned )); then guard_departure_owner state || exit 75; fi
+      if (( incoming_owned )); then
+        guard_incoming_owner state || exit 75
+        guard_incoming_compose || exit 75
+      fi
+      "$run_root/tests/local.sh" up
+      if snapshot_eligible "$*"; then
+        "$run_root/tests/local.sh" snapshot-capture
+        "$run_root/tests/local.sh" up
+      fi
+    else
+      "$run_root/tests/local.sh" up
+    fi
     for step in "$@"; do
       echo "== $step"
       if [[ "$step" == _departure-facts-run ]]; then
@@ -913,18 +951,24 @@ JS
     if test -f state/manifest.json; then guard_project; fi
     "$root/tests/atmosphere/prepare.sh"
     cd "$sandbox"
-    deno task install
     if test -f state/manifest.json; then
-      deno task sandbox status
-      deno task sandbox check
+      aiab_cmd status
+      aiab_cmd check
     else
-      deno task sandbox create --manifest "$root/tests/sandbox.json" --project "$project" --subnet auto
-      deno task sandbox check
+      aiab_cmd create --manifest "$root/tests/sandbox.json" --project "$project" --subnet "${SANDBOX_SUBNET:-auto}"
+      aiab_cmd check
     fi
     verify_pds_release_image
     if [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 ]]; then
       verify_staged_pds_image || exit 1
     fi
+    ;;
+  snapshot-capture)
+    require_state
+    SOURCE_CHECKOUT="$root" node "$root/tests/support/sandbox-snapshot.mjs" capture
+    ;;
+  snapshot-restore)
+    SOURCE_CHECKOUT="$root" node "$root/tests/support/sandbox-snapshot.mjs" restore
     ;;
   up)
     if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
@@ -933,15 +977,30 @@ JS
     fi
     if [[ -n ${DEPARTURE_FACTS_OWNER_MANIFEST:-} ]]; then guard_departure_owner state || exit 75; fi
     require_state
+    # Pre-seed REGISTRY_TEST_GATEWAY_IP from the committed subnet so configure.mjs
+    # writes registry-targets.json on first boot and skips the first Entryway restart.
+    if [[ -z "${REGISTRY_TEST_GATEWAY_IP:-}" ]]; then
+      pre_access=$(aiab_cmd access --json 2>/dev/null || true)
+      if [[ -n "$pre_access" ]]; then
+        pre_gw=$(node --input-type=module -e 'try{const a=JSON.parse(process.argv[1]);if(a?.network?.httpsGatewayAddress)process.stdout.write(a.network.httpsGatewayAddress)}catch{}' "$pre_access")
+        if [[ -n "$pre_gw" ]]; then export REGISTRY_TEST_GATEWAY_IP="$pre_gw"; fi
+      fi
+    fi
     if [[ "${DATABASE_BACKEND:-sqlite}" == postgresql ]]; then
       compose up -d --wait entryway-postgres
     fi
-    deno task sandbox up --build
+    if [[ "${ENTRYWAY_NO_BUILD:-0}" == 1 || "${ENTRYWAY_PREBUILT_RUNTIME:-0}" == 1 ]]; then
+      aiab_cmd up
+    else
+      aiab_cmd up --build
+    fi
     compose up -d --wait --no-deps pds3
     verify_pds_release_running
     record_sandbox_plc_image
-    compose build "${test_images[@]}"
-    deno task sandbox access --json > "$sandbox/access.json"
+    if [[ "${ENTRYWAY_NO_BUILD:-0}" != 1 ]]; then
+      compose build "${test_images[@]}"
+    fi
+    aiab_cmd access --json > "$sandbox/access.json"
     node "$root/tests/atmosphere/validate-access.mjs" "$sandbox/access.json" "$project"
     # Every sandbox enrolls and enables all its hosts in a bootstrapped
     # registry before any journey runs.
@@ -965,6 +1024,28 @@ JS
     registry_prepare=$(mktemp "$sandbox/.registry-prepare.XXXXXX")
     compose run --rm --no-deps -e "REGISTRY_TEST_GATEWAY_IP=$registry_gateway" configure node tests/support/prepare-registry.mjs > "$registry_prepare"
     cat "$registry_prepare"
+    wait_profile_ingress_ready() {
+      [[ -n "${ENTRYWAY_PROFILE_NODE_COUNT:-}" ]] || return 0
+      compose exec -T profile-ingress node --input-type=module -e '
+const deadline = Date.now() + 15000;
+for (;;) {
+  try {
+    const res = await fetch("http://localhost:3000/__profile/nodes", { signal: AbortSignal.timeout(3000) });
+    if (res.ok) {
+      const body = await res.json();
+      if (Array.isArray(body.nodes) && body.nodes.length > 0 && body.nodes.every((n) => n.ready === true)) {
+        process.exit(0);
+      }
+    }
+  } catch {}
+  if (Date.now() >= deadline) {
+    console.error("profile-ingress did not observe ready nodes in time");
+    process.exit(1);
+  }
+  await new Promise((r) => setTimeout(r, 250));
+}
+'
+    }
     if grep -q '^registry-targets=updated$' "$registry_prepare"; then
       # The verifier snapshot is taken at process start; dial-address changes
       # take effect only after a restart of every Entryway node.
@@ -975,6 +1056,7 @@ JS
       fi
       compose restart "${registry_nodes[@]}"
       compose up -d --wait "${registry_nodes[@]}"
+      wait_profile_ingress_ready
     fi
     rm -f "$registry_prepare"
     registry_associate=$(mktemp "$sandbox/.registry-enroll.XXXXXX")
@@ -989,6 +1071,7 @@ JS
       fi
       compose restart "${registry_nodes[@]}"
       compose up -d --wait "${registry_nodes[@]}"
+      wait_profile_ingress_ready
     fi
     rm -f "$registry_associate"
     compose run --rm --no-deps test node tests/support/enroll-registry.mjs enable
@@ -1342,7 +1425,7 @@ JS
     require_state
     compose run --rm --no-deps test node tests/support/smtp-tls-relay.mjs
     compose run --rm --no-deps test node tests/support/smtp-data-faults.mjs
-    compose run --rm --no-deps test node tests/support/run-contracts.mjs 2>&1 | tee "$artifacts/contracts.log" | python3 "$root/scripts/ci-summary.py"
+    compose run --rm --no-deps test node tests/support/run-contracts.mjs --live 2>&1 | tee "$artifacts/contracts.log" | python3 "$root/scripts/ci-summary.py"
     ;;
   database-contracts|database-dialects)
     require_state
@@ -1357,7 +1440,7 @@ JS
     if [[ -n "${DATABASE_CONTRACT_CONCURRENCY:-}" ]]; then
       concurrency_env=(-e "DATABASE_CONTRACT_CONCURRENCY=$DATABASE_CONTRACT_CONCURRENCY")
     fi
-    backends=(sqlite postgresql)
+    read -r -a backends <<< "${DATABASE_BACKENDS:-sqlite postgresql}"
     for backend in "${backends[@]}"; do
       (
         result=0
@@ -1609,17 +1692,17 @@ JS
   down)
     require_state
     remove_moover
-    deno task sandbox down
+    aiab_cmd down
     # Profiled services (database, moover) survive a plain down. No --volumes: down retains state.
     compose --profile '*' down
     assert_project_empty "$project"
     ;;
   status)
     require_state
-    deno task sandbox status
+    aiab_cmd status
     ;;
   *)
-    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|transfer-history|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|managed-create-barrier -- <browser driver command...>|registry-enroll|browser|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-empty|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
+    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|snapshot-capture|snapshot-restore|transfer-history|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|managed-create-barrier -- <browser driver command...>|registry-enroll|browser|incoming-late-cutover|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-empty|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
     echo 'all requires a fresh project fixture; down retains state and volumes. No implicit reset.'
     ;;
 esac

@@ -16,21 +16,10 @@ import { spawnSync } from "node:child_process";
 import { hermeticDockerEnv } from "./helpers/hermetic-docker-env.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
-const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
 const pdsRelease = JSON.parse(
   readFileSync(join(root, "tests/atmosphere/pds-release.json"), "utf8"),
 );
 const pdsReleaseImage = pdsRelease.image;
-const pdsStage = JSON.parse(
-  readFileSync(join(root, "tests/support/pds-stage/stage.json"), "utf8"),
-);
-// What the launcher expects the staged image's build labels to say.
-const stageLabels = {
-  "base-image": pdsRelease.image,
-  "atproto-revision": pdsStage.atprotoRevision,
-  "port-tree": pdsStage.port.tree,
-  "patch-sha256": pdsStage.patch.sha256,
-};
 
 function run(mode, command = "incoming-before-signed-submit") {
   const dir = mkdtempSync(join(tmpdir(), "incoming-isolation-"));
@@ -54,19 +43,19 @@ esac
     { mode: 0o755 },
   );
   writeFileSync(
-    join(bin, "git"),
+    join(bin, "aiab"),
     `#!/bin/bash
-if [[ "$1" == clone ]]; then
-  mkdir -p "${"${@: -1}"}/state"
-  touch "${"${@: -1}"}/compose.yaml"
+if [[ "$1" == init ]]; then
+  mkdir -p "$2/state"
+  touch "$2/compose.yaml"
   if [[ "$MODE" == owned ]]; then
-    printf '{"project":"%s"}' "$SANDBOX_PROJECT" > "${"${@: -1}"}/state/manifest.json"
+    printf '{"project":"%s"}' "$SANDBOX_PROJECT" > "$2/state/manifest.json"
   elif [[ "$MODE" == foreign ]]; then
-    printf '{"project":"foreign"}' > "${"${@: -1}"}/state/manifest.json"
+    printf '{"project":"foreign"}' > "$2/state/manifest.json"
   fi
   exit 1
 fi
-exec "${realGit}" "$@"
+exit 1
 `,
     { mode: 0o755 },
   );
@@ -74,6 +63,7 @@ exec "${realGit}" "$@"
     encoding: "utf8",
     env: hermeticDockerEnv({
       PATH: `${bin}:${process.env.PATH}`,
+      AIAB_BIN: join(bin, "aiab"),
       MOCK_LOG: log,
       MODE: mode,
       SANDBOX_PROJECT: "hypercerts-entryway-foreign",
@@ -276,25 +266,8 @@ function lifecycle(command, mode) {
       mode: 0o755,
     });
   script(
-    "git",
-    `if [[ "$1" == clone ]]; then
-  mkdir -p "\${@: -1}/.git" "\${@: -1}/compose"
-  # The launcher's layer-2 drift check reads the pinned checkout's compose/pds.yaml.
-  case "$MODE" in
-    pds-compose-missing) ;;
-    pds-compose-mismatch) printf 'services:\\n  pds:\\n    image: ghcr.io/bluesky-social/pds:0.0.0@sha256:%064d\\n' 0 > "\${@: -1}/compose/pds.yaml" ;;
-    *) printf 'services:\\n  pds:\\n    image: ${pdsReleaseImage}\\n' > "\${@: -1}/compose/pds.yaml" ;;
-  esac
-  exit 0
-fi
-if [[ "$*" == *'checkout --quiet --detach'* ]]; then exit 0; fi
-if [[ "$*" == *'rev-parse HEAD'* ]]; then echo 79ece7b6a381195cc9d9db51befae1d98f497531; exit 0; fi
-exec "${realGit}" "$@"`,
-  );
-  script(
     "python3",
-    `# stage_image.py inspects real image tarballs; these tests only need its pass/fail gate.
-if [[ "$1" == */tests/atmosphere/install.py || "$1" == */tests/atmosphere/stage_image.py ]]; then exit 0; fi
+    `if [[ "$1" == */tests/atmosphere/install.py ]]; then exit 0; fi
 exec "${realPython}" "$@"`,
   );
   script(
@@ -303,9 +276,19 @@ exec "${realPython}" "$@"`,
 exec "${realNode}" "$@"`,
   );
   script(
-    "deno",
-    `echo "deno $* db=\${DATABASE_BACKEND-unset} url=\${DATABASE_URL-unset} mode=\${DEPLOYMENT_MODE-unset} late=\${ENTRYWAY_LATE_CUTOVER-unset} history=\${ENTRYWAY_TRANSFER_HISTORY-unset}" >> "$MOCK_LOG"
-if [[ "$*" == *'sandbox create'* ]]; then
+    "aiab",
+    `if [[ "$1" == init ]]; then
+  mkdir -p "$2/compose"
+  # The launcher's layer-2 drift check reads the pinned checkout's compose/pds.yaml.
+  case "$MODE" in
+    pds-compose-missing) ;;
+    pds-compose-mismatch) printf 'services:\\n  pds:\\n    image: ghcr.io/bluesky-social/pds:0.0.0@sha256:%064d\\n' 0 > "$2/compose/pds.yaml" ;;
+    *) printf 'services:\\n  pds:\\n    image: ${pdsReleaseImage}\\n' > "$2/compose/pds.yaml" ;;
+  esac
+  exit 0
+fi
+echo "aiab $* db=\${DATABASE_BACKEND-unset} url=\${DATABASE_URL-unset} mode=\${DEPLOYMENT_MODE-unset} late=\${ENTRYWAY_LATE_CUTOVER-unset} history=\${ENTRYWAY_TRANSFER_HISTORY-unset}" >> "$MOCK_LOG"
+if [[ "$1" == create ]]; then
  mkdir -p "$SANDBOX_CHECKOUT/state"; printf '{"project":"%s"}' "$SANDBOX_PROJECT" > "$SANDBOX_CHECKOUT/state/manifest.json"
  touch "$SANDBOX_CHECKOUT/compose.real"
  if [[ "$MODE" == owner-fail ]]; then ln -s compose.real "$SANDBOX_CHECKOUT/compose.yaml"; else touch "$SANDBOX_CHECKOUT/compose.yaml"; fi
@@ -339,12 +322,6 @@ case "$*" in
      image-version-drift:*pds-container:*|running-version-drift:*-pds3-1:*) version=0.0.0;;
    esac
    printf '{"dependencies":{"@atproto/pds":"%s"}}' "$version" > "\${@: -1}";;
- ${Object.entries(stageLabels)
-   .map(
-     ([label, value]) =>
-       `*'io.entryway.pds-stage.${label}'*) echo '${value}';;`,
-   )
-   .join("\n ")}
  *'inspect'*'-plc-1 --format {{.Image}}'*) echo sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef;;
  *'image inspect'*'.RepoDigests'*) echo plc@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210;;
  *'image inspect'*) echo pds-image;;
@@ -359,6 +336,7 @@ esac`,
     timeout: 30000,
     env: hermeticDockerEnv({
       PATH: `${bin}:${process.env.PATH}`,
+      AIAB_BIN: join(bin, "aiab"),
       MOCK_LOG: log,
       MOCK_DIR: dir,
       MODE: mode,
@@ -404,11 +382,11 @@ test("owned launchers reject owner and Compose failures before lifecycle actions
       assert.notEqual(result.status, 0, `${command} ${mode}`);
       assert.doesNotMatch(
         calls,
-        /(?:sandbox up|compose .* (?:up|restart|down) |image rm)/,
+        /(?:aiab up|compose .* (?:up|restart|down) |image rm)/,
       );
       assert.doesNotMatch(
         calls,
-        /(?:sandbox up|compose .* (?:up|restart|down))[^\n]*postgresql:\/\/foreign/,
+        /(?:aiab up|compose .* (?:up|restart|down))[^\n]*postgresql:\/\/foreign/,
       );
     }
   }
@@ -423,14 +401,14 @@ test("a missing or mismatched AiaB compose/pds.yaml fails preparation closed", (
       75,
       `${mode}: ownership must not be reached`,
     );
-    assert.doesNotMatch(calls, /sandbox (?:create|up)|compose /, mode);
+    assert.doesNotMatch(calls, /aiab (?:create|up)|compose /, mode);
   }
 });
 
 test("a drifted PDS image version or running image fails preparation or start closed", () => {
   const expectations = {
     // Preparation stops after the sandbox exists, before anything is started.
-    "image-version-drift": [/sandbox create/, /carries @atproto\/pds 0\.0\.0/],
+    "image-version-drift": [/aiab create/, /carries @atproto\/pds 0\.0\.0/],
     // A running host is only compared once the sandbox has been started.
     "running-version-drift": [
       /compose .* up -d --wait --no-deps pds3/,
@@ -451,15 +429,14 @@ test("a drifted PDS image version or running image fails preparation or start cl
     );
     assert.match(calls, started, mode);
     assert.match(result.stderr + result.stdout, refusal, mode);
-    // Nothing after the drift check (test image builds, access, journeys) may run.
-    // Preparation already built the staged image (`compose build pds1`), which is not one of them.
-    assert.doesNotMatch(
-      calls,
-      /compose .* build (?!pds1 )|access --json/,
-      mode,
-    );
-    if (mode === "image-version-drift")
-      assert.doesNotMatch(calls, /sandbox up/, mode);
+    // Nothing after the drift check (test image builds, post-start access, journeys) may run.
+    assert.doesNotMatch(calls, /compose .* build /, mode);
+    if (mode === "image-version-drift") {
+      assert.doesNotMatch(calls, /aiab (?:up|access --json)/, mode);
+    } else {
+      const afterStart = calls.split(/up -d --wait --no-deps pds3/)[1] ?? "";
+      assert.doesNotMatch(afterStart, /access --json/, mode);
+    }
   }
 });
 
@@ -490,7 +467,7 @@ test("one-shot Compose lookup rejection remains fatal across launcher children",
         /compose [^\n]* (?:restart entryway|down --volumes)|image rm/,
       );
       if (attempt <= 2)
-        assert.doesNotMatch(calls, /sandbox up --build|compose [^\n]* up /);
+        assert.doesNotMatch(calls, /aiab up --build|compose [^\n]* up /);
     }
   }
   for (const command of [
@@ -505,7 +482,7 @@ test("one-shot Compose lookup rejection remains fatal across launcher children",
     assert.equal(preservedExists, true);
     assert.match(calls, /transient-lookup-failed/);
     assert.equal((calls.match(/config --format json/g) ?? []).length, 5);
-    assert.match(calls, /sandbox up --build/);
+    assert.match(calls, /aiab up --build/);
     assert.doesNotMatch(
       calls,
       /compose [^\n]* (?:restart entryway|down --volumes)|image rm/,
@@ -525,23 +502,20 @@ test("owned launchers select SQLite and perform only owned lifecycle cleanup", (
       0,
       `${command}: ${result.stderr}\n${result.stdout}`,
     );
-    assert.match(
-      calls,
-      /sandbox up --build db=sqlite url=unset mode=single-node/,
-    );
+    assert.match(calls, /aiab up --build db=sqlite url=unset mode=single-node/);
     assert.doesNotMatch(
       calls,
-      /(?:sandbox up|compose .* (?:up|restart|down))[^\n]*postgresql:\/\/foreign|hypercerts-entryway-foreign/,
+      /(?:aiab up|compose .* (?:up|restart|down))[^\n]*postgresql:\/\/foreign|hypercerts-entryway-foreign/,
     );
     assert.match(calls, /compose .* down --volumes/);
     assert.match(calls, /image rm hypercerts-entryway-/);
     if (command === "incoming-stock") {
-      assert.match(calls, /sandbox create[^\n]*late=unset history=unset/);
-      assert.match(calls, /sandbox up --build[^\n]*late=unset history=unset/);
+      assert.match(calls, /aiab create[^\n]*late=unset history=unset/);
+      assert.match(calls, /aiab up --build[^\n]*late=unset history=unset/);
       assert.match(calls, /INCOMING_PUBLIC_JOURNEY=1/);
     } else {
-      assert.match(calls, /sandbox create[^\n]*late=1 history=1/);
-      assert.match(calls, /sandbox up --build[^\n]*late=1 history=1/);
+      assert.match(calls, /aiab create[^\n]*late=1 history=1/);
+      assert.match(calls, /aiab up --build[^\n]*late=1 history=1/);
       assert.match(calls, /compose .* restart entryway/);
     }
   }
@@ -554,7 +528,7 @@ test("restart rechecks ownership and refuses restart and teardown after ownershi
   ]) {
     const { result, calls } = lifecycle(command, "restart-owner-fail");
     assert.notEqual(result.status, 0);
-    assert.match(calls, /sandbox up --build/);
+    assert.match(calls, /aiab up --build/);
     assert.doesNotMatch(
       calls,
       /compose [^\n]* (?:restart entryway|down --volumes)|image rm/,

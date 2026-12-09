@@ -24,24 +24,35 @@ const goatJourney = process.env.INCOMING_GOAT_JOURNEY === "1";
 // `./tests/local.sh departure-facts`, which runs it in the browser image of its
 // own project; the legs and the observation run in the test image, not here.
 const departureFacts = process.env.DEPARTURE_FACTS === "1";
-const defaultMatch = [
+const accountBrowserSpecs = [
   "browser.spec.mjs",
   "account-console.spec.mjs",
   "account-confirm.spec.mjs",
   "account-console-multi-binding.spec.mjs",
   "migration-console.spec.mjs",
   "experience-browser.spec.mjs",
+  "shared-email-lookups.spec.mjs",
+];
+const oauthBrowserSpecs = [
   "browser-oauth.spec.mjs",
   "oauth-lifecycle.spec.mjs",
   "account-chooser.spec.mjs",
   "account-chooser-layout.spec.mjs",
   "oauth-remembered-device.spec.mjs",
-  "oauth-signup-consent-skip.spec.mjs",
   "oauth-sign-in-hints.spec.mjs",
-  "shared-email-lookups.spec.mjs",
-  "entryway-ingress-cors.spec.mjs",
   "consent-map.spec.mjs",
   "hinted-code-limit.spec.mjs",
+];
+const browserGroup = process.env.BROWSER_GROUP ?? "";
+if (browserGroup && !["account", "oauth"].includes(browserGroup))
+  throw new Error(`Unknown browser group: ${browserGroup}`);
+const browserGroups = {
+  account: accountBrowserSpecs,
+  oauth: oauthBrowserSpecs,
+};
+const defaultMatch = browserGroups[browserGroup] ?? [
+  ...oauthBrowserSpecs,
+  ...accountBrowserSpecs,
 ];
 // The PDS MOOver journey is selected only by `./tests/local.sh incoming-moover-journey`.
 const mooverJourney = process.env.INCOMING_MOOVER_JOURNEY === "1";
@@ -238,13 +249,16 @@ const selectedProjects = {
     "multi-collection",
   ].map((shape) => ({ name: shape, metadata: { shape } })),
 };
+const defaultWorkers = selected
+  ? 1
+  : Number(process.env.PLAYWRIGHT_WORKERS || 1);
 export default defineConfig({
   testDir: "./browser",
   testMatch: selected?.[2] ?? defaultMatch,
   // Projects follow the winning selection, not every flag that happens to be set.
   projects: selectedProjects[artifactPrefix],
   fullyParallel: false,
-  workers: 1,
+  workers: defaultWorkers,
   retries: 0,
   timeout:
     artifactPrefix === "departure-facts"

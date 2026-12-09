@@ -18,7 +18,7 @@ import { waitForStockPlcMessage } from "../support/helpers/stock-plc-mailpit.mjs
 // browser. Entryway is reached through the sandbox's CORS ingress, so Chromium
 // checks the CORS headers on the actual responses. Playwright answers the
 // preflights itself while a route is installed; the ingress preflight is
-// asserted by entryway-ingress-cors.spec.mjs in the browser suite. Arrival codes, PLC tokens, passwords and JWTs are set
+// asserted by tests/contracts/contracts.test.mjs in the contracts suite. Arrival codes, PLC tokens, passwords and JWTs are set
 // through evaluate() so Playwright step titles never carry them, and are never
 // printed.
 let access;

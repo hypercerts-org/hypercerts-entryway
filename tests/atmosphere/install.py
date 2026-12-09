@@ -10,19 +10,7 @@ root, sandbox = map(pathlib.Path, sys.argv[1:])
 source = root / 'tests/atmosphere'
 release = json.loads((source / 'pds-release.json').read_text())
 release_image = release['image']
-stage = json.loads((root / 'tests/support/pds-stage/stage.json').read_text())
-# Build arguments of tests/support/pds-stage/Dockerfile; the values live only in
-# pds-release.json and stage.json.
-stage_build = '\n'.join([
-    'build:',
-    '  context: ' + json.dumps(str(root / 'tests/support/pds-stage')),
-    '  args:',
-    '    BASE_IMAGE: ' + json.dumps(release_image),
-    '    ATPROTO_REVISION: ' + json.dumps(stage['atprotoRevision']),
-    '    ATPROTO_PDS_VERSION: ' + json.dumps(stage['atprotoPdsVersion']),
-    '    PORT_TREE: ' + json.dumps(stage['port']['tree']),
-    '    PATCH_SHA256: ' + json.dumps(stage['patch']['sha256']),
-])
+staged_image = release['stagedImage']
 registry_path = sandbox / 'stacks/components.json'
 registry = json.loads(registry_path.read_text())
 for app in ['hypercerts-entryway','entryway-fixtures','entryway-oauth-web-app','entryway-browser-client']:
@@ -40,15 +28,15 @@ for app in ['hypercerts-entryway','entryway-fixtures','entryway-oauth-web-app','
             service = text[start:end]
             launcher = root / 'tests/support/start-pds.mjs'
             staged = (source / 'stacks/late-cutover-pds.yaml').read_text().rstrip()
-            placeholder = 'build: "@STAGED_BUILD@"'
+            placeholder = 'image: "@STAGED_IMAGE@"'
             if staged.count(placeholder) != 1:
                 raise SystemExit('Unexpected staged PDS image template')
-            image = indent(staged.replace(placeholder, stage_build), '    ')
-            command_marker = '    command: node tests/support/start-pds.mjs'
+            image = indent(staged.replace(placeholder, f'image: {staged_image}'), '    ')
+            template_marker = '    <<: *runtime\n    command: node tests/support/start-pds.mjs'
             volumes_marker = '    volumes:\n'
-            if service.count(command_marker) != 1 or service.count(volumes_marker) != 1:
+            if service.count(template_marker) != 1 or service.count(volumes_marker) != 1:
                 raise SystemExit('Unexpected staged PDS template')
-            service = service.replace(command_marker, image)
+            service = service.replace(template_marker, image)
             service = service.replace(volumes_marker, f'    volumes:\n      - {launcher}:/app/services/pds/start-pds.mjs:ro,z\n')
             text = text[:start] + service + text[end:]
         if app == 'hypercerts-entryway' and suffix == '.yaml':

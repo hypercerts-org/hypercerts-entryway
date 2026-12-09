@@ -164,9 +164,13 @@ function inspect(sandbox, project, variant = "main") {
     DOCKER_CONTEXT: "rootless",
     SANDBOX_PROJECT: project,
   };
+  const aiab = text("bash", [join(root, "tests/atmosphere/aiab-bin.sh")], {
+    cwd: root,
+    env,
+  }).trim();
   const access = departureAccess(
     JSON.parse(
-      text("deno", ["task", "sandbox", "access", "--json"], {
+      text(aiab, ["access", "--json"], {
         cwd: sandbox,
         env,
       }),

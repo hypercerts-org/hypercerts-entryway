@@ -23,6 +23,8 @@
     "format:check": "prettier --plugin prettier-plugin-svelte --check src scripts tests eslint.config.mjs package.json lefthook.yml .github/workflows/ci.yml",
     "test:external": "playwright test --config tests/external.playwright.config.mjs",
     "test:unit": "node tests/support/run-contracts.mjs --unit",
+    "test:live-contracts": "node tests/support/run-contracts.mjs --live",
+    "test:pg": "bash tests/support/run-pg-local.sh",
     "test:external-workflow": "node --test tests/contracts/external-workflow.test.mjs tests/contracts/migration-domain.test.mjs tests/contracts/migration-custody.test.mjs tests/contracts/migration-payload.test.mjs tests/contracts/migration-target-token.test.mjs",
     "test:experience": "node --test tests/contracts/experience.test.mjs && playwright test --config tests/playwright.config.mjs tests/browser/experience-browser.spec.mjs",
     "test:e2e:atmosphere": "bash tests/local.sh fresh",
@@ -35,8 +37,7 @@
     "test:incoming-helpers": "node --test tests/support/managed-create-barrier.test.mjs tests/support/helpers/mailpit.test.mjs tests/support/helpers/stock-plc-mailpit.test.mjs tests/support/helpers/incoming-public-io.test.mjs tests/support/helpers/incoming-journey.test.mjs tests/support/helpers/departure-facts.test.mjs tests/support/registry-request-hook.test.mjs tests/atmosphere/project-incoming-access.test.mjs tests/atmosphere/registry-http.test.mjs tests/support/registry-admin.test.mjs",
     "test:transfer-helpers": "node --test tests/support/incoming-compose-guard.test.mjs tests/support/incoming-isolation.test.mjs tests/support/departure-facts-lifecycle.test.mjs tests/support/helpers/departure-facts-steps.test.mjs tests/support/departure-facts-transport.test.mjs tests/support/departure-facts-departure.test.mjs tests/support/departure-facts-legs.test.mjs tests/support/departure-facts-build-run.test.mjs tests/support/departure-facts-oauth.test.mjs tests/support/departure-facts-run.test.mjs tests/support/departure-facts-slots.test.mjs tests/support/departure-facts-selector.test.mjs tests/support/departure-facts-spare-head.test.mjs tests/support/pds-image-profile.test.mjs tests/support/incoming-staged-projection.test.mjs tests/support/managed-return-browser-cut.test.mjs tests/support/managed-return-compose-guard.test.mjs tests/support/managed-return-controller-cli.test.mjs tests/support/managed-return-controller-evidence.test.mjs tests/support/managed-return-fault.test.mjs tests/support/managed-return-owner-guard.test.mjs tests/support/managed-return-projection.test.mjs tests/support/managed-return-secret-input.test.mjs tests/support/helpers/outward-sandbox.test.mjs tests/support/outgoing-moover.test.mjs tests/support/outgoing-moover-preflight.test.mjs tests/support/outgoing-moover-fork-surface.test.mjs tests/support/outgoing-moover-traffic.test.mjs tests/support/outgoing-moover-legs.test.mjs tests/support/outgoing-moover-drivers.test.mjs tests/support/prepare-outgoing-moover.test.mjs tests/support/run-outgoing-moover-preflight.test.mjs",
     "test:registry-transport": "node --test tests/atmosphere/existing-registry-routing.test.mjs tests/atmosphere/incoming-registry-stock.test.mjs tests/atmosphere/unbound-registry-key.test.mjs",
-    "test:ci-lifecycle": "python3 tests/support/ci-lifecycle.test.py",
-    "test:stage-image": "python3 -B tests/atmosphere/stage_image_test.py"
+    "test:ci-lifecycle": "python3 tests/support/ci-lifecycle.test.py && node --test tests/support/ci-changes.test.mjs tests/support/sandbox-snapshot.test.mjs"
   },
   "dependencies": {
     "@atproto/common": "0.8.1",

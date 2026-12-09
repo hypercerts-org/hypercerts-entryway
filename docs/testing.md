@@ -4,11 +4,11 @@ This guide explains how to run native checks, local Atmosphere in a Box (AiaB) i
 
 ## Boundaries and prerequisites
 
-Install Docker Compose v2, Node.js 24, Deno 2.8.3, Python 3, Git, Bash, and `flock` on the host for live integration tests. Install `openssl` on `PATH` for the operator CLI contract test (`pds-registry-cli.test.mjs`, which skips without it) and for `npm run test:registry-transport` (which requires `openssl` to generate loopback certificates).
+Install Docker Compose v2, Node.js 24, Python 3, Git, Bash, `curl`, and `flock` on the host for live integration tests. Atmosphere in a Box `v1.0.0` (`aiab` Go CLI) is automatically downloaded and SHA-256 verified into `tests/.runtime/bin/` by `tests/atmosphere/aiab-bin.sh` (or supply `AIAB_BIN` to use a pre-installed binary). Install `openssl` on `PATH` for the operator CLI contract test (`pds-registry-cli.test.mjs`, which skips without it) and for `npm run test:registry-transport` (which requires `openssl` to generate loopback certificates).
 
-Run dependency installation, formatting, linting, syntax, type checking, builds, unit tests, schema checks, and architecture checks natively with Node.js 24 (see [Development: automated CI checks](#development-automated-ci-checks)). Run multi-service integration and end-to-end tests through Atmosphere in a Box containers (with Playwright 1.58.2); do not start live application servers on the host. The one live check outside AiaB is the standalone image smoke check (`tests/support/container-smoke.sh`, CI job `image`).
+Run dependency installation, formatting, linting, syntax, type checking, builds, unit and offline contract tests, schema checks, and architecture checks natively with Node.js 24 (see [Development: automated CI checks](#development-automated-ci-checks)). Run PostgreSQL database contracts locally with `npm run test:pg` (ephemeral tmpfs PostgreSQL container, no full sandbox). Run multi-service integration and end-to-end tests through Atmosphere in a Box containers (with Playwright 1.58.2); do not start live application servers on the host. The one live check outside AiaB is the standalone image smoke check (`tests/support/container-smoke.sh`, CI job `image`).
 
-`tests/atmosphere/` owns sandbox installation scripts, stack templates, examples, and provenance, preparing a disposable Atmosphere in a Box checkout pinned to `79ece7b6a381195cc9d9db51befae1d98f497531`. The reference manifest is `tests/sandbox.json`. Generated runtime trees stay untracked; stack installation and application runtime run as separate phases.
+`tests/atmosphere/` owns sandbox installation scripts, stack templates, examples, and provenance, initializing a disposable Atmosphere in a Box workspace via `aiab v1.0.0` (pinned to `e3b32aab6b177b9c6727ba42c9304397a800add4` with checksums in `tests/atmosphere/aiab-release.json`). The reference manifest is `tests/sandbox.json`. Generated runtime trees stay untracked; stack installation and application runtime run as separate phases.
 
 ### How `fresh` isolates sandboxes
 
@@ -48,6 +48,10 @@ The following table lists the main harness environment variables:
 | `ACCEPTANCE_REPORT_DIR` | Override the directory where phase logs and reports are written |
 | `TEST_IMAGES=test` | Skip building the browser image during `./tests/local.sh up` |
 | `DATABASE_DOMAIN=<domain>` | Run a single database contract domain from `tests/support/database-domains.mjs` |
+| `BROWSER_GROUP=account\|oauth` | Run only the account-lifecycle or OAuth subset of the default browser suite |
+| `PLAYWRIGHT_WORKERS=<n>` | Override default browser worker count (defaults to `1`) |
+| `SANDBOX_SNAPSHOT=1` | Restore local-only Golden Base Snapshot if present (`tests/support/sandbox-snapshot.mjs`; refused in CI) |
+| `AIAB_BIN=<path>` | Use an already-installed `aiab` binary instead of downloading into `tests/.runtime/bin/` |
 
 Default persistent runs generate `tests/.runtime/atmosphereinabox`; `./tests/local.sh down` stops services while retaining volumes and state. `fresh` generates its own runtime path, project name, and report directory under `tests/artifacts/<run>/<group>` (with per-group console logs in `tests/artifacts/<run>/<group>.log`). Never include sandbox state, generated credentials, OTPs, access tokens, or private CA material in reports.
 
@@ -61,6 +65,8 @@ Run all commands from the repository root. `npm run test:e2e:atmosphere` is an o
 | `./tests/local.sh fresh-group <steps>` | Run named steps sequentially in one disposable project |
 | `./tests/local.sh prepare` | Install sandbox CLI dependencies and validate project configuration |
 | `./tests/local.sh up` | Build and start the sandbox, enroll the registry, and build test images |
+| `./tests/local.sh snapshot-capture` | Capture a local-only Golden Base Snapshot after `prepare` and `up` (refused in CI) |
+| `./tests/local.sh snapshot-restore` | Restore a matching local-only Golden Base Snapshot into `SANDBOX_CHECKOUT`, replacing the project's current volumes via `compose down --volumes` — use a disposable project or back up state you need to retain (refused in CI) |
 | `./tests/local.sh status` | Show container status for the current project |
 | `./tests/local.sh down` | Stop the current project while retaining volumes and state |
 | `./tests/local.sh all` | Run `prepare`, `up`, and all 9 ordered single-project acceptance steps |
@@ -176,7 +182,7 @@ Run the two-node PostgreSQL incoming journey in a disposable project:
 
 `fresh-group` exports `DATABASE_BACKEND=postgresql`, `DEPLOYMENT_MODE=multi-node`, `ENTRYWAY_PROFILE_NODE_COUNT=2`, and `DATABASE_URL` before `prepare` and `up` so both `entryway` and `entryway-replica` run behind the profile ingress. Run this step alone in its group.
 
-The spec (`INCOMING_TWO_NODE=1`) runs two Playwright projects (`entryway-first` and `entryway-replica-first`), pinning consecutive Entryway stages to alternating nodes via `x-profile-node` and tagging requests with `x-profile-stage` for receipt checks at `/__profile/receipts` and `/__profile/nodes`. The confidential client's redirect flow uses context-wide extra headers rather than URL routing. Destination PDS imports and stock-forwarded `activateAccount` calls are observed rather than pinned. Because Playwright's active request routing answers CORS preflights itself, real CORS preflight checks run in the single-node journey and `tests/browser/entryway-ingress-cors.spec.mjs` against `tests/support/entryway-ingress.Caddyfile`.
+The spec (`INCOMING_TWO_NODE=1`) runs two Playwright projects (`entryway-first` and `entryway-replica-first`), pinning consecutive Entryway stages to alternating nodes via `x-profile-node` and tagging requests with `x-profile-stage` for receipt checks at `/__profile/receipts` and `/__profile/nodes`. The confidential client's redirect flow uses context-wide extra headers rather than URL routing. Destination PDS imports and stock-forwarded `activateAccount` calls are observed rather than pinned. Because Playwright's active request routing answers CORS preflights itself, real CORS preflight checks run in the single-node journey and `tests/contracts/contracts.test.mjs` against `tests/support/entryway-ingress.Caddyfile`.
 
 List the two-node selection without a sandbox:
 
@@ -211,7 +217,7 @@ INCOMING_PUBLIC_FAILURES=1 INCOMING_FAILURES_PHASE=after-restart npx playwright 
 
 The following local targets exercise staged mode, external client stacks, visual states, cross-node policies, and managed transfer history:
 
-- **Staged incoming migration:** `./tests/local.sh incoming-late-cutover` runs on the `#5831` staged capability image (`tests/support/pds-stage`), verifying deferred cutover, mid-transfer handle change and `/incoming/reapprove`, source-key retirement, and direct PDS submission. `./tests/local.sh incoming-before-signed-submit` and `./tests/local.sh incoming-after-signed-publication` test restart continuity around staged publication.
+- **Staged incoming migration:** `./tests/local.sh incoming-late-cutover` runs on the prebuilt `#5831` staged capability image (`stagedImage` in `tests/atmosphere/pds-release.json`), verifying deferred cutover, mid-transfer handle change and `/incoming/reapprove`, source-key retirement, and direct PDS submission. `./tests/local.sh incoming-before-signed-submit` and `./tests/local.sh incoming-after-signed-publication` test restart continuity around staged publication.
 - **Patched `goat` client (`INCOMING_GOAT_JOURNEY=1`):** `./tests/local.sh incoming-goat-journey` builds the pinned `goat` binary with `tests/support/goat/entryway-incoming.patch`, passes `--skip-preferences` (no AppView in sandbox) and `--pause-after-import 320s` to force a tracked token refresh after the 300-second access token expires (takes ~6 minutes), redacts secrets from output, and verifies the migrated account and deactivated source.
 - **Forked PDS MOOver UI:** `./tests/local.sh incoming-moover-journey` starts the `pds-moover` compose profile at `https://moover.atmosbox.internal`, drives Chromium through the Entryway migration mode and password-based source deactivation (stock PDS returns 403 for OAuth `deactivateAccount`), routes `plc.directory`, slingshot, and Cloudflare DNS-over-HTTPS (DoH) to sandbox hosts, and removes the `pds-moover` container on exit.
 - **Internal arrival provisioning drill:** `./tests/local.sh incoming-arrival-live` exercises internal preparation/admission/provisioning and applied-but-lost creation/deactivation recovery by restarting both owned destination PDS containers (run alone; keep private artifacts unpublished).
@@ -232,7 +238,16 @@ node tests/browser/support/visual-gallery.mjs \
 
 ## Development: automated CI checks
 
-`.github/workflows/ci.yml` defines all automated checks. The `image` job runs `tests/support/container-smoke.sh` (the sole live check outside AiaB). Live sandbox jobs — `integration`, `registry`, `incoming`, `databases` shards, and `profiles` shards — have no `needs:` dependencies on one another and run in parallel, each registering its owned project in a manifest (`scripts/ci-ownership.py`) for guaranteed `always()` cleanup.
+`.github/workflows/ci.yml` defines a gated, parallel, selective pipeline:
+
+1. `changes` classifies modified paths via `scripts/ci-changes.mjs` (fail-closed: full suite on `main`, `workflow_dispatch`, and changes to core/shared/CI files; scoped live jobs on docs-only or isolated feature PRs).
+2. Tier-1 fast gate: `checks` (native Node.js 24 static checks, lint, typecheck, architecture, schema, build, and fast native suites) and `build-images` (builds the shared runtime and OAuth app images once and fetches the verified `aiab` binary) run in parallel right after `changes`.
+3. Tier-2 parallel execution starts as soon as `checks` passes:
+   - `unit-tests` runs `npm run test:unit` (parallel SQLite/offline contracts) and `npm run test:incoming-reconciliation`.
+   - `transfer-helpers` runs `npm run test:transfer-helpers` when selected by `changes`.
+   - `database-pg` runs PostgreSQL database contract domains in parallel against a GitHub Actions `postgres:16.15-alpine3.24` service container.
+   - Live sandbox jobs (`browser-account`, `browser-oauth`, `migration`, `faults`, `process-crash`, `registry`, `incoming-journey`, `incoming-failures`, and `profiles` — including `postgresql-profile`) reuse the built images and `aiab` binary, run in parallel, and register every owned project in a manifest (`scripts/ci-ownership.py`) for guaranteed `always()` cleanup. `profiles-assert` verifies the three deployment profile reports natively on Node.js 24. The `image` job runs `tests/support/container-smoke.sh` (the sole live check outside AiaB).
+4. `ci-gate` aggregates every downstream job so branch protection needs a single required check.
 
 ### Native checks
 
@@ -257,7 +272,14 @@ npm run test:incoming-helpers
 npm run test:transfer-helpers
 npm run test:registry-transport
 npm run test:ci-lifecycle
-npm run test:stage-image
+```
+
+To run the full PostgreSQL database contract suite locally without starting an Atmosphere in a Box sandbox (requires rootless Docker):
+
+```sh
+npm run test:pg
+# Or focus a single domain:
+DATABASE_DOMAIN=identity npm run test:pg
 ```
 
 Key setup details:
@@ -268,11 +290,15 @@ Key setup details:
 
 ### Database domain matrix and live CI reproduction
 
-Database contracts are partitioned by `tests/support/database-domains.mjs`. CI runs every domain against both SQLite and PostgreSQL plus a separate PostgreSQL application-profile shard, aggregated by the `databases` job.
+Database contracts are partitioned by `tests/support/database-domains.mjs`. SQLite contracts run unfiltered natively in `npm run test:unit` (CI `checks`), and PostgreSQL contracts run in parallel in `database-pg` against a standalone PostgreSQL service container (locally via `npm run test:pg`). The one-node PostgreSQL application profile runs in the `profiles` matrix (`postgresql-profile`).
 
-Run a focused domain locally (both dialects plus the PostgreSQL profile):
+Run a focused domain locally (PostgreSQL via `test:pg`, both dialects after `up` via `database-dialects`, or a full disposable sandbox via `database-contracts`):
 
 ```sh
+DATABASE_DOMAIN=identity npm run test:pg
+# Both dialects against a running sandbox (after `./tests/local.sh up`):
+DATABASE_DOMAIN=identity ./tests/local.sh database-dialects
+# Or inside a disposable sandbox with the one-node PostgreSQL profile:
 DATABASE_DOMAIN=identity ./tests/local.sh fresh-group database-contracts
 ```
 
@@ -316,23 +342,23 @@ PostgreSQL cases skipped natively unless `CONTRACT_DATABASE_BACKEND=postgresql` 
 
 ## Bumping the reference PDS
 
-Every sandbox PDS runs the unmodified AiaB image recorded in `tests/atmosphere/pds-release.json`, except the staged profile's `pds1`, which applies the committed port of upstream `#5831` (four compiled files; see [PROVENANCE](../tests/atmosphere/PROVENANCE.md)). Every PDS mounts `tests/support/start-pds.mjs` at `/app/services/pds/start-pds.mjs` so it loads the image's own `@atproto/pds` from `/app/node_modules`, and runs as `0:0` because the base image sets no `USER` and the sandbox configurator writes mode-`0600` configs as root. A maintainer bumps the record when a new AiaB release ships; no scheduled job updates it.
+Every sandbox PDS runs the unmodified AiaB image recorded in `tests/atmosphere/pds-release.json`, except the staged profile's `pds1`, which runs the prebuilt digest-pinned `#5831` `stagedImage` recorded in `tests/atmosphere/pds-release.json` (see [PROVENANCE](../tests/atmosphere/PROVENANCE.md)). Every PDS mounts `tests/support/start-pds.mjs` at `/app/services/pds/start-pds.mjs` so it loads the image's own `@atproto/pds` from `/app/node_modules`, and runs as `0:0` because the base image sets no `USER` and the sandbox configurator writes mode-`0600` configs as root. A maintainer bumps the record when a new AiaB release ships; no scheduled job updates it.
 
-Four fail-closed drift checks guard the recorded PDS release (`tests/atmosphere/pds-release.mjs` and `tests/atmosphere/stage_image.py`):
+Four fail-closed drift checks guard the recorded PDS release (`tests/atmosphere/pds-release.mjs`):
 
-1. `tests/atmosphere/prepare.sh` verifies that `pds-release.json`'s image equals the pinned AiaB checkout's `compose/pds.yaml` image.
-2. `./tests/local.sh prepare` verifies that the pulled image's `/app/package.json` pins the recorded `@atproto/pds` version.
-3. With `ENTRYWAY_LATE_CUTOVER=1`, `./tests/local.sh prepare` builds the staged image and checks via `stage_image.py` that it differs from the recorded image in exactly the four patched files (`npm run test:stage-image` tests this script natively in Python).
+1. `tests/atmosphere/prepare.sh` verifies that `pds-release.json`'s image equals the initialized AiaB workspace's `compose/pds.yaml` image.
+2. `./tests/local.sh prepare` verifies that the pulled stock image's `/app/package.json` pins the recorded `@atproto/pds` version.
+3. With `ENTRYWAY_LATE_CUTOVER=1`, `./tests/local.sh prepare` pulls the digest-pinned `stagedImage` from `pds-release.json` and verifies that its `/app/package.json` pins the identical `@atproto/pds` version.
 4. `./tests/local.sh up` verifies that every running PDS container (`pds1`, `pds2`, `pds3`, and `pds-history-c` when present) runs the expected image and identical recorded `@atproto/pds` version in `/app/package.json` (`/xrpc/_health` is ignored because it reports the wrapper's distribution string).
 
-Native unit tests in `tests/contracts/pds-release-drift.test.mjs` cover the pure parsing and comparison logic; the four checks need Docker and the pinned checkout.
+Native unit tests in `tests/contracts/pds-release-drift.test.mjs` cover the pure parsing and comparison logic; the four checks need Docker and the pinned `aiab` binary.
 
 Follow this checklist when bumping the AiaB and PDS release:
 
-1. Update `tests/atmosphere/PIN` to the new release commit, and update the revision and version in `tests/atmosphere/PROVENANCE.md`, this guide, and the stub SHA in `tests/support/incoming-isolation.test.mjs`.
-2. Update `tests/atmosphere/pds-release.json` with the exact digest-pinned image from `compose/pds.yaml`, the `@atproto/pds` version from `/app/package.json`, and its `ENV` facts.
+1. Update `tests/atmosphere/PIN` to the new release commit, update `tests/atmosphere/aiab-release.json` with the new version and archive SHA-256 checksums, and update the revision and version in `tests/atmosphere/PROVENANCE.md` and this guide.
+2. Update `tests/atmosphere/pds-release.json` with the exact digest-pinned stock `image` from `compose/pds.yaml`, the `@atproto/pds` version from `/app/package.json`, and its `ENV` facts.
 3. Set `@atproto/pds` in `package.json` to the recorded version (`tests/contracts/pds-release.test.mjs` asserts parity), and re-check the `@atproto/jwk-jose` pin (`tests/contracts/dependency-graph.test.mjs`).
-4. Re-port [upstream PDS PR #5831](https://github.com/bluesky-social/atproto/pull/5831) onto the new tag, replace `tests/support/pds-stage/entryway-stage-incoming.patch`, update `stage.json` and `PROVENANCE.md`, and verify both `git apply --check` and the Dockerfile's unpatched-byte reproducibility self-check pass.
+4. Update `stagedImage` in `tests/atmosphere/pds-release.json` to the digest-pinned `#5831` staged image built against the new `@atproto/pds` release, and update `PROVENANCE.md`.
 5. Re-derive version-dependent facts (environment defaults, helper names, KEM key behavior).
 6. From 0.6.2 on, check the PDS `dns.Resolver` handling before relying on it.
 7. Run all five live groups (`journeys`, `migration`, `incoming`, `registry`, `faults`) and the staged profile.

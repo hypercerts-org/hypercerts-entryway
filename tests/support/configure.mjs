@@ -1,6 +1,7 @@
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import { dirname } from "node:path";
 import { Secp256k1Keypair } from "@atproto/crypto";
 
@@ -180,10 +181,20 @@ if (!existsSync(`${registryDirectory}/registry-keyring.json`))
     }),
     { mode: 0o600 },
   );
-if (!existsSync(`${registryDirectory}/registry-targets.json`))
-  await writeFile(`${registryDirectory}/registry-targets.json`, "{}", {
-    mode: 0o600,
-  });
+if (!existsSync(`${registryDirectory}/registry-targets.json`)) {
+  const gatewayIp = process.env.REGISTRY_TEST_GATEWAY_IP;
+  const targets =
+    gatewayIp && isIP(gatewayIp)
+      ? Object.fromEntries(
+          hosts.map((host) => [new URL(host.url).origin, [gatewayIp]]),
+        )
+      : {};
+  await writeFile(
+    `${registryDirectory}/registry-targets.json`,
+    JSON.stringify(targets),
+    { mode: 0o600 },
+  );
+}
 if (!existsSync(`${registryDirectory}/health-contacts.json`))
   await writeFile(
     `${registryDirectory}/health-contacts.json`,

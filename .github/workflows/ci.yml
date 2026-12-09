@@ -12,7 +12,41 @@ env:
   ENTRYWAY_DOCKER_CONTEXT: default
   DOCKER_CONTEXT: default
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      full: ${{ steps.classify.outputs.full }}
+      run_transfer_helpers: ${{ steps.classify.outputs.run_transfer_helpers }}
+      run_build_images: ${{ steps.classify.outputs.run_build_images }}
+      run_image_smoke: ${{ steps.classify.outputs.run_image_smoke }}
+      run_database_pg: ${{ steps.classify.outputs.run_database_pg }}
+      database_domains: ${{ steps.classify.outputs.database_domains }}
+      run_browser_account: ${{ steps.classify.outputs.run_browser_account }}
+      run_browser_oauth: ${{ steps.classify.outputs.run_browser_oauth }}
+      run_migration: ${{ steps.classify.outputs.run_migration }}
+      run_faults: ${{ steps.classify.outputs.run_faults }}
+      run_crash: ${{ steps.classify.outputs.run_crash }}
+      run_registry: ${{ steps.classify.outputs.run_registry }}
+      run_incoming: ${{ steps.classify.outputs.run_incoming }}
+      run_profiles: ${{ steps.classify.outputs.run_profiles }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.22.0
+      - id: classify
+        env:
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: node scripts/ci-changes.mjs
+
   checks:
+    needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -22,6 +56,7 @@ jobs:
       - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: 24.22.0
+          cache: npm
       - name: Install application dependencies
         run: npm ci --ignore-scripts
       - name: Set up reviewed native dependencies
@@ -46,21 +81,90 @@ jobs:
         run: npm run schema:check
       - name: build
         run: npm run build
-      - name: test:unit
-        run: npm run test:unit
-      - name: test:incoming-reconciliation
-        run: npm run test:incoming-reconciliation
       - name: test:incoming-helpers
         run: npm run test:incoming-helpers
-      - name: test:transfer-helpers
-        run: npm run test:transfer-helpers
       - name: test:registry-transport
         run: npm run test:registry-transport
       - name: test:ci-lifecycle
         run: npm run test:ci-lifecycle
-      - name: test:stage-image
-        run: npm run test:stage-image
+
+  unit-tests:
+    needs: [changes, checks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.22.0
+          cache: npm
+      - name: Install application dependencies and build
+        run: |
+          npm ci --ignore-scripts
+          npm rebuild better-sqlite3 esbuild
+          npm run build
+      - name: test:unit
+        run: npm run test:unit
+      - name: test:incoming-reconciliation
+        run: npm run test:incoming-reconciliation
+
+  transfer-helpers:
+    needs: [changes, checks]
+    if: needs.changes.outputs.run_transfer_helpers == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.22.0
+          cache: npm
+      - name: Install application dependencies and build
+        run: |
+          npm ci --ignore-scripts
+          npm rebuild better-sqlite3 esbuild
+          npm run build
+      - name: test:transfer-helpers
+        run: npm run test:transfer-helpers
+
+  build-images:
+    needs: changes
+    if: needs.changes.outputs.run_build_images == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.22.0
+      - name: Fetch and verify pinned AiaB Go CLI
+        run: |
+          aiab=$(bash tests/atmosphere/aiab-bin.sh)
+          mkdir -p "$RUNNER_TEMP/ci-bundle"
+          cp "$aiab" "$RUNNER_TEMP/ci-bundle/aiab"
+          chmod 0755 "$RUNNER_TEMP/ci-bundle/aiab"
+          "$RUNNER_TEMP/ci-bundle/aiab" --version || true
+      - name: Build shared Entryway runtime and OAuth client images once
+        run: |
+          docker --context default build -f tests/support/Dockerfile -t entryway-ci-runtime:local .
+          docker --context default build -t entryway-ci-oauth:local tests/atmosphere/examples/entryway-oauth-web-app
+          docker --context default save entryway-ci-runtime:local entryway-ci-oauth:local | gzip -1 > "$RUNNER_TEMP/ci-bundle/shared-images.tar.gz"
+      - name: Upload shared runtime bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-shared-runtime
+          path: ${{ runner.temp }}/ci-bundle
+          retention-days: 1
+
   image:
+    needs: [changes, checks]
+    if: needs.changes.outputs.run_image_smoke == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -69,15 +173,32 @@ jobs:
           persist-credentials: false
       - name: Build the image and run it from variables only
         run: bash tests/support/container-smoke.sh
-  integration:
+
+  database-pg:
+    name: database (${{ matrix.domain }})
+    needs: [changes, checks]
+    if: needs.changes.outputs.run_database_pg == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        domain: ${{ fromJSON(needs.changes.outputs.database_domains) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env:
-      SOURCE_CHECKOUT: ${{ github.workspace }}
-      SANDBOX_PROJECT: hypercerts-entryway-ci-integration-${{ github.run_id }}-${{ github.run_attempt }}
-      SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-integration-${{ github.run_id }}-${{ github.run_attempt }}
-      ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-integration-${{ github.run_id }}-${{ github.run_attempt }}/reports
-      CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-integration-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16.15-alpine3.24
+        env:
+          POSTGRES_DB: account_authority
+          POSTGRES_USER: authority_owner
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql/data:rw
+          --health-cmd "pg_isready -h 127.0.0.1 -U authority_owner -d account_authority"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -85,129 +206,278 @@ jobs:
       - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: 24.22.0
-      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
-        with:
-          deno-version: 2.8.3
-      - name: Verify standard hosted Docker
+          cache: npm
+      - name: Install application dependencies and build
         run: |
+          npm ci --ignore-scripts
+          npm rebuild better-sqlite3 esbuild
+          npm run build
+      - name: PostgreSQL contracts (${{ matrix.domain }})
+        shell: bash
+        env:
+          DATABASE_DOMAIN: ${{ matrix.domain }}
+          CONTRACT_DATABASE_BACKEND: postgresql
+          CONTRACT_DATABASE_URL: postgresql://authority_owner@127.0.0.1:5432/account_authority
+          DATABASE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/database-${{ matrix.domain }}
+        run: |
+          set -o pipefail
+          mkdir -p "$DATABASE_REPORT_DIR"
+          node tests/support/run-database-contracts.mjs 2>&1 | tee "$DATABASE_REPORT_DIR/postgresql.log" | python3 scripts/ci-summary.py
+
+  browser-account:
+    needs: [changes, checks, build-images]
+    if: needs.changes.outputs.run_browser_account == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SOURCE_CHECKOUT: ${{ github.workspace }}
+      SANDBOX_PROJECT: hypercerts-entryway-ci-browser-account-${{ github.run_id }}-${{ github.run_attempt }}
+      SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-browser-account-${{ github.run_id }}-${{ github.run_attempt }}
+      ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-browser-account-${{ github.run_id }}-${{ github.run_attempt }}/reports
+      CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-browser-account-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
+      ENTRYWAY_RUNTIME_IMAGE: entryway-ci-runtime:local
+      ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
+      ENTRYWAY_PREBUILT_RUNTIME: "1"
+      TEST_IMAGES: browser
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.22.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-shared-runtime
+          path: ${{ runner.temp }}/ci-bundle
+      - name: Load shared images and verify standard hosted Docker
+        run: &load-shared-runtime |
+          AIAB_BIN="$RUNNER_TEMP/ci-bundle/aiab"
+          chmod 0755 "$AIAB_BIN"
+          echo "AIAB_BIN=$AIAB_BIN" >> "$GITHUB_ENV"
           source tests/support/rootless-docker.sh
           test "$DOCKER_CONTEXT" = default
           docker --context default compose version
-          deno --version
-      - name: Diagnose hosted package network
-        continue-on-error: true
-        timeout-minutes: 3
-        run: &package-network-diagnostics |
-          # CI maintainers: compare runner, container and fresh build networking.
-          python3 - <<'PYTHON'
-          import subprocess
-          import uuid
-
-          probe = r"""
-          const dns = require('node:dns').promises;
-          const http = require('node:http');
-          const https = require('node:https');
-          (async () => {
-            for (const host of ['archive.ubuntu.com', 'security.ubuntu.com', 'deb.nodesource.com']) {
-              try {
-                await Promise.race([dns.lookup(host), new Promise((_, reject) => setTimeout(() => reject({code: 'DNS_TIMEOUT'}), 5000).unref())]);
-                console.log('dns host=' + host + ' status=resolved');
-              } catch (error) {
-                console.log('dns host=' + host + ' code=' + (error.code || 'DNS_FAILED'));
-                process.exitCode = 1;
-              }
-            }
-            for (const url of ['http://archive.ubuntu.com/ubuntu/dists/noble/InRelease', 'https://archive.ubuntu.com/ubuntu/dists/noble/InRelease', 'http://security.ubuntu.com/ubuntu/dists/noble-security/InRelease', 'https://security.ubuntu.com/ubuntu/dists/noble-security/InRelease', 'https://deb.nodesource.com/node_24.x/dists/nodistro/InRelease']) {
-              await new Promise(resolve => {
-                const request = (url.startsWith('https:') ? https : http).request(url, {method: 'HEAD'}, response => {
-                  console.log('http url=' + url + ' status=' + response.statusCode);
-                  if (response.statusCode < 200 || response.statusCode >= 400) process.exitCode = 1;
-                  response.destroy();
-                  resolve();
-                });
-                const timer = setTimeout(() => request.destroy(Object.assign(new Error(), {code: 'PROBE_TIMEOUT'})), 5000);
-                request.on('close', () => clearTimeout(timer));
-                request.on('error', error => {
-                  console.log('http url=' + url + ' code=' + (error.code || 'REQUEST_FAILED'));
-                  process.exitCode = 1;
-                  resolve();
-                });
-                request.end();
-              });
-            }
-          })();
-          """
-          image = 'mcr.microsoft.com/playwright:v1.58.2-noble'
-          probe = ' '.join(probe.splitlines())
-          container = 'hypercerts-entryway-network-probe-' + uuid.uuid4().hex
-          commands = [
-              ('runner', ['node', '-e', probe], None),
-              ('container', ['docker', '--context', 'default', 'run', '--rm', '--name', container, '--entrypoint', 'node', image, '-e', probe], None),
-              ('build', ['docker', '--context', 'default', 'build', '--no-cache', '--progress=plain', '-'],
-               'FROM ' + image + '\nRUN node -e ' + "'" + probe.replace("'", "'\"'\"'") + "'\n"),
-          ]
-          failed = False
-          for label, command, dockerfile in commands:
-              print('network-probe context=' + label + ' status=started', flush=True)
-              try:
-                  result = subprocess.run(command, input=dockerfile, text=True, timeout=55)
-                  status = result.returncode
-              except subprocess.TimeoutExpired:
-                  status = 124
-                  if label == 'container':
-                      subprocess.run(['docker', '--context', 'default', 'rm', '--force', container], timeout=10, check=True)
-              print('network-probe context=' + label + ' exit=' + str(status), flush=True)
-              failed = failed or status != 0
-          raise SystemExit(int(failed))
-          PYTHON
+          gzip -dc "$RUNNER_TEMP/ci-bundle/shared-images.tar.gz" | docker --context default load
       - name: Register owned project before provisioning
         run: |
           python3 scripts/ci-ownership.py init "$CI_OWNERSHIP_MANIFEST"
           python3 scripts/ci-ownership.py register "$CI_OWNERSHIP_MANIFEST" "$SANDBOX_CHECKOUT" "$SANDBOX_PROJECT"
           mkdir -p "$SANDBOX_CHECKOUT" "$ACCEPTANCE_REPORT_DIR"
-      - name: Install pinned AiaB dependencies and configure sandbox
-        run: |
-          bash tests/local.sh prepare
-      - name: Build, start and enroll the registry
-        run: |
-          bash tests/local.sh up
-      - name: browser
-        run: |
-          bash tests/local.sh browser
-      - name: contracts
-        run: |
-          bash tests/local.sh contracts
-      - name: migration
-        run: |
-          bash tests/local.sh migration
-      - name: Assert only the declared moderation gap
-        run: |
-          status=0
-          bash tests/local.sh interop-profile || status=$?
-          printf "%s\n" "$status" > "$ACCEPTANCE_REPORT_DIR/interop-profile-exit.txt"
-          docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" -f "$SANDBOX_CHECKOUT/compose.yaml" run --rm --no-deps test node tests/support/assert-interop-profile.mjs /app/artifacts/interop-profile.json "$status" /app/artifacts/interop-profile-acceptance.json
-      - name: plc-recovery
-        run: |
-          bash tests/local.sh plc-recovery
-      - name: process-crash
-        run: |
-          bash tests/local.sh process-crash
-      - name: managed-recovery
-        run: |
-          bash tests/local.sh managed-recovery
-      - name: authority-drills
-        run: |
-          bash tests/local.sh authority-drills
-      - name: resilience
-        run: |
-          bash tests/local.sh resilience
+      - name: Configure sandbox
+        run: bash tests/local.sh prepare
+      - name: Start sandbox and enroll registry
+        run: bash tests/local.sh up
+      - name: Account browser journeys
+        env:
+          BROWSER_GROUP: account
+        run: bash tests/local.sh browser
+      - name: Resilience outage and restart drill
+        run: bash tests/local.sh resilience
       - name: Clean only recorded projects and children
         if: always()
         run: |
           if test -f "$CI_OWNERSHIP_MANIFEST"; then
             python3 scripts/ci-ownership.py cleanup "$CI_OWNERSHIP_MANIFEST"
           fi
+
+  browser-oauth:
+    needs: [changes, checks, build-images]
+    if: needs.changes.outputs.run_browser_oauth == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SOURCE_CHECKOUT: ${{ github.workspace }}
+      SANDBOX_PROJECT: hypercerts-entryway-ci-browser-oauth-${{ github.run_id }}-${{ github.run_attempt }}
+      SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-browser-oauth-${{ github.run_id }}-${{ github.run_attempt }}
+      ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-browser-oauth-${{ github.run_id }}-${{ github.run_attempt }}/reports
+      CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-browser-oauth-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
+      ENTRYWAY_RUNTIME_IMAGE: entryway-ci-runtime:local
+      ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
+      ENTRYWAY_PREBUILT_RUNTIME: "1"
+      TEST_IMAGES: browser
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.22.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-shared-runtime
+          path: ${{ runner.temp }}/ci-bundle
+      - name: Load shared images and verify standard hosted Docker
+        run: *load-shared-runtime
+      - name: Register owned project before provisioning
+        run: |
+          python3 scripts/ci-ownership.py init "$CI_OWNERSHIP_MANIFEST"
+          python3 scripts/ci-ownership.py register "$CI_OWNERSHIP_MANIFEST" "$SANDBOX_CHECKOUT" "$SANDBOX_PROJECT"
+          mkdir -p "$SANDBOX_CHECKOUT" "$ACCEPTANCE_REPORT_DIR"
+      - name: Configure sandbox
+        run: bash tests/local.sh prepare
+      - name: Start sandbox and enroll registry
+        run: bash tests/local.sh up
+      - name: OAuth browser journeys
+        env:
+          BROWSER_GROUP: oauth
+        run: bash tests/local.sh browser
+      - name: Live contracts and SMTP transport
+        run: bash tests/local.sh contracts
+      - name: Assert only the declared moderation gap
+        run: bash tests/local.sh interop-acceptance
+      - name: Clean only recorded projects and children
+        if: always()
+        run: |
+          if test -f "$CI_OWNERSHIP_MANIFEST"; then
+            python3 scripts/ci-ownership.py cleanup "$CI_OWNERSHIP_MANIFEST"
+          fi
+
+  migration:
+    needs: [changes, checks, build-images]
+    if: needs.changes.outputs.run_migration == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SOURCE_CHECKOUT: ${{ github.workspace }}
+      SANDBOX_PROJECT: hypercerts-entryway-ci-migration-${{ github.run_id }}-${{ github.run_attempt }}
+      SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-migration-${{ github.run_id }}-${{ github.run_attempt }}
+      ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-migration-${{ github.run_id }}-${{ github.run_attempt }}/reports
+      CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-migration-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
+      ENTRYWAY_RUNTIME_IMAGE: entryway-ci-runtime:local
+      ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
+      ENTRYWAY_PREBUILT_RUNTIME: "1"
+      TEST_IMAGES: browser
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.22.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-shared-runtime
+          path: ${{ runner.temp }}/ci-bundle
+      - name: Load shared images and verify standard hosted Docker
+        run: *load-shared-runtime
+      - name: Register owned project before provisioning
+        run: |
+          python3 scripts/ci-ownership.py init "$CI_OWNERSHIP_MANIFEST"
+          python3 scripts/ci-ownership.py register "$CI_OWNERSHIP_MANIFEST" "$SANDBOX_CHECKOUT" "$SANDBOX_PROJECT"
+          mkdir -p "$SANDBOX_CHECKOUT" "$ACCEPTANCE_REPORT_DIR"
+      - name: Configure sandbox
+        run: bash tests/local.sh prepare
+      - name: Start sandbox and enroll registry
+        run: bash tests/local.sh up
+      - name: Synthetic external migration across restarts
+        run: bash tests/local.sh migration
+      - name: Clean only recorded projects and children
+        if: always()
+        run: |
+          if test -f "$CI_OWNERSHIP_MANIFEST"; then
+            python3 scripts/ci-ownership.py cleanup "$CI_OWNERSHIP_MANIFEST"
+          fi
+
+  faults:
+    needs: [changes, checks, build-images]
+    if: needs.changes.outputs.run_faults == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SOURCE_CHECKOUT: ${{ github.workspace }}
+      SANDBOX_PROJECT: hypercerts-entryway-ci-faults-${{ github.run_id }}-${{ github.run_attempt }}
+      SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-faults-${{ github.run_id }}-${{ github.run_attempt }}
+      ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-faults-${{ github.run_id }}-${{ github.run_attempt }}/reports
+      CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-faults-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
+      ENTRYWAY_RUNTIME_IMAGE: entryway-ci-runtime:local
+      ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
+      ENTRYWAY_PREBUILT_RUNTIME: "1"
+      TEST_IMAGES: browser
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.22.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-shared-runtime
+          path: ${{ runner.temp }}/ci-bundle
+      - name: Load shared images and verify standard hosted Docker
+        run: *load-shared-runtime
+      - name: Register owned project before provisioning
+        run: |
+          python3 scripts/ci-ownership.py init "$CI_OWNERSHIP_MANIFEST"
+          python3 scripts/ci-ownership.py register "$CI_OWNERSHIP_MANIFEST" "$SANDBOX_CHECKOUT" "$SANDBOX_PROJECT"
+          mkdir -p "$SANDBOX_CHECKOUT" "$ACCEPTANCE_REPORT_DIR"
+      - name: Configure sandbox
+        run: bash tests/local.sh prepare
+      - name: Start sandbox and enroll registry
+        run: bash tests/local.sh up
+      - name: plc-recovery
+        run: bash tests/local.sh plc-recovery
+      - name: managed-recovery
+        run: bash tests/local.sh managed-recovery
+      - name: authority-drills
+        run: bash tests/local.sh authority-drills
+      - name: Clean only recorded projects and children
+        if: always()
+        run: |
+          if test -f "$CI_OWNERSHIP_MANIFEST"; then
+            python3 scripts/ci-ownership.py cleanup "$CI_OWNERSHIP_MANIFEST"
+          fi
+
+  process-crash:
+    needs: [changes, checks, build-images]
+    if: needs.changes.outputs.run_crash == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SOURCE_CHECKOUT: ${{ github.workspace }}
+      SANDBOX_PROJECT: hypercerts-entryway-ci-crash-${{ github.run_id }}-${{ github.run_attempt }}
+      SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-crash-${{ github.run_id }}-${{ github.run_attempt }}
+      ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-crash-${{ github.run_id }}-${{ github.run_attempt }}/reports
+      CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-crash-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
+      ENTRYWAY_RUNTIME_IMAGE: entryway-ci-runtime:local
+      ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
+      ENTRYWAY_PREBUILT_RUNTIME: "1"
+      TEST_IMAGES: browser
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.22.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-shared-runtime
+          path: ${{ runner.temp }}/ci-bundle
+      - name: Load shared images and verify standard hosted Docker
+        run: *load-shared-runtime
+      - name: Register owned project before provisioning
+        run: |
+          python3 scripts/ci-ownership.py init "$CI_OWNERSHIP_MANIFEST"
+          python3 scripts/ci-ownership.py register "$CI_OWNERSHIP_MANIFEST" "$SANDBOX_CHECKOUT" "$SANDBOX_PROJECT"
+          mkdir -p "$SANDBOX_CHECKOUT" "$ACCEPTANCE_REPORT_DIR"
+      - name: Configure sandbox
+        run: bash tests/local.sh prepare
+      - name: Start sandbox and enroll registry
+        run: bash tests/local.sh up
+      - name: SIGKILL crash drills (120s and 15s leases)
+        run: bash tests/local.sh process-crash
+      - name: Clean only recorded projects and children
+        if: always()
+        run: |
+          if test -f "$CI_OWNERSHIP_MANIFEST"; then
+            python3 scripts/ci-ownership.py cleanup "$CI_OWNERSHIP_MANIFEST"
+          fi
+
   registry:
+    needs: [changes, checks, build-images]
+    if: needs.changes.outputs.run_registry == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -216,6 +486,10 @@ jobs:
       SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-registry-${{ github.run_id }}-${{ github.run_attempt }}
       ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-registry-${{ github.run_id }}-${{ github.run_attempt }}/reports
       CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-registry-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
+      ENTRYWAY_RUNTIME_IMAGE: entryway-ci-runtime:local
+      ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
+      ENTRYWAY_PREBUILT_RUNTIME: "1"
+      TEST_IMAGES: browser
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -223,26 +497,20 @@ jobs:
       - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: 24.22.0
-      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          deno-version: 2.8.3
-      - name: Verify standard hosted Docker
-        run: |
-          source tests/support/rootless-docker.sh
-          test "$DOCKER_CONTEXT" = default
-          docker --context default compose version
-      - name: Diagnose hosted package network
-        continue-on-error: true
-        timeout-minutes: 3
-        run: *package-network-diagnostics
+          name: ci-shared-runtime
+          path: ${{ runner.temp }}/ci-bundle
+      - name: Load shared images and verify standard hosted Docker
+        run: *load-shared-runtime
       - name: Register owned project before provisioning
         run: |
           python3 scripts/ci-ownership.py init "$CI_OWNERSHIP_MANIFEST"
           python3 scripts/ci-ownership.py register "$CI_OWNERSHIP_MANIFEST" "$SANDBOX_CHECKOUT" "$SANDBOX_PROJECT"
           mkdir -p "$SANDBOX_CHECKOUT" "$ACCEPTANCE_REPORT_DIR"
-      - name: Install pinned AiaB dependencies and configure sandbox
+      - name: Configure sandbox
         run: bash tests/local.sh prepare
-      - name: Build, start and enroll the registry
+      - name: Start sandbox and enroll registry
         run: bash tests/local.sh up
       - name: Placement order, drain, health and requested host
         run: bash tests/local.sh registry-placement
@@ -256,15 +524,22 @@ jobs:
           if test -f "$CI_OWNERSHIP_MANIFEST"; then
             python3 scripts/ci-ownership.py cleanup "$CI_OWNERSHIP_MANIFEST"
           fi
-  incoming:
+
+  incoming-journey:
+    needs: [changes, checks, build-images]
+    if: needs.changes.outputs.run_incoming == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 45
     env:
       SOURCE_CHECKOUT: ${{ github.workspace }}
-      SANDBOX_PROJECT: hypercerts-entryway-ci-incoming-${{ github.run_id }}-${{ github.run_attempt }}
-      SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-incoming-${{ github.run_id }}-${{ github.run_attempt }}
-      ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-incoming-${{ github.run_id }}-${{ github.run_attempt }}/reports
-      CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-incoming-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
+      SANDBOX_PROJECT: hypercerts-entryway-ci-incoming-j-${{ github.run_id }}-${{ github.run_attempt }}
+      SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-incoming-j-${{ github.run_id }}-${{ github.run_attempt }}
+      ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-incoming-j-${{ github.run_id }}-${{ github.run_attempt }}/reports
+      CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-incoming-j-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
+      ENTRYWAY_RUNTIME_IMAGE: entryway-ci-runtime:local
+      ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
+      ENTRYWAY_PREBUILT_RUNTIME: "1"
+      TEST_IMAGES: browser
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -272,29 +547,67 @@ jobs:
       - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: 24.22.0
-      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          deno-version: 2.8.3
-      - name: Verify standard hosted Docker
-        run: |
-          source tests/support/rootless-docker.sh
-          test "$DOCKER_CONTEXT" = default
-          docker --context default compose version
-      - name: Diagnose hosted package network
-        continue-on-error: true
-        timeout-minutes: 3
-        run: *package-network-diagnostics
+          name: ci-shared-runtime
+          path: ${{ runner.temp }}/ci-bundle
+      - name: Load shared images and verify standard hosted Docker
+        run: *load-shared-runtime
       - name: Register owned project before provisioning
         run: |
           python3 scripts/ci-ownership.py init "$CI_OWNERSHIP_MANIFEST"
           python3 scripts/ci-ownership.py register "$CI_OWNERSHIP_MANIFEST" "$SANDBOX_CHECKOUT" "$SANDBOX_PROJECT"
           mkdir -p "$SANDBOX_CHECKOUT" "$ACCEPTANCE_REPORT_DIR"
-      - name: Install pinned AiaB dependencies and configure sandbox
+      - name: Configure sandbox
         run: bash tests/local.sh prepare
-      - name: Build, start and enroll the registry
+      - name: Start sandbox and enroll registry
         run: bash tests/local.sh up
       - name: Public incoming journey
         run: bash tests/local.sh incoming-public-journey
+      - name: Clean only recorded projects and children
+        if: always()
+        run: |
+          if test -f "$CI_OWNERSHIP_MANIFEST"; then
+            python3 scripts/ci-ownership.py cleanup "$CI_OWNERSHIP_MANIFEST"
+          fi
+
+  incoming-failures:
+    needs: [changes, checks, build-images]
+    if: needs.changes.outputs.run_incoming == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SOURCE_CHECKOUT: ${{ github.workspace }}
+      SANDBOX_PROJECT: hypercerts-entryway-ci-incoming-f-${{ github.run_id }}-${{ github.run_attempt }}
+      SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-incoming-f-${{ github.run_id }}-${{ github.run_attempt }}
+      ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-incoming-f-${{ github.run_id }}-${{ github.run_attempt }}/reports
+      CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-incoming-f-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
+      ENTRYWAY_RUNTIME_IMAGE: entryway-ci-runtime:local
+      ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
+      ENTRYWAY_PREBUILT_RUNTIME: "1"
+      TEST_IMAGES: browser
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.22.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-shared-runtime
+          path: ${{ runner.temp }}/ci-bundle
+      - name: Load shared images and verify standard hosted Docker
+        run: *load-shared-runtime
+      - name: Register owned project before provisioning
+        run: |
+          python3 scripts/ci-ownership.py init "$CI_OWNERSHIP_MANIFEST"
+          python3 scripts/ci-ownership.py register "$CI_OWNERSHIP_MANIFEST" "$SANDBOX_CHECKOUT" "$SANDBOX_PROJECT"
+          mkdir -p "$SANDBOX_CHECKOUT" "$ACCEPTANCE_REPORT_DIR"
+      - name: Configure sandbox
+        run: bash tests/local.sh prepare
+      - name: Start sandbox and enroll registry
+        run: bash tests/local.sh up
       - name: Public incoming failure and restart cases
         run: bash tests/local.sh incoming-public-failures
       - name: Clean only recorded projects and children
@@ -303,117 +616,33 @@ jobs:
           if test -f "$CI_OWNERSHIP_MANIFEST"; then
             python3 scripts/ci-ownership.py cleanup "$CI_OWNERSHIP_MANIFEST"
           fi
-  database-inventory:
-    runs-on: ubuntu-24.04
-    outputs:
-      domains: ${{ steps.inventory.outputs.domains }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - id: inventory
-        run: |
-          domains=$(node tests/support/database-domains.mjs --matrix)
-          echo "domains=$domains" >> "$GITHUB_OUTPUT"
-  database-shards:
-    name: database (${{ matrix.domain }})
-    needs: database-inventory
-    strategy:
-      fail-fast: false
-      max-parallel: 3
-      matrix:
-        domain: ${{ fromJSON(needs.database-inventory.outputs.domains) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env:
-      SOURCE_CHECKOUT: ${{ github.workspace }}
-      SANDBOX_PROJECT: hypercerts-entryway-ci-databases-${{ matrix.domain }}-${{ github.run_id }}-${{ github.run_attempt }}
-      SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-databases-${{ matrix.domain }}-${{ github.run_id }}-${{ github.run_attempt }}
-      ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-databases-${{ matrix.domain }}-${{ github.run_id }}-${{ github.run_attempt }}/reports
-      CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-databases-${{ matrix.domain }}-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
-        with:
-          node-version: 24.22.0
-      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
-        with:
-          deno-version: 2.8.3
-      - name: Verify standard hosted Docker
-        run: |
-          source tests/support/rootless-docker.sh
-          test "$DOCKER_CONTEXT" = default
-          docker --context default compose version
-          deno --version
-      - name: Diagnose hosted package network
-        continue-on-error: true
-        timeout-minutes: 3
-        run: *package-network-diagnostics
-      - name: Register owned project before provisioning
-        run: |
-          python3 scripts/ci-ownership.py init "$CI_OWNERSHIP_MANIFEST"
-          python3 scripts/ci-ownership.py register "$CI_OWNERSHIP_MANIFEST" "$SANDBOX_CHECKOUT" "$SANDBOX_PROJECT"
-          mkdir -p "$SANDBOX_CHECKOUT" "$ACCEPTANCE_REPORT_DIR"
-      - name: Install pinned AiaB dependencies and configure sandbox
-        run: |
-          bash tests/local.sh prepare
-      - name: Build, start and enroll the registry
-        env:
-          DATABASE_BACKEND: postgresql
-          DEPLOYMENT_MODE: single-node
-          DATABASE_URL: postgresql://authority_owner@entryway-postgres/account_authority
-          # Database shards never run the browser image.
-          TEST_IMAGES: test
-        run: |
-          bash tests/local.sh up
-      - name: SQLite and PostgreSQL contracts
-        if: matrix.domain != 'postgresql-profile'
-        env:
-          DATABASE_DOMAIN: ${{ matrix.domain }}
-        run: |
-          bash tests/local.sh database-dialects
-      - name: PostgreSQL login restart and restore
-        if: matrix.domain == 'postgresql-profile'
-        env:
-          POSTGRESQL_PROFILE_REUSE_SANDBOX: "1"
-        run: |
-          echo "Database contract dialects: skipped (standalone profile shard)"
-          echo "Database standalone PostgreSQL profile: running"
-          env -u DATABASE_DOMAIN bash tests/support/run-postgresql-profile.sh
-          echo "Database standalone PostgreSQL profile: passed"
-      - name: Clean only recorded projects and children
-        if: always()
-        run: |
-          if test -f "$CI_OWNERSHIP_MANIFEST"; then
-            python3 scripts/ci-ownership.py cleanup "$CI_OWNERSHIP_MANIFEST"
-          fi
-  databases:
-    if: always()
-    needs: [database-inventory, database-shards]
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Require every database shard
-        env:
-          INVENTORY_RESULT: ${{ needs.database-inventory.result }}
-          SHARDS_RESULT: ${{ needs.database-shards.result }}
-        run: test "$INVENTORY_RESULT" = success && test "$SHARDS_RESULT" = success
+
   profiles:
     name: profiles (${{ matrix.profile }})
+    needs: [changes, checks, build-images]
+    if: needs.changes.outputs.run_profiles == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         profile:
-          [sqlite-single-node, postgresql-single-node, postgresql-multi-node]
+          [
+            sqlite-single-node,
+            postgresql-single-node,
+            postgresql-multi-node,
+            postgresql-profile,
+          ]
     env:
       SOURCE_CHECKOUT: ${{ github.workspace }}
       SANDBOX_PROJECT: hypercerts-entryway-ci-profile-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
       SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-profile-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
       ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-profile-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}/reports
       CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-profile-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
+      ENTRYWAY_RUNTIME_IMAGE: entryway-ci-runtime:local
+      ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
+      ENTRYWAY_PREBUILT_RUNTIME: "1"
+      TEST_IMAGES: browser
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -421,35 +650,42 @@ jobs:
       - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: 24.22.0
-      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          deno-version: 2.8.3
-      - name: Verify standard hosted Docker
-        run: |
-          source tests/support/rootless-docker.sh
-          test "$DOCKER_CONTEXT" = default
-          docker --context default compose version
-          deno --version
-      - name: Diagnose hosted package network
-        continue-on-error: true
-        timeout-minutes: 3
-        run: *package-network-diagnostics
+          name: ci-shared-runtime
+          path: ${{ runner.temp }}/ci-bundle
+      - name: Load shared images and verify standard hosted Docker
+        run: *load-shared-runtime
       - name: Register owned project before provisioning
         run: |
           python3 scripts/ci-ownership.py init "$CI_OWNERSHIP_MANIFEST"
           python3 scripts/ci-ownership.py register "$CI_OWNERSHIP_MANIFEST" "$SANDBOX_CHECKOUT" "$SANDBOX_PROJECT"
           mkdir -p "$SANDBOX_CHECKOUT" "$ACCEPTANCE_REPORT_DIR"
       - name: Initialize deployment profile collection
+        if: matrix.profile != 'postgresql-profile'
         run: |
           echo "PROFILE_COLLECTION_INDEX=$ACCEPTANCE_REPORT_DIR/profiles-${{ matrix.profile }}.tsv" >> "$GITHUB_ENV"
           echo "KEEP_PROFILE_SANDBOX=1" >> "$GITHUB_ENV"
       - name: ${{ matrix.profile }}
+        if: matrix.profile != 'postgresql-profile'
+        run: bash tests/support/run-resilience-profile.sh "${{ matrix.profile }}"
+      - name: PostgreSQL login, restart and restore profile
+        if: matrix.profile == 'postgresql-profile'
+        env:
+          DATABASE_BACKEND: postgresql
+          DEPLOYMENT_MODE: single-node
+          DATABASE_URL: postgresql://authority_owner@entryway-postgres/account_authority
+          ENTRYWAY_NO_BUILD: "1"
+          TEST_IMAGES: test
+          POSTGRESQL_PROFILE_REUSE_SANDBOX: "1"
         run: |
-          bash tests/support/run-resilience-profile.sh "${{ matrix.profile }}"
+          bash tests/local.sh prepare
+          bash tests/local.sh up
+          env -u DATABASE_DOMAIN bash tests/support/run-postgresql-profile.sh
       # Only the files assert-resilience-profiles.mjs reads. Logs, commands and
       # browser output can contain mailbox codes or sandbox identity.
       - name: Upload deployment profile receipt
-        if: always()
+        if: always() && matrix.profile != 'postgresql-profile'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resilience-profile-${{ matrix.profile }}
@@ -471,15 +707,21 @@ jobs:
           if test -f "$CI_OWNERSHIP_MANIFEST"; then
             python3 scripts/ci-ownership.py cleanup "$CI_OWNERSHIP_MANIFEST"
           fi
+
   profiles-assert:
     name: profiles (assert all receipts)
-    needs: profiles
+    needs: [changes, profiles]
+    if: needs.changes.outputs.run_profiles == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.22.0
+          cache: npm
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: resilience-profile-*
@@ -489,11 +731,57 @@ jobs:
         run: |
           cat "$RUNNER_TEMP"/profiles/profiles-*.tsv > "$RUNNER_TEMP/profiles/profiles.tsv"
           mkdir -p "$RUNNER_TEMP/assert-output"
-      # The receipts record a digest of the candidate files inside the test image.
-      # Build the same image from the same Dockerfile and context to recompute it.
-      - name: Build candidate test image
+      - name: Install and build candidate natively
         run: |
-          docker --context default build -f tests/support/Dockerfile -t entryway-profile-assert:local .
+          npm ci --ignore-scripts
+          npm rebuild better-sqlite3 esbuild
+          npm run build
       - name: Assert all deployment profile receipts
+        run: node tests/support/assert-resilience-profiles.mjs "$RUNNER_TEMP/profiles" "$RUNNER_TEMP/assert-output"
+
+  ci-gate:
+    name: CI Gate
+    if: always()
+    needs:
+      [
+        changes,
+        checks,
+        unit-tests,
+        transfer-helpers,
+        build-images,
+        image,
+        database-pg,
+        browser-account,
+        browser-oauth,
+        migration,
+        faults,
+        process-crash,
+        registry,
+        incoming-journey,
+        incoming-failures,
+        profiles,
+        profiles-assert,
+      ]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every active job to pass
+        env:
+          RESULTS_JSON: ${{ toJSON(needs) }}
         run: |
-          docker --context default run --rm -v "$RUNNER_TEMP/profiles:/profiles:ro" -v "$RUNNER_TEMP/assert-output:/app/artifacts:z" entryway-profile-assert:local node tests/support/assert-resilience-profiles.mjs
+          node --input-type=module - <<'JS'
+          const results = JSON.parse(process.env.RESULTS_JSON);
+          const required = new Set(["changes", "checks", "unit-tests"]);
+          const failures = [];
+          for (const [job, info] of Object.entries(results)) {
+            const ok = required.has(job)
+              ? info.result === "success"
+              : info.result === "success" || info.result === "skipped";
+            console.log(`ci-gate job=${job} result=${info.result} ok=${ok}`);
+            if (!ok) failures.push(`${job}:${info.result}`);
+          }
+          if (failures.length) {
+            console.error("Failed or blocked CI jobs:", failures.join(", "));
+            process.exit(1);
+          }
+          JS

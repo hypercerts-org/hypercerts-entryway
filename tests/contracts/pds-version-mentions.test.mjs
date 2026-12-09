@@ -63,6 +63,12 @@ const allowed = [
       "stub: a deliberately drifted image tag or library version the launcher must refuse",
   },
   {
+    file: "tests/support/pds-image-profile.test.mjs",
+    version: "0.0.0",
+    reason:
+      "stub: a deliberately drifted staged library version the launcher must refuse",
+  },
+  {
     file: "docs/testing.md",
     version: "0.6.2",
     line: "From 0.6.2 on",

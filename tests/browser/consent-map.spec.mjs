@@ -187,17 +187,36 @@ test("email hint, signed in over 7 days ago: code, then consent", async () => {
   await expect(signedInAs(page)).toHaveText(carol.did);
 });
 
-test("new account through a trusted app that opts in skips consent", async ({
+test("new account through a trusted app that opts in skips consent, while returning still sees consent", async ({
   browser,
 }) => {
+  const skipped = identity("s");
   const fresh = await browser.newContext({ ignoreHTTPSErrors: false });
   try {
     const other = await fresh.newPage();
-    await signUp(other, "secondary", identity("s"));
+    await signUp(other, "secondary", skipped);
     await expect(signedInAs(other)).toHaveText(/^did:plc:/);
+    skipped.did = await signedInAs(other).textContent();
     await expect(other.locator('form[action="/auth/consent"]')).toHaveCount(0);
   } finally {
     await fresh.close();
+  }
+  // A returning sign-in on a fresh browser still sees consent even on an opt-in trusted client.
+  const returning = await browser.newContext({ ignoreHTTPSErrors: false });
+  try {
+    const other = await returning.newPage();
+    const since = Date.now();
+    await other.goto(loginUrl({ client: "secondary" }));
+    await other.getByLabel("Email address").fill(skipped.email);
+    await other.getByRole("button", { name: "Send sign-in code" }).click();
+    await expect(checkYourEmail(other)).toBeVisible();
+    await enterEmailedCode(other, skipped.email, since);
+    const consent = consentFor(other, skipped.did);
+    await expect(consent).toBeVisible();
+    await consent.getByRole("button", { name: "Allow access" }).click();
+    await expect(signedInAs(other)).toHaveText(skipped.did);
+  } finally {
+    await returning.close();
   }
 });
 

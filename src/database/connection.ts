@@ -347,10 +347,13 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
         const scope = { queue: Promise.resolve() };
         try {
           // All multi-statement authority mutations serialize across independent PG
-          // connections. No HTTP/SMTP is allowed inside this database transaction.
+          // connections sharing a schema. Scoping by current_schema() keeps
+          // production (public) strictly serialized while letting isolated test
+          // schemas run concurrently without global lock contention. No
+          // HTTP/SMTP is allowed inside this database transaction.
           if (!nested && backend === "postgresql")
             await current.execute(
-              sql`SELECT pg_advisory_xact_lock(727014682)`,
+              sql`SELECT pg_advisory_xact_lock(727014682, hashtext(coalesce(current_schema(), '')))`,
               "all",
             );
           await checkOperationFence();

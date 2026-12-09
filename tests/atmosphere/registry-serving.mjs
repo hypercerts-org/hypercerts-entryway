@@ -64,7 +64,9 @@ try {
     await writer.connect();
     try {
       await writer.query("BEGIN");
-      await writer.query("SELECT pg_advisory_xact_lock(727014682)");
+      await writer.query(
+        "SELECT pg_advisory_xact_lock(727014682, hashtext(coalesce(current_schema(), '')))",
+      );
       const started = performance.now();
       assert.equal((await request("bootstrap-a", "/_readyz")).status, 200);
       assert.ok(performance.now() - started < 1500);

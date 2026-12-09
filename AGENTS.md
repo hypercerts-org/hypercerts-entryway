@@ -8,12 +8,12 @@ This repository is self-contained. Keep source, architecture, and test instructi
 
 Build a small Entryway for multiple Bluesky reference PDS instances:
 
-- **Pinned reference PDS.** Every sandbox PDS runs the Atmosphere in a Box image recorded in `tests/atmosphere/pds-release.json` unmodified, with no fork or patch. The one exception is the staged test profile, which runs the recorded image plus exactly the committed `#5831` port (`tests/support/pds-stage`). Drift is verified across the four checks described in [Testing](docs/testing.md). A maintainer bumps the record when a new release exists; no automated job tracks upstream releases.
+- **Pinned reference PDS.** Every sandbox PDS runs the Atmosphere in a Box image recorded in `tests/atmosphere/pds-release.json` unmodified, with no fork or patch. The one exception is the staged test profile, which runs the prebuilt `#5831` staged image (`stagedImage` in `tests/atmosphere/pds-release.json`). Drift is verified across the checks described in [Testing](docs/testing.md). A maintainer bumps the record when a new release exists; no automated job tracks upstream releases.
 - **Authentication scope.** Email OTP and ePDS login behavior are in scope. Google and GitHub OIDC are roadmap work excluded from initial delivery.
 - **Resilience and database targets.** Scaling, balancing, and failover are in scope for resilience. The database target is SQLite and PostgreSQL through Drizzle ORM `1.0.0-rc.4`: single-node operation supports SQLite or PostgreSQL, and multi-node operation requires PostgreSQL.
 - **Implemented foundations.** The asynchronous Drizzle boundary, PDS registry, shared operation ownership, and deployment lifecycle are implemented. For behavior and limits, see [Database configuration](docs/database.md), [PDS registry operations](docs/pds-registry.md), [Shared operations](docs/shared-operations.md), and [Deployment lifecycle](docs/deployment-profiles.md).
 - **Compatibility and migration.** Public account migration and existing ePDS deployment conversion remain in scope. Independent migration with existing tools is a release requirement, not an operator-only fallback.
-- **Upstream PDS contract.** Use the existing PDS Entryway hooks and XRPC contracts. Do not fork, patch, or replace PDS behavior to make an Entryway test pass (only the staged test profile uses `tests/support/pds-stage`).
+- **Upstream PDS contract.** Use the existing PDS Entryway hooks and XRPC contracts. Do not fork, patch, or replace PDS behavior to make an Entryway test pass (only the staged test profile uses the prebuilt `stagedImage` in `tests/atmosphere/pds-release.json`).
 
 Before changing cross-domain behavior, read [Architecture](docs/architecture.md), [Data model and custody](docs/data-custody.md), [PDS registry operations](docs/pds-registry.md), [Reuse assessment](docs/reuse-assessment.md), and [Testing](docs/testing.md).
 
@@ -57,6 +57,7 @@ Run static and unit checks natively, and run live multi-service suites inside co
 - **Container smoke exception.** The image smoke check (`tests/support/container-smoke.sh`, CI job `image`) is the one live check outside Atmosphere in a Box; it runs the shipped image alone in containers with plain Docker, no PDS, and nothing on the host.
 - **Sandbox hygiene.** Obtain connection information through `sandbox access --json`, and exclude generated secrets from reports. Use Mailpit for sandbox delivery, keep TLS verification enabled, and isolate projects and state. Never stop another worker's sandbox. Local live lifecycle commands default to rootless Docker; GitHub-hosted CI uses the standard `default` Docker context with endpoint validation. Keep commands and safe progress visible in individual workflow steps.
 - **Reporting results.** Run tests when a task requests implementation verification or testing. Report what ran, the exact result, and what remains unrun. Historical reports or the presence of a test file are not current passing results. Never mark standard-tool migration complete from a private fixture endpoint or direct database setup.
+- **Authoring tests and CI wiring.** Follow [.agents/skills/writing-tests/SKILL.md](.agents/skills/writing-tests/SKILL.md) when adding, refactoring, or wiring tests into database domains, Playwright groups, or CI jobs.
 
 ## Shared repository and agents
 

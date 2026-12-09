@@ -22,7 +22,7 @@ Both modes account for four design constraints:
 
 ## Stage the transfer before moving the DID
 
-Staged mode is stored per host on its serving registry revision (`stagedIncomingMigration`, default `false`). A host whose server supports authenticated, deactivated creation for an existing DID can enable it. The sandbox test profile runs the recorded reference PDS image plus a port of [upstream PDS PR #5831](https://github.com/bluesky-social/atproto/pull/5831), committed as `tests/support/pds-stage/entryway-stage-incoming.patch` (see [Atmosphere in a Box provenance](../tests/atmosphere/PROVENANCE.md)).
+Staged mode is stored per host on its serving registry revision (`stagedIncomingMigration`, default `false`). A host whose server supports authenticated, deactivated creation for an existing DID can enable it. The sandbox test profile runs the prebuilt digest-pinned `#5831` staged image recorded as `stagedImage` in `tests/atmosphere/pds-release.json` (see [Atmosphere in a Box provenance](../tests/atmosphere/PROVENANCE.md)).
 
 To change the mode on an associated host, stage a successor revision with `stagedIncomingMigration: true`, pass the stock check, and promote it with `modeDeclared: true` (for the full procedure, see [Change an associated host](pds-registry.md#change-an-associated-host)). Mode changes are refused while the host has unfinished work, and unclaimed offers prepared under a prior revision fail with `ArrivalDestinationChanged`. Each arrival records its host, revision, and mode at preparation.
 

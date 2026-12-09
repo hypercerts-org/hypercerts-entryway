@@ -14,7 +14,7 @@ export const forkRevision = "6272819b01f64516d4eded9dbe6cfeda69bb1171";
 // The upstream main commit the two fork commits sit on (keep-current check).
 export const forkUpstreamBase = "3a99cb8b6f7b5ab2bc149b1307392d4077401b09";
 // Equals tests/atmosphere/PIN and pds-release.json aiabRevision (native test).
-export const sandboxRevision = "79ece7b6a381195cc9d9db51befae1d98f497531";
+export const sandboxRevision = "e3b32aab6b177b9c6727ba42c9304397a800add4";
 export const forkOrigin = "https://moover.atmosbox.internal";
 export const clientMetadata = `${forkOrigin}/oauth-client-metadata.json`;
 
