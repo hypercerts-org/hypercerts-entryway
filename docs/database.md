@@ -32,7 +32,7 @@ Entryway manages schema changes with native Drizzle Kit `1.0.0-rc.4` migrations 
 Entryway keeps SQLite and PostgreSQL schemas in sync and upgrades existing databases automatically on boot:
 
 - **Serialized startup migrations.** Entryway acquires a startup lock (a serialized connection gate on SQLite, or a schema-scoped `pg_advisory_lock` on PostgreSQL) and runs Drizzle `migrate()` into `__drizzle_migrations` in the active schema.
-- **Fresh and existing databases.** Fresh databases run the full migration history and write `schema_identity`. Existing pre-migration databases from PR #88 through PR #101 (matching the `baseline` migration hash) and from TECH-690 B1 bridge into `__drizzle_migrations` and upgrade forward automatically without data loss.
+- **Fresh and existing databases.** Fresh databases run the full migration history and write `schema_identity`. Existing pre-migration databases from PR #88 through PR #101 (matching the `baseline` migration hash) and from TECH-690 B1 bridge into `__drizzle_migrations` and upgrade forward automatically without data loss, and databases already initialized on PR #102 normalize to the canonical migration ledger without replaying DDL.
 - **Fail-closed safety.** Unknown, tampered, diverged, or newer schemas stop startup with `SchemaConflict` without modifying data. Better Auth never mutates schema on its own.
 - **Build output.** `npm run build` copies `src/database/schema/*.sql` and `src/database/migrations/` into `dist/src/database/`.
 

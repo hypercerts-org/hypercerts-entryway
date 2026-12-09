@@ -397,3 +397,183 @@ test("interrupted baseline upgrade and interrupted fresh initialization recover 
   ).rows;
   assert.deepEqual(freshIdRows, [{ version: 1, identity: currentHash }]);
 });
+
+test("databases initialized on PR #102 two-record ledger start cleanly and normalize to the three-entry history without replaying DDL", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "entryway-drizzle-pr102-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const config = await testDatabaseConfiguration(join(dir, "pr102.sqlite"));
+  const backend = config.backend;
+  const migrations = readMigrationFiles({
+    migrationsFolder: `src/database/migrations/${backend}`,
+  });
+  const legacyEntries =
+    backend === "sqlite"
+      ? [
+          {
+            name: "20261209095345_baseline",
+            hash: "1fb66f2d39d0c8fe435014fa16417e86a0539fbc8fa4841e8ba8c934825a43c6",
+            createdAt: 1796810025000,
+          },
+          {
+            name: "20261209095348_admin_interface",
+            hash: "2caebf599c3bba949615bee9e384638c8dcae3c92900d7adffb0832fd1033d2d",
+            createdAt: 1796810028000,
+          },
+        ]
+      : [
+          {
+            name: "20261209095346_baseline",
+            hash: "c9f51408aa9eae2d6a41772af9df82a191e2dba46054c8292cba79be54a9b8ec",
+            createdAt: 1796810026000,
+          },
+          {
+            name: "20261209095349_admin_interface",
+            hash: "f50e2d7b5bdc8a54f4a23e65b6e674e87a73101cfc6654081ecca95e53403b98",
+            createdAt: 1796810029000,
+          },
+        ];
+
+  const initial = await openDatabase(config);
+  const adminStore = createAdminStore(initial);
+  await adminStore.seedInitialAdmin("did:plc:pr102admin12345678901234");
+  await initial.execute(
+    sql`INSERT INTO pds_hosts(id, revision, configured_order, association, lifecycle, lifecycle_version, active_revision, staged_revision) VALUES ('pds-pr102', 1, 10, 'associated', 'enabled', 1, 1, 1)`,
+    "run",
+  );
+  await initial.execute(
+    sql`INSERT INTO accounts(did, email, handle, pds_id, status, data, sequence, hosting_generation) VALUES ('did:plc:pr102user123456789012345', 'pr102@example.test', 'pr102.test', 'pds-pr102', 'active', '{}', 1, 3)`,
+    "run",
+  );
+  await initial.execute(sql`DELETE FROM __drizzle_migrations`, "run");
+  await initial.execute(
+    backend === "sqlite"
+      ? sql`INSERT INTO __drizzle_migrations ("hash", "created_at", "name", "applied_at") VALUES (${legacyEntries[0].hash}, ${legacyEntries[0].createdAt}, ${legacyEntries[0].name}, ${"2026-12-09T10:28:57.000Z"}), (${legacyEntries[1].hash}, ${legacyEntries[1].createdAt}, ${legacyEntries[1].name}, ${"2026-12-09T10:28:57.000Z"})`
+      : sql`INSERT INTO __drizzle_migrations ("hash", "created_at", "name") VALUES (${legacyEntries[0].hash}, ${legacyEntries[0].createdAt}, ${legacyEntries[0].name}), (${legacyEntries[1].hash}, ${legacyEntries[1].createdAt}, ${legacyEntries[1].name})`,
+    "run",
+  );
+  await initial.close();
+
+  // Two replicas boot concurrently against the PR #102 database.
+  const [first, second] = await Promise.all([
+    openDatabase(config),
+    openDatabase(config),
+  ]);
+  t.after(() => first.close());
+  t.after(() => second.close());
+
+  const appliedRows = (
+    await first.execute(
+      sql`SELECT hash, name FROM __drizzle_migrations ORDER BY id`,
+      "all",
+    )
+  ).rows;
+  assert.deepEqual(
+    appliedRows.map((row) => ({ hash: row.hash, name: row.name })),
+    migrations.map((m) => ({ hash: m.hash, name: m.name })),
+  );
+  const accounts = await first.read("accounts");
+  assert.equal(accounts.length, 1);
+  assert.equal(accounts[0].hosting_generation, 3);
+  assert.equal(
+    (await first.read("admins"))[0]?.did,
+    "did:plc:pr102admin12345678901234",
+  );
+
+  // Tampering with either PR #102 ledger entry still fails closed.
+  const tamperedConfig = await testDatabaseConfiguration(
+    join(dir, "pr102-tampered.sqlite"),
+  );
+  const tampered = await openDatabase(tamperedConfig);
+  await tampered.execute(sql`DELETE FROM __drizzle_migrations`, "run");
+  await tampered.execute(
+    backend === "sqlite"
+      ? sql`INSERT INTO __drizzle_migrations ("hash", "created_at", "name", "applied_at") VALUES (${legacyEntries[0].hash}, ${legacyEntries[0].createdAt}, ${legacyEntries[0].name}, ${"2026-12-09T10:28:57.000Z"}), (${"0".repeat(64)}, ${legacyEntries[1].createdAt}, ${legacyEntries[1].name}, ${"2026-12-09T10:28:57.000Z"})`
+      : sql`INSERT INTO __drizzle_migrations ("hash", "created_at", "name") VALUES (${legacyEntries[0].hash}, ${legacyEntries[0].createdAt}, ${legacyEntries[0].name}), (${"0".repeat(64)}, ${legacyEntries[1].createdAt}, ${legacyEntries[1].name})`,
+    "run",
+  );
+  await tampered.close();
+  await assert.rejects(() => openDatabase(tamperedConfig), {
+    code: "SchemaConflict",
+  });
+});
+
+test("SQLite refuses pre-migrator and interrupted upgrades when foreign-key violations exist", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "entryway-drizzle-fk-corrupt-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const legacyConfig = await testDatabaseConfiguration(
+    join(dir, "legacy-corrupt.sqlite"),
+  );
+  if (legacyConfig.backend !== "sqlite") {
+    t.skip("SQLite-only foreign-key pragma regression test");
+    return;
+  }
+
+  const migrations = readMigrationFiles({
+    migrationsFolder: "src/database/migrations/sqlite",
+  });
+  const baseline = migrations[0];
+  const baselineDdl = readFileSync(
+    `src/database/migrations/sqlite/${baseline.name}/migration.sql`,
+    "utf8",
+  );
+
+  // Case 1: Pre-existing orphaned session row in a PR #101 database fails closed before mutating the DB.
+  await runRawStatements(legacyConfig, [
+    "CREATE TABLE schema_identity (version INTEGER PRIMARY KEY, identity TEXT NOT NULL)",
+    ...splitStatements(baselineDdl),
+    "INSERT INTO authority_phase(id, phase, generation) VALUES (1, 'registry-serving', 2)",
+    `INSERT INTO schema_identity(version, identity) VALUES (1, '${baseline.hash}')`,
+    "PRAGMA foreign_keys = OFF",
+    "INSERT INTO session(id, expiresAt, token, createdAt, updatedAt, userId) VALUES ('sess-orphan', 1900000000000, 'tok-orphan', 1700000000000, 1700000000000, 'usr-missing')",
+    "PRAGMA foreign_keys = ON",
+  ]);
+  await assert.rejects(() => openDatabase(legacyConfig), {
+    code: "SchemaConflict",
+  });
+  const rawLegacy = new Database(legacyConfig.path);
+  try {
+    assert.equal(
+      rawLegacy
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '__drizzle_migrations'",
+        )
+        .all().length,
+      0,
+    );
+    assert.deepEqual(
+      rawLegacy.prepare("SELECT version, identity FROM schema_identity").all(),
+      [{ version: 1, identity: baseline.hash }],
+    );
+  } finally {
+    rawLegacy.close();
+  }
+
+  // Case 2: An interrupted upgrade whose migrations committed while an orphan exists must not finalize on restart.
+  const interruptedConfig = await testDatabaseConfiguration(
+    join(dir, "interrupted-corrupt.sqlite"),
+  );
+  const db = await openDatabase(interruptedConfig);
+  await db.close();
+  await runRawStatements(interruptedConfig, [
+    "PRAGMA foreign_keys = OFF",
+    "INSERT INTO session(id, expiresAt, token, createdAt, updatedAt, userId) VALUES ('sess-orphan', 1900000000000, 'tok-orphan', 1700000000000, 1700000000000, 'usr-missing')",
+    "PRAGMA foreign_keys = ON",
+    `UPDATE schema_identity SET identity = '${baseline.hash}' WHERE version = 1`,
+  ]);
+  await assert.rejects(() => openDatabase(interruptedConfig), {
+    code: "SchemaConflict",
+  });
+  const rawInterrupted = new Database(interruptedConfig.path);
+  try {
+    assert.deepEqual(
+      rawInterrupted
+        .prepare("SELECT version, identity FROM schema_identity")
+        .all(),
+      [{ version: 1, identity: baseline.hash }],
+    );
+  } finally {
+    rawInterrupted.close();
+  }
+});
