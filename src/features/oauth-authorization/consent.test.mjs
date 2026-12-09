@@ -62,6 +62,16 @@ test("deleted bound account gets no browser session and no reactivation prompt",
   assert.doesNotMatch(pages[0].body, /reactivate/);
 });
 
+test("departed bound account gets no browser session and no reactivation prompt", async () => {
+  const { authenticated, pages, linked } = consentFor("departed");
+  assert.equal(await sign(authenticated, "departed"), 0);
+  assert.deepEqual(linked, []);
+  assert.equal(pages.length, 1);
+  assert.equal(pages[0].statusCode, 403);
+  assert.match(pages[0].body, /no longer hosted here and cannot be used/);
+  assert.doesNotMatch(pages[0].body, /reactivate/);
+});
+
 test("deactivated bound account keeps its session and reactivation path", async () => {
   const { authenticated, pages, linked } = consentFor("deactivated");
   assert.equal(await sign(authenticated, "deactivated"), 1);

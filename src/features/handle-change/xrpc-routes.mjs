@@ -8,7 +8,10 @@ export function mountHandleChangeXrpc({ app, accounts, authenticate }) {
         const row = await accounts.storage.getByHandle(
           String(req.query.handle ?? "").toLowerCase(),
         );
-        if (!row || ["deleted", "provisioning"].includes(row.status))
+        if (
+          !row ||
+          ["deleted", "provisioning", "departed"].includes(row.status)
+        )
           return next(new HttpError(400, "HandleNotFound", "Handle not found"));
         res.json({ did: row.did });
       } catch (error) {

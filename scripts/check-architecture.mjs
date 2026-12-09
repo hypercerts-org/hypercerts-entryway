@@ -5,6 +5,8 @@ import { parse } from "svelte/compiler";
 import { pathToFileURL } from "node:url";
 
 const normalize = (value) => value.split(sep).join("/");
+const canonicalPath = (value) =>
+  existsSync(value) ? realpathSync(value) : resolve(value);
 function referencesIn(source, filename) {
   if (filename.endsWith(".svelte")) {
     const component = parse(source, { modern: true });
@@ -128,7 +130,7 @@ function resolveReference(specifier, filename, appRoot, options) {
       appRoot,
       owner === "ui" ? "src/ui/ssr.ts" : `src/features/${owner}/ssr.ts`,
     );
-    return existsSync(candidate) ? candidate : undefined;
+    return existsSync(candidate) ? realpathSync(candidate) : undefined;
   }
   if (
     ts.isExternalModuleNameRelative(specifier) &&
@@ -151,8 +153,62 @@ function resolveReference(specifier, filename, appRoot, options) {
     : resolved;
 }
 
+const departureEntry = "database/drizzle/account-departure.ts";
+const departureEvidence = "database/drizzle/account-departure-evidence.ts";
+const departureExpectation =
+  "database/drizzle/account-departure-expectation.ts";
+const departurePrivate = new Set([
+  "database/drizzle/account-departure-cutoff.ts",
+  departureEvidence,
+  departureExpectation,
+]);
+
+// Operator scripts can import compiled modules. Resolve those to their real
+// source as well, even when the operator build has not yet been run.
+function departureImportViolation(
+  specifier,
+  filename,
+  appRoot,
+  options,
+  resolved,
+  typeOnly,
+) {
+  const root = canonicalPath(appRoot);
+  const file = canonicalPath(filename);
+  const sourceRoot = resolve(root, "src");
+  const compiledRoot = resolve(root, "dist/src");
+  const candidate =
+    resolved ??
+    (specifier.startsWith(".") ? resolve(dirname(file), specifier) : undefined);
+  if (!candidate) return undefined;
+  const compiled = normalize(relative(compiledRoot, candidate));
+  const source = compiled.startsWith("../")
+    ? resolved
+    : resolveReference(
+        `./${compiled}`,
+        resolve(sourceRoot, "_architecture.ts"),
+        root,
+        options,
+      );
+  if (!source) return undefined;
+  const target = normalize(relative(sourceRoot, source));
+  const owner = normalize(relative(sourceRoot, file));
+  if (
+    (target === departureEntry &&
+      !(
+        typeOnly && [departureEvidence, departureExpectation].includes(owner)
+      )) ||
+    (departurePrivate.has(target) &&
+      owner !== departureEntry &&
+      !(owner === departureEvidence && target === departureExpectation))
+  )
+    return `${specifier}: account departure settlement is unmounted`;
+}
+
 export function moduleViolations(source, filename, appRoot, options) {
-  const owner = normalize(relative(resolve(appRoot, "src"), filename));
+  const root = canonicalPath(appRoot);
+  const file = canonicalPath(filename);
+  const owner = normalize(relative(resolve(root, "src"), file));
   const violations = [];
   const allowedBoundary = /^(?:authentication|mail|database)\//.test(owner);
   if (
@@ -223,7 +279,16 @@ export function moduleViolations(source, filename, appRoot, options) {
       violations.push(
         `${specifier}: Svelte components cannot use server modules`,
       );
-    const resolved = resolveReference(specifier, filename, appRoot, options);
+    const resolved = resolveReference(specifier, file, root, options);
+    const departureIssue = departureImportViolation(
+      specifier,
+      file,
+      root,
+      options,
+      resolved,
+      typeOnly,
+    );
+    if (departureIssue) violations.push(departureIssue);
     if (!resolved) {
       if (
         specifier.startsWith(".") ||
@@ -292,9 +357,7 @@ export function moduleViolations(source, filename, appRoot, options) {
       violations.push(
         `${specifier}: pure rules cannot depend on resolved HTTP, authentication or SQL`,
       );
-    const target = normalize(
-      relative(resolve(appRoot, "src"), resolve(resolved)),
-    );
+    const target = normalize(relative(resolve(root, "src"), resolve(resolved)));
     const ownFeature = /^features\/([^/]+)\//.exec(owner)?.[1];
     const targetFeature = /^features\/([^/]+)\//.exec(target)?.[1];
     if (ownFeature && targetFeature && ownFeature !== targetFeature)
@@ -350,36 +413,55 @@ export function moduleViolations(source, filename, appRoot, options) {
 }
 
 export function checkArchitecture(appRoot) {
+  const root = canonicalPath(appRoot);
   const configPath = ts.findConfigFile(
-    appRoot,
+    root,
     ts.sys.fileExists,
     "tsconfig.json",
   );
   if (!configPath) throw Error("Missing TypeScript configuration");
   const loaded = ts.readConfigFile(configPath, ts.sys.readFile);
   if (loaded.error) throw Error("Invalid TypeScript configuration");
-  const parsed = ts.parseJsonConfigFileContent(loaded.config, ts.sys, appRoot);
+  const parsed = ts.parseJsonConfigFileContent(loaded.config, ts.sys, root);
   if (parsed.errors.length) throw Error("Invalid TypeScript configuration");
   const files = [];
-  const walk = (dir) => {
+  const walk = (dir, output, pattern = /\.(?:ts|mjs|svelte)$/) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const path = resolve(dir, entry.name);
-      if (entry.isDirectory()) walk(path);
-      else if (
-        /\.(?:ts|mjs|svelte)$/.test(entry.name) &&
-        !entry.name.endsWith(".test.mjs")
-      )
-        files.push(path);
+      if (entry.isDirectory() && entry.name !== "node_modules")
+        walk(path, output, pattern);
+      else if (pattern.test(entry.name) && !entry.name.endsWith(".test.mjs"))
+        output.push(path);
     }
   };
-  walk(resolve(appRoot, "src"));
+  walk(resolve(root, "src"), files);
   const violations = [];
+  const scriptsRoot = resolve(root, "scripts");
+  const scripts = [];
+  if (existsSync(scriptsRoot)) walk(scriptsRoot, scripts, /\.(?:[cm]?[jt]s)$/);
+  for (const file of scripts)
+    for (const { specifier, typeOnly } of referencesIn(
+      readFileSync(file, "utf8"),
+      file,
+    )) {
+      const resolved = resolveReference(specifier, file, root, parsed.options);
+      const problem = departureImportViolation(
+        specifier,
+        file,
+        root,
+        parsed.options,
+        resolved,
+        typeOnly,
+      );
+      if (problem)
+        violations.push(`${normalize(relative(root, file))}: ${problem}`);
+    }
   const graph = new Map();
   for (const file of files) {
     const source = readFileSync(file, "utf8");
     violations.push(
-      ...moduleViolations(source, file, appRoot, parsed.options).map(
-        (issue) => `${normalize(relative(appRoot, file))}: ${issue}`,
+      ...moduleViolations(source, file, root, parsed.options).map(
+        (issue) => `${normalize(relative(root, file))}: ${issue}`,
       ),
     );
     graph.set(
@@ -387,7 +469,7 @@ export function checkArchitecture(appRoot) {
       referencesIn(source, file)
         .filter((ref) => !ref.typeOnly)
         .map(({ specifier }) =>
-          resolveReference(specifier, file, appRoot, parsed.options),
+          resolveReference(specifier, file, root, parsed.options),
         )
         .filter((target) => target && files.includes(resolve(target)))
         .map((target) => resolve(target)),
@@ -398,7 +480,7 @@ export function checkArchitecture(appRoot) {
   const visit = (file, chain) => {
     if (visiting.has(file)) {
       violations.push(
-        `import cycle: ${[...chain, file].map((p) => normalize(relative(appRoot, p))).join(" -> ")}`,
+        `import cycle: ${[...chain, file].map((p) => normalize(relative(root, p))).join(" -> ")}`,
       );
       return;
     }

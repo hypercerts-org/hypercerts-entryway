@@ -11,6 +11,66 @@ const constantTimeEqualHex = (left, right) => {
   return a.length > 0 && a.length === b.length && timingSafeEqual(a, b);
 };
 
+function requireRevocationDid(did) {
+  if (typeof did !== "string" || !did.startsWith("did:"))
+    throw fail(404, "AccountNotFound", "Account not found");
+}
+
+const readProofVersion = async (db, did) =>
+  (await db.get("security:versions", did)) ?? 0;
+
+async function releasePending(db, did) {
+  const claims = db.tables.email_claims;
+  await db.remove(
+    "email_claims",
+    and(eq(claims.did, did), eq(claims.purpose, "pending")),
+  );
+  await db.delete("security:pending-email", did);
+}
+
+/** Retire selected-DID authority on the caller's transaction. Ordinary local
+ * revocation limits flow cleanup to authenticated selections. Mailboxes,
+ * shared sessions and legacy credential policy are owned by the caller. */
+export async function revokeDidAuthority(
+  db,
+  did,
+  { authenticatedFlowsOnly = false } = {},
+) {
+  requireRevocationDid(did);
+  const tokenKeys = [];
+  const successorKeys = [];
+  for (const { key, value } of await db.list("oauth:tokens")) {
+    if (value.data.did !== did) continue;
+    tokenKeys.push(key);
+    for (const previous of value.previousIds ?? [])
+      successorKeys.push(previous);
+  }
+  await db.deleteMany("oauth:tokens", tokenKeys);
+  await db.deleteMany("oauth:token-successors", successorKeys);
+  await invalidateAccountApprovals(db, did);
+  await db.deleteMany(
+    "oauth:device-accounts",
+    await db.deviceAccountMemberships.findKeys({ did }),
+  );
+  const requestKeys = (await db.list("oauth:requests"))
+    .filter(({ value }) => value.did === did)
+    .map(({ key }) => key);
+  await db.deleteMany("oauth:requests", requestKeys);
+  const flowKeys = (await db.list("auth-flows"))
+    .filter(
+      ({ value }) =>
+        value.authDid === did ||
+        (!authenticatedFlowsOnly && value.consentDid === did),
+    )
+    .map(({ key }) => key);
+  await db.deleteMany("auth-flows", flowKeys);
+  await db.delete("oauth:grants", did);
+  const proofVersion = (await readProofVersion(db, did)) + 1;
+  await db.set("security:versions", did, proofVersion);
+  await releasePending(db, did);
+  return proofVersion;
+}
+
 /** Pinned Better Auth schema and account authority share one physical executor.
  * @returns {import('../authentication-state.port.js').AuthenticationState} */
 export function createAccountAuthority({ db, accounts }) {
@@ -21,14 +81,18 @@ export function createAccountAuthority({ db, accounts }) {
     if (
       !row ||
       row.did !== did ||
-      ["deleted", "provisioning"].includes(row.status)
+      ["deleted", "provisioning", "departed"].includes(row.status)
     )
       throw fail(404, "AccountNotFound", "Account not found");
     return row;
   };
+  const assertNotDeparted = (row) => {
+    if (row?.status === "departed")
+      throw fail(404, "AccountNotFound", "Account not found");
+  };
   const identity = async (did) =>
     (await accounts.storage.getVerifiedBinding(did))?.userId;
-  const version = async (did) => (await db.get("security:versions", did)) ?? 0;
+  const version = (did) => readProofVersion(db, did);
   const claims = (email) => accounts.storage.listEmailClaims(email);
   const claim = (email) => accounts.storage.getEmailClaim(email);
   const reserve = async (email, did, purpose, userId) => {
@@ -45,14 +109,8 @@ export function createAccountAuthority({ db, accounts }) {
       throw fail(409, "EmailNotAvailable", "This email address cannot be used");
     await accounts.storage.reserveEmail(email, did, purpose, userId);
   };
-  const releasePending = async (did) => {
-    await db.remove(
-      "email_claims",
-      and(eq(t.email_claims.did, did), eq(t.email_claims.purpose, "pending")),
-    );
-    await db.delete("security:pending-email", did);
-  };
   const pendingEmail = async (did) => {
+    if ((await accounts.get(did))?.status === "departed") return null;
     const value = await db.get("security:pending-email", did);
     if (
       value &&
@@ -60,7 +118,7 @@ export function createAccountAuthority({ db, accounts }) {
       value.version === (await version(did))
     )
       return value;
-    if (value) await releasePending(did);
+    if (value) await releasePending(db, did);
     return null;
   };
   const sameOwnerActiveReservations = async (
@@ -212,32 +270,16 @@ export function createAccountAuthority({ db, accounts }) {
         eq(t.verification.identifier, `${type}-otp-${email}`),
       );
   };
-  const clearOAuthTokensForDid = async (did) => {
-    for (const { key, value } of await db.list("oauth:tokens")) {
-      if (value.data.did !== did) continue;
-      await db.delete("oauth:tokens", key);
-      for (const previous of value.previousIds ?? [])
-        await db.delete("oauth:token-successors", previous);
-    }
-  };
   const revokeLocal = async (did, { preserveBrowserSessions = false } = {}) => {
-    const row = await accounts.get(did),
-      userId = await identity(did);
+    requireRevocationDid(did);
+    const row = await accounts.get(did);
+    assertNotDeparted(row);
+    const userId = await identity(did);
     if (userId && !preserveBrowserSessions)
       await db.remove("session", eq(t.session.userId, userId));
     if (row) await clearEmailProofs(row.email);
-    await clearOAuthTokensForDid(did);
-    await invalidateAccountApprovals(db, did);
-    for (const { key, value } of await db.list("oauth:device-accounts"))
-      if (value.did === did) await db.delete("oauth:device-accounts", key);
-    for (const { key, value } of await db.list("oauth:requests"))
-      if (value.did === did) await db.delete("oauth:requests", key);
-    for (const { key, value } of await db.list("auth-flows"))
-      if (value.authDid === did) await db.delete("auth-flows", key);
-    await db.delete("oauth:grants", did);
-    await db.set("security:versions", did, (await version(did)) + 1);
+    await revokeDidAuthority(db, did, { authenticatedFlowsOnly: true });
     await db.set("security:revoked-at", did, Date.now());
-    await releasePending(did);
   };
   const backupCount = async (did) =>
     (await db.read("backup_emails", { where: eq(t.backup_emails.did, did) }))
@@ -387,7 +429,7 @@ export function createAccountAuthority({ db, accounts }) {
           });
         if (email === row.email)
           throw fail(400, "InvalidEmail", "Choose a different primary email");
-        await releasePending(did);
+        await releasePending(db, did);
         const existingClaims = await claims(email);
         const exclusiveClaims = exclusiveEmailClaims(
           existingClaims,
@@ -432,6 +474,8 @@ export function createAccountAuthority({ db, accounts }) {
           return { error: fail(400, "ExpiredToken", "This token has expired") };
         if (row.attempts >= 5 || row.version !== (await version(row.did)))
           return bad();
+        const current = await accounts.get(row.did);
+        if (current?.status === "departed") return bad();
         const limitKey = `failed/${row.email}/${Math.floor(Date.now() / 3_600_000)}`;
         const count = (await db.get("security:limits", limitKey)) ?? 0;
         if (count >= 15)
@@ -451,11 +495,12 @@ export function createAccountAuthority({ db, accounts }) {
           (expected.email && row.email !== expected.email)
         )
           return bad();
-        try {
-          await account(row.did);
-        } catch {
+        if (
+          !current ||
+          current.did !== row.did ||
+          ["deleted", "provisioning", "departed"].includes(current.status)
+        )
           return bad();
-        }
         row.consumedAt = Date.now();
         await db.set("security:challenges", id, row);
         return { row };
@@ -480,6 +525,7 @@ export function createAccountAuthority({ db, accounts }) {
     async addBackupEmail(did, email) {
       email = normalizeEmail(email);
       return tx(async () => {
+        assertNotDeparted(await accounts.get(did));
         if ((await backupCount(did)) >= 3)
           throw fail(
             400,
@@ -498,6 +544,7 @@ export function createAccountAuthority({ db, accounts }) {
     async removeBackupEmail(did, email) {
       email = normalizeEmail(email);
       await tx(async () => {
+        assertNotDeparted(await accounts.get(did));
         await db.remove(
           "backup_emails",
           and(
@@ -519,11 +566,12 @@ export function createAccountAuthority({ db, accounts }) {
         if (
           (await pendingEmail(did))?.backupEmail?.trim().toLowerCase() === email
         )
-          await releasePending(did);
+          await releasePending(db, did);
       });
     },
     async clearDeletedAccountRecovery(did) {
       await tx(async () => {
+        assertNotDeparted(await accounts.get(did));
         await db.remove("backup_emails", eq(t.backup_emails.did, did));
         await db.remove(
           "email_claims",

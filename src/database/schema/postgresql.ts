@@ -6,6 +6,8 @@ import {
   boolean,
   customType,
   primaryKey,
+  foreignKey,
+  unique,
   uniqueIndex,
   index,
   check,
@@ -107,11 +109,16 @@ export const accounts = table(
     status: text("status").notNull(),
     data: text("data").notNull(),
     sequence: count("sequence").notNull().unique(),
+    hosting_generation: count("hosting_generation").notNull().default(1),
   },
   (t) => [
     index("accounts_email_ci").on(sql`lower(${t.email})`),
     uniqueIndex("accounts_handle_ci").on(sql`lower(${t.handle})`),
     index("accounts_pds_status").on(t.pds_id, t.status),
+    check(
+      "accounts_hosting_generation",
+      sql`${t.hosting_generation} between 1 and 9007199254740991`,
+    ),
   ],
 );
 export const handle_claims = table(
@@ -489,7 +496,7 @@ export const custody_observations = table(
     directory: text("directory").notNull(),
     value: text("value").notNull(),
   },
-  () => [],
+  (t) => [unique("custody_observations_did_id").on(t.did, t.id)],
 );
 export const custody_history = table(
   "custody_history",
@@ -505,7 +512,10 @@ export const custody_history = table(
     provenance: text("provenance").notNull(),
     at: text("at").notNull(),
   },
-  (t) => [index("custody_history_did").on(t.did)],
+  (t) => [
+    index("custody_history_did").on(t.did),
+    unique("custody_history_did_id").on(t.did, t.id),
+  ],
 );
 export const authority_operations = table(
   "authority_operations",
@@ -951,3 +961,112 @@ export const active_did_transfers = table("active_did_transfers", {
   operation_id: text("operation_id").notNull(),
   transfer_kind: text("transfer_kind").notNull(),
 });
+
+// Historical projection for cooperative PLC signing and admin.getAccountInfo.
+// The generation is not a reference to the account's current placement.
+export const account_departures = table(
+  "account_departures",
+  {
+    did: text("did")
+      .notNull()
+      .references(() => accounts.did),
+    hosting_generation: count("hosting_generation").notNull(),
+    source_host_id: text("source_host_id").notNull(),
+    source_saved_revision: count("source_saved_revision").notNull(),
+    source_effective_revision: count("source_effective_revision").notNull(),
+    source_service_did: text("source_service_did").notNull(),
+    source_plc_endpoint: text("source_plc_endpoint").notNull(),
+    inactive_request_origin: text("inactive_request_origin").notNull(),
+    verifier_policy_generation: count("verifier_policy_generation").notNull(),
+    verifier_policy_fingerprint: text("verifier_policy_fingerprint").notNull(),
+    inactive_deactivated_at: text("inactive_deactivated_at").notNull(),
+    placement_anchor_cid: text("placement_anchor_cid").notNull(),
+    predecessor_cid: text("predecessor_cid").notNull(),
+    move_cid: text("move_cid").notNull(),
+    registration_operation_id: text("registration_operation_id")
+      .notNull()
+      .references(() => authority_operations.id),
+    signing_operation_id: text("signing_operation_id")
+      .notNull()
+      .references(() => authority_operations.id),
+    settlement_operation_id: text("settlement_operation_id")
+      .notNull()
+      .references(() => authority_operations.id),
+    signing_event_id: text("signing_event_id").notNull(),
+    pre_sign_observation_id: text("pre_sign_observation_id").notNull(),
+    observation_id: text("observation_id").notNull(),
+    head_before_cid: text("head_before_cid").notNull(),
+    head_after_cid: text("head_after_cid").notNull(),
+    before_read_at_ms: count("before_read_at_ms").notNull(),
+    inactive_read_at_ms: count("inactive_read_at_ms").notNull(),
+    after_read_at_ms: count("after_read_at_ms").notNull(),
+    settlement_attempt_id: text("settlement_attempt_id").notNull(),
+    settlement_fence: count("settlement_fence").notNull(),
+    cutoff_at_ms: count("cutoff_at_ms").notNull(),
+    proof_version: count("proof_version").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.did, t.hosting_generation] }),
+    index("account_departures_source_host").on(t.source_host_id),
+    foreignKey({
+      name: "departure_source_saved_revision_fk",
+      columns: [t.source_host_id, t.source_saved_revision],
+      foreignColumns: [pds_host_revisions.host_id, pds_host_revisions.revision],
+    }),
+    foreignKey({
+      name: "departure_source_effective_revision_fk",
+      columns: [t.source_host_id, t.source_effective_revision],
+      foreignColumns: [pds_host_revisions.host_id, pds_host_revisions.revision],
+    }),
+    foreignKey({
+      name: "departure_placement_anchor_cid_fk",
+      columns: [t.did, t.placement_anchor_cid],
+      foreignColumns: [custody_operations.did, custody_operations.cid],
+    }),
+    foreignKey({
+      name: "departure_predecessor_cid_fk",
+      columns: [t.did, t.predecessor_cid],
+      foreignColumns: [custody_operations.did, custody_operations.cid],
+    }),
+    foreignKey({
+      name: "departure_move_cid_fk",
+      columns: [t.did, t.move_cid],
+      foreignColumns: [custody_operations.did, custody_operations.cid],
+    }),
+    foreignKey({
+      name: "departure_signing_event_id_fk",
+      columns: [t.did, t.signing_event_id],
+      foreignColumns: [custody_history.did, custody_history.id],
+    }),
+    foreignKey({
+      name: "departure_pre_sign_observation_id_fk",
+      columns: [t.did, t.pre_sign_observation_id],
+      foreignColumns: [custody_observations.did, custody_observations.id],
+    }),
+    foreignKey({
+      name: "departure_observation_id_fk",
+      columns: [t.did, t.observation_id],
+      foreignColumns: [custody_observations.did, custody_observations.id],
+    }),
+    check(
+      "departure_hosting_generation",
+      sql`${t.hosting_generation} between 1 and 9007199254740991`,
+    ),
+    check(
+      "departure_verifier_policy_generation",
+      sql`${t.verifier_policy_generation} between 1 and 9007199254740991`,
+    ),
+    check(
+      "departure_settlement_fence",
+      sql`${t.settlement_fence} between 1 and 9007199254740991`,
+    ),
+    check(
+      "departure_proof_version",
+      sql`${t.proof_version} between 1 and 9007199254740991`,
+    ),
+    check(
+      "departure_sample_order",
+      sql`0 <= ${t.before_read_at_ms} and ${t.before_read_at_ms} <= ${t.inactive_read_at_ms} and ${t.inactive_read_at_ms} <= ${t.after_read_at_ms} and ${t.after_read_at_ms} <= ${t.cutoff_at_ms} and ${t.cutoff_at_ms} <= 9007199254740991`,
+    ),
+  ],
+);

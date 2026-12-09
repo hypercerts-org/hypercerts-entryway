@@ -15,7 +15,7 @@ export function createStatusChange({
       async () => {
         await assertNoMigration(did);
         const row = await get(did);
-        if (!row || row.status === "deleted")
+        if (!row || row.status === "deleted" || row.status === "departed")
           throw new HttpError(404, "AccountNotFound", "Account not found");
         if (!["active", "deactivated"].includes(status))
           throw new HttpError(400, "InvalidStatus", "Invalid status");

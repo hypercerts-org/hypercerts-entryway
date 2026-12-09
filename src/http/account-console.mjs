@@ -127,7 +127,7 @@ export function createAccountConsole({
       account = await accountAccess.requireBoundAccount(session, selectedDid);
       canSwitchAccount = resolution.kind === "selection-required";
     }
-    if (account.status === "deleted") return noAccount(res);
+    if (["deleted", "departed"].includes(account.status)) return noAccount(res);
     // Deny by default: an unfinished incoming arrival has no ordinary account
     // settings, so nothing here may invite reactivation or any change.
     if (await pendingArrival.isPending(account)) {
@@ -183,7 +183,8 @@ export function createAccountConsole({
       const did = selectedDidFromPost(req);
       res.locals.accountUrl = accountUrl(did);
       const account = await accountAccess.requireBoundAccount(session, did);
-      if (account.status === "deleted") return noAccount(res);
+      if (["deleted", "departed"].includes(account.status))
+        return noAccount(res);
       return res.redirect(303, accountUrl(account.did));
     }),
   );

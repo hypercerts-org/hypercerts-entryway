@@ -20,14 +20,17 @@ import {
 
 /**
  * An observation a decoder accepts. Its row and value agree, it holds no
- * nullified entry and no tombstone, every entry it holds is the stored custody
- * record of the same account, and the group holds exactly one observed event
- * per entry that names the observation, and no other event that names it.
+ * tombstone, every entry it holds is the stored custody record of the same
+ * account, and the group holds exactly one event per entry that names the
+ * observation, and no other event that names it. A nullified entry is refused
+ * unless `nullified` is `"read"`: its event is then the directory's
+ * nullification of that entry.
  */
 export function assertObservation(
   group: OperationGroup,
   context: ProofContext,
   { row, observation }: ObservationEntry,
+  { nullified = "refused" }: { nullified?: "refused" | "read" } = {},
 ): void {
   const named = group.history.filter(
     (event) => event.supporting_observation_id === row.id,
@@ -45,13 +48,17 @@ export function assertObservation(
   for (const entry of observation.entries) {
     const record = context.custodyByKey.get(custodyKey(row.did, entry.cid));
     const [event] = named.filter((item) => item.cid === entry.cid);
+    const kind = entry.nullified ? "nullified" : "observed";
+    const provenance = entry.nullified
+      ? "directory-asserted-nullification"
+      : "directory-observed-publication";
     if (
-      entry.nullified ||
+      (entry.nullified && nullified === "refused") ||
       !record ||
       canonicalJson(entry.operation) !== record.operation ||
       !event ||
-      event.kind !== "observed" ||
-      event.provenance !== "directory-observed-publication" ||
+      event.kind !== kind ||
+      event.provenance !== provenance ||
       event.did !== row.did ||
       event.operation_id !== group.id
     )
@@ -116,16 +123,72 @@ export function assertLeadsToGenesis(
 
 /**
  * The reservation of the operation that placed an account, read from the
- * account's custody records and from no clock. The records form one line back
- * to the genesis, so the head is the one record no other record of the account
- * names as `prev`. Walking back from the head, the first record that a signup
- * or a managed move signed names the operation: its reservation is the host
- * the account is placed on. Several heads, or no such record, are unmapped.
+ * account's surviving custody records and from no clock. Nullified records
+ * and unpublished `plc-sign` releases are not part of the surviving chain;
+ * the remaining records form one line back to the genesis, so the head is
+ * the one record no other surviving record of the account names as `prev`.
+ * Walking back from the head, the first record that a signup or a managed
+ * move signed names the operation: its reservation is the host the account
+ * is placed on. Several heads, a cycle, or no such record are unmapped.
  */
-function placingReservation(context: ProofContext, did: string): Reservation {
+function didHistoryIndex(context: ProofContext, did: string) {
+  const nullified = new Set<string>();
+  const observed = new Set<string>();
+  const signedByCid = new Map<string, StoredRow<"custody_history">[]>();
+  for (const event of context.history) {
+    if (event.did !== did) continue;
+    if (event.kind === "nullified") nullified.add(event.cid);
+    else if (event.kind === "observed") observed.add(event.cid);
+    else if (event.kind === "signed") {
+      const bucket = signedByCid.get(event.cid);
+      if (bucket === undefined) signedByCid.set(event.cid, [event]);
+      else bucket.push(event);
+    }
+  }
+  return { nullified, observed, signedByCid };
+}
+
+function isUnpublishedPlcSignEvent(
+  context: ProofContext,
+  event: StoredRow<"custody_history">,
+): boolean {
+  return (
+    event.operation_id !== null &&
+    context.operationsById.get(event.operation_id)?.kind === "plc-sign" &&
+    !context.reservationsByOperation.has(event.operation_id)
+  );
+}
+
+function survivingCustodyRecords(
+  context: ProofContext,
+  did: string,
+): StoredRow<"custody_operations">[] {
   const records = context.custodyByDid.get(did) ?? [];
-  const named = new Set(records.map((record) => object(record.operation).prev));
-  const heads = records.filter((record) => !named.has(record.cid));
+  const { nullified, observed, signedByCid } = didHistoryIndex(context, did);
+  const active = records.filter((record) => !nullified.has(record.cid));
+  const namedByActive = new Set(
+    active.map((record) => object(record.operation).prev),
+  );
+  return active.filter((record) => {
+    if (observed.has(record.cid) || namedByActive.has(record.cid)) return true;
+    const signed = signedByCid.get(record.cid);
+    return !(
+      signed &&
+      signed.length > 0 &&
+      signed.every((event) => isUnpublishedPlcSignEvent(context, event))
+    );
+  });
+}
+
+function placingReservation(context: ProofContext, did: string): Reservation {
+  const surviving = survivingCustodyRecords(context, did);
+  const survivingByCid = new Map(
+    surviving.map((record) => [record.cid, record]),
+  );
+  const named = new Set(
+    surviving.map((record) => object(record.operation).prev),
+  );
+  const heads = surviving.filter((record) => !named.has(record.cid));
   const seen = new Set<string>();
   let record = heads.length === 1 ? heads[0] : undefined;
   while (record && !seen.has(record.cid)) {
@@ -139,10 +202,7 @@ function placingReservation(context: ProofContext, did: string): Reservation {
         : context.reservationsByOperation.get(operationId);
     if (reservation) return reservation;
     const { prev } = object(record.operation);
-    record =
-      typeof prev === "string"
-        ? context.custodyByKey.get(custodyKey(did, prev))
-        : undefined;
+    record = typeof prev === "string" ? survivingByCid.get(prev) : undefined;
   }
   return unmapped();
 }
@@ -168,8 +228,10 @@ export function assertAccountPlaced(context: ProofContext, did: string): void {
 }
 
 /**
- * A host's role for an account: `placement` when the account row is on it,
- * otherwise it keeps the account's inactive copy, `retention`.
+ * A host's role for an account: `placement` when the account row is on it and
+ * the account has not departed, otherwise the host keeps the account's
+ * inactive copy, `retention`. A departed account's row stays on its source
+ * host, which then holds only that copy.
  */
 export function hostRole(
   context: ProofContext,
@@ -178,7 +240,9 @@ export function hostRole(
 ): "placement" | "retention" {
   const account =
     typeof did === "string" ? context.accountsByDid.get(did) : undefined;
-  return account?.pds_id === hostId ? "placement" : "retention";
+  return account?.pds_id === hostId && account.status !== "departed"
+    ? "placement"
+    : "retention";
 }
 
 const PUBLISH_HANDLE = "publish-handle";
@@ -272,7 +336,12 @@ const handleChange: UnreservedDecoder = {
     if (hostReferences.length) unmapped();
     assertOneAccount(group);
     const signed = history.filter((event) => event.kind === "signed");
-    if (signed.length > 1) unmapped();
+    if (
+      signed.length > 1 ||
+      (group.attempts.some((attempt) => attempt.step === PUBLISH_HANDLE) &&
+        signed.length !== 1)
+    )
+      unmapped();
     for (const event of signed) assertHandleUpdate(group, context, event);
     for (const entry of group.observations)
       assertObservation(group, context, entry);

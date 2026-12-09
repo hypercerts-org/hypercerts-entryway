@@ -3,6 +3,7 @@ import {
   mkdtempSync,
   mkdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
   readFileSync,
 } from "node:fs";
@@ -620,4 +621,96 @@ test("Svelte components stay display-only and use other features only through co
     ),
     [],
   );
+});
+
+test("account departure stays unmounted through resolved imports and re-exports", (t) => {
+  const directory = "src/database/drizzle";
+  const f = fixture(t, {
+    [`${directory}/account-departure.ts`]:
+      "export type Departure = number; export const settlement = 1;",
+    [`${directory}/account-departure-evidence.ts`]:
+      "export const evidence = 1;",
+    [`${directory}/account-departure-expectation.ts`]:
+      "export const expectation = 1;",
+    [`${directory}/account-departure-cutoff.ts`]: "export const cutoff = 1;",
+  });
+  for (const [file, source] of [
+    ["src/app.mjs", "export * from './database/drizzle/account-departure.js'"],
+    [
+      "src/worker.ts",
+      "async function mount() { await import('@storage/drizzle/account-departure.js') }",
+    ],
+    [
+      "src/database/compose.mjs",
+      "const evidence = require('./drizzle/account-departure-evidence.js')",
+    ],
+    [
+      "src/database/compose-expectation.mjs",
+      "import './drizzle/account-departure-expectation.js'",
+    ],
+    [
+      "src/compose-accounts.mjs",
+      "import './database/drizzle/account-departure-cutoff.js'",
+    ],
+    [
+      `${directory}/account-departure-evidence.ts`,
+      "import { settlement } from './account-departure.js'; export const leak = settlement;",
+    ],
+    [
+      `${directory}/account-departure-expectation.ts`,
+      "import { settlement } from './account-departure.js'; export const leak = settlement;",
+    ],
+  ])
+    assert.ok(
+      f
+        .check(file, source)
+        .some((issue) => issue.includes("settlement is unmounted")),
+      file,
+    );
+  for (const [file, source] of [
+    [
+      `${directory}/account-departure.ts`,
+      "import './account-departure-evidence.js'; import './account-departure-expectation.js';",
+    ],
+    [
+      `${directory}/account-departure-evidence.ts`,
+      "import type { Departure } from './account-departure.js'; import './account-departure-expectation.js'; export type { Departure };",
+    ],
+    [
+      `${directory}/account-departure-expectation.ts`,
+      "import type { Departure } from './account-departure.js'; export type { Departure };",
+    ],
+  ])
+    assert.deepEqual(f.check(file, source), [], file);
+  f.write(
+    "scripts/operator.mjs",
+    "export * from '../dist/src/database/drizzle/account-departure.js'",
+  );
+  f.write(
+    "scripts/operator.js",
+    "import '../dist/src/database/drizzle/account-departure.js'",
+  );
+  f.write(
+    "scripts/operator.cjs",
+    "require('../dist/src/database/drizzle/account-departure.js')",
+  );
+  const linkedRoot = `${f.root}-symlink`;
+  symlinkSync(f.root, linkedRoot);
+  t.after(() => rmSync(linkedRoot, { force: true }));
+  for (const root of [f.root, linkedRoot]) {
+    const violations = checkArchitecture(root).violations;
+    for (const script of [
+      "scripts/operator.mjs",
+      "scripts/operator.js",
+      "scripts/operator.cjs",
+    ])
+      assert.ok(
+        violations.some(
+          (issue) =>
+            issue.startsWith(`${script}:`) &&
+            issue.includes("settlement is unmounted"),
+        ),
+        `${root}: ${script}: ${violations.join("; ")}`,
+      );
+  }
 });

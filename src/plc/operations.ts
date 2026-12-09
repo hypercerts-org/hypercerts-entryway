@@ -445,6 +445,15 @@ export function createPlcOperations({
     body: Record<string, unknown>,
   ) => {
     await accounts.assertNoMigration?.(row.did);
+    const initialAccount = await accounts.get(row.did);
+    if (
+      !initialAccount ||
+      ["deleted", "provisioning", "departed"].includes(initialAccount.status)
+    )
+      fail(
+        "InvalidToken",
+        "Account authority changed; request a new signature code",
+      );
     await accounts.observeCustody?.(row.did);
     const current = await accounts.plcClient.getLastOp(row.did);
     if (current.type === "plc_tombstone")
@@ -472,7 +481,9 @@ export function createPlcOperations({
             if (
               currentAccount?.did !== row.did ||
               currentAccount.email !== row.email ||
-              ["deleted", "provisioning"].includes(currentAccount.status)
+              ["deleted", "provisioning", "departed"].includes(
+                currentAccount.status,
+              )
             )
               fail(
                 "InvalidToken",
@@ -521,10 +532,16 @@ export function createPlcOperations({
     { operation }: { operation: unknown },
   ) => {
     await accounts.assertNoMigration?.(row.did);
+    const currentAccount = await accounts.get(row.did);
+    if (
+      !currentAccount ||
+      ["deleted", "provisioning", "departed"].includes(currentAccount.status)
+    )
+      throw new DomainError("AccountNotFound", 404, "Account not found");
     // The hosting PDS enforces its own key/handle/endpoint invariants and sequences
     // identity events. A migration-away operation is signed here and submitted to
     // the directory by its owner, rather than weakening the stock PDS constraints.
-    await pdsCall(row, "com.atproto.identity.submitPlcOperation", {
+    await pdsCall(currentAccount, "com.atproto.identity.submitPlcOperation", {
       operation,
     });
     await accounts.observeCustody?.(row.did);

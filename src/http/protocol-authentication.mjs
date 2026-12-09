@@ -155,7 +155,10 @@ export async function createProtocolRouting({
       if (!stored || stored.data?.did !== payload.sub)
         throw new HttpError(401, "InvalidToken", "Token has been revoked");
       const account = await accounts.get(payload.sub);
-      if (!account || ["deleted", "provisioning"].includes(account.status))
+      if (
+        !account ||
+        ["deleted", "provisioning", "departed"].includes(account.status)
+      )
         throw new HttpError(403, "AccountUnavailable", "Account unavailable");
       const resource = await accounts.resourceFor(account);
       if (
@@ -259,7 +262,8 @@ export async function createProtocolRouting({
     if (
       !account ||
       account.status === "deleted" ||
-      account.status === "provisioning"
+      account.status === "provisioning" ||
+      account.status === "departed"
     )
       throw new HttpError(401, "AccountNotFound", "Account not found");
     // The signature proves control of the user's repository key; never trust a
