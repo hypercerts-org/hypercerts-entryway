@@ -5,6 +5,7 @@
 Entryway now supports public return for settled `departed` accounts through the staged `#5831` incoming migration path.
 
 - **DID-only history admission:** Incoming arrival admits a `departed` DID only when no login binding and no active `account_departure_holds` row exist.
+- **Owner sign-in:** The owner signs in with the departed account's primary email to start the return. Entryway opens an unbound session instead of reporting that the account requires repair, and never binds the session to the departed DID.
 - **Atomic return placement:** Binding moves the account from `departed` to `provisioning`, increments `hosting_generation`, and replaces email claims, handle claims, and login bindings atomically. Entryway clears prior invite reservations only when the returning DID matches the departed account.
 - **Same-host actor reuse:** When a former staged host holds a deactivated actor, Entryway adopts its installed `#atproto` and `#atproto_kem` keys. Entryway skips `reserveSigningKey` and `createAccount` and updates the actor handle if changed.
 - **Different-host return and activation:** Returning to another managed host runs the standard staged creation flow. Activation verifies the canonical DID endpoint, `#atproto` key, and `#atproto_kem` key before restoring `active` status.

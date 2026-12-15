@@ -32,6 +32,10 @@ import {
 import { expectSourceCutover } from "../support/helpers/incoming-post-move.mjs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
 import { openRegistryCli } from "../support/registry-cli.mjs";
+import {
+  openAccountSection,
+  openAccountView,
+} from "./support/account-navigation.mjs";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 
 const databasePath =
@@ -148,6 +152,9 @@ async function transferRepoAndBlobs({
 }
 
 async function setInitialAccountPassword(page, issuer, password) {
+  // The console opens on Home; the password link lives in the Account view.
+  await openAccountView(page, "Account");
+  await openAccountSection(page, "Account password");
   await page.getByRole("link", { name: "Set account password" }).click();
   const form = page.locator('form[action="/account/password-set"]');
   await form.getByLabel("New account password").evaluate((input, value) => {
@@ -241,10 +248,8 @@ async function createExternalSession({
     token: targetToken,
     body: { operation: signed.operation },
   });
-  await xrpc(targetOrigin, "server.activateAccount", {
-    token: targetToken,
-    body: {},
-  });
+  // activateAccount takes no input; a stock PDS refuses any request body.
+  await xrpc(targetOrigin, "server.activateAccount", { token: targetToken });
   await xrpc(config.issuer, "server.deactivateAccount", {
     token: sourceToken,
     body: {},
@@ -348,7 +353,10 @@ async function prepareAndStageReturn(
   const historyBeforeReturn = await plcAudit(access, did);
   expect(beforeReturn.services.atproto_pds.endpoint).toBe(access.sourceUrl);
 
-  await signInByEmail(page, config, returnEmail);
+  // The departed account's owner signs in unbound, never into the account.
+  const signedIn = await signInByEmail(page, config, returnEmail);
+  expect(signedIn.status).toBe(200);
+  await expect(signedIn.heading).toHaveText("Create your account");
   const otp = await freshIncomingCode(page, config, returnEmail);
   const preparation = await incomingPost(page, config, "/incoming/prepare", {
     did,
@@ -391,7 +399,6 @@ async function prepareAndStageReturn(
 async function assertPreCutoverActivationRefused({ endpoint, token, did }) {
   const premature = await call(endpoint, "com.atproto.server.activateAccount", {
     token,
-    body: {},
   });
   expect(premature.status).toBeGreaterThanOrEqual(400);
   expect(readAccountAuthorityState(did)?.status).toBe("provisioning");
