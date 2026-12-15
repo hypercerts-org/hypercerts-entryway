@@ -122,6 +122,39 @@ test("user-key recovery repoints to pds3, drops former KEM key, rotates out mana
   assert.equal(verified.endpoint, PDS3);
   assert.deepEqual(verified.verificationMethodIds, ["atproto"]);
 
+  // Current PLC directories serve `Multikey` instead of the legacy encoding.
+  const asMultikey = (key) => ({
+    ...applied.didDocument,
+    verificationMethod: [
+      {
+        id: `${fixture.did}#atproto`,
+        type: "Multikey",
+        controller: fixture.did,
+        publicKeyMultibase: key.did().slice("did:key:".length),
+      },
+    ],
+  });
+  const resolvedInput = {
+    did: fixture.did,
+    documentData: applied.documentData,
+    expectedEndpoint: PDS3,
+    expectedSigningKey: destSigningKey.did(),
+    expectedKemKey: undefined,
+    expectedRotationKeys: [fixture.userKey.did(), destRotationKey.did()],
+  };
+  verifyRecoveredDidState({
+    ...resolvedInput,
+    didDocument: asMultikey(destSigningKey),
+  });
+  assert.throws(
+    () =>
+      verifyRecoveredDidState({
+        ...resolvedInput,
+        didDocument: asMultikey(fixture.sourceSigningKey),
+      }),
+    { message: "Resolved DID document #atproto key mismatch" },
+  );
+
   // Entryway's hot key is rejected by PLC after rotation.
   const staleHotAttempt = await signCompetingOperation({
     baseOp: operation,
