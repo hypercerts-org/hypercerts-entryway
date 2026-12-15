@@ -472,13 +472,19 @@ const base64url = (value) =>
     typeof value === "string" ? value : JSON.stringify(value),
   ).toString("base64url");
 
-// Signs ES256 DPoP proofs with the test-owned OAuth session's private key.
+// The OAuth client picks its DPoP key from the server's advertised algorithms;
+// @atproto/oauth-client 0.8 prefers ES256K.
+const dpopAlgByCurve = Object.freeze({ "P-256": "ES256", secp256k1: "ES256K" });
+
+// Signs ES256 or ES256K DPoP proofs with the test-owned OAuth session's
+// private key.
 export function createDpopSigner(privateJwk) {
+  const alg = dpopAlgByCurve[privateJwk?.crv];
   assert.ok(
     privateJwk?.kty === "EC" &&
-      privateJwk.crv === "P-256" &&
+      Object.hasOwn(dpopAlgByCurve, privateJwk.crv) &&
       typeof privateJwk.d === "string",
-    "DPoP signer requires a private P-256 EC JWK",
+    "DPoP signer requires a private P-256 or secp256k1 EC JWK",
   );
   const signingKey = createPrivateKey({ key: privateJwk, format: "jwk" });
   const publicJwk = Object.freeze({
@@ -493,7 +499,7 @@ export function createDpopSigner(privateJwk) {
       const target = new URL(url);
       const header = base64url({
         typ: "dpop+jwt",
-        alg: "ES256",
+        alg,
         jwk: publicJwk,
       });
       const payload = base64url({
@@ -629,7 +635,16 @@ export async function acquireLoopbackOAuthSession({
     resolveCallback(new URL(route.request().url()));
     await route.abort();
   };
+  // Consent answers with a 303 to the redirect URI. Routes never see redirect
+  // hops, so read the hop from the request event; nothing listens on the
+  // loopback port, so the navigation fails without reaching any service.
+  const onLoopbackRequest = (request) => {
+    if (!request.url().startsWith(loopbackRedirectUri)) return;
+    clearTimeout(timer);
+    resolveCallback(new URL(request.url()));
+  };
   let routeRegistered = false;
+  page.on("request", onLoopbackRequest);
   try {
     await page.route(loopbackPattern, onLoopbackRoute);
     routeRegistered = true;
@@ -682,6 +697,7 @@ export async function acquireLoopbackOAuthSession({
     };
   } finally {
     clearTimeout(timer);
+    page.off("request", onLoopbackRequest);
     if (routeRegistered)
       await page.unroute(loopbackPattern, onLoopbackRoute).catch(() => {});
   }

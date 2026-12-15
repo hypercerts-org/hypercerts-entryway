@@ -1800,6 +1800,29 @@ test("createDpopSigner, callWithDpop and jwtExp verify proofs and retry use_dpop
   const privateJwk = privateKey.export({ format: "jwk" });
   const publicOnly = { ...privateJwk, d: undefined };
   assert.throws(() => createDpopSigner(publicOnly));
+  const p384 = generateKeyPairSync("ec", { namedCurve: "secp384r1" });
+  assert.throws(() =>
+    createDpopSigner(p384.privateKey.export({ format: "jwk" })),
+  );
+  // @atproto/oauth-client 0.8 generates secp256k1 DPoP keys (ES256K).
+  const k1 = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
+  const k1Proof = createDpopSigner(
+    k1.privateKey.export({ format: "jwk" }),
+  ).proof({ method: "POST", url: `${routes.entrywayUrl}/oauth/token` });
+  const [k1Header, k1Payload, k1Sig] = k1Proof.split(".");
+  assert.equal(
+    JSON.parse(Buffer.from(k1Header, "base64url").toString()).alg,
+    "ES256K",
+  );
+  assert.equal(
+    verify(
+      "sha256",
+      Buffer.from(`${k1Header}.${k1Payload}`),
+      { key: k1.publicKey, dsaEncoding: "ieee-p1363" },
+      Buffer.from(k1Sig, "base64url"),
+    ),
+    true,
+  );
 
   const signer = createDpopSigner(privateJwk);
   const accessToken = `${Buffer.from('{"alg":"ES256"}').toString("base64url")}.${Buffer.from('{"exp":1893456000}').toString("base64url")}.sig`;
