@@ -55,6 +55,15 @@ for (const [profile, directory] of entries) {
     receipt.processes.length,
   );
   assert.deepEqual(receipt.runtime, identity);
+  if (profile === "postgresql-multi-node") {
+    assert.ok(receipt.shippedIngress?.requests > 0);
+    assert.deepEqual(receipt.shippedIngress.bounds, {
+      gracefulStop: true,
+      kill: true,
+      databaseOutage: true,
+      rejoin: true,
+    });
+  }
   assert.equal(duration.boundSeconds, 480);
   assert.ok(duration.elapsedMs > 0 && duration.elapsedMs <= 480000);
   assert.equal(controller.boundMs, 480000);

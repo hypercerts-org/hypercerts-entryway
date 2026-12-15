@@ -69,6 +69,9 @@ const commands = [
     : ["sqlite-probe-disable", "sqlite-probe-restore"]),
   ...(count === 2
     ? [
+        "shipped-ingress-build",
+        "shipped-ingress-up",
+        "shipped-ingress-loop",
         "worker-takeover",
         "graceful-survivor",
         "kill-survivor",
@@ -168,6 +171,103 @@ if (count === 2) {
     );
   }
 }
+// The request loop through the shipped ingress (two-node profile only) against
+// the accepted failover bounds, measured from the runner's recorded triggers.
+async function evaluateShippedIngress() {
+  const lines = async (file) =>
+    (await readFile(`${directory}/${file}`, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  const requests = await lines("shipped-ingress-requests.jsonl");
+  const at = Object.fromEntries(
+    (await lines("shipped-ingress-triggers.jsonl")).map(({ name, t }) => [
+      name,
+      t,
+    ]),
+  );
+  const between = (from, to) => requests.filter(({ t }) => t > from && t <= to);
+  const failed = ({ status }) => status === 0 || status >= 500;
+  const [stopped, survivor] = initial.observed.map((row) => row.instanceId);
+  const restarted = [
+    rejoined.observed[0].instanceId,
+    (await read("readiness-kill-rejoin.json")).observed[0].instanceId,
+  ];
+  // From 8 s after a stop or kill until the next fault, every response
+  // succeeds and comes from the survivor or from the process that replaced the
+  // lost one; the lost process never answers again. A stage may rejoin before
+  // 8 s, so the window runs to the next fault rather than to the rejoin.
+  const settled = (from, to, allowed) => {
+    const window = between(from + 8000, to);
+    return (
+      window.length > 0 &&
+      window.every((row) => !failed(row) && allowed.includes(row.instance))
+    );
+  };
+  const within10s = (from, match) => between(from, from + 10_000).some(match);
+  // While the database is down, a request through the ingress either reaches a
+  // node (200, or that node's own 503) or gets the ingress's documented 503
+  // with Retry-After: 2; it never fails to connect or gets 502 or 504. Once the
+  // ingress has refused on its own, no node's 503 follows. The outage is
+  // shorter than Caddy's retry window, so an ingress refusal is not required.
+  const databaseOutage = (outage) => {
+    const refused = outage.findIndex((row) => row.instance === null);
+    return (
+      outage.every((row) => row.status === 200 || row.status === 503) &&
+      outage.every(
+        (row) =>
+          row.instance !== null ||
+          (row.status === 503 && row.retryAfter === "2"),
+      ) &&
+      (refused < 0 ||
+        outage
+          .slice(refused)
+          .every((row) => row.status !== 503 || row.instance === null))
+    );
+  };
+  const graceful = between(at["graceful-stop"], at["graceful-rejoin"]);
+  const bounds = {
+    gracefulStop:
+      graceful.every((row) =>
+        row.status === 503
+          ? row.retryAfter !== null
+          : ![0, 502, 504].includes(row.status),
+      ) && settled(at["graceful-stop"], at.kill, [survivor, restarted[0]]),
+    kill:
+      between(at.kill, at["kill-rejoin"]).filter(failed).length <= 1 &&
+      settled(at.kill, at["database-stop"], [survivor, restarted[1]]),
+    // The loop is sequential, so the record is already in send order.
+    databaseOutage: databaseOutage(
+      requests.filter(
+        ({ sent }) =>
+          sent >= at["database-stop"] && sent < at["database-start"],
+      ),
+    ),
+    rejoin:
+      within10s(
+        at["graceful-rejoin"],
+        (row) => row.instance === restarted[0],
+      ) &&
+      within10s(at["kill-rejoin"], (row) => row.instance === restarted[1]) &&
+      within10s(at["database-start"], (row) => row.status === 200),
+  };
+  const instances = [
+    ...new Set(requests.map((row) => row.instance).filter(Boolean)),
+  ];
+  assert.deepEqual(
+    new Set(between(0, at["graceful-stop"]).map((row) => row.instance)),
+    new Set([stopped, survivor]),
+  );
+  assert.deepEqual(instances.slice(2), restarted);
+  assert.deepEqual(bounds, {
+    gracefulStop: true,
+    kill: true,
+    databaseOutage: true,
+    rejoin: true,
+  });
+  return { requests: requests.length, instances, bounds };
+}
+const shippedIngress = count === 2 ? await evaluateShippedIngress() : undefined;
 const appIdentities = await Promise.all(
   nodes.map((node) => read(`profile-${node}-identity.json`)),
 );
@@ -202,6 +302,7 @@ await writeFile(
       appIdentities: appIdentities.map(({ identity, ...value }) => value),
       containers,
       commands,
+      shippedIngress,
       knownLimits: [
         "consumer-owned deterministic traffic selection",
         "SQLite refusal uses controlled schema unavailability",
