@@ -522,9 +522,10 @@ async function assertPostSettlementRetainedSourceRefusals({
     [
       "requestAccountDelete",
       () =>
+        // requestAccountDelete takes no input; a stock PDS refuses a body.
         call(source, "com.atproto.server.requestAccountDelete", {
           token: sourceSession.accessJwt,
-          body: {},
+          httpMethod: "POST",
         }),
       isDepartedLegacyAccessRefusal,
     ],
@@ -788,8 +789,10 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       typeof entrywayServiceDid === "string" &&
         entrywayServiceDid.startsWith("did:web:"),
     );
+    // Setting the account password pauses PDS-proxied credential creation for
+    // five minutes (ReauthenticationRequired); Entryway issues it directly.
     const { password: appPassword } = responseBody(
-      await call(source, "com.atproto.server.createAppPassword", {
+      await call(access.entrywayUrl, "com.atproto.server.createAppPassword", {
         token: sourceSession.accessJwt,
         body: { name: "outward-post-settlement-probe" },
       }),
@@ -830,7 +833,7 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     const deleteProofRequest = await call(
       source,
       "com.atproto.server.requestAccountDelete",
-      { token: sourceSession.accessJwt, body: {} },
+      { token: sourceSession.accessJwt, httpMethod: "POST" },
     );
     assert.equal(deleteProofRequest.status, 200);
     const deleteProof = await waitForMailpitCode({
