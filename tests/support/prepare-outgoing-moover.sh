@@ -100,9 +100,10 @@ grep -Eq '^Endpoint:[[:space:]]+rootless[[:space:]]*$' "$work/builder.log" || re
 # aiab-bin.sh), and runs the drift checks; up builds the images, checks access
 # and enrolls every host in the registry (tests/local.sh).
 phase_readable prepare bash "$rig/tests/local.sh" prepare
-# The clone becomes the compose build context and mounted runtime source.
-# Making it explicitly readable keeps image contents independent of the
-# creator's umask; a+rX never adds an execute bit, so git stays clean.
+# The generated sandbox becomes the compose build context and mounted runtime
+# source. Making it explicitly readable keeps image contents independent of the
+# creator's umask; a+rX never adds an execute bit, so the inspector's
+# file-mode comparison with a fresh `aiab init` still holds.
 chmod -R a+rX "$sandbox"
 phase_readable up bash "$rig/tests/local.sh" up
 fork_tag="$project-fork-ui:local"

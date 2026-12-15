@@ -5,6 +5,7 @@ import {
   constants,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -117,7 +118,8 @@ function privateReview(path) {
 // AiaB v1 generates the sandbox from a release binary; the runtime tree is not
 // a checkout. Prove the binary the snapshot downloaded is the pinned release,
 // then require every file a fresh `aiab init` writes to be byte-identical,
-// except the component registry the consumer installer extends.
+// except the component registry the consumer installer extends. Returns the
+// verified binary for later `aiab` calls.
 function assertUnpatchedSandbox(sandbox) {
   const release = JSON.parse(
     readFileSync(join(root, "tests/atmosphere/aiab-release.json"), "utf8"),
@@ -140,24 +142,52 @@ function assertUnpatchedSandbox(sandbox) {
   const fresh = mkdtempSync(join(tmpdir(), "aiab-init-"));
   try {
     const workspace = join(fresh, "workspace");
-    run(binary, ["init", workspace]);
-    const files = readdirSync(workspace, {
-      recursive: true,
-      withFileTypes: true,
-    })
-      .filter((entry) => entry.isFile())
-      .map((entry) => relative(workspace, join(entry.parentPath, entry.name)))
-      .filter((file) => file !== registry);
+    run(binary, ["init", workspace], {
+      env: { PATH: process.env.PATH, HOME: fresh },
+    });
+    assert.deepEqual(
+      JSON.parse(readFileSync(join(workspace, registry), "utf8")),
+      aiabBaseComponents,
+    );
+    const listFiles = (base, dir = ".") =>
+      readdirSync(join(base, dir), { recursive: true, withFileTypes: true })
+        .filter((entry) => !entry.isDirectory())
+        .map((entry) => relative(base, join(entry.parentPath, entry.name)));
+    const files = listFiles(workspace).filter((file) => file !== registry);
     assert.ok(files.length > 0);
-    for (const file of files)
-      assert.equal(
-        sha256(readFileSync(join(sandbox, file))),
-        sha256(readFileSync(join(workspace, file))),
+    // Compose loads overlays from these trees; only the consumer installer's
+    // four application stacks may be added to what `init` writes.
+    const baseCount = aiabBaseComponents.length;
+    const consumerStacks = JSON.parse(
+      readFileSync(join(sandbox, registry), "utf8"),
+    )
+      .slice(baseCount)
+      .flatMap(({ file, definition }) => [file, definition]);
+    for (const dir of ["compose", "stacks"])
+      assert.deepEqual(
+        listFiles(sandbox, dir).sort(),
+        [
+          ...listFiles(workspace, dir),
+          ...(dir === "stacks" ? consumerStacks : []),
+        ].sort(),
+        `sandbox ${dir}/ holds files the pinned aiab init did not write`,
+      );
+    for (const file of files) {
+      const actual = lstatSync(join(sandbox, file));
+      const expected = lstatSync(join(workspace, file));
+      assert.ok(
+        actual.isFile() &&
+          // Preparation's `chmod a+rX` widens existing execute bits only.
+          (actual.mode & 0o111 ? 1 : 0) === (expected.mode & 0o111 ? 1 : 0) &&
+          sha256(readFileSync(join(sandbox, file))) ===
+            sha256(readFileSync(join(workspace, file))),
         `sandbox ${file} differs from the pinned aiab init`,
       );
+    }
   } finally {
     rmSync(fresh, { recursive: true, force: true });
   }
+  return binary;
 }
 
 function inspect(sandbox, project, variant = "main") {
@@ -170,7 +200,7 @@ function inspect(sandbox, project, variant = "main") {
     project,
   );
   assert.ok(!existsSync(hostGuard(sandbox)));
-  assertUnpatchedSandbox(sandbox);
+  const aiab = assertUnpatchedSandbox(sandbox);
   const revision = text("git", ["rev-parse", "HEAD"], { cwd: root });
   assert.equal(text("git", ["status", "--porcelain"], { cwd: root }), "");
   assert.equal(
@@ -193,10 +223,6 @@ function inspect(sandbox, project, variant = "main") {
     DOCKER_CONTEXT: "rootless",
     SANDBOX_PROJECT: project,
   };
-  const aiab = text("bash", [join(root, "tests/atmosphere/aiab-bin.sh")], {
-    cwd: root,
-    env,
-  }).trim();
   const access = departureAccess(
     JSON.parse(
       text(aiab, ["access", "--json"], {
