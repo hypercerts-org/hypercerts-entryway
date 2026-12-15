@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import {
+  openAccountSection,
+  openAccountView,
+} from "../../browser/support/account-navigation.mjs";
+import {
   call,
   errorName,
   json,
@@ -65,7 +69,13 @@ export async function signupOutwardSource(issuer, sourcePassword) {
   const browser = await chromium.launch();
   try {
     const page = await browser.newPage();
+    // Fail fast: without a default, a missing control waits for the whole
+    // 900-second journey and spends the one-shot sandbox.
+    page.setDefaultTimeout(30_000);
     const identity = await createAccount(page, "outward-source");
+    // The console opens on Home; the password link lives in the Account view.
+    await openAccountView(page, "Account");
+    await openAccountSection(page, "Account password");
     await page.getByRole("link", { name: "Set account password" }).click();
     const form = page.locator('form[action="/account/password-set"]');
     await form.getByLabel("New account password").evaluate((input, value) => {
