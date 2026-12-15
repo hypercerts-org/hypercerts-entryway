@@ -189,8 +189,9 @@ export type ObserveDepartureOptions = {
   /** When true (used by automatic background triggers), transient partial-move
    * states return `deferred` instead of persisting a terminal hold row. */
   deferTransientHolds?: boolean | undefined;
-  /** Defer only `source-pds-not-deactivated`, and only while the directory
-   * reports the move as younger than this many milliseconds. */
+  /** Defer only `source-pds-not-deactivated`, and only while the directory's
+   * move time is within this many milliseconds of the database clock (either
+   * side, so a future-dated move cannot defer indefinitely). */
   deferInFlightMoveForMs?: number | undefined;
 };
 
@@ -206,7 +207,7 @@ function defersHold(
     windowMs !== undefined &&
     input.reason === "source-pds-not-deactivated" &&
     input.movedAtMs !== undefined &&
-    nowMs - input.movedAtMs < windowMs
+    Math.abs(nowMs - input.movedAtMs) < windowMs
   );
 }
 

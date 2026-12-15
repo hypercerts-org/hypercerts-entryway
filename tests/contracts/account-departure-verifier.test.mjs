@@ -676,28 +676,31 @@ test("reconcile during a cooperative move's timing window defers, then settles o
   assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), []);
 });
 
-test("reconcile holds a cooperative move whose source PDS is still active after the in-flight window", async (t) => {
-  const f = await fixture(t);
-  const staleMove = {
-    ...f.move,
-    createdAt: new Date(
-      Date.now() - IN_FLIGHT_MOVE_DEFER_MS - 60_000,
-    ).toISOString(),
-  };
-  f.setPlcReply(() => [...f.managedHistory, staleMove]);
-  f.setPdsReply(sourceStillActive(f));
+for (const [label, offsetMs] of [
+  ["older than", -IN_FLIGHT_MOVE_DEFER_MS - 60_000],
+  ["dated further ahead than", IN_FLIGHT_MOVE_DEFER_MS + 60_000],
+]) {
+  test(`reconcile holds a cooperative move ${label} the in-flight window whose source PDS is still active`, async (t) => {
+    const f = await fixture(t);
+    const outsideWindow = {
+      ...f.move,
+      createdAt: new Date(Date.now() + offsetMs).toISOString(),
+    };
+    f.setPlcReply(() => [...f.managedHistory, outsideWindow]);
+    f.setPdsReply(sourceStillActive(f));
 
-  assert.deepEqual(
-    (await f.accounts.reconcile()).filter(
-      (item) => item.id === `departure:${f.did}`,
-    ),
-    [{ id: `departure:${f.did}`, status: "held" }],
-  );
-  const hold = await f.accounts.readCurrentDepartureHold(f.did);
-  assert.equal(hold.reason, "source-pds-not-deactivated");
-  assert.equal((await f.db.read("accounts"))[0].status, "active");
-  assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), []);
-});
+    assert.deepEqual(
+      (await f.accounts.reconcile()).filter(
+        (item) => item.id === `departure:${f.did}`,
+      ),
+      [{ id: `departure:${f.did}`, status: "held" }],
+    );
+    const hold = await f.accounts.readCurrentDepartureHold(f.did);
+    assert.equal(hold.reason, "source-pds-not-deactivated");
+    assert.equal((await f.db.read("accounts"))[0].status, "active");
+    assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), []);
+  });
+}
 
 test("non-qualifying account classes (moved/returned, incoming arrival, user-signed) persist a hold on departure signal without revoking credentials", async (t) => {
   await t.test(
