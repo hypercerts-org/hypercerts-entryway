@@ -200,6 +200,33 @@ for (const instanceLocator of [
     assert.deepEqual(Object.keys(bootstrap), ["instance"]);
   });
 
+test("/_ready limits rejected credentials per application and counts nothing else", async (t) => {
+  const basic = (password) => ({
+    method: "GET",
+    headers: {
+      authorization: `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`,
+    },
+  });
+  const limited = await application(t);
+  const fresh = await application(t);
+  for (const name of ["call", "bootstrapCall"]) {
+    const ready = limited[name];
+    for (let i = 0; i < 60; i += 1)
+      assert.equal((await ready("/_ready", basic("wrong"))).status, 401);
+    const refused = await ready("/_ready", basic("wrong"));
+    assert.equal(refused.status, 429);
+    assert.equal(refused.text, "Too Many Requests");
+    const valid = await ready("/_ready", basic(limited.config.adminPassword));
+    assert.equal(valid.status, 429);
+    for (let i = 0; i < 61; i += 1)
+      assert.equal(
+        (await fresh[name]("/_ready", basic(fresh.config.adminPassword)))
+          .status,
+        200,
+      );
+  }
+});
+
 test("through the real application, requests without an incoming selector keep the ordinary routes", async (t) => {
   const { call } = await application(t);
   const create = await call("/xrpc/com.atproto.server.createAccount", {

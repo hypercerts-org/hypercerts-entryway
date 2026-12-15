@@ -6,6 +6,7 @@ import { equalSecret } from "./secret-equality.js";
 import {
   instanceStatus,
   operatorStatusAuthorized,
+  operatorStatusRateLimit,
   readInstanceLocator,
 } from "./http/instance-status.js";
 import { requestFailureEvent } from "./logging/request-event.js";
@@ -77,7 +78,7 @@ export function createRegistryBootstrap({
     lifecycle.readinessWithProbe((timeout) => db.probeBootstrap(timeout)),
   );
   app.use(lifecycle.admission);
-  app.get("/_ready", (req, res) => {
+  app.get("/_ready", operatorStatusRateLimit(), (req, res) => {
     if (
       !operatorStatusAuthorized(req.get("authorization"), config.adminPassword)
     )
