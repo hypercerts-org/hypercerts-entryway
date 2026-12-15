@@ -1,4 +1,6 @@
 import { hostname } from "node:os";
+import type { RequestHandler } from "express";
+import { rateLimit } from "express-rate-limit";
 import { canonicalBasic } from "./authorization-scheme.js";
 import { equalSecret } from "../secret-equality.js";
 
@@ -69,4 +71,21 @@ export function operatorStatusAuthorized(
 ): boolean {
   const credentials = Buffer.from(`admin:${adminPassword}`).toString("base64");
   return equalSecret(canonicalBasic(authorization), `Basic ${credentials}`);
+}
+
+/** Counts only rejected credentials (401): 60 per 15 minutes per client
+ * address. Valid requests are never counted, but are refused with 429 while
+ * the limit is reached. */
+export function operatorStatusRateLimit(): RequestHandler {
+  return rateLimit({
+    windowMs: 15 * 60_000,
+    limit: 60,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    skipSuccessfulRequests: true,
+    requestWasSuccessful: (_req, res) => res.statusCode !== 401,
+    handler: (_req, res) => {
+      res.sendStatus(429);
+    },
+  });
 }

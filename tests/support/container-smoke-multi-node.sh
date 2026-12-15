@@ -6,36 +6,44 @@
 
 # Print the current time in epoch milliseconds; containers share this clock.
 now_ms() { local micros=${EPOCHREALTIME//[.,]/}; printf '%s\n' "${micros%???}"; }
-started_line() { docker logs "$1" 2>/dev/null | grep '"event":"entryway.started"' | tail -n 1; }
-instance_of() { started_line "$1" | sed -n 's/.*"instanceId":"\([^"]*\)".*/\1/p'; }
+# A missing start line prints nothing and succeeds, so the callers' own checks
+# report it.
+started_line() {
+  local container=$1
+  docker logs "$container" 2>/dev/null | { grep '"event":"entryway.started"' || true; } | tail -n 1
+}
+instance_of() {
+  local container=$1
+  started_line "$container" | sed -n 's/.*"instanceId":"\([^"]*\)".*/\1/p'
+}
 await_ready() {
-  local deadline=$((SECONDS + 90))
-  until [[ "$(request_in "$1" /_readyz)" == 200$'\t'* ]]; do
-    ((SECONDS < deadline)) || { echo "entryway-smoke: $1 did not become ready" >&2; return 1; }
+  local container=$1 deadline=$((SECONDS + 90))
+  until [[ "$(request_in "$container" /_readyz)" == 200$'\t'* ]]; do
+    ((SECONDS < deadline)) || { echo "entryway-smoke: $container did not become ready" >&2; return 1; }
     sleep 1
   done
 }
 # Send four requests through the ingress and print each response's instance ID.
 ingress_instances() {
-  local url="http://$replicas_ingress:8080/admin/login" # NOSONAR: container-internal test network, no TLS endpoint
-  docker run --rm --network "$front_network" "$curl_image" --silent --write-out '%header{x-entryway-instance}\n' \
-    --output /dev/null --output /dev/null --output /dev/null --output /dev/null "$url" "$url" "$url" "$url"
+  docker run --rm --network "$front_network" "$curl_image" --silent --write-out '%header{x-entryway-instance}\n' --output /dev/null --output /dev/null --output /dev/null --output /dev/null "http://$replicas_ingress:8080/admin/login" "http://$replicas_ingress:8080/admin/login" "http://$replicas_ingress:8080/admin/login" "http://$replicas_ingress:8080/admin/login" # NOSONAR: container-internal test network, no TLS endpoint
 }
 await_through_ingress() {
-  local deadline=$((SECONDS + 15))
-  until [[ "$(ingress_instances)" == *"$1"* ]]; do
-    ((SECONDS < deadline)) || { echo "entryway-smoke: the ingress does not reach $1" >&2; return 1; }
+  local instance=$1 deadline=$((SECONDS + 15))
+  until [[ "$(ingress_instances)" == *"$instance"* ]]; do
+    ((SECONDS < deadline)) || { echo "entryway-smoke: the ingress does not reach $instance" >&2; return 1; }
     sleep 1
   done
 }
 
-# Request loop: alternate GET /admin/login and an unauthenticated POST to the
-# registry, about ten per second, and print one JSON line per response with
+# Request loop: send GET /admin/login twice, then an unauthenticated POST to
+# the registry twice, in turn, so each of two round-robin upstreams receives
+# both methods; about ten per second, and print one JSON line per response with
 # the time it arrived.
 cat > "$work/loop.mjs" <<'EOF'
 const [, , host, seconds] = process.argv;
 const end = Date.now() + Number(seconds) * 1000;
-for (let post = false; Date.now() < end; post = !post) {
+for (let count = 0; Date.now() < end; count++) {
+  const post = count % 4 >= 2;
   const sent = Date.now();
   const method = post ? "POST" : "GET";
   const line = { t: 0, method, status: 0, instance: null, retryAfter: null };
@@ -96,16 +104,17 @@ loop_pid=""
 loop_file=""
 # Start the loop for a case and wait for its first response.
 start_loop() {
-  loop_file="$work/$1.jsonl"
+  local case_name=$1 seconds=$2
+  loop_file="$work/$case_name.jsonl"
   docker run -i --rm --name "$request_loop" --network "$front_network" "$image" \
-    node --input-type=module - "$replicas_ingress" "$2" < "$work/loop.mjs" > "$loop_file" &
+    node --input-type=module - "$replicas_ingress" "$seconds" < "$work/loop.mjs" > "$loop_file" &
   loop_pid=$!
   await_loop_past 0
 }
 # Wait until the loop has recorded a response after the given time.
 await_loop_past() {
-  local deadline=$((SECONDS + 30)) last pattern='^\{"t":([0-9]+)'
-  until last=$(tail -n 1 "$loop_file" 2>/dev/null) && [[ "$last" =~ $pattern ]] && ((BASH_REMATCH[1] > $1)); do
+  local after=$1 deadline=$((SECONDS + 30)) last pattern='^\{"t":([0-9]+)'
+  until last=$(tail -n 1 "$loop_file" 2>/dev/null) && [[ "$last" =~ $pattern ]] && ((BASH_REMATCH[1] > after)); do
     ((SECONDS < deadline)) || { echo "entryway-smoke: the request loop stalled" >&2; return 1; }
     sleep 1
   done
