@@ -152,6 +152,58 @@ test("registration cannot acquire an already active unbound row by verified emai
   );
 });
 
+test("registration never creates a new DID with a departed account's email", async (t) => {
+  const f = await fixture(t);
+  const departed = {
+    ...alice,
+    did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+    emailVerified: true,
+    status: "active",
+  };
+  await insertPlacedAccount(f, departed);
+  // Settlement alone writes `departed`; the generic writers refuse it.
+  await query(
+    f.db,
+    "UPDATE accounts SET status = 'departed' WHERE did = ?",
+    [departed.did],
+    "run",
+  );
+  // The departed owner signs in unbound to return the account; the same
+  // verified identity may not register a fresh DID under its email.
+  const userId = "departed-owner";
+  await verifiedUser(f.db, userId, alice.email);
+  const callsBeforeAttempt = f.calls.length;
+  for (const input of [
+    alice,
+    { ...alice, handle: "fresh.entryway.atmosbox.test" },
+  ])
+    await assert.rejects(
+      f.accounts.create({
+        ...input,
+        registrationIdentity: {
+          kind: "better-auth",
+          userId,
+          email: alice.email,
+          emailVerified: true,
+        },
+      }),
+      { status: 409 },
+    );
+  assert.equal(f.calls.length, callsBeforeAttempt);
+  assert.deepEqual(
+    (await f.accounts.storage.listAccounts()).map(({ did, status }) => ({
+      did,
+      status,
+    })),
+    [{ did: departed.did, status: "departed" }],
+  );
+  assert.deepEqual(await f.accounts.storage.getEmailClaim(alice.email), {
+    did: departed.did,
+    purpose: "primary",
+  });
+  assert.equal(await f.accounts.storage.getVerifiedBinding(departed.did), null);
+});
+
 test("ordinary registration fails closed when an email maps to multiple established DIDs", async (t) => {
   const f = await fixture(t);
   const first = await f.accounts.create(alice);
