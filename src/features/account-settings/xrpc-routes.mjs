@@ -31,6 +31,14 @@ export function mountAccountSettingsXrpc({
     ["deactivateAccount", "deactivated"],
   ])
     authenticatedRoute("post", `server.${name}`, async (req, a) => {
+      // The former repository key only deactivates the retained source; it
+      // never schedules erasure of the copy Entryway keeps after a departure.
+      if (req.auth?.retainedSource && req.body?.deleteAfter !== undefined)
+        throw new HttpError(
+          400,
+          "InvalidRequest",
+          "A retained source cannot schedule deletion",
+        );
       if (
         req.body?.deleteAfter &&
         !Number.isFinite(Date.parse(req.body.deleteAfter))
@@ -40,8 +48,20 @@ export function mountAccountSettingsXrpc({
           "InvalidRequest",
           "Invalid deletion timestamp",
         );
+      const retainedKey = req.auth?.retainedSource;
       await accounts.setStatus(a.did, status, {
         deleteAfter: req.body?.deleteAfter,
+        // Authentication accepted the former key; the DID may have moved
+        // again, e.g. back to a managed host, before the write. As at
+        // authentication, a failed lookup refuses the token.
+        ...(retainedKey
+          ? {
+              confirm: async () =>
+                (await accounts
+                  .retainedSourceSigningKey(a.did)
+                  .catch(() => null)) === retainedKey,
+            }
+          : {}),
       });
       if (status === "deactivated") await security.revokeAccount(a.did);
       return {};

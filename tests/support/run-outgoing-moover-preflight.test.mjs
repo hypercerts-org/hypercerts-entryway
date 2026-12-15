@@ -752,6 +752,7 @@ const coveredBeforeSharing = [
   "tests/support/run-outgoing-moover.mjs",
   "tests/support/helpers/outgoing-moover.mjs",
   "tests/support/helpers/outgoing-source.mjs",
+  "tests/browser/support/account-navigation.mjs",
   "tests/support/helpers/browser-oauth.mjs",
   "tests/support/browser-trust.sh",
   "tests/support/helpers/incoming-journey.mjs",

@@ -40,6 +40,8 @@ export type DepartureHoldRecord = StoredRow<"account_departure_holds">;
 export type DepartureHoldInput = {
   reason: string;
   observedHeadCid?: string | null;
+  /** Directory `createdAt` (epoch ms) of the move operation, when known. */
+  movedAtMs?: number | undefined;
 };
 
 export async function readDepartureHold(
@@ -187,7 +189,27 @@ export type ObserveDepartureOptions = {
   /** When true (used by automatic background triggers), transient partial-move
    * states return `deferred` instead of persisting a terminal hold row. */
   deferTransientHolds?: boolean | undefined;
+  /** Defer only `source-pds-not-deactivated`, and only while the directory's
+   * move time is within this many milliseconds of the database clock (either
+   * side, so a future-dated move cannot defer indefinitely). */
+  deferInFlightMoveForMs?: number | undefined;
 };
+
+function defersHold(
+  options: ObserveDepartureOptions,
+  input: { reason: string; movedAtMs: number | undefined },
+  nowMs: number,
+): boolean {
+  if (!isTransientPartialHoldReason(input.reason)) return false;
+  if (options.deferTransientHolds) return true;
+  const windowMs = options.deferInFlightMoveForMs;
+  return (
+    windowMs !== undefined &&
+    input.reason === "source-pds-not-deactivated" &&
+    input.movedAtMs !== undefined &&
+    Math.abs(nowMs - input.movedAtMs) < windowMs
+  );
+}
 
 type DepartureResult =
   | { kind: "unqualified" }
@@ -419,19 +441,31 @@ export function createAccountDepartureSettlement(
   function copyHoldInput(input: unknown): {
     reason: string;
     observedHeadCid: string | null;
+    movedAtMs: number | undefined;
   } {
     if (!input || typeof input !== "object" || Array.isArray(input))
       throw new UnqualifiedDeparture();
-    const { reason, observedHeadCid = null } = input as Record<string, unknown>;
+    const {
+      reason,
+      observedHeadCid = null,
+      movedAtMs,
+    } = input as Record<string, unknown>;
     if (
       typeof reason !== "string" ||
       reason.trim().length === 0 ||
       reason.length > 128 ||
       (observedHeadCid !== null &&
-        (typeof observedHeadCid !== "string" || observedHeadCid.length === 0))
+        (typeof observedHeadCid !== "string" ||
+          observedHeadCid.length === 0)) ||
+      (movedAtMs !== undefined &&
+        (typeof movedAtMs !== "number" || !Number.isFinite(movedAtMs)))
     )
       throw new UnqualifiedDeparture();
-    return { reason: reason.trim(), observedHeadCid };
+    return {
+      reason: reason.trim(),
+      observedHeadCid,
+      movedAtMs: movedAtMs as number | undefined,
+    };
   }
 
   async function recordHold(
@@ -542,11 +576,11 @@ export function createAccountDepartureSettlement(
         return Promise.reject(new UnqualifiedDeparture());
       holdUsed = true;
       const cleaned = copyHoldInput(input);
-      if (
-        options.deferTransientHolds &&
-        isTransientPartialHoldReason(cleaned.reason)
-      ) {
-        deferred = cleaned;
+      if (defersHold(options, cleaned, expected.capturedAtMs)) {
+        deferred = {
+          reason: cleaned.reason,
+          observedHeadCid: cleaned.observedHeadCid,
+        };
         return Promise.resolve({
           did: expected.did,
           hosting_generation: expected.hostingGeneration,

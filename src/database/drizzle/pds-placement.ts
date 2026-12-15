@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { registryProtectedResource } from "../../pds/registry-resource.js";
+import { registryPlcEndpoint } from "../../plc/policy.js";
+import { PlcError } from "../../plc/errors.js";
 import { DomainError } from "../../accounts/errors.js";
 import { and, eq, or } from "drizzle-orm";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
@@ -73,6 +75,20 @@ function firstDispatchRequest(
   )
     throw new Error("PdsPlacementConflict");
   return { reservation: saved, targetSteps, dispatchInput };
+}
+
+function plcEndpointOf(revision: PdsHostRevision): string | null {
+  try {
+    return registryPlcEndpoint(
+      revision.publicUrl,
+      revision.stagedIncomingMigration,
+    );
+  } catch (error) {
+    // A non-origin URL cannot appear in a PLC document.
+    if (error instanceof PlcError && error.code === "InvalidPlcOperation")
+      return null;
+    throw error;
+  }
 }
 
 /** Internal placement authority. Every operation below uses the same physical
@@ -320,6 +336,8 @@ export function createPdsPlacement(
           internalUrl: string;
           revision: number;
           protectedResource: string;
+          /** Null when the host's URL cannot appear in a PLC document. */
+          plcEndpoint: string | null;
         }[] = [];
         for (const host of await registry.listHosts()) {
           if (
@@ -344,6 +362,7 @@ export function createPdsPlacement(
               revision.publicUrl,
               revision.stagedIncomingMigration,
             ),
+            plcEndpoint: plcEndpointOf(revision),
           });
         }
         return result;

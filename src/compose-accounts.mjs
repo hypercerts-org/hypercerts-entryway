@@ -18,6 +18,7 @@ import {
   CustodyPlcClient,
   readCustodyObservation,
 } from "./plc/observations.js";
+import { createRetainedSourceKeyLookup } from "./plc/retained-source-key.js";
 import { createCustodyInventoryStorage } from "./database/drizzle/migration-custody.js";
 import { Secp256k1MigrationPlcSigner } from "./plc/signing.js";
 import { createAccountStorage } from "./database/drizzle/account-storage.js";
@@ -164,6 +165,11 @@ export async function createAccounts({
     placement,
     registryVerifier,
     associatedPds: () => placement.associatedResources(),
+    retainedSourceSigningKey: createRetainedSourceKeyLookup({
+      getAccount: (did) => shared.get(did),
+      associatedResources: () => placement.associatedResources(),
+      plcClient,
+    }),
     resourceFor: async (row) => {
       if (!Number.isSafeInteger(row.pdsRevision) || row.pdsRevision < 1)
         return undefined;

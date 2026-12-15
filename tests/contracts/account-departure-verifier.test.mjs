@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Secp256k1Keypair } from "@atproto/crypto";
+import { createServiceJwt } from "@atproto/xrpc-server";
 import * as plc from "@did-plc/lib";
 import { eq } from "drizzle-orm";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
@@ -11,6 +12,7 @@ import { createAccountStorage } from "../../dist/src/database/drizzle/account-st
 import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/migration-custody.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { assertNoPdsHostReferences } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
+import { IN_FLIGHT_MOVE_DEFER_MS } from "../../dist/src/plc/departure-key-policy.js";
 import { createOpportunisticDepartureObserver } from "../../dist/src/plc/opportunistic-departure.js";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 import {
@@ -329,6 +331,8 @@ async function fixture(
     postMoveHandleUpdate,
     pdsCalls,
     plcCalls,
+    oldRepo,
+    newRepo,
     userRecoveryDid: userRecovery.did(),
     offlineDid: recovery.did(),
     hotDid: hot.did(),
@@ -614,6 +618,158 @@ test("partial move (source PDS deactivated while PLC still points at managed hos
   assert.deepEqual(await f.accounts.reconcile(), []);
   assert.equal(f.plcCalls.length, 1);
   assert.equal(f.pdsCalls.length, 1);
+});
+
+const sourceStillActive = (f) => () =>
+  Response.json({
+    did: f.did,
+    handle: "account.example.test",
+    indexedAt: at,
+  });
+
+test("reconcile during a cooperative move's timing window defers, then settles once the source PDS deactivates", async (t) => {
+  const f = await fixture(t);
+  // The tool has just submitted the Entryway-signed operation; the source PDS
+  // is not yet deactivated.
+  const recentMove = { ...f.move, createdAt: new Date().toISOString() };
+  f.setPlcReply(() => [...f.managedHistory, recentMove]);
+  f.setPdsReply(sourceStillActive(f));
+  const before = await f.snapshot();
+
+  assert.deepEqual(
+    (await f.accounts.reconcile()).filter(
+      (item) => item.id === `departure:${f.did}`,
+    ),
+    [
+      {
+        id: `departure:${f.did}`,
+        status: "deferred",
+        reason: "source-pds-not-deactivated",
+      },
+    ],
+  );
+  assert.equal(await f.accounts.readCurrentDepartureHold(f.did), null);
+  assert.deepEqual(await f.db.read("account_departure_holds"), []);
+  assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), [
+    f.did,
+  ]);
+  const during = await f.snapshot();
+  assert.deepEqual(during.accounts, before.accounts);
+
+  // The tool deactivates the source; the next pass settles the departure.
+  f.setPdsReply(() =>
+    Response.json({
+      did: f.did,
+      handle: "account.example.test",
+      indexedAt: at,
+      deactivatedAt,
+    }),
+  );
+  assert.deepEqual(
+    (await f.accounts.reconcile()).filter(
+      (item) => item.id === `departure:${f.did}`,
+    ),
+    [{ id: `departure:${f.did}`, status: "complete" }],
+  );
+  assert.equal((await f.db.read("accounts"))[0].status, "departed");
+  assert.ok(await f.accounts.readDeparture(f.did, 1));
+  assert.notDeepEqual(before.account_bindings, []);
+  assert.deepEqual((await f.snapshot()).account_bindings, []);
+  assert.deepEqual(await f.db.read("account_departure_holds"), []);
+  assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), []);
+});
+
+for (const [label, offsetMs] of [
+  ["older than", -IN_FLIGHT_MOVE_DEFER_MS - 60_000],
+  ["dated further ahead than", IN_FLIGHT_MOVE_DEFER_MS + 60_000],
+]) {
+  test(`reconcile holds a cooperative move ${label} the in-flight window whose source PDS is still active`, async (t) => {
+    const f = await fixture(t);
+    const outsideWindow = {
+      ...f.move,
+      createdAt: new Date(Date.now() + offsetMs).toISOString(),
+    };
+    f.setPlcReply(() => [...f.managedHistory, outsideWindow]);
+    f.setPdsReply(sourceStillActive(f));
+
+    assert.deepEqual(
+      (await f.accounts.reconcile()).filter(
+        (item) => item.id === `departure:${f.did}`,
+      ),
+      [{ id: `departure:${f.did}`, status: "held" }],
+    );
+    const hold = await f.accounts.readCurrentDepartureHold(f.did);
+    assert.equal(hold.reason, "source-pds-not-deactivated");
+    assert.equal((await f.db.read("accounts"))[0].status, "active");
+    assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), []);
+  });
+}
+
+test("a retained source deactivates its own account with the former repository key only after the DID left the fleet", async (t) => {
+  const f = await fixture(t);
+  const serviceDid = "did:web:entryway.example.test";
+  // The directory document already names the destination's repository key.
+  f.accounts.plcClient.getDocument = async () =>
+    plc.formatDidDoc({
+      did: f.did,
+      alsoKnownAs: [],
+      rotationKeys: [],
+      verificationMethods: { atproto: f.newRepo.did() },
+      services: {},
+    });
+  const routing = await createProtocolRouting({
+    app: {},
+    db: f.db,
+    config: {
+      issuer: "https://entryway.example.test",
+      serviceDid,
+      adminPassword: "admin-password",
+    },
+    accounts: f.accounts,
+    accountAccess: {},
+    oauth: { provider: {}, stores: {} },
+    legacy: {},
+  });
+  let lastRequest;
+  const serviceRequest = async (keypair, lxm) => {
+    const jwt = await createServiceJwt({
+      iss: f.did,
+      aud: serviceDid,
+      lxm,
+      keypair,
+    });
+    lastRequest = { headers: { authorization: `Bearer ${jwt}` }, body: {} };
+    return routing.authenticate(lastRequest, lxm);
+  };
+  const deactivate = "com.atproto.server.deactivateAccount";
+  const refused = { status: 401, error: "InvalidToken" };
+
+  // Head on the managed host: the former key is never substituted.
+  f.setPlcReply(() => [...f.managedHistory]);
+  await assert.rejects(serviceRequest(f.oldRepo, deactivate), refused);
+
+  // Head moved to the destination: only the deactivation verifies, and only
+  // with the key of the last operation on the managed host.
+  f.setPlcReply(() => [...f.managedHistory, f.move]);
+  const account = await serviceRequest(f.oldRepo, deactivate);
+  assert.equal(account.did, f.did);
+  // The route refuses deleteAfter for requests marked as a retained source
+  // and re-checks this key under the status lock.
+  assert.equal(lastRequest.auth.retainedSource, f.oldRepo.did());
+  await assert.rejects(
+    serviceRequest(f.oldRepo, "com.atproto.server.getSession"),
+    refused,
+  );
+  await assert.rejects(
+    serviceRequest(await Secp256k1Keypair.create(), deactivate),
+    refused,
+  );
+  // The destination's current key still verifies through the normal path.
+  assert.equal((await serviceRequest(f.newRepo, deactivate)).did, f.did);
+  assert.equal(lastRequest.auth.retainedSource, undefined);
+  // A departed account never takes the former key.
+  assert.equal((await f.accounts.observeDeparture(f.did)).kind, "applied");
+  await assert.rejects(serviceRequest(f.oldRepo, deactivate), refused);
 });
 
 test("non-qualifying account classes (moved/returned, incoming arrival, user-signed) persist a hold on departure signal without revoking credentials", async (t) => {

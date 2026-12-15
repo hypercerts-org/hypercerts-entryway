@@ -1,5 +1,6 @@
 import { cidForCbor } from "@atproto/common";
 import { parseDidKey } from "@atproto/crypto";
+import { getDidKeyFromMultibase } from "@atproto/identity";
 import { ensureValidHandle } from "@atproto/syntax";
 import * as plc from "@did-plc/lib";
 
@@ -558,6 +559,14 @@ function isAtprotoServiceEntry(entry, did) {
   return entry?.id === "#atproto_pds" || entry?.id === `${did}#atproto_pds`;
 }
 
+function decodedDidKey(method) {
+  try {
+    return getDidKeyFromMultibase(method) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function isAtprotoVerificationMethod(entry, did) {
   return entry?.id === "#atproto" || entry?.id === `${did}#atproto`;
 }
@@ -581,21 +590,18 @@ function verifyResolvedDidDocument({
   ) {
     throw new Error("Resolved DID document #atproto_pds service mismatch");
   }
-  const formatted = plc.formatDidDoc(documentData);
-  const expectedAtprotoMethod = formatted.verificationMethod?.find((entry) =>
-    isAtprotoVerificationMethod(entry, did),
-  );
+  // Compare decoded did:key values: directories publish either the legacy
+  // `EcdsaSecp256k1VerificationKey2019` encoding or `Multikey`.
   const actualMethods = Array.isArray(didDocument.verificationMethod)
-    ? didDocument.verificationMethod
+    ? didDocument.verificationMethod.filter((entry) =>
+        isAtprotoVerificationMethod(entry, did),
+      )
     : [];
-  const actualAtprotoMethod = actualMethods.find((entry) =>
-    isAtprotoVerificationMethod(entry, did),
-  );
+  const expectedKey = documentData.verificationMethods?.atproto;
   if (
-    !expectedAtprotoMethod ||
-    !actualAtprotoMethod ||
-    actualAtprotoMethod.publicKeyMultibase !==
-      expectedAtprotoMethod.publicKeyMultibase
+    typeof expectedKey !== "string" ||
+    actualMethods.length !== 1 ||
+    decodedDidKey(actualMethods[0]) !== expectedKey
   ) {
     throw new Error("Resolved DID document #atproto key mismatch");
   }

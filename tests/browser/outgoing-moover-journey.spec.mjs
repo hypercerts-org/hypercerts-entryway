@@ -6,7 +6,6 @@ import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   call,
   errorName,
-  pixel,
   snapshotPublicRepo,
 } from "../support/helpers/incoming-journey.mjs";
 import {
@@ -25,7 +24,6 @@ import {
   checkPausedImport,
   formatFailureSummary,
   isAuthRefusal,
-  isDeactivatedSourceWriteRefusal,
   isDepartedDeletionRefusal,
   isDepartedLegacyAccessRefusal,
   isDepartedPasswordLoginRefusal,
@@ -404,7 +402,6 @@ async function assertPostSettlementRetainedSourceRefusals({
   oauthProbe,
   dpopNonces,
   deleteProofToken,
-  cutover,
   verifyMove,
 }) {
   const assertRefusedBy = (response, label, predicate) => {
@@ -509,7 +506,8 @@ async function assertPostSettlementRetainedSourceRefusals({
   assert.equal(errorName(destServiceAuthRefusal), "AccountNotFound");
   note("post-settlement-credential=destination-service-auth state=denied");
 
-  // Lifecycle, PLC, deletion-request, and repo/blob write side effects on the retained source.
+  // Lifecycle, PLC-signing and deletion-request side effects that the
+  // retained source forwards to Entryway.
   for (const [label, attempt, predicate] of [
     [
       "activateAccount",
@@ -522,9 +520,10 @@ async function assertPostSettlementRetainedSourceRefusals({
     [
       "requestAccountDelete",
       () =>
+        // requestAccountDelete takes no input; a stock PDS refuses a body.
         call(source, "com.atproto.server.requestAccountDelete", {
           token: sourceSession.accessJwt,
-          body: {},
+          httpMethod: "POST",
         }),
       isDepartedLegacyAccessRefusal,
     ],
@@ -537,38 +536,11 @@ async function assertPostSettlementRetainedSourceRefusals({
         }),
       isDepartedLegacyAccessRefusal,
     ],
-    [
-      "submitPlcOperation",
-      () =>
-        call(source, "com.atproto.identity.submitPlcOperation", {
-          token: sourceSession.accessJwt,
-          body: { operation: cutover },
-        }),
-      isDepartedLegacyAccessRefusal,
-    ],
-    [
-      "createRecord",
-      () =>
-        call(source, "com.atproto.repo.createRecord", {
-          token: sourceSession.accessJwt,
-          body: {
-            repo: did,
-            collection: "app.bsky.feed.post",
-            record: post("Post-settlement legacy write must refuse"),
-          },
-        }),
-      isDeactivatedSourceWriteRefusal,
-    ],
-    [
-      "uploadBlob",
-      () =>
-        call(source, "com.atproto.repo.uploadBlob", {
-          token: sourceSession.accessJwt,
-          bytes: pixel,
-          type: "image/png",
-        }),
-      isDeactivatedSourceWriteRefusal,
-    ],
+    // submitPlcOperation, createRecord, uploadBlob and authenticated getRepo
+    // are served by the stock PDS itself, which verifies the access token
+    // statelessly until expiry; see "Stateless PDS access tokens" in
+    // docs/data-custody.md. Their answers (PLC content refusal, source
+    // deactivation, or success) say nothing about Entryway's cutoff.
   ]) {
     assertRefusedBy(await attempt(), label, predicate);
     note(`post-settlement-side-effect=${label} state=denied`);
@@ -588,18 +560,6 @@ async function assertPostSettlementRetainedSourceRefusals({
 
   // Zero source or PLC mutations after every retained-source probe.
   assert.equal(await repoStatus(source, did), "deactivated");
-  const authenticatedRepo = await call(source, "com.atproto.sync.getRepo", {
-    token: sourceSession.accessJwt,
-    params: { did },
-  });
-  assert.ok(
-    isDepartedLegacyAccessRefusal(
-      authenticatedRepo.status,
-      errorName(authenticatedRepo),
-    ),
-    `authenticated getRepo must refuse with departed token refusal after settlement (status=${authenticatedRepo.status} error=${errorName(authenticatedRepo)})`,
-  );
-  note("post-settlement-export=authenticated state=denied");
   const publicRepo = await call(source, "com.atproto.sync.getRepo", {
     params: { did },
   });
@@ -686,7 +646,11 @@ async function waitForDepartureSettlement(
   source,
   did,
   sourcePassword,
-  { expectSettled, timeoutMs = 30_000, pollMs = 1_000 } = {},
+  // Entryway allows ten password sign-ins per DID in five minutes. The run
+  // spends up to six elsewhere (seed, app password, the password fallback,
+  // two post-settlement probes and the deleteAccount probe), so poll at most
+  // four times; reconciliation settles within one 30 s pass.
+  { expectSettled, timeoutMs = 45_000, pollMs = 15_000 } = {},
 ) {
   const deadline = expectSettled ? Date.now() + timeoutMs : Date.now();
   while (true) {
@@ -788,8 +752,10 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       typeof entrywayServiceDid === "string" &&
         entrywayServiceDid.startsWith("did:web:"),
     );
+    // Setting the account password pauses PDS-proxied credential creation for
+    // five minutes (ReauthenticationRequired); Entryway issues it directly.
     const { password: appPassword } = responseBody(
-      await call(source, "com.atproto.server.createAppPassword", {
+      await call(access.entrywayUrl, "com.atproto.server.createAppPassword", {
         token: sourceSession.accessJwt,
         body: { name: "outward-post-settlement-probe" },
       }),
@@ -830,7 +796,7 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     const deleteProofRequest = await call(
       source,
       "com.atproto.server.requestAccountDelete",
-      { token: sourceSession.accessJwt, body: {} },
+      { token: sourceSession.accessJwt, httpMethod: "POST" },
     );
     assert.equal(deleteProofRequest.status, 200);
     const deleteProof = await waitForMailpitCode({
@@ -1166,7 +1132,6 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
         oauthProbe,
         dpopNonces,
         deleteProofToken,
-        cutover,
         verifyMove,
       });
       note("settlement=verified source-repo=deactivated public-export=denied");
