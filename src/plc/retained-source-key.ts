@@ -1,4 +1,6 @@
+import type * as plc from "@did-plc/lib";
 import { matchesManagedPlcEndpoint } from "./departure-key-policy.js";
+import { readAuditedCustodyObservation } from "./observations.js";
 import type { CustodyObservation } from "./types.js";
 
 /**
@@ -39,4 +41,40 @@ export function retainedSourceSigningKey(
       : null;
   }
   return null;
+}
+
+export type RetainedSourceKeyLookupDependencies = {
+  getAccount(
+    did: string,
+  ): Promise<{ status: string; pdsId?: string } | null | undefined>;
+  /** Live associated hosts; `plcEndpoint` is null when a host's URL cannot
+   * appear in a PLC document. */
+  associatedResources(): Promise<
+    readonly { id: string; plcEndpoint: string | null }[]
+  >;
+  plcClient: plc.Client;
+};
+
+/** Resolves the former key for an active or deactivated account on a live
+ * associated host from one audited directory read; null otherwise. */
+export function createRetainedSourceKeyLookup(
+  deps: RetainedSourceKeyLookupDependencies,
+): (did: string) => Promise<string | null> {
+  return async (did) => {
+    const account = await deps.getAccount(did);
+    if (!account || !["active", "deactivated"].includes(account.status))
+      return null;
+    const hosts = await deps.associatedResources();
+    const source = hosts.find((host) => host.id === account.pdsId);
+    if (!source?.plcEndpoint) return null;
+    const { observation } = await readAuditedCustodyObservation(
+      deps.plcClient,
+      did,
+    );
+    return retainedSourceSigningKey(
+      observation,
+      source.plcEndpoint,
+      hosts.flatMap((host) => (host.plcEndpoint ? [host.plcEndpoint] : [])),
+    );
+  };
 }

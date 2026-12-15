@@ -16,10 +16,9 @@ import { createDepartureVerifier } from "./plc/departure-verifier.js";
 import { createOpportunisticDepartureObserver } from "./plc/opportunistic-departure.js";
 import {
   CustodyPlcClient,
-  readAuditedCustodyObservation,
   readCustodyObservation,
 } from "./plc/observations.js";
-import { retainedSourceSigningKey } from "./plc/retained-source-key.js";
+import { createRetainedSourceKeyLookup } from "./plc/retained-source-key.js";
 import { createCustodyInventoryStorage } from "./database/drizzle/migration-custody.js";
 import { Secp256k1MigrationPlcSigner } from "./plc/signing.js";
 import { createAccountStorage } from "./database/drizzle/account-storage.js";
@@ -166,25 +165,11 @@ export async function createAccounts({
     placement,
     registryVerifier,
     associatedPds: () => placement.associatedResources(),
-    // The former repository key a retained source PDS still signs with after
-    // the DID moved away from every managed host; null otherwise.
-    retainedSourceSigningKey: async (did) => {
-      const account = await shared.get(did);
-      if (!account || !["active", "deactivated"].includes(account.status))
-        return null;
-      const hosts = await placement.associatedResources();
-      const source = hosts.find((host) => host.id === account.pdsId);
-      if (!source?.plcEndpoint) return null;
-      const { observation } = await readAuditedCustodyObservation(
-        plcClient,
-        did,
-      );
-      return retainedSourceSigningKey(
-        observation,
-        source.plcEndpoint,
-        hosts.flatMap((host) => (host.plcEndpoint ? [host.plcEndpoint] : [])),
-      );
-    },
+    retainedSourceSigningKey: createRetainedSourceKeyLookup({
+      getAccount: (did) => shared.get(did),
+      associatedResources: () => placement.associatedResources(),
+      plcClient,
+    }),
     resourceFor: async (row) => {
       if (!Number.isSafeInteger(row.pdsRevision) || row.pdsRevision < 1)
         return undefined;
