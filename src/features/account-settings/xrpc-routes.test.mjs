@@ -13,7 +13,10 @@ function mounted({ currentRetainedKey = "did:key:former" } = {}) {
           throw Object.assign(new Error("stale"), { error: "InvalidToken" });
         statusCalls.push({ did, status, deleteAfter: options?.deleteAfter });
       },
-      retainedSourceSigningKey: async () => currentRetainedKey,
+      retainedSourceSigningKey: async () => {
+        if (currentRetainedKey instanceof Error) throw currentRetainedKey;
+        return currentRetainedKey;
+      },
     },
     security: { revokeAccount: async (did) => revoked.push(did) },
     protocolOperations: {},
@@ -59,7 +62,11 @@ test("a retained source deactivates without ever scheduling deletion", async () 
 });
 
 test("a retained-source deactivation is refused when the former key stopped applying before the write", async () => {
-  for (const currentRetainedKey of [null, "did:key:other"]) {
+  for (const currentRetainedKey of [
+    null,
+    "did:key:other",
+    new Error("directory unreachable"),
+  ]) {
     const { deactivate, statusCalls, revoked } = mounted({
       currentRetainedKey,
     });

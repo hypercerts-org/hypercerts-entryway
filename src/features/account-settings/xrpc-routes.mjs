@@ -52,12 +52,14 @@ export function mountAccountSettingsXrpc({
       await accounts.setStatus(a.did, status, {
         deleteAfter: req.body?.deleteAfter,
         // Authentication accepted the former key; the DID may have moved
-        // again, e.g. back to a managed host, before the write.
+        // again, e.g. back to a managed host, before the write. As at
+        // authentication, a failed lookup refuses the token.
         ...(retainedKey
           ? {
               confirm: async () =>
-                (await accounts.retainedSourceSigningKey(a.did)) ===
-                retainedKey,
+                (await accounts
+                  .retainedSourceSigningKey(a.did)
+                  .catch(() => null)) === retainedKey,
             }
           : {}),
       });
