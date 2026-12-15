@@ -144,11 +144,13 @@ export function createAccountSettingsSecurity({
       const resolution = await accountAccess.resolveBoundAccounts(identity);
       if (resolution.kind === "unbound") {
         // Shared emails can match several DIDs; any established account with
-        // this primary email and no binding to the identity needs repair.
+        // this primary email and no binding to the identity needs repair. A
+        // departed account is history, not authority: its owner signs in
+        // unbound to return it through incoming migration.
         for (const { did, purpose } of usage.claims) {
           if (purpose !== "primary") continue;
           const account = await accounts.get(did);
-          if (account && account.status !== "provisioning")
+          if (account && !["provisioning", "departed"].includes(account.status))
             return { kind: "account-requires-repair" };
         }
       }

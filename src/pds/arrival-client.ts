@@ -189,17 +189,11 @@ export class ArrivalPdsClient {
   }
   /** Stock reservation is unauthenticated and echoes neither DID nor host: the
    * caller binds the result through its own durable intent, not this response. */
-  public async reserveSigningKey(
-    did: string,
-    authorization?: string,
-  ): Promise<string> {
+  public async reserveSigningKey(did: string): Promise<string> {
     const method = "com.atproto.server.reserveSigningKey";
     const response = await (this.options.fetch ?? fetch)(this.#url(method), {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(authorization ? { authorization } : {}),
-      },
+      headers: { "content-type": "application/json" },
       body: JSON.stringify({ did }),
       redirect: "error",
       signal: AbortSignal.timeout(15_000),

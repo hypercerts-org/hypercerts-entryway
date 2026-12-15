@@ -22,7 +22,7 @@ Both modes account for four design constraints:
 
 ## Stage the transfer before moving the DID
 
-Staged mode is stored per host on its serving registry revision (`stagedIncomingMigration`, default `false`). A host whose server supports authenticated, deactivated creation for an existing DID can enable it. The sandbox test profile runs the prebuilt digest-pinned `#5831` staged image recorded as `stagedImage` in `tests/atmosphere/pds-release.json` (see [Atmosphere in a Box provenance](../tests/atmosphere/PROVENANCE.md)).
+Staged mode is stored per host on its serving registry revision (`stagedIncomingMigration`, default `false`). A host whose server supports authenticated, deactivated creation for an existing DID can enable it; upstream `@atproto/pds` added this in [atproto #5831](https://github.com/bluesky-social/atproto/pull/5831). The sandbox test profile runs the prebuilt digest-pinned `#5831` staged image recorded as `stagedImage` in `tests/atmosphere/pds-release.json` (see [Atmosphere in a Box provenance](../tests/atmosphere/PROVENANCE.md)).
 
 To change the mode on an associated host, stage a successor revision with `stagedIncomingMigration: true`, pass the stock check, and promote it with `modeDeclared: true` (for the full procedure, see [Change an associated host](pds-registry.md#change-an-associated-host)). Mode changes are refused while the host has unfinished work, and unclaimed offers prepared under a prior revision fail with `ArrivalDestinationChanged`. Each arrival records its host, revision, and mode at preparation.
 
@@ -63,7 +63,7 @@ The following table summarizes observable account state across both migration mo
 
 ### Sequence diagram
 
-The following diagram traces the default two-update path from arrival preparation through activation and source deactivation. In staged mode, destination creation happens deactivated right after preparation (acquiring the claim without reserving a KEM key), data transfer precedes PLC publication, and the source signs the single final PLC cutover before activation.
+The following diagram traces the default two-update path from arrival preparation through activation and source deactivation. In staged mode, destination creation happens deactivated right after preparation and acquires the claim without reserving any key. Data transfer precedes PLC publication, and the source signs the single final PLC cutover before activation.
 
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {'background': '#FFFFFF', 'primaryColor': '#DBEAFE', 'primaryTextColor': '#172033', 'primaryBorderColor': '#475569', 'lineColor': '#334155', 'textColor': '#172033', 'actorBkg': '#F1F5F9', 'actorBorder': '#475569', 'actorTextColor': '#172033', 'actorLineColor': '#475569', 'signalColor': '#334155', 'signalTextColor': '#172033', 'labelBoxBkgColor': '#EDE9FE', 'labelBoxBorderColor': '#475569', 'labelTextColor': '#172033', 'loopTextColor': '#172033', 'noteBkgColor': '#FFEDD5', 'noteBorderColor': '#9A3412', 'noteTextColor': '#172033'}}}%%
@@ -102,7 +102,7 @@ sequenceDiagram
     Tool->>Entryway: 3. Create account with arrival code and admission fields
     Entryway->>Destination: POST reserveSigningKey with claimed DID
     Destination-->>Entryway: Public signingKey (private key stays on PDS)
-    Entryway->>Destination: POST reserveKemKey with claimed DID (non-staged)
+    Entryway->>Destination: POST reserveKemKey with claimed DID
     Destination-->>Entryway: Public kemKey or definite unsupported answer
     Entryway->>Entryway: Persist validated keys for arrival, DID, and PDS
     Entryway->>Destination: Create account with Entryway-signed destination move
@@ -233,12 +233,25 @@ Creation accepts `handle` plus optional `did`, `email`, `inviteCode`, `password`
 - `password` must be 12 to 256 characters (`InvalidPassword`, 400). It is set on the account during creation after binding and signs in only after activation. The raw password is never stored in journals or logs; Entryway stores only an HMAC-SHA256 commitment under a server secret and operation ID inside the v1 server request digest so replays must supply the exact same password (`OperationConflict` otherwise).
 - `recoveryKey` must be a public secp256k1 or P-256 `did:key` (`InvalidRequest`, 400, never echoed). It is prepended as the highest-priority rotation key ahead of the approved list (no duplicates, maximum five keys total).
 
-Provisioning then branches by destination mode:
+Provisioning then depends on the destination mode. In both modes, invitation consumption commits atomically with creation admission, and retries reuse any already-journaled signed operation rather than signing a new one. Interrupted steps recover as described in [Uncertain writes and operator recovery](#uncertain-writes-and-operator-recovery).
 
-- **Default two-update mode.** Creation on an unclaimed arrival is refused with `OperationRecoveryRequired` (409) before any write. Under the arrival claim, after confirming the canonical handoff, Entryway persists the immutable allocation tuple `{operationId, did, pdsId, endpoint}` and dispatches unauthenticated `POST /xrpc/com.atproto.server.reserveSigningKey` with `{"did":"<incoming DID>"}` through `ownership.dispatch` (`replay-safe`). Right afterward, it dispatches `POST /xrpc/com.atproto.server.reserveKemKey` (step `incoming-kem-reservation`, `replay-safe`). Only XRPC `MethodNotImplemented`, HTTP 501, HTTP 404, or a 0.5.x PDS catch-all HTTP 400 `InvalidRequest` with exact message `No service configured for com.atproto.server.reserveKemKey` records `kemKey` as absent; every other failure (including a 401 from a 0.5.x host with an app view or a malformed 200) fails closed with `AccountUnavailable` (502). Entryway persists both keys atomically (a differing saved key records `saved-key-differs` and refuses later steps with `OperationRecoveryRequired`), journals the Entryway-signed destination move (`verificationMethods.atproto`, optional `atproto_kem`, target endpoint, and ordered rotation keys), and invokes destination creation. The destination PDS consumes its private reservation, publishes the PLC move, and creates the account active.
-- **Staged mode.** If the arrival is unclaimed, `createAccount` verifies that the source PLC head still matches `expectedPlcHead` (`IdentityConflict`, 409 otherwise), acquires `arrival:<did>` and the shared active-transfer claim in one transaction with the creation admission and `arrival-claimed` checkpoint, and creates the destination account already deactivated without reserving a KEM key (`getRecommendedDidCredentials` supplies keys when validating the later staged PLC move).
+#### Staged mode
 
-In both modes, invitation consumption commits atomically with creation admission, and retries reuse any already-journaled signed operation rather than signing a new one.
+Staged creation is the same flow as migrating to a PDS without an entryway: the destination creates the account deactivated with fresh repository and KEM keys, and the source signs the move after data transfer. Entryway reserves no key, because no PLC operation names one before the account exists.
+
+1. If the arrival is unclaimed, `createAccount` verifies that the source PLC head still matches `expectedPlcHead` (`IdentityConflict`, 409 otherwise). It acquires `arrival:<did>` and the shared active-transfer claim in one transaction with the creation admission and `arrival-claimed` checkpoint.
+2. Entryway persists the allocation tuple `{operationId, did, pdsId, endpoint}` and sends `createAccount` with the DID and handle, no `plcOp`, under its own service JWT (step `incoming-creation`). This is the arrival's first request to the host, so it passes the host placement eligibility check.
+3. Entryway accepts the creation only when the source PLC head is unchanged and the account exists for the same DID and handle, deactivated, with this arrival's creation receipt. Any other account already on the host returns `OperationRecoveryRequired` (409). The exception is a same-host [public return](data-custody.md#what-is-implemented), which adopts the retained deactivated actor and its keys instead of creating one.
+4. Entryway reads the installed `#atproto` key from `com.atproto.identity.getRecommendedDidCredentials` and saves it before binding. The database refuses that first write until the creation receipt has settled. Entryway reads `#atproto_kem` from the same credentials when it validates the later staged PLC move.
+
+#### Default two-update mode
+
+A stock destination without entryway migration support publishes a PLC move at creation, and Entryway signs that move. Entryway therefore reserves the destination's keys first so the move can name them:
+
+1. Creation on an unclaimed arrival is refused with `OperationRecoveryRequired` (409) before any write.
+2. Under the arrival claim, after confirming the canonical handoff, Entryway persists the allocation tuple and dispatches unauthenticated `POST /xrpc/com.atproto.server.reserveSigningKey` with `{"did":"<incoming DID>"}` (`replay-safe`).
+3. Entryway then dispatches `POST /xrpc/com.atproto.server.reserveKemKey` (step `incoming-kem-reservation`, `replay-safe`). Only XRPC `MethodNotImplemented`, HTTP 501, HTTP 404, or a 0.5.x PDS catch-all HTTP 400 `InvalidRequest` with exact message `No service configured for com.atproto.server.reserveKemKey` records `kemKey` as absent. Every other failure, including a 401 from a 0.5.x host with an app view or a malformed 200, fails closed with `AccountUnavailable` (502).
+4. Entryway persists both keys atomically, journals the Entryway-signed destination move (`verificationMethods.atproto`, optional `atproto_kem`, target endpoint, and ordered rotation keys), and invokes destination creation. The destination PDS consumes its private reservation, publishes the PLC move, and creates the account active.
 
 ### Deactivation, binding, and migration credentials
 
@@ -271,7 +284,7 @@ Every activation entrypoint — the browser (`POST /incoming/activate`), Entrywa
 
 Before journaling activation, Entryway verifies under live ownership that:
 
-- The canonical PLC head matches the exact saved destination move, endpoint, reserved repository key, handle, and ordered rotation keys (`recoveryKey` first when supplied, then the approved list, with no foreign keys; `IdentityConflict` on mismatch, `AccountUnavailable` if the directory is unreadable).
+- The canonical PLC head matches the exact saved destination move, endpoint, saved repository key, handle, and ordered rotation keys (`recoveryKey` first when supplied, then the approved list, with no foreign keys; `IdentityConflict` on mismatch, `AccountUnavailable` if the directory is unreadable).
 - The registry host placement, local `provisioning` account, and saved-user binding match (`OperationConflict` or `AccountMismatch`).
 - No unrelated external attempt is unresolved.
 - The destination PDS is observed paused for the same DID and handle (`AccountUnavailable` if unobservable; an active backend without this arrival's journaled activation returns `OperationRecoveryRequired`).
@@ -366,16 +379,17 @@ Arrival code renewal (`POST /incoming/renew`) remains available while unclaimed 
 
 After binding, the saved verified user recovers lost migration credentials via `POST /incoming/recover` with a fresh OTP (no source JWT required). Recovery revokes every prior refresh family for that arrival atomically in the same transaction that issues the replacement family.
 
-### Reservation uncertainty and operator recovery
-
-The stock reference PDS can return the same saved public key for sequential `reserveSigningKey` calls for the same DID, but that behavior is neither a concurrent-reservation guarantee nor indefinite storage, and the PDS exposes no cancel or expiry endpoint. Best-effort remote cleanup runs on creation; deleting local arrival rows never removes remote private keys.
+### Uncertain writes and operator recovery
 
 A lost response during key reservation, PLC publication, destination creation, deactivation, or activation leaves an uncertain external attempt:
 
-- Only the active worker holding the current lease and fence may retry a `replay-safe` allocation after re-reading the attempt and confirming no other dispatch is in flight.
-- Any differing public key returned on retry records `saved-key-differs` and blocks later steps with `OperationRecoveryRequired`.
+- Only the active worker holding the current lease and fence may retry a `replay-safe` key reservation after re-reading the attempt and confirming no other dispatch is in flight.
+- A destination key that differs from the saved one, whether returned by a retried reservation or read again from a staged destination, records `saved-key-differs` and blocks later steps with `OperationRecoveryRequired`.
+- A staged creation whose receipt has settled needs no recovery: a retry reads the installed key again and never sends a second creation.
 - Every other uncertain external write requires operator inspection via `POST /_operations/status` with resource `arrival:<did>` and explicit approval via `POST /_operations/recovery` (`observe` or `retry-if-safe`) after isolating the old dispatcher and draining upstream work (see [Supported operator recovery](shared-operations.md#supported-operator-recovery)).
 - Only acknowledged-but-unobserved `incoming-activation` and `incoming-cutover` receipts accept recovery approval (`observe` or `retry-if-safe`; for `incoming-activation`, `observe` completes if observed active and `retry-if-safe` resends only if observed paused; for `incoming-cutover`, see [Supported operator recovery](shared-operations.md#supported-operator-recovery)). Every other acknowledged receipt is final.
+
+Key reservations apply only to the default mode. The stock reference PDS can return the same saved public key for sequential `reserveSigningKey` calls for the same DID, but that behavior is neither a concurrent-reservation guarantee nor indefinite storage, and the PDS exposes no cancel or expiry endpoint. Best-effort remote cleanup runs on creation; deleting local arrival rows never removes remote private keys.
 
 Failure points handled by durable checkpoints include:
 

@@ -204,7 +204,7 @@ test("acknowledged pre-DID key allocation retains saved signup context and recon
   );
   await f.reopen();
   assert.deepEqual(await f.accounts.pendingRegistration(alice.email), original);
-  const html = await createSignupForm({
+  const { body: html } = await createSignupForm({
     db: f.db,
     accounts: f.accounts,
     // Host choices come from the seeded registry placement; no static list.

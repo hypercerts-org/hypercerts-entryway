@@ -304,7 +304,7 @@ export function mountEmailLogin({
           (resolution.kind === "single" &&
             resolution.account.status === "provisioning")
         ) {
-          const body = await signupForm(
+          const { title, body } = await signupForm(
             { ...flow, authEmail: verifiedEmail },
             rotated,
           );
@@ -315,7 +315,7 @@ export function mountEmailLogin({
             return current;
           });
           response.commitCookies(res);
-          return pageForFlow(res, "Create your account", body, current);
+          return pageForFlow(res, title, body, current);
         }
         if (resolution.kind === "selection-required") {
           response.commitCookies(res);
@@ -581,8 +581,8 @@ export function mountEmailLogin({
         return authenticated(req, res, flow, browser, resolution.account, {
           identity,
         });
-      const body = await signupForm(flow, browser);
-      return pageForFlow(res, "Create your account", body, flow);
+      const { title, body } = await signupForm(flow, browser);
+      return pageForFlow(res, title, body, flow);
     }
     if (flow.consentDid) {
       const account = await getFreshDeviceAccount(

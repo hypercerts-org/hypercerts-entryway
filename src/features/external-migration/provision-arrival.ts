@@ -66,10 +66,14 @@ type ProvisionBackend = {
 };
 
 type PlacementPort = {
-  read(
-    owner: OperationClaim,
-  ): Promise<
-    | { id: string; host_id: string; revision: number; public_target: string }
+  read(owner: OperationClaim): Promise<
+    | {
+        id: string;
+        host_id: string;
+        revision: number;
+        public_target: string;
+        state: string;
+      }
     | undefined
   >;
   beginFirstDispatch(
@@ -236,6 +240,24 @@ async function prepareAllocation(
   return registryReservation;
 }
 
+/** This arrival's own staged creation receipt, whether or not it settled. */
+function readStagedCreationReceipt(
+  ctx: ProvisionContext,
+  saved: ArrivalRecord,
+  effectCid: string,
+) {
+  return ctx.receipts.readExternal(ctx.owner, {
+    step: "incoming-creation",
+    target: saved.endpoint,
+    method: incomingCreationMethod,
+    intentDigest: requestDigest({
+      did: saved.did,
+      cid: effectCid,
+      step: "incoming-creation",
+    }),
+  });
+}
+
 async function recordDestinationKey(
   ctx: ProvisionContext,
   saved: ArrivalRecord,
@@ -259,10 +281,10 @@ async function recordDestinationKey(
     },
   );
   if (result.kind === "reconciliation-required")
-    return pending("The reserved key requires recovery");
+    return pending("The saved repository key requires recovery");
   const updated = (await ctx.read()).arrival;
   if (!updated.signingKey)
-    return pending("The reserved repository key is not durable");
+    return pending("The saved repository key is not durable");
   return updated;
 }
 
@@ -381,70 +403,80 @@ async function reserveFreshDestination(
       resume: (value) => signingKeyResult.resume(value),
     },
   );
-  // A non-staged creation names the reserved KEM key in the saved move. A
-  // staged account is created without a move, so its own key is read later.
-  const reservedKem = saved.staged
-    ? null
-    : await ctx.ownership.dispatch(
-        {
-          step: "incoming-kem-reservation",
-          target: saved.endpoint,
-          method: "com.atproto.server.reserveKemKey",
-          intent: { did: saved.did, pdsId: saved.pdsId },
-          ...(ctx.target.authorizeAttempt
-            ? { authorizeAttempt: ctx.target.authorizeAttempt }
-            : {}),
-        },
-        {
-          send: async () => ({
-            kemKey: (await ctx.target.reserveKemKey()) ?? null,
-          }),
-          project: (value) => kemKeyResult.project(value),
-          resume: (value) => kemKeyResult.resume(value),
-          observe: () => Promise.resolve({ state: "replay-safe" as const }),
-        },
-      );
+  // The saved move names the reserved KEM key alongside the repository key.
+  const reservedKem = await ctx.ownership.dispatch(
+    {
+      step: "incoming-kem-reservation",
+      target: saved.endpoint,
+      method: "com.atproto.server.reserveKemKey",
+      intent: { did: saved.did, pdsId: saved.pdsId },
+      ...(ctx.target.authorizeAttempt
+        ? { authorizeAttempt: ctx.target.authorizeAttempt }
+        : {}),
+    },
+    {
+      send: async () => ({
+        kemKey: (await ctx.target.reserveKemKey()) ?? null,
+      }),
+      project: (value) => kemKeyResult.project(value),
+      resume: (value) => kemKeyResult.resume(value),
+      observe: () => Promise.resolve({ state: "replay-safe" as const }),
+    },
+  );
   return recordDestinationKey(ctx, saved, {
     signingKey: reserved.signingKey,
-    ...(reservedKem?.kemKey ? { kemKey: reservedKem.kemKey } : {}),
+    ...(reservedKem.kemKey ? { kemKey: reservedKem.kemKey } : {}),
   });
 }
 
-async function ensureReservedKey(
+/** A staged return to the host the account departed from adopts the actor it
+ * left there. An actor this arrival created itself is never adopted. */
+async function isRetainedActorReturn(
   ctx: ProvisionContext,
-  initial: ArrivalAggregate,
   saved: ArrivalRecord,
-  move: ArrivalSignedOperationRecord | undefined,
-  directoryHead: string,
-  creationHead: string,
+  effectCid: string,
   readAccount?: (
     did: string,
   ) => Promise<{ status: string; pdsId: string } | null>,
-): Promise<ArrivalRecord> {
-  if (saved.signingKey) return saved;
-  const existingAccount = readAccount ? await readAccount(saved.did) : null;
-  const sameHostDeparted =
-    Boolean(saved.staged) &&
-    existingAccount?.status === "departed" &&
-    existingAccount.pdsId === saved.pdsId;
-  const retainedActor = sameHostDeparted ? await ctx.target.inspect() : null;
-  if (retainedActor)
-    return adoptRetainedDestination(
-      ctx,
-      initial,
-      saved,
-      move,
-      directoryHead,
-      creationHead,
-    );
-  return reserveFreshDestination(
+): Promise<boolean> {
+  if (!saved.staged || !readAccount) return false;
+  const existingAccount = await readAccount(saved.did);
+  if (
+    existingAccount?.status !== "departed" ||
+    existingAccount.pdsId !== saved.pdsId
+  )
+    return false;
+  if (await readStagedCreationReceipt(ctx, saved, effectCid)) return false;
+  return Boolean(await ctx.target.inspect());
+}
+
+/** A staged account is created without a PLC operation, so no key is reserved:
+ * the destination installs its own repository key, recorded once creation is
+ * observed. Until then the creation request is the arrival's first dispatch
+ * and carries the placement fence. Returns the reservation to fence, or
+ * undefined once creation was dispatched. */
+async function prepareStagedCreation(
+  ctx: ProvisionContext,
+  initial: ArrivalAggregate,
+  saved: ArrivalRecord,
+  directoryHead: string,
+  creationHead: string,
+  effectCid: string,
+): Promise<string | undefined> {
+  if (await readStagedCreationReceipt(ctx, saved, effectCid)) return undefined;
+  const registryReservation = await prepareAllocation(
     ctx,
     initial,
     saved,
-    move,
+    undefined,
     directoryHead,
     creationHead,
   );
+  // A placement dispatched by anything but this creation (an interrupted key
+  // reservation from an earlier release) needs operator reconciliation.
+  if (registryReservation.state !== "reserved")
+    return pending("The saved destination reservation was already dispatched");
+  return registryReservation.id;
 }
 
 /** dispatch owns isolation/drain approval. Association runs before the remote
@@ -457,9 +489,14 @@ async function dispatchDestinationEffect(
   effectCid: string,
   step: DestinationStep,
   method: string,
-  send: () => Promise<void>,
-  observe: () => Promise<EffectState>,
+  effect: {
+    send: () => Promise<void>;
+    observe: () => Promise<EffectState>;
+    /** Set only when this effect is the arrival's first request to the host. */
+    registryReservationId?: string | undefined;
+  },
 ): Promise<void> {
+  const { send, observe, registryReservationId } = effect;
   const intent = { did: saved.did, cid: effectCid, step };
   const descriptor = {
     step,
@@ -494,6 +531,20 @@ async function dispatchDestinationEffect(
         ? { authorizeAttempt: ctx.target.authorizeAttempt }
         : {}),
       ...(validate ? { beforeFirst: () => validate() } : {}),
+      // A fresh staged creation is the arrival's first request to the host.
+      ...(registryReservationId
+        ? {
+            authorizeFirst: (
+              claim: OperationClaim,
+              descriptor: ExternalAttemptInput,
+            ) =>
+              ctx.placement.beginFirstDispatch(
+                claim,
+                registryReservationId,
+                descriptor,
+              ),
+          }
+        : {}),
     },
     {
       send: async () => {
@@ -568,29 +619,31 @@ async function provisionReusedDestination(
     return pending("The retained destination account is not ready for binding");
 }
 
+/** Creates the deactivated staged account, then records the repository key the
+ * destination installed. The key is compared with any saved one in storage,
+ * which records a difference for recovery instead of accepting it. */
 async function provisionStagedDestination(
   ctx: ProvisionContext,
+  initial: ArrivalAggregate,
   saved: ArrivalRecord,
-  account: InspectedAccount,
   creationHead: string,
+  directoryHead: string,
   effectCid: string,
-): Promise<void> {
+): Promise<ArrivalRecord> {
+  const account = await inspectDestinationAccount(ctx.target, saved);
+  const registryReservationId = saved.signingKey
+    ? undefined
+    : await prepareStagedCreation(
+        ctx,
+        initial,
+        saved,
+        directoryHead,
+        creationHead,
+        effectCid,
+      );
   if (!account) ctx.target.assertStagingEnabled();
   // An existing actor can only be reconciled against our earlier dispatch.
-  const intent = {
-    did: saved.did,
-    cid: effectCid,
-    step: "incoming-creation",
-  };
-  if (
-    account &&
-    !(await ctx.receipts.readExternal(ctx.owner, {
-      step: "incoming-creation",
-      target: saved.endpoint,
-      method: incomingCreationMethod,
-      intentDigest: requestDigest(intent),
-    }))
-  )
+  if (account && !(await readStagedCreationReceipt(ctx, saved, effectCid)))
     return pending(
       "A destination account already exists without a creation receipt",
     );
@@ -603,7 +656,7 @@ async function provisionStagedDestination(
     const observed = await inspectDestinationAccount(ctx.target, saved);
     if (!observed) return "unapplied";
     return observed.deactivated &&
-      (await ctx.target.installedSigningKey()) === saved.signingKey
+      (await readStagedCreationReceipt(ctx, saved, effectCid))
       ? "applied"
       : "diverged";
   };
@@ -613,15 +666,21 @@ async function provisionStagedDestination(
     effectCid,
     "incoming-creation",
     incomingCreationMethod,
-    async () => {
-      if ((await observeStage()) !== "unapplied")
-        return pending(
-          "Staging requires the unchanged source and an absent destination",
-        );
-      await ctx.target.create();
+    {
+      send: async () => {
+        if ((await observeStage()) !== "unapplied")
+          return pending(
+            "Staging requires the unchanged source and an absent destination",
+          );
+        await ctx.target.create();
+      },
+      observe: observeStage,
+      registryReservationId,
     },
-    observeStage,
   );
+  return recordDestinationKey(ctx, saved, {
+    signingKey: await ctx.target.installedSigningKey(),
+  });
 }
 
 async function ensureSignedLegacyMove(
@@ -716,28 +775,30 @@ async function dispatchLegacyCreation(
     savedMove.cid,
     "incoming-creation",
     incomingCreationMethod,
-    async () => {
-      const before = await inspectDestinationAccount(ctx.target, saved);
-      if (before) {
-        if (!(await isLegacyCreationApplied(ctx, saved, savedMove.cid)))
-          return pending("The exact saved move is not canonical");
-        return;
-      }
-      const head = await readIncomingObservation(ctx.client, saved.did);
-      if (head.sourcePlcHead !== creationHead)
-        return pending("Creation requires the exact canonical handoff");
-      await ctx.target.create(savedMove.operation);
-    },
-    async () => {
-      if (await isLegacyCreationApplied(ctx, saved, savedMove.cid))
-        return "applied";
-      // Only the saved handoff as head with no backend account proves that
-      // creation did not take effect; anything else needs investigation.
-      const head = await readIncomingObservation(ctx.client, saved.did);
-      return head.sourcePlcHead === creationHead &&
-        !(await inspectDestinationAccount(ctx.target, saved))
-        ? "unapplied"
-        : "diverged";
+    {
+      send: async () => {
+        const before = await inspectDestinationAccount(ctx.target, saved);
+        if (before) {
+          if (!(await isLegacyCreationApplied(ctx, saved, savedMove.cid)))
+            return pending("The exact saved move is not canonical");
+          return;
+        }
+        const head = await readIncomingObservation(ctx.client, saved.did);
+        if (head.sourcePlcHead !== creationHead)
+          return pending("Creation requires the exact canonical handoff");
+        await ctx.target.create(savedMove.operation);
+      },
+      observe: async () => {
+        if (await isLegacyCreationApplied(ctx, saved, savedMove.cid))
+          return "applied";
+        // Only the saved handoff as head with no backend account proves that
+        // creation did not take effect; anything else needs investigation.
+        const head = await readIncomingObservation(ctx.client, saved.did);
+        return head.sourcePlcHead === creationHead &&
+          !(await inspectDestinationAccount(ctx.target, saved))
+          ? "unapplied"
+          : "diverged";
+      },
     },
   );
 }
@@ -755,21 +816,23 @@ async function dispatchLegacyPause(
     moveCid,
     "incoming-pause",
     "com.atproto.admin.updateSubjectStatus",
-    async () => {
-      if (!(await isLegacyCreationApplied(ctx, saved, moveCid)))
-        return pending("The exact saved move is not canonical");
-      if (!(await inspectDestinationAccount(ctx.target, saved))?.deactivated)
-        await ctx.target.pause();
-    },
-    async () => {
-      if (!(await isLegacyCreationApplied(ctx, saved, moveCid)))
-        return "diverged";
-      // Pausing is idempotent: an active destination means the pause did not
-      // take effect and may be sent again.
-      return (await inspectDestinationAccount(ctx.target, saved))
-        ?.deactivated === true
-        ? "applied"
-        : "unapplied";
+    {
+      send: async () => {
+        if (!(await isLegacyCreationApplied(ctx, saved, moveCid)))
+          return pending("The exact saved move is not canonical");
+        if (!(await inspectDestinationAccount(ctx.target, saved))?.deactivated)
+          await ctx.target.pause();
+      },
+      observe: async () => {
+        if (!(await isLegacyCreationApplied(ctx, saved, moveCid)))
+          return "diverged";
+        // Pausing is idempotent: an active destination means the pause did not
+        // take effect and may be sent again.
+        return (await inspectDestinationAccount(ctx.target, saved))
+          ?.deactivated === true
+          ? "applied"
+          : "unapplied";
+      },
     },
   );
 }
@@ -921,42 +984,54 @@ async function runArrivalProvisioning(
     target: deps.backend(saved),
     read,
   };
-  saved = await ensureReservedKey(
-    ctx,
-    initial,
-    saved,
-    move,
-    directory.sourcePlcHead,
-    creationHead,
-    deps.readAccount,
-  );
-  const signingKey = saved.signingKey;
-  if (!signingKey) return pending("The reserved repository key is not durable");
-  const account = saved.staged?.reusedDestination
-    ? null
-    : await inspectDestinationAccount(ctx.target, saved);
   const effectCid = saved.staged?.creationPlcHead ?? creationHead;
+  if (
+    !saved.signingKey &&
+    (await isRetainedActorReturn(ctx, saved, effectCid, deps.readAccount))
+  )
+    saved = await adoptRetainedDestination(
+      ctx,
+      initial,
+      saved,
+      move,
+      directory.sourcePlcHead,
+      creationHead,
+    );
   if (saved.staged?.reusedDestination)
     await provisionReusedDestination(ctx, saved, creationHead);
   else if (saved.staged)
-    await provisionStagedDestination(
+    saved = await provisionStagedDestination(
       ctx,
+      initial,
       saved,
-      account,
       creationHead,
+      directory.sourcePlcHead,
       effectCid,
     );
-  else
+  else {
+    if (!saved.signingKey)
+      saved = await reserveFreshDestination(
+        ctx,
+        initial,
+        saved,
+        move,
+        directory.sourcePlcHead,
+        creationHead,
+      );
+    const signingKey = saved.signingKey;
+    if (!signingKey)
+      return pending("The reserved repository key is not durable");
     await provisionLegacyDestination(ctx, {
       initial,
       saved,
       signingKey,
-      initialAccount: account,
+      initialAccount: await inspectDestinationAccount(ctx.target, saved),
       handoff,
       existingMove: move,
       creationHead,
       directoryHead: directory.sourcePlcHead,
     });
+  }
   const result = await deps.bindPending({
     owner,
     expectedVersion: (await read()).arrival.version,

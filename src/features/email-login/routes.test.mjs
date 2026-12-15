@@ -592,7 +592,7 @@ async function verificationFixture(
     forms: createLoginForms(flows),
     async signupForm() {
       if (stage === "signup") await gate.pause();
-      return "Signup form";
+      return { title: "Create your account", body: "Signup form" };
     },
     getAccountSecurity: () => ({
       async assertLoginEmail(identity) {

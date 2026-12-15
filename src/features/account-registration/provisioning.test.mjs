@@ -18,6 +18,7 @@ import {
 } from "../../../tests/support/account-fixture.mjs";
 import { seedRegistry } from "../../../tests/support/registry-fixture.mjs";
 import { createAccountAccess } from "../../../dist/src/accounts/account-access.mjs";
+import { createSignupForm } from "../../../dist/src/features/account-registration/page.mjs";
 import {
   failureTrigger,
   query,
@@ -150,6 +151,118 @@ test("registration cannot acquire an already active unbound row by verified emai
     ),
     { code: "AccountMismatch" },
   );
+});
+
+test("registration never creates a new DID with a departed account's email", async (t) => {
+  const f = await fixture(t);
+  const departed = {
+    ...alice,
+    did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+    emailVerified: true,
+    status: "active",
+  };
+  await insertPlacedAccount(f, departed);
+  // Settlement alone writes `departed`; the generic writers refuse it.
+  await query(
+    f.db,
+    "UPDATE accounts SET status = 'departed' WHERE did = ?",
+    [departed.did],
+    "run",
+  );
+  // The departed owner signs in unbound to return the account; the same
+  // verified identity may not register a fresh DID under its email.
+  const userId = "departed-owner";
+  await verifiedUser(f.db, userId, alice.email);
+  const callsBeforeAttempt = f.calls.length;
+  for (const input of [
+    alice,
+    { ...alice, handle: "fresh.entryway.atmosbox.test" },
+  ])
+    await assert.rejects(
+      f.accounts.create({
+        ...input,
+        registrationIdentity: {
+          kind: "better-auth",
+          userId,
+          email: alice.email,
+          emailVerified: true,
+        },
+      }),
+      { status: 409 },
+    );
+  assert.equal(f.calls.length, callsBeforeAttempt);
+  assert.deepEqual(
+    (await f.accounts.storage.listAccounts()).map(({ did, status }) => ({
+      did,
+      status,
+    })),
+    [{ did: departed.did, status: "departed" }],
+  );
+  assert.deepEqual(await f.accounts.storage.getEmailClaim(alice.email), {
+    did: departed.did,
+    purpose: "primary",
+  });
+  assert.equal(await f.accounts.storage.getVerifiedBinding(departed.did), null);
+});
+
+test("a departed email gets the return notice instead of a signup form, even when shared", async (t) => {
+  const f = await fixture(t);
+  const signupForm = createSignupForm({
+    db: f.db,
+    accounts: f.accounts,
+    config: { handleDomains: [".entryway.atmosbox.test"] },
+  });
+  const solo = {
+    ...alice,
+    did: "did:plc:cccccccccccccccccccccccc",
+    email: "solo@example.com",
+    handle: "solo.entryway.atmosbox.test",
+  };
+  const shared = [
+    { ...alice, did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa" },
+    {
+      ...alice,
+      did: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+      email: "sibling@example.com",
+      handle: "sibling.entryway.atmosbox.test",
+    },
+  ];
+  for (const account of [solo, ...shared])
+    await insertPlacedAccount(f, {
+      ...account,
+      emailVerified: true,
+      status: "active",
+    });
+  // Whole-PDS joining may leave several DIDs sharing one primary email.
+  const [, sibling] = shared;
+  await f.db.transact(async () => {
+    const row = await f.accounts.get(sibling.did);
+    await f.accounts.storage.releaseEmail(
+      sibling.email,
+      sibling.did,
+      "primary",
+    );
+    await f.accounts.storage.saveAccount({ ...row, email: alice.email });
+    await f.accounts.storage.reserveEmail(alice.email, sibling.did, "primary");
+  });
+  for (const { did } of [solo, ...shared])
+    await query(
+      f.db,
+      "UPDATE accounts SET status = 'departed' WHERE did = ?",
+      [did],
+      "run",
+    );
+  assert.equal((await f.accounts.storage.listByEmail(alice.email)).length, 2);
+  for (const email of [solo.email, alice.email]) {
+    const { title, body: html } = await signupForm(
+      { id: "flow", authEmail: email },
+      {},
+    );
+    assert.equal(title, "Return your account");
+    assert.match(html, /href="\/incoming"/);
+    assert.match(html, /bring that account back with an incoming migration/);
+    assert.doesNotMatch(html, /action="\/auth\/account"/);
+  }
 });
 
 test("ordinary registration fails closed when an email maps to multiple established DIDs", async (t) => {

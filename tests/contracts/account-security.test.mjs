@@ -26,6 +26,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { eq } from "drizzle-orm";
 import express from "express";
 import { exportJWK, generateKeyPair } from "jose";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
@@ -781,6 +782,22 @@ test("login validation requires repair for an email-matched account without a bi
   assert.deepEqual(await f.security.assertLoginEmail(identity), {
     kind: "unbound",
   });
+  // A departed account is history: its verified owner signs in unbound to
+  // return it through incoming migration. Settlement alone writes `departed`.
+  const where = eq(f.db.tables.accounts.did, f.alice.did);
+  const [stored] = await f.db.read("accounts", { where, limit: 1 });
+  await f.db.update(
+    "accounts",
+    {
+      status: "departed",
+      data: JSON.stringify({ ...JSON.parse(stored.data), status: "departed" }),
+    },
+    where,
+  );
+  assert.deepEqual(await f.security.assertLoginEmail(identity), {
+    kind: "unbound",
+  });
+  assert.equal(await f.accounts.storage.getVerifiedBinding(f.alice.did), null);
   assert.deepEqual(await f.accounts.storage.getEmailClaim(f.alice.email), {
     did: f.alice.did,
     purpose: "primary",
