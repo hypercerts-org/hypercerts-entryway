@@ -1,4 +1,4 @@
-import { decodeProtectedHeader } from "jose";
+import { decodeJwt, decodeProtectedHeader } from "jose";
 import { verifyJwt } from "@atproto/xrpc-server";
 import { getVerificationMaterial } from "@atproto/common";
 import { getDidKeyFromMultibase } from "@atproto/identity";
@@ -219,25 +219,57 @@ export async function createProtocolRouting({
           scope: credential.scope,
         };
       } else {
-        const payload = await verifyJwt(
-          token,
-          config.serviceDid,
-          nsid,
-          async (iss) => {
-            if (iss.includes("#"))
-              throw new Error("Unsupported signing identity");
-            const doc = await accounts.plcClient.getDocument(iss);
-            const material = getVerificationMaterial(doc, "atproto");
-            if (!material) throw new Error("Missing signing key");
-            return getDidKeyFromMultibase(material);
-          },
-        );
+        let payload;
+        let retainedSource = false;
+        try {
+          payload = await verifyJwt(
+            token,
+            config.serviceDid,
+            nsid,
+            async (iss) => {
+              if (iss.includes("#"))
+                throw new Error("Unsupported signing identity");
+              const doc = await accounts.plcClient.getDocument(iss);
+              const material = getVerificationMaterial(doc, "atproto");
+              if (!material) throw new Error("Missing signing key");
+              return getDidKeyFromMultibase(material);
+            },
+          );
+        } catch (error) {
+          // After a public departure the retained source PDS forwards the
+          // tool's deactivation signed with the former repository key, which
+          // the moved DID document no longer names. Only that deactivation
+          // may verify against the key of the last operation on the managed
+          // host; every other method still needs the current key.
+          if (method !== "deactivateAccount") throw error;
+          // Read the directory only for a token that could otherwise pass:
+          // right audience and method, not yet expired.
+          const { iss, aud, lxm, exp } = decodeJwt(token);
+          const retainedKey =
+            typeof iss === "string" &&
+            !iss.includes("#") &&
+            aud === config.serviceDid &&
+            lxm === nsid &&
+            Number.isInteger(exp) &&
+            exp > Math.floor(Date.now() / 1000)
+              ? await accounts.retainedSourceSigningKey(iss)
+              : null;
+          if (!retainedKey) throw error;
+          payload = await verifyJwt(
+            token,
+            config.serviceDid,
+            nsid,
+            async () => retainedKey,
+          );
+          retainedSource = true;
+        }
         did = payload.iss;
         req.auth = {
           did,
           kind: "legacy",
           authenticatedAt: new Date(payload.iat * 1000),
           service: true,
+          ...(retainedSource ? { retainedSource } : {}),
         };
         const now = Math.floor(Date.now() / 1000);
         if (

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Secp256k1Keypair } from "@atproto/crypto";
+import { createServiceJwt } from "@atproto/xrpc-server";
 import * as plc from "@did-plc/lib";
 import { eq } from "drizzle-orm";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
@@ -330,6 +331,8 @@ async function fixture(
     postMoveHandleUpdate,
     pdsCalls,
     plcCalls,
+    oldRepo,
+    newRepo,
     userRecoveryDid: userRecovery.did(),
     offlineDid: recovery.did(),
     hotDid: hot.did(),
@@ -701,6 +704,72 @@ for (const [label, offsetMs] of [
     assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), []);
   });
 }
+
+test("a retained source deactivates its own account with the former repository key only after the DID left the fleet", async (t) => {
+  const f = await fixture(t);
+  const serviceDid = "did:web:entryway.example.test";
+  // The directory document already names the destination's repository key.
+  f.accounts.plcClient.getDocument = async () =>
+    plc.formatDidDoc({
+      did: f.did,
+      alsoKnownAs: [],
+      rotationKeys: [],
+      verificationMethods: { atproto: f.newRepo.did() },
+      services: {},
+    });
+  const routing = await createProtocolRouting({
+    app: {},
+    db: f.db,
+    config: {
+      issuer: "https://entryway.example.test",
+      serviceDid,
+      adminPassword: "admin-password",
+    },
+    accounts: f.accounts,
+    accountAccess: {},
+    oauth: { provider: {}, stores: {} },
+    legacy: {},
+  });
+  let lastRequest;
+  const serviceRequest = async (keypair, lxm) => {
+    const jwt = await createServiceJwt({
+      iss: f.did,
+      aud: serviceDid,
+      lxm,
+      keypair,
+    });
+    lastRequest = { headers: { authorization: `Bearer ${jwt}` }, body: {} };
+    return routing.authenticate(lastRequest, lxm);
+  };
+  const deactivate = "com.atproto.server.deactivateAccount";
+  const refused = { status: 401, error: "InvalidToken" };
+
+  // Head on the managed host: the former key is never substituted.
+  f.setPlcReply(() => [...f.managedHistory]);
+  await assert.rejects(serviceRequest(f.oldRepo, deactivate), refused);
+
+  // Head moved to the destination: only the deactivation verifies, and only
+  // with the key of the last operation on the managed host.
+  f.setPlcReply(() => [...f.managedHistory, f.move]);
+  const account = await serviceRequest(f.oldRepo, deactivate);
+  assert.equal(account.did, f.did);
+  // The route refuses deleteAfter for requests marked as a retained source.
+  assert.equal(lastRequest.auth.retainedSource, true);
+  await assert.rejects(
+    serviceRequest(f.oldRepo, "com.atproto.server.getSession"),
+    refused,
+  );
+  await assert.rejects(
+    serviceRequest(await Secp256k1Keypair.create(), deactivate),
+    refused,
+  );
+  // The destination's current key still verifies through the normal path.
+  assert.equal((await serviceRequest(f.newRepo, deactivate)).did, f.did);
+  assert.equal(lastRequest.auth.retainedSource, undefined);
+  // A departed account never takes the former key.
+  assert.equal((await f.accounts.observeDeparture(f.did)).kind, "applied");
+  await assert.rejects(serviceRequest(f.oldRepo, deactivate), refused);
+});
 
 test("non-qualifying account classes (moved/returned, incoming arrival, user-signed) persist a hold on departure signal without revoking credentials", async (t) => {
   await t.test(
