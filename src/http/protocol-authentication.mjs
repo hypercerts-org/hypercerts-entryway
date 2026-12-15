@@ -261,7 +261,7 @@ export async function createProtocolRouting({
             nsid,
             async () => retainedKey,
           );
-          retainedSource = true;
+          retainedSource = retainedKey;
         }
         did = payload.iss;
         req.auth = {

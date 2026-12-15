@@ -52,6 +52,33 @@ test("the former key is the last operation on the account's managed host once th
     ),
     "did:key:former",
   );
+  // A destination re-spelled by host case or default port is the same one;
+  // its path still has to match.
+  const pathed = "https://destination.example.test/pds";
+  assert.equal(
+    retainedSourceSigningKey(
+      observation([
+        [op(source, "did:key:former")],
+        [op(pathed, "did:key:destination")],
+        [op("https://DESTINATION.example.test:443/pds", "did:key:rotated")],
+      ]),
+      source,
+      managed,
+    ),
+    "did:key:former",
+  );
+  assert.equal(
+    retainedSourceSigningKey(
+      observation([
+        [op(source, "did:key:former")],
+        [op(`${pathed}/other`, "did:key:destination")],
+        [op(pathed, "did:key:rotated")],
+      ]),
+      source,
+      managed,
+    ),
+    null,
+  );
   // A nullified operation on the managed host is not history.
   assert.equal(
     retainedSourceSigningKey(

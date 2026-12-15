@@ -9,7 +9,9 @@ export function createStatusChange({
   assertNoMigration,
   admin,
 }) {
-  const setStatus = (did, status, { deleteAfter } = {}) =>
+  // `confirm` re-checks request authority under the account's lock, after
+  // the row is read and before the PDS or the row changes.
+  const setStatus = (did, status, { deleteAfter, confirm } = {}) =>
     serialized(
       did,
       async () => {
@@ -17,6 +19,12 @@ export function createStatusChange({
         const row = await get(did);
         if (!row || row.status === "deleted" || row.status === "departed")
           throw new HttpError(404, "AccountNotFound", "Account not found");
+        if (confirm && !(await confirm()))
+          throw new HttpError(
+            401,
+            "InvalidToken",
+            "Token no longer authorizes this account",
+          );
         if (!["active", "deactivated"].includes(status))
           throw new HttpError(400, "InvalidStatus", "Invalid status");
         if (deleteAfter && !Number.isFinite(Date.parse(deleteAfter)))

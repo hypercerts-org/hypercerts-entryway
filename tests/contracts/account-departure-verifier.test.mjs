@@ -753,8 +753,9 @@ test("a retained source deactivates its own account with the former repository k
   f.setPlcReply(() => [...f.managedHistory, f.move]);
   const account = await serviceRequest(f.oldRepo, deactivate);
   assert.equal(account.did, f.did);
-  // The route refuses deleteAfter for requests marked as a retained source.
-  assert.equal(lastRequest.auth.retainedSource, true);
+  // The route refuses deleteAfter for requests marked as a retained source
+  // and re-checks this key under the status lock.
+  assert.equal(lastRequest.auth.retainedSource, f.oldRepo.did());
   await assert.rejects(
     serviceRequest(f.oldRepo, "com.atproto.server.getSession"),
     refused,

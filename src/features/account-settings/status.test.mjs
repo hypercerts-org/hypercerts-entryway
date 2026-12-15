@@ -25,3 +25,25 @@ test("interrupted status callbacks reconcile and repeated boolean transitions st
     "complete",
   );
 });
+
+test("a status change whose authority no longer holds under the lock changes neither the PDS nor the account", async (t) => {
+  const statusCalls = [];
+  const { accounts } = await fixture(t, ({ method }) => {
+    if (method === "com.atproto.admin.updateSubjectStatus")
+      statusCalls.push(method);
+  });
+  const account = await accounts.create(alice);
+  await assert.rejects(
+    accounts.setStatus(account.did, "deactivated", {
+      confirm: async () => false,
+    }),
+    { status: 401, error: "InvalidToken" },
+  );
+  assert.deepEqual(statusCalls, []);
+  assert.equal((await accounts.get(account.did)).status, "active");
+  await accounts.setStatus(account.did, "deactivated", {
+    confirm: async () => true,
+  });
+  assert.equal(statusCalls.length, 1);
+  assert.equal((await accounts.get(account.did)).status, "deactivated");
+});

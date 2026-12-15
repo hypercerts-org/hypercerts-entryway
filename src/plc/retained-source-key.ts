@@ -35,12 +35,24 @@ export function retainedSourceSigningKey(
     const { operation } = surviving[index]!;
     if (operation.type !== "plc_operation") return null;
     const endpoint = operation.services.atproto_pds?.endpoint;
-    if (matchesManagedPlcEndpoint(endpoint, headEndpoint)) continue;
+    if (sameEndpoint(endpoint, headEndpoint)) continue;
     return matchesManagedPlcEndpoint(endpoint, sourcePlcEndpoint)
       ? (operation.verificationMethods.atproto ?? null)
       : null;
   }
   return null;
+}
+
+/** The same outside destination, however its origin is spelled (host case,
+ * default port, root slash); the path must match exactly. */
+function sameEndpoint(endpoint: unknown, expected: string): boolean {
+  if (typeof endpoint !== "string") return false;
+  if (endpoint === expected) return true;
+  return (
+    URL.canParse(endpoint) &&
+    URL.canParse(expected) &&
+    new URL(endpoint).href === new URL(expected).href
+  );
 }
 
 export type RetainedSourceKeyLookupDependencies = {
