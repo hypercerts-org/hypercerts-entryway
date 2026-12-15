@@ -291,6 +291,16 @@ Key setup details:
 - Run `npm run hooks:install` once locally to install the Entryway pre-commit launcher (not run in CI). It invokes Lefthook's shared `entryway-checks` jobs against the working tree without stashing, and refuses to overwrite an existing custom hook or configured `core.hooksPath`.
 - `npm run build` compiles Svelte SSR entries into `dist/ssr`; run it before contract tests that load renderers. ESLint and Svelte check dependencies stay isolated under `scripts/lint`.
 
+### Measure several nodes on one database
+
+`tests/contracts/multi-node-measurement.test.mjs` measures what one, two and three Entryway node processes cost on the shared authority lock, with 2 and 20 registered hosts and pool sizes of 10 and 3. It is skipped unless `MULTI_NODE_MEASURE=1` and the backend is PostgreSQL. Run it alone, with no other database work on the machine:
+
+```sh
+MULTI_NODE_MEASURE=1 DATABASE_CONTRACT_CONCURRENCY=1 DATABASE_DOMAIN=registry npm run test:pg
+```
+
+The command also runs the rest of the `registry` domain. The measurement prints one JSON document and writes it to `tests/artifacts/multi-node-measurement.json`. It asserts no threshold. Put the numbers in the pull request with the conditions the document records, never in the repository.
+
 ### Database domain matrix and live CI reproduction
 
 Database contracts are partitioned by `tests/support/database-domains.mjs`. SQLite contracts run unfiltered natively in `npm run test:unit` (CI `checks`), and PostgreSQL contracts run in parallel in `database-pg` against a standalone PostgreSQL service container (locally via `npm run test:pg`). The one-node PostgreSQL application profile runs in the `profiles` matrix (`postgresql-profile`).

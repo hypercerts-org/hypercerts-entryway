@@ -84,6 +84,17 @@ Better Auth's public Drizzle adapter runs inside the same physical transaction c
 - **PostgreSQL.** Pins one client per transaction and acquires an advisory transaction lock for multi-statement authority mutations. Shared authority transactions — including Better Auth adapter calls inside them — explicitly set `READ COMMITTED`, overriding any non-default session isolation level. A waiting transaction therefore reads the preceding holder's commit in subsequent statements instead of retaining a stale `REPEATABLE READ` snapshot. Authority writes serialize while independent connections continue reading committed state.
 - **Graceful close.** Closing the database rejects new work and drains admitted transactions before closing the driver or connection pool.
 
+### Several nodes on one database
+
+Every PostgreSQL authority transaction takes the same advisory lock for its schema, on every node. Several nodes therefore add availability, not write throughput:
+
+- **Writes are serialized across the deployment.** Authority writes from all nodes queue on one lock. A transaction waiting for it keeps its pooled connection until it commits or rolls back, so when every pooled connection of a node is waiting, reads on that node wait too.
+- **Every node runs every background worker.** Health sweep, health notices and health sampling run every `PDS_HEALTH_INTERVAL_MS`; reconciliation, host drain and mail run every 30 seconds. Nodes coordinate through claims in the database, so a host is probed, a mail row delivered and a drain move admitted once, not once per node; a PostgreSQL contract runs each worker in three processes on one schema to check this.
+- **Idle work still takes the lock.** Each worker pass opens short authority transactions even when it finds nothing to do, and health sampling does so for every registered host. Lock traffic at idle therefore grows with the number of nodes and, for sampling, with the number of hosts, and other writes wait behind it.
+- **A starting node holds the lock while it checks migrations**, also on an already-migrated schema, so writes on the other nodes wait until its check ends.
+
+The settings that change this cost are `PDS_HEALTH_INTERVAL_MS` (how often the health workers run), `DATABASE_POOL_MAX` (how many connections a node can hold while waiting) and `OPERATION_LEASE_MS` (how soon another node takes over a crashed owner's operation). Background workers cannot be turned off on some nodes. The measurement command in [Testing](testing.md#measure-several-nodes-on-one-database) reports lock transactions per worker round, lock waits, write latency with and without worker load, connections per node and startup time for one to three nodes; its numbers hold only for the machine and database settings it reports with them.
+
 ### Token rotation and challenge invariants
 
 - **OAuth token rotation.** Rotation retains revocation-only links from historical token IDs to their successors, so delayed revocation invalidates the current token family while historical IDs remain unusable for access-token reads.

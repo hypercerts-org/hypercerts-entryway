@@ -7,6 +7,8 @@ import { openDatabase } from "../../dist/src/database/connection.js";
 import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
 import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.js";
 import { createPdsHealthStore } from "../../dist/src/database/drizzle/pds-health.js";
+import { createPdsHealthIncidents } from "../../dist/src/database/drizzle/pds-health-incidents.js";
+import { createPdsHealthSweep } from "../../dist/src/database/drizzle/pds-health-sweep.js";
 import { createPdsLifecycle } from "../../dist/src/database/drizzle/pds-lifecycle.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
 import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
@@ -14,12 +16,22 @@ import { createHostDrainer } from "../../dist/src/features/pds-registry/drain-ho
 import { createMailFeature } from "../../dist/src/mail/delivery.js";
 import { createPdsHealthSampler } from "../../dist/src/pds/registry-health-sampler.mjs";
 import { snapshotPdsRegistryVerifier } from "../../dist/src/pds/registry-targets.mjs";
+import pg from "pg";
 import { query } from "./database-inspection.mjs";
 
 /** The namespace the real move journals under; the drain store reads it. */
 const journal = "migration:history";
-let db, sample, mail, drainHosts;
+let db, sample, sweep, mail, drainHosts;
 let nextAnswer = 0;
+// Statements this process sends that take the authority lock. Counted at the
+// driver, so the measured code stays as production runs it.
+let lockStatements = 0;
+const send = pg.Client.prototype.query;
+pg.Client.prototype.query = function (statement, ...rest) {
+  const text = typeof statement === "string" ? statement : statement?.text;
+  if (text?.includes("pg_advisory_xact_lock")) lockStatements++;
+  return send.call(this, statement, ...rest);
+};
 const answers = new Map();
 
 /** Reports an event and resolves once the parent answers it. */
@@ -74,6 +86,10 @@ function registryWorkers(context) {
     trust,
   );
   const health = createPdsHealthStore(db);
+  sweep = createPdsHealthSweep(
+    db,
+    createPdsHealthIncidents(db, createMailOutbox(db), { hosts: {} }),
+  );
   const drains = createPdsDrainStore(
     db,
     createPdsLifecycle(db, registry, health, trust, verifier.policyFor),
@@ -139,6 +155,18 @@ process.on("message", async (message) => {
         break;
       case "drain":
         await drainHosts();
+        break;
+      case "loop":
+        // One round is one pass of each periodic worker a node runs on its
+        // timers, back to back, so the work done does not depend on speed.
+        lockStatements = 0;
+        for (let round = 0; round < args.rounds; round++) {
+          await sample();
+          await sweep.run();
+          await mail.retryPending();
+          await drainHosts();
+        }
+        result = { lockTransactions: lockStatements };
         break;
       case "close":
         await db.close();
