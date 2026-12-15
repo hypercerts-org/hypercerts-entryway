@@ -31,6 +31,11 @@ export function isTransientPartialHoldReason(reason: string): boolean {
   return TRANSIENT_PARTIAL_HOLD_REASONS.has(reason);
 }
 
+/** How long cooperative reconciliation waits for the source PDS to deactivate
+ * after the directory records the move, before holding the account. Tools
+ * deactivate the source seconds after submitting the move. */
+export const IN_FLIGHT_MOVE_DEFER_MS = 15 * 60_000;
+
 /** Match a PLC `atproto_pds` service endpoint against the host's canonical
  * managed PLC endpoint, tolerating legacy trailing-slash origin forms
  * (`https://host/` vs `https://host`) without accepting paths, queries,

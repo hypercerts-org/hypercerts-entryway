@@ -123,17 +123,17 @@ test("user-key recovery repoints to pds3, drops former KEM key, rotates out mana
   assert.deepEqual(verified.verificationMethodIds, ["atproto"]);
 
   // Current PLC directories serve `Multikey` instead of the legacy encoding.
-  const asMultikey = (key) => ({
-    ...applied.didDocument,
-    verificationMethod: [
-      {
-        id: `${fixture.did}#atproto`,
-        type: "Multikey",
-        controller: fixture.did,
-        publicKeyMultibase: key.did().slice("did:key:".length),
-      },
-    ],
+  const multikeyMethod = (key) => ({
+    id: `${fixture.did}#atproto`,
+    type: "Multikey",
+    controller: fixture.did,
+    publicKeyMultibase: key.did().slice("did:key:".length),
   });
+  const withMethods = (verificationMethod) => ({
+    ...applied.didDocument,
+    verificationMethod,
+  });
+  const asMultikey = (key) => withMethods([multikeyMethod(key)]);
   const resolvedInput = {
     did: fixture.did,
     documentData: applied.documentData,
@@ -146,14 +146,22 @@ test("user-key recovery repoints to pds3, drops former KEM key, rotates out mana
     ...resolvedInput,
     didDocument: asMultikey(destSigningKey),
   });
-  assert.throws(
-    () =>
-      verifyRecoveredDidState({
-        ...resolvedInput,
-        didDocument: asMultikey(fixture.sourceSigningKey),
-      }),
-    { message: "Resolved DID document #atproto key mismatch" },
-  );
+  for (const didDocument of [
+    asMultikey(fixture.sourceSigningKey),
+    withMethods([
+      multikeyMethod(destSigningKey),
+      multikeyMethod(fixture.sourceSigningKey),
+    ]),
+    withMethods([]),
+    withMethods([
+      { ...multikeyMethod(destSigningKey), publicKeyMultibase: "z-invalid" },
+    ]),
+  ]) {
+    assert.throws(
+      () => verifyRecoveredDidState({ ...resolvedInput, didDocument }),
+      { message: "Resolved DID document #atproto key mismatch" },
+    );
+  }
 
   // Entryway's hot key is rejected by PLC after rotation.
   const staleHotAttempt = await signCompetingOperation({

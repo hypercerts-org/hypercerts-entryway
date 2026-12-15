@@ -40,6 +40,8 @@ export class CustodyPlcClient extends plc.Client {
 export type AuditedCustodyRead = {
   observation: CustodyObservation;
   signedOperations: ReadonlyMap<string, plc.CompatibleOpOrTombstone>;
+  /** Directory-reported `createdAt` (epoch ms) of each audited operation. */
+  createdAtMs: ReadonlyMap<string, number>;
 };
 
 async function parseAuditEntry(did: string, raw: unknown) {
@@ -61,6 +63,7 @@ async function parseAuditEntry(did: string, raw: unknown) {
   return {
     cid: entry.cid,
     nullified: entry.nullified,
+    createdAtMs: Date.parse(entry.createdAt),
     signedOperation: entry.operation,
     operation,
   };
@@ -87,12 +90,14 @@ export async function validateAuditObservationWithSignedOps(
     const entries = [];
     const surviving: plc.CompatibleOpOrTombstone[] = [];
     const signedOperations = new Map<string, plc.CompatibleOpOrTombstone>();
+    const createdAtMs = new Map<string, number>();
     const seen = new Set<string>();
     for (const parsed of parsedEntries) {
       if (seen.has(parsed.cid)) throw new Error("envelope");
       seen.add(parsed.cid);
       if (!parsed.nullified) surviving.push(parsed.signedOperation);
       signedOperations.set(parsed.cid, parsed.signedOperation);
+      createdAtMs.set(parsed.cid, parsed.createdAtMs);
       entries.push({
         cid: parsed.cid,
         operation: parsed.operation,
@@ -111,6 +116,7 @@ export async function validateAuditObservationWithSignedOps(
     const at = new Date().toISOString();
     return {
       signedOperations,
+      createdAtMs,
       observation: {
         directory,
         did,

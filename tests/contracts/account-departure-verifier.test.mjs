@@ -11,6 +11,7 @@ import { createAccountStorage } from "../../dist/src/database/drizzle/account-st
 import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/migration-custody.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { assertNoPdsHostReferences } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
+import { IN_FLIGHT_MOVE_DEFER_MS } from "../../dist/src/plc/departure-key-policy.js";
 import { createOpportunisticDepartureObserver } from "../../dist/src/plc/opportunistic-departure.js";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 import {
@@ -616,17 +617,20 @@ test("partial move (source PDS deactivated while PLC still points at managed hos
   assert.equal(f.pdsCalls.length, 1);
 });
 
+const sourceStillActive = (f) => () =>
+  Response.json({
+    did: f.did,
+    handle: "account.example.test",
+    indexedAt: at,
+  });
+
 test("reconcile during a cooperative move's timing window defers, then settles once the source PDS deactivates", async (t) => {
   const f = await fixture(t);
-  // The tool has submitted the Entryway-signed operation; the source PDS is
-  // not yet deactivated.
-  f.setPdsReply(() =>
-    Response.json({
-      did: f.did,
-      handle: "account.example.test",
-      indexedAt: at,
-    }),
-  );
+  // The tool has just submitted the Entryway-signed operation; the source PDS
+  // is not yet deactivated.
+  const recentMove = { ...f.move, createdAt: new Date().toISOString() };
+  f.setPlcReply(() => [...f.managedHistory, recentMove]);
+  f.setPdsReply(sourceStillActive(f));
   const before = await f.snapshot();
 
   assert.deepEqual(
@@ -666,7 +670,32 @@ test("reconcile during a cooperative move's timing window defers, then settles o
   );
   assert.equal((await f.db.read("accounts"))[0].status, "departed");
   assert.ok(await f.accounts.readDeparture(f.did, 1));
+  assert.notDeepEqual(before.account_bindings, []);
+  assert.deepEqual((await f.snapshot()).account_bindings, []);
   assert.deepEqual(await f.db.read("account_departure_holds"), []);
+  assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), []);
+});
+
+test("reconcile holds a cooperative move whose source PDS is still active after the in-flight window", async (t) => {
+  const f = await fixture(t);
+  const staleMove = {
+    ...f.move,
+    createdAt: new Date(
+      Date.now() - IN_FLIGHT_MOVE_DEFER_MS - 60_000,
+    ).toISOString(),
+  };
+  f.setPlcReply(() => [...f.managedHistory, staleMove]);
+  f.setPdsReply(sourceStillActive(f));
+
+  assert.deepEqual(
+    (await f.accounts.reconcile()).filter(
+      (item) => item.id === `departure:${f.did}`,
+    ),
+    [{ id: `departure:${f.did}`, status: "held" }],
+  );
+  const hold = await f.accounts.readCurrentDepartureHold(f.did);
+  assert.equal(hold.reason, "source-pds-not-deactivated");
+  assert.equal((await f.db.read("accounts"))[0].status, "active");
   assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), []);
 });
 

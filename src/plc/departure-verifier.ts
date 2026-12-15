@@ -408,12 +408,15 @@ async function verifyDeparture(
 ): Promise<void> {
   const { queries, plcClient } = deps;
   const beforeReadAtMs = await queries.databaseTime();
-  const { observation: obsBefore, signedOperations } =
-    await readAuditedCustodyObservation(
-      plcClient,
-      expected.did,
-      expected.claim.operationId,
-    );
+  const {
+    observation: obsBefore,
+    signedOperations,
+    createdAtMs,
+  } = await readAuditedCustodyObservation(
+    plcClient,
+    expected.did,
+    expected.claim.operationId,
+  );
   const headCid = obsBefore.snapshot.headCid;
   const anchor = await readRegistrationAnchor(queries, expected.did);
   const transition =
@@ -468,6 +471,7 @@ async function verifyDeparture(
     await hold({
       reason: "source-pds-not-deactivated",
       observedHeadCid: headCid,
+      movedAtMs: createdAtMs.get(transition.moveCid),
     });
     return;
   }

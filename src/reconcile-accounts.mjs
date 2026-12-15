@@ -1,4 +1,5 @@
 import { DomainError } from "./accounts/errors.js";
+import { IN_FLIGHT_MOVE_DEFER_MS } from "./plc/departure-key-policy.js";
 
 export function createAccountReconciler({
   db,
@@ -135,10 +136,11 @@ export function createAccountReconciler({
     try {
       // Every cooperative move passes through "PLC moved, source not yet
       // deactivated" between the tool's PLC submission and its source
-      // deactivation. That state alone stays nominated for the next pass;
-      // other partial moves are still held for the operator.
+      // deactivation. While the move is recent, that state stays nominated
+      // for the next pass; afterwards, and for other partial moves, the
+      // account is held for the operator.
       const outcome = await observeDeparture(did, {
-        deferTransientHolds: ["source-pds-not-deactivated"],
+        deferInFlightMoveForMs: IN_FLIGHT_MOVE_DEFER_MS,
       });
       if (outcome.kind === "deferred")
         return {
