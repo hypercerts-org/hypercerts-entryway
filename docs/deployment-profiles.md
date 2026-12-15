@@ -53,6 +53,7 @@ Key shutdown and lease invariants:
 - A connection aborted while its readiness check is pending starts no downstream work; normal completed request bodies remain valid.
 - An already-admitted request whose client disconnects stays conservatively tracked, because socket closure does not confirm that authority work finished.
 - A completed drain exits `0`. Reaching `SHUTDOWN_TIMEOUT_MS` exits `1` and leaves durable claims and uncertain external attempts intact without clearing ownership or asserting remote cancellation.
+- While draining, every response whose headers are not yet sent carries `Connection: close`, so a proxy or client that reuses connections cannot keep the process from stopping.
 - Run Entryway directly as `node dist/src/main.mjs` under a supervisor that forwards signals, as the repository container and templates do.
 - Account operation leases default to 120 seconds with renewal every 30 seconds; mail claims remain 30 seconds. Existing recovery requirements are unchanged.
 
