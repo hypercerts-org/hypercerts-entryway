@@ -163,13 +163,15 @@ function assertUnpatchedSandbox(sandbox) {
     )
       .slice(baseCount)
       .flatMap(({ file, definition }) => [file, definition]);
+    // Code-unit order, independent of locale.
+    const byCodeUnit = (a, b) => Number(a > b) - Number(a < b);
     for (const dir of ["compose", "stacks"])
       assert.deepEqual(
-        listFiles(sandbox, dir).sort(),
+        listFiles(sandbox, dir).sort(byCodeUnit),
         [
           ...listFiles(workspace, dir),
           ...(dir === "stacks" ? consumerStacks : []),
-        ].sort(),
+        ].sort(byCodeUnit),
         `sandbox ${dir}/ holds files the pinned aiab init did not write`,
       );
     for (const file of files) {
