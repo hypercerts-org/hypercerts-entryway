@@ -20,7 +20,9 @@ that later reports a different key records `saved-key-differs` and returns
 
 No schema migration is included. Staged mode is limited to the test profile
 today. A staged arrival that reserved a key under an earlier release and has not
-been created keeps its saved key, and creation proceeds when the destination
-installs that key. One interrupted during that earlier reservation returns
-`OperationRecoveryRequired` and needs operator reconciliation. See
+been created keeps its saved key. Only a destination that honours that
+reservation completes it; upstream `@atproto/pds` 0.7.1 installs a fresh key,
+so the arrival records `saved-key-differs` and needs operator recovery. One
+interrupted during that earlier reservation returns `OperationRecoveryRequired`
+and needs operator reconciliation. See
 [staged mode](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/incoming-migration.md#staged-mode).
