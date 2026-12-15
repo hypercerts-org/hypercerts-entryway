@@ -21,6 +21,12 @@ whoami_b="$owned-whoami-b"
 ingress_pair="$owned-ingress-pair"
 ingress_pair_range="$owned-ingress-pair-range"
 ingress_pair_header="$owned-ingress-pair-header"
+db_network="$owned-db-network"
+front_network="$owned-front-network"
+replica_a="$owned-replica-a"
+replica_b="$owned-replica-b"
+replicas_ingress="$owned-replicas-ingress"
+request_loop="$owned-request-loop"
 ingress_host="$ingress"
 # Pinned helper images; the ingress proxy is tested against each in turn.
 whoami_image="traefik/whoami:v1.10.2"
@@ -28,10 +34,13 @@ curl_image="curlimages/curl:8.14.1"
 work=$(umask 077 && mktemp -d)
 cleanup() {
   for container in "$entryway" "$postgres" "$whoami" "$ingress" "$ingress_range" "$ingress_header" "$ingress_header_untrusted" \
-    "$whoami_b" "$ingress_pair" "$ingress_pair_range" "$ingress_pair_header"; do
+    "$whoami_b" "$ingress_pair" "$ingress_pair_range" "$ingress_pair_header" \
+    "$replica_a" "$replica_b" "$replicas_ingress" "$request_loop"; do
     docker rm --force --volumes "$container" >/dev/null 2>&1 || :
   done
-  docker network rm "$network" >/dev/null 2>&1 || :
+  for owned_network in "$network" "$db_network" "$front_network"; do
+    docker network rm "$owned_network" >/dev/null 2>&1 || :
+  done
   for owned_image in "$image" "$ingress_image"; do
     docker image rm "$owned_image" >/dev/null 2>&1 || :
   done
@@ -55,10 +64,11 @@ try {
   console.log("000\t");
 }
 EOF
-request() {
-  local path=$1 admin=${2:-}
-  docker exec -i "$entryway" node --input-type=module - "$path" "$admin" < "$work/request.mjs"
+request_in() {
+  local container=$1 path=$2 admin=${3:-}
+  docker exec -i "$container" node --input-type=module - "$path" "$admin" < "$work/request.mjs"
 }
+request() { request_in "$entryway" "$@"; }
 # Wait until the path answers with any status.
 await_request() {
   local deadline=$((SECONDS + 90)) reply
@@ -359,5 +369,7 @@ status=0
 docker run --rm --env PORT=8080 --env ENTRYWAY_UPSTREAM=x:1 --env ENTRYWAY_LB_POLICY=ip_hash "$ingress_image" 2> "$work/policy.err" || status=$?
 [[ "$status" == 1 ]] || { echo "entryway-smoke: unexpected ingress exit $status" >&2; exit 1; }
 [[ "$(cat "$work/policy.err")" == 'ENTRYWAY_LB_POLICY must be least_conn or round_robin' ]] || { echo "entryway-smoke: unexpected policy message" >&2; exit 1; }
+
+source "$root/tests/support/container-smoke-multi-node.sh"
 
 step "passed"
