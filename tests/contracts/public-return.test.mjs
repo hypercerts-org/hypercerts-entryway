@@ -74,7 +74,6 @@ function installStagedBackendStub(t, f, state) {
     globalThis.fetch = ordinaryFetch;
   });
   const counts = {
-    reserveSigningKey: 0,
     createAccount: 0,
     updateAccountHandle: 0,
     activate: 0,
@@ -94,10 +93,9 @@ function installStagedBackendStub(t, f, state) {
           : {}),
       });
     }
-    if (method === "com.atproto.server.reserveSigningKey") {
-      counts.reserveSigningKey++;
-      return Response.json({ signingKey: state.signingKey });
-    }
+    // A staged return never reserves a key: the destination installs its own.
+    if (method === "com.atproto.server.reserveSigningKey")
+      throw new Error("A staged return never reserves a repository key");
     if (method === createMethod) {
       counts.createAccount++;
       state.exists = true;
@@ -325,8 +323,7 @@ test("same-host staged return reuses retained deactivated actor, increments host
     body: { did: f.did, handle, inviteCode: code, recoveryKey: userKey },
   });
   assert.equal(session.active, false);
-  // Same-host reuse skipped reserveSigningKey, createAccount, and updateAccountHandle.
-  assert.equal(counts.reserveSigningKey, 0);
+  // Same-host reuse skipped createAccount and updateAccountHandle.
   assert.equal(counts.createAccount, 0);
   assert.equal(counts.updateAccountHandle, 0);
 
@@ -441,7 +438,6 @@ test("same-host staged return updates retained actor handle and replaces retaine
   const { userKey, prepared, session } = await prepareAndCreateStagedReturn(f, {
     retireRotationKeys: f.predecessor.rotationKeys,
   });
-  assert.equal(counts.reserveSigningKey, 0);
   assert.equal(counts.createAccount, 0);
   // Handle synchronization must wait until PLC cutover updates the DID doc.
   assert.equal(counts.updateAccountHandle, 0);
@@ -507,7 +503,6 @@ test("different-host staged return creates the account without reserving a key, 
     retireRotationKeys: f.predecessor.rotationKeys,
   });
   // The installed key is learned from the created account.
-  assert.equal(counts.reserveSigningKey, 0);
   assert.equal(counts.createAccount, 1);
   assert.equal(counts.updateAccountHandle, 0);
 

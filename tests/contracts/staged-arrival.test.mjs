@@ -629,7 +629,7 @@ test("a staged arrival records the key its destination installed and resumes an 
   assert.equal(session.active, false);
   assert.equal(state.creates, 1);
   assert.deepEqual(await reservation(), {
-    signing_key: f.repository.did(),
+    signing_key: state.keys.atproto,
     uncertain_reason: null,
   });
   assert.equal((await f.arrivals.readArrivalAccess(f.did)).bound, true);
@@ -649,17 +649,21 @@ test("a staged destination reporting a different key after it was recorded is ke
     f.composed.createIncomingAccount(createInput),
     /interrupted before binding/,
   );
+  const installed = state.keys.atproto;
   assert.deepEqual(await reservation(), {
-    signing_key: f.repository.did(),
+    signing_key: installed,
     uncertain_reason: null,
   });
-  state.signingKey = (await Secp256k1Keypair.create()).did();
+  state.keys = {
+    ...state.keys,
+    atproto: (await Secp256k1Keypair.create()).did(),
+  };
   await assert.rejects(f.composed.createIncomingAccount(createInput), {
     code: "OperationRecoveryRequired",
   });
   assert.equal(state.creates, 1);
   assert.deepEqual(await reservation(), {
-    signing_key: f.repository.did(),
+    signing_key: installed,
     uncertain_reason: "saved-key-differs",
   });
   assert.equal((await f.arrivals.readArrivalAccess(f.did)).bound, false);
@@ -681,39 +685,11 @@ test("a staged submit names the KEM key the destination reports and refuses the 
   const f = await fixture(t, "modern", "previous-kem", "", {
     stagedIncomingMigration: true,
   });
-  const destinationKem = (await P256Keypair.create()).did();
   const sourceKem = f.predecessor.verificationMethods.atproto_kem;
   assert.ok(sourceKem, "the predecessor document carries its own #atproto_kem");
-  assert.notEqual(sourceKem, destinationKem);
   const savedEndpoint = new URL(endpoint).origin;
-  const ordinaryFetch = globalThis.fetch;
-  globalThis.fetch = async (url, options) => {
-    const method = new URL(url).pathname.split("/").at(-1);
-    if (method === reserveSigningKey) throw new Error(neverReserved);
-    if (method === create) {
-      f.backendState.exists = true;
-      f.backendState.deactivated = true;
-      return Response.json({
-        did: f.did,
-        handle,
-        accessJwt: "discarded",
-        refreshJwt: "discarded",
-      });
-    }
-    if (method === "com.atproto.repo.listMissingBlobs")
-      return Response.json({ blobs: [] });
-    if (method === "com.atproto.server.checkAccountStatus")
-      return Response.json({
-        activated: !f.backendState.deactivated,
-        validDid: false,
-      });
-    if (method === "com.atproto.identity.getRecommendedDidCredentials")
-      return installedCredentials(f, {
-        atproto: f.repository.did(),
-        atproto_kem: destinationKem,
-      });
-    return ordinaryFetch(url, options);
-  };
+  const state = { creates: 0, missing: false };
+  installStagedDestinationFetch(f, savedEndpoint, state);
   const userKey = (await Secp256k1Keypair.create()).did();
   const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
     did: f.did,
@@ -732,18 +708,20 @@ test("a staged submit names the KEM key the destination reports and refuses the 
     presentation: await f.credential(create),
     body: { did: f.did, handle, inviteCode: code, recoveryKey: userKey },
   });
+  const { atproto: repositoryKey, atproto_kem: destinationKem } = state.keys;
+  assert.notEqual(sourceKem, destinationKem);
   const move = (kemKey) =>
     plc.signOperation(
       {
         ...plc.formatAtprotoOp({
-          signingKey: f.repository.did(),
+          signingKey: repositoryKey,
           handle,
           pds: savedEndpoint,
           rotationKeys: [userKey, ...prepared.approvedRotationKeys],
           prev: f.head,
         }),
         verificationMethods: {
-          atproto: f.repository.did(),
+          atproto: repositoryKey,
           ...(kemKey ? { atproto_kem: kemKey } : {}),
         },
       },
@@ -786,30 +764,17 @@ test("a staged submit names the KEM key the destination reports and refuses the 
   );
   assert.equal(f.publicationAttempts.length, 1);
   // Activation also verifies canonical #atproto_kem against the destination's reported key.
-  const wrongKem = (await P256Keypair.create()).did();
-  const savedFetch = globalThis.fetch;
-  globalThis.fetch = async (url, options) => {
-    const method = new URL(url).pathname.split("/").at(-1);
-    if (method === "com.atproto.identity.getRecommendedDidCredentials")
-      return Response.json({
-        verificationMethods: {
-          atproto: f.repository.did(),
-          atproto_kem: wrongKem,
-        },
-      });
-    return savedFetch(url, options);
+  state.keys = {
+    ...state.keys,
+    atproto_kem: (await P256Keypair.create()).did(),
   };
-  try {
-    await assert.rejects(
-      f.composed.activateArrivalAsUser(f.request, "fresh-otp", {
-        operationId: prepared.operationId,
-        expectedVersion: (await f.arrivals.readArrivalAccess(f.did)).version,
-      }),
-      { code: "IdentityConflict" },
-    );
-  } finally {
-    globalThis.fetch = savedFetch;
-  }
+  await assert.rejects(
+    f.composed.activateArrivalAsUser(f.request, "fresh-otp", {
+      operationId: prepared.operationId,
+      expectedVersion: (await f.arrivals.readArrivalAccess(f.did)).version,
+    }),
+    { code: "IdentityConflict" },
+  );
 });
 
 test("a staged arrival offered before a credential-only promotion is refused as a changed destination", async (t) => {
@@ -1066,6 +1031,10 @@ test("staged custody retains non-ATProto services, methods and aliases and rejec
   await assert.rejects(validate({}, entryway));
 });
 
+/** A staged destination as upstream PDS #5831 implements an entryway
+ * migration: `createAccount` with a DID and no `plcOp` creates the account
+ * deactivated with fresh repository and KEM keys (`state.keys`), which
+ * `getRecommendedDidCredentials` names only once the account exists. */
 function installStagedDestinationFetch(f, savedEndpoint, state) {
   const ordinaryFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
@@ -1077,7 +1046,12 @@ function installStagedDestinationFetch(f, savedEndpoint, state) {
       return Response.json({});
     }
     if (method === create) {
+      assert.equal(JSON.parse(options.body).plcOp, undefined);
       state.creates++;
+      state.keys = {
+        atproto: (await Secp256k1Keypair.create()).did(),
+        atproto_kem: (await P256Keypair.create()).did(),
+      };
       f.backendState.exists = true;
       f.backendState.deactivated = true;
       return Response.json({
@@ -1099,9 +1073,7 @@ function installStagedDestinationFetch(f, savedEndpoint, state) {
           savedEndpoint,
       });
     if (method === "com.atproto.identity.getRecommendedDidCredentials")
-      return installedCredentials(f, {
-        atproto: state.signingKey ?? f.repository.did(),
-      });
+      return installedCredentials(f, state.keys);
     return ordinaryFetch(url, options);
   };
 }
@@ -1301,13 +1273,16 @@ test("draining a staged destination excludes new placements, preserves a claimed
   state.missing = false;
   const approved = [f.hot.did()];
   const cutover = await plc.signOperation(
-    plc.formatAtprotoOp({
-      signingKey: f.repository.did(),
-      handle,
-      pds: savedEndpoint,
-      rotationKeys: [userKey, ...approved],
-      prev: updatedHead,
-    }),
+    {
+      ...plc.formatAtprotoOp({
+        signingKey: state.keys.atproto,
+        handle,
+        pds: savedEndpoint,
+        rotationKeys: [userKey, ...approved],
+        prev: updatedHead,
+      }),
+      verificationMethods: state.keys,
+    },
     f.source,
   );
   await f.composed.submitIncomingHandoff({

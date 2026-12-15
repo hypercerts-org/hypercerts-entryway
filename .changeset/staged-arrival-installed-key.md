@@ -6,9 +6,10 @@ Staged incoming migration no longer calls `com.atproto.server.reserveSigningKey`
 on the destination PDS. Entryway creates the deactivated account first, then
 reads the repository key the destination installed from
 `com.atproto.identity.getRecommendedDidCredentials` and saves it before binding.
-Staged arrivals therefore also work against a PDS that ignores reservations and
-generates a fresh repository key at creation. The default two-update path still
-reserves its keys before creation.
+This matches upstream `@atproto/pds` 0.7.1
+([atproto #5831](https://github.com/bluesky-social/atproto/pull/5831)), which
+always creates fresh keys when an entryway migrates an account in. The default
+two-update path still reserves its keys before creation.
 
 The creation request is now the staged arrival's first request to the host and
 carries the host placement eligibility check. A lost creation response still
@@ -22,4 +23,4 @@ today. A staged arrival that reserved a key under an earlier release and has not
 been created keeps its saved key, and creation proceeds when the destination
 installs that key. One interrupted during that earlier reservation returns
 `OperationRecoveryRequired` and needs operator reconciliation. See
-[staged repository key](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/incoming-migration.md#staged-repository-key).
+[staged mode](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/incoming-migration.md#staged-mode).
