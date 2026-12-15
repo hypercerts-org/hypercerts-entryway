@@ -11,10 +11,10 @@ const nodes = {
   "bootstrap-a": { hostname: "bootstrap-a", port: 3000 },
   "bootstrap-b": { hostname: "bootstrap-b", port: 3000 },
 };
+const statusUrl = "https://certified.instatus.com";
 const refusal = {
   error: "ServiceUnavailable",
-  message:
-    "The service is temporarily unavailable. Check https://certified.instatus.com for current status.",
+  message: `The service is temporarily unavailable. Check ${statusUrl} for current status.`,
 };
 const config = JSON.parse(await readFile("/config/bootstrap.json", "utf8"));
 const issuerHost = new URL(config.issuer).host;
@@ -45,16 +45,33 @@ const get = (target, path, headers = {}) =>
 const viaIngress = (headers = {}) =>
   get(ingress, "/login", { host: issuerHost, ...headers });
 
-// Polls until the condition holds for one response, for at most the given time.
-const awaitResponse = async (send, accept, ms) => {
+// Polls until a response is accepted, for at most the given time. Connection
+// errors and responses the caller tolerates mean "not yet"; anything else fails.
+const awaitResponse = async (send, accept, ms, tolerate = () => true) => {
   const deadline = Date.now() + ms;
   for (;;) {
-    const response = await send();
-    if (accept(response)) return;
-    assert.ok(Date.now() < deadline, `unexpected status ${response.status}`);
+    let response;
+    try {
+      response = await send();
+      if (accept(response)) return;
+      assert.ok(tolerate(response), `unexpected status ${response.status}`);
+    } catch (error) {
+      if (response) throw error;
+    }
+    assert.ok(
+      Date.now() < deadline,
+      "no accepted response before the deadline",
+    );
     await delay(250);
   }
 };
+const assertAliveBootstrap = async (target) => {
+  const health = await get(target, "/_health");
+  assert.equal(health.status, 200);
+  assert.equal(JSON.parse(health.body).role, "registry-bootstrap");
+};
+const anchorHrefs = (html) =>
+  Array.from(html.matchAll(/<a\s[^>]*?href="([^"]*)"/g), (match) => match[1]);
 const isRefusal = (response) =>
   response.status === 503 && !("x-entryway-instance" in response.headers);
 
@@ -71,12 +88,13 @@ if (mode === "stale") {
   console.log("shipped-ingress stale: stale nodes withdrawn, ingress refuses");
   const page = await viaIngress({ accept: "text/html" });
   assert.equal(page.status, 503);
-  assert.ok(page.body.includes("https://certified.instatus.com"));
+  assert.ok(
+    anchorHrefs(page.body).some((href) => href === statusUrl),
+    "the page links to the status page",
+  );
   console.log("shipped-ingress stale: browsers get the unavailable page");
   for (const target of Object.values(nodes)) {
-    const health = await get(target, "/_health");
-    assert.equal(health.status, 200);
-    assert.equal(JSON.parse(health.body).role, "registry-bootstrap");
+    await assertAliveBootstrap(target);
     assert.equal((await get(target, "/_readyz")).status, 503);
   }
   console.log("shipped-ingress stale: both nodes alive and unready directly");
@@ -85,7 +103,14 @@ if (mode === "stale") {
   assert.equal(ready.status, 200);
   const instance = ready.headers["x-entryway-instance"];
   assert.ok(instance);
-  await awaitResponse(viaIngress, (response) => response.status === 200, 10000);
+  await awaitResponse(
+    viaIngress,
+    (response) =>
+      response.status === 200 &&
+      Boolean(response.headers["x-entryway-instance"]),
+    10000,
+    isRefusal,
+  );
   for (let index = 0; index < 16; index += 1) {
     const response = await viaIngress();
     assert.equal(response.status, 200);
@@ -94,6 +119,7 @@ if (mode === "stale") {
   console.log(
     "shipped-ingress one-restarted: every request served by the restarted node",
   );
+  await assertAliveBootstrap(nodes["bootstrap-b"]);
   assert.equal((await get(nodes["bootstrap-b"], "/_readyz")).status, 503);
   console.log(
     "shipped-ingress one-restarted: stale node still unready directly",
