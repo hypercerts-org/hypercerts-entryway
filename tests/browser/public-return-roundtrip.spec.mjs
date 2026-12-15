@@ -353,10 +353,14 @@ async function prepareAndStageReturn(
   const historyBeforeReturn = await plcAudit(access, did);
   expect(beforeReturn.services.atproto_pds.endpoint).toBe(access.sourceUrl);
 
-  // The departed account's owner signs in unbound, never into the account.
+  // The departed account's owner signs in unbound, never into the account,
+  // and is pointed at incoming migration instead of a refused signup form.
   const signedIn = await signInByEmail(page, config, returnEmail);
   expect(signedIn.status).toBe(200);
-  await expect(signedIn.heading).toHaveText("Create your account");
+  await expect(
+    page.getByRole("link", { name: "Review your incoming migration" }),
+  ).toBeVisible();
+  await expect(page.locator('form[action="/auth/account"]')).toHaveCount(0);
   const otp = await freshIncomingCode(page, config, returnEmail);
   const preparation = await incomingPost(page, config, "/incoming/prepare", {
     did,

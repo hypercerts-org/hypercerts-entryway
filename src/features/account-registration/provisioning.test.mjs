@@ -18,6 +18,7 @@ import {
 } from "../../../tests/support/account-fixture.mjs";
 import { seedRegistry } from "../../../tests/support/registry-fixture.mjs";
 import { createAccountAccess } from "../../../dist/src/accounts/account-access.mjs";
+import { createSignupForm } from "../../../dist/src/features/account-registration/page.mjs";
 import {
   failureTrigger,
   query,
@@ -202,6 +203,62 @@ test("registration never creates a new DID with a departed account's email", asy
     purpose: "primary",
   });
   assert.equal(await f.accounts.storage.getVerifiedBinding(departed.did), null);
+});
+
+test("a departed email gets the return notice instead of a signup form, even when shared", async (t) => {
+  const f = await fixture(t);
+  const signupForm = createSignupForm({
+    db: f.db,
+    accounts: f.accounts,
+    config: { handleDomains: [".entryway.atmosbox.test"] },
+  });
+  const solo = {
+    ...alice,
+    did: "did:plc:cccccccccccccccccccccccc",
+    email: "solo@example.com",
+    handle: "solo.entryway.atmosbox.test",
+  };
+  const shared = [
+    { ...alice, did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa" },
+    {
+      ...alice,
+      did: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+      email: "sibling@example.com",
+      handle: "sibling.entryway.atmosbox.test",
+    },
+  ];
+  for (const account of [solo, ...shared])
+    await insertPlacedAccount(f, {
+      ...account,
+      emailVerified: true,
+      status: "active",
+    });
+  // Whole-PDS joining may leave several DIDs sharing one primary email.
+  const [, sibling] = shared;
+  await f.db.transact(async () => {
+    const row = await f.accounts.get(sibling.did);
+    await f.accounts.storage.releaseEmail(
+      sibling.email,
+      sibling.did,
+      "primary",
+    );
+    await f.accounts.storage.saveAccount({ ...row, email: alice.email });
+    await f.accounts.storage.reserveEmail(alice.email, sibling.did, "primary");
+  });
+  for (const { did } of [solo, ...shared])
+    await query(
+      f.db,
+      "UPDATE accounts SET status = 'departed' WHERE did = ?",
+      [did],
+      "run",
+    );
+  assert.equal((await f.accounts.storage.listByEmail(alice.email)).length, 2);
+  for (const email of [solo.email, alice.email]) {
+    const html = await signupForm({ id: "flow", authEmail: email }, {});
+    assert.match(html, /href="\/incoming"/);
+    assert.match(html, /bring that account back with an incoming migration/);
+    assert.doesNotMatch(html, /action="\/auth\/account"/);
+  }
 });
 
 test("ordinary registration fails closed when an email maps to multiple established DIDs", async (t) => {

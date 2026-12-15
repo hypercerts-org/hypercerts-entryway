@@ -11,9 +11,10 @@ generates a fresh repository key at creation. The default two-update path still
 reserves its keys before creation.
 
 The creation request is now the staged arrival's first request to the host and
-carries the host placement eligibility check. A retry after a lost response
-re-reads the saved key without creating the account again. A destination that
-later reports a different key records `saved-key-differs` and returns
+carries the host placement eligibility check. A lost creation response still
+needs operator recovery approval; once the creation is observed, a retry
+re-reads the installed key without creating the account again. A destination
+that later reports a different key records `saved-key-differs` and returns
 `OperationRecoveryRequired` for operator recovery.
 
 No schema migration is included. Staged mode is limited to the test profile

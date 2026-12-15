@@ -489,10 +489,14 @@ async function dispatchDestinationEffect(
   effectCid: string,
   step: DestinationStep,
   method: string,
-  send: () => Promise<void>,
-  observe: () => Promise<EffectState>,
-  registryReservationId?: string,
+  effect: {
+    send: () => Promise<void>;
+    observe: () => Promise<EffectState>;
+    /** Set only when this effect is the arrival's first request to the host. */
+    registryReservationId?: string | undefined;
+  },
 ): Promise<void> {
+  const { send, observe, registryReservationId } = effect;
   const intent = { did: saved.did, cid: effectCid, step };
   const descriptor = {
     step,
@@ -620,12 +624,23 @@ async function provisionReusedDestination(
  * which records a difference for recovery instead of accepting it. */
 async function provisionStagedDestination(
   ctx: ProvisionContext,
+  initial: ArrivalAggregate,
   saved: ArrivalRecord,
-  account: InspectedAccount,
   creationHead: string,
+  directoryHead: string,
   effectCid: string,
-  registryReservationId: string | undefined,
 ): Promise<ArrivalRecord> {
+  const account = await inspectDestinationAccount(ctx.target, saved);
+  const registryReservationId = saved.signingKey
+    ? undefined
+    : await prepareStagedCreation(
+        ctx,
+        initial,
+        saved,
+        directoryHead,
+        creationHead,
+        effectCid,
+      );
   if (!account) ctx.target.assertStagingEnabled();
   // An existing actor can only be reconciled against our earlier dispatch.
   if (account && !(await readStagedCreationReceipt(ctx, saved, effectCid)))
@@ -651,15 +666,17 @@ async function provisionStagedDestination(
     effectCid,
     "incoming-creation",
     incomingCreationMethod,
-    async () => {
-      if ((await observeStage()) !== "unapplied")
-        return pending(
-          "Staging requires the unchanged source and an absent destination",
-        );
-      await ctx.target.create();
+    {
+      send: async () => {
+        if ((await observeStage()) !== "unapplied")
+          return pending(
+            "Staging requires the unchanged source and an absent destination",
+          );
+        await ctx.target.create();
+      },
+      observe: observeStage,
+      registryReservationId,
     },
-    observeStage,
-    registryReservationId,
   );
   return recordDestinationKey(ctx, saved, {
     signingKey: await ctx.target.installedSigningKey(),
@@ -758,28 +775,30 @@ async function dispatchLegacyCreation(
     savedMove.cid,
     "incoming-creation",
     incomingCreationMethod,
-    async () => {
-      const before = await inspectDestinationAccount(ctx.target, saved);
-      if (before) {
-        if (!(await isLegacyCreationApplied(ctx, saved, savedMove.cid)))
-          return pending("The exact saved move is not canonical");
-        return;
-      }
-      const head = await readIncomingObservation(ctx.client, saved.did);
-      if (head.sourcePlcHead !== creationHead)
-        return pending("Creation requires the exact canonical handoff");
-      await ctx.target.create(savedMove.operation);
-    },
-    async () => {
-      if (await isLegacyCreationApplied(ctx, saved, savedMove.cid))
-        return "applied";
-      // Only the saved handoff as head with no backend account proves that
-      // creation did not take effect; anything else needs investigation.
-      const head = await readIncomingObservation(ctx.client, saved.did);
-      return head.sourcePlcHead === creationHead &&
-        !(await inspectDestinationAccount(ctx.target, saved))
-        ? "unapplied"
-        : "diverged";
+    {
+      send: async () => {
+        const before = await inspectDestinationAccount(ctx.target, saved);
+        if (before) {
+          if (!(await isLegacyCreationApplied(ctx, saved, savedMove.cid)))
+            return pending("The exact saved move is not canonical");
+          return;
+        }
+        const head = await readIncomingObservation(ctx.client, saved.did);
+        if (head.sourcePlcHead !== creationHead)
+          return pending("Creation requires the exact canonical handoff");
+        await ctx.target.create(savedMove.operation);
+      },
+      observe: async () => {
+        if (await isLegacyCreationApplied(ctx, saved, savedMove.cid))
+          return "applied";
+        // Only the saved handoff as head with no backend account proves that
+        // creation did not take effect; anything else needs investigation.
+        const head = await readIncomingObservation(ctx.client, saved.did);
+        return head.sourcePlcHead === creationHead &&
+          !(await inspectDestinationAccount(ctx.target, saved))
+          ? "unapplied"
+          : "diverged";
+      },
     },
   );
 }
@@ -797,21 +816,23 @@ async function dispatchLegacyPause(
     moveCid,
     "incoming-pause",
     "com.atproto.admin.updateSubjectStatus",
-    async () => {
-      if (!(await isLegacyCreationApplied(ctx, saved, moveCid)))
-        return pending("The exact saved move is not canonical");
-      if (!(await inspectDestinationAccount(ctx.target, saved))?.deactivated)
-        await ctx.target.pause();
-    },
-    async () => {
-      if (!(await isLegacyCreationApplied(ctx, saved, moveCid)))
-        return "diverged";
-      // Pausing is idempotent: an active destination means the pause did not
-      // take effect and may be sent again.
-      return (await inspectDestinationAccount(ctx.target, saved))
-        ?.deactivated === true
-        ? "applied"
-        : "unapplied";
+    {
+      send: async () => {
+        if (!(await isLegacyCreationApplied(ctx, saved, moveCid)))
+          return pending("The exact saved move is not canonical");
+        if (!(await inspectDestinationAccount(ctx.target, saved))?.deactivated)
+          await ctx.target.pause();
+      },
+      observe: async () => {
+        if (!(await isLegacyCreationApplied(ctx, saved, moveCid)))
+          return "diverged";
+        // Pausing is idempotent: an active destination means the pause did not
+        // take effect and may be sent again.
+        return (await inspectDestinationAccount(ctx.target, saved))
+          ?.deactivated === true
+          ? "applied"
+          : "unapplied";
+      },
     },
   );
 }
@@ -978,27 +999,16 @@ async function runArrivalProvisioning(
     );
   if (saved.staged?.reusedDestination)
     await provisionReusedDestination(ctx, saved, creationHead);
-  else if (saved.staged) {
-    const account = await inspectDestinationAccount(ctx.target, saved);
-    const registryReservationId = saved.signingKey
-      ? undefined
-      : await prepareStagedCreation(
-          ctx,
-          initial,
-          saved,
-          directory.sourcePlcHead,
-          creationHead,
-          effectCid,
-        );
+  else if (saved.staged)
     saved = await provisionStagedDestination(
       ctx,
+      initial,
       saved,
-      account,
       creationHead,
+      directory.sourcePlcHead,
       effectCid,
-      registryReservationId,
     );
-  } else {
+  else {
     if (!saved.signingKey)
       saved = await reserveFreshDestination(
         ctx,

@@ -23,11 +23,23 @@ const signupState = (recoveryRequired, retry) => {
   };
 };
 
+const departedReturnMessage =
+  "This email belongs to an account that moved away from this service. You can bring that account back with an incoming migration; a new account cannot be created with this email.";
+
 export function createSignupForm({ db, config, accounts }) {
-  /** The signup form for a verified email, or the pending-arrival notice.
+  /** The signup form for a verified email, or a notice leading to /incoming.
    * `error` is shown above the form after a refused creation. */
   const signupForm = async (flow, browser, { error = "" } = {}) => {
     const base = { flow: flow.id, csrf: browser.csrf, error };
+    // Departed accounts are history: their owner returns them through incoming
+    // migration and can never register this email again. Several departed
+    // accounts may share it, so check them before the single-account lookup.
+    const rows = flow.authEmail
+      ? await accounts.storage.listByEmail(flow.authEmail)
+      : [];
+    if (rows.length > 0 && rows.every((row) => row.status === "departed"))
+      return renderSignup({ ...base, pendingArrival: departedReturnMessage })
+        .body;
     const account = flow.authEmail
       ? await registrationAccountForEmail(accounts.storage, flow.authEmail)
       : null;

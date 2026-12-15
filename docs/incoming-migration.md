@@ -243,10 +243,16 @@ Provisioning then branches by destination mode:
 A staged account is created without a PLC operation, so nothing needs to name the repository key in advance. Entryway learns the key from the created account instead:
 
 1. Entryway persists the allocation tuple `{operationId, did, pdsId, endpoint}`, then dispatches the deactivated creation (step `incoming-creation`). This creation is the arrival's first request to the host, so it passes the host placement eligibility check.
-2. Entryway accepts the creation only when the source PLC head is unchanged and the account exists for the same DID and handle, deactivated, with this arrival's creation receipt. An account already on the host without that receipt returns `OperationRecoveryRequired` (409).
+2. Entryway accepts the creation only when the source PLC head is unchanged and the account exists for the same DID and handle, deactivated, with this arrival's creation receipt. Any other account already on the host returns `OperationRecoveryRequired` (409). The exception is a same-host [public return](data-custody.md#what-is-implemented), which adopts the retained deactivated actor and its keys instead of creating one.
 3. After observing the creation, Entryway reads the installed `#atproto` key from `com.atproto.identity.getRecommendedDidCredentials` and saves it before binding. The database refuses that first write until the creation receipt has settled.
 
-If the response is lost between creation and saving the key, a retry re-reads the same key and never sends a second creation. A retry that reads a different key than the saved one records `saved-key-differs` and returns `OperationRecoveryRequired`. Entryway reads `#atproto_kem` from the same credentials when it validates the later staged PLC move.
+Interruptions recover as follows:
+
+- **Lost creation response.** The `incoming-creation` attempt stays pending, and every retry returns `OperationRecoveryRequired` until an operator approves recovery (see [Reservation uncertainty and operator recovery](#reservation-uncertainty-and-operator-recovery)). After approval, Entryway observes the destination before it acknowledges or resends the creation, then reads and saves the key.
+- **Interruption after observed creation.** Once the creation receipt has settled, a retry re-reads the installed key and never sends a second creation.
+- **Different key.** A key read that differs from the saved one records `saved-key-differs` and returns `OperationRecoveryRequired`.
+
+Entryway reads `#atproto_kem` from the same credentials when it validates the later staged PLC move.
 
 In both modes, invitation consumption commits atomically with creation admission, and retries reuse any already-journaled signed operation rather than signing a new one.
 
