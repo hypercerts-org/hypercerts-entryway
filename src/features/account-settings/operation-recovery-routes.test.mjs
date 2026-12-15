@@ -147,7 +147,7 @@ test("operator recovery requires Entryway authorization and exact nonreplayable 
     },
     fields: () => "",
   });
-  const before = await form({ authEmail: "owner@example.test" }, {});
+  const { body: before } = await form({ authEmail: "owner@example.test" }, {});
   assert.match(before, /Waiting for operator recovery/);
   assert.match(before, /saved\.example\.test/);
   assert.match(before, /retrying alone cannot resolve/i);
@@ -163,7 +163,7 @@ test("operator recovery requires Entryway authorization and exact nonreplayable 
     (await ownership.pendingExternal(resource)).state,
     "recovery-approved",
   );
-  const after = await form({ authEmail: "owner@example.test" }, {});
+  const { body: after } = await form({ authEmail: "owner@example.test" }, {});
   assert.match(after, /Retry account setup/);
   assert.match(after, /saved\.example\.test/);
   assert.doesNotMatch(after, /Waiting for operator recovery/);

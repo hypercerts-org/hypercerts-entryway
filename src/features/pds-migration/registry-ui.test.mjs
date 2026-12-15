@@ -38,11 +38,11 @@ test("registry forms require an eligible choice and retain saved destination", a
     get: async () => null,
   };
   const form = createSignupForm({ db, config, accounts });
-  let html = await form({}, {});
+  let { body: html } = await form({}, {});
   assert.match(html, /Choose a data server/);
   assert.match(html, /https:\/\/other.test/);
   await drain();
-  html = await form({}, {});
+  ({ body: html } = await form({}, {}));
   assert.match(html, /No data server is currently available/);
   assert.match(html, /<button[^>]*type="submit"[^>]*disabled/);
   const panel = renderMigrationPanel({
