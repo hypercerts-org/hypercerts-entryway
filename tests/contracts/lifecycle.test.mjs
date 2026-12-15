@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { once } from "node:events";
+import http from "node:http";
 import { Worker } from "node:worker_threads";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -213,6 +214,110 @@ test("an already-admitted request remains tracked after client loss until the sh
   release.resolve();
   await new Promise((done) => setImmediate(done));
   assert.equal(closed, false);
+});
+
+// One kept-alive socket per test, so each test controls the connection that a
+// proxy would reuse. The promise resolves with the response once its headers
+// arrive; `finished` resolves with the body once it has been read.
+function keepAliveClient(t, f) {
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  t.after(() => agent.destroy());
+  const { port } = f.server.address();
+  return (path, method = "GET") => {
+    const finished = barrier();
+    const outgoing = http.request({
+      agent,
+      host: "127.0.0.1",
+      port,
+      path,
+      method,
+    });
+    const headers = new Promise((resolve, reject) => {
+      outgoing.once("error", reject);
+      outgoing.once("response", (response) => {
+        const chunks = [];
+        response.on("data", (chunk) => chunks.push(chunk));
+        response.on("end", () =>
+          finished.resolve(Buffer.concat(chunks).toString()),
+        );
+        resolve(response);
+      });
+    });
+    outgoing.end();
+    return { outgoing, headers, finished: finished.promise };
+  };
+}
+
+test("a readiness answer in flight at the stop closes its connection", async (t) => {
+  const entered = barrier(),
+    release = barrier();
+  const f = await serverFixture(t, async () => {
+    entered.resolve();
+    await release.promise;
+    return true;
+  });
+  f.lifecycle.initialize();
+  const send = keepAliveClient(t, f);
+  const sent = send("/_readyz");
+  await entered.promise;
+  let closed = false;
+  const stopping = f.lifecycle.stop(f.server, async () => {
+    closed = true;
+  });
+  release.resolve();
+  const response = await sent.headers;
+  assert.equal(response.statusCode, 503);
+  assert.equal(response.headers.connection, "close");
+  assert.equal(JSON.parse(await sent.finished).status, "draining");
+  assert.equal(await stopping, "complete");
+  assert.equal(closed, true);
+});
+
+test("an admitted request in flight at the stop closes its connection", async (t) => {
+  const entered = barrier(),
+    release = barrier();
+  const f = await serverFixture(t);
+  f.app.post("/held", async (_request, response) => {
+    entered.resolve();
+    await release.promise;
+    response.json({ status: "held" });
+  });
+  f.lifecycle.initialize();
+  const send = keepAliveClient(t, f);
+  const sent = send("/held", "POST");
+  await entered.promise;
+  const stopping = f.lifecycle.stop(f.server, async () => {});
+  release.resolve();
+  const response = await sent.headers;
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers.connection, "close");
+  assert.deepEqual(JSON.parse(await sent.finished), { status: "held" });
+  assert.equal(await stopping, "complete");
+});
+
+test("a request arriving on a surviving connection while draining closes it", async (t) => {
+  const release = barrier();
+  const f = await serverFixture(t);
+  f.app.get("/streamed", async (_request, response) => {
+    response.status(200).flushHeaders();
+    await release.promise;
+    response.end("done");
+  });
+  f.lifecycle.initialize();
+  const send = keepAliveClient(t, f);
+  const first = send("/streamed");
+  const firstResponse = await first.headers;
+  const stopping = f.lifecycle.stop(f.server, async () => {});
+  release.resolve();
+  assert.equal(firstResponse.headers.connection, "keep-alive");
+  assert.equal(await first.finished, "done");
+  const second = send("/_readyz");
+  const secondResponse = await second.headers;
+  assert.equal(second.outgoing.reusedSocket, true);
+  assert.equal(secondResponse.statusCode, 503);
+  assert.equal(secondResponse.headers.connection, "close");
+  await second.finished;
+  assert.equal(await stopping, "complete");
 });
 
 test("coalesced workers drain before storage closes and repeated stop shares the result", async (t) => {

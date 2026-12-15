@@ -39,6 +39,16 @@ export function createLifecycle({
   let notifyIdle: (() => void) | undefined;
   let shutdown: Promise<"complete" | "deadline"> | undefined;
   const workers = new Map<string, Promise<void>>();
+  // Responses of admitted requests, so a stop can still mark those whose
+  // headers are not yet sent.
+  const admitted = new Set<Response>();
+  // A draining process ends each connection with its response, so a proxy or
+  // client that reuses connections cannot keep the process from stopping.
+  const closeWhenDraining = (response: Response) => {
+    if (draining && !response.headersSent) {
+      response.setHeader("Connection", "close");
+    }
+  };
   const idle = () => activeRequests === 0 && workers.size === 0;
   const changed = () => {
     if (idle()) notifyIdle?.();
@@ -51,6 +61,7 @@ export function createLifecycle({
     return usable && initialized && !draining;
   };
   const unavailable = (request: Request, response: Response) => {
+    closeWhenDraining(response);
     response.setHeader("Retry-After", "2");
     response.setHeader("Cache-Control", "no-store");
     if (request.get("accept")?.includes("text/html")) {
@@ -84,6 +95,7 @@ export function createLifecycle({
       void ready(selectedProbe)
         .then((usable) => {
           usable = usable && !draining;
+          closeWhenDraining(response);
           response.status(usable ? 200 : 503).json({
             status: usable ? "ready" : draining ? "draining" : "unavailable",
             instanceId,
@@ -101,10 +113,12 @@ export function createLifecycle({
         if (request.aborted || response.destroyed) return;
         if (!usable || draining) return unavailable(request, response);
         activeRequests++;
+        admitted.add(response);
         // An aborted connection is NOT proof its async authority work finished.
         // Without finish, drain reaches the explicit process deadline instead of
         // prematurely closing storage beneath a still-running request.
         response.once("finish", () => {
+          admitted.delete(response);
           activeRequests--;
           changed();
         });
@@ -146,6 +160,10 @@ export function createLifecycle({
     stop(server: Server, closeStorage: () => Promise<void>) {
       if (shutdown) return shutdown;
       draining = true;
+      server.prependListener("request", (_request, response) =>
+        response.setHeader("Connection", "close"),
+      );
+      for (const response of admitted) closeWhenDraining(response);
       shutdown = new Promise<"complete" | "deadline">((resolve, reject) => {
         let expired = false;
         const deadline = setTimeout(() => {
