@@ -50,7 +50,6 @@ import {
   createDpopSigner,
   formatFailureSummary,
   isAuthRefusal,
-  isDeactivatedSourceWriteRefusal,
   isDepartedDeletionRefusal,
   isDepartedLegacyAccessRefusal,
   isDepartedPasswordLoginRefusal,
@@ -1691,25 +1690,6 @@ test("post-settlement refusal helpers require exact probe-specific codes and rej
       isDepartedLegacyAccessRefusal(status, error),
       false,
       `legacy access probe must reject ${status} ${error}`,
-    );
-  }
-
-  // Retained-source PDS-direct write probes (createRecord, uploadBlob).
-  assert.equal(
-    isDeactivatedSourceWriteRefusal(400, "AccountDeactivated"),
-    true,
-  );
-  assert.equal(isDeactivatedSourceWriteRefusal(401, "InvalidToken"), true);
-  for (const [status, error] of [
-    [400, "ExpiredToken"],
-    [401, "AuthRequired"],
-    [403, "Forbidden"],
-    [400, "InvalidRequest"],
-  ]) {
-    assert.equal(
-      isDeactivatedSourceWriteRefusal(status, error),
-      false,
-      `source write probe must reject ${status} ${error}`,
     );
   }
 

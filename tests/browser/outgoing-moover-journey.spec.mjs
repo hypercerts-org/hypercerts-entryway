@@ -506,7 +506,8 @@ async function assertPostSettlementRetainedSourceRefusals({
   assert.equal(errorName(destServiceAuthRefusal), "AccountNotFound");
   note("post-settlement-credential=destination-service-auth state=denied");
 
-  // Lifecycle, PLC, deletion-request, and repo/blob write side effects on the retained source.
+  // Lifecycle, PLC-signing and deletion-request side effects that the
+  // retained source forwards to Entryway.
   for (const [label, attempt, predicate] of [
     [
       "activateAccount",
@@ -538,7 +539,8 @@ async function assertPostSettlementRetainedSourceRefusals({
     // submitPlcOperation, createRecord, uploadBlob and authenticated getRepo
     // are served by the stock PDS itself, which verifies the access token
     // statelessly until expiry; see "Stateless PDS access tokens" in
-    // docs/data-custody.md. They are not probes of Entryway's cutoff.
+    // docs/data-custody.md. Their answers (PLC content refusal, source
+    // deactivation, or success) say nothing about Entryway's cutoff.
   ]) {
     assertRefusedBy(await attempt(), label, predicate);
     note(`post-settlement-side-effect=${label} state=denied`);
@@ -645,9 +647,10 @@ async function waitForDepartureSettlement(
   did,
   sourcePassword,
   // Entryway allows ten password sign-ins per DID in five minutes. The run
-  // spends four elsewhere (seed, app password, two post-settlement probes),
-  // so poll at most six times; reconciliation settles within one 30 s pass.
-  { expectSettled, timeoutMs = 60_000, pollMs = 15_000 } = {},
+  // spends up to six elsewhere (seed, app password, the password fallback,
+  // two post-settlement probes and the deleteAccount probe), so poll at most
+  // four times; reconciliation settles within one 30 s pass.
+  { expectSettled, timeoutMs = 45_000, pollMs = 15_000 } = {},
 ) {
   const deadline = expectSettled ? Date.now() + timeoutMs : Date.now();
   while (true) {

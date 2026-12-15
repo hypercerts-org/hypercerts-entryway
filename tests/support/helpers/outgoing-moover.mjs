@@ -394,13 +394,6 @@ export function isDepartedLegacyAccessRefusal(status, name) {
   );
 }
 
-export function isDeactivatedSourceWriteRefusal(status, name) {
-  return (
-    (status === 400 && name === "AccountDeactivated") ||
-    (status === 401 && name === "InvalidToken")
-  );
-}
-
 export function isDpopNonceChallenge(response) {
   const status = response?.status;
   const nonce = response?.headers?.get?.("dpop-nonce");
