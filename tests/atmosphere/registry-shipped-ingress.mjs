@@ -51,16 +51,19 @@ const awaitResponse = async (send, accept, ms, tolerate = () => true) => {
   const deadline = Date.now() + ms;
   for (;;) {
     let response;
+    let last;
     try {
       response = await send();
+      last = `status ${response.status}`;
       if (accept(response)) return;
       assert.ok(tolerate(response), `unexpected status ${response.status}`);
     } catch (error) {
       if (response) throw error;
+      last = `error ${error.code ?? error.message}`;
     }
     assert.ok(
       Date.now() < deadline,
-      "no accepted response before the deadline",
+      `no accepted response before the deadline; last seen: ${last}`,
     );
     await delay(250);
   }
@@ -88,10 +91,7 @@ if (mode === "stale") {
   console.log("shipped-ingress stale: stale nodes withdrawn, ingress refuses");
   const page = await viaIngress({ accept: "text/html" });
   assert.equal(page.status, 503);
-  assert.ok(
-    anchorHrefs(page.body).some((href) => href === statusUrl),
-    "the page links to the status page",
-  );
+  assert.deepEqual(anchorHrefs(page.body), [statusUrl]);
   console.log("shipped-ingress stale: browsers get the unavailable page");
   for (const target of Object.values(nodes)) {
     await assertAliveBootstrap(target);
