@@ -328,6 +328,32 @@ preflight=$(through_ingress --request OPTIONS --header 'Origin: https://app.exam
   --header 'Access-Control-Request-Method: GET' --output /dev/null /xrpc/x)
 grep -q '^HTTP/[^ ]* 204' <<< "$preflight" || { echo "entryway-smoke: no preflight without upstreams" >&2; exit 1; }
 
+step "18b browsers get the unavailable page with the renderer's policy"
+# Check the page refusal for a path; the second argument says whether CORS is expected.
+check_page_refusal() {
+  local path=$1 cors=$2 page
+  page=$(through_ingress --header 'Accept: text/html,application/xhtml+xml' "$path")
+  grep -q '^HTTP/[^ ]* 503' <<< "$page" || { echo "entryway-smoke: the $path page is not a 503" >&2; exit 1; }
+  grep -qx 'Retry-After: 2' <<< "$page" || { echo "entryway-smoke: the $path page lacks Retry-After: 2" >&2; exit 1; }
+  grep -qx 'Cache-Control: no-store' <<< "$page" || { echo "entryway-smoke: the $path page may be cached" >&2; exit 1; }
+  grep -qi '^content-type: text/html' <<< "$page" || { echo "entryway-smoke: the $path page is not HTML" >&2; exit 1; }
+  grep -qx "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" <<< "$page" || { echo "entryway-smoke: the $path page has an unexpected policy" >&2; exit 1; }
+  grep -qx 'Referrer-Policy: same-origin' <<< "$page" || { echo "entryway-smoke: the $path page lacks Referrer-Policy" >&2; exit 1; }
+  grep -qx 'X-Content-Type-Options: nosniff' <<< "$page" || { echo "entryway-smoke: the $path page lacks nosniff" >&2; exit 1; }
+  grep -qF 'https://certified.instatus.com' <<< "$page" || { echo "entryway-smoke: the $path page lacks the status link" >&2; exit 1; }
+  grep -qF 'aria-label="Certified"' <<< "$page" || { echo "entryway-smoke: the $path page lacks the wordmark" >&2; exit 1; }
+  ! grep -qiF '<script' <<< "$page" || { echo "entryway-smoke: the $path page carries a script" >&2; exit 1; }
+  ! grep -qiF 'not started' <<< "$page" || { echo "entryway-smoke: the $path page claims the request was not started" >&2; exit 1; }
+  if [[ "$cors" == cors ]]; then
+    grep -qx 'Access-Control-Allow-Origin: \*' <<< "$page" || { echo "entryway-smoke: the $path page lacks the origin" >&2; exit 1; }
+  else
+    ! grep -qi '^access-control-allow-origin: ' <<< "$page" || { echo "entryway-smoke: the $path page must not get CORS" >&2; exit 1; }
+  fi
+}
+check_page_refusal /xrpc/x cors
+check_page_refusal /account none
+[[ "$(through_ingress --header 'Accept: application/json' /account | tail -n 1)" == "$unavailable" ]] || { echo "entryway-smoke: API clients no longer get the JSON refusal" >&2; exit 1; }
+
 step "19 a sticky balancing policy is refused"
 status=0
 docker run --rm --env PORT=8080 --env ENTRYWAY_UPSTREAM=x:1 --env ENTRYWAY_LB_POLICY=ip_hash "$ingress_image" 2> "$work/policy.err" || status=$?

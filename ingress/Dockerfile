@@ -1,6 +1,7 @@
 # Build from the repository root: docker build -f ingress/Dockerfile .
 FROM caddy:2.11.4-alpine
 COPY ingress/Caddyfile /etc/caddy/Caddyfile
+COPY ingress/unavailable.html /srv/ingress/unavailable.html
 COPY --chmod=0755 ingress/entrypoint.sh /usr/local/bin/entryway-ingress-entrypoint
 # Caddy listens on 8080, so it needs no privileges; its data and config
 # directories belong to the unprivileged user.

@@ -269,6 +269,7 @@ npm run check:architecture
 npm run test:architecture
 npm run schema:check
 npm run build
+npm run ingress:page:check
 npm run test:unit
 npm run test:incoming-reconciliation
 npm run test:incoming-helpers
