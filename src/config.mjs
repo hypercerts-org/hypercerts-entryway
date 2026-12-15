@@ -285,7 +285,7 @@ export function loadDatabaseConfiguration(env) {
   )
     invalid();
   if (backend === "sqlite") {
-    if (env.DATABASE_URL) invalid();
+    if (env.DATABASE_URL || env.DATABASE_POOL_MAX !== undefined) invalid();
     return {
       backend,
       mode,
@@ -300,7 +300,10 @@ export function loadDatabaseConfiguration(env) {
   } catch {
     invalid();
   }
-  return { backend, mode, url: env.DATABASE_URL };
+  const poolMax =
+    env.DATABASE_POOL_MAX === undefined ? 10 : Number(env.DATABASE_POOL_MAX);
+  if (!Number.isSafeInteger(poolMax) || poolMax < 2 || poolMax > 100) invalid();
+  return { backend, mode, url: env.DATABASE_URL, poolMax };
 }
 
 /** SMTP credentials and addresses are never included in configuration errors. */

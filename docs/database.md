@@ -14,6 +14,7 @@ The following table lists the environment variables that select Entryway's datab
 | `DEPLOYMENT_MODE` | `single-node` (default) or `multi-node` | Controls whether shared PostgreSQL is required |
 | `DATABASE_URL` | PostgreSQL connection URL | Required for `postgresql`; forbidden for `sqlite` |
 | `STATE_DIRECTORY` | Directory path (default `/data`) | Stores the SQLite authority database file |
+| `DATABASE_POOL_MAX` | Integer `2`–`100` (default `10`) | Pooled PostgreSQL connections per Entryway process; forbidden for `sqlite` |
 
 Single-node deployments accept either SQLite or PostgreSQL. Multi-node deployments require PostgreSQL; combining `sqlite` with `multi-node` fails before startup with `InvalidDatabaseConfiguration`. Configuration errors never print the supplied `DATABASE_URL`.
 
@@ -22,6 +23,20 @@ Related operational contracts live in dedicated guides:
 - **Shared operations.** Durable admissions, attempt fences, integrated account and PDS workflows, operator-verified recovery, mail attempts, and authentication ordering are documented in [Shared operations](shared-operations.md).
 - **Deployment lifecycle and failover.** Bounded database probing, request and worker draining, and single-node and two-node replica verification are documented in [Deployment lifecycle](deployment-profiles.md). Multi-node configuration validation is separate from replica failover and operation-lease verification.
 - **Host placement.** New accounts land on enabled, healthy, trusted hosts ordered by configured `order` and then `hostId`. See [Activate a fresh registry authority](pds-registry.md#activate-a-fresh-registry-authority).
+
+### Connection budget
+
+Each Entryway process holds up to `DATABASE_POOL_MAX` pooled connections and can open up to two more outside the pool: every readiness probe uses its own short-lived connection, at most one at a time per probe kind, and a process has at most two probe kinds. Size the PostgreSQL server so that:
+
+```text
+max_connections ≥ peak nodes × (DATABASE_POOL_MAX + 2) + superuser-reserved + operator sessions
+```
+
+- **Peak nodes** counts every Entryway process connected at once, including old and new processes that overlap during a deploy.
+- **Probes.** The ingress checks each node's `/_readyz` every two seconds by default, and each check may open one of the two extra connections.
+- **Superuser-reserved** is the server's `superuser_reserved_connections`; **operator sessions** are the `psql`, backup and monitoring connections you expect at the same time.
+
+Check your provider's documented limit before raising `DATABASE_POOL_MAX` or adding nodes. Entryway does not check `max_connections` at startup.
 
 ## Schema and transactions
 

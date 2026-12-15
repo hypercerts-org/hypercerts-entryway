@@ -24,6 +24,7 @@ import {
 import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
 import { createConnectedAppsActions } from "../../dist/src/features/connected-apps/actions.mjs";
 import { loadDatabaseConfiguration } from "../../dist/src/config.mjs";
+import { sql } from "drizzle-orm";
 
 const deferred = () => {
   let resolve;
@@ -89,6 +90,75 @@ test("database profiles accept both single-node backends and only PostgreSQL mul
     );
   }
 });
+
+test("DATABASE_POOL_MAX defaults to 10, accepts 2 to 100 and is refused with SQLite", () => {
+  const postgresql = (extra) =>
+    loadDatabaseConfiguration({
+      DATABASE_BACKEND: "postgresql",
+      DATABASE_URL: "postgresql://host/db",
+      ...extra,
+    });
+  assert.equal(postgresql({}).poolMax, 10);
+  assert.equal(postgresql({ DATABASE_POOL_MAX: "2" }).poolMax, 2);
+  assert.equal(postgresql({ DATABASE_POOL_MAX: "100" }).poolMax, 100);
+  assert.equal(
+    "poolMax" in loadDatabaseConfiguration({ DATABASE_BACKEND: "sqlite" }),
+    false,
+  );
+  const refused = (env, value) =>
+    assert.throws(
+      () => loadDatabaseConfiguration(env),
+      (error) => {
+        assert.equal(error.code, "InvalidDatabaseConfiguration");
+        if (value) assert.equal(error.message.includes(value), false);
+        return true;
+      },
+    );
+  for (const value of ["1", "101", "0", "-3", "2.5", "ten", ""])
+    refused(
+      {
+        DATABASE_BACKEND: "postgresql",
+        DATABASE_URL: "postgresql://host/db",
+        DATABASE_POOL_MAX: value,
+      },
+      value,
+    );
+  refused({ DATABASE_BACKEND: "sqlite", DATABASE_POOL_MAX: "5" }, "5");
+});
+
+const postgresOnly = {
+  skip: process.env.CONTRACT_DATABASE_BACKEND !== "postgresql",
+  timeout: 30_000,
+};
+
+async function distinctBackends(t, poolMax, queries) {
+  const base = await testDatabaseConfiguration();
+  const configuration = poolMax === undefined ? base : { ...base, poolMax };
+  const db = await openDatabase(configuration);
+  t.after(() => db.close());
+  const results = await Promise.all(
+    Array.from({ length: queries }, () =>
+      db.execute(sql`SELECT pg_backend_pid() AS pid, pg_sleep(0.3)`),
+    ),
+  );
+  return new Set(results.map((result) => result.rows[0].pid)).size;
+}
+
+test(
+  "PostgreSQL pool opens at most poolMax connections",
+  postgresOnly,
+  async (t) => {
+    assert.equal(await distinctBackends(t, 3, 8), 3);
+  },
+);
+
+test(
+  "PostgreSQL pool keeps 10 connections by default",
+  postgresOnly,
+  async (t) => {
+    assert.equal(await distinctBackends(t, undefined, 12), 10);
+  },
+);
 
 test("provider and application reads share SQLite isolation and rollback; PostgreSQL reads see only committed state", async (t) => {
   const { first: db } = await fixture(t);

@@ -50,7 +50,7 @@ type Context = {
 );
 export type DatabaseConfiguration =
   | { backend: "sqlite"; path: string }
-  | { backend: "postgresql"; url: string };
+  | { backend: "postgresql"; url: string; poolMax?: number };
 
 /** Owns every physical connection. Async SQLite transactions hold the connection
  * gate until commit/rollback; provider operations and reads use that same gate.
@@ -207,7 +207,7 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
     // process-global parsers (other libraries may need bigint strings).
     const pool = new pg.Pool({
       connectionString: configuration.url,
-      max: 10,
+      max: configuration.poolMax ?? 10,
       types: {
         getTypeParser: (oid: number, format?: "text" | "binary") =>
           oid === 20
