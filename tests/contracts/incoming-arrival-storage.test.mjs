@@ -1314,6 +1314,64 @@ test("a validated reservation result is conditional and a changed key is recorde
   }
 });
 
+test("a fresh staged key is recorded only after the arrival's settled creation", async () => {
+  const { db, arrivals, claim, prepare, registryFixture } = await fixture({
+    stagedHost: true,
+  });
+  try {
+    const prepared = await prepare({
+      staged: { entrywayKey: hotKey.did(), retireRotationKeys: [] },
+    });
+    await registryFixture.authorizeArrival(claim);
+    const intent = await arrivals.recordAllocationIntent(
+      claim,
+      prepared.version,
+      { operationId: "op-1", did, pdsId: "pds1", endpoint },
+    );
+    const result = {
+      operationId: "op-1",
+      did,
+      pdsId: "pds1",
+      endpoint,
+      signingKey: reservedKey.did(),
+    };
+    const attempt = (reason) =>
+      db.insert("arrival_attempts", {
+        attempt_binding: `op-1:external:${reason}`,
+        ownership_operation_id: claim.operationId,
+        attempt_id: reason,
+        operation_id: "op-1",
+        reason,
+        recorded_at: 1,
+        fence: claim.fence,
+      });
+    // Only a settled creation receipt proves the account exists; an
+    // associated but unsettled one does not.
+    for (const reason of [null, "external:incoming-creation"]) {
+      if (reason) await attempt(reason);
+      await assert.rejects(
+        arrivals.recordReservationResult(claim, intent.version, result),
+        { code: "OperationConflict" },
+      );
+    }
+    assert.deepEqual(
+      await query(db, "SELECT signing_key FROM arrival_reservations"),
+      [{ signing_key: null }],
+    );
+    await attempt("settled:incoming-creation");
+    assert.deepEqual(
+      await arrivals.recordReservationResult(claim, intent.version, result),
+      { kind: "applied", version: intent.version + 1 },
+    );
+    assert.equal(
+      (await arrivals.readArrival("op-1", "user-a")).signingKey,
+      reservedKey.did(),
+    );
+  } finally {
+    await db.close();
+  }
+});
+
 test("the reserved KEM key is stored with the signing key and a changed one is recorded as uncertain", async () => {
   const { db, arrivals, claim, prepare, registryFixture } = await fixture();
   try {

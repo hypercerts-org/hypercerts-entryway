@@ -182,6 +182,10 @@ export interface ArrivalTransactor {
     expectedVersion: number,
     input: ArrivalAllocationIntent,
   ): Promise<ArrivalOutcome>;
+  /** Records the destination's public repository key once. An identical repeat
+   * writes no key; a different key is kept as `saved-key-differs` for
+   * recovery. A fresh staged destination installs its own key, so its first
+   * write requires this arrival's settled creation receipt. */
   recordReservationResult(
     owner: OperationClaim,
     expectedVersion: number,

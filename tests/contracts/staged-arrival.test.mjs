@@ -24,6 +24,19 @@ import {
 } from "../../dist/src/plc/policy.js";
 
 const create = "com.atproto.server.createAccount";
+const reserveSigningKey = "com.atproto.server.reserveSigningKey";
+const neverReserved = "A staged arrival never reserves a repository key";
+
+/** Like a stock PDS, the destination names the repository key it installed
+ * only for an account that exists. */
+function installedCredentials(f, verificationMethods) {
+  return f.backendState.exists
+    ? Response.json({ verificationMethods })
+    : Response.json(
+        { error: "AccountNotFound", message: "Account not found" },
+        { status: 400 },
+      );
+}
 
 for (const scenario of ["interrupted", "acknowledged", "direct"]) {
   const direct = scenario === "direct";
@@ -47,13 +60,8 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
     globalThis.fetch = async (url, options) => {
       const request = new URL(url);
       const method = request.pathname.split("/").at(-1);
-      if (
-        [
-          create,
-          "com.atproto.admin.updateSubjectStatus",
-          "com.atproto.server.reserveSigningKey",
-        ].includes(method)
-      ) {
+      if (method === reserveSigningKey) throw new Error(neverReserved);
+      if ([create, "com.atproto.admin.updateSubjectStatus"].includes(method)) {
         intercepted.push(method);
         const jwt = await jwtVerify(
           options.headers.authorization.slice(7),
@@ -66,10 +74,6 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
           },
         );
         assert.equal(jwt.payload.lxm, method);
-        if (method === "com.atproto.server.reserveSigningKey") {
-          assert.deepEqual(JSON.parse(options.body), { did: f.did });
-          return Response.json({ signingKey: f.repository.did() });
-        }
         if (method === "com.atproto.admin.updateSubjectStatus") {
           assert.equal(JSON.parse(options.body).deactivated.applied, false);
           f.backendState.activations++;
@@ -104,9 +108,7 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
             savedEndpoint,
         });
       if (method === "com.atproto.identity.getRecommendedDidCredentials")
-        return Response.json({
-          verificationMethods: { atproto: f.repository.did() },
-        });
+        return installedCredentials(f, { atproto: f.repository.did() });
       return ordinaryFetch(url, options);
     };
     const userKey = (await Secp256k1Keypair.create()).did();
@@ -549,6 +551,132 @@ for (const scenario of ["interrupted", "acknowledged", "direct"]) {
   });
 }
 
+/** A claimed staged arrival against a destination stub, ready to create. */
+async function stagedCreation(t) {
+  const f = await fixture(t, "modern", "distinct-handle", "", {
+    stagedIncomingMigration: true,
+  });
+  const state = { creates: 0, missing: false };
+  installStagedDestinationFetch(f, new URL(endpoint).origin, state);
+  const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
+    did: f.did,
+    handle,
+    retireRotationKeys: f.predecessor.rotationKeys,
+  });
+  const { code } = await (
+    await createInvites({
+      db: f.db,
+      config: f.config,
+      accounts: { get: async () => null },
+    })
+  ).createInviteCode({ useCount: 1 });
+  const createInput = {
+    arrivalCode: prepared.arrivalCode,
+    presentation: await f.credential(create),
+    body: {
+      did: f.did,
+      handle,
+      inviteCode: code,
+      recoveryKey: (await Secp256k1Keypair.create()).did(),
+    },
+  };
+  const reservation = async () => {
+    const [row] = await f.db.read("arrival_reservations");
+    return (
+      row && {
+        signing_key: row.signing_key,
+        uncertain_reason: row.uncertain_reason,
+      }
+    );
+  };
+  return { f, state, createInput, reservation };
+}
+
+test("a staged arrival records the key its destination installed and resumes an interrupted record without a second create", async (t) => {
+  const { f, state, createInput, reservation } = await stagedCreation(t);
+  const interrupted = t.mock.method(
+    f.arrivals,
+    "recordReservationResult",
+    async () => {
+      interrupted.mock.restore();
+      throw new Error("interrupted before the key record");
+    },
+  );
+  await assert.rejects(
+    f.composed.createIncomingAccount(createInput),
+    /interrupted before the key record/,
+  );
+  assert.equal(state.creates, 1);
+  assert.deepEqual(await reservation(), {
+    signing_key: null,
+    uncertain_reason: null,
+  });
+  // The creation was the arrival's first request to the host, so it carried
+  // the placement fence; no key was reserved beforehand.
+  const attempts = await f.db.read("external_operation_attempts");
+  const [placement] = await f.db.read("pds_placement_reservations");
+  assert.equal(placement.state, "dispatched");
+  assert.equal(
+    attempts.find((attempt) => attempt.id === placement.first_attempt_id)?.step,
+    "incoming-creation",
+  );
+  assert.deepEqual(
+    attempts.map((attempt) => attempt.method),
+    [create],
+  );
+  // The retry re-reads the installed key; the account is never created twice.
+  const session = await f.composed.createIncomingAccount(createInput);
+  assert.equal(session.active, false);
+  assert.equal(state.creates, 1);
+  assert.deepEqual(await reservation(), {
+    signing_key: f.repository.did(),
+    uncertain_reason: null,
+  });
+  assert.equal((await f.arrivals.readArrivalAccess(f.did)).bound, true);
+});
+
+test("a staged destination reporting a different key after it was recorded is kept for recovery", async (t) => {
+  const { f, state, createInput, reservation } = await stagedCreation(t);
+  const interrupted = t.mock.method(
+    f.arrivals,
+    "bindProvisionedArrival",
+    async () => {
+      interrupted.mock.restore();
+      throw new Error("interrupted before binding");
+    },
+  );
+  await assert.rejects(
+    f.composed.createIncomingAccount(createInput),
+    /interrupted before binding/,
+  );
+  assert.deepEqual(await reservation(), {
+    signing_key: f.repository.did(),
+    uncertain_reason: null,
+  });
+  state.signingKey = (await Secp256k1Keypair.create()).did();
+  await assert.rejects(f.composed.createIncomingAccount(createInput), {
+    code: "OperationRecoveryRequired",
+  });
+  assert.equal(state.creates, 1);
+  assert.deepEqual(await reservation(), {
+    signing_key: f.repository.did(),
+    uncertain_reason: "saved-key-differs",
+  });
+  assert.equal((await f.arrivals.readArrivalAccess(f.did)).bound, false);
+});
+
+test("a staged arrival refuses an actor already on the destination without its creation receipt", async (t) => {
+  const { f, state, createInput, reservation } = await stagedCreation(t);
+  f.backendState.exists = true;
+  f.backendState.deactivated = true;
+  await assert.rejects(f.composed.createIncomingAccount(createInput), {
+    code: "OperationRecoveryRequired",
+  });
+  assert.equal(state.creates, 0);
+  assert.equal((await reservation())?.signing_key ?? null, null);
+  assert.equal((await f.db.read("external_operation_attempts")).length, 0);
+});
+
 test("a staged submit names the KEM key the destination reports and refuses the predecessor's own", async (t) => {
   const f = await fixture(t, "modern", "previous-kem", "", {
     stagedIncomingMigration: true,
@@ -561,8 +689,7 @@ test("a staged submit names the KEM key the destination reports and refuses the 
   const ordinaryFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
     const method = new URL(url).pathname.split("/").at(-1);
-    if (method === "com.atproto.server.reserveSigningKey")
-      return Response.json({ signingKey: f.repository.did() });
+    if (method === reserveSigningKey) throw new Error(neverReserved);
     if (method === create) {
       f.backendState.exists = true;
       f.backendState.deactivated = true;
@@ -581,11 +708,9 @@ test("a staged submit names the KEM key the destination reports and refuses the 
         validDid: false,
       });
     if (method === "com.atproto.identity.getRecommendedDidCredentials")
-      return Response.json({
-        verificationMethods: {
-          atproto: f.repository.did(),
-          atproto_kem: destinationKem,
-        },
+      return installedCredentials(f, {
+        atproto: f.repository.did(),
+        atproto_kem: destinationKem,
       });
     return ordinaryFetch(url, options);
   };
@@ -945,8 +1070,7 @@ function installStagedDestinationFetch(f, savedEndpoint, state) {
   const ordinaryFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
     const method = new URL(url).pathname.split("/").at(-1);
-    if (method === "com.atproto.server.reserveSigningKey")
-      return Response.json({ signingKey: f.repository.did() });
+    if (method === reserveSigningKey) throw new Error(neverReserved);
     if (method === "com.atproto.admin.updateSubjectStatus") {
       f.backendState.activations++;
       f.backendState.deactivated = false;
@@ -975,8 +1099,8 @@ function installStagedDestinationFetch(f, savedEndpoint, state) {
           savedEndpoint,
       });
     if (method === "com.atproto.identity.getRecommendedDidCredentials")
-      return Response.json({
-        verificationMethods: { atproto: f.repository.did() },
+      return installedCredentials(f, {
+        atproto: state.signingKey ?? f.repository.did(),
       });
     return ordinaryFetch(url, options);
   };

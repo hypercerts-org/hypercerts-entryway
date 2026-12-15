@@ -626,6 +626,27 @@ export function createArrivalStorage(
     const now = await db.databaseTime();
     if (isReservationDivergent(existing, custody, input))
       return recordDivergentReservation(owner, saved, input.operationId, now);
+    // A fresh staged destination installs its own repository key, which is
+    // learned from the created account once its creation receipt has settled.
+    if (
+      !existing.signing_key &&
+      custody.staged &&
+      !input.reusedDestination &&
+      (
+        await db.read("arrival_attempts", {
+          where: and(
+            eq(db.tables.arrival_attempts.operation_id, input.operationId),
+            eq(db.tables.arrival_attempts.reason, "settled:incoming-creation"),
+          ),
+          limit: 1,
+        })
+      ).length === 0
+    )
+      throw new DomainError(
+        "OperationConflict",
+        409,
+        "A staged destination key is recorded only after its observed creation",
+      );
     const reuseUpdate =
       !existing.signing_key && input.reusedDestination && custody.staged
         ? {

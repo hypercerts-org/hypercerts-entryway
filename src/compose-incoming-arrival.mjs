@@ -274,16 +274,7 @@ export async function composeIncomingArrival({
       reserveKemKey: () =>
         withClient(({ transport }) => transport.reserveKemKey(saved.did)),
       reserveSigningKey: () =>
-        withClient(async ({ transport, serviceAuthorization }) =>
-          transport.reserveSigningKey(
-            saved.did,
-            saved.staged
-              ? await serviceAuthorization(
-                  "com.atproto.server.reserveSigningKey",
-                )
-              : undefined,
-          ),
-        ),
+        withClient(({ transport }) => transport.reserveSigningKey(saved.did)),
     };
   };
   const prepareArrival = createIncomingPreparation({

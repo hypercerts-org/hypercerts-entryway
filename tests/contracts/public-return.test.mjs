@@ -150,6 +150,9 @@ function installStagedBackendStub(t, f, state) {
       });
     }
     if (method === "com.atproto.identity.getRecommendedDidCredentials") {
+      // A stock PDS names the installed key only for an existing account.
+      if (!state.exists)
+        return Response.json({ error: "AccountNotFound" }, { status: 400 });
       return Response.json({
         verificationMethods: {
           atproto: state.signingKey,
@@ -476,7 +479,7 @@ test("same-host staged return updates retained actor handle and replaces retaine
   assert.equal(row.handle, handle);
 });
 
-test("different-host staged return runs standard reserveSigningKey and createAccount, moves pds_id, and increments hosting_generation", async (t) => {
+test("different-host staged return creates the account without reserving a key, moves pds_id, and increments hosting_generation", async (t) => {
   const f = await fixture(t, "modern", "previous-kem", "", {
     stagedIncomingMigration: true,
   });
@@ -503,7 +506,8 @@ test("different-host staged return runs standard reserveSigningKey and createAcc
   const { userKey, prepared, session } = await prepareAndCreateStagedReturn(f, {
     retireRotationKeys: f.predecessor.rotationKeys,
   });
-  assert.equal(counts.reserveSigningKey, 1);
+  // The installed key is learned from the created account.
+  assert.equal(counts.reserveSigningKey, 0);
   assert.equal(counts.createAccount, 1);
   assert.equal(counts.updateAccountHandle, 0);
 
@@ -512,6 +516,7 @@ test("different-host staged return runs standard reserveSigningKey and createAcc
     f.principal.userId,
   );
   assert.equal(aggregate.arrival.staged.reusedDestination, undefined);
+  assert.equal(aggregate.arrival.signingKey, freshRepo);
 
   const move = await signStagedCutover(f, {
     signingKey: freshRepo,
