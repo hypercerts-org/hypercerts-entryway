@@ -17,13 +17,18 @@ ingress="$owned-ingress"
 ingress_range="$owned-ingress-range"
 ingress_header="$owned-ingress-header"
 ingress_header_untrusted="$owned-ingress-header-untrusted"
+whoami_b="$owned-whoami-b"
+ingress_pair="$owned-ingress-pair"
+ingress_pair_range="$owned-ingress-pair-range"
+ingress_pair_header="$owned-ingress-pair-header"
 ingress_host="$ingress"
 # Pinned helper images; the ingress proxy is tested against each in turn.
 whoami_image="traefik/whoami:v1.10.2"
 curl_image="curlimages/curl:8.14.1"
 work=$(umask 077 && mktemp -d)
 cleanup() {
-  for container in "$entryway" "$postgres" "$whoami" "$ingress" "$ingress_range" "$ingress_header" "$ingress_header_untrusted"; do
+  for container in "$entryway" "$postgres" "$whoami" "$ingress" "$ingress_range" "$ingress_header" "$ingress_header_untrusted" \
+    "$whoami_b" "$ingress_pair" "$ingress_pair_range" "$ingress_pair_header"; do
     docker rm --force --volumes "$container" >/dev/null 2>&1 || :
   done
   docker network rm "$network" >/dev/null 2>&1 || :
@@ -253,5 +258,80 @@ until response=$(through_ingress /_readyz 2>/dev/null) && grep -q '^HTTP/[^ ]* 2
   ((SECONDS < ready_deadline)) || { echo "entryway-smoke: /_readyz through the ingress is not ready" >&2; exit 1; }
   sleep 1
 done
+
+step "15 the ingress balances over two upstreams"
+docker run --detach --name "$whoami_b" --network "$network" "$whoami_image" >/dev/null
+# Start an ingress over both whoami upstreams with round-robin balancing and
+# any extra options, and wait until it answers 200.
+start_pair_ingress() {
+  local name=$1 deadline=$((SECONDS + 60)) response
+  shift
+  docker run --detach --name "$name" --network "$network" --env PORT=8080 \
+    --env ENTRYWAY_UPSTREAM="$whoami:80 $whoami_b:80" --env ENTRYWAY_LB_POLICY=round_robin "$@" "$ingress_image" >/dev/null
+  ingress_host="$name"
+  until response=$(through_ingress / 2>/dev/null) && grep -q '^HTTP/[^ ]* 200' <<< "$response"; do
+    ((SECONDS < deadline)) || { echo "entryway-smoke: the two-upstream ingress $name did not answer in time" >&2; return 1; }
+    sleep 1
+  done
+}
+# Send four requests in one curl run and print one line per response:
+# "<status> <whoami hostname>".
+four_replies() {
+  local url="http://$ingress_host:8080/"
+  through_ingress "$url" "$url" "$url" / 2>/dev/null | awk '/^HTTP\// { status = $2 } /^Hostname: / { print status, $2 }'
+}
+start_pair_ingress "$ingress_pair"
+distinct=$(four_replies | awk '{ print $2 }' | sort -u | grep -c . || :)
+[[ "$distinct" == 2 ]] || { echo "entryway-smoke: four requests reached $distinct upstreams" >&2; exit 1; }
+
+step "16 forged client addresses are ignored with two upstreams"
+for chain in '198.51.100.7|198.51.100.7' '198.51.100.7, 203.0.113.9|203.0.113.9'; do
+  forwarded=$(through_ingress --header "X-Forwarded-For: ${chain%|*}" /xrpc/x | grep -i '^X-Forwarded-For:' || :)
+  [[ "$forwarded" == "X-Forwarded-For: ${chain#*|}" ]] || { echo "entryway-smoke: two upstreams forwarded ${forwarded%$'\n'}" >&2; exit 1; }
+done
+start_pair_ingress "$ingress_pair_range" --env TRUSTED_PROXIES=203.0.113.0/24
+forwarded=$(through_ingress --header 'X-Forwarded-For: 198.51.100.7, 203.0.113.9' /xrpc/x | grep -i '^X-Forwarded-For:' || :)
+[[ "$forwarded" == 'X-Forwarded-For: '* && "$forwarded" != *198.51.100.7* && "$forwarded" != *203.0.113.9* && "$forwarded" != *,* ]] || { echo "entryway-smoke: two upstreams let an untrusted client choose: ${forwarded%$'\n'}" >&2; exit 1; }
+start_pair_ingress "$ingress_pair_header" --env CLIENT_IP_HEADERS=X-Real-IP
+forwarded=$(through_ingress --header 'X-Real-IP: 198.51.100.8' --header 'X-Forwarded-For: 203.0.113.9' /xrpc/x | grep -i '^X-Forwarded-For:' || :)
+[[ "$forwarded" == 'X-Forwarded-For: 198.51.100.8' ]] || { echo "entryway-smoke: two upstreams did not select X-Real-IP: ${forwarded%$'\n'}" >&2; exit 1; }
+ingress_host="$ingress_pair"
+
+step "17 a stopped upstream is withdrawn"
+survivor=$(docker inspect --format '{{.Config.Hostname}}' "$whoami")
+docker stop "$whoami_b" >/dev/null
+only_survivor="200 $survivor"$'\n'"200 $survivor"$'\n'"200 $survivor"$'\n'"200 $survivor"
+withdraw_deadline=$((SECONDS + 8))
+until [[ "$(four_replies)" == "$only_survivor" ]]; do
+  ((SECONDS < withdraw_deadline)) || { echo "entryway-smoke: the stopped upstream was not withdrawn in time" >&2; exit 1; }
+done
+[[ "$(four_replies)" == "$only_survivor" ]] || { echo "entryway-smoke: the stopped upstream answered again" >&2; exit 1; }
+
+step "18 with no upstream the ingress refuses with a retry hint"
+docker stop "$whoami" >/dev/null
+unavailable='{"error":"ServiceUnavailable","message":"The service is temporarily unavailable. Check https://certified.instatus.com for current status."}'
+# A request already dispatched to a just-stopped upstream may still end in 502;
+# once both are withdrawn, the ingress answers 503 itself.
+refusal_deadline=$((SECONDS + 15))
+until refused=$(through_ingress /xrpc/x) && grep -q '^HTTP/[^ ]* 503' <<< "$refused"; do
+  ((SECONDS < refusal_deadline)) || { echo "entryway-smoke: the refusal is not a 503: $(head -n 1 <<< "$refused")" >&2; exit 1; }
+done
+grep -qx 'Retry-After: 2' <<< "$refused" || { echo "entryway-smoke: the refusal lacks Retry-After: 2" >&2; exit 1; }
+grep -qx 'Cache-Control: no-store' <<< "$refused" || { echo "entryway-smoke: the refusal may be cached" >&2; exit 1; }
+[[ "$(tail -n 1 <<< "$refused")" == "$unavailable" ]] || { echo "entryway-smoke: unexpected refusal body" >&2; exit 1; }
+grep -qx 'Access-Control-Allow-Origin: \*' <<< "$refused" || { echo "entryway-smoke: the /xrpc refusal lacks the origin" >&2; exit 1; }
+grep -qi '^access-control-expose-headers: ' <<< "$refused" || { echo "entryway-smoke: the /xrpc refusal lacks the expose headers" >&2; exit 1; }
+refused=$(through_ingress /account)
+grep -q '^HTTP/[^ ]* 503' <<< "$refused" || { echo "entryway-smoke: the /account refusal is not a 503" >&2; exit 1; }
+! grep -qi '^access-control-allow-origin: ' <<< "$refused" || { echo "entryway-smoke: the /account refusal must not get CORS" >&2; exit 1; }
+preflight=$(through_ingress --request OPTIONS --header 'Origin: https://app.example.org' \
+  --header 'Access-Control-Request-Method: GET' --output /dev/null /xrpc/x)
+grep -q '^HTTP/[^ ]* 204' <<< "$preflight" || { echo "entryway-smoke: no preflight without upstreams" >&2; exit 1; }
+
+step "19 a sticky balancing policy is refused"
+status=0
+docker run --rm --env PORT=8080 --env ENTRYWAY_UPSTREAM=x:1 --env ENTRYWAY_LB_POLICY=ip_hash "$ingress_image" 2> "$work/policy.err" || status=$?
+[[ "$status" == 1 ]] || { echo "entryway-smoke: unexpected ingress exit $status" >&2; exit 1; }
+[[ "$(cat "$work/policy.err")" == 'ENTRYWAY_LB_POLICY must be least_conn or round_robin' ]] || { echo "entryway-smoke: unexpected policy message" >&2; exit 1; }
 
 step "passed"

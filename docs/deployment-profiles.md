@@ -90,11 +90,17 @@ Use the following Caddy configuration for the reverse proxy:
 
 entryway.example.com, *.handles.example.com {
 	import atproto_cors
-	reverse_proxy entryway:3000
+	reverse_proxy entryway-a:3000 entryway-b:3000 {
+		lb_policy least_conn
+		lb_try_duration 5s
+		health_uri /_readyz
+		health_interval 2s
+		health_timeout 3s
+	}
 }
 ```
 
-Replace the site addresses and upstream with your deployment's values (the second address represents the hosted handle domain). A wildcard site requires a covering certificate: Caddy issues wildcard certificates only via the ACME DNS challenge, so configure a DNS provider module or load a certificate with the `tls` directive. The proxy also terminates TLS and must forward the client address for per-IP request budgets (`trust proxy` is set to `1` hop).
+Replace the site addresses and upstreams with your deployment's values (the second address represents the hosted handle domain). Only a request that cannot have started reaches a second upstream: Caddy retries any method when the connection failed and only `GET` after a failed round trip. A wildcard site requires a covering certificate: Caddy issues wildcard certificates only via the ACME DNS challenge, so configure a DNS provider module or load a certificate with the `tls` directive. The proxy also terminates TLS and must forward the client address for per-IP request budgets (`trust proxy` is set to `1` hop).
 
 ## Repeatable profile checks
 
