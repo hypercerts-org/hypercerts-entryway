@@ -10,6 +10,7 @@ import { createMailFeature } from "./mail/create-mail.js";
 import { createMailOutbox } from "./database/drizzle/mail-outbox.js";
 import { createSmtpMailTransport } from "./mail/smtp.js";
 import { createLifecycle } from "./http/lifecycle.js";
+import { readInstanceLocator } from "./http/instance-status.js";
 import { loadPdsRegistryVerifier } from "./pds/registry-targets.mjs";
 import { loadPdsHealthContacts } from "./mail/pds-health-contacts.js";
 import { bootstrapPdsRegistryKeyring } from "./database/pds-registry-bootstrap.js";
@@ -39,6 +40,7 @@ const lifecycle = createLifecycle({
   probe: db.probe,
   configuration: config.lifecycle,
 });
+const instanceLocator = readInstanceLocator(process.env);
 let app,
   reconcile,
   drainHosts,
@@ -55,6 +57,7 @@ let app,
     registryTargets,
     healthContacts,
     workerId: lifecycle.instanceId,
+    instanceLocator,
   });
   ({ sampleHealth, processHealthNotices, sweepHealth } = runtime);
   await runtime.seedAdmin();
@@ -76,6 +79,7 @@ let app,
       // Sandbox test client only (ENTRYWAY_TEST_CLIENT=1); never set it in a
       // deployment.
       testClient: await sandboxTestClientOption(process.env, runtime.placement),
+      instanceLocator,
     }));
   }
 }
@@ -86,6 +90,9 @@ const server = app.listen(Number(process.env.PORT ?? 3000), "0.0.0.0", () =>
       event: "entryway.started",
       issuer: config.issuer,
       instanceId: lifecycle.instanceId,
+      deploymentMode: config.database.mode,
+      databaseBackend: config.database.backend,
+      ...instanceLocator,
     }),
   ),
 );
@@ -167,6 +174,7 @@ for (const signal of ["SIGTERM", "SIGINT"])
             event: "entryway.stopped",
             outcome,
             instanceId: lifecycle.instanceId,
+            ...instanceLocator,
           }),
         );
         // Deadline exit never marks durable work complete or frees its admission.

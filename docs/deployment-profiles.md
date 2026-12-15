@@ -20,7 +20,7 @@ Entryway separates liveness, ingress readiness, and authenticated operator diagn
 
 - `GET /_health`: confirms that the HTTP process is alive.
 - `GET /_readyz`: lightweight, nonsecret ingress probe that passes only when initialization is complete, authority storage is usable, and the process is not draining. Returns status and the per-boot instance ID.
-- `GET /_ready`: authenticated endpoint exposing detailed operator status.
+- `GET /_ready`: authenticated endpoint exposing detailed operator status, including an `instance` object that identifies the answering process (`instanceId`, `deploymentMode`, `hostname`, and an optional `platform` locator). Before activation it returns only `instance`.
 
 When readiness fails, Entryway rejects new application requests with HTTP 503 and `Retry-After: 2`. The browser refusal page states that the request did not start, makes no claim that unsent details were saved, and links back to the previous page. This refusal is distinct from [durable pending recovery](shared-operations.md) for an already-dispatched account operation.
 

@@ -4,7 +4,7 @@ import { createPdsRetention } from "./database/drizzle/pds-retention.js";
 import { HttpError } from "./http/http-error.mjs";
 import { mountChangePasswordRoute } from "./features/account-settings/change-password-route.js";
 import { mountOperationRecoveryRoutes } from "./features/account-settings/operation-recovery-routes.js";
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import express from "express";
 import { createAccounts } from "./compose-accounts.mjs";
 import { createAccountAccess } from "./accounts/account-access.mjs";
@@ -18,7 +18,11 @@ import { createAccountSecurity } from "./compose-account-security.mjs";
 import { createProtocolOperations } from "./compose-protocol-operations.mjs";
 import { createAccountMigration } from "./features/pds-migration/move-between-pds.mjs";
 import { requestFailureEvent } from "./logging/request-event.js";
-import { canonicalBasic } from "./http/authorization-scheme.js";
+import {
+  instanceStatus,
+  operatorStatusAuthorized,
+  readInstanceLocator,
+} from "./http/instance-status.js";
 import { createIncomingArrival } from "./compose-incoming-arrival.mjs";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
 import { pdsRegistryKeyStatus } from "./database/pds-registry-bootstrap.js";
@@ -41,6 +45,7 @@ export async function createApp({
   testClient,
   adminOAuthAdapter,
   adminHandleResolver,
+  instanceLocator = readInstanceLocator({}),
 }) {
   if (
     !registryRuntime ||
@@ -212,13 +217,11 @@ export async function createApp({
   });
   app.get("/_ready", async (req, res, next) => {
     try {
-      const expected = Buffer.from(
-        `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`,
-      );
-      const supplied = Buffer.from(canonicalBasic(req.get("authorization")));
       if (
-        expected.length !== supplied.length ||
-        !timingSafeEqual(expected, supplied)
+        !operatorStatusAuthorized(
+          req.get("authorization"),
+          config.adminPassword,
+        )
       ) {
         return res.sendStatus(401);
       }
@@ -236,6 +239,11 @@ export async function createApp({
             ),
           },
         },
+        instance: instanceStatus({
+          instanceId: lifecycle?.instanceId,
+          deploymentMode: config.database.mode,
+          locator: instanceLocator,
+        }),
       });
     } catch (error) {
       next(error);

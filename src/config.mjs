@@ -288,6 +288,7 @@ export function loadDatabaseConfiguration(env) {
     if (env.DATABASE_URL) invalid();
     return {
       backend,
+      mode,
       path: `${env.STATE_DIRECTORY ?? "/data"}/account-authority.sqlite`,
     };
   }
@@ -299,7 +300,7 @@ export function loadDatabaseConfiguration(env) {
   } catch {
     invalid();
   }
-  return { backend, url: env.DATABASE_URL };
+  return { backend, mode, url: env.DATABASE_URL };
 }
 
 /** SMTP credentials and addresses are never included in configuration errors. */

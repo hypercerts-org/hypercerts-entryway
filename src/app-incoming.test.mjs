@@ -26,7 +26,12 @@ import { createAccountStorage } from "../dist/src/database/drizzle/account-stora
 /** The real application assembly (registration order, composition, error
  * handling) over an in-memory authority database. Nothing is stubbed except
  * outbound mail delivery; no request here reaches a PDS or the directory. */
-async function application(t, authorityState, seedOptions = {}) {
+async function application(
+  t,
+  authorityState,
+  seedOptions = {},
+  instanceLocator,
+) {
   const issuer = "https://entryway.example.test";
   const rotation = await Secp256k1Keypair.create({ exportable: true });
   const offline = await Secp256k1Keypair.create();
@@ -60,6 +65,7 @@ async function application(t, authorityState, seedOptions = {}) {
     adminPassword: randomBytes(16).toString("hex"),
     mail: { host: "mail.invalid", port: 25 },
     pdsHealth: { intervalMs: 30000, timeoutMs: 3000 },
+    database: { backend: "sqlite", mode: "multi-node" },
   };
   const db = await openDatabase(await testDatabaseConfiguration());
   t.after(() => db.close());
@@ -84,6 +90,7 @@ async function application(t, authorityState, seedOptions = {}) {
     lifecycle,
     registryKeyring: seeded.keyring,
     registryTargets: seeded.verifier,
+    instanceLocator,
   });
   const { app } = await createApp({
     registryKeyring: seeded.keyring,
@@ -93,16 +100,23 @@ async function application(t, authorityState, seedOptions = {}) {
     db,
     mail,
     ...(lifecycle ? { lifecycle } : {}),
+    instanceLocator,
   });
   const server = app.listen(0, "127.0.0.1");
   t.after(() => new Promise((resolve) => server.close(resolve)));
   await once(server, "listening");
-  const call = (path, { method = "POST", headers = {}, json } = {}) =>
+  const bootstrapServer = runtime.app.listen(0, "127.0.0.1");
+  t.after(() => new Promise((resolve) => bootstrapServer.close(resolve)));
+  await once(bootstrapServer, "listening");
+  const call = (
+    path,
+    { method = "POST", headers = {}, json, port = server.address().port } = {},
+  ) =>
     new Promise((resolve, reject) => {
       const request = http.request(
         {
           host: "127.0.0.1",
-          port: server.address().port,
+          port,
           path,
           method,
           headers: {
@@ -136,6 +150,8 @@ async function application(t, authorityState, seedOptions = {}) {
       request.on("error", reject);
       request.end(json === undefined ? undefined : JSON.stringify(json));
     });
+  const bootstrapCall = (path, options = {}) =>
+    call(path, { ...options, port: bootstrapServer.address().port });
   const sign = async (typ, claims, issuedAt = Math.floor(Date.now() / 1000)) =>
     new SignJWT({
       scope: "com.atproto.access",
@@ -149,8 +165,40 @@ async function application(t, authorityState, seedOptions = {}) {
       .setIssuedAt(issuedAt)
       .setExpirationTime(issuedAt + (typ === "at+jwt" ? 300 : 3600))
       .sign(await importJWK(jwtJwk, "ES256K"));
-  return { call, config, hosts, sign, db, seeded };
+  return { call, bootstrapCall, config, hosts, sign, db, seeded };
 }
+
+for (const instanceLocator of [
+  undefined,
+  { hostname: "node-a", platform: { replicaId: "r-a", deploymentId: "d-a" } },
+])
+  test(`through both applications, /_ready is gated and names the answering process (${instanceLocator ? "platform" : "default"} locator)`, async (t) => {
+    const app = await application(t, undefined, {}, instanceLocator);
+    const basic = (password) => ({
+      method: "GET",
+      headers: {
+        authorization: `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`,
+      },
+    });
+    const bodies = [];
+    for (const ready of [app.call, app.bootstrapCall]) {
+      assert.equal((await ready("/_ready", { method: "GET" })).status, 401);
+      assert.equal((await ready("/_ready", basic("wrong"))).status, 401);
+      const response = await ready("/_ready", basic(app.config.adminPassword));
+      assert.equal(response.status, 200);
+      assert.deepEqual(response.body.instance, {
+        instanceId: response.headers["x-entryway-instance"],
+        deploymentMode: "multi-node",
+        ...(instanceLocator ?? { hostname: response.body.instance.hostname }),
+      });
+      bodies.push(response.body);
+    }
+    const [serving, bootstrap] = bodies;
+    assert.equal(serving.status, "ready");
+    for (const key of ["schema", "pending", "custody"])
+      assert.ok(key in serving);
+    assert.deepEqual(Object.keys(bootstrap), ["instance"]);
+  });
 
 test("through the real application, requests without an incoming selector keep the ordinary routes", async (t) => {
   const { call } = await application(t);
