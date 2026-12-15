@@ -21,6 +21,7 @@ import { requestFailureEvent } from "./logging/request-event.js";
 import {
   instanceStatus,
   operatorStatusAuthorized,
+  operatorStatusRateLimit,
   readInstanceLocator,
 } from "./http/instance-status.js";
 import { createIncomingArrival } from "./compose-incoming-arrival.mjs";
@@ -215,7 +216,7 @@ export async function createApp({
     destinationEligible,
     observeDeparture: (did, options) => accounts.observeDeparture(did, options),
   });
-  app.get("/_ready", async (req, res, next) => {
+  app.get("/_ready", operatorStatusRateLimit(), async (req, res, next) => {
     try {
       if (
         !operatorStatusAuthorized(
