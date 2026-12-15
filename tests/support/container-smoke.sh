@@ -277,8 +277,7 @@ start_pair_ingress() {
 # Send four requests in one curl run and print one line per response:
 # "<status> <whoami hostname>".
 four_replies() {
-  local url="http://$ingress_host:8080/"
-  through_ingress "$url" "$url" "$url" / 2>/dev/null | awk '/^HTTP\// { status = $2 } /^Hostname: / { print status, $2 }'
+  through_ingress "http://$ingress_host:8080/" "http://$ingress_host:8080/" "http://$ingress_host:8080/" / 2>/dev/null | awk '/^HTTP\// { status = $2 } /^Hostname: / { print status, $2 }' # NOSONAR: container-internal test network, no TLS endpoint
 }
 start_pair_ingress "$ingress_pair"
 distinct=$(four_replies | awk '{ print $2 }' | sort -u | grep -c . || :)
