@@ -170,9 +170,17 @@ step "24 a graceful stop of one replica fails over cleanly"
 start_loop graceful 15
 trigger=$(now_ms)
 docker stop "$replica_a" >/dev/null
+stop_ms=$(($(now_ms) - trigger))
 evaluate_loop graceful "$trigger" "$id_a"
-[[ "$(docker inspect --format '{{.State.ExitCode}}' "$replica_a")" == 0 ]] || { echo "entryway-smoke: the replica exited with an error" >&2; exit 1; }
-[[ "$(docker logs "$replica_a" 2>/dev/null | tail -n 1)" == *'"event":"entryway.stopped"'*'"outcome":"complete"'* ]] || { echo "entryway-smoke: the replica stop was not logged as complete" >&2; exit 1; }
+# On a failed stop check, print the exit code, the stop time and the replica's
+# lifecycle log lines before the failure message.
+stop_diagnostics() {
+  echo "entryway-smoke: exit code $exit_code, docker stop took $stop_ms ms" >&2
+  docker logs "$replica_a" 2>&1 | { grep '"event":"entryway\.' || true; } >&2
+}
+exit_code=$(docker inspect --format '{{.State.ExitCode}}' "$replica_a")
+[[ "$exit_code" == 0 ]] || { stop_diagnostics; echo "entryway-smoke: the replica exited with an error" >&2; exit 1; }
+[[ "$(docker logs "$replica_a" 2>/dev/null | tail -n 1)" == *'"event":"entryway.stopped"'*'"outcome":"complete"'* ]] || { stop_diagnostics; echo "entryway-smoke: the replica stop was not logged as complete" >&2; exit 1; }
 
 step "25 a restarted replica rejoins with a new identity"
 docker start "$replica_a" >/dev/null
