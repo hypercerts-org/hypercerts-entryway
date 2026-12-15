@@ -82,7 +82,7 @@ The following table lists the database, SMTP, OAuth trust, health-sampler, and l
 | Variable | Required | Secret | Example | Note |
 | --- | --- | --- | --- | --- |
 | `DATABASE_BACKEND` | with PostgreSQL | no | `postgresql` | Default `sqlite`. |
-| `DEPLOYMENT_MODE` | no | no | `single-node` | Default `single-node`. This release runs one node. |
+| `DEPLOYMENT_MODE` | no | no | `single-node` | Default `single-node`; `multi-node` requires PostgreSQL. A declaration: it rejects the combination with SQLite and is reported in `/_ready` and the start log, but Entryway does not detect other nodes. Set the same value on every node. See [Run multiple nodes](#run-multiple-nodes). |
 | `DATABASE_URL` | with PostgreSQL | yes | `postgresql://entryway:…@db:5432/entryway` | Refused with SQLite. |
 | `DATABASE_POOL_MAX` | no | no | `10` | Default `10`; integer `2`–`100`. PostgreSQL connections pooled per process; refused with SQLite. See [Connection budget](database.md#connection-budget). |
 | `STATE_DIRECTORY` | no | no | `/data` | Default `/data`. Only SQLite writes here. |
@@ -180,6 +180,45 @@ docker run -d --name entryway-ingress --network entryway \
 ```
 
 - **Verification scope on plain HTTP.** Against this local plain-HTTP container, use `curl` to verify startup, `/_health`, and `/_readyz` (and `/_ready` once the authority is activated). Signing into `/admin` with an external AT Protocol handle and completing first-run enrollment require a TLS origin such as Railway or a local TLS proxy.
+
+## Run multiple nodes
+
+Run several nodes when you want the service to survive the loss of one process. All nodes use one PostgreSQL database and must share the same issuer, signing material, registry keyring, targets, CA, contacts and other settings in `local.env`; only the container name differs. Several nodes add availability, not write throughput (see [Several nodes on one database](database.md#several-nodes-on-one-database)), and the database must allow every node's connections (see [Connection budget](database.md#connection-budget)).
+
+Set `DEPLOYMENT_MODE=multi-node` in `local.env`. This declares the topology and refuses SQLite; it does not detect, register or coordinate nodes, so it cannot warn you about a node with different settings. If `entryway` from [Run locally](#run-locally) is already running, stop and remove it, then start both nodes from the same file. Neither node publishes a port: clients reach them through the ingress.
+
+```sh
+docker stop entryway && docker rm entryway
+for node in entryway entryway-b; do
+  docker run -d --name "$node" --network entryway \
+    --stop-timeout 20 --env-file local.env entryway:local
+done
+docker build -f ingress/Dockerfile -t entryway-ingress:local .
+docker run -d --name entryway-ingress --network entryway \
+  -e PORT=8080 -e ENTRYWAY_UPSTREAM="entryway:3000 entryway-b:3000" \
+  -p 127.0.0.1:8080:8080 entryway-ingress:local
+```
+
+`--stop-timeout 20` gives each node time to finish its drain before Docker kills it. The ingress variables are in the table under [Deploy on Railway](#deploy-on-railway); `ENTRYWAY_LB_POLICY=round_robin` makes the distribution deterministic.
+
+- **Which node answered.** Every response carries `x-entryway-instance`, the node's per-boot instance ID. `curl -si http://127.0.0.1:8080/admin/login | grep -i x-entryway-instance` shows it; `docker logs entryway | grep entryway.started` shows the ID that container booted with. A restarted node has a new ID.
+- **Add a node.** Start it with the same `--env-file`, wait until its log shows `entryway.started`, then start the ingress again with the new node added to `ENTRYWAY_UPSTREAM` (`docker rm -f entryway-ingress`, then the `docker run` above).
+- **Remove a node.** Remove it from `ENTRYWAY_UPSTREAM` and restart the ingress, then `docker stop` the node. Stopping first also works: the ingress withdraws a node that stops answering `/_readyz`, but requests in flight on it may fail.
+
+### What clients see
+
+The image smoke check (`bash tests/support/container-smoke.sh`) runs two nodes behind the shipped ingress and checks these bounds under a continuous request loop. Timings count from the signal or fault:
+
+- **Graceful stop of one node.** Every response comes from a ready node or is a 503 with `Retry-After`; none is a 502 or 504. From 8 seconds after the stop signal, no response is a 503 and none comes from the stopped node.
+- **`SIGKILL` of one node.** At most the request that was in flight on it fails. From 8 seconds after the kill, every response is a success, redirect or client error from the survivor.
+- **A node that is alive but not ready**, for example because it lost its database connection: it is withdrawn within 8 seconds, answers nothing afterwards, and rejoins within 10 seconds of recovering. Its `/_health` still answers 200 throughout.
+- **No node ready**, for example while PostgreSQL is down: the ingress answers 503 with `Retry-After: 2`. Every request waits up to 5 seconds first, because the ingress keeps looking for a ready node. If one becomes ready in that time the request is served, so a short outage can pass without any refusal. A client or monitor with a timeout of 5 seconds or less sees a timeout, not the 503. The wait is not configurable.
+
+A killed node writes no `entryway.stopped` line.
+
+### Activation with several nodes
+
+After `Activate authority`, every node that started in bootstrap stops being ready and the ingress refuses requests until a node restarts: do activation and restart as one step. During that window each request takes about 5 seconds to be refused. See [PDS registry operations](pds-registry.md) for activation itself; a multi-node activation procedure is not covered here.
 
 ## Deploy on Railway
 
@@ -281,7 +320,7 @@ railway link --project <project> --environment <environment>
    | `TRUSTED_PROXIES` | no | `100.64.0.0/10` | Replaces Caddy's `private_ranges` default (which excludes `100.64.0.0/10`). List every trusted hop, space-separated. |
    | `CLIENT_IP_HEADERS` | no | `X-Real-IP` | Default `X-Forwarded-For`. Header Caddy reads from a trusted proxy for `{client_ip}`, space-separated. |
 
-   The ingress probes `/_readyz` on every upstream and sends traffic only to upstreams whose last probe returned HTTP 200; one failed probe withdraws an upstream and one success restores it. A request is sent to another upstream only when it cannot have started (the connection failed), or for `GET` after a failed round trip. When no upstream is ready, the ingress itself answers HTTP 503 with `Retry-After: 2`, `Cache-Control: no-store` and a body pointing to https://certified.instatus.com; a failed upstream round trip keeps Caddy's 502 or 504 with the same body and no `Retry-After`. A browser (a request whose `Accept` header contains `text/html`) gets a branded page that says the service is unavailable and links to the status page; an API client gets a JSON body. The page is `ingress/unavailable.html`, generated from the application's page renderer: after a change to the shared page styling, run `npm run build` and `npm run ingress:page` and commit the result, otherwise CI fails. After `Activate authority`, every node that started in bootstrap is withdrawn, so the ingress refuses requests until at least one node restarts: activation and restart are one maintenance step.
+   The ingress probes `/_readyz` on every upstream and sends traffic only to upstreams whose last probe returned HTTP 200; one failed probe withdraws an upstream and one success restores it. A request is sent to another upstream when its connection failed or, for `GET`, after a failed round trip. When no upstream is ready, the ingress itself answers HTTP 503 with `Retry-After: 2`, `Cache-Control: no-store` and a body pointing to https://certified.instatus.com. It sends that 503 only after waiting up to 5 seconds for a node to become ready, and that wait applies to every request for as long as no node is ready; it is not configurable. A failed upstream round trip keeps Caddy's 502 or 504 with the same body and no `Retry-After`. A browser (a request whose `Accept` header contains `text/html`) gets a branded page that says the service is unavailable and links to the status page; an API client gets a JSON body. The page is `ingress/unavailable.html`, generated from the application's page renderer: after a change to the shared page styling, run `npm run build` and `npm run ingress:page` and commit the result, otherwise CI fails. After `Activate authority`, every node that started in bootstrap is withdrawn, so the ingress refuses requests until at least one node restarts: activation and restart are one maintenance step.
 
    On Railway, requests reach `ingress` through two rotating hops: an inner CGNAT proxy (`100.64.0.0/10`, outside Caddy's `private_ranges`) behind undocumented edge PoP addresses. Because Railway sets `X-Real-IP` to the client's remote address, setting `TRUSTED_PROXIES=100.64.0.0/10` and `CLIENT_IP_HEADERS=X-Real-IP` recovers client addresses across PoPs without guessing public edge CIDRs. Verify this with the forged-header probes in step 8 of [Verify a new deployment](#verify-a-new-deployment). Keep all other services in the project under your control and assign a public domain only to `ingress`.
 
@@ -408,8 +447,15 @@ Use these endpoints, admin pages, and structured logs to monitor a running deplo
   curl -fsS -u "admin:$ADMIN_PASSWORD" https://entryway.example.org/_ready
   ```
 
+  The `instance` object looks like this (placeholder values; `platform` is omitted when neither variable is set):
+
+  ```json
+  {"instance":{"instanceId":"00000000-0000-4000-8000-000000000000","deploymentMode":"multi-node","hostname":"entryway-b","platform":{"replicaId":"replica-1","deploymentId":"deployment-1"}}}
+  ```
+
+- **Which node answered.** The `x-entryway-instance` response header carries the same `instanceId`; `/_readyz` sends it as well.
 - **Admin interface and XRPC.** Inspect fleet health, per-host details, active drains, and retirement blockers at `/admin` and `/admin/pds/<hostId>`, or query `/xrpc/org.hypercerts.entryway.admin.*` from scripts.
-- **Structured JSON logs.** `entryway.started` and `entryway.stopped` write to stdout; `worker.failed`, `request.failed`, `pds-health.sample.failed`, `login-hint.lookup-failed`, and `entryway.stop.failed` write to stderr. `railway logs --json` flattens the JSON line to top-level fields (`.event`, `.code`, `.outcome`, `.operationId`). Correlate requests by `x-request-id` (which equals `operationId`):
+- **Structured JSON logs.** `entryway.started` (with `issuer`, `instanceId`, `deploymentMode`, `databaseBackend`, `hostname` and the optional `platform`) and `entryway.stopped` (with `outcome`, `instanceId`, `hostname` and the optional `platform`) write to stdout; `worker.failed`, `request.failed`, `pds-health.sample.failed`, `login-hint.lookup-failed`, and `entryway.stop.failed` write to stderr. `railway logs --json` flattens the JSON line to top-level fields (`.event`, `.code`, `.outcome`, `.operationId`). Correlate requests by `x-request-id` (which equals `operationId`):
 
   ```sh
   railway logs --service entryway --lines 200 --json
@@ -493,5 +539,6 @@ Run these checks once after the first deployment:
 
 ## Limits
 
-- Single-node deployment only; multi-node production deployment is outside this guide.
+- **Verified:** several nodes on local Docker behind the shipped ingress, by the image smoke check (see [Run multiple nodes](#run-multiple-nodes)).
+- **Not yet verified:** several nodes on Railway. Rolling upgrades and coordinated configuration changes across nodes are not covered.
 - Forward-only schema migrations: rolling back to an older release after a migration requires restoring a database backup; production backup and restore runbooks are not covered yet.

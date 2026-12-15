@@ -21,7 +21,7 @@ Single-node deployments accept either SQLite or PostgreSQL. Multi-node deploymen
 Related operational contracts live in dedicated guides:
 
 - **Shared operations.** Durable admissions, attempt fences, integrated account and PDS workflows, operator-verified recovery, mail attempts, and authentication ordering are documented in [Shared operations](shared-operations.md).
-- **Deployment lifecycle and failover.** Bounded database probing, request and worker draining, and single-node and two-node replica verification are documented in [Deployment lifecycle](deployment-profiles.md). Multi-node configuration validation is separate from replica failover and operation-lease verification.
+- **Deployment lifecycle and failover.** Bounded database probing, request and worker draining, and single-node and two-node replica verification are documented in [Deployment lifecycle](deployment-profiles.md). `DEPLOYMENT_MODE=multi-node` validates configuration only; it does not detect other nodes or verify failover. For several nodes behind the shipped ingress, see [Run multiple nodes](deployment.md#run-multiple-nodes); for what they cost on one database, see [Several nodes on one database](#several-nodes-on-one-database).
 - **Host placement.** New accounts land on enabled, healthy, trusted hosts ordered by configured `order` and then `hostId`. See [Activate a fresh registry authority](pds-registry.md#activate-a-fresh-registry-authority).
 
 ### Connection budget
