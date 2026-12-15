@@ -616,6 +616,60 @@ test("partial move (source PDS deactivated while PLC still points at managed hos
   assert.equal(f.pdsCalls.length, 1);
 });
 
+test("reconcile during a cooperative move's timing window defers, then settles once the source PDS deactivates", async (t) => {
+  const f = await fixture(t);
+  // The tool has submitted the Entryway-signed operation; the source PDS is
+  // not yet deactivated.
+  f.setPdsReply(() =>
+    Response.json({
+      did: f.did,
+      handle: "account.example.test",
+      indexedAt: at,
+    }),
+  );
+  const before = await f.snapshot();
+
+  assert.deepEqual(
+    (await f.accounts.reconcile()).filter(
+      (item) => item.id === `departure:${f.did}`,
+    ),
+    [
+      {
+        id: `departure:${f.did}`,
+        status: "deferred",
+        reason: "source-pds-not-deactivated",
+      },
+    ],
+  );
+  assert.equal(await f.accounts.readCurrentDepartureHold(f.did), null);
+  assert.deepEqual(await f.db.read("account_departure_holds"), []);
+  assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), [
+    f.did,
+  ]);
+  const during = await f.snapshot();
+  assert.deepEqual(during.accounts, before.accounts);
+
+  // The tool deactivates the source; the next pass settles the departure.
+  f.setPdsReply(() =>
+    Response.json({
+      did: f.did,
+      handle: "account.example.test",
+      indexedAt: at,
+      deactivatedAt,
+    }),
+  );
+  assert.deepEqual(
+    (await f.accounts.reconcile()).filter(
+      (item) => item.id === `departure:${f.did}`,
+    ),
+    [{ id: `departure:${f.did}`, status: "complete" }],
+  );
+  assert.equal((await f.db.read("accounts"))[0].status, "departed");
+  assert.ok(await f.accounts.readDeparture(f.did, 1));
+  assert.deepEqual(await f.db.read("account_departure_holds"), []);
+  assert.deepEqual(await f.accounts.listCooperativeDepartureCandidates(), []);
+});
+
 test("non-qualifying account classes (moved/returned, incoming arrival, user-signed) persist a hold on departure signal without revoking credentials", async (t) => {
   await t.test(
     "moved or returned account (hosting_generation > 1)",

@@ -184,10 +184,19 @@ export type DepartureDependencies = {
 };
 
 export type ObserveDepartureOptions = {
-  /** When true (used by automatic background triggers), transient partial-move
-   * states return `deferred` instead of persisting a terminal hold row. */
-  deferTransientHolds?: boolean | undefined;
+  /** Automatic background triggers set this so transient partial-move states
+   * return `deferred` instead of persisting a terminal hold row: `true` defers
+   * every transient reason, a list defers only the named transient reasons. */
+  deferTransientHolds?: boolean | readonly string[] | undefined;
 };
+
+function defersHold(
+  option: ObserveDepartureOptions["deferTransientHolds"],
+  reason: string,
+): boolean {
+  if (!option || !isTransientPartialHoldReason(reason)) return false;
+  return option === true || option.includes(reason);
+}
 
 type DepartureResult =
   | { kind: "unqualified" }
@@ -542,10 +551,7 @@ export function createAccountDepartureSettlement(
         return Promise.reject(new UnqualifiedDeparture());
       holdUsed = true;
       const cleaned = copyHoldInput(input);
-      if (
-        options.deferTransientHolds &&
-        isTransientPartialHoldReason(cleaned.reason)
-      ) {
+      if (defersHold(options.deferTransientHolds, cleaned.reason)) {
         deferred = cleaned;
         return Promise.resolve({
           did: expected.did,
