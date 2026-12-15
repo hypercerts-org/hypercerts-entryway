@@ -63,7 +63,11 @@ cleanup() {
     printf '%s\n' "$termination_status" > "$ACCEPTANCE_REPORT_DIR/exercise-termination.exit"
   fi
   printf '%s\n' "$status" > "$ACCEPTANCE_REPORT_DIR/profile.exit"
-  if (( status == 0 )) && [[ "${KEEP_PROFILE_SANDBOX:-0}" != 1 ]]; then compose down --volumes --remove-orphans; else echo "Preserved owned profile $SANDBOX_PROJECT" >&2; fi
+  if (( status == 0 )) && [[ "${KEEP_PROFILE_SANDBOX:-0}" != 1 ]]; then
+    # The overlay's shipped-ingress container is an orphan here and is removed too.
+    compose down --volumes --remove-orphans
+    if [[ "$profile" == postgresql-multi-node ]]; then docker --context "$DOCKER_CONTEXT" image rm "$SANDBOX_PROJECT-shipped-ingress:local" > /dev/null; fi
+  else echo "Preserved owned profile $SANDBOX_PROJECT" >&2; fi
 }
 phase_container() {
   compose run --rm --no-deps --label "org.hypercerts.entryway.profile-exercise=$SANDBOX_PROJECT" "$@"
@@ -71,6 +75,9 @@ phase_container() {
 if [[ "$exercise_mode" != --exercise ]]; then
   trap cleanup EXIT
   run prepare "$root/tests/local.sh" prepare
+  if [[ "$profile" == postgresql-multi-node ]]; then
+    run shipped-ingress-build docker --context "$DOCKER_CONTEXT" build --quiet --file "$root/ingress/Dockerfile" --tag "$SANDBOX_PROJECT-shipped-ingress:local" "$root"
+  fi
   run up "$root/tests/local.sh" up
   # The deadline covers every post-startup phase, including stuck test teardown,
   # Compose startup and background browser coordination. TERM starts at480s;
@@ -90,6 +97,14 @@ browser() {
   phase_container -e "PROFILE_REMAINING_MS=$remaining" -e "PROFILE_STAGE=$stage" -e "PROFILE_LABEL=$label" -e "PROFILE_SURVIVOR=$survivor" -e "ENTRYWAY_PROFILE_NODE_COUNT=$ENTRYWAY_PROFILE_NODE_COUNT" browser npx --no-install playwright test --config tests/profiles.playwright.config.mjs
 }
 probe() { phase_container -e "PROFILE_TRIGGER_MS=${PROFILE_TRIGGER_MS:-}" -e "ENTRYWAY_PROFILE_NODE_COUNT=$ENTRYWAY_PROFILE_NODE_COUNT" test node tests/support/profile-probe.mjs "$@"; }
+# Two-node profile: the shipped ingress image in front of both nodes, beside the
+# test ingress. A request loop through it records every response; each fault and
+# recovery trigger is recorded for the verifier's bound checks.
+shipped_ingress() { compose -f "$root/tests/atmosphere/stacks/entryway-profile-shipped-ingress.yaml" "$@"; }
+mark() {
+  [[ "$profile" == postgresql-multi-node ]] || return 0
+  printf '{"name":"%s","t":%s}\n' "$1" "${2:-$(date +%s%3N)}" >> "$ACCEPTANCE_REPORT_DIR/shipped-ingress-triggers.jsonl"
+}
 exercise_started=$SECONDS
 exercise_deadline=$((SECONDS + 480 - ($(date +%s%3N) - PROFILE_EXERCISE_TRIGGER_MS) / 1000))
 for node in entryway $([[ "$ENTRYWAY_PROFILE_NODE_COUNT" == 2 ]] && echo entryway-replica); do
@@ -98,6 +113,11 @@ for node in entryway $([[ "$ENTRYWAY_PROFILE_NODE_COUNT" == 2 ]] && echo entrywa
 done
 sha256sum "$SANDBOX_CHECKOUT/compose.yaml" "$SANDBOX_CHECKOUT/state/manifest.json" > "$ACCEPTANCE_REPORT_DIR/generated-inputs.sha256"
 run readiness-initial probe ready readiness-initial.json
+if [[ "$profile" == postgresql-multi-node ]]; then
+  run shipped-ingress-up shipped_ingress up --detach --no-deps shipped-ingress
+  run shipped-ingress-loop phase_container test node tests/support/profile-shipped-ingress-loop.mjs &
+  loop_pid=$!
+fi
 if [[ "$ENTRYWAY_PROFILE_NODE_COUNT" == 2 ]]; then
   # worker-takeover waits for the real 120s account lease. It uses a private
   # PostgreSQL schema and controlled transport, so it shares no rows, accounts or
@@ -116,6 +136,7 @@ fi
 # Graceful stop is bounded separately from the application deadline. Preserve the
 # real container exit and test existing sessions/direct writes on the survivor.
 export PROFILE_TRIGGER_MS=$(date +%s%3N)
+mark graceful-stop "$PROFILE_TRIGGER_MS"
 run graceful-stop timeout 20s docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" -f "$SANDBOX_CHECKOUT/compose.yaml" stop --timeout 18 entryway &
 stop_pid=$!
 run graceful-ingress probe node-loss graceful-ingress.json
@@ -124,16 +145,19 @@ unset PROFILE_TRIGGER_MS
 container=$(compose ps -aq entryway)
 docker --context "$DOCKER_CONTEXT" inspect --format '{{json .State}}' "$container" > "$ACCEPTANCE_REPORT_DIR/graceful-state.json"
 if [[ "$ENTRYWAY_PROFILE_NODE_COUNT" == 2 ]]; then run graceful-survivor browser survivor graceful-survivor entryway-replica; fi
+mark graceful-rejoin
 run graceful-rejoin timeout 30s docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" -f "$SANDBOX_CHECKOUT/compose.yaml" start entryway
 run readiness-rejoin probe ready readiness-rejoin.json
 run rejoin browser rejoin rejoin entryway
 export PROFILE_TRIGGER_MS=$(date +%s%3N)
+mark kill "$PROFILE_TRIGGER_MS"
 run kill compose kill -s SIGKILL entryway
 container=$(compose ps -aq entryway)
 docker --context "$DOCKER_CONTEXT" inspect --format '{{json .State}}' "$container" > "$ACCEPTANCE_REPORT_DIR/kill-state.json"
 run kill-ingress probe node-loss kill-ingress.json
 unset PROFILE_TRIGGER_MS
 if [[ "$ENTRYWAY_PROFILE_NODE_COUNT" == 2 ]]; then run kill-survivor browser survivor kill-survivor entryway-replica; fi
+mark kill-rejoin
 run kill-rejoin timeout 30s docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" -f "$SANDBOX_CHECKOUT/compose.yaml" start entryway
 run readiness-kill-rejoin probe ready readiness-kill-rejoin.json
 run kill-rejoin-browser browser rejoin kill-rejoin entryway
@@ -149,6 +173,7 @@ run database-browser browser database-refusal database-refusal &
 browser_pid=$!
 wait_marker database-fault-browser-ready.json
 export PROFILE_TRIGGER_MS=$(date +%s%3N)
+mark database-stop "$PROFILE_TRIGGER_MS"
 if [[ "$DATABASE_BACKEND" == postgresql ]]; then run database-stop compose stop --timeout 5 entryway-postgres
 else run sqlite-probe-disable compose exec -T entryway node tests/support/profile-fault.mjs disable; fi
 printf '{}\n' > "$ACCEPTANCE_REPORT_DIR/database-fault-active.json"
@@ -156,6 +181,7 @@ run readiness-lost probe unavailable readiness-lost.json
 unset PROFILE_TRIGGER_MS
 wait_marker database-fault-refusal.json
 export PROFILE_TRIGGER_MS=$(date +%s%3N)
+mark database-start "$PROFILE_TRIGGER_MS"
 if [[ "$DATABASE_BACKEND" == postgresql ]]; then run database-start compose start entryway-postgres
 else run sqlite-probe-restore compose exec -T entryway node tests/support/profile-fault.mjs restore; fi
 run readiness-recovered probe ready readiness-recovered.json
@@ -163,6 +189,10 @@ unset PROFILE_TRIGGER_MS
 printf '{}\n' > "$ACCEPTANCE_REPORT_DIR/database-fault-recovered.json"
 wait "$browser_pid"
 run final-session browser rejoin final-session entryway
+if [[ "$profile" == postgresql-multi-node ]]; then
+  : > "$ACCEPTANCE_REPORT_DIR/shipped-ingress-stop"
+  wait "$loop_pid"
+fi
 run assert-profile phase_container -e "ENTRYWAY_PROFILE_NODE_COUNT=$ENTRYWAY_PROFILE_NODE_COUNT" test node tests/support/assert-resilience-profile.mjs "$profile"
 (( SECONDS <= exercise_deadline )) || { echo "Complete profile exercise exceeded480s" >&2; exit 1; }
 printf '{"boundSeconds":480,"elapsedMs":%s,"scope":"all journey and fault stages after startup"}\n' "$(($(date +%s%3N) - PROFILE_EXERCISE_TRIGGER_MS))" > "$ACCEPTANCE_REPORT_DIR/profile-duration.json"

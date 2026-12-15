@@ -85,7 +85,7 @@ Run all commands from the repository root. `npm run test:e2e:atmosphere` is an o
 | `./tests/local.sh database-contracts` | Run SQLite and PostgreSQL contract suites plus one-node PostgreSQL profile |
 | `./tests/local.sh database-dialects` | Run SQLite and PostgreSQL contract suites after `up` (skips app profile) |
 | `./tests/local.sh database-profile` | Run the one-node PostgreSQL login/restart/`pg_dump`/`pg_restore` profile |
-| `./tests/local.sh resilience-profiles` | Run all three deployment profiles (SQLite, 1-node PG, 2-node PG) |
+| `./tests/local.sh resilience-profiles` | Run all three deployment profiles (SQLite, 1-node PG, 2-node PG); the 2-node profile also sends traffic through the shipped ingress image (service `shipped-ingress` in `tests/atmosphere/stacks/entryway-profile-shipped-ingress.yaml`), which later two-node traffic tests should target instead of adding another proxy |
 | `./tests/local.sh registry-placement` | Registry placement order, drain, unhealthy exclusion, explicit host (CI) |
 | `./tests/local.sh registry-mode-change` | Stock-to-staged mode change mechanics on stock hosts (CI) |
 | `./tests/local.sh registry-rotation` | Outbound password, inbound token, and keyring rotation (CI) |

@@ -1,0 +1,10 @@
+# The shipped ingress image (built from ingress/Dockerfile by the profile
+# runner) in front of the two serving nodes, beside the test ingress chain.
+services:
+  shipped-ingress:
+    image: ${SANDBOX_PROJECT}-shipped-ingress:local
+    networks: [atmosinabox]
+    environment:
+      PORT: "8080"
+      ENTRYWAY_UPSTREAM: entryway:3000 entryway-replica:3000
+      ENTRYWAY_LB_POLICY: round_robin
