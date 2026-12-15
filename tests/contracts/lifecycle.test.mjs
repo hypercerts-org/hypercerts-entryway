@@ -311,12 +311,34 @@ test("a request arriving on a surviving connection while draining closes it", as
   release.resolve();
   assert.equal(firstResponse.headers.connection, "keep-alive");
   assert.equal(await first.finished, "done");
-  const second = send("/_readyz");
+  const second = send("/_health");
   const secondResponse = await second.headers;
   assert.equal(second.outgoing.reusedSocket, true);
-  assert.equal(secondResponse.statusCode, 503);
+  assert.equal(secondResponse.statusCode, 200);
   assert.equal(secondResponse.headers.connection, "close");
   await second.finished;
+  assert.equal(await stopping, "complete");
+});
+
+test("a refusal written while draining closes its connection", async (t) => {
+  const entered = barrier(),
+    release = barrier();
+  const f = await serverFixture(t, async () => {
+    entered.resolve();
+    await release.promise;
+    return true;
+  });
+  f.lifecycle.initialize();
+  const send = keepAliveClient(t, f);
+  const sent = send("/mutate", "POST");
+  await entered.promise;
+  const stopping = f.lifecycle.stop(f.server, async () => {});
+  release.resolve();
+  const response = await sent.headers;
+  assert.equal(response.statusCode, 503);
+  assert.equal(response.headers.connection, "close");
+  await sent.finished;
+  assert.equal(f.mutations(), 0);
   assert.equal(await stopping, "complete");
 });
 

@@ -117,6 +117,7 @@ export function createLifecycle({
         // An aborted connection is NOT proof its async authority work finished.
         // Without finish, drain reaches the explicit process deadline instead of
         // prematurely closing storage beneath a still-running request.
+        response.once("close", () => admitted.delete(response));
         response.once("finish", () => {
           admitted.delete(response);
           activeRequests--;
