@@ -357,6 +357,7 @@ async function prepareAndStageReturn(
   // and is pointed at incoming migration instead of a refused signup form.
   const signedIn = await signInByEmail(page, config, returnEmail);
   expect(signedIn.status).toBe(200);
+  await expect(signedIn.heading).toHaveText("Return your account");
   await expect(
     page.getByRole("link", { name: "Review your incoming migration" }),
   ).toBeVisible();

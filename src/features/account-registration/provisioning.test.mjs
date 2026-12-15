@@ -254,7 +254,11 @@ test("a departed email gets the return notice instead of a signup form, even whe
     );
   assert.equal((await f.accounts.storage.listByEmail(alice.email)).length, 2);
   for (const email of [solo.email, alice.email]) {
-    const html = await signupForm({ id: "flow", authEmail: email }, {});
+    const { title, body: html } = await signupForm(
+      { id: "flow", authEmail: email },
+      {},
+    );
+    assert.equal(title, "Return your account");
     assert.match(html, /href="\/incoming"/);
     assert.match(html, /bring that account back with an incoming migration/);
     assert.doesNotMatch(html, /action="\/auth\/account"/);

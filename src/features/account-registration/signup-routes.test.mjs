@@ -77,7 +77,10 @@ function fixture({
       guarded: (handler) => handler,
       form() {},
     },
-    signupForm: async () => "<signup-form>",
+    signupForm: async () => ({
+      title: "Create your account",
+      body: "<signup-form>",
+    }),
     async authenticated(_req, _res, _flow, _browser, account, options) {
       authenticatedCalls.push({ account, options });
     },

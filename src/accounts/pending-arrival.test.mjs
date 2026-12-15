@@ -379,7 +379,11 @@ test("the signup form never offers to retry or complete a pending arrival", asyn
     },
     fields: () => "",
   });
-  const html = await signupForm({ authEmail: email }, { csrf: "c" });
+  const { title, body: html } = await signupForm(
+    { authEmail: email },
+    { csrf: "c" },
+  );
+  assert.equal(title, "Create your account");
   assert.match(html, /unfinished incoming migration/);
   assert.doesNotMatch(html, /Retry account setup|Create account|<form/);
 });

@@ -156,10 +156,13 @@ export function mountSignupRoutes({
           pending?.state === "dispatched"
             ? "Account setup is saved and waiting for operator recovery. Contact the service operator; retrying alone cannot resolve this pending request."
             : error.message;
+        const { title, body } = await signupForm(flow, browser, {
+          error: message,
+        });
         return pageForFlow(
           res,
-          "Create your account",
-          await signupForm(flow, browser, { error: message }),
+          title,
+          body,
           flow,
           error.status >= 400 && error.status < 600 ? error.status : 503,
         );
