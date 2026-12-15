@@ -43,6 +43,8 @@ export DOCKER_CONTEXT=rootless ENTRYWAY_DOCKER_CONTEXT=rootless
 export SANDBOX_CHECKOUT="$sandbox" SANDBOX_PROJECT="$project" ACCEPTANCE_REPORT_DIR="$work/artifacts"
 unset COMPOSE_PROFILES COMPOSE_FILE COMPOSE_PROJECT_NAME BUILDX_BUILDER
 unset ENTRYWAY_LATE_CUTOVER ENTRYWAY_PROFILE_NODE_COUNT DATABASE_BACKEND DATABASE_URL DEPLOYMENT_MODE TEST_IMAGES
+# The inspector verifies the release binary the snapshot downloaded itself.
+unset AIAB_BIN AIAB_CACHE_DIR
 D() { docker --context rootless "$@"; }
 [[ "$(D context inspect rootless --format '{{.Endpoints.docker.Host}}')" == "unix:///run/user/$(id -u)/docker.sock" ]] || refuse 'wrong Docker endpoint'
 security=$(D info --format '{{json .SecurityOptions}}')
@@ -93,9 +95,10 @@ dockerfile_digest=$(git -C "$root" show "$revision:$dockerfile" | sha256sum); do
 phase builder D buildx inspect rootless
 grep -Eq '^Driver:[[:space:]]+docker[[:space:]]*$' "$work/builder.log" || refuse 'unexpected Buildx driver'
 grep -Eq '^Endpoint:[[:space:]]+rootless[[:space:]]*$' "$work/builder.log" || refuse 'unexpected Buildx endpoint'
-# prepare clones AiaB at its pin into the sandbox (tests/atmosphere/prepare.sh)
-# and runs the drift checks; up builds the images, checks access and enrolls
-# every host in the registry (tests/local.sh).
+# prepare initializes the sandbox with the pinned aiab release, downloaded and
+# checksum-verified into the snapshot's empty cache (tests/atmosphere/prepare.sh,
+# aiab-bin.sh), and runs the drift checks; up builds the images, checks access
+# and enrolls every host in the registry (tests/local.sh).
 phase_readable prepare bash "$rig/tests/local.sh" prepare
 # The clone becomes the compose build context and mounted runtime source.
 # Making it explicitly readable keeps image contents independent of the

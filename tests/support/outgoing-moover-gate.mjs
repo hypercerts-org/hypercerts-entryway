@@ -15,6 +15,28 @@ export const forkRevision = "6272819b01f64516d4eded9dbe6cfeda69bb1171";
 export const forkUpstreamBase = "3a99cb8b6f7b5ab2bc149b1307392d4077401b09";
 // Equals tests/atmosphere/PIN and pds-release.json aiabRevision (native test).
 export const sandboxRevision = "e3b32aab6b177b9c6727ba42c9304397a800add4";
+// SHA-256 of the `aiab` binary extracted from the checksum-verified
+// `aiab_v1.0.0_linux_amd64.tar.gz` release archive.
+export const aiabBinarySha256 = Object.freeze({
+  "v1.0.0-linux_amd64":
+    "9c147c43305cfc56a77c12f3e85537db62e39c4e9b9d41f01a7accd45cdfb9d5",
+});
+// The component registry the pinned `aiab` release writes before the consumer
+// installer appends the four repository-owned applications.
+export const aiabBaseComponents = Object.freeze([
+  { id: "networking", file: "compose/networking.yaml" },
+  { id: "plc", file: "compose/plc.yaml" },
+  { id: "pds", file: "compose/pds.yaml" },
+  { id: "runner", file: "compose/runner.yaml" },
+  ...["vanillajs-oauth-web-app", "lexicon-authority", "full-stack"].map(
+    (id) => ({
+      id,
+      file: `stacks/${id}.yaml`,
+      application: id,
+      definition: `stacks/${id}.definition.json`,
+    }),
+  ),
+]);
 export const forkOrigin = "https://moover.atmosbox.internal";
 export const clientMetadata = `${forkOrigin}/oauth-client-metadata.json`;
 
