@@ -189,6 +189,7 @@ Set `DEPLOYMENT_MODE=multi-node` in `local.env`. This declares the topology and 
 
 ```sh
 docker stop entryway && docker rm entryway
+docker rm -f entryway-ingress 2>/dev/null || true   # the ingress from Run locally, if you started one
 for node in entryway entryway-b; do
   docker run -d --name "$node" --network entryway \
     --stop-timeout 20 --env-file local.env entryway:local
@@ -201,9 +202,11 @@ docker run -d --name entryway-ingress --network entryway \
 
 `--stop-timeout 20` gives each node time to finish its drain before Docker kills it. The ingress variables are in the table under [Deploy on Railway](#deploy-on-railway); `ENTRYWAY_LB_POLICY=round_robin` makes the distribution deterministic.
 
-- **Which node answered.** Every response carries `x-entryway-instance`, the node's per-boot instance ID. `curl -si http://127.0.0.1:8080/admin/login | grep -i x-entryway-instance` shows it; `docker logs entryway | grep entryway.started` shows the ID that container booted with. A restarted node has a new ID.
+- **Which node answered.** Every response from a node except `/_health` carries `x-entryway-instance`, the node's per-boot instance ID; the ingress's own refusals carry none. `curl -si http://127.0.0.1:8080/admin/login | grep -i x-entryway-instance` shows it; `docker logs entryway | grep entryway.started` shows the ID that container booted with. A restarted node has a new ID.
 - **Add a node.** Start it with the same `--env-file`, wait until its log shows `entryway.started`, then start the ingress again with the new node added to `ENTRYWAY_UPSTREAM` (`docker rm -f entryway-ingress`, then the `docker run` above).
-- **Remove a node.** Remove it from `ENTRYWAY_UPSTREAM` and restart the ingress, then `docker stop` the node. Stopping first also works: the ingress withdraws a node that stops answering `/_readyz`, but requests in flight on it may fail.
+- **Remove a node.** Remove it from `ENTRYWAY_UPSTREAM` and restart the ingress, then `docker stop` the node. Stopping first also works: until the ingress withdraws it, some requests get a 503 with `Retry-After`.
+
+Replacing the ingress container interrupts every client request while it is replaced, so add or remove nodes in a maintenance window. The smoke check does not exercise adding or removing a node.
 
 ### What clients see
 
@@ -211,8 +214,8 @@ The image smoke check (`bash tests/support/container-smoke.sh`) runs two nodes b
 
 - **Graceful stop of one node.** Every response comes from a ready node or is a 503 with `Retry-After`; none is a 502 or 504. From 8 seconds after the stop signal, no response is a 503 and none comes from the stopped node.
 - **`SIGKILL` of one node.** At most the request that was in flight on it fails. From 8 seconds after the kill, every response is a success, redirect or client error from the survivor.
-- **A node that is alive but not ready**, for example because it lost its database connection: it is withdrawn within 8 seconds, answers nothing afterwards, and rejoins within 10 seconds of recovering. Its `/_health` still answers 200 throughout.
-- **No node ready**, for example while PostgreSQL is down: the ingress answers 503 with `Retry-After: 2`. Every request waits up to 5 seconds first, because the ingress keeps looking for a ready node. If one becomes ready in that time the request is served, so a short outage can pass without any refusal. A client or monitor with a timeout of 5 seconds or less sees a timeout, not the 503. The wait is not configurable.
+- **A node that is alive but not ready**, for example because it lost its database connection: it is withdrawn within 8 seconds, answers nothing afterwards, and rejoins within 10 seconds of recovering. Its `/_health` still answers 200 while it is withdrawn.
+- **No node ready**, for example while PostgreSQL is down: the ingress answers 503 with `Retry-After: 2`, which the smoke check verifies from 8 seconds after the fault. The rest of this bullet follows from the ingress's `lb_try_duration 5s` setting and is not a smoke assertion. Every request waits up to 5 seconds first, because the ingress keeps looking for a ready node. If one becomes ready in that time the request is served, so a short outage can pass without any refusal. A client or monitor with a timeout of 5 seconds or less sees a timeout, not the 503. The wait is not configurable.
 
 A killed node writes no `entryway.stopped` line.
 
@@ -539,6 +542,6 @@ Run these checks once after the first deployment:
 
 ## Limits
 
-- **Verified:** several nodes on local Docker behind the shipped ingress, by the image smoke check (see [Run multiple nodes](#run-multiple-nodes)).
+- **Verified:** two nodes started together on local Docker behind the shipped ingress, under the faults listed in [What clients see](#what-clients-see), by the image smoke check. Adding or removing a node is not exercised.
 - **Not yet verified:** several nodes on Railway. Rolling upgrades and coordinated configuration changes across nodes are not covered.
 - Forward-only schema migrations: rolling back to an older release after a migration requires restoring a database backup; production backup and restore runbooks are not covered yet.
