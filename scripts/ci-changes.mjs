@@ -118,10 +118,28 @@ const RULES = [
       /^tests\/atmosphere\/registry-skew\.mjs$/,
       /^tests\/atmosphere\/stacks\/registry-skew\.yaml$/,
       /^tests\/support\/prepare-registry-skew\.mjs$/,
+      /^tests\/browser\/rolling-restart-two-node\.spec\.mjs$/,
+      /^tests\/support\/rolling-restart-/,
+      /^ingress\//,
     ],
     enable: {
       rollout: true,
       image_smoke: true,
+      build_images: true,
+    },
+  },
+  {
+    // Code on the flows the rolling-restart journey holds across a restart:
+    // sign-in codes, OAuth authorization and sessions.
+    name: "rolling-restart-flows",
+    patterns: [
+      /^src\/features\/oauth-authorization\//,
+      /^src\/oauth\//,
+      /^src\/features\/email-login\//,
+      /^src\/accounts\//,
+    ],
+    enable: {
+      rollout: true,
       build_images: true,
     },
   },

@@ -169,6 +169,8 @@ test("a change to the rollout tests runs the rollout gate and nothing wider", ()
     "tests/atmosphere/registry-skew.mjs",
     "tests/atmosphere/stacks/registry-skew.yaml",
     "tests/support/prepare-registry-skew.mjs",
+    "tests/browser/rolling-restart-two-node.spec.mjs",
+    "tests/support/rolling-restart-loop.mjs",
   ]) {
     const plan = classifyChanges({ event: "pull_request", files: [file] });
     assert.equal(plan.full, false, file);
@@ -179,6 +181,33 @@ test("a change to the rollout tests runs the rollout gate and nothing wider", ()
     assert.equal(plan.run_database_pg, false, file);
     assert.equal(plan.run_profiles, false, file);
   }
+});
+
+test("sign-in, OAuth and account code runs the rollout gate and keeps its other gates", () => {
+  for (const file of [
+    "src/features/oauth-authorization/x.ts",
+    "src/oauth/x.ts",
+    "src/features/email-login/x.ts",
+    "src/accounts/x.mjs",
+  ]) {
+    const plan = classifyChanges({ event: "pull_request", files: [file] });
+    assert.equal(plan.full, false, file);
+    assert.equal(plan.run_rollout, true, file);
+    assert.equal(plan.run_build_images, true, file);
+    assert.equal(plan.run_database_pg, true, file);
+    assert.equal(plan.run_browser_oauth, true, file);
+  }
+});
+
+test("an ingress change runs the image smoke and the rollout gate", () => {
+  const plan = classifyChanges({
+    event: "pull_request",
+    files: ["ingress/Caddyfile"],
+  });
+  assert.equal(plan.full, false);
+  assert.equal(plan.run_image_smoke, true);
+  assert.equal(plan.run_rollout, true);
+  assert.equal(plan.run_build_images, true);
 });
 
 test("a change to the config fingerprint stays fail-closed to the full suite", () => {

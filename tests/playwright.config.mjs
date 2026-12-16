@@ -16,6 +16,9 @@ const crossEntryManagedFirst = process.env.CROSS_ENTRY_MANAGED_FIRST === "1";
 const crossEntryIncomingFirst = process.env.CROSS_ENTRY_INCOMING_FIRST === "1";
 const twoNode = process.env.INCOMING_TWO_NODE === "1";
 const lifecycleTwoNode = process.env.ACCOUNT_LIFECYCLE_TWO_NODE === "1";
+// The staggered restart of both nodes under traffic is selected only by
+// `./tests/local.sh rolling-restart-two-node` (CI job `rolling-restart`).
+const rollingRestart = process.env.ROLLING_RESTART_TWO_NODE === "1";
 // Concurrent placement on the two-node PostgreSQL profile is selected only by
 // `./tests/local.sh registry-placement-two-node`. Local acceptance, not a CI gate.
 const placementTwoNode = process.env.REGISTRY_PLACEMENT_TWO_NODE === "1";
@@ -145,6 +148,7 @@ if (
   goatJourney ||
   mooverJourney ||
   failures ||
+  rollingRestart ||
   placement ||
   drain ||
   stagedDrain ||
@@ -206,6 +210,11 @@ const selected = [
     lifecycleTwoNode,
     "account-lifecycle-two-node",
     "account-lifecycle-two-node.spec.mjs",
+  ],
+  [
+    rollingRestart,
+    "rolling-restart-two-node",
+    "rolling-restart-two-node.spec.mjs",
   ],
   [
     crossEntryManagedFirst,
