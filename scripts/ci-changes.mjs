@@ -117,6 +117,7 @@ const RULES = [
     patterns: [
       /^tests\/atmosphere\/registry-skew\.mjs$/,
       /^tests\/atmosphere\/stacks\/registry-skew\.yaml$/,
+      /^tests\/support\/prepare-registry-skew\.mjs$/,
     ],
     enable: {
       rollout: true,

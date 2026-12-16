@@ -168,6 +168,7 @@ test("a change to the rollout tests runs the rollout gate and nothing wider", ()
   for (const file of [
     "tests/atmosphere/registry-skew.mjs",
     "tests/atmosphere/stacks/registry-skew.yaml",
+    "tests/support/prepare-registry-skew.mjs",
   ]) {
     const plan = classifyChanges({ event: "pull_request", files: [file] });
     assert.equal(plan.full, false, file);

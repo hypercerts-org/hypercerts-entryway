@@ -44,7 +44,7 @@ if [[ "${ENTRYWAY_NO_BUILD:-0}" != 1 && "${ENTRYWAY_PREBUILT_RUNTIME:-0}" != 1 ]
   compose build test
 fi
 # Verify the fixture boundary and callers inside the candidate image before use.
-fixture_files=(tests/atmosphere/registry-http.mjs tests/atmosphere/registry-bootstrap.mjs tests/atmosphere/registry-operator.mjs tests/atmosphere/registry-stock-check.mjs tests/atmosphere/registry-serving.mjs tests/atmosphere/registry-serving-browser.mjs tests/atmosphere/registry-stale.mjs tests/atmosphere/registry-shipped-ingress.mjs tests/atmosphere/registry-skew.mjs)
+fixture_files=(tests/atmosphere/registry-http.mjs tests/atmosphere/registry-bootstrap.mjs tests/atmosphere/registry-operator.mjs tests/atmosphere/registry-stock-check.mjs tests/atmosphere/registry-serving.mjs tests/atmosphere/registry-serving-browser.mjs tests/atmosphere/registry-stale.mjs tests/atmosphere/registry-shipped-ingress.mjs tests/atmosphere/registry-skew.mjs tests/support/prepare-registry-skew.mjs)
 expected=$(cd "$root" && sha256sum "${fixture_files[@]}")
 actual=$(docker --context "$DOCKER_CONTEXT" run --rm --entrypoint sha256sum "${ENTRYWAY_RUNTIME_IMAGE:-$SANDBOX_PROJECT:local}" "${fixture_files[@]}")
 [[ "$actual" == "$expected" ]] || { echo 'Candidate fixture image mismatch' >&2; exit 1; }
@@ -82,6 +82,40 @@ if [[ "$mode" == skew ]]; then
   roll bootstrap-b
   skew activation-converged
   skew_compose run --rm --no-deps -e "REGISTRY_TEST_ENTRYWAY_ORIGIN=$registry_origin" test node tests/atmosphere/registry-serving.mjs verify
+  # Verifier targets: an added origin leaves existing hosts alone; a changed
+  # address list needs every node restarted, then policy, check, reauthorize.
+  skew_compose run --rm --no-deps --entrypoint node configure tests/support/prepare-registry-skew.mjs
+  export SKEW_B_TARGETS_FILE=/config/skew-registry-targets-added.json
+  roll bootstrap-b
+  skew policy-added-skewed
+  export SKEW_A_TARGETS_FILE=/config/skew-registry-targets-added.json
+  roll bootstrap-a
+  skew policy-added-converged
+  export SKEW_B_TARGETS_FILE=/config/skew-registry-targets-changed.json
+  roll bootstrap-b
+  skew policy-changed-skewed
+  export SKEW_A_TARGETS_FILE=/config/skew-registry-targets-changed.json
+  roll bootstrap-a
+  skew policy-changed-converged
+  skew policy-reauthorized
+  # Health contacts: the node that records an incident uses the contacts it
+  # loaded. One PDS is stopped briefly to open a real incident.
+  pds_down() { skew_compose stop pds1; }
+  pds_up() { skew_compose up -d --no-deps --wait pds1; }
+  export SKEW_B_CONTACTS_FILE=/config/skew-health-contacts-changed.json
+  roll bootstrap-b
+  skew contacts-skewed
+  pds_down
+  skew contacts-skewed-incident
+  pds_up
+  skew contacts-skewed-recovered
+  export SKEW_A_CONTACTS_FILE=/config/skew-health-contacts-changed.json
+  roll bootstrap-a
+  skew contacts-converged
+  pds_down
+  skew contacts-converged-incident
+  pds_up
+  skew contacts-converged-recovered
   exit 0
 fi
 compose run --rm --no-deps test node tests/atmosphere/registry-bootstrap-startup.mjs

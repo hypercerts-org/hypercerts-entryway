@@ -90,7 +90,7 @@ Run all commands from the repository root. `npm run test:e2e:atmosphere` is an o
 | `./tests/local.sh registry-mode-change` | Stock-to-staged mode change mechanics on stock hosts (CI) |
 | `./tests/local.sh registry-rotation` | Outbound password, inbound token, and keyring rotation (CI) |
 | `./tests/local.sh fresh-group registry-placement-two-node` | Concurrent placement and drain race on two-node PostgreSQL (local) |
-| `./tests/local.sh fresh-group registry-skew` | Configuration skew between two serving PostgreSQL nodes: activation with one node not restarted (CI job `registry-skew`) |
+| `./tests/local.sh fresh-group registry-skew` | Configuration skew between two serving PostgreSQL nodes: activation, verifier-target and health-contact changes with one node not restarted (CI job `registry-skew`) |
 | `./tests/local.sh fresh-group registry-drain` | Full drain `pds1` -> `pds2`, restart, retention release, and retire (local) |
 | `./tests/local.sh fresh-group registry-drain-cancel` | Stopped source, `drain-cancel`, `enable`, and second drain run (local) |
 | `./tests/local.sh incoming-mode-change` | Mode change with an active staged migration across restart (local) |
@@ -126,7 +126,7 @@ Per-PR CI job `registry` runs three steps in order (rotation last because it rew
 
 Per-PR CI job `registry-skew` runs one gate on its own sandbox:
 
-- **`registry-skew`**: runs two nodes on an isolated PostgreSQL authority inside the sandbox. After activation both nodes report `fingerprint.authority` `bootstrap` while `authorityPhase` is `registry-serving`; after one restart only `authority` differs between the nodes; after both restart the digests match. The ingress behaviour in the same window is covered by `fresh-group registry-bootstrap`, which stays a local target; this gate runs in CI.
+- **`registry-skew`**: runs two nodes on an isolated PostgreSQL authority inside the sandbox. After activation both nodes report `fingerprint.authority` `bootstrap` while `authorityPhase` is `registry-serving`; after one restart only `authority` differs between the nodes; after both restart the digests match. The ingress behaviour in the same window is covered by `fresh-group registry-bootstrap`, which stays a local target; this gate runs in CI. The gate then changes verifier targets: one node restarts with an added origin (the existing host is unaffected although the digests differ), then with a changed address list for the associated host (the upgraded node refuses checks with `OperationConflict`, the lagging node refuses the new fingerprint, and monitoring pauses once both nodes run the new list), after which `policy`, `check` and `reauthorize` restore the host. The CA bundle is not changed. It also changes the `fleet` health contact on one node, stops `pds1` to open an incident and checks in Mailpit that exactly one of the two addresses is notified and that the recovery notice goes to the same address; after both nodes have restarted, the next incident notifies only the changed address. Only the `fleet` role is exercised.
 
 Local and release acceptance targets (not run in per-PR CI; run one at a time in a fresh project):
 
