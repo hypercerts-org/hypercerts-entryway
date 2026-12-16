@@ -11,7 +11,7 @@ const routes = [
   ],
   [
     "POST",
-    /^\/(?:admin\/pds-registry\/(?:hosts|activate)|ADMIN\/PDS-REGISTRY\/HOSTS|AdMiN\/PdS-ReGiStRy\/HoStS|_operations\/status|xrpc\/com\.atproto\.server\.createAccount)$/,
+    /^\/(?:admin\/pds-registry\/(?:hosts|activate|keyring\/rewrap)|ADMIN\/PDS-REGISTRY\/HOSTS|AdMiN\/PdS-ReGiStRy\/HoStS|_operations\/status|xrpc\/com\.atproto\.server\.createAccount)$/,
   ],
   [
     "POST",

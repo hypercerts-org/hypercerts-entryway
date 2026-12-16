@@ -90,6 +90,7 @@ test("registry fixture allows exact credential-bearing operator, stock-check and
       "/AdMiN/PdS-ReGiStRy/HoStS",
       "/admin/pds-registry/hosts/checked-0123456789abcdef/callback/revoke",
       "/admin/pds-registry/activate",
+      "/admin/pds-registry/keyring/rewrap",
       "/admin/pds-registry/hosts/pds-serving/check",
       "/admin/pds-registry/hosts/pds-serving/policy",
       "/admin/pds-registry/hosts/pds-serving/reauthorize",
@@ -114,6 +115,16 @@ test("registry fixture allows exact credential-bearing operator, stock-check and
           origin,
           "/admin/pds-registry/hosts/pds-serving/promote",
           { method: "POST", headers, body },
+          origin,
+        ),
+      /InvalidRegistryTestRoute/,
+    );
+    assert.throws(
+      () =>
+        registryRequest(
+          origin,
+          "/admin/pds-registry/keyring/rewrap",
+          { method: "GET", headers },
           origin,
         ),
       /InvalidRegistryTestRoute/,
