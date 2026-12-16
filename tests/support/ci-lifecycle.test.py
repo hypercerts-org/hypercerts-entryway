@@ -21,6 +21,7 @@ EXPECTED_LIVE_JOBS = {
     "faults",
     "process-crash",
     "registry",
+    "registry-skew",
     "incoming-journey",
     "incoming-failures",
     "public-return",
@@ -165,11 +166,20 @@ esac
                      "run: bash tests/local.sh _public-return-roundtrip-run",
                      "ci-ownership.py cleanup"]:
             self.assertIn(step, public_ret)
+        skew = block(workflow, "\n  registry-skew:\n", "\n  ci-gate:\n")
+        steps = ["ci-ownership.py register",
+                 "run: bash tests/local.sh prepare", "run: bash tests/local.sh up",
+                 "run: bash tests/local.sh registry-skew", "if: always()",
+                 "ci-ownership.py cleanup"]
+        positions = [skew.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("needs.changes.outputs.run_rollout == 'true'", skew)
+        self.assertIn("needs: [changes, checks, build-images]", skew)
         gate = workflow.split("\n  ci-gate:\n", 1)[1]
         for job in ["changes", "checks", "unit-tests", "transfer-helpers",
                     "database-pg", "browser-account", "browser-oauth",
                     "migration", "faults", "process-crash", "registry", "incoming-journey",
-                    "incoming-failures", "public-return", "profiles", "profiles-assert", "image"]:
+                    "incoming-failures", "public-return", "profiles", "profiles-assert", "registry-skew", "image"]:
             self.assertIn(job, gate)
 
     def test_incoming_failure_phases_and_restart_proof(self):
@@ -458,6 +468,30 @@ esac
         runner = (source / "tests/support/run-registry-bootstrap.sh").read_text()
         self.assertIn("main-keyring=unchanged", runner)
         self.assertIn("main-keyring=changed", runner)
+
+    def test_registry_skew_gate_is_selectable_and_ordered(self):
+        source = Path(__file__).resolve().parents[2]
+        local = (source / "tests/local.sh").read_text()
+        top = block(local, "case \"$command\" in\n  fresh|", "\n")
+        group = block(local, "    for step in \"$@\"; do\n      case \"$step\" in\n", "\n")
+        usage = block(local, "Usage: ", "\n")
+        for where in [top, group, usage]:
+            self.assertRegex(where, r"(?<![a-z-])registry-skew(?![a-z-])")
+        target = block(local, "\n  registry-skew)\n", "\n    ;;\n")
+        self.assertIn("require_state", target)
+        self.assertIn('run-registry-bootstrap.sh" skew', target)
+        runner = (source / "tests/support/run-registry-bootstrap.sh").read_text()
+        skew = block(runner, '\nif [[ "$mode" == skew ]]; then\n', "\nfi\n")
+        increasing(skew, ["createdb -U authority_owner", "registry-serving.mjs activate",
+                          "skew activation-stale", "roll bootstrap-a",
+                          "skew activation-one-restarted", "roll bootstrap-b",
+                          "skew activation-converged", "registry-serving.mjs verify"])
+        fixture_files = next(line for line in runner.splitlines() if line.startswith("fixture_files=("))
+        self.assertIn("tests/atmosphere/registry-skew.mjs", fixture_files)
+        self.assertIn('"${ENTRYWAY_RUNTIME_IMAGE:-$SANDBOX_PROJECT:local}"', runner)
+        self.assertEqual(runner.count("compose build test"), 1)
+        guard = runner.split("compose build test", 1)[0].rsplit("\nif ", 1)[1]
+        self.assertIn("ENTRYWAY_PREBUILT_RUNTIME", guard.split("\n", 1)[0])
 
     def test_repeated_scoped_cleanup(self):
         for _ in range(2):

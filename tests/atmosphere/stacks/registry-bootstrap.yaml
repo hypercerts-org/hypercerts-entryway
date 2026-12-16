@@ -1,5 +1,5 @@
 x-bootstrap: &bootstrap
-  image: ${SANDBOX_PROJECT:-hypercerts-entryway}:local
+  image: ${ENTRYWAY_RUNTIME_IMAGE:-${SANDBOX_PROJECT:-hypercerts-entryway}:local}
   init: true
   command: node dist/src/main.mjs
   networks: [atmosinabox]
@@ -39,7 +39,7 @@ services:
       <<: *bootstrap-env
       PDS_REGISTRY_TARGETS_FILE: /config/bootstrap-registry-targets-other.json
   bootstrap-router:
-    image: ${SANDBOX_PROJECT:-hypercerts-entryway}:local
+    image: ${ENTRYWAY_RUNTIME_IMAGE:-${SANDBOX_PROJECT:-hypercerts-entryway}:local}
     init: true
     command: node tests/support/registry-bootstrap-router.mjs
     networks: [atmosinabox]
