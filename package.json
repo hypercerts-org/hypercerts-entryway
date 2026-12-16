@@ -59,7 +59,7 @@
     "@did-plc/server": "0.0.1",
     "@hypercerts-org/ui-svelte": "0.3.5",
     "@lucide/svelte": "1.89.0",
-    "@noble/curves": "1.9.7",
+    "@noble/curves": "2.5.0",
     "better-auth": "1.7.30",
     "better-sqlite3": "12.6.2",
     "drizzle-orm": "1.0.0-rc.4",
