@@ -28,6 +28,9 @@ restore() {
       result=1
     fi
   fi
+  # An interrupted skew run may leave its one-off container or log directory.
+  [[ -z "${early_name:-}" ]] || docker --context "$DOCKER_CONTEXT" rm --force "$early_name" >/dev/null 2>&1 || :
+  [[ -z "${early_log:-}" ]] || rm -rf "$early_log"
   compose stop bootstrap-a bootstrap-b bootstrap-router || result=1
   ingress_compose rm --force --stop shipped-ingress || result=1
   docker --context "$DOCKER_CONTEXT" image rm --force "$ingress_image" >/dev/null 2>&1 || :
@@ -116,6 +119,44 @@ if [[ "$mode" == skew ]]; then
   skew contacts-converged-incident
   pds_up
   skew contacts-converged-recovered
+  # Registry keyring: add the new key and make it active (one node lags),
+  # rewrap, then remove the old key (one node lags).
+  export SKEW_B_KEYRING_FILE=/config/skew-registry-keyring-next.json
+  roll bootstrap-b
+  skew keyring-added-skewed
+  # Every stored row still references the old key, so a node whose keyring
+  # lacks it must refuse to start. A one-off, named container; nothing routes
+  # to it, and it is removed whatever happens.
+  early_name="$SANDBOX_PROJECT-skew-early-removal"
+  early_log=$(mktemp -d)
+  refused=0
+  SKEW_B_KEYRING_FILE=/config/skew-registry-keyring-final.json timeout 60 \
+    docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" "${base[@]}" "${registry[@]}" -f "$root/tests/atmosphere/stacks/registry-serving.yaml" -f "$root/tests/atmosphere/stacks/registry-skew.yaml" \
+    run --rm --no-deps --name "$early_name" bootstrap-b node dist/src/main.mjs > "$early_log/start.log" 2>&1 || refused=$?
+  docker --context "$DOCKER_CONTEXT" rm --force "$early_name" >/dev/null 2>&1 || :
+  early_ok=0
+  if (( refused != 0 && refused != 124 )) && grep -q PdsRegistryKeyUnavailable "$early_log/start.log"; then early_ok=1; fi
+  rm -rf "$early_log"
+  (( early_ok == 1 )) || { echo 'code=EARLY_KEY_REMOVAL_NOT_REFUSED' >&2; exit 1; }
+  echo 'early-key-removal=refused-at-start'
+  skew keyring-lagging-withdrawn
+  export SKEW_A_KEYRING_FILE=/config/skew-registry-keyring-next.json
+  roll bootstrap-a
+  skew keyring-added-converged
+  export SKEW_B_KEYRING_FILE=/config/skew-registry-keyring-final.json
+  roll bootstrap-b
+  skew keyring-retired-skewed
+  export SKEW_A_KEYRING_FILE=/config/skew-registry-keyring-final.json
+  roll bootstrap-a
+  skew keyring-retired-converged
+  # The same key ID with other key bytes: only the fingerprint's check values
+  # show it. Nothing is written through that node.
+  export SKEW_B_KEYRING_FILE=/config/skew-registry-keyring-forged.json
+  roll bootstrap-b
+  skew keyring-same-id-skewed
+  export SKEW_B_KEYRING_FILE=/config/skew-registry-keyring-final.json
+  roll bootstrap-b
+  skew keyring-same-id-converged
   exit 0
 fi
 compose run --rm --no-deps test node tests/atmosphere/registry-bootstrap-startup.mjs

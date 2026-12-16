@@ -492,7 +492,18 @@ esac
                           "skew contacts-skewed\n", "skew contacts-skewed-incident",
                           "skew contacts-skewed-recovered", "skew contacts-converged\n",
                           "skew contacts-converged-incident",
-                          "skew contacts-converged-recovered"])
+                          "skew contacts-converged-recovered",
+                          "skew keyring-added-skewed", "early-key-removal=refused-at-start",
+                          "skew keyring-lagging-withdrawn", "skew keyring-added-converged",
+                          "skew keyring-retired-skewed", "skew keyring-retired-converged",
+                          "skew keyring-same-id-skewed", "skew keyring-same-id-converged"])
+        for marker in ["code=EARLY_KEY_REMOVAL_NOT_REFUSED", '--name "$early_name"',
+                       'rm --force "$early_name"', 'rm -rf "$early_log"']:
+            self.assertIn(marker, skew)
+        for line in skew.splitlines():
+            if "early_log" in line:
+                for banned in ["cat ", "artifacts", "SANDBOX_CHECKOUT"]:
+                    self.assertNotIn(banned, line)
         increasing(skew, ["pds_down\n", "skew contacts-skewed-incident", "pds_up\n",
                           "skew contacts-skewed-recovered"])
         converged = skew.split("skew contacts-converged\n", 1)[1]
@@ -501,15 +512,19 @@ esac
         prepare = (source / "tests/support/prepare-registry-skew.mjs").read_text()
         self.assertEqual(set(re.findall(r'readFile\(\s*"(/config/[^"]+)"', prepare)),
                          {"/config/bootstrap-registry-targets.json", "/config/outbound-pds1.json",
-                          "/config/bootstrap-health-contacts.json"})
+                          "/config/bootstrap-health-contacts.json",
+                          "/config/bootstrap-registry-keyring.json"})
         self.assertEqual(set(re.findall(r'writeFile\(\s*"(/config/[^"]+)"', prepare)),
                          {"/config/skew-registry-targets-added.json",
                           "/config/skew-registry-targets-changed.json",
-                          "/config/skew-health-contacts-changed.json"})
-        self.assertEqual(prepare.count("/config/"), 6)
+                          "/config/skew-health-contacts-changed.json",
+                          "/config/skew-registry-keyring-next.json",
+                          "/config/skew-registry-keyring-final.json",
+                          "/config/skew-registry-keyring-forged.json"})
+        self.assertEqual(prepare.count("/config/"), 10)
         self.assertNotIn("`/config/", prepare)
         self.assertNotIn("'/config/", prepare)
-        self.assertEqual(prepare.count("mode: 0o600"), 3)
+        self.assertEqual(prepare.count("mode: 0o600"), 6)
         fixture_files = next(line for line in runner.splitlines() if line.startswith("fixture_files=("))
         self.assertIn("tests/atmosphere/registry-skew.mjs", fixture_files)
         self.assertIn('"${ENTRYWAY_RUNTIME_IMAGE:-$SANDBOX_PROJECT:local}"', runner)

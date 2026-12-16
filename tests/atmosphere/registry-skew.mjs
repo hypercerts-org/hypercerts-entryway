@@ -4,7 +4,7 @@ import {
   validateRegistryOrigin,
 } from "./registry-http.mjs";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 
 const config = JSON.parse(await readFile("/config/bootstrap.json", "utf8"));
@@ -86,6 +86,42 @@ const awaitHealthy = async (node) => {
   throw new Error("HealthDidNotRecover");
 };
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
+const keyStatus = async (node) => {
+  const response = await request(node, "/admin/pds-registry/status");
+  assert.equal(response.status, 200);
+  return response.body;
+};
+const rewrap = (node, activeKeyId) =>
+  request(
+    node,
+    "/admin/pds-registry/keyring/rewrap",
+    { activeKeyId },
+    auth,
+    150_000,
+  );
+const readyz = (node) => request(node, "/_readyz", undefined, null);
+const ascending = (a, b) => Number(a > b) - Number(a < b);
+const sorted = (...ids) => [...ids].sort(ascending);
+const withoutKeyring = ({
+  digest: _digest,
+  authority: _authority,
+  keyring: _keyring,
+  ...rest
+}) => rest;
+const keyringOf = (fingerprint) => fingerprint.keyring;
+const finalKeyring = (state) => ({
+  activeKeyId: state.newKey,
+  keyIds: [state.newKey],
+  keyChecks: { [state.newKey]: state.newKeyCheck },
+});
+const expectCheckOk = async (node) => {
+  const result = await check(node);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.outbound.last.reason, "ok");
+};
+const expectReadyz = async (node, status) => {
+  assert.equal((await readyz(node)).status, status);
+};
 
 // The two fleet addresses stay in local variables: never in the state file, a
 // log line or an assertion message.
@@ -521,4 +557,235 @@ if (phase === "activation-stale") {
   const a = await ready("bootstrap-a");
   await writeState({ ...state, servingDigest: a.fingerprint.digest });
   console.log("skew: recovery after convergence went to the changed contact");
+} else if (phase === "keyring-added-skewed") {
+  const a = await ready("bootstrap-a");
+  const b = await ready("bootstrap-b");
+  const oldKey = a.fingerprint.keyring.activeKeyId;
+  const newKey = b.fingerprint.keyring.activeKeyId;
+  assert.notEqual(oldKey, newKey);
+  assert.deepEqual(a.fingerprint.keyring.keyIds, [oldKey]);
+  assert.deepEqual(b.fingerprint.keyring.keyIds, sorted(oldKey, newKey));
+  assert.deepEqual(
+    withoutKeyring(a.fingerprint),
+    withoutKeyring(b.fingerprint),
+  );
+  assert.notEqual(a.fingerprint.digest, b.fingerprint.digest);
+  const checks = b.fingerprint.keyring.keyChecks;
+  assert.equal(a.fingerprint.keyring.keyChecks[oldKey], checks[oldKey]);
+  assert.deepEqual(sorted(...Object.keys(checks)), sorted(oldKey, newKey));
+  for (const value of Object.values(checks))
+    assert.match(value, /^[0-9a-f]{12}$/);
+  const statusA = await keyStatus("bootstrap-a");
+  const statusB = await keyStatus("bootstrap-b");
+  assert.equal(statusA.activeKeyId, oldKey);
+  assert.equal(statusB.activeKeyId, newKey);
+  for (const status of [statusA, statusB]) {
+    assert.deepEqual(status.referencedKeyIds, [oldKey]);
+    assert.equal(status.ready, true);
+    assert.equal(status.missingCount, 0);
+  }
+  const refused = await rewrap("bootstrap-a", newKey);
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.error, "PdsRegistryKeyringMismatch");
+  assert.deepEqual((await keyStatus("bootstrap-b")).referencedKeyIds, [oldKey]);
+  await expectCheckOk("bootstrap-a");
+  await expectCheckOk("bootstrap-b");
+  await expectReadyz("bootstrap-a", 200);
+  await expectReadyz("bootstrap-b", 200);
+  await writeState({
+    ...(await readState()),
+    oldKey,
+    newKey,
+    oldKeyCheck: checks[oldKey],
+    newKeyCheck: checks[newKey],
+  });
+  console.log(
+    "skew: an older keyring alone neither rewraps nor withdraws a node",
+  );
+} else if (phase === "keyring-lagging-withdrawn") {
+  const state = await readState();
+  const { oldKey, newKey } = state;
+  const pds = JSON.parse(
+    await readFile("/config/outbound-pds1.json", "utf8"),
+  ).pds;
+  const second = pds.find((item) => item.id === "pds2");
+  const staged = await request("bootstrap-b", "/admin/pds-registry/hosts", {
+    host: {
+      hostId: "pds-second",
+      serviceDid: second.did,
+      publicUrl: second.url,
+      internalUrl: second.url,
+      order: 2,
+    },
+    credentials: {
+      outboundPassword: second.adminPassword,
+      inboundToken: randomBytes(32).toString("base64url"),
+    },
+    expectedRevision: 0,
+    idempotencyKey: "stage-ahead",
+  });
+  const stagedAt = Date.now();
+  assert.equal(staged.status, 200);
+  const afterStage = await keyStatus("bootstrap-b");
+  assert.deepEqual(afterStage.referencedKeyIds, sorted(oldKey, newKey));
+  assert.equal(afterStage.ready, true);
+  const deadline = stagedAt + 15_000;
+  let withdrawn;
+  while (!withdrawn) {
+    const answer = await readyz("bootstrap-a");
+    if (answer.status === 503 && answer.body?.status === "unavailable") {
+      withdrawn = answer.body;
+      break;
+    }
+    if (Date.now() >= deadline) throw new Error("LaggingNodeStillReady");
+    await sleep(250);
+  }
+  const withdrawnAfterMs = Date.now() - stagedAt;
+  const health = await request("bootstrap-a", "/_health", undefined, null);
+  assert.equal(health.status, 200);
+  assert.equal(health.body.role, "entryway");
+  assert.equal((await request("bootstrap-a", "/_ready")).status, 503);
+  const refused = await check("bootstrap-a");
+  assert.equal(refused.status, 503);
+  assert.equal(refused.body.error, "ServiceUnavailable");
+  console.log("lagging-node=withdrawn readyz=503");
+  await expectReadyz("bootstrap-b", 200);
+  await expectCheckOk("bootstrap-b");
+  const rewrapped = await rewrap("bootstrap-b", newKey);
+  assert.equal(rewrapped.status, 200);
+  assert.equal(rewrapped.body.conflicts, 0);
+  assert.ok(rewrapped.body.rewrapped >= 1);
+  const after = await keyStatus("bootstrap-b");
+  assert.deepEqual(after.referencedKeyIds, [newKey]);
+  assert.equal(after.ready, true);
+  await expectReadyz("bootstrap-a", 503);
+  await writeState({ ...state, withdrawn: withdrawn.instanceId });
+  console.log(
+    `skew: lagging node withdrew itself, other node rewrapped withdrawnAfterMs=${withdrawnAfterMs}`,
+  );
+} else if (phase === "keyring-added-converged") {
+  const state = await readState();
+  const expected = {
+    activeKeyId: state.newKey,
+    keyIds: sorted(state.oldKey, state.newKey),
+    keyChecks: {
+      [state.oldKey]: state.oldKeyCheck,
+      [state.newKey]: state.newKeyCheck,
+    },
+  };
+  const a = await ready("bootstrap-a");
+  const b = await ready("bootstrap-b");
+  assert.deepEqual(keyringOf(a.fingerprint), expected);
+  assert.deepEqual(keyringOf(b.fingerprint), expected);
+  assert.equal(a.fingerprint.digest, b.fingerprint.digest);
+  const back = await readyz("bootstrap-a");
+  assert.equal(back.status, 200);
+  assert.notEqual(back.body.instanceId, state.withdrawn);
+  const again = await rewrap("bootstrap-a", state.newKey);
+  assert.equal(again.status, 200);
+  assert.equal(again.body.rewrapped, 0);
+  assert.equal(again.body.conflicts, 0);
+  for (const node of nodes) {
+    const status = await keyStatus(node);
+    assert.deepEqual(status.referencedKeyIds, [state.newKey]);
+    assert.equal(status.ready, true);
+    assert.equal(status.missingCount, 0);
+  }
+  await expectCheckOk("bootstrap-a");
+  console.log(
+    "skew: restarted node is back and a repeated rewrap changes nothing",
+  );
+} else if (phase === "keyring-retired-skewed") {
+  const state = await readState();
+  const a = await ready("bootstrap-a");
+  const b = await ready("bootstrap-b");
+  assert.deepEqual(keyringOf(b.fingerprint), finalKeyring(state));
+  assert.deepEqual(
+    a.fingerprint.keyring.keyIds,
+    sorted(state.oldKey, state.newKey),
+  );
+  assert.notEqual(a.fingerprint.digest, b.fingerprint.digest);
+  assert.equal(
+    a.fingerprint.keyring.activeKeyId,
+    b.fingerprint.keyring.activeKeyId,
+  );
+  for (const node of nodes) {
+    await expectCheckOk(node);
+    assert.equal((await keyStatus(node)).ready, true);
+    await expectReadyz(node, 200);
+  }
+  console.log("skew: old key removed from one node only, both nodes serve");
+} else if (phase === "keyring-retired-converged") {
+  const state = await readState();
+  const a = await ready("bootstrap-a");
+  const b = await ready("bootstrap-b");
+  assert.deepEqual(keyringOf(a.fingerprint), finalKeyring(state));
+  assert.deepEqual(keyringOf(b.fingerprint), finalKeyring(state));
+  assert.equal(a.fingerprint.digest, b.fingerprint.digest);
+  for (const node of nodes) {
+    const status = await keyStatus(node);
+    assert.equal(status.ready, true);
+    assert.equal(status.missingCount, 0);
+    assert.deepEqual(status.referencedKeyIds, [state.newKey]);
+  }
+  await expectCheckOk("bootstrap-a");
+  await awaitHealthy("bootstrap-b");
+  assert.equal((await show("bootstrap-b")).host.lifecycle, "enabled");
+  await writeState({ ...state, convergedDigest: a.fingerprint.digest });
+  console.log("skew: old key removed from every node");
+} else if (phase === "keyring-same-id-skewed") {
+  const state = await readState();
+  const a = await ready("bootstrap-a");
+  const b = await ready("bootstrap-b");
+  assert.deepEqual(a.fingerprint.keyring.keyIds, b.fingerprint.keyring.keyIds);
+  assert.equal(
+    a.fingerprint.keyring.activeKeyId,
+    b.fingerprint.keyring.activeKeyId,
+  );
+  assert.equal(
+    a.fingerprint.keyring.keyChecks[state.newKey],
+    state.newKeyCheck,
+  );
+  assert.notEqual(
+    b.fingerprint.keyring.keyChecks[state.newKey],
+    state.newKeyCheck,
+  );
+  assert.notEqual(a.fingerprint.digest, b.fingerprint.digest);
+  assert.deepEqual(
+    withoutKeyring(a.fingerprint),
+    withoutKeyring(b.fingerprint),
+  );
+  const status = await keyStatus("bootstrap-b");
+  assert.equal(status.ready, true);
+  assert.equal(status.missingCount, 0);
+  // Three withdrawal-check intervals: the nodes' PDS_HEALTH_INTERVAL_MS is
+  // 1000 in tests/atmosphere/stacks/registry-bootstrap.yaml, not visible here.
+  await sleep(3000);
+  await expectReadyz("bootstrap-b", 200);
+  const read = await check("bootstrap-b");
+  assert.notEqual(read.status, 200);
+  console.log(
+    `same-id-wrong-key-read=refused status=${read.status} code=${read.body?.error}`,
+  );
+  await expectCheckOk("bootstrap-a");
+  console.log(
+    "skew: same key ID with other bytes shows only in the check values",
+  );
+} else if (phase === "keyring-same-id-converged") {
+  const state = await readState();
+  const a = await ready("bootstrap-a");
+  const b = await ready("bootstrap-b");
+  assert.equal(
+    a.fingerprint.keyring.keyChecks[state.newKey],
+    state.newKeyCheck,
+  );
+  assert.equal(
+    b.fingerprint.keyring.keyChecks[state.newKey],
+    state.newKeyCheck,
+  );
+  assert.equal(a.fingerprint.digest, state.convergedDigest);
+  assert.equal(b.fingerprint.digest, state.convergedDigest);
+  await expectCheckOk("bootstrap-b");
+  await awaitHealthy("bootstrap-a");
+  console.log("skew: restoring the final keyring restores reads");
 } else throw new Error("InvalidTestPhase");
