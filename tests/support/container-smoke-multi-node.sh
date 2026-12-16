@@ -77,9 +77,9 @@ const settled = lines.filter((line) => line.t > trigger + 8000 && line.t <= reco
 const failed = (line) => [0, 502, 504].includes(line.status);
 // The ingress can write a request that is not a GET to a connection the
 // stopping replica closes in the same instant. The replica never received it
-// and the ingress does not resend it, so one such 502 within a second of the
+// and the ingress does not resend it, so one such 502 up to a second after the
 // stop is accepted; any other 502 is not.
-const unstarted = (line) => line.status === 502 && line.instance === null && line.method !== "GET" && line.t <= trigger + 1000;
+const unstarted = (line) => line.status === 502 && line.instance === null && line.method !== "GET" && line.t >= trigger && line.t <= trigger + 1000;
 const rejoined = (match) => lines.some((line) => line.t > recovery && line.t <= recovery + 10_000 && match(line));
 const clauses = {
   graceful: {
