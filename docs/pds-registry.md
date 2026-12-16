@@ -155,7 +155,7 @@ The check records its direction, generation, receipt ID, manifest fingerprint, a
 
 After changing the verifier policy (`PDS_REGISTRY_TARGETS` or `PDS_REGISTRY_CA`) for an already associated host:
 
-1. Restart every Entryway node with the updated target allowlist and CA bundle.
+1. Restart every Entryway node with the updated target allowlist and CA bundle. With several nodes, read [With several nodes](#with-several-nodes) first.
 2. Run `policy-status` and `policy` to advance the host's verifier policy generation.
 3. Run `check` against the serving revision to obtain a fresh passing receipt under the new policy generation.
 4. Write a `0600` request file using the revision and policy generation from the receipt:
@@ -178,6 +178,24 @@ After changing the verifier policy (`PDS_REGISTRY_TARGETS` or `PDS_REGISTRY_CA`)
    ```
 
 Reauthorization restores outbound authorization for the existing revision while retaining its association, credentials, account targets, and lifecycle. New account placement also requires fresh passing health samples under the new policy. If another policy transition invalidates the receipt before reauthorization, run a new `check` and use a new `idempotencyKey`.
+
+#### With several nodes
+
+Restart the nodes one at a time and compare `fingerprint.verifier.targetsDigest` and `caDigest` on every node (see [Compare what each node loaded](deployment.md#compare-what-each-node-loaded)).
+
+- **Adding an origin for a new host** is not a policy change for existing hosts: their fingerprints are computed per host. Restart the nodes one at a time. Stage and check the new host only after every node reports the new `fingerprint.verifier.targetsDigest`.
+- **Changing an existing host's addresses** is a cutover for that host:
+  1. A restarted node intends a new fingerprint. The policy status (`getPdsPolicy`) on it shows `intended` different from `current`; the check (`checkPdsHost`) on it answers 409 `OperationConflict`; it stops sampling the host's health. Nodes not yet restarted keep working and keep sampling.
+  2. Do not run `transitionPdsPolicy` yet. A node that has not restarted refuses the new fingerprint with 409, and after a transition it would refuse the host until it restarts.
+  3. When every node has restarted, no node samples the host until the transition. Run the policy transition (`transitionPdsPolicy`), `checkPdsHost` and the reauthorization (`reauthorizePdsHost`) without delay; any node can run each of them. A host that is not sampled for 45 seconds opens a monitoring-stale incident.
+  4. Done when every node reports the same `fingerprint.verifier.digest` and `getPdsPolicy` shows `intended` equal to `current` and the host `healthy` and `fresh`. Read the digest from each node's `/_ready`, repeating the request with `-si` until every instance ID in `x-entryway-instance` has answered:
+
+     ```sh
+     curl -si -u "admin:$ADMIN_PASSWORD" https://entryway.example.org/_ready
+     ```
+
+     Then run `getPdsPolicy` once: the policy and the host's health are shared state, so one answer covers every node.
+- **Changing the CA bundle** changes the fingerprint of every host, because the CA digest is part of each one. Treat it as the same cutover for all hosts at once.
 
 ## Associate an empty stock PDS
 
@@ -263,7 +281,9 @@ Before activating a fresh, empty registry authority, stage, check, attest, and a
 
    `activate` switches the shared authority phase from `bootstrap` to `registry-serving` once.
 
-2. Stop and drain every bootstrap node, then restart every node with the same registry keyring, target allowlist, CA bundle, and public signing configuration. Old bootstrap processes continue exposing only administration and health routes until restarted.
+2. Stop and drain every bootstrap node, then restart every node with the same registry keyring, target allowlist, CA bundle, and public signing configuration. Activation and these restarts are one maintenance step: from the moment of activation, every node that started in `bootstrap` fails `/_readyz`, so the ingress refuses requests with 503 and `Retry-After: 2` until the first restarted node is ready. Staggering the restarts gains nothing, because no node serves until it has restarted.
+
+   A node that has not restarted stays alive but not ready and exposes only administration and health routes. Its `/_ready` reports `fingerprint.authority` as `bootstrap` while `authorityPhase.phase` is `registry-serving`, because the phase is shared; it refuses a second activation with 409. The step is done when every node reports `fingerprint.authority` `registry-serving` and the same `fingerprint.digest`; see [Compare what each node loaded](deployment.md#compare-what-each-node-loaded).
 
 3. Once `show --host pds-new` reports healthy, fresh samples, enable placement on the host. Write a `0600` file using the current `revision` and `lifecycleVersion` from `show`, then run `lifecycle`:
 
@@ -311,6 +331,8 @@ Plan fleet capacity and interpret health observations using these rules:
 ## Health incident notifications
 
 Mount a protected `0600` JSON contacts file on every Entryway node with identical contents and set `PDS_HEALTH_CONTACTS_FILE` to its path (or set `PDS_HEALTH_CONTACTS` in the container image). Restart every node after changing contacts, and configure SMTP delivery as described in [SMTP delivery configuration](deployment-profiles.md#smtp-delivery-configuration).
+
+The nodes can be restarted one at a time. Until every node has restarted, a notice for a new incident goes to the contacts of whichever node records the incident, so it can reach either the old or the new address. A recovery notice always goes to the address that got the opening notice. The change is complete when every node reports the same `fingerprint.healthContacts.digest`. The fingerprint shows a digest, never an address.
 
 ```json
 {
@@ -649,7 +671,7 @@ Retirement stops new health probes and stale-monitoring sweeps for the host whil
 
 To retire an old registry encryption key without disrupting health, lifecycle, or placement:
 
-1. Add the new 32-byte base64 key to the keyring file (or `PDS_REGISTRY_KEYRING` variable) on every Entryway node, keep the old key in `keys`, set `activeKeyId` to the new key ID, and restart every node. Restart every node before rewrapping; any node still running the old active key encrypts new stage requests with it.
+1. Add the new 32-byte base64 key to the keyring file (or `PDS_REGISTRY_KEYRING` variable) on every Entryway node, keep the old key in `keys`, set `activeKeyId` to the new key ID, and restart the nodes one at a time. **While nodes differ, do not stage hosts or successor revisions and do not run `rewrapKeyring`.** A credential written by a restarted node is encrypted under the new key, and a node that does not hold that key yet then takes itself out of service (see [If a node is left behind](#if-a-node-is-left-behind)). Continue only when every node reports the new `fingerprint.keyring.activeKeyId`, both key IDs in `keyIds`, and the same `keyChecks` value for each key (see [Compare what each node loaded](deployment.md#compare-what-each-node-loaded)). Equal key IDs with different `keyChecks` mean two nodes hold different keys under one name, for example two keyrings generated separately: give every node the same keyring file before you go on.
 
 2. Run `rewrapKeyring` once against any node from `/admin/authority` or via XRPC (it re-encrypts the shared authority rows across every host and revision):
 
@@ -659,11 +681,17 @@ To retire an old registry encryption key without disrupting health, lifecycle, o
      https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.rewrapKeyring
    ```
 
-   `rewrapKeyring` returns `rewrapped`, `alreadyCurrent`, `conflicts`, and `retiredReplays`. It is safe to repeat or run concurrently. If the target node's loaded active key differs from `activeKeyId`, `rewrapKeyring` fails with `PdsRegistryKeyringMismatch` (HTTP 409). If `conflicts` is nonzero (a row changed during re-encryption), run `rewrapKeyring` again.
+   `rewrapKeyring` returns `rewrapped`, `alreadyCurrent`, `conflicts`, and `retiredReplays`. It is safe to repeat or run concurrently. If `conflicts` is nonzero (a row changed during re-encryption), run `rewrapKeyring` again.
 
-   With several nodes, each node checks every `PDS_HEALTH_INTERVAL_MS` that its keyring holds every key in `referencedKeyIds`. A node that lacks one stops being ready: `/_readyz` answers 503 `unavailable`, it refuses requests with 503, and it logs `registry.keyring.unavailable` with `missingCount` and `referencedKeyIds`. It stays that way until you restart it with a keyring that holds every referenced key. An administrator command that needs the missing key before the node has withdrawn fails with `PdsRegistryKeyUnavailable` (HTTP 503). Other requests that need a stored password can still fail until the next check; they get no new code. The check compares key IDs, not key bytes: a node that holds a key with the right ID and different bytes is not withdrawn, so compare `fingerprint.keyring.keyChecks` across nodes.
+   If the node that answered has not loaded the new active key, `rewrapKeyring` fails with `PdsRegistryKeyringMismatch` (HTTP 409) and changes nothing. The ingress chose that node, so run the command with `-si` in place of `-fsS`, to see the status line and the `x-entryway-instance` header of the answer:
 
-   If no running node holds a referenced key, every node withdraws and the ingress answers 503 for all requests. This happens when the only nodes that hold a newly active key are removed or rolled back after they wrote under it, or when a stray process with another keyring writes to the shared database. Never remove the last node that holds a key listed in `referencedKeyIds`; roll forward instead. In that state `/_ready` and the administrator commands are refused too, so read `referencedKeyIds` from the `registry.keyring.unavailable` log line and the loaded `keyIds` from the `entryway.started` line; the missing key is the difference. The only recovery is to restore the key with that ID and those exact bytes on the nodes and restart them. If the key bytes are lost, restore the database from a backup taken before the row was written.
+   ```sh
+   curl -si -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+     --data '{"activeKeyId":"<new-key-id>"}' \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.rewrapKeyring | grep -i '^HTTP/\|^x-entryway-instance'
+   ```
+
+   After a 409, go back to the comparison in step 1, find the node whose `fingerprint.keyring.activeKeyId` differs, and restart it with the new keyring. Do not call `rewrapKeyring` again to look for it.
 
 3. Inspect keyring status on `/admin/authority` or via `getKeyringStatus` until `referencedKeyIds` lists only the new key:
 
@@ -672,6 +700,19 @@ To retire an old registry encryption key without disrupting health, lifecycle, o
      https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.getKeyringStatus
    ```
 
-4. Remove the old key from the keyring on every node and restart every node.
+   If the old key is listed again, a node whose active key is still the old one wrote a new row: compare `fingerprint.keyring.activeKeyId` on every node, restart the node that differs, and run `rewrapKeyring` again.
+
+4. Remove the old key from the keyring on every node and restart the nodes one at a time. A node whose keyring lacks a key that is still referenced refuses to start with `PdsRegistryKeyUnavailable`; the other nodes keep serving. Put the key back, finish step 3, and try again. The step is done when every node reports only the new key in `keyIds`.
 
 After removing the old key, an exact replay of a `stage` request submitted before the rotation fails with `PdsHostIdempotencyConflict`, reported over HTTP as `OperationConflict`.
+
+### If a node is left behind
+
+- **What happens.** With several nodes, each node checks every `PDS_HEALTH_INTERVAL_MS` that its keyring holds every key in `referencedKeyIds`. A node that lacks one stops being ready: `/_readyz` answers 503 `unavailable`, it refuses every request with 503, including `/_ready`, and the ingress withdraws it. The other nodes keep serving. It stays that way until you restart it.
+- **How to find it.** Its log has a `registry.keyring.unavailable` line with `missingCount` and `referencedKeyIds`; its `entryway.started` line shows the `keyIds` it loaded. An administrator command that reached the missing key before the node withdrew failed with `PdsRegistryKeyUnavailable` (HTTP 503). Other requests that need a stored password can still fail until the next check; they get no new code.
+- **Recovery.** Restart that node with a keyring that holds every referenced key, then continue the rotation at the step you were on.
+- **If every node is withdrawn,** no running node holds some referenced key, and the ingress answers 503 for everything.
+  - How it happens: the only nodes that held a newly active key were removed, or rolled back to the old keyring, after they wrote under it (a staged host, a successor revision, `rewrapKeyring`); or a stray process with another keyring wrote to the shared database. Never remove the last node that holds a key listed in `referencedKeyIds`; roll forward instead.
+  - How to find the key: `/_ready` and the administrator commands are refused in this state. Read `referencedKeyIds` from a node's `registry.keyring.unavailable` log line and compare it with the `keyIds` in its `entryway.started` line; the missing key is the difference.
+  - Recovery: put the key with that ID and those exact bytes back into the keyring of the nodes and restart them. A keyring without it does not start either. If the key bytes are lost, restore the database from a backup taken before the row was written.
+- **The same key ID with different key bytes is a different failure.** The node starts, stays ready and is not withdrawn, but it cannot read stored credentials. `fingerprint.keyring.keyChecks` shows it, and so does the digest. Give that node the keyring file the other nodes use and restart it.
