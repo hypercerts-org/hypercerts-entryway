@@ -393,7 +393,7 @@ Sign in at `https://entryway.example.org/admin` with your AT Protocol handle. Lo
 
 8. **Test signup.** Create a test account at `https://entryway.example.org`. When `PLC_DIRECTORY_URL` is `https://plc.directory`, signup creates a permanent production DID backed by Entryway's offline recovery key and active rotation key.
 
-If a PDS IP address or CA bundle changes later, update the variable, redeploy, and reauthorize the host as described in [Reauthorize after a verifier policy change](pds-registry.md#reauthorize-after-a-verifier-policy-change). With several nodes this is a cutover for that host; see [With several nodes](pds-registry.md#with-several-nodes).
+If a PDS IP address changes later, update the variable, redeploy, and reauthorize the host as described in [Reauthorize after a verifier policy change](pds-registry.md#reauthorize-after-a-verifier-policy-change). With several nodes this is a cutover for that host; see [With several nodes](pds-registry.md#with-several-nodes).
 
 ## Add another PDS host
 
@@ -528,12 +528,11 @@ Check every row that applies to the release; one row that says cut over decides 
 
 | Change | How | Why |
 | --- | --- | --- |
-| A release with the same `schema` values (`identity`, `migrations`, `head`), no cutover note, and, when `PDS_REGISTRY_CA_FILE` points at the image's bundle, the same `caDigest` | Roll: one node at a time | Nodes share all state in the database; a node restarted in place behind the shipped ingress fails no request, provided the release being stopped already has `SHUTDOWN_WITHDRAWAL_MS`; rolling onto the first release that has it can still answer 502 from the old nodes |
+| A release with the same `schema` values (`identity`, `migrations`, `head`) and no cutover note | Roll: one node at a time | Nodes share all state in the database; a node restarted in place behind the shipped ingress fails no request, provided the release being stopped already has `SHUTDOWN_WITHDRAWAL_MS`; rolling onto the first release that has it can still answer 502 from the old nodes |
 | A release whose schema `identity` differs and whose image has more migrations than the nodes report | Cut over | The first new node migrates the database; every older node then fails `/_readyz` and refuses requests. An image with fewer migrations is a rollback: it fails with `SchemaConflict` and needs a backup restore |
 | A release whose note says "coordinated cutover" (for example a change to authorization codes or device memberships) | Cut over | Mixed releases can answer `invalid_request` or `invalid_grant`; clients must restart authorization |
-| A release whose image has a different CA bundle, when `PDS_REGISTRY_CA_FILE` points at the image's bundle | Cut over for every host | The CA digest is part of every host's verifier policy |
 | Adding a verifier origin for a new host | Roll | Existing hosts' policy fingerprints do not change |
-| Changing an existing host's addresses, or the CA bundle | Cut over for that host, or for all hosts | Restarted nodes refuse the host until its policy is transitioned and reauthorized |
+| Changing an existing host's addresses | Cut over for that host | Restarted nodes refuse the host until its policy is transitioned and reauthorized |
 | Registry keyring, phase 1 or phase 2 | Roll, with the checks of the [keyring runbook](pds-registry.md#rotate-the-registry-keyring) | Each phase is safe once every node reports the same keyring; a node left behind withdraws itself |
 | Health contacts | Roll | Until every node has restarted, a notice goes to the contacts of the node that records the incident |
 | Trusted clients, `OAUTH_CLIENT_URL`, tuning variables | Roll | Each node applies the value it loaded at start, so behaviour differs between nodes until all have restarted (for example which client skips consent). `SHUTDOWN_WITHDRAWAL_MS` must stay below `SHUTDOWN_TIMEOUT_MS` on every node |
@@ -549,7 +548,7 @@ Check every row that applies to the release; one row that says cut over decides 
   ```
 
   and compare the three lines with `fingerprint.schema.identity`, `fingerprint.schema.head` and `fingerprint.schema.migrations` of a running node. All three equal: the schema allows a roll. The identity differs and the image has more migrations than the node reports, with the node's `head` among them: cut over. The identity differs and the image has fewer migrations, or a different `head`: it is an older or diverged image, and starting it against this database fails with `SchemaConflict`; going back to it means restoring a backup (step 6 of the cutover procedure), not a cutover. The identity is equal but `head` or `migrations` differs: do not deploy that image; it will stop at startup with `SchemaConflict`.
-- CA bundle: compare `docker run --rm --entrypoint sha256sum <new-image> /etc/ssl/certs/ca-certificates.crt` with `fingerprint.verifier.caDigest`. This applies only when `PDS_REGISTRY_CA_FILE` points at that path; a CA file you mount yourself does not change with the image.
+- CA bundle: a different bundle needs only a restart, not a cutover. To see which bundle a node loaded, read `fingerprint.verifier.caDigest`; for the image's bundle compare it with `docker run --rm --entrypoint sha256sum <new-image> /etc/ssl/certs/ca-certificates.crt`. A CA file you mount yourself does not change with the image.
 - The release note says when a release needs a cutover for another reason.
 
 **Before either procedure.** Keep the nodes' clocks synchronized, and keep the PostgreSQL connection budget large enough for old and new processes that overlap (see [Connection budget](database.md#connection-budget)).
@@ -558,7 +557,7 @@ Check every row that applies to the release; one row that says cut over decides 
 
 1. Confirm that the checks above say "roll".
 2. Replace one node with the new image, following [Restart one node at a time on local Docker](#restart-one-node-at-a-time-on-local-docker) or [on Railway](#restart-one-node-at-a-time-on-railway). On Railway, `railway redeploy` redeploys the existing build; a push to the tracked branch rebuilds the node services.
-3. Wait until it is ready and compare: `fingerprint.application` shows the new version or revision; `fingerprint.schema` is unchanged in all three values; `fingerprint.verifier.caDigest` is unchanged unless you intend a CA change (a rebuilt image can carry a newer CA bundle).
+3. Wait until it is ready and compare: `fingerprint.application` shows the new version or revision; `fingerprint.schema` is unchanged in all three values; `fingerprint.verifier.caDigest` may differ if the image carries a newer CA bundle, which needs no cutover.
 4. Repeat for the next node.
 5. Done when every node reports the same `fingerprint.digest`.
 
@@ -577,7 +576,7 @@ A database contract test pins that a running node stops being ready when the sto
 
 ### Cut over for another reason
 
-Use this for a release whose note asks for a coordinated cutover without a schema change, and for a changed CA bundle. Replace all nodes in one maintenance window instead of one at a time, so that old and new nodes serve together for as short a time as possible; expect clients in the middle of an authorization to have to start again. For a changed CA bundle, from the first replaced node on, each upgraded node refuses health sampling and outbound calls for every host, and once all nodes are replaced no host is sampled at all; a host that is not sampled for 45 seconds opens a monitoring-stale incident. So replace the nodes quickly, and run `transitionPdsPolicy`, `checkPdsHost` and `reauthorizePdsHost` for every host immediately after the last node is replaced, following [Reauthorize after a verifier policy change](pds-registry.md#reauthorize-after-a-verifier-policy-change).
+Use this for a release whose note asks for a coordinated cutover without a schema change. Replace all nodes in one maintenance window instead of one at a time, so that old and new nodes serve together for as short a time as possible; expect clients in the middle of an authorization to have to start again. When the release note says every host's verifier-policy fingerprint changes, from the first replaced node on each upgraded node refuses checks, health sampling and outbound calls for every host, and once all nodes are replaced no host is sampled at all until the policy is transitioned; a host that is not sampled for 45 seconds opens a monitoring-stale incident. So replace the nodes quickly, and run `transitionPdsPolicy`, `checkPdsHost` and `reauthorizePdsHost` for every host immediately after the last node is replaced, following [Reauthorize after a verifier policy change](pds-registry.md#reauthorize-after-a-verifier-policy-change). Otherwise follow only the steps the release note names.
 
 ## When a deploy fails with `SchemaConflict`
 

@@ -116,7 +116,7 @@ Before running an outbound check, mount a protected JSON target allowlist on eve
 
 - **Strict transport verification.** Outbound checks dial the first approved IP address for each origin, verify the URL hostname against the TLS certificate using the explicit PEM CA bundle (not ambient system roots), reject HTTP redirects, and never fall back to DNS.
 - **Startup snapshot and linearization.** Each process loads a startup snapshot of its target allowlist and CA bytes; edits take effect only after restart. Outbound registry calls authorize the saved host revision against the database verifier-policy generation and consumed association evidence immediately before dispatch. That check is the linearization point: a later policy transition blocks new authorizations without cancelling an already-authorized request.
-- **Policy generations and transitions.** The target allowlist, CA bundle, and fixed verification settings form a fingerprint. The first check initializes generation `1`. Changing verifier policy, or restaging an unassociated host, requires an explicit transition that invalidates pending and previous checks (including returning to an older fingerprint). A successor of an associated host is checked under the serving revision's policy without a transition.
+- **Policy generations and transitions.** The host's target addresses and fixed verification settings form a fingerprint; the CA bundle does not. The first check initializes generation `1`. Changing verifier policy, or restaging an unassociated host, requires an explicit transition that invalidates pending and previous checks (including returning to an older fingerprint). A successor of an associated host is checked under the serving revision's policy without a transition.
 
 To inspect the current database policy generation and a node's intended fingerprint, then commit a policy transition, open `/admin/pds/pds-new` or call the XRPC endpoints:
 
@@ -153,9 +153,9 @@ The check records its direction, generation, receipt ID, manifest fingerprint, a
 
 ### Reauthorize after a verifier policy change
 
-After changing the verifier policy (`PDS_REGISTRY_TARGETS` or `PDS_REGISTRY_CA`) for an already associated host:
+After changing the verifier policy (`PDS_REGISTRY_TARGETS`) for an already associated host:
 
-1. Restart every Entryway node with the updated target allowlist and CA bundle. With several nodes, read [With several nodes](#with-several-nodes) first.
+1. Restart every Entryway node with the updated target allowlist. With several nodes, read [With several nodes](#with-several-nodes) first.
 2. Run `getPdsPolicy` and `transitionPdsPolicy` to advance the host's verifier policy generation.
 3. Run `checkPdsHost` against the serving revision to obtain a fresh passing receipt under the new policy generation.
 4. Write a `0600` request file using the revision and policy generation from the receipt:
@@ -195,7 +195,7 @@ Restart the nodes one at a time and compare `fingerprint.verifier.targetsDigest`
      ```
 
      Then run `getPdsPolicy` once: the policy and the host's health are shared state, so one answer covers every node.
-- **Changing the CA bundle** changes the fingerprint of every host, because the CA digest is part of each one. Treat it as the same cutover for all hosts at once.
+- **Changing the CA bundle** is not a policy change: restart every node (one at a time is fine). Each node's `fingerprint.verifier.caDigest` shows which bundle it loaded; nodes may differ briefly while you roll.
 
 ## Associate an empty stock PDS
 

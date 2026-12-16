@@ -99,9 +99,8 @@ export function pdsVerifierPolicy(revision, verifier) {
     .update(
       JSON.stringify([
         "pds-registry-verifier",
-        1,
+        2,
         entries,
-        createHash("sha256").update(verifier.ca).digest("hex"),
         3000,
         65536,
         "https-get-no-redirect-no-reuse",
