@@ -127,7 +127,7 @@ test("consent describes parsed permissions and retains exact unknown scopes", ()
       authUserId: "user",
       parameters: {
         scope:
-          "atproto repo:app.bsky.feed.post?action=create rpc:com.example.write?aud=* unknown:scope",
+          "atproto repo:app.bsky.feed.post?action=create rpc:com.example.write?aud=* space:*?authority=*&action=read_self unknown:scope",
       },
     },
     { csrf: "token" },
@@ -138,6 +138,11 @@ test("consent describes parsed permissions and retains exact unknown scopes", ()
     /Permitted record actions: create in app\.bsky\.feed\.post/,
   );
   assert.match(html, /Call com\.example\.write on \*/);
+  assert.match(html, /Space permissions/);
+  assert.match(
+    html,
+    /Permitted space actions: read_self in spaces of any type from any authority/,
+  );
   assert.match(html, /unknown:scope/);
   assert.match(html, /Review the exact permission requested below/);
   assert.match(html, /&lt;client(?:&gt;|>)/);

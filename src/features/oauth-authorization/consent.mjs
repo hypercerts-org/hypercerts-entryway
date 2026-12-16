@@ -4,6 +4,7 @@ import {
   IdentityPermission,
   RepoPermission,
   RpcPermission,
+  SpacePermission,
 } from "@atproto/oauth-scopes";
 import { approvalVersion } from "../../database/oauth-approval.mjs";
 import { InvalidRequestError } from "@atproto/oauth-provider/errors";
@@ -45,6 +46,13 @@ export function createConsent({
     if (identity) return `Change identity ${identity.attr}.`;
     const blob = BlobPermission.fromString(value);
     if (blob) return `Upload media with types ${blob.accept.join(", ")}.`;
+    const space = SpacePermission.fromString(value);
+    if (space) {
+      const type = space.spaceType === "*" ? "any type" : space.spaceType;
+      const authority =
+        space.authority === "*" ? "any authority" : space.authority;
+      return `Permitted space actions: ${space.action.join(", ")} in spaces of ${type} from ${authority}.`;
+    }
     return "Review the exact permission requested below.";
   };
   const scopeGroups = (scope) => {
@@ -57,6 +65,7 @@ export function createConsent({
       include: "Included permission sets",
       repo: "Repository permissions",
       rpc: "Service permissions",
+      space: "Space permissions",
       transition: "Legacy permissions",
     };
     for (const value of (scope ?? "").split(" ").filter(Boolean)) {
