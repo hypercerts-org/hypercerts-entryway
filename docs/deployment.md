@@ -179,7 +179,7 @@ docker run -d --name entryway-ingress --network entryway \
   -e PORT=8080 -e ENTRYWAY_UPSTREAM=entryway:3000 -p 127.0.0.1:8080:8080 entryway-ingress:local
 ```
 
-- **Verification scope on plain HTTP.** Against this local plain-HTTP container, use `curl` to verify startup, `/_health`, and `/_readyz` (and `/_ready` once the authority is activated). Signing into `/admin` with an external AT Protocol handle and completing first-run enrollment require a TLS origin such as Railway or a local TLS proxy.
+- **Verification scope on plain HTTP.** Against this local plain-HTTP container, use `curl` to verify startup, `/_health`, `/_readyz`, and `/_ready`. Signing into `/admin` with an external AT Protocol handle and completing first-run enrollment require a TLS origin such as Railway or a local TLS proxy.
 
 ## Run multiple nodes
 
