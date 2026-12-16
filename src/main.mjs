@@ -177,7 +177,8 @@ for (const signal of ["SIGTERM", "SIGINT"])
   process.on(signal, () => {
     if (stopping) return;
     stopping = true;
-    lifecycle.beginDrain();
+    // stop() reports draining at once and keeps serving for
+    // SHUTDOWN_WITHDRAWAL_MS; workers stop being scheduled below.
     clearInterval(repairTimer);
     clearInterval(drainTimer);
     clearInterval(mailTimer);

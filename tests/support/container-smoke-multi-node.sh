@@ -75,17 +75,13 @@ const recovery = recoveryText ? Number(recoveryText) : Infinity;
 const lines = readFileSync(0, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 const settled = lines.filter((line) => line.t > trigger + 8000 && line.t <= recovery);
 const failed = (line) => [0, 502, 504].includes(line.status);
-// The ingress can write a request that is not a GET to a connection the
-// stopping replica closes in the same instant. The replica never received it
-// and the ingress does not resend it, so one such 502 up to a second after the
-// stop is accepted; any other 502 is not.
-const unstarted = (line) => line.status === 502 && line.instance === null && line.method !== "GET" && line.t >= trigger && line.t <= trigger + 1000;
 const rejoined = (match) => lines.some((line) => line.t > recovery && line.t <= recovery + 10_000 && match(line));
 const clauses = {
   graceful: {
-    "a request failed with 502, 504 or no response": lines.some((line) => failed(line) && !unstarted(line)) || lines.filter(unstarted).length > 1,
+    "a request failed with 502, 504 or no response": lines.some(failed),
     "a 503 lacks Retry-After": lines.some((line) => line.status === 503 && !line.retryAfter),
     "a 503 or the stopped replica answered after 8 s": settled.some((line) => line.status === 503 || line.instance === instance),
+    "a request was refused during the stop": lines.some((line) => line.status === 503),
   },
   kill: {
     "more than one request failed": lines.filter(failed).length > 1,
@@ -103,7 +99,6 @@ const clauses = {
 clauses["the loop ended before the bound could be checked"] = settled.length === 0;
 const violated = Object.keys(clauses).filter((clause) => clauses[clause]);
 for (const clause of violated) console.error(`entryway-smoke: ${name}: ${clause}`);
-if (name === "graceful" && violated.length === 0 && lines.some(unstarted)) console.log("entryway-smoke: one request that had not started failed at the stop");
 process.exit(violated.length === 0 ? 0 : 1);
 EOF
 loop_pid=""
@@ -334,6 +329,7 @@ stop_diagnostics() {
   docker logs "$replica_a" 2>&1 | { grep '"event":"entryway\.' || true; } >&2
 }
 exit_code=$(docker inspect --format '{{.State.ExitCode}}' "$replica_a")
+((stop_ms >= 4000 && stop_ms < 15000)) || { stop_diagnostics; echo "entryway-smoke: the graceful stop did not take the withdrawal time" >&2; exit 1; }
 [[ "$exit_code" == 0 ]] || { stop_diagnostics; echo "entryway-smoke: the replica exited with an error" >&2; exit 1; }
 [[ "$(docker logs "$replica_a" 2>/dev/null | tail -n 1)" == *'"event":"entryway.stopped"'*'"outcome":"complete"'* ]] || { stop_diagnostics; echo "entryway-smoke: the replica stop was not logged as complete" >&2; exit 1; }
 
