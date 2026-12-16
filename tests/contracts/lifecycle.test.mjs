@@ -7,6 +7,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
+import { sql } from "drizzle-orm";
 import { createServer, connect } from "node:net";
 import pg from "pg";
 import { openDatabase } from "../../dist/src/database/connection.js";
@@ -628,6 +629,20 @@ test("database probe verifies the live schema and refuses a closed authority", a
   assert.equal(await db.probe(0), false);
   await db.close();
   assert.equal(await db.probe(500), false);
+});
+
+test("a running node stops being ready when another release advances the schema identity", async (t) => {
+  const db = await openTestDatabase();
+  t.after(() => db.close());
+  assert.equal(await db.probe(500), true);
+  // A fresh database is in the bootstrap phase, so this probe passes too.
+  assert.equal(await db.probeBootstrap(500), true);
+  await db.execute(
+    sql`UPDATE schema_identity SET identity = ${"0".repeat(64)} WHERE version = 1`,
+    "run",
+  );
+  assert.equal(await db.probe(500), false);
+  assert.equal(await db.probeBootstrap(500), false);
 });
 
 test(
