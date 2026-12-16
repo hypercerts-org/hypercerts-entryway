@@ -70,5 +70,5 @@ For a configuration change, keyring rotation or activation, use one row per node
 
 ## 6. Limits
 
-- You do not judge rolling upgrades. For a configuration change, keyring rotation or activation, compare the pasted `fingerprint` of every node with the section of the guide that describes that change, and report `pass`, `gap` or `not observed` per node; there is no separate evidence item for them.
+- For a release upgrade, compare each node's pasted `fingerprint.application` and `fingerprint.schema` with [Upgrade several nodes](../../../docs/deployment.md#upgrade-several-nodes): a rolled release keeps all three `schema` values, a cutover changes `identity` on every node. For a configuration change, keyring rotation or activation, compare the pasted `fingerprint` of every node with the section of the guide that describes that change, and report `pass`, `gap` or `not observed` per node; there is no separate evidence item for them.
 - You do not replace `tests/support/container-smoke.sh`; it checks the shipped image, you check what happened on Railway.

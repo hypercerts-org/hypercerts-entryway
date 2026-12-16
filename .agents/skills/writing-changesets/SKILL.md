@@ -22,6 +22,14 @@ exact keys, defaults, limits or commands when an operator needs them. Distinguis
 fresh internal state from public account migration; preserve unresolved release
 limits and uncertain-write recovery requirements.
 
+When nodes of the old and the new release cannot serve together — a schema
+migration, a change to how sign-in, authorization or device records are written,
+or any other change the previous release cannot read — say "coordinated cutover"
+in the note, say why, and link to
+https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#upgrade-several-nodes.
+A note without that phrase tells an operator the release can be rolled one node
+at a time.
+
 Keep implementation rationale in the existing architecture/domain guides and link
 to them where useful. Use stable repository URLs for links so they also work after the note moves
 into the root changelog. Do not include test counts,

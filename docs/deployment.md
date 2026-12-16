@@ -135,7 +135,7 @@ CREATE DATABASE entryway OWNER entryway;
 
 For a self-managed remote server, append `?sslmode=verify-full` to `DATABASE_URL`. When using a private CA, also append `&sslrootcert=<path-to-CA-bundle>` inside the container. Entryway is tested with PostgreSQL 16; Railway's `${{Postgres.DATABASE_URL}}` needs neither parameter.
 
-**Schema upgrades.** Startup runs native Drizzle migrations automatically and keeps existing data intact. Releases with schema migrations are a forward cutover: once a new node advances `schema_identity`, older nodes return HTTP 503 on `/_readyz` and stop admitting requests, so take a pre-deploy database backup if you need to roll back. If a database schema is unrecognized, diverged, or newer than the running release, startup stops with `SchemaConflict` without changing data; see [When a deploy fails with `SchemaConflict`](#when-a-deploy-fails-with-schemaconflict).
+**Schema upgrades.** Startup runs native Drizzle migrations automatically and keeps existing data intact. Releases with schema migrations are a forward cutover: once a new node advances `schema_identity`, older nodes return HTTP 503 on `/_readyz` and stop admitting requests, so take a pre-deploy database backup if you need to roll back. If a database schema is unrecognized, diverged, or newer than the running release, startup stops with `SchemaConflict` without changing data; see [When a deploy fails with `SchemaConflict`](#when-a-deploy-fails-with-schemaconflict). For the multi-node procedure, see [Upgrade several nodes](#upgrade-several-nodes).
 
 ## Run locally
 
@@ -518,12 +518,74 @@ Keep `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=20` or higher: it is in seconds, `SHUT
 - **Pending authorizations still expire.** An authorization expires five minutes after it is opened.
 - **A killed node can fail a request.** A node stopped by `SIGKILL` or a crash can fail the request it was serving.
 
+## Upgrade several nodes
+
+Nodes of two releases can serve side by side only when both releases use the same database schema and the newer one does not change how sign-in, authorization or device records are written. Every other release is a coordinated cutover. Decide which it is before you start.
+
+### Decide: roll or cut over
+
+Check every row that applies to the release; one row that says cut over decides it.
+
+| Change | How | Why |
+| --- | --- | --- |
+| A release with the same `schema` values (`identity`, `migrations`, `head`), no cutover note, and, when `PDS_REGISTRY_CA_FILE` points at the image's bundle, the same `caDigest` | Roll: one node at a time | Nodes share all state in the database; a node restarted in place behind the shipped ingress fails no request, provided the release being stopped already has `SHUTDOWN_WITHDRAWAL_MS`; rolling onto the first release that has it can still answer 502 from the old nodes |
+| A release whose schema `identity` differs and whose image has more migrations than the nodes report | Cut over | The first new node migrates the database; every older node then fails `/_readyz` and refuses requests. An image with fewer migrations is a rollback: it fails with `SchemaConflict` and needs a backup restore |
+| A release whose note says "coordinated cutover" (for example a change to authorization codes or device memberships) | Cut over | Mixed releases can answer `invalid_request` or `invalid_grant`; clients must restart authorization |
+| A release whose image has a different CA bundle, when `PDS_REGISTRY_CA_FILE` points at the image's bundle | Cut over for every host | The CA digest is part of every host's verifier policy |
+| Adding a verifier origin for a new host | Roll | Existing hosts' policy fingerprints do not change |
+| Changing an existing host's addresses, or the CA bundle | Cut over for that host, or for all hosts | Restarted nodes refuse the host until its policy is transitioned and reauthorized |
+| Registry keyring, phase 1 or phase 2 | Roll, with the checks of the [keyring runbook](pds-registry.md#rotate-the-registry-keyring) | Each phase is safe once every node reports the same keyring; a node left behind withdraws itself |
+| Health contacts | Roll | Until every node has restarted, a notice goes to the contacts of the node that records the incident |
+| Trusted clients, `OAUTH_CLIENT_URL`, tuning variables | Roll | Each node applies the value it loaded at start, so behaviour differs between nodes until all have restarted (for example which client skips consent). `SHUTDOWN_WITHDRAWAL_MS` must stay below `SHUTDOWN_TIMEOUT_MS` on every node |
+| `ADMIN_PASSWORD` | Roll | Each node accepts only the value it loaded. During the rollout an administrator request through the ingress gets 401 from the nodes that hold the other value |
+| `OAUTH_ISSUER_URL`, `SERVICE_DID`, signing keys, `OAUTH_DPOP_SECRET`, `BETTER_AUTH_SECRET` | Not a rolling change | Nodes with different values reject each other's tokens, proofs and sessions; `fingerprint.signing` and `fingerprint.secrets` show a node that differs. Never change the issuer or the service DID |
+
+**How to tell before you deploy.** Compare the new image with what the nodes report.
+
+- Schema: run
+
+  ```sh
+  docker run --rm --entrypoint sh <new-image> -c 'cd dist/src/database/migrations/postgresql && sha256sum ../../schema/postgresql.sql && ls */migration.sql | sort | tail -n 1 | cut -d/ -f1 && ls */migration.sql | wc -l'
+  ```
+
+  and compare the three lines with `fingerprint.schema.identity`, `fingerprint.schema.head` and `fingerprint.schema.migrations` of a running node. All three equal: the schema allows a roll. The identity differs and the image has more migrations than the node reports, with the node's `head` among them: cut over. The identity differs and the image has fewer migrations, or a different `head`: it is an older or diverged image, and starting it against this database fails with `SchemaConflict`; going back to it means restoring a backup (step 6 of the cutover procedure), not a cutover. The identity is equal but `head` or `migrations` differs: do not deploy that image; it will stop at startup with `SchemaConflict`.
+- CA bundle: compare `docker run --rm --entrypoint sha256sum <new-image> /etc/ssl/certs/ca-certificates.crt` with `fingerprint.verifier.caDigest`. This applies only when `PDS_REGISTRY_CA_FILE` points at that path; a CA file you mount yourself does not change with the image.
+- The release note says when a release needs a cutover for another reason.
+
+**Before either procedure.** Keep the nodes' clocks synchronized, and keep the PostgreSQL connection budget large enough for old and new processes that overlap (see [Connection budget](database.md#connection-budget)).
+
+### Roll a release
+
+1. Confirm that the checks above say "roll".
+2. Replace one node with the new image, following [Restart one node at a time on local Docker](#restart-one-node-at-a-time-on-local-docker) or [on Railway](#restart-one-node-at-a-time-on-railway). On Railway, `railway redeploy` redeploys the existing build; a push to the tracked branch rebuilds the node services.
+3. Wait until it is ready and compare: `fingerprint.application` shows the new version or revision; `fingerprint.schema` is unchanged in all three values; `fingerprint.verifier.caDigest` is unchanged unless you intend a CA change (a rebuilt image can carry a newer CA bundle).
+4. Repeat for the next node.
+5. Done when every node reports the same `fingerprint.digest`.
+
+To go back, roll the previous image the same way; this is possible only because `identity`, `migrations` and `head` did not change.
+
+### Cut over to a release that changes the schema
+
+1. Take a database backup. Going back after the migration needs it.
+2. Start one node of the new release. It takes the migration lock, migrates, and advances the schema identity. Writes on other nodes wait while it holds the lock.
+3. From that moment every node of the old release answers `/_readyz` 503 and refuses new requests with 503 and `Retry-After: 2`; the ingress withdraws them. Only upgraded nodes serve, so capacity is reduced until step 4 is finished. If the first new node does not become ready, no node serves.
+4. Replace the remaining nodes without delay.
+5. Done when every node reports the new `fingerprint.schema` and the same `fingerprint.digest`.
+6. Going back: restore the backup and start the old release on every node. A node of the old release started against the migrated database stops with `SchemaConflict`; see [When a deploy fails with `SchemaConflict`](#when-a-deploy-fails-with-schemaconflict).
+
+A database contract test pins that a running node stops being ready when the stored schema identity changes, and another pins that an older build fails to start with `SchemaConflict` on a changed identity. The refusal of requests with 503 comes from the lifecycle code and its own tests. A cutover between two releases on several nodes has not been rehearsed.
+
+### Cut over for another reason
+
+Use this for a release whose note asks for a coordinated cutover without a schema change, and for a changed CA bundle. Replace all nodes in one maintenance window instead of one at a time, so that old and new nodes serve together for as short a time as possible; expect clients in the middle of an authorization to have to start again. For a changed CA bundle, from the first replaced node on, each upgraded node refuses health sampling and outbound calls for every host, and once all nodes are replaced no host is sampled at all; a host that is not sampled for 45 seconds opens a monitoring-stale incident. So replace the nodes quickly, and run `transitionPdsPolicy`, `checkPdsHost` and `reauthorizePdsHost` for every host immediately after the last node is replaced, following [Reauthorize after a verifier policy change](pds-registry.md#reauthorize-after-a-verifier-policy-change).
+
 ## When a deploy fails with `SchemaConflict`
 
 Entryway upgrades databases forward automatically, but fails closed with `SchemaConflict` if the database does not match a known migration prefix. Common causes are rolling back to an older release after a migration ran, booting against a pre-migration database older than the baseline schema, or a tampered migration history.
 
 - **Symptom.** Deploy status shows `FAILED`, the previous deployment keeps serving, and logs contain `SchemaConflict` with `"Database schema does not match this application"`.
 - **Safe recovery (production).** Keep the compatible release running, or restore a database backup taken before the failed rollout. Never drop a production schema.
+- **Several nodes.** A node of an older release that is already running does not fail with `SchemaConflict`; it stays alive, answers `/_readyz` 503 and refuses requests until it is replaced. `SchemaConflict` appears only when a release starts.
 - **Reset (disposable environments only).** Drop and recreate the schema, then redeploy:
 
   ```sh
@@ -660,6 +722,7 @@ Run these checks once after the first deployment:
 ## Limits
 
 - **Verified:** two nodes started together on local Docker behind the shipped ingress, under the faults listed in [What clients see](#what-clients-see), by the image smoke check. Adding or removing a node is not exercised. The configuration changes described in [PDS registry operations](pds-registry.md) (activation, verifier targets, health contacts, keyring rotation) were exercised with two nodes on local Docker, each node recreated with its new settings behind a test router. A restart under traffic was exercised with two nodes on local Docker behind the shipped ingress, each node restarted in place.
-- **Not yet verified:** several nodes on Railway. Release upgrades across nodes are not covered.
+- **Not yet verified:** several nodes on Railway.
+- Release upgrades across several nodes follow [Upgrade several nodes](#upgrade-several-nodes); rolling a release without a schema change rests on the staggered restart of two nodes on local Docker; a schema-changing cutover between two releases has not been rehearsed.
 - **Not exercised:** a changed CA bundle; a node that holds both registry keys but still has the old one active; removing a container and creating it again under the same name behind the ingress while requests are flowing; host-role health contacts during a contact change; every node withdrawn for a missing registry key, and its recovery.
 - Forward-only schema migrations: rolling back to an older release after a migration requires restoring a database backup; production backup and restore runbooks are not covered yet.
