@@ -13,8 +13,8 @@ The following table lists each repository document, its primary audience, and wh
 | [Public incoming migration](incoming-migration.md) | Contributors and operators | Client-driven arrival, PLC handoff, early cutover, credentials, and recovery design |
 | [Database configuration](database.md) | Operators and contributors | Drizzle adapters, backend and deployment selection, fresh schemas, transactions, and database profile checks |
 | [PDS registry operations](pds-registry.md) | Operators | Staging, verifier policies, empty-stock association, authority activation, host health, incident notices, successor revisions, host draining and retirement, and keyring rotation |
-| [Deployment](deployment.md) | Operators | Container image, environment variables, PostgreSQL setup, local Docker and Railway deployment, first run, and schema reset |
-| [Deployment lifecycle](deployment-profiles.md) | Operators and contributors | Bounded readiness and draining, CORS ingress, SMTP configuration, and three-profile verification |
+| [Deployment](deployment.md) | Operators | Container image, environment variables, PostgreSQL setup, local Docker (single and multiple nodes) and Railway deployment, first run, and schema reset |
+| [Deployment lifecycle](deployment-profiles.md) | Operators and contributors | Bounded readiness and draining, CORS ingress and multi-node balancing, SMTP configuration, and three-profile verification |
 | [Testing](testing.md) | Contributors and operators | Local Atmosphere in a Box commands, repeatable flows, reference PDS bumps, and verification limits |
 | [Implementation assessment](implementation-assessment.md) | Contributors and operators | Source-grounded database, coordination, resilience, and known limits |
 | [Reuse assessment](reuse-assessment.md) | Contributors | Reusable code, required implementation, import lineage, and investigation findings |

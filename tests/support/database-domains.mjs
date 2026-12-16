@@ -59,6 +59,8 @@ export const databaseDomains = {
     "pds-lifecycle",
     "pds-drain",
     "pds-drain-worker",
+    "multi-node-workers",
+    "multi-node-measurement",
     "pds-retirement-blockers",
     "pds-retirement",
     "pds-unused-move-keys",

@@ -78,6 +78,18 @@ Before authorizing recovery, the operator must establish both of the following f
 
 To authorize recovery, submit the exact `operationId`, `externalAttemptId`, `executionAttemptId`, and `target` returned by status, the nonsecret audit references `dispatcherIsolationReference` and `upstreamDrainReference`, and an action of `observe` or `retry-if-safe`. Entryway validates the binding, rejects active executions, and rejects stale, mismatched, or replayed acknowledgements. These audit references are trusted operator attestations, not machine-proven termination, and must cite real recorded isolation and completion evidence.
 
+### Finding the process behind an instance ID
+
+The `workerId` in an operation status response is the per-boot `instanceId` of the process that owned the attempt. A process that was killed, paused or partitioned may still hold work, so before recovery establish that this process has terminated:
+
+- **Find it.** On Docker, `docker logs <container> | grep entryway.started` shows which container booted with that ID; `hostname` in that line is the container's host name. The ID is also in the `entryway.stopped` line and in the `x-entryway-instance` response header.
+- **Accepted evidence of termination**, any one of:
+  - an `entryway.stopped` line with that ID (a killed process writes none);
+  - the container that logged it is exited or removed, or its log shows a later `entryway.started` with another ID;
+  - on Railway, the deployment that logged it is removed (see [Deploy on Railway](deployment.md#deploy-on-railway)).
+- **Not evidence.** A paused or partitioned process is not terminated: it can resume and submit the old request.
+- **Record it.** Put a reference to the recorded evidence (log line and container or deployment identifier) in `dispatcherIsolationReference`, never the evidence's secrets.
+
 ### Authorization upgrades and observed acknowledgements
 
 Recovery authorizations follow strict version and state rules:

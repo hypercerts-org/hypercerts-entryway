@@ -14,14 +14,29 @@ The following table lists the environment variables that select Entryway's datab
 | `DEPLOYMENT_MODE` | `single-node` (default) or `multi-node` | Controls whether shared PostgreSQL is required |
 | `DATABASE_URL` | PostgreSQL connection URL | Required for `postgresql`; forbidden for `sqlite` |
 | `STATE_DIRECTORY` | Directory path (default `/data`) | Stores the SQLite authority database file |
+| `DATABASE_POOL_MAX` | Integer `2`–`100` (default `10`) | Pooled PostgreSQL connections per Entryway process; forbidden for `sqlite` |
 
 Single-node deployments accept either SQLite or PostgreSQL. Multi-node deployments require PostgreSQL; combining `sqlite` with `multi-node` fails before startup with `InvalidDatabaseConfiguration`. Configuration errors never print the supplied `DATABASE_URL`.
 
 Related operational contracts live in dedicated guides:
 
 - **Shared operations.** Durable admissions, attempt fences, integrated account and PDS workflows, operator-verified recovery, mail attempts, and authentication ordering are documented in [Shared operations](shared-operations.md).
-- **Deployment lifecycle and failover.** Bounded database probing, request and worker draining, and single-node and two-node replica verification are documented in [Deployment lifecycle](deployment-profiles.md). Multi-node configuration validation is separate from replica failover and operation-lease verification.
+- **Deployment lifecycle and failover.** Bounded database probing, request and worker draining, and single-node and two-node replica verification are documented in [Deployment lifecycle](deployment-profiles.md). `DEPLOYMENT_MODE=multi-node` validates configuration only; it does not detect other nodes or verify failover. For several nodes behind the shipped ingress, see [Run multiple nodes](deployment.md#run-multiple-nodes); for what they cost on one database, see [Several nodes on one database](#several-nodes-on-one-database).
 - **Host placement.** New accounts land on enabled, healthy, trusted hosts ordered by configured `order` and then `hostId`. See [Activate a fresh registry authority](pds-registry.md#activate-a-fresh-registry-authority).
+
+### Connection budget
+
+Each Entryway process holds up to `DATABASE_POOL_MAX` pooled connections and can open up to two more outside the pool: every readiness probe uses its own short-lived connection, at most one at a time per probe kind, and a process has at most two probe kinds. Size the PostgreSQL server so that:
+
+```text
+max_connections ≥ peak nodes × (DATABASE_POOL_MAX + 2) + superuser-reserved + operator sessions
+```
+
+- **Peak nodes** counts every Entryway process connected at once, including old and new processes that overlap during a deploy.
+- **Probes.** The ingress checks each node's `/_readyz` every two seconds by default, and each check may open one of the two extra connections.
+- **Superuser-reserved** is the server's `superuser_reserved_connections`; **operator sessions** are the `psql`, backup and monitoring connections you expect at the same time.
+
+Check your provider's documented limit before raising `DATABASE_POOL_MAX` or adding nodes. Entryway does not check `max_connections` at startup.
 
 ## Schema and transactions
 
@@ -68,6 +83,17 @@ Better Auth's public Drizzle adapter runs inside the same physical transaction c
 - **SQLite.** Uses one application connection guarded by a gate covering every reader, mutation, and provider adapter call. An async authority transaction holds that gate through commit or rollback, and nested operations reuse its connection with savepoints. Concurrent startup inside one process is gated before opening the file. Entryway never passes an async callback to `better-sqlite3`'s synchronous transaction API.
 - **PostgreSQL.** Pins one client per transaction and acquires an advisory transaction lock for multi-statement authority mutations. Shared authority transactions — including Better Auth adapter calls inside them — explicitly set `READ COMMITTED`, overriding any non-default session isolation level. A waiting transaction therefore reads the preceding holder's commit in subsequent statements instead of retaining a stale `REPEATABLE READ` snapshot. Authority writes serialize while independent connections continue reading committed state.
 - **Graceful close.** Closing the database rejects new work and drains admitted transactions before closing the driver or connection pool.
+
+### Several nodes on one database
+
+Every PostgreSQL authority transaction takes the same advisory lock for its schema, on every node. Several nodes therefore add availability, not write throughput:
+
+- **Writes are serialized across the deployment.** Authority writes from all nodes queue on one lock. A transaction waiting for it keeps its pooled connection until it commits or rolls back, so when every pooled connection of a node is waiting, reads on that node wait too.
+- **Every node runs every background worker.** Health sweep, health notices and health sampling run every `PDS_HEALTH_INTERVAL_MS`; reconciliation, host drain and mail run every 30 seconds. Nodes coordinate through claims in the database, so a host is probed, a mail row delivered and a drain move admitted once, not once per node; a PostgreSQL contract runs each worker in three processes on one schema to check this.
+- **Idle work still takes the lock.** Each worker pass opens short authority transactions even when it finds nothing to do, and health sampling does so for every registered host. Lock traffic at idle therefore grows with the number of nodes and, for sampling, with the number of hosts, and other writes wait behind it.
+- **A starting node holds the lock while it checks migrations**, also on an already-migrated schema, so writes on the other nodes wait until its check ends.
+
+The settings that change this cost are `PDS_HEALTH_INTERVAL_MS` (how often the health workers run), `DATABASE_POOL_MAX` (how many connections a node can hold while waiting) and `OPERATION_LEASE_MS` (how soon another node takes over a crashed owner's operation). Background workers cannot be turned off on some nodes. The measurement command in [Testing](testing.md#measure-several-nodes-on-one-database) reports lock transactions per worker round, lock waits, write latency with and without worker load, connections per node and startup time for one to three nodes; its numbers hold only for the machine and database settings it reports with them.
 
 ### Token rotation and challenge invariants
 
