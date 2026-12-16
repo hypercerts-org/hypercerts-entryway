@@ -19,8 +19,8 @@ Replicas serve one issuer and share authority state; they are not independent id
 Entryway separates liveness, ingress readiness, and authenticated operator diagnostics across three endpoints:
 
 - `GET /_health`: confirms that the HTTP process is alive.
-- `GET /_readyz`: lightweight, nonsecret ingress probe that passes only when initialization is complete, authority storage is usable, and the process is not draining. Returns status and the per-boot instance ID, which is also sent as the `x-entryway-instance` response header.
-- `GET /_ready`: authenticated endpoint exposing detailed operator status, including an `instance` object that identifies the answering process (`instanceId`, `deploymentMode`, `hostname`, and an optional `platform` locator). Before activation it returns only `instance`.
+- `GET /_readyz`: lightweight, nonsecret ingress probe that passes only when initialization is complete, authority storage is usable, the process is not draining and, with several nodes, the registry keyring holds every key that stored credentials reference. Returns status and the per-boot instance ID, which is also sent as the `x-entryway-instance` response header.
+- `GET /_ready`: authenticated endpoint exposing detailed operator status, including an `instance` object that identifies the answering process (`instanceId`, `deploymentMode`, `hostname`, and an optional `platform` locator). In both phases it also returns `fingerprint` and `authorityPhase`; see [Observe](deployment.md#observe).
 
 When readiness fails, Entryway rejects new application requests with HTTP 503 and `Retry-After: 2`. The browser refusal page states that the request did not start, makes no claim that unsent details were saved, and links back to the previous page. This refusal is distinct from [durable pending recovery](shared-operations.md) for an already-dispatched account operation.
 
@@ -30,6 +30,7 @@ The following table lists the probe and shutdown deadline environment variables:
 | --- | --- | --- |
 | `DATABASE_PROBE_TIMEOUT_MS` | `2000` ms | Integer `1`–`10000` ms |
 | `SHUTDOWN_TIMEOUT_MS` | `15000` ms | Integer `1`–`60000` ms |
+| `SHUTDOWN_WITHDRAWAL_MS` | `5000` ms | Integer `0`–`30000` ms, below `SHUTDOWN_TIMEOUT_MS` |
 
 ### Database probing
 
@@ -44,16 +45,18 @@ Startup mail retry runs as tracked background work after initialization and HTTP
 
 On `SIGTERM` or `SIGINT`, Entryway executes an ordered drain (repeated signals join the same shutdown):
 
-1. Stops new HTTP admission and new worker scheduling.
-2. Closes HTTP admission and waits for already-admitted requests and workers.
-3. Closes database storage.
+1. Reports draining: `/_readyz` answers 503, every response carries `Connection: close`, and no new worker starts.
+2. Keeps serving requests for `SHUTDOWN_WITHDRAWAL_MS`, so the ingress stops choosing this node before it closes.
+3. Stops HTTP admission, closes the listener and waits for already-admitted requests and workers.
+4. Closes database storage.
 
 Key shutdown and lease invariants:
 
 - A connection aborted while its readiness check is pending starts no downstream work; normal completed request bodies remain valid.
 - An already-admitted request whose client disconnects stays conservatively tracked, because socket closure does not confirm that authority work finished.
-- A completed drain exits `0`. Reaching `SHUTDOWN_TIMEOUT_MS` exits `1` and leaves durable claims and uncertain external attempts intact without clearing ownership or asserting remote cancellation.
-- While draining, every response whose headers are not yet sent carries `Connection: close`, so a proxy or client that reuses connections cannot keep the process from stopping.
+- A completed drain exits `0`. Reaching `SHUTDOWN_TIMEOUT_MS` exits `1` and leaves durable claims and uncertain external attempts intact without clearing ownership or asserting remote cancellation. The deadline counts from the signal and includes `SHUTDOWN_WITHDRAWAL_MS`, so with the defaults admitted work has 10 seconds after the listener closes.
+- From the stop signal on, every response whose headers are not yet sent carries `Connection: close`, so a proxy or client that reuses connections cannot keep the process from stopping.
+- `GET /_ready` does not report draining. During the withdrawal it is still admitted and still answers `status: "ready"`; `/_readyz` is the endpoint that says `draining`.
 - Run Entryway directly as `node dist/src/main.mjs` under a supervisor that forwards signals, as the repository container and templates do.
 - Account operation leases default to 120 seconds with renewal every 30 seconds; mail claims remain 30 seconds. Existing recovery requirements are unchanged.
 

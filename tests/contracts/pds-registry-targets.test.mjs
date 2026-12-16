@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { EventEmitter } from "node:events";
 import https from "node:https";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -55,6 +56,61 @@ test("startup verifier snapshot isolates later address and CA mutations", async 
   assert.deepEqual(pinned.targets.get("https://pds.example"), ["192.0.2.1"]);
   assert.equal(pdsVerifierPolicy(revision, pinned), fingerprint);
   assert.equal(snapshotPdsRegistryVerifier(pinned), pinned);
+});
+
+test("verifier snapshot fingerprint follows targets and CA and holds no input", async () => {
+  const { snapshotPdsRegistryVerifier } =
+    await import("../../dist/src/pds/registry-targets.mjs");
+  const build = (entries, ca = "FIXTURE-CA-ZZ one") =>
+    snapshotPdsRegistryVerifier({
+      targets: new Map(entries),
+      ca: Buffer.from(ca),
+    }).fingerprint;
+  const a = ["https://a.example", ["192.0.2.1", "192.0.2.2"]];
+  const b = ["https://b.example", ["198.51.100.7"]];
+  const base = build([a, b]);
+  assert.deepEqual(build([b, a]), base);
+  assert.equal(
+    base.caDigest,
+    createHash("sha256").update("FIXTURE-CA-ZZ one").digest("hex"),
+  );
+  assert.equal(base.origins, 2);
+  const address = build([[a[0], ["192.0.2.1", "192.0.2.3"]], b]);
+  assert.notEqual(address.targetsDigest, base.targetsDigest);
+  assert.notEqual(address.digest, base.digest);
+  assert.equal(address.caDigest, base.caDigest);
+  const swapped = build([[a[0], ["192.0.2.2", "192.0.2.1"]], b]);
+  assert.notEqual(swapped.targetsDigest, base.targetsDigest);
+  const ca = build([a, b], "FIXTURE-CA-ZZ two");
+  assert.notEqual(ca.caDigest, base.caDigest);
+  assert.notEqual(ca.digest, base.digest);
+  assert.equal(ca.targetsDigest, base.targetsDigest);
+  const text = JSON.stringify(base);
+  for (const leaked of [
+    "192.0.2.1",
+    "192.0.2.2",
+    "198.51.100.7",
+    "FIXTURE-CA-ZZ",
+  ])
+    assert.ok(!text.includes(leaked));
+});
+
+test("verifier policy ignores the CA bytes but follows the target addresses", async () => {
+  const { pdsVerifierPolicy } =
+    await import("../../dist/src/pds/registry-targets.mjs");
+  const revision = {
+    publicUrl: "https://pds.example",
+    internalUrl: "https://pds.example",
+  };
+  const policy = (addresses, ca) =>
+    pdsVerifierPolicy(revision, {
+      targets: new Map([["https://pds.example", addresses]]),
+      ca: Buffer.from(ca),
+    });
+  const base = policy(["192.0.2.1"], "CA one");
+  assert.match(base, /^[0-9a-f]{64}$/);
+  assert.equal(policy(["192.0.2.1"], "CA two"), base);
+  assert.notEqual(policy(["192.0.2.2"], "CA one"), base);
 });
 
 test("stock qualification rejects a path endpoint before making requests", async () => {

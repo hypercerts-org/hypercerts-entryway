@@ -6,6 +6,7 @@ import type {
   PdsRegistryStore,
 } from "../../database/pds-registry.port.js";
 import { HttpError } from "../../http/http-error.mjs";
+import { createRegistryErrorMapper } from "../../http/registry-errors.js";
 import { equalSecret } from "../../secret-equality.js";
 
 const RELEASE_COUNTS = [
@@ -27,133 +28,37 @@ const HOST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const UUID_PATTERN = /^[0-9a-f-]{36}$/;
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
 
-const conflictCodes = new Set([
-  "RegistrySigningKeyConflict",
-  "RegistryServingUnavailable",
-  "AuthorityPhaseConflict",
-  "AuthorityPhaseEnrollmentRequired",
-  "PdsLifecycleModeConflict",
-  "PdsLifecycleConflict",
-  "PdsLifecycleIneligible",
-  "PdsHostRevisionConflict",
-  "PdsHostIdempotencyConflict",
-  "PdsInboundCredentialConflict",
-  "PdsRegistryCredentialUnavailable",
-  "PdsVerifierPolicyConflict",
-  "PdsEnrollmentConflict",
-  "PdsEnrollmentAliasConflict",
-  "PdsEnrollmentModeConflict",
-  "PdsEnrollmentReferencesExist",
-  "PdsAssociatedHostRestageUnsupported",
-]);
-
-const invalidRequestCodes = new Set([
-  "InvalidAuthorityPhaseRequest",
-  "InvalidPdsDrainRequest",
-  "InvalidPdsLifecycleRequest",
-  "InvalidPdsHost",
-  "InvalidPdsHostUrl",
-  "InvalidPdsHostRequest",
-  "InvalidPdsRegistryCredential",
-  "InvalidPdsEnrollmentRequest",
-  "PdsEnrollmentIdentityInvalid",
-  "PdsHostRevisionUnchanged",
-  "PdsModeDeclarationMismatch",
-  "InvalidAdminDid",
-]);
-
-const mappedErrors = new Map<string, [number, string, string]>([
-  [
-    "PdsVerifierUnavailable",
-    [503, "InvalidRequest", "Registry checking is not configured"],
-  ],
-  [
-    "PdsRegistryKeyringMismatch",
+export const mapAdminHttpError = createRegistryErrorMapper({
+  responses: [
     [
-      409,
-      "PdsRegistryKeyringMismatch",
-      "This node's active registry key differs from the requested key",
-    ],
-  ],
-  [
-    "PdsSuccessorIdentityChanged",
-    [
-      409,
-      "PdsSuccessorIdentityChanged",
-      "A successor revision cannot change the host's identity",
-    ],
-  ],
-  [
-    "PdsDrainConflict",
-    [
-      409,
-      "PdsDrainConflict",
-      "The drain request conflicts with the host's current state",
-    ],
-  ],
-  [
-    "PdsRetentionConflict",
-    [
-      409,
-      "PdsRetentionConflict",
-      "The release conflicts with the host's current state or an earlier release",
-    ],
-  ],
-  [
-    "PdsModeChangeBlocked",
-    [
-      409,
-      "PdsModeChangeBlocked",
-      "Unfinished work on this host blocks a mode change",
-    ],
-  ],
-  [
-    "PdsRetirementBlocked",
-    [
-      409,
       "PdsRetirementBlocked",
-      "Something on this host blocks its retirement; inspect retirement blockers to see what remains",
+      [
+        409,
+        "PdsRetirementBlocked",
+        "Something on this host blocks its retirement; inspect retirement blockers to see what remains",
+      ],
     ],
-  ],
-  [
-    "PdsEnrollmentReferencesUnmapped",
     [
-      409,
-      "OperationConflict",
-      "Retained records need reference reconciliation before changing this host",
+      "AdminAlreadyExists",
+      [409, "AdminAlreadyExists", "That DID is already an administrator"],
     ],
-  ],
-  [
-    "AdminAlreadyExists",
-    [409, "AdminAlreadyExists", "That DID is already an administrator"],
-  ],
-  ["AdminNotFound", [404, "AdminNotFound", "Administrator not found"]],
-  [
-    "LastAdminCannotBeRemoved",
+    ["AdminNotFound", [404, "AdminNotFound", "Administrator not found"]],
     [
-      409,
       "LastAdminCannotBeRemoved",
-      "Cannot remove the last remaining administrator",
+      [
+        409,
+        "LastAdminCannotBeRemoved",
+        "Cannot remove the last remaining administrator",
+      ],
+    ],
+    [
+      "AdminNotAuthorized",
+      [403, "Forbidden", "Account is not an administrator"],
     ],
   ],
-  ["AdminNotAuthorized", [403, "Forbidden", "Account is not an administrator"]],
-]);
-
-export function mapAdminHttpError(error: unknown): unknown {
-  if (error instanceof HttpError) return error;
-  const message = error instanceof Error ? error.message : "";
-  const mapped = mappedErrors.get(message);
-  if (mapped) return new HttpError(...mapped);
-  if (conflictCodes.has(message))
-    return new HttpError(
-      409,
-      "OperationConflict",
-      "Registry request conflicts with existing state",
-    );
-  if (invalidRequestCodes.has(message))
-    return new HttpError(400, "InvalidRequest", "Invalid admin request");
-  return error;
-}
+  invalidCodes: ["InvalidAdminDid"],
+  invalidMessage: "Invalid admin request",
+});
 
 function invalid(message = "Invalid admin request"): HttpError {
   return new HttpError(400, "InvalidRequest", message);

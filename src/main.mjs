@@ -11,6 +11,7 @@ import { createMailOutbox } from "./database/drizzle/mail-outbox.js";
 import { createSmtpMailTransport } from "./mail/smtp.js";
 import { createLifecycle } from "./http/lifecycle.js";
 import { readInstanceLocator } from "./http/instance-status.js";
+import { readApplicationIdentity } from "./http/config-fingerprint.js";
 import { loadPdsRegistryVerifier } from "./pds/registry-targets.mjs";
 import { loadPdsHealthContacts } from "./mail/pds-health-contacts.js";
 import { bootstrapPdsRegistryKeyring } from "./database/pds-registry-bootstrap.js";
@@ -41,13 +42,15 @@ const lifecycle = createLifecycle({
   configuration: config.lifecycle,
 });
 const instanceLocator = readInstanceLocator(process.env);
+let fingerprint;
 let app,
   reconcile,
   drainHosts,
   mail,
   sampleHealth,
   processHealthNotices,
-  sweepHealth;
+  sweepHealth,
+  checkRegistryKeys;
 {
   const runtime = createRegistryBootstrap({
     config,
@@ -58,10 +61,16 @@ let app,
     healthContacts,
     workerId: lifecycle.instanceId,
     instanceLocator,
+    application: readApplicationIdentity(process.env),
   });
-  ({ sampleHealth, processHealthNotices, sweepHealth } = runtime);
+  ({ sampleHealth, processHealthNotices, sweepHealth, checkRegistryKeys } =
+    runtime);
   await runtime.seedAdmin();
-  if ((await runtime.phase.read()).phase === "bootstrap") app = runtime.app;
+  const serving = (await runtime.phase.read()).phase !== "bootstrap";
+  fingerprint = runtime.configFingerprint(
+    serving ? "registry-serving" : "bootstrap",
+  );
+  if (!serving) app = runtime.app;
   else {
     mail = createMailFeature({
       workerId: lifecycle.instanceId,
@@ -93,6 +102,7 @@ const server = app.listen(Number(process.env.PORT ?? 3000), "0.0.0.0", () =>
       deploymentMode: config.database.mode,
       databaseBackend: config.database.backend,
       ...instanceLocator,
+      fingerprint,
     }),
   ),
 );
@@ -114,7 +124,8 @@ let repairTimer,
   mailTimer,
   healthTimer,
   healthNoticeTimer,
-  healthSweepTimer;
+  healthSweepTimer,
+  keyringTimer;
 if (sweepHealth) {
   runWorker("pds-health-sweep", sweepHealth);
   healthSweepTimer = setInterval(
@@ -133,6 +144,15 @@ if (sampleHealth) {
   runWorker("pds-health", sampleHealth);
   healthTimer = setInterval(
     () => runWorker("pds-health", sampleHealth),
+    config.pdsHealth.intervalMs,
+  ).unref();
+}
+// One process cannot fall behind itself; only several nodes can disagree
+// about the registry keyring.
+if (config.database.mode === "multi-node") {
+  runWorker("registry-keyring", checkRegistryKeys);
+  keyringTimer = setInterval(
+    () => runWorker("registry-keyring", checkRegistryKeys),
     config.pdsHealth.intervalMs,
   ).unref();
 }
@@ -157,13 +177,15 @@ for (const signal of ["SIGTERM", "SIGINT"])
   process.on(signal, () => {
     if (stopping) return;
     stopping = true;
-    lifecycle.beginDrain();
+    // stop() reports draining at once and keeps serving for
+    // SHUTDOWN_WITHDRAWAL_MS; workers stop being scheduled below.
     clearInterval(repairTimer);
     clearInterval(drainTimer);
     clearInterval(mailTimer);
     clearInterval(healthTimer);
     clearInterval(healthNoticeTimer);
     clearInterval(healthSweepTimer);
+    clearInterval(keyringTimer);
     sampleHealth?.stop();
     sweepHealth?.stop();
     void lifecycle

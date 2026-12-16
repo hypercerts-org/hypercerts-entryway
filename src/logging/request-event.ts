@@ -61,6 +61,7 @@ const safeCodes = new Set([
   "PdsDrainConflict",
   "PdsLifecycleIneligible",
   "PdsModeChangeBlocked",
+  "PdsRegistryKeyUnavailable",
   "PdsRegistryKeyringMismatch",
   "PdsRetentionConflict",
   "PdsRetirementBlocked",

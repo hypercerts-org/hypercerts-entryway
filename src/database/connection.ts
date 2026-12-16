@@ -1031,6 +1031,12 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
   return {
     ...executor,
     schema: { version: 1, pending: 0 },
+    schemaIdentity: {
+      backend,
+      identity,
+      migrations: localMigrations.length,
+      head: localMigrations.at(-1)?.name ?? null,
+    },
     authenticationAdapter,
     probe(timeoutMs: number): Promise<boolean> {
       return boundedProbe(timeoutMs, false);

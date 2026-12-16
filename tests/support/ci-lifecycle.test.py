@@ -21,6 +21,8 @@ EXPECTED_LIVE_JOBS = {
     "faults",
     "process-crash",
     "registry",
+    "registry-skew",
+    "rolling-restart",
     "incoming-journey",
     "incoming-failures",
     "public-return",
@@ -165,11 +167,32 @@ esac
                      "run: bash tests/local.sh _public-return-roundtrip-run",
                      "ci-ownership.py cleanup"]:
             self.assertIn(step, public_ret)
+        skew = block(workflow, "\n  registry-skew:\n", "\n  rolling-restart:\n")
+        steps = ["ci-ownership.py register",
+                 "run: bash tests/local.sh prepare", "run: bash tests/local.sh up",
+                 "run: bash tests/local.sh registry-skew", "if: always()",
+                 "ci-ownership.py cleanup"]
+        positions = [skew.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("needs.changes.outputs.run_rollout == 'true'", skew)
+        self.assertIn("needs: [changes, checks, build-images]", skew)
+        rolling = block(workflow, "\n  rolling-restart:\n", "\n  ci-gate:\n")
+        steps = ["ci-ownership.py register",
+                 "run: bash tests/local.sh prepare", "run: bash tests/local.sh up",
+                 "run: bash tests/local.sh rolling-restart-two-node", "if: always()",
+                 "ci-ownership.py cleanup"]
+        positions = [rolling.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        for setting in ["needs.changes.outputs.run_rollout == 'true'",
+                        "DEPLOYMENT_MODE: multi-node",
+                        'ENTRYWAY_PROFILE_NODE_COUNT: "2"',
+                        "DATABASE_BACKEND: postgresql"]:
+            self.assertIn(setting, rolling)
         gate = workflow.split("\n  ci-gate:\n", 1)[1]
         for job in ["changes", "checks", "unit-tests", "transfer-helpers",
                     "database-pg", "browser-account", "browser-oauth",
                     "migration", "faults", "process-crash", "registry", "incoming-journey",
-                    "incoming-failures", "public-return", "profiles", "profiles-assert", "image"]:
+                    "incoming-failures", "public-return", "profiles", "profiles-assert", "registry-skew", "rolling-restart", "image"]:
             self.assertIn(job, gate)
 
     def test_incoming_failure_phases_and_restart_proof(self):
@@ -459,6 +482,89 @@ esac
         self.assertIn("main-keyring=unchanged", runner)
         self.assertIn("main-keyring=changed", runner)
 
+    def test_rolling_restart_is_selectable_and_restarts_one_node_at_a_time(self):
+        source = Path(__file__).resolve().parents[2]
+        local = (source / "tests/local.sh").read_text()
+        top = block(local, "case \"$command\" in\n  fresh|", "\n")
+        group = block(local, "    for step in \"$@\"; do\n      case \"$step\" in\n", "\n")
+        usage = block(local, "Usage: ", "\n")
+        for where in [top, group, usage]:
+            self.assertRegex(where, r"(?<![a-z-])rolling-restart-two-node(?![a-z-])")
+        self.assertIn('"$step" == account-lifecycle-two-node || "$step" == rolling-restart-two-node || "$step" == registry-placement-two-node ]]; then', local)
+        target = block(local, "\n  rolling-restart-two-node)\n", "\n    ;;\n")
+        increasing(target, ["rolling-restart-loop.mjs", "ROLLING_RESTART_TWO_NODE=1",
+                            "roll_node entryway first", "roll_node entryway-replica second",
+                            'wait "$browser_pid"', "rolling-restart-verdict.mjs"])
+        roll = block(target, "    roll_node() {\n", "\n    }\n")
+        self.assertIn("wait_profile_ingress_ready", roll)
+        self.assertIn("RESTART_NOT_OBSERVED", roll)
+        self.assertRegex(target, r"trap '[^']*rolling_cleanup[^']*' EXIT")
+        self.assertEqual(local.count("wait_profile_ingress_ready() {"), 1)
+        self.assertLess(local.index("wait_profile_ingress_ready() {"), local.index("\n  registry-enroll)\n"))
+
+    def test_registry_skew_gate_is_selectable_and_ordered(self):
+        source = Path(__file__).resolve().parents[2]
+        local = (source / "tests/local.sh").read_text()
+        top = block(local, "case \"$command\" in\n  fresh|", "\n")
+        group = block(local, "    for step in \"$@\"; do\n      case \"$step\" in\n", "\n")
+        usage = block(local, "Usage: ", "\n")
+        for where in [top, group, usage]:
+            self.assertRegex(where, r"(?<![a-z-])registry-skew(?![a-z-])")
+        target = block(local, "\n  registry-skew)\n", "\n    ;;\n")
+        self.assertIn("require_state", target)
+        self.assertIn('run-registry-bootstrap.sh" skew', target)
+        runner = (source / "tests/support/run-registry-bootstrap.sh").read_text()
+        skew = block(runner, '\nif [[ "$mode" == skew ]]; then\n', "\nfi\n")
+        increasing(skew, ["createdb -U authority_owner", "registry-serving.mjs activate",
+                          "skew activation-stale", "roll bootstrap-a",
+                          "skew activation-one-restarted", "roll bootstrap-b",
+                          "skew activation-converged", "registry-serving.mjs verify",
+                          "prepare-registry-skew.mjs", "skew policy-added-skewed",
+                          "skew policy-added-converged", "skew policy-changed-skewed",
+                          "skew policy-changed-converged", "skew policy-reauthorized",
+                          "skew contacts-skewed\n", "skew contacts-skewed-incident",
+                          "skew contacts-skewed-recovered", "skew contacts-converged\n",
+                          "skew contacts-converged-incident",
+                          "skew contacts-converged-recovered",
+                          "skew keyring-added-skewed", "early-key-removal=refused-at-start",
+                          "skew keyring-lagging-withdrawn", "skew keyring-added-converged",
+                          "skew keyring-retired-skewed", "skew keyring-retired-converged",
+                          "skew keyring-same-id-skewed", "skew keyring-same-id-converged"])
+        for marker in ["code=EARLY_KEY_REMOVAL_NOT_REFUSED", '--name "$early_name"',
+                       'rm --force "$early_name"', 'rm -rf "$early_log"']:
+            self.assertIn(marker, skew)
+        for line in skew.splitlines():
+            if "early_log" in line:
+                for banned in ["cat ", "artifacts", "SANDBOX_CHECKOUT"]:
+                    self.assertNotIn(banned, line)
+        increasing(skew, ["pds_down\n", "skew contacts-skewed-incident", "pds_up\n",
+                          "skew contacts-skewed-recovered"])
+        converged = skew.split("skew contacts-converged\n", 1)[1]
+        increasing(converged, ["pds_down\n", "skew contacts-converged-incident", "pds_up\n",
+                               "skew contacts-converged-recovered"])
+        prepare = (source / "tests/support/prepare-registry-skew.mjs").read_text()
+        self.assertEqual(set(re.findall(r'readFile\(\s*"(/config/[^"]+)"', prepare)),
+                         {"/config/bootstrap-registry-targets.json", "/config/outbound-pds1.json",
+                          "/config/bootstrap-health-contacts.json",
+                          "/config/bootstrap-registry-keyring.json"})
+        self.assertEqual(set(re.findall(r'writeFile\(\s*"(/config/[^"]+)"', prepare)),
+                         {"/config/skew-registry-targets-added.json",
+                          "/config/skew-registry-targets-changed.json",
+                          "/config/skew-health-contacts-changed.json",
+                          "/config/skew-registry-keyring-next.json",
+                          "/config/skew-registry-keyring-final.json",
+                          "/config/skew-registry-keyring-forged.json"})
+        self.assertEqual(prepare.count("/config/"), 10)
+        self.assertNotIn("`/config/", prepare)
+        self.assertNotIn("'/config/", prepare)
+        self.assertEqual(prepare.count("mode: 0o600"), 6)
+        fixture_files = next(line for line in runner.splitlines() if line.startswith("fixture_files=("))
+        self.assertIn("tests/atmosphere/registry-skew.mjs", fixture_files)
+        self.assertIn('"${ENTRYWAY_RUNTIME_IMAGE:-$SANDBOX_PROJECT:local}"', runner)
+        self.assertEqual(runner.count("compose build test"), 1)
+        guard = runner.split("compose build test", 1)[0].rsplit("\nif ", 1)[1]
+        self.assertIn("ENTRYWAY_PREBUILT_RUNTIME", guard.split("\n", 1)[0])
+
     def test_repeated_scoped_cleanup(self):
         for _ in range(2):
             self.assertEqual(self.ownership("cleanup", COMPOSE_PROFILES="unrelated").returncode, 0)
@@ -551,7 +657,8 @@ esac
                    "tests/support/registry-request-hook.test.mjs",
                    "tests/atmosphere/project-incoming-access.test.mjs",
                    "tests/atmosphere/registry-http.test.mjs",
-                   "tests/support/registry-admin.test.mjs"]
+                   "tests/support/registry-admin.test.mjs",
+                   "tests/support/rolling-restart-verdict.test.mjs"]
         self.assertEqual(package["scripts"]["test:incoming-helpers"].split(),
                          ["node", "--test", *helpers])
         workflow = (source / ".github/workflows/ci.yml").read_text()

@@ -32,6 +32,13 @@ import { mountAdminFeature } from "./features/admin/index.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
 import { validateRegistryServingConfiguration } from "./pds/registry-serving-config.mjs";
+import {
+  createConfigFingerprint,
+  keyringCheckValue,
+  readApplicationIdentity,
+  secretCheckValue,
+} from "./http/config-fingerprint.js";
+import { trustedClientIds } from "./features/oauth-authorization/trusted-clients.mjs";
 
 /** Sandbox test machinery, never deployment configuration: only when
  * ENTRYWAY_TEST_CLIENT is exactly "1" does the serving app also host the
@@ -59,8 +66,40 @@ export function createRegistryBootstrap({
   adminOAuthAdapter,
   adminHandleResolver,
   instanceLocator = readInstanceLocator({}),
+  application = readApplicationIdentity({}),
 }) {
   registryTargets = snapshotPdsRegistryVerifier(registryTargets);
+  let trust;
+  try {
+    trust = pdsPublicTrust(config);
+  } catch (error) {
+    // Before activation the trust settings may still be unusable; the
+    // fingerprint then reports no signing identifiers.
+    if (error?.message !== "PdsTrustConfigurationUnavailable") throw error;
+    trust = undefined;
+  }
+  const configFingerprint = createConfigFingerprint({
+    application,
+    schema: db.schemaIdentity,
+    keyring: registryKeyring && {
+      activeKeyId: registryKeyring.activeKeyId,
+      keyChecks: new Map(
+        [...registryKeyring.keys].map(([id, key]) => [
+          id,
+          keyringCheckValue(id, key),
+        ]),
+      ),
+    },
+    verifier: registryTargets,
+    trust,
+    plcRecoveryKeyDid: config.plcRecoveryKeyDid,
+    secretChecks: {
+      dpop: secretCheckValue("dpop", config.dpopSecret),
+      session: secretCheckValue("session", config.betterAuthSecret),
+    },
+    trustedClientIds: trustedClientIds(config),
+    healthContacts,
+  });
   const app = express();
   app.disable("x-powered-by");
   // Match the serving app: one ingress hop supplies the client address.
@@ -78,18 +117,27 @@ export function createRegistryBootstrap({
     lifecycle.readinessWithProbe((timeout) => db.probeBootstrap(timeout)),
   );
   app.use(lifecycle.admission);
-  app.get("/_ready", operatorStatusRateLimit(), (req, res) => {
-    if (
-      !operatorStatusAuthorized(req.get("authorization"), config.adminPassword)
-    )
-      return res.sendStatus(401);
-    res.json({
-      instance: instanceStatus({
-        instanceId: lifecycle.instanceId,
-        deploymentMode: config.database.mode,
-        locator: instanceLocator,
-      }),
-    });
+  app.get("/_ready", operatorStatusRateLimit(), async (req, res, next) => {
+    try {
+      if (
+        !operatorStatusAuthorized(
+          req.get("authorization"),
+          config.adminPassword,
+        )
+      )
+        return res.sendStatus(401);
+      res.json({
+        instance: instanceStatus({
+          instanceId: lifecycle.instanceId,
+          deploymentMode: config.database.mode,
+          locator: instanceLocator,
+        }),
+        fingerprint: configFingerprint("bootstrap"),
+        authorityPhase: await phase.read(),
+      });
+    } catch (error) {
+      next(error);
+    }
   });
   app.use("/admin/pds-registry", express.json({ limit: "64kb" }));
   app.use("/admin/pds-registry", (error, _req, _res, next) => {
@@ -147,6 +195,23 @@ export function createRegistryBootstrap({
   // follows the bootstrap rule, which this report does not describe.
   const retirement = (hostId) => readRetirementBlockers(db, hostId);
   const sweep = createPdsHealthSweep(db, incidents);
+  // Startup refuses a keyring that lacks a referenced key. Another node can
+  // create that state later, so a multi-node process checks again while it runs.
+  const checkRegistryKeys = async () => {
+    const status = await pdsRegistryKeyStatus(db, registryKeyring);
+    if (status.missingCount === 0) return;
+    lifecycle.markUnusable();
+    console.error(
+      JSON.stringify({
+        event: "registry.keyring.unavailable",
+        code: "PdsRegistryKeyUnavailable",
+        missingCount: status.missingCount,
+        referencedKeyIds: status.referencedKeyIds,
+        instanceId: lifecycle.instanceId,
+        ...instanceLocator,
+      }),
+    );
+  };
   const sweepHealth = () => sweep.run();
   sweepHealth.stop = () => sweep.stop();
   const mail = createMailFeature({
@@ -227,6 +292,7 @@ export function createRegistryBootstrap({
     sampleHealth,
     processHealthNotices,
     sweepHealth,
+    checkRegistryKeys,
     registry,
     checks,
     enrollment,
@@ -237,6 +303,7 @@ export function createRegistryBootstrap({
     pdsLifecycle,
     retirement,
     registryTargets,
+    configFingerprint,
     adminStore,
     seedAdmin,
   };

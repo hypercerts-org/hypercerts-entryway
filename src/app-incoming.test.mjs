@@ -11,6 +11,10 @@ import { seedRegistry } from "../tests/support/registry-fixture.mjs";
 import { createRegistryBootstrap } from "../dist/src/compose-registry-bootstrap.mjs";
 import { pdsPublicTrust } from "../dist/src/features/pds-registry/trust.mjs";
 import { createLifecycle } from "../dist/src/http/lifecycle.js";
+import {
+  keyringCheckValue,
+  secretCheckValue,
+} from "../dist/src/http/config-fingerprint.js";
 import { createApp } from "../dist/src/app.mjs";
 import { createMailFeature } from "../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../dist/src/database/drizzle/mail-outbox.js";
@@ -165,7 +169,7 @@ async function application(
       .setIssuedAt(issuedAt)
       .setExpirationTime(issuedAt + (typ === "at+jwt" ? 300 : 3600))
       .sign(await importJWK(jwtJwk, "ES256K"));
-  return { call, bootstrapCall, config, hosts, sign, db, seeded };
+  return { call, bootstrapCall, config, hosts, sign, db, seeded, runtime };
 }
 
 for (const instanceLocator of [
@@ -197,7 +201,65 @@ for (const instanceLocator of [
     assert.equal(serving.status, "ready");
     for (const key of ["schema", "pending", "custody"])
       assert.ok(key in serving);
-    assert.deepEqual(Object.keys(bootstrap), ["instance"]);
+    assert.deepEqual(Object.keys(bootstrap), [
+      "instance",
+      "fingerprint",
+      "authorityPhase",
+    ]);
+    assert.equal(serving.fingerprint.authority, "registry-serving");
+    assert.equal(bootstrap.fingerprint.authority, "bootstrap");
+    const parts = ({ digest: _digest, authority: _authority, ...rest }) => rest;
+    assert.deepEqual(parts(serving.fingerprint), parts(bootstrap.fingerprint));
+    assert.notEqual(serving.fingerprint.digest, bootstrap.fingerprint.digest);
+    const { keyring } = app.seeded;
+    assert.equal(serving.fingerprint.keyring.activeKeyId, keyring.activeKeyId);
+    assert.deepEqual(
+      serving.fingerprint.keyring.keyIds,
+      [...keyring.keys.keys()].sort(),
+    );
+    assert.deepEqual(
+      Object.keys(serving.fingerprint.keyring.keyChecks),
+      serving.fingerprint.keyring.keyIds,
+    );
+    for (const [id, check] of Object.entries(
+      serving.fingerprint.keyring.keyChecks,
+    ))
+      assert.equal(check, keyringCheckValue(id, keyring.keys.get(id)));
+    assert.deepEqual(serving.fingerprint.signing, {
+      ...pdsPublicTrust(app.config),
+      plcRecoveryKeyDid: app.config.plcRecoveryKeyDid,
+    });
+    assert.deepEqual(serving.fingerprint.secrets, {
+      dpop: secretCheckValue("dpop", app.config.dpopSecret),
+      session: secretCheckValue("session", app.config.betterAuthSecret),
+    });
+    const expectedPhase = { phase: "registry-serving", generation: 2 };
+    assert.deepEqual(serving.authorityPhase, expectedPhase);
+    assert.deepEqual(bootstrap.authorityPhase, expectedPhase);
+    // These fixture secrets are 64 random hex characters; a 64-character
+    // collision with a digest is not a practical concern.
+    const text = JSON.stringify(serving) + JSON.stringify(bootstrap);
+    for (const secret of [
+      app.config.adminPassword,
+      app.config.dpopSecret,
+      app.config.betterAuthSecret,
+      app.config.plcRotationKeyHex,
+      app.config.jwtJwk.d,
+      app.config.clientUrl,
+      ...app.hosts.map((host) => host.adminPassword),
+      ...[...keyring.keys.values()].map((key) => key.toString("base64")),
+    ])
+      assert.ok(!text.includes(secret));
+    for (const ready of [app.call, app.bootstrapCall]) {
+      assert.deepEqual(
+        Object.keys((await ready("/_readyz", { method: "GET" })).body),
+        ["status", "instanceId"],
+      );
+      assert.deepEqual(
+        Object.keys((await ready("/_health", { method: "GET" })).body),
+        ["status", "role"],
+      );
+    }
   });
 
 test("/_ready limits rejected credentials per application and counts nothing else", async (t) => {
@@ -349,6 +411,77 @@ test("application liveness survives an authority outage while readiness fails", 
   const ready = await call("/_readyz", { method: "GET" });
   assert.equal(ready.status, 503);
   assert.equal(ready.body.status, "unavailable");
+});
+
+test("a node whose keyring lacks a referenced key withdraws itself from both applications", async (t) => {
+  const app = await application(t);
+  const events = [];
+  t.mock.method(console, "error", (line) => events.push(line));
+  const basic = {
+    method: "GET",
+    headers: {
+      authorization: `Basic ${Buffer.from(`admin:${app.config.adminPassword}`).toString("base64")}`,
+    },
+  };
+  await app.runtime.checkRegistryKeys();
+  assert.equal((await app.call("/_readyz", { method: "GET" })).status, 200);
+  assert.equal((await app.call("/_ready", basic)).status, 200);
+  assert.equal((await app.bootstrapCall("/_ready", basic)).status, 200);
+  assert.deepEqual(events, []);
+
+  const [row] = await app.db.read("pds_host_credentials");
+  await app.db.transact(() =>
+    app.db.update(
+      "pds_host_credentials",
+      { key_id: "not-loaded" },
+      eq(app.db.tables.pds_host_credentials.host_id, row.host_id),
+    ),
+  );
+  await app.runtime.checkRegistryKeys();
+  const withdrawn = await app.call("/_readyz", { method: "GET" });
+  assert.equal(withdrawn.status, 503);
+  assert.equal(withdrawn.body.status, "unavailable");
+  assert.equal((await app.call("/_ready", basic)).status, 503);
+  assert.equal((await app.bootstrapCall("/_ready", basic)).status, 503);
+  assert.equal((await app.call("/_health", { method: "GET" })).status, 200);
+  assert.equal(
+    (await app.bootstrapCall("/_health", { method: "GET" })).status,
+    200,
+  );
+  assert.equal(events.length, 1);
+  const event = JSON.parse(events[0]);
+  assert.equal(typeof event.hostname, "string");
+  assert.deepEqual(event, {
+    event: "registry.keyring.unavailable",
+    code: "PdsRegistryKeyUnavailable",
+    missingCount: 1,
+    referencedKeyIds: [
+      ...new Set(
+        [
+          ...(await app.db.read("pds_host_credentials")),
+          ...(await app.db.read("pds_host_credential_requests")),
+        ].map((stored) => stored.key_id),
+      ),
+    ].sort(),
+    instanceId: withdrawn.headers["x-entryway-instance"],
+    hostname: event.hostname,
+  });
+  for (const key of app.seeded.keyring.keys.values())
+    assert.ok(!events[0].includes(key.toString("base64")));
+
+  await app.runtime.checkRegistryKeys();
+  assert.equal((await app.call("/_readyz", { method: "GET" })).status, 503);
+});
+
+test("a node that holds every referenced key stays ready", async (t) => {
+  const app = await application(t);
+  const events = [];
+  t.mock.method(console, "error", (line) => events.push(line));
+  for (let check = 0; check < 3; check++) {
+    await app.runtime.checkRegistryKeys();
+    assert.equal((await app.call("/_readyz", { method: "GET" })).status, 200);
+  }
+  assert.deepEqual(events, []);
 });
 
 test("through the real application, a registry refusal keeps its documented code in the body and the log event", async (t) => {

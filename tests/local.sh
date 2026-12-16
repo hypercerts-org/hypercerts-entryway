@@ -102,7 +102,7 @@ export SANDBOX_CHECKOUT="$sandbox"
 mkdir -p "$artifacts"
 # Phase identity comes from the controller, never from a command or request body.
 case "$command" in
-  fresh|departure-facts|_departure-facts-run|departure-facts-release|departure-facts-spare|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|snapshot-capture|snapshot-restore|managed-create-barrier|_incoming-late-cutover-run|_public-return-roundtrip-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|resilience-profiles|database-profile|browser|incoming-late-cutover|public-return-roundtrip|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|_incoming-staged-drain-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change|incoming-staged-drain) ;;
+  fresh|departure-facts|_departure-facts-run|departure-facts-release|departure-facts-spare|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|snapshot-capture|snapshot-restore|managed-create-barrier|_incoming-late-cutover-run|_public-return-roundtrip-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-skew|resilience-profiles|database-profile|browser|incoming-late-cutover|public-return-roundtrip|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|rolling-restart-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|_incoming-staged-drain-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change|incoming-staged-drain) ;;
   *) echo 'code=UNKNOWN_PHASE'; exit 2 ;;
 esac
 printf 'phase=%s status=started\n' "$command"
@@ -359,6 +359,28 @@ restart_entryway_nodes() {
   done
   echo "entryway-restart=observed nodes=${#nodes[@]}"
 }
+wait_profile_ingress_ready() {
+  [[ -n "${ENTRYWAY_PROFILE_NODE_COUNT:-}" ]] || return 0
+  compose exec -T profile-ingress node --input-type=module -e '
+const deadline = Date.now() + 15000;
+for (;;) {
+  try {
+    const res = await fetch("http://localhost:3000/__profile/nodes", { signal: AbortSignal.timeout(3000) });
+    if (res.ok) {
+      const body = await res.json();
+      if (Array.isArray(body.nodes) && body.nodes.length > 0 && body.nodes.every((n) => n.ready === true)) {
+        process.exit(0);
+      }
+    }
+  } catch {}
+  if (Date.now() >= deadline) {
+    console.error("profile-ingress did not observe ready nodes in time");
+    process.exit(1);
+  }
+  await new Promise((r) => setTimeout(r, 250));
+}
+'
+}
 # These targets retire or cancel for good: only the project fresh-group created
 # for this run, which the run's ownership record names with its token. The
 # record is opened once without following links and checked on that descriptor.
@@ -613,7 +635,7 @@ JS
     (( $# > 0 )) || { echo 'fresh-group needs at least one step' >&2; exit 2; }
     for step in "$@"; do
       case "$step" in
-        _departure-facts-run|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|_managed-return-restart-run|registry-bootstrap|registry-operator|browser|contracts|incoming-late-cutover|public-return-roundtrip|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|registry-stock-check|registry-enroll|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change|incoming-staged-drain) ;;
+        _departure-facts-run|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|_managed-return-restart-run|registry-bootstrap|registry-operator|browser|contracts|incoming-late-cutover|public-return-roundtrip|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|rolling-restart-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|registry-stock-check|registry-skew|registry-enroll|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change|incoming-staged-drain) ;;
         *) echo "Unknown fresh-group step: $step" >&2; exit 2 ;;
       esac
     done
@@ -649,7 +671,7 @@ JS
         (( $# == 1 )) || { echo "$step runs in its own fresh group" >&2; exit 2; }
         export ENTRYWAY_LATE_CUTOVER=1
       fi
-      if [[ "$step" == incoming-two-node || "$step" == cross-entry-incoming-first || "$step" == cross-entry-managed-first || "$step" == account-lifecycle-two-node || "$step" == registry-placement-two-node ]]; then
+      if [[ "$step" == incoming-two-node || "$step" == cross-entry-incoming-first || "$step" == cross-entry-managed-first || "$step" == account-lifecycle-two-node || "$step" == rolling-restart-two-node || "$step" == registry-placement-two-node ]]; then
         (( $# == 1 )) || { echo 'two-node journey runs alone in its own group' >&2; exit 2; }
         export DATABASE_BACKEND=postgresql DEPLOYMENT_MODE=multi-node ENTRYWAY_PROFILE_NODE_COUNT=2
         export DATABASE_URL=postgresql://authority_owner@entryway-postgres/account_authority
@@ -1032,28 +1054,6 @@ JS
     registry_prepare=$(mktemp "$sandbox/.registry-prepare.XXXXXX")
     compose run --rm --no-deps -e "REGISTRY_TEST_GATEWAY_IP=$registry_gateway" configure node tests/support/prepare-registry.mjs > "$registry_prepare"
     cat "$registry_prepare"
-    wait_profile_ingress_ready() {
-      [[ -n "${ENTRYWAY_PROFILE_NODE_COUNT:-}" ]] || return 0
-      compose exec -T profile-ingress node --input-type=module -e '
-const deadline = Date.now() + 15000;
-for (;;) {
-  try {
-    const res = await fetch("http://localhost:3000/__profile/nodes", { signal: AbortSignal.timeout(3000) });
-    if (res.ok) {
-      const body = await res.json();
-      if (Array.isArray(body.nodes) && body.nodes.length > 0 && body.nodes.every((n) => n.ready === true)) {
-        process.exit(0);
-      }
-    }
-  } catch {}
-  if (Date.now() >= deadline) {
-    console.error("profile-ingress did not observe ready nodes in time");
-    process.exit(1);
-  }
-  await new Promise((r) => setTimeout(r, 250));
-}
-'
-    }
     if grep -q '^registry-targets=updated$' "$registry_prepare"; then
       # The verifier snapshot is taken at process start; dial-address changes
       # take effect only after a restart of every Entryway node.
@@ -1538,6 +1538,14 @@ JS
     prepare_incoming_access
     bash "$root/tests/support/run-registry-bootstrap.sh" "${command#registry-}"
     ;;
+  registry-skew)
+    # CI job registry-skew and local acceptance: configuration skew between two
+    # serving nodes on an isolated PostgreSQL authority inside this sandbox.
+    require_state
+    [[ "$project" != hypercerts-entryway ]] || { echo 'Use a dedicated sandbox project for the registry skew gate' >&2; exit 2; }
+    prepare_incoming_access
+    bash "$root/tests/support/run-registry-bootstrap.sh" skew
+    ;;
   resilience-profiles)
     bash "$root/tests/support/run-resilience-profiles.sh"
     ;;
@@ -1577,6 +1585,75 @@ JS
     [[ "${DATABASE_BACKEND:-}" == postgresql && "${DEPLOYMENT_MODE:-}" == multi-node && "${ENTRYWAY_PROFILE_NODE_COUNT:-}" == 2 && -n "${DATABASE_URL:-}" ]] \
       || { echo 'account-lifecycle-two-node needs the two-node PostgreSQL profile; run ./tests/local.sh fresh-group account-lifecycle-two-node' >&2; exit 2; }
     compose run --rm --no-deps -e ACCOUNT_LIFECYCLE_TWO_NODE=1 browser npx --no-install playwright test --config tests/playwright.config.mjs 2>&1 | tee "$artifacts/account-lifecycle-two-node.log" | python3 "$root/scripts/ci-summary.py"
+    ;;
+  rolling-restart-two-node)
+    require_state
+    # CI job rolling-restart and local acceptance: sign-in, authorization and
+    # refresh in flight across a staggered restart of both nodes, with a request
+    # loop through the shipped ingress. Needs the two-node PostgreSQL profile.
+    [[ "${DATABASE_BACKEND:-}" == postgresql && "${DEPLOYMENT_MODE:-}" == multi-node && "${ENTRYWAY_PROFILE_NODE_COUNT:-}" == 2 && -n "${DATABASE_URL:-}" ]] \
+      || { echo 'rolling-restart-two-node needs the two-node PostgreSQL profile; run ./tests/local.sh fresh-group rolling-restart-two-node' >&2; exit 2; }
+    rolling_image="$project-shipped-ingress:local"
+    rolling_ingress() { compose -f "$root/tests/atmosphere/stacks/entryway-profile-shipped-ingress.yaml" "$@"; }
+    loop_pid='' browser_pid=''
+    rolling_cleanup() {
+      local status=$1
+      : > "$artifacts/rolling-restart-stop"
+      [[ -z "$browser_pid" ]] || kill "$browser_pid" 2>/dev/null || true
+      [[ -z "$loop_pid" ]] || kill "$loop_pid" 2>/dev/null || true
+      wait 2>/dev/null || true
+      # The browser and loop output goes to files; print it on every exit path
+      # so a failed run shows its cause in the console.
+      [[ ! -s "$artifacts/rolling-restart-two-node.log" ]] || python3 "$root/scripts/ci-summary.py" < "$artifacts/rolling-restart-two-node.log" || true
+      (( status == 0 )) || [[ ! -s "$artifacts/rolling-restart-loop.log" ]] || cat "$artifacts/rolling-restart-loop.log" >&2
+      rolling_ingress rm --force --stop shipped-ingress >/dev/null 2>&1 || true
+      docker --context "$DOCKER_CONTEXT" image rm --force "$rolling_image" >/dev/null 2>&1 || true
+    }
+    trap 'result=$?; rolling_cleanup "$result"; printf "phase=%s status=finished exit=%s\n" "$command" "$result"; exit "$result"' EXIT
+    exit_on_signals
+    rm -f "$artifacts"/rolling-restart-*
+    docker --context "$DOCKER_CONTEXT" build --quiet --file "$root/ingress/Dockerfile" --tag "$rolling_image" "$root" >/dev/null
+    rolling_ingress up -d --no-deps shipped-ingress
+    compose run --rm --no-deps test node tests/support/rolling-restart-loop.mjs > "$artifacts/rolling-restart-loop.log" 2>&1 &
+    loop_pid=$!
+    compose run --rm --no-deps -e ROLLING_RESTART_TWO_NODE=1 browser npx --no-install playwright test --config tests/playwright.config.mjs > "$artifacts/rolling-restart-two-node.log" 2>&1 &
+    browser_pid=$!
+    # The browser run asks for each restart with a marker file and waits for
+    # the answer; a run that ends first is a failure.
+    rolling_marker() {
+      local name=$1 deadline=$((SECONDS + 300))
+      until [[ -f "$artifacts/$name" ]]; do
+        kill -0 "$browser_pid" 2>/dev/null || { echo "The browser run ended before $name" >&2; return 1; }
+        (( SECONDS < deadline )) || { echo "Missing marker $name" >&2; return 1; }
+        sleep .2
+      done
+    }
+    roll_node() {
+      local node=$1 label=$2 id before after
+      rolling_marker "rolling-restart-$label-requested.json" || return 1
+      id=$(compose ps --quiet "$node") || return 1
+      [[ -n "$id" && "$id" != *$'\n'* ]] || { echo "Expected exactly one $node container" >&2; return 1; }
+      before=$(docker --context "$DOCKER_CONTEXT" inspect --format '{{.State.StartedAt}}' "$id") || return 1
+      printf '{"name":"%s-stop","t":%s}\n' "$label" "$(date +%s%3N)" >> "$artifacts/rolling-restart-triggers.jsonl"
+      compose restart "$node" || return 1
+      compose up -d --wait "$node" || return 1
+      after=$(docker --context "$DOCKER_CONTEXT" inspect --format '{{.State.StartedAt}}' "$id") || return 1
+      [[ -n "$before" && "$after" != "$before" ]] || { echo 'code=RESTART_NOT_OBSERVED' >&2; return 1; }
+      wait_profile_ingress_ready || return 1
+      printf '{"name":"%s-ready","t":%s}\n' "$label" "$(date +%s%3N)" >> "$artifacts/rolling-restart-triggers.jsonl"
+      printf '{}\n' > "$artifacts/rolling-restart-$label-done.json"
+      echo "rolling-restart node=$node status=restarted"
+    }
+    roll_node entryway first
+    roll_node entryway-replica second
+    browser_status=0
+    wait "$browser_pid" || browser_status=$?
+    browser_pid=''
+    (( browser_status == 0 )) || exit "$browser_status"
+    : > "$artifacts/rolling-restart-stop"
+    wait "$loop_pid"
+    loop_pid=''
+    compose run --rm --no-deps test node tests/support/rolling-restart-verdict.mjs
     ;;
   cross-entry-managed-first)
     require_state
@@ -1766,7 +1843,7 @@ JS
     aiab_cmd status
     ;;
   *)
-    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|snapshot-capture|snapshot-restore|transfer-history|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|managed-create-barrier -- <browser driver command...>|registry-enroll|browser|incoming-late-cutover|public-return-roundtrip|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change|incoming-staged-drain|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-empty|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
+    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|snapshot-capture|snapshot-restore|transfer-history|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|managed-create-barrier -- <browser driver command...>|registry-enroll|registry-skew|browser|incoming-late-cutover|public-return-roundtrip|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change|incoming-staged-drain|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|rolling-restart-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-empty|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
     echo 'all requires a fresh project fixture; down retains state and volumes. No implicit reset.'
     ;;
 esac

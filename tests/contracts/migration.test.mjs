@@ -714,7 +714,7 @@ async function fixture(
      * wires the store's `assertAdmitted`. Admits until a test replaces it. */
     authorizeDrainMove: async () => {},
     async supersedePolicy(hostId) {
-      registryVerifier.ca = Buffer.from("different policy CA");
+      registryVerifier.targets.set(`https://${hostId}.example`, ["127.0.0.2"]);
       const revision = await registryClient.readHostRevision(hostId, 1);
       await registryChecks.transitionPolicy(
         hostId,

@@ -6,20 +6,35 @@ import { renderExperiencePage } from "../ui/experience.js";
 export interface LifecycleConfiguration {
   probeTimeoutMs: number;
   shutdownTimeoutMs: number;
+  /** How long a stopping process keeps serving after it reports draining. */
+  withdrawalMs?: number;
 }
 
 export function loadLifecycleConfiguration(
   env: Record<string, string | undefined>,
 ): LifecycleConfiguration {
-  const milliseconds = (name: string, fallback: number, maximum: number) => {
-    const value = env[name] === undefined ? fallback : Number(env[name]);
-    if (!Number.isSafeInteger(value) || value < 1 || value > maximum)
+  const milliseconds = (
+    name: string,
+    fallback: number,
+    maximum: number,
+    minimum = 1,
+  ) => {
+    const raw = env[name];
+    if (raw !== undefined && raw.trim() === "")
+      throw new Error("InvalidLifecycleConfiguration");
+    const value = raw === undefined ? fallback : Number(raw);
+    if (!Number.isSafeInteger(value) || value < minimum || value > maximum)
       throw new Error("InvalidLifecycleConfiguration");
     return value;
   };
+  const shutdownTimeoutMs = milliseconds("SHUTDOWN_TIMEOUT_MS", 15_000, 60_000);
+  const withdrawalMs = milliseconds("SHUTDOWN_WITHDRAWAL_MS", 5_000, 30_000, 0);
+  if (withdrawalMs >= shutdownTimeoutMs)
+    throw new Error("InvalidLifecycleConfiguration");
   return {
     probeTimeoutMs: milliseconds("DATABASE_PROBE_TIMEOUT_MS", 2_000, 10_000),
-    shutdownTimeoutMs: milliseconds("SHUTDOWN_TIMEOUT_MS", 15_000, 60_000),
+    shutdownTimeoutMs,
+    withdrawalMs,
   };
 }
 
@@ -35,6 +50,13 @@ export function createLifecycle({
 }) {
   let initialized = false;
   let draining = false;
+  // A stop has begun: report draining and end connections, but keep serving
+  // until the ingress has withdrawn this process.
+  let withdrawing = false;
+  const leaving = () => withdrawing || draining;
+  // This process's own configuration can no longer serve the shared state;
+  // only a restart clears it.
+  let unusable = false;
   let activeRequests = 0;
   let notifyIdle: (() => void) | undefined;
   let shutdown: Promise<"complete" | "deadline"> | undefined;
@@ -45,7 +67,7 @@ export function createLifecycle({
   // A draining process ends each connection with its response, so a proxy or
   // client that reuses connections cannot keep the process from stopping.
   const closeWhenDraining = (response: Response) => {
-    if (draining && !response.headersSent) {
+    if (leaving() && !response.headersSent) {
       response.setHeader("Connection", "close");
     }
   };
@@ -54,11 +76,11 @@ export function createLifecycle({
     if (idle()) notifyIdle?.();
   };
   const ready = async (selectedProbe = probe) => {
-    if (!initialized || draining) return false;
+    if (!initialized || draining || unusable) return false;
     const usable = await selectedProbe(configuration.probeTimeoutMs).catch(
       () => false,
     );
-    return usable && initialized && !draining;
+    return usable && initialized && !draining && !unusable;
   };
   const unavailable = (request: Request, response: Response) => {
     closeWhenDraining(response);
@@ -94,10 +116,10 @@ export function createLifecycle({
       response.setHeader("x-entryway-instance", instanceId);
       void ready(selectedProbe)
         .then((usable) => {
-          usable = usable && !draining;
+          usable = usable && !leaving();
           closeWhenDraining(response);
           response.status(usable ? 200 : 503).json({
-            status: usable ? "ready" : draining ? "draining" : "unavailable",
+            status: usable ? "ready" : leaving() ? "draining" : "unavailable",
             instanceId,
           });
         })
@@ -139,17 +161,21 @@ export function createLifecycle({
     beginDrain() {
       draining = true;
     },
+    /** Take this process out of service until it is restarted. */
+    markUnusable() {
+      unusable = true;
+    },
     get draining() {
       return draining;
     },
     runWorker(name: string, work: () => Promise<unknown>): Promise<void> {
-      if (draining || !initialized) return Promise.resolve();
+      if (leaving() || !initialized) return Promise.resolve();
       const existing = workers.get(name);
       if (existing) return existing;
       const task = Promise.resolve()
         .then(async () => {
           const usable = await ready();
-          if (usable && !draining) await work();
+          if (usable && !leaving()) await work();
         })
         .finally(() => {
           workers.delete(name);
@@ -160,7 +186,7 @@ export function createLifecycle({
     },
     stop(server: Server, closeStorage: () => Promise<void>) {
       if (shutdown) return shutdown;
-      draining = true;
+      withdrawing = true;
       server.prependListener("request", (_request, response) =>
         response.setHeader("Connection", "close"),
       );
@@ -171,27 +197,36 @@ export function createLifecycle({
           expired = true;
           resolve("deadline");
         }, configuration.shutdownTimeoutMs);
-        const closed = new Promise<void>((done, fail) => {
-          server.close((error) => (error ? fail(error) : done()));
-          server.closeIdleConnections();
-        });
-        const workDone = idle()
-          ? Promise.resolve()
-          : new Promise<void>((done) => {
-              notifyIdle = done;
-            });
-        void Promise.all([closed, workDone])
-          .then(async () => {
-            if (expired) return;
-            await closeStorage();
-            if (expired) return;
-            clearTimeout(deadline);
-            resolve("complete");
-          })
-          .catch((error: unknown) => {
-            clearTimeout(deadline);
-            reject(error);
+        const close = () => {
+          if (expired) return;
+          draining = true;
+          const closed = new Promise<void>((done, fail) => {
+            server.close((error) => (error ? fail(error) : done()));
+            server.closeIdleConnections();
           });
+          const workDone = idle()
+            ? Promise.resolve()
+            : new Promise<void>((done) => {
+                notifyIdle = done;
+              });
+          void Promise.all([closed, workDone])
+            .then(async () => {
+              if (expired) return;
+              await closeStorage();
+              if (expired) return;
+              clearTimeout(deadline);
+              resolve("complete");
+            })
+            .catch((error: unknown) => {
+              clearTimeout(deadline);
+              reject(error);
+            });
+        };
+        const withdrawalMs = configuration.withdrawalMs ?? 0;
+        // The ingress must see the failed readiness probe before the listener
+        // closes; until then this process keeps serving.
+        if (draining || withdrawalMs === 0) close();
+        else setTimeout(close, withdrawalMs);
       });
       return shutdown;
     },

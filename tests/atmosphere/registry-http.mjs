@@ -3,11 +3,15 @@ const sandboxOrigin = "https://entryway.atmosbox.test";
 const routes = [
   [
     "GET",
-    /^\/(?:_health|_readyz|admin\/pds-registry\/(?:status|phase)|admin\/pds-registry\/hosts\/(?:pds-monitor(?:\/policy)?|pds-serving|checked-[a-f0-9]{16}))$/,
+    /^\/(?:_health|_readyz|_ready|admin\/pds-registry\/(?:status|phase)|admin\/pds-registry\/hosts\/(?:pds-monitor(?:\/policy)?|pds-serving|checked-[a-f0-9]{16}))$/,
   ],
   [
     "GET",
     /^\/(?:login|xrpc\/com\.atproto\.server\.createAccount|\.well-known\/(?:did\.json|oauth-authorization-server))?$/,
+  ],
+  [
+    "GET",
+    /^\/xrpc\/org\.hypercerts\.entryway\.admin\.(?:getKeyringStatus|getAuthorityPhase|get(?:PdsPolicy|PdsHost)\?hostId=pds-serving)$/,
   ],
   [
     "POST",
@@ -19,7 +23,7 @@ const routes = [
   ],
   [
     "POST",
-    /^\/xrpc\/org\.hypercerts\.entryway\.admin\.(?:stagePdsHost|revokePdsCallback)$/,
+    /^\/xrpc\/org\.hypercerts\.entryway\.admin\.(?:stagePdsHost|activateAuthority|revokePdsCallback|checkPdsHost|transitionPdsPolicy|reauthorizePdsHost|rewrapKeyring)$/,
   ],
 ];
 

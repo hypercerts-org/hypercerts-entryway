@@ -55,6 +55,7 @@ test("registry and arrival refusal codes reach the log event, unknown codes do n
     "PdsModeChangeBlocked",
     "PdsSuccessorIdentityChanged",
     "PdsRegistryKeyringMismatch",
+    "PdsRegistryKeyUnavailable",
     "PdsDrainConflict",
     "PdsLifecycleIneligible",
     "PdsRetirementBlocked",
@@ -68,6 +69,19 @@ test("registry and arrival refusal codes reach the log event, unknown codes do n
       { event: "request.failed", status: 409, code, operationId },
       code,
     );
+  assert.deepEqual(
+    requestFailureEvent(
+      503,
+      { error: "PdsRegistryKeyUnavailable", message: "m" },
+      operationId,
+    ),
+    {
+      event: "request.failed",
+      status: 503,
+      code: "PdsRegistryKeyUnavailable",
+      operationId,
+    },
+  );
   assert.equal(
     requestFailureEvent(409, { error: "PdsSomethingElse" }, operationId).code,
     "RequestFailed",

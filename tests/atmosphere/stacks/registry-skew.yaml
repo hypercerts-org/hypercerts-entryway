@@ -1,0 +1,14 @@
+# Per-node registry inputs for the skew gate, layered after
+# registry-serving.yaml. Each variable defaults to the shared file, so both
+# nodes agree unless the runner exports one.
+services:
+  bootstrap-a:
+    environment:
+      PDS_REGISTRY_TARGETS_FILE: ${SKEW_A_TARGETS_FILE:-/config/bootstrap-registry-targets.json}
+      PDS_REGISTRY_KEYRING_FILE: ${SKEW_A_KEYRING_FILE:-/config/bootstrap-registry-keyring.json}
+      PDS_HEALTH_CONTACTS_FILE: ${SKEW_A_CONTACTS_FILE:-/config/bootstrap-health-contacts.json}
+  bootstrap-b:
+    environment:
+      PDS_REGISTRY_TARGETS_FILE: ${SKEW_B_TARGETS_FILE:-/config/bootstrap-registry-targets.json}
+      PDS_REGISTRY_KEYRING_FILE: ${SKEW_B_KEYRING_FILE:-/config/bootstrap-registry-keyring.json}
+      PDS_HEALTH_CONTACTS_FILE: ${SKEW_B_CONTACTS_FILE:-/config/bootstrap-health-contacts.json}

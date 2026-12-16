@@ -99,9 +99,8 @@ export function pdsVerifierPolicy(revision, verifier) {
     .update(
       JSON.stringify([
         "pds-registry-verifier",
-        1,
+        2,
         entries,
-        createHash("sha256").update(verifier.ca).digest("hex"),
         3000,
         65536,
         "https-get-no-redirect-no-reuse",
@@ -123,9 +122,29 @@ export function snapshotPdsRegistryVerifier(verifier) {
     ]),
   );
   const ca = Buffer.from(verifier.ca);
+  const sha256 = (value) => createHash("sha256").update(value).digest("hex");
+  const sorted = [...entries].sort(([a], [b]) => Number(a > b) - Number(a < b));
+  const targetsDigest = sha256(
+    JSON.stringify(["pds-registry-targets", 1, sorted]),
+  );
+  const caDigest = sha256(ca);
+  const fingerprint = Object.freeze({
+    digest: sha256(
+      JSON.stringify([
+        "pds-registry-verifier-snapshot",
+        1,
+        targetsDigest,
+        caDigest,
+      ]),
+    ),
+    targetsDigest,
+    caDigest,
+    origins: entries.size,
+  });
   const targets = Object.freeze({ get: (origin) => entries.get(origin) });
   const snapshot = {
     targets,
+    fingerprint,
     get ca() {
       return Buffer.from(ca);
     },
