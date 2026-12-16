@@ -485,7 +485,31 @@ esac
         increasing(skew, ["createdb -U authority_owner", "registry-serving.mjs activate",
                           "skew activation-stale", "roll bootstrap-a",
                           "skew activation-one-restarted", "roll bootstrap-b",
-                          "skew activation-converged", "registry-serving.mjs verify"])
+                          "skew activation-converged", "registry-serving.mjs verify",
+                          "prepare-registry-skew.mjs", "skew policy-added-skewed",
+                          "skew policy-added-converged", "skew policy-changed-skewed",
+                          "skew policy-changed-converged", "skew policy-reauthorized",
+                          "skew contacts-skewed\n", "skew contacts-skewed-incident",
+                          "skew contacts-skewed-recovered", "skew contacts-converged\n",
+                          "skew contacts-converged-incident",
+                          "skew contacts-converged-recovered"])
+        increasing(skew, ["pds_down\n", "skew contacts-skewed-incident", "pds_up\n",
+                          "skew contacts-skewed-recovered"])
+        converged = skew.split("skew contacts-converged\n", 1)[1]
+        increasing(converged, ["pds_down\n", "skew contacts-converged-incident", "pds_up\n",
+                               "skew contacts-converged-recovered"])
+        prepare = (source / "tests/support/prepare-registry-skew.mjs").read_text()
+        self.assertEqual(set(re.findall(r'readFile\(\s*"(/config/[^"]+)"', prepare)),
+                         {"/config/bootstrap-registry-targets.json", "/config/outbound-pds1.json",
+                          "/config/bootstrap-health-contacts.json"})
+        self.assertEqual(set(re.findall(r'writeFile\(\s*"(/config/[^"]+)"', prepare)),
+                         {"/config/skew-registry-targets-added.json",
+                          "/config/skew-registry-targets-changed.json",
+                          "/config/skew-health-contacts-changed.json"})
+        self.assertEqual(prepare.count("/config/"), 6)
+        self.assertNotIn("`/config/", prepare)
+        self.assertNotIn("'/config/", prepare)
+        self.assertEqual(prepare.count("mode: 0o600"), 3)
         fixture_files = next(line for line in runner.splitlines() if line.startswith("fixture_files=("))
         self.assertIn("tests/atmosphere/registry-skew.mjs", fixture_files)
         self.assertIn('"${ENTRYWAY_RUNTIME_IMAGE:-$SANDBOX_PROJECT:local}"', runner)
