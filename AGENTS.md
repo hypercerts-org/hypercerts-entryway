@@ -59,6 +59,7 @@ Run static and unit checks natively, and run live multi-service suites inside co
 - **Reporting results.** Run tests when a task requests implementation verification or testing. Report what ran, the exact result, and what remains unrun. Historical reports or the presence of a test file are not current passing results. Never mark standard-tool migration complete from a private fixture endpoint or direct database setup.
 - **Authoring tests and CI wiring.** Follow [.agents/skills/writing-tests/SKILL.md](.agents/skills/writing-tests/SKILL.md) when adding, refactoring, or wiring tests into database domains, Playwright groups, or CI jobs.
 - **Database and schema changes.** Follow [.agents/skills/database-schema/SKILL.md](.agents/skills/database-schema/SKILL.md) whenever adding or altering Drizzle schemas, generating migrations, updating persistence adapters, or modifying database startup and transaction boundaries.
+- **Railway verification.** Follow [.agents/skills/verifying-railway-deployment/SKILL.md](.agents/skills/verifying-railway-deployment/SKILL.md) when an operator pastes observations of a multi-node Railway deployment to be checked against the repository; it never runs Railway changes or handles secrets.
 
 ## Shared repository and agents
 
