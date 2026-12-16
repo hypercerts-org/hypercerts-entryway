@@ -11,6 +11,7 @@ import { createMailOutbox } from "./database/drizzle/mail-outbox.js";
 import { createSmtpMailTransport } from "./mail/smtp.js";
 import { createLifecycle } from "./http/lifecycle.js";
 import { readInstanceLocator } from "./http/instance-status.js";
+import { readApplicationIdentity } from "./http/config-fingerprint.js";
 import { loadPdsRegistryVerifier } from "./pds/registry-targets.mjs";
 import { loadPdsHealthContacts } from "./mail/pds-health-contacts.js";
 import { bootstrapPdsRegistryKeyring } from "./database/pds-registry-bootstrap.js";
@@ -41,6 +42,7 @@ const lifecycle = createLifecycle({
   configuration: config.lifecycle,
 });
 const instanceLocator = readInstanceLocator(process.env);
+let fingerprint;
 let app,
   reconcile,
   drainHosts,
@@ -58,10 +60,15 @@ let app,
     healthContacts,
     workerId: lifecycle.instanceId,
     instanceLocator,
+    application: readApplicationIdentity(process.env),
   });
   ({ sampleHealth, processHealthNotices, sweepHealth } = runtime);
   await runtime.seedAdmin();
-  if ((await runtime.phase.read()).phase === "bootstrap") app = runtime.app;
+  const serving = (await runtime.phase.read()).phase !== "bootstrap";
+  fingerprint = runtime.configFingerprint(
+    serving ? "registry-serving" : "bootstrap",
+  );
+  if (!serving) app = runtime.app;
   else {
     mail = createMailFeature({
       workerId: lifecycle.instanceId,
@@ -93,6 +100,7 @@ const server = app.listen(Number(process.env.PORT ?? 3000), "0.0.0.0", () =>
       deploymentMode: config.database.mode,
       databaseBackend: config.database.backend,
       ...instanceLocator,
+      fingerprint,
     }),
   ),
 );

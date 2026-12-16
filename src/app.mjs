@@ -245,6 +245,8 @@ export async function createApp({
           deploymentMode: config.database.mode,
           locator: instanceLocator,
         }),
+        fingerprint: registryRuntime.configFingerprint("registry-serving"),
+        authorityPhase: await registryRuntime.phase.read(),
       });
     } catch (error) {
       next(error);
