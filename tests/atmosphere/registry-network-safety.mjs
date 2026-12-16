@@ -246,7 +246,8 @@ if (process.argv.includes("--client")) {
       alternateCa,
       Buffer.concat([readFileSync(certificate), Buffer.from("\n")]),
     );
-    assert.notEqual(
+    // The CA bundle is not part of the policy; TLS checks it on every dial.
+    assert.equal(
       (await loadPdsRegistryVerifier(targetsFile, alternateCa)).policyFor(
         revision,
       ),

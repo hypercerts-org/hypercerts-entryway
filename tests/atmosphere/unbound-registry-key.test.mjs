@@ -98,7 +98,12 @@ test("standalone keys use a pinned TLS target and retain retirement obligations"
     },
     authenticatedRoute: () => {},
   });
-  accounts.registryVerifier = { ...verifier, ca: Buffer.from("divergent CA") };
+  accounts.registryVerifier = {
+    ...verifier,
+    targets: new Map(
+      [...verifier.targets.keys()].map((o) => [o, ["127.0.0.2"]]),
+    ),
+  };
   await assert.rejects(handler({ ip: "127.0.0.1", body: {} }), {
     code: "AccountUnavailable",
   });

@@ -153,8 +153,10 @@ test("saved account routes to its historical registry revision after drain and r
     { error: "AccountUnavailable" },
   );
   const divergent = {
-    targets: new Map(verifier.targets),
-    ca: Buffer.from("divergent CA"),
+    targets: new Map(
+      [...verifier.targets.keys()].map((o) => [o, ["127.0.0.2"]]),
+    ),
+    ca: verifier.ca,
   };
   const nodeBPlacement = createPdsPlacement(
     f.db,

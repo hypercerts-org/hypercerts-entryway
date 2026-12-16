@@ -95,6 +95,24 @@ test("verifier snapshot fingerprint follows targets and CA and holds no input", 
     assert.ok(!text.includes(leaked));
 });
 
+test("verifier policy ignores the CA bytes but follows the target addresses", async () => {
+  const { pdsVerifierPolicy } =
+    await import("../../dist/src/pds/registry-targets.mjs");
+  const revision = {
+    publicUrl: "https://pds.example",
+    internalUrl: "https://pds.example",
+  };
+  const policy = (addresses, ca) =>
+    pdsVerifierPolicy(revision, {
+      targets: new Map([["https://pds.example", addresses]]),
+      ca: Buffer.from(ca),
+    });
+  const base = policy(["192.0.2.1"], "CA one");
+  assert.match(base, /^[0-9a-f]{64}$/);
+  assert.equal(policy(["192.0.2.1"], "CA two"), base);
+  assert.notEqual(policy(["192.0.2.2"], "CA one"), base);
+});
+
 test("stock qualification rejects a path endpoint before making requests", async () => {
   const { checkPdsOutbound } =
     await import("../../dist/src/pds/registry-check.mjs");

@@ -1993,7 +1993,7 @@ test("registration blocks a superseded verifier before the first target request"
   const reserve = placement.reserve;
   placement.reserve = async (...args) => {
     const saved = await reserve(...args);
-    verifier.ca = Buffer.from("next CA");
+    verifier.targets.set("https://host.example", ["127.0.0.2"]);
     const revision = await first.registry.readHostRevision("host", 1);
     await first.checks.transitionPolicy("host", 1, 1, policyFor(revision));
     return saved;
@@ -2055,7 +2055,7 @@ test("registration retains its allocated key without a creation marker when veri
     request.write = () => true;
     request.end = () => {
       void (async () => {
-        verifier.ca = Buffer.from("next CA");
+        verifier.targets.set("https://host.example", ["127.0.0.2"]);
         const revision = await first.registry.readHostRevision("host", 1);
         await first.checks.transitionPolicy("host", 1, 1, policyFor(revision));
         const response = Readable.from([
@@ -2128,7 +2128,7 @@ async function standalonePolicyFixture(t) {
     custody: accounts.custody,
   });
   const transition = async () => {
-    verifier.ca = Buffer.from("next CA");
+    verifier.targets.set("https://host.example", ["127.0.0.2"]);
     const revision = await first.registry.readHostRevision("host", 1);
     await first.checks.transitionPolicy("host", 1, 1, policyFor(revision));
   };

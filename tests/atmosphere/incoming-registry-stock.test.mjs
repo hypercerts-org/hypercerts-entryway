@@ -284,7 +284,7 @@ test("stock incoming claim and first destination effects use saved registry revi
     accounts: { get: async () => null },
   });
   const fourthCode = (await invites4.createInviteCode({ useCount: 1 })).code;
-  nodeVerifier.ca = Buffer.from("next policy CA");
+  nodeVerifier.targets.set(origin, ["127.0.0.2"]);
   const fourthRevision = await fourthRegistry.registry.readHostRevision(
     "pds1",
     1,
