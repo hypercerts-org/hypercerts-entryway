@@ -84,6 +84,7 @@ The following table lists the database, SMTP, OAuth trust, health-sampler, and l
 | `DATABASE_BACKEND` | with PostgreSQL | no | `postgresql` | Default `sqlite`. |
 | `DEPLOYMENT_MODE` | no | no | `single-node` | Default `single-node`. This release runs one node. |
 | `DATABASE_URL` | with PostgreSQL | yes | `postgresql://entryway:…@db:5432/entryway` | Refused with SQLite. |
+| `DATABASE_POOL_MAX` | no | no | `10` | Default `10`; integer `2`–`100`. PostgreSQL connections pooled per process; refused with SQLite. See [Connection budget](database.md#connection-budget). |
 | `STATE_DIRECTORY` | no | no | `/data` | Default `/data`. Only SQLite writes here. |
 | `PORT` | no | no | `3000` | Default `3000`. |
 | `MAIL_SMTP_MODE` | yes | no | `tls` | `tls` for Resend. Omitting all `MAIL_SMTP_*` variables falls back to `mail-capture:2525`. |
