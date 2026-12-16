@@ -1,5 +1,6 @@
 import { isValidDid } from "@atproto/syntax";
 import { HttpError } from "../../http/http-error.mjs";
+import { createRegistryErrorMapper } from "../../http/registry-errors.js";
 import { equalSecret } from "../../secret-equality.js";
 import { pdsPublicTrust } from "./trust.mjs";
 
@@ -44,122 +45,20 @@ const validRelease = (body) =>
   typeof body.commandKey === "string" &&
   body.commandKey.length > 0 &&
   body.commandKey.length <= 128;
-const conflictCodes = new Set([
-  "RegistrySigningKeyConflict",
-  "RegistryServingUnavailable",
-  "AuthorityPhaseConflict",
-  "AuthorityPhaseEnrollmentRequired",
-  "PdsLifecycleModeConflict",
-  "PdsLifecycleConflict",
-  "PdsLifecycleIneligible",
-  "PdsHostRevisionConflict",
-  "PdsHostIdempotencyConflict",
-  "PdsInboundCredentialConflict",
-  "PdsRegistryCredentialUnavailable",
-  "PdsVerifierPolicyConflict",
-  "PdsEnrollmentConflict",
-  "PdsEnrollmentAliasConflict",
-  "PdsEnrollmentModeConflict",
-  "PdsEnrollmentReferencesExist",
-  "PdsAssociatedHostRestageUnsupported",
-]);
-const invalidRequestCodes = new Set([
-  "InvalidAuthorityPhaseRequest",
-  "InvalidPdsDrainRequest",
-  "InvalidPdsLifecycleRequest",
-  "InvalidPdsHost",
-  "InvalidPdsHostUrl",
-  "InvalidPdsHostRequest",
-  "InvalidPdsRegistryCredential",
-  "InvalidPdsEnrollmentRequest",
-  "PdsEnrollmentIdentityInvalid",
-  "PdsHostRevisionUnchanged",
-  "PdsModeDeclarationMismatch",
-]);
-const mappedErrors = new Map([
-  [
-    "PdsVerifierUnavailable",
-    [503, "InvalidRequest", "Registry checking is not configured"],
-  ],
-  [
-    "PdsRegistryKeyringMismatch",
-    [
-      409,
-      "PdsRegistryKeyringMismatch",
-      "This node's active registry key differs from the requested key",
-    ],
-  ],
-  [
-    "PdsRegistryKeyUnavailable",
-    [
-      503,
-      "PdsRegistryKeyUnavailable",
-      "This node's registry keyring lacks a key that a stored credential needs",
-    ],
-  ],
-  [
-    "PdsSuccessorIdentityChanged",
-    [
-      409,
-      "PdsSuccessorIdentityChanged",
-      "A successor revision cannot change the host's identity",
-    ],
-  ],
-  [
-    "PdsDrainConflict",
-    [
-      409,
-      "PdsDrainConflict",
-      "The drain request conflicts with the host's current state",
-    ],
-  ],
-  [
-    "PdsRetentionConflict",
-    [
-      409,
-      "PdsRetentionConflict",
-      "The release conflicts with the host's current state or an earlier release",
-    ],
-  ],
-  [
-    "PdsModeChangeBlocked",
-    [
-      409,
-      "PdsModeChangeBlocked",
-      "Unfinished work on this host blocks a mode change",
-    ],
-  ],
-  [
-    "PdsRetirementBlocked",
-    [
-      409,
-      "PdsRetirementBlocked",
-      "Something on this host blocks its retirement; show lists what remains",
-    ],
-  ],
-  [
-    "PdsEnrollmentReferencesUnmapped",
-    [
-      409,
-      "OperationConflict",
-      "Retained records need reference reconciliation before changing this host",
-    ],
-  ],
-]);
-
 /** Maps a failed registry operation to its HTTP error; unknown failures pass through. */
-function registryHttpError(error) {
-  const mapped = mappedErrors.get(error.message);
-  if (mapped) return new HttpError(...mapped);
-  if (conflictCodes.has(error.message))
-    return new HttpError(
-      409,
-      "OperationConflict",
-      "Registry request conflicts with existing state",
-    );
-  if (invalidRequestCodes.has(error.message)) return invalid();
-  return error;
-}
+const registryHttpError = createRegistryErrorMapper({
+  responses: [
+    [
+      "PdsRetirementBlocked",
+      [
+        409,
+        "PdsRetirementBlocked",
+        "Something on this host blocks its retirement; show lists what remains",
+      ],
+    ],
+  ],
+  invalidMessage: "Invalid registry request",
+});
 
 export function mountPdsRegistryRoutes({
   app,
