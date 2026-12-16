@@ -90,10 +90,12 @@ test("registry fixture allows exact credential-bearing operator, stock-check and
       "/AdMiN/PdS-ReGiStRy/HoStS",
       "/admin/pds-registry/hosts/checked-0123456789abcdef/callback/revoke",
       "/admin/pds-registry/activate",
-      "/admin/pds-registry/keyring/rewrap",
       "/admin/pds-registry/hosts/pds-serving/check",
-      "/admin/pds-registry/hosts/pds-serving/policy",
-      "/admin/pds-registry/hosts/pds-serving/reauthorize",
+      "/xrpc/org.hypercerts.entryway.admin.checkPdsHost",
+      "/xrpc/org.hypercerts.entryway.admin.transitionPdsPolicy",
+      "/xrpc/org.hypercerts.entryway.admin.reauthorizePdsHost",
+      "/xrpc/org.hypercerts.entryway.admin.rewrapKeyring",
+      "/xrpc/org.hypercerts.entryway.admin.activateAuthority",
       "/xrpc/org.hypercerts.entryway.admin.stagePdsHost",
       "/xrpc/org.hypercerts.entryway.admin.revokePdsCallback",
     ]) {
@@ -123,32 +125,39 @@ test("registry fixture allows exact credential-bearing operator, stock-check and
       () =>
         registryRequest(
           origin,
-          "/admin/pds-registry/keyring/rewrap",
+          "/xrpc/org.hypercerts.entryway.admin.rewrapKeyring",
           { method: "GET", headers },
           origin,
         ),
       /InvalidRegistryTestRoute/,
     );
-    await registryRequest(
-      origin,
-      "/admin/pds-registry/hosts/pds-serving/policy",
-      { headers },
-      origin,
-    );
-    assert.equal(
-      requests.at(-1).url,
-      `${origin}/admin/pds-registry/hosts/pds-serving/policy`,
-    );
-    assert.throws(
-      () =>
-        registryRequest(
-          origin,
-          "/xrpc/org.hypercerts.entryway.admin.activateAuthority",
-          { method: "POST", headers, body },
-          origin,
-        ),
-      /InvalidRegistryTestRoute/,
-    );
+    for (const path of [
+      "/xrpc/org.hypercerts.entryway.admin.getPdsPolicy?hostId=pds-serving",
+      "/xrpc/org.hypercerts.entryway.admin.getKeyringStatus",
+      "/xrpc/org.hypercerts.entryway.admin.getAuthorityPhase",
+      "/xrpc/org.hypercerts.entryway.admin.getPdsHost?hostId=pds-serving",
+    ]) {
+      await registryRequest(origin, path, { headers }, origin);
+      assert.equal(requests.at(-1).url, origin + path);
+    }
+    for (const [method, path] of [
+      ["GET", "/xrpc/org.hypercerts.entryway.admin.getPdsPolicy?hostId=other"],
+      ["GET", "/xrpc/org.hypercerts.entryway.admin.getPdsHost?hostId=other"],
+      ["GET", "/xrpc/org.hypercerts.entryway.admin.listPdsHosts"],
+      ["POST", "/xrpc/org.hypercerts.entryway.admin.getAuthorityPhase"],
+      ["GET", "/xrpc/org.hypercerts.entryway.admin.activateAuthority"],
+      ["POST", "/xrpc/org.hypercerts.entryway.admin.getPdsPolicy"],
+      ["GET", "/xrpc/org.hypercerts.entryway.admin.checkPdsHost"],
+      ["POST", "/xrpc/org.hypercerts.entryway.admin.promotePdsHost"],
+      ["GET", "/admin/pds-registry/hosts/pds-serving/policy"],
+      ["POST", "/admin/pds-registry/hosts/pds-serving/policy"],
+      ["POST", "/admin/pds-registry/hosts/pds-serving/reauthorize"],
+      ["POST", "/admin/pds-registry/keyring/rewrap"],
+    ])
+      assert.throws(
+        () => registryRequest(origin, path, { method, headers, body }, origin),
+        /InvalidRegistryTestRoute/,
+      );
     await registryRequest(
       origin,
       "/admin/pds-registry/hosts/checked-0123456789abcdef",

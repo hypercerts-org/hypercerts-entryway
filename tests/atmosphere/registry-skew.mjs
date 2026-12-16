@@ -55,17 +55,24 @@ const readState = async () => JSON.parse(await readFile(statePath, "utf8"));
 const writeState = (value) => writeFile(statePath, JSON.stringify(value));
 
 const host = "pds-serving";
-const hostPath = `/admin/pds-registry/hosts/${host}`;
+const xrpc = (name) => `/xrpc/org.hypercerts.entryway.admin.${name}`;
+const policyPath = `${xrpc("getPdsPolicy")}?hostId=${host}`;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const policy = async (node) => {
-  const response = await request(node, `${hostPath}/policy`);
+  const response = await request(node, policyPath);
   assert.equal(response.status, 200);
   return response.body;
 };
 const check = (node) =>
-  request(node, `${hostPath}/check`, { expectedRevision: 1 }, auth, 60_000);
+  request(
+    node,
+    xrpc("checkPdsHost"),
+    { hostId: host, expectedRevision: 1 },
+    auth,
+    60_000,
+  );
 const show = async (node) => {
-  const response = await request(node, hostPath);
+  const response = await request(node, `${xrpc("getPdsHost")}?hostId=${host}`);
   assert.equal(response.status, 200);
   return response.body;
 };
@@ -87,18 +94,12 @@ const awaitHealthy = async (node) => {
 };
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const keyStatus = async (node) => {
-  const response = await request(node, "/admin/pds-registry/status");
+  const response = await request(node, xrpc("getKeyringStatus"));
   assert.equal(response.status, 200);
   return response.body;
 };
 const rewrap = (node, activeKeyId) =>
-  request(
-    node,
-    "/admin/pds-registry/keyring/rewrap",
-    { activeKeyId },
-    auth,
-    150_000,
-  );
+  request(node, xrpc("rewrapKeyring"), { activeKeyId }, auth, 150_000);
 const readyz = (node) => request(node, "/_readyz", undefined, null);
 const ascending = (a, b) => Number(a > b) - Number(a < b);
 const sorted = (...ids) => [...ids].sort(ascending);
@@ -223,7 +224,7 @@ if (phase === "activation-stale") {
       "authorityPhase",
     ]);
     assert.deepEqual(
-      (await request(node, "/admin/pds-registry/phase")).body,
+      (await request(node, xrpc("getAuthorityPhase"))).body,
       servingPhase,
     );
     views[node] = body;
@@ -233,7 +234,7 @@ if (phase === "activation-stale") {
   assert.notEqual(a.instance.instanceId, b.instance.instanceId);
   assert.equal(
     (
-      await request("bootstrap-b", "/admin/pds-registry/activate", {
+      await request("bootstrap-b", xrpc("activateAuthority"), {
         expectedGeneration: 1,
         commandKey: "again",
       })
@@ -357,7 +358,8 @@ if (phase === "activation-stale") {
   const lagging = await check("bootstrap-a");
   assert.equal(lagging.status, 200);
   assert.equal(lagging.body.outbound.last.reason, "ok");
-  const refused = await request("bootstrap-a", `${hostPath}/policy`, {
+  const refused = await request("bootstrap-a", xrpc("transitionPdsPolicy"), {
+    hostId: host,
     revision: 1,
     expectedGeneration: state.g0,
     fingerprint: pb.intended.fingerprint,
@@ -399,22 +401,32 @@ if (phase === "activation-stale") {
   );
 } else if (phase === "policy-reauthorized") {
   const state = await readState();
-  const transitioned = await request("bootstrap-a", `${hostPath}/policy`, {
-    revision: 1,
-    expectedGeneration: state.g0,
-    fingerprint: state.changedFingerprint,
-  });
+  const transitioned = await request(
+    "bootstrap-a",
+    xrpc("transitionPdsPolicy"),
+    {
+      hostId: host,
+      revision: 1,
+      expectedGeneration: state.g0,
+      fingerprint: state.changedFingerprint,
+    },
+  );
   assert.equal(transitioned.status, 200);
   assert.equal(transitioned.body.policy.generation, state.g0 + 1);
   const checked = await check("bootstrap-b");
   assert.equal(checked.status, 200);
   assert.equal(checked.body.outbound.last.reason, "ok");
-  const reauthorized = await request("bootstrap-a", `${hostPath}/reauthorize`, {
-    revision: 1,
-    policyGeneration: state.g0 + 1,
-    receiptId: checked.body.outbound.last.receiptId,
-    idempotencyKey: "reauthorize-skew",
-  });
+  const reauthorized = await request(
+    "bootstrap-a",
+    xrpc("reauthorizePdsHost"),
+    {
+      hostId: host,
+      revision: 1,
+      policyGeneration: state.g0 + 1,
+      receiptId: checked.body.outbound.last.receiptId,
+      idempotencyKey: "reauthorize-skew",
+    },
+  );
   assert.equal(reauthorized.status, 200);
   // Observe the unsampled window: the sweep opens a monitoring-stale
   // incident after 45 seconds without a sample.
@@ -609,7 +621,7 @@ if (phase === "activation-stale") {
     await readFile("/config/outbound-pds1.json", "utf8"),
   ).pds;
   const second = pds.find((item) => item.id === "pds2");
-  const staged = await request("bootstrap-b", "/admin/pds-registry/hosts", {
+  const staged = await request("bootstrap-b", xrpc("stagePdsHost"), {
     host: {
       hostId: "pds-second",
       serviceDid: second.did,

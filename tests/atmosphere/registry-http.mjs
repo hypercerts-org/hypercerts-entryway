@@ -3,23 +3,27 @@ const sandboxOrigin = "https://entryway.atmosbox.test";
 const routes = [
   [
     "GET",
-    /^\/(?:_health|_readyz|_ready|admin\/pds-registry\/(?:status|phase)|admin\/pds-registry\/hosts\/(?:pds-monitor(?:\/policy)?|pds-serving(?:\/policy)?|checked-[a-f0-9]{16}))$/,
+    /^\/(?:_health|_readyz|_ready|admin\/pds-registry\/(?:status|phase)|admin\/pds-registry\/hosts\/(?:pds-monitor(?:\/policy)?|pds-serving|checked-[a-f0-9]{16}))$/,
   ],
   [
     "GET",
     /^\/(?:login|xrpc\/com\.atproto\.server\.createAccount|\.well-known\/(?:did\.json|oauth-authorization-server))?$/,
   ],
   [
-    "POST",
-    /^\/(?:admin\/pds-registry\/(?:hosts|activate|keyring\/rewrap)|ADMIN\/PDS-REGISTRY\/HOSTS|AdMiN\/PdS-ReGiStRy\/HoStS|_operations\/status|xrpc\/com\.atproto\.server\.createAccount)$/,
+    "GET",
+    /^\/xrpc\/org\.hypercerts\.entryway\.admin\.(?:getKeyringStatus|getAuthorityPhase|get(?:PdsPolicy|PdsHost)\?hostId=pds-serving)$/,
   ],
   [
     "POST",
-    /^\/admin\/pds-registry\/hosts\/(?:pds-monitor\/(?:check|policy|attest|associate|callback\/revoke)|pds-second\/(?:check|attest|associate|lifecycle)|pds-serving\/(?:check|attest|associate|lifecycle|policy|reauthorize)|checked-[a-f0-9]{16}\/callback\/revoke)$/,
+    /^\/(?:admin\/pds-registry\/(?:hosts|activate)|ADMIN\/PDS-REGISTRY\/HOSTS|AdMiN\/PdS-ReGiStRy\/HoStS|_operations\/status|xrpc\/com\.atproto\.server\.createAccount)$/,
   ],
   [
     "POST",
-    /^\/xrpc\/org\.hypercerts\.entryway\.admin\.(?:stagePdsHost|revokePdsCallback)$/,
+    /^\/admin\/pds-registry\/hosts\/(?:pds-monitor\/(?:check|policy|attest|associate|callback\/revoke)|pds-second\/(?:check|attest|associate|lifecycle)|pds-serving\/(?:check|attest|associate|lifecycle)|checked-[a-f0-9]{16}\/callback\/revoke)$/,
+  ],
+  [
+    "POST",
+    /^\/xrpc\/org\.hypercerts\.entryway\.admin\.(?:stagePdsHost|activateAuthority|revokePdsCallback|checkPdsHost|transitionPdsPolicy|reauthorizePdsHost|rewrapKeyring)$/,
   ],
 ];
 
