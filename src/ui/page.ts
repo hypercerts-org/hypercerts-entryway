@@ -23,8 +23,7 @@ function escapeHtml(value: string): string {
 }
 
 let packagedAssets:
-  | { style: string; brandmark: string; wordmark: string }
-  | undefined;
+  { style: string; brandmark: string; wordmark: string } | undefined;
 function getPackagedAssets() {
   return (packagedAssets ??= {
     style:

@@ -182,8 +182,7 @@ export interface ArrivalDestinationMoveRecord extends ArrivalSignedOperation {
 }
 
 export type ArrivalSignedOperationRecord =
-  | ArrivalHandoffRecord
-  | ArrivalDestinationMoveRecord;
+  ArrivalHandoffRecord | ArrivalDestinationMoveRecord;
 
 export interface ArrivalAggregate {
   readonly arrival: ArrivalRecord;

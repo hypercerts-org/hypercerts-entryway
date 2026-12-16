@@ -306,6 +306,8 @@ export function createOAuthStores(db, accounts) {
     updateEmailConfirm: unsupported,
     verifyEmailRequest: unsupported,
     verifyEmailConfirm: unsupported,
+    enableEmailAuthFactor: unsupported,
+    disableEmailAuthFactor: unsupported,
     async verifyHandleAvailability(handle) {
       if (await accounts.get(handle))
         throw new InvalidRequestError("Handle unavailable");

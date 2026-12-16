@@ -3,11 +3,7 @@ export type MailPayload =
   | { kind: "proof"; token: string }
   | { kind: "admin"; subject: string; text: string };
 export type OutboxState =
-  | "queued"
-  | "sending"
-  | "delivered"
-  | "failed"
-  | "expired";
+  "queued" | "sending" | "delivered" | "failed" | "expired";
 
 export interface MailOutboxEntry {
   id: string;

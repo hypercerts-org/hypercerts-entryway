@@ -1,9 +1,5 @@
 export type AccountStatus =
-  | "provisioning"
-  | "active"
-  | "deactivated"
-  | "departed"
-  | "deleted";
+  "provisioning" | "active" | "deactivated" | "departed" | "deleted";
 
 // Legacy fields remain in the JSON payload during the compatibility phase.
 // Indexed authority fields are always read from SQL columns.

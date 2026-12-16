@@ -501,14 +501,12 @@ export function createPdsDrainStore(
         orderBy: [asc(items.created_at), asc(items.did)],
         limit,
       });
-      return rows.map(
-        (row): PdsDrainItem => ({
-          did: row.did,
-          state: row.state as PdsDrainItemState,
-          transferId: row.transfer_id,
-          lastErrorCode: row.last_error_code,
-        }),
-      );
+      return rows.map((row): PdsDrainItem => ({
+        did: row.did,
+        state: row.state as PdsDrainItemState,
+        transferId: row.transfer_id,
+        lastErrorCode: row.last_error_code,
+      }));
     },
     async listOpen(drainId, limit) {
       if (!Number.isSafeInteger(limit) || limit < 1)
@@ -521,15 +519,13 @@ export function createPdsDrainStore(
         orderBy: [asc(items.updated_at), asc(items.did)],
         limit,
       });
-      return rows.map(
-        (row): PdsDrainOpenItem => ({
-          did: row.did,
-          state: row.state as "pending" | "admitted",
-          transferId: row.transfer_id,
-          lastErrorCode: row.last_error_code,
-          updatedAt: row.updated_at,
-        }),
-      );
+      return rows.map((row): PdsDrainOpenItem => ({
+        did: row.did,
+        state: row.state as "pending" | "admitted",
+        transferId: row.transfer_id,
+        lastErrorCode: row.last_error_code,
+        updatedAt: row.updated_at,
+      }));
     },
     async recordAdmitted(drainId, did, transferId) {
       if (!validDid(did) || !validText(transferId))

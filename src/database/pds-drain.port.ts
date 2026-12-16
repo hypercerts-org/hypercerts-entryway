@@ -1,16 +1,9 @@
 export type PdsDrainState = "active" | "cancelled" | "complete";
 export type PdsDrainItemState =
-  | "pending"
-  | "admitted"
-  | "complete"
-  | "cancelled"
-  | "abandoned";
+  "pending" | "admitted" | "complete" | "cancelled" | "abandoned";
 /** States a worker may record for an item it still owns. */
 export type PdsDrainOutcomeState =
-  | "pending"
-  | "admitted"
-  | "complete"
-  | "abandoned";
+  "pending" | "admitted" | "complete" | "abandoned";
 
 export interface PdsDrainStartRequest {
   revision: number;

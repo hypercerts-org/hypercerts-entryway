@@ -87,7 +87,7 @@ export async function completeAuthorization({
       client,
       { authorizedScopes: [...granted] },
     );
-    return runRequest(current, () =>
+    const authorized = await runRequest(current, () =>
       provider.requestManager.setAuthorized(
         flow.requestUri,
         client,
@@ -96,6 +96,7 @@ export async function completeAuthorization({
         browser.deviceMetadata,
       ),
     );
+    return authorized.code;
   });
   authorizationRedirect(res, config.issuer, request.parameters, { code });
 }

@@ -106,8 +106,7 @@ export type UserKeySignedDepartureCustody = {
 };
 
 export type DepartureCustody =
-  | CooperativeDepartureCustody
-  | UserKeySignedDepartureCustody;
+  CooperativeDepartureCustody | UserKeySignedDepartureCustody;
 
 export type DepartureEvidence = {
   did: string;
@@ -548,8 +547,7 @@ export function createAccountDepartureSettlement(
     let settled: DepartureRecord | undefined;
     let held: DepartureHoldRecord | undefined;
     let deferred:
-      | { reason: string; observedHeadCid: string | null }
-      | undefined;
+      { reason: string; observedHeadCid: string | null } | undefined;
     let admission: Promise<DepartureRecord> | undefined;
     let holdAdmission: Promise<DepartureHoldRecord> | undefined;
     const assertOpen = () => requireQualification(open);
