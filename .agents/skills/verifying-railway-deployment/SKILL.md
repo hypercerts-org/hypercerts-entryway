@@ -30,6 +30,7 @@ Read these at the commit the operator names. Do not rely on values remembered fr
 | How long a refusal takes | `lb_try_duration` in `ingress/Caddyfile`; the "No node ready" bullet in [What clients see](../../../docs/deployment.md#what-clients-see) |
 | Refusal status, headers, JSON body, page markers | `ingress/Caddyfile`, `scripts/render-ingress-page.mjs`, `ingress/unavailable.html`, the refusal steps of `tests/support/container-smoke.sh` |
 | Pool variable and connection formula | `loadDatabaseConfiguration` in `src/config.mjs`; [Connection budget](../../../docs/database.md#connection-budget) |
+| Fingerprint and multi-node procedures | `src/http/config-fingerprint.ts`; [Change settings across several nodes](../../../docs/deployment.md#change-settings-across-several-nodes); the activation, verifier-policy, health-contact and keyring sections of `docs/pds-registry.md` |
 | Client-address forwarding probes | [Verify a new deployment](../../../docs/deployment.md#verify-a-new-deployment), step 8 |
 | Dispatcher isolation | [Finding the process behind an instance ID](../../../docs/shared-operations.md#finding-the-process-behind-an-instance-id) |
 
@@ -63,9 +64,11 @@ Answer with one table, one row per item:
 | Item | Verdict | Compared | Reference | Next observation |
 | --- | --- | --- | --- | --- |
 
+For a configuration change, keyring rotation or activation, use one row per node, with the item `<change> / <node service>` (for example `keyring rotation / node-b`).
+
 `Verdict` is `pass`, `gap` or `not observed`. `Reference` is `path:line` at the commit the operator named. For a gap, `Next observation` is the smallest paste that would settle it. Finish with one line naming the items still needed before the deployment can be called verified. The operator posts the evidence and this table as a comment on the Linear issue; you post nothing.
 
 ## 6. Limits
 
-- You do not judge rolling upgrades, configuration changes across nodes, keyring rotation or activation procedures. Checks for those belong in a later section of this file when the repository documents them.
+- You do not judge rolling upgrades. For a configuration change, keyring rotation or activation, compare the pasted `fingerprint` of every node with the section of the guide that describes that change, and report `pass`, `gap` or `not observed` per node; there is no separate evidence item for them.
 - You do not replace `tests/support/container-smoke.sh`; it checks the shipped image, you check what happened on Railway.

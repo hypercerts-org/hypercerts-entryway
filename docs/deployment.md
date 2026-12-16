@@ -186,7 +186,7 @@ docker run -d --name entryway-ingress --network entryway \
 
 Run several nodes when you want the service to survive the loss of one process. All nodes use one PostgreSQL database and must share the same issuer, signing material, registry keyring, targets, CA, contacts and other settings in `local.env`; only the container name differs. Several nodes add availability, not write throughput (see [Several nodes on one database](database.md#several-nodes-on-one-database)), and the database must allow every node's connections (see [Connection budget](database.md#connection-budget)).
 
-Set `DEPLOYMENT_MODE=multi-node` in `local.env`. This declares the topology and refuses SQLite; it does not detect, register or coordinate nodes, so it cannot warn you about a node with different settings. If `entryway` from [Run locally](#run-locally) is already running, stop and remove it, then start both nodes from the same file. Neither node publishes a port: clients reach them through the ingress.
+Set `DEPLOYMENT_MODE=multi-node` in `local.env`. This declares the topology and refuses SQLite; it does not detect, register or coordinate nodes, so it cannot warn you about a node with different settings; [Compare what each node loaded](#compare-what-each-node-loaded) shows how to compare them yourself. If `entryway` from [Run locally](#run-locally) is already running, stop and remove it, then start both nodes from the same file. Neither node publishes a port: clients reach them through the ingress.
 
 ```sh
 docker stop entryway && docker rm entryway
@@ -222,7 +222,7 @@ A killed node writes no `entryway.stopped` line.
 
 ### Activation with several nodes
 
-After `Activate authority`, every node that started in bootstrap stops being ready and the ingress refuses requests until a node restarts: do activation and restart as one step. During that window each request takes about 5 seconds to be refused. See [PDS registry operations](pds-registry.md) for activation itself; a multi-node activation procedure is not covered here.
+After `Activate authority`, every node that started in bootstrap stops being ready and the ingress refuses requests until a node restarts: do activation and restart as one step. During that window each request takes about 5 seconds to be refused. See [Activate a fresh registry authority](pds-registry.md#activate-a-fresh-registry-authority) for the procedure with several nodes.
 
 ## Deploy on Railway
 
@@ -324,7 +324,7 @@ railway link --project <project> --environment <environment>
    | `TRUSTED_PROXIES` | no | `100.64.0.0/10` | Replaces Caddy's `private_ranges` default (which excludes `100.64.0.0/10`). List every trusted hop, space-separated. |
    | `CLIENT_IP_HEADERS` | no | `X-Real-IP` | Default `X-Forwarded-For`. Header Caddy reads from a trusted proxy for `{client_ip}`, space-separated. |
 
-   The ingress probes `/_readyz` on every upstream and sends traffic only to upstreams whose last probe returned HTTP 200; one failed probe withdraws an upstream and one success restores it. A request is sent to another upstream when its connection failed or, for `GET`, after a failed round trip. When no upstream is ready, the ingress itself answers HTTP 503 with `Retry-After: 2`, `Cache-Control: no-store` and a body pointing to https://certified.instatus.com. It sends that 503 only after waiting up to 5 seconds for a node to become ready, and that wait applies to every request for as long as no node is ready; it is not configurable. A failed upstream round trip keeps Caddy's 502 or 504 with the same body and no `Retry-After`. A browser (a request whose `Accept` header contains `text/html`) gets a branded page that says the service is unavailable and links to the status page; an API client gets a JSON body. The page is `ingress/unavailable.html`, generated from the application's page renderer: after a change to the shared page styling, run `npm run build` and `npm run ingress:page` and commit the result, otherwise CI fails. After `Activate authority`, every node that started in bootstrap is withdrawn, so the ingress refuses requests until at least one node restarts: activation and restart are one maintenance step. A node that is asked to stop fails its probe as soon as its database probe returns (at most `DATABASE_PROBE_TIMEOUT_MS`) and keeps serving for `SHUTDOWN_WITHDRAWAL_MS`, so the ingress withdraws it before it closes. A graceful stop of one node behind this ingress therefore fails no request while another node is ready.
+   The ingress probes `/_readyz` on every upstream and sends traffic only to upstreams whose last probe returned HTTP 200; one failed probe withdraws an upstream and one success restores it. A request is sent to another upstream when its connection failed or, for `GET`, after a failed round trip. When no upstream is ready, the ingress itself answers HTTP 503 with `Retry-After: 2`, `Cache-Control: no-store` and a body pointing to https://certified.instatus.com. It sends that 503 only after waiting up to 5 seconds for a node to become ready, and that wait applies to every request for as long as no node is ready; it is not configurable. A failed upstream round trip keeps Caddy's 502 or 504 with the same body and no `Retry-After`. A browser (a request whose `Accept` header contains `text/html`) gets a branded page that says the service is unavailable and links to the status page; an API client gets a JSON body. The page is `ingress/unavailable.html`, generated from the application's page renderer: after a change to the shared page styling, run `npm run build` and `npm run ingress:page` and commit the result, otherwise CI fails. After `Activate authority`, every node that started in bootstrap is withdrawn, so the ingress refuses requests until at least one node restarts: activation and restart are one maintenance step (see [Activate a fresh registry authority](pds-registry.md#activate-a-fresh-registry-authority)). A node that is asked to stop fails its probe as soon as its database probe returns (at most `DATABASE_PROBE_TIMEOUT_MS`) and keeps serving for `SHUTDOWN_WITHDRAWAL_MS`, so the ingress withdraws it before it closes. A graceful stop of one node behind this ingress therefore fails no request while another node is ready.
 
    On Railway, requests reach `ingress` through two rotating hops: an inner CGNAT proxy (`100.64.0.0/10`, outside Caddy's `private_ranges`) behind undocumented edge PoP addresses. Because Railway sets `X-Real-IP` to the client's remote address, setting `TRUSTED_PROXIES=100.64.0.0/10` and `CLIENT_IP_HEADERS=X-Real-IP` recovers client addresses across PoPs without guessing public edge CIDRs. Verify this with the forged-header probes in step 8 of [Verify a new deployment](#verify-a-new-deployment). Keep all other services in the project under your control and assign a public domain only to `ingress`.
 
@@ -393,7 +393,7 @@ Sign in at `https://entryway.example.org/admin` with your AT Protocol handle. Lo
 
 8. **Test signup.** Create a test account at `https://entryway.example.org`. When `PLC_DIRECTORY_URL` is `https://plc.directory`, signup creates a permanent production DID backed by Entryway's offline recovery key and active rotation key.
 
-If a PDS IP address or CA bundle changes later, update the variable, redeploy, and reauthorize the host as described in [Reauthorize after a verifier policy change](pds-registry.md#reauthorize-after-a-verifier-policy-change).
+If a PDS IP address or CA bundle changes later, update the variable, redeploy, and reauthorize the host as described in [Reauthorize after a verifier policy change](pds-registry.md#reauthorize-after-a-verifier-policy-change). With several nodes this is a cutover for that host; see [With several nodes](pds-registry.md#with-several-nodes).
 
 ## Add another PDS host
 
@@ -406,7 +406,7 @@ Once `/admin/authority` shows `registry-serving`, add each additional empty PDS 
    - If multiple Railway PDS services share one Caddy ingress, route by `Host` header to each service's `<service>.railway.internal:3000`. Confirm `/.well-known/oauth-protected-resource` and `/xrpc/com.atproto.server.describeServer` return HTTP 200 with the new host's DID and Entryway issuer.
 
 2. **Add the host to `PDS_REGISTRY_TARGETS` and redeploy.**
-   Resolve the new host's IP (`dig +short A <pds-host>` or `getent ahostsv4 <pds-host>`) and append `"https://<pds-host>":["<ip>"]` alongside existing entries. Do not overwrite existing hosts. Existing hosts stay healthy without reauthorization because verifier policy fingerprints are computed per host.
+   Resolve the new host's IP (`dig +short A <pds-host>` or `getent ahostsv4 <pds-host>`) and append `"https://<pds-host>":["<ip>"]` alongside existing entries. Do not overwrite existing hosts. Existing hosts stay healthy without reauthorization because verifier policy fingerprints are computed per host. With several nodes, restart the nodes one at a time; see [With several nodes](pds-registry.md#with-several-nodes).
 
 3. **Stage, check, attest, and associate.**
    Open `/admin/pds/new` to stage the host (`stagedIncomingMigration` unchecked), then open `/admin/pds/<hostId>` to run the outbound check, attest, and associate. For rules on authority records that can block association, see [Drain and retire a host](pds-registry.md#drain-and-retire-a-host).
@@ -416,6 +416,107 @@ Once `/admin/authority` shows `registry-serving`, add each additional empty PDS 
 
 5. **Verify.**
    Confirm `/admin` lists both the new and existing hosts as `enabled` and `healthy`, and confirm `/_ready` returns `ready`.
+
+## Change settings across several nodes
+
+Each node reads its settings once, when it starts. Entryway keeps no list of nodes and cannot tell you that one was missed, so you must know how many nodes you run and compare what each one loaded.
+
+### Compare what each node loaded
+
+Read the latest `entryway.started` line of each node. This also works for a node the ingress has withdrawn. Read `instanceId` and `fingerprint` from it:
+
+```sh
+docker logs entryway-b 2>/dev/null | grep '"event":"entryway.started"' | tail -n 1
+railway logs --service <node-service> --lines 200 --json
+```
+
+For nodes that are ready, ask through the ingress. The ingress chooses the node, so repeat the request until you have seen every node's `instance.instanceId`:
+
+```sh
+curl -fsS -u "admin:$ADMIN_PASSWORD" https://entryway.example.org/_ready
+```
+
+What must match before you continue:
+
+| Change | Compare on every node |
+| --- | --- |
+| Activation | `fingerprint.authority` is `registry-serving` |
+| Verifier targets or CA bundle | `fingerprint.verifier.targetsDigest` and `caDigest` |
+| Health contacts | `fingerprint.healthContacts.digest` |
+| Trusted clients or `OAUTH_CLIENT_URL` | `fingerprint.clients.trustedDigest` |
+| Registry keyring | `fingerprint.keyring.activeKeyId`, `keyIds` and `keyChecks` (equal `keyIds` alone do not show equal keys) |
+| `OAUTH_DPOP_SECRET`, `BETTER_AUTH_SECRET` | `fingerprint.secrets.dpop` and `fingerprint.secrets.session`, when they are not `null` |
+| A release | `fingerprint.application` and `fingerprint.schema` |
+| Any of these, when finished | `fingerprint.digest` |
+
+Nodes that report the same `fingerprint.digest` loaded the same values for the inputs in this table. Settings outside it, such as `ADMIN_PASSWORD`, SMTP and the tuning variables, are not compared: set them from one source.
+
+A `null` under `secrets` means that secret is not 64 hexadecimal characters with at least 10 different characters, as the generator produces. Nothing derived from it is published, so two nodes that both report `null` are not shown to agree: compare such a secret at its source.
+
+A node that has not restarted keeps its old fingerprint. A restart with unchanged settings keeps the fingerprint and changes only `instanceId`.
+
+### Restart one node at a time on local Docker
+
+This continues from [Run multiple nodes](#run-multiple-nodes): it uses the node names `entryway` and `entryway-b` and the `local.env` that sets `DEPLOYMENT_MODE=multi-node`.
+
+1. Change the setting in `local.env`, or in the file that `local.env` points to (for example a mounted contacts or keyring file), so that every node reads the new value.
+2. Stop one node, remove it and start it again with the same command as in Run multiple nodes:
+
+   ```sh
+   docker stop entryway-b && docker rm entryway-b
+   docker run -d --name entryway-b --network entryway \
+     --stop-timeout 20 --env-file local.env entryway:local
+   ```
+
+   The stop takes about `SHUTDOWN_WITHDRAWAL_MS` longer than the node needs to finish its requests, because it keeps serving until the ingress has withdrawn it.
+3. Wait until the node is ready, then read its start line:
+
+   ```sh
+   for i in $(seq 60); do
+     docker exec entryway-b node -e 'fetch("http://127.0.0.1:3000/_readyz").then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))' && break
+     [ "$i" = 60 ] && { echo "entryway-b is not ready after 60 s; read docker logs entryway-b" >&2; break; }
+     sleep 1
+   done
+   docker logs entryway-b 2>/dev/null | grep '"event":"entryway.started"' | tail -n 1
+   ```
+
+4. Check that requests through the ingress reach the new process: its `instanceId` appears in the `x-entryway-instance` response header. Repeat the request until you have seen it:
+
+   ```sh
+   curl -si http://127.0.0.1:8080/admin/login | grep -i x-entryway-instance
+   ```
+
+5. Repeat for the next node. Finish when every node reports the same `fingerprint.digest`.
+
+### Restart one node at a time on Railway
+
+This applies when each node is its own Railway service listed in the ingress's `ENTRYWAY_UPSTREAM`.
+
+1. Set the changed variable on every node service with `--skip-deploys`, or change one shared variable that every node service references.
+2. Redeploy one node service. Railway makes the new deployment active only after `/_readyz` answers 200, then sends `SIGTERM` to the previous one:
+
+   ```sh
+   railway redeploy --service <node-service> --yes
+   ```
+
+3. Wait until the previous deployment has logged `entryway.stopped`. Take `<old-deployment-id>` from `platform.deploymentId` in the old node's `entryway.started` line, which you read before the redeploy. Until then two processes of that node are running: the old one still holds the old settings and still counts toward the [connection budget](database.md#connection-budget).
+
+   ```sh
+   railway logs <old-deployment-id> --service <node-service> --lines 50 --json
+   ```
+
+4. Read the new deployment's `entryway.started` line and compare its fingerprint.
+5. Check through the ingress that the new deployment answers: its `instanceId` appears in `x-entryway-instance`.
+6. Repeat for the next node service.
+
+Keep `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=20` or higher: it is in seconds, `SHUTDOWN_TIMEOUT_MS` is in milliseconds, and the first must be larger than the second divided by 1000 (15 seconds for the default `15000`).
+
+### What clients see while nodes restart
+
+- **A node restarted in place (the same container) behind the shipped ingress fails no request while another node is ready.** It answers `/_readyz` with 503 `draining` as soon as its database probe returns (at most `DATABASE_PROBE_TIMEOUT_MS`) and keeps serving for `SHUTDOWN_WITHDRAWAL_MS`, so the ingress withdraws it before it closes. See [What clients see](#what-clients-see) for the other faults.
+- **Flows continue on another node.** Sign-in codes, pending authorizations, refresh tokens and browser sessions live in the database, so a flow started on one node continues on another or on its replacement.
+- **Pending authorizations still expire.** An authorization expires five minutes after it is opened.
+- **A killed node can fail a request.** A node stopped by `SIGKILL` or a crash can fail the request it was serving.
 
 ## When a deploy fails with `SchemaConflict`
 
@@ -558,6 +659,7 @@ Run these checks once after the first deployment:
 
 ## Limits
 
-- **Verified:** two nodes started together on local Docker behind the shipped ingress, under the faults listed in [What clients see](#what-clients-see), by the image smoke check. Adding or removing a node is not exercised.
-- **Not yet verified:** several nodes on Railway. Rolling upgrades and coordinated configuration changes across nodes are not covered.
+- **Verified:** two nodes started together on local Docker behind the shipped ingress, under the faults listed in [What clients see](#what-clients-see), by the image smoke check. Adding or removing a node is not exercised. The configuration changes described in [PDS registry operations](pds-registry.md) (activation, verifier targets, health contacts, keyring rotation) were exercised with two nodes on local Docker, each node recreated with its new settings behind a test router. A restart under traffic was exercised with two nodes on local Docker behind the shipped ingress, each node restarted in place.
+- **Not yet verified:** several nodes on Railway. Release upgrades across nodes are not covered.
+- **Not exercised:** a changed CA bundle; a node that holds both registry keys but still has the old one active; removing a container and creating it again under the same name behind the ingress while requests are flowing; host-role health contacts during a contact change; every node withdrawn for a missing registry key, and its recovery.
 - Forward-only schema migrations: rolling back to an older release after a migration requires restoring a database backup; production backup and restore runbooks are not covered yet.
