@@ -212,7 +212,7 @@ Replacing the ingress container interrupts every client request while it is repl
 
 The image smoke check (`bash tests/support/container-smoke.sh`) runs two nodes behind the shipped ingress and checks these bounds under a continuous request loop. Timings count from the signal or fault:
 
-- **Graceful stop of one node.** Every response comes from a ready node or is a 503 with `Retry-After`; none is a 502 or 504. From 8 seconds after the stop signal, no response is a 503 and none comes from the stopped node.
+- **Graceful stop of one node.** Every response comes from a ready node or is a 503 with `Retry-After`; none is a 504. A request other than GET that the ingress sends to a node within about a millisecond of its stop can be answered 502 once; Entryway did not receive that request, and a client cannot tell this from any other 502, so it treats a 502 on a request that is not idempotent as unknown and checks before it retries. From 8 seconds after the stop signal, no response is a 503 and none comes from the stopped node.
 - **`SIGKILL` of one node.** At most the request that was in flight on it fails. From 8 seconds after the kill, every response is a success, redirect or client error from the survivor.
 - **A node that is alive but not ready**, for example because it lost its database connection: it is withdrawn within 8 seconds, answers nothing afterwards, and rejoins within 10 seconds of recovering. Its `/_health` still answers 200 while it is withdrawn.
 - **No node ready**, for example while PostgreSQL is down: the ingress answers 503 with `Retry-After: 2`, which the smoke check verifies from 8 seconds after the fault. The rest of this bullet follows from the ingress's `lb_try_duration 5s` setting and is not a smoke assertion. Every request waits up to 5 seconds first, because the ingress keeps looking for a ready node. If one becomes ready in that time the request is served, so a short outage can pass without any refusal. A client or monitor with a timeout of 5 seconds or less sees a timeout, not the 503. The wait is not configurable.
@@ -543,5 +543,6 @@ Run these checks once after the first deployment:
 ## Limits
 
 - **Verified:** two nodes started together on local Docker behind the shipped ingress, under the faults listed in [What clients see](#what-clients-see), by the image smoke check. Adding or removing a node is not exercised.
+- A graceful stop under traffic can fail one such request; stopping a node without losing any request is not covered here.
 - **Not yet verified:** several nodes on Railway. Rolling upgrades and coordinated configuration changes across nodes are not covered.
 - Forward-only schema migrations: rolling back to an older release after a migration requires restoring a database backup; production backup and restore runbooks are not covered yet.
