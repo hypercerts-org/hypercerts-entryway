@@ -195,6 +195,23 @@ export function createRegistryBootstrap({
   // follows the bootstrap rule, which this report does not describe.
   const retirement = (hostId) => readRetirementBlockers(db, hostId);
   const sweep = createPdsHealthSweep(db, incidents);
+  // Startup refuses a keyring that lacks a referenced key. Another node can
+  // create that state later, so a multi-node process checks again while it runs.
+  const checkRegistryKeys = async () => {
+    const status = await pdsRegistryKeyStatus(db, registryKeyring);
+    if (status.missingCount === 0) return;
+    lifecycle.markUnusable();
+    console.error(
+      JSON.stringify({
+        event: "registry.keyring.unavailable",
+        code: "PdsRegistryKeyUnavailable",
+        missingCount: status.missingCount,
+        referencedKeyIds: status.referencedKeyIds,
+        instanceId: lifecycle.instanceId,
+        ...instanceLocator,
+      }),
+    );
+  };
   const sweepHealth = () => sweep.run();
   sweepHealth.stop = () => sweep.stop();
   const mail = createMailFeature({
@@ -275,6 +292,7 @@ export function createRegistryBootstrap({
     sampleHealth,
     processHealthNotices,
     sweepHealth,
+    checkRegistryKeys,
     registry,
     checks,
     enrollment,

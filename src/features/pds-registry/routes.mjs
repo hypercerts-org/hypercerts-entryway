@@ -90,6 +90,14 @@ const mappedErrors = new Map([
     ],
   ],
   [
+    "PdsRegistryKeyUnavailable",
+    [
+      503,
+      "PdsRegistryKeyUnavailable",
+      "This node's registry keyring lacks a key that a stored credential needs",
+    ],
+  ],
+  [
     "PdsSuccessorIdentityChanged",
     [
       409,

@@ -49,7 +49,8 @@ let app,
   mail,
   sampleHealth,
   processHealthNotices,
-  sweepHealth;
+  sweepHealth,
+  checkRegistryKeys;
 {
   const runtime = createRegistryBootstrap({
     config,
@@ -62,7 +63,8 @@ let app,
     instanceLocator,
     application: readApplicationIdentity(process.env),
   });
-  ({ sampleHealth, processHealthNotices, sweepHealth } = runtime);
+  ({ sampleHealth, processHealthNotices, sweepHealth, checkRegistryKeys } =
+    runtime);
   await runtime.seedAdmin();
   const serving = (await runtime.phase.read()).phase !== "bootstrap";
   fingerprint = runtime.configFingerprint(
@@ -122,7 +124,8 @@ let repairTimer,
   mailTimer,
   healthTimer,
   healthNoticeTimer,
-  healthSweepTimer;
+  healthSweepTimer,
+  keyringTimer;
 if (sweepHealth) {
   runWorker("pds-health-sweep", sweepHealth);
   healthSweepTimer = setInterval(
@@ -141,6 +144,15 @@ if (sampleHealth) {
   runWorker("pds-health", sampleHealth);
   healthTimer = setInterval(
     () => runWorker("pds-health", sampleHealth),
+    config.pdsHealth.intervalMs,
+  ).unref();
+}
+// One process cannot fall behind itself; only several nodes can disagree
+// about the registry keyring.
+if (config.database.mode === "multi-node") {
+  runWorker("registry-keyring", checkRegistryKeys);
+  keyringTimer = setInterval(
+    () => runWorker("registry-keyring", checkRegistryKeys),
     config.pdsHealth.intervalMs,
   ).unref();
 }
@@ -172,6 +184,7 @@ for (const signal of ["SIGTERM", "SIGINT"])
     clearInterval(healthTimer);
     clearInterval(healthNoticeTimer);
     clearInterval(healthSweepTimer);
+    clearInterval(keyringTimer);
     sampleHealth?.stop();
     sweepHealth?.stop();
     void lifecycle

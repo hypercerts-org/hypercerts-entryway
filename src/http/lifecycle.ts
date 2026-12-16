@@ -35,6 +35,9 @@ export function createLifecycle({
 }) {
   let initialized = false;
   let draining = false;
+  // This process's own configuration can no longer serve the shared state;
+  // only a restart clears it.
+  let unusable = false;
   let activeRequests = 0;
   let notifyIdle: (() => void) | undefined;
   let shutdown: Promise<"complete" | "deadline"> | undefined;
@@ -54,11 +57,11 @@ export function createLifecycle({
     if (idle()) notifyIdle?.();
   };
   const ready = async (selectedProbe = probe) => {
-    if (!initialized || draining) return false;
+    if (!initialized || draining || unusable) return false;
     const usable = await selectedProbe(configuration.probeTimeoutMs).catch(
       () => false,
     );
-    return usable && initialized && !draining;
+    return usable && initialized && !draining && !unusable;
   };
   const unavailable = (request: Request, response: Response) => {
     closeWhenDraining(response);
@@ -138,6 +141,10 @@ export function createLifecycle({
     },
     beginDrain() {
       draining = true;
+    },
+    /** Take this process out of service until it is restarted. */
+    markUnusable() {
+      unusable = true;
     },
     get draining() {
       return draining;

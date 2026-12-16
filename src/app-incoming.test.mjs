@@ -169,7 +169,7 @@ async function application(
       .setIssuedAt(issuedAt)
       .setExpirationTime(issuedAt + (typ === "at+jwt" ? 300 : 3600))
       .sign(await importJWK(jwtJwk, "ES256K"));
-  return { call, bootstrapCall, config, hosts, sign, db, seeded };
+  return { call, bootstrapCall, config, hosts, sign, db, seeded, runtime };
 }
 
 for (const instanceLocator of [
@@ -411,6 +411,77 @@ test("application liveness survives an authority outage while readiness fails", 
   const ready = await call("/_readyz", { method: "GET" });
   assert.equal(ready.status, 503);
   assert.equal(ready.body.status, "unavailable");
+});
+
+test("a node whose keyring lacks a referenced key withdraws itself from both applications", async (t) => {
+  const app = await application(t);
+  const events = [];
+  t.mock.method(console, "error", (line) => events.push(line));
+  const basic = {
+    method: "GET",
+    headers: {
+      authorization: `Basic ${Buffer.from(`admin:${app.config.adminPassword}`).toString("base64")}`,
+    },
+  };
+  await app.runtime.checkRegistryKeys();
+  assert.equal((await app.call("/_readyz", { method: "GET" })).status, 200);
+  assert.equal((await app.call("/_ready", basic)).status, 200);
+  assert.equal((await app.bootstrapCall("/_ready", basic)).status, 200);
+  assert.deepEqual(events, []);
+
+  const [row] = await app.db.read("pds_host_credentials");
+  await app.db.transact(() =>
+    app.db.update(
+      "pds_host_credentials",
+      { key_id: "not-loaded" },
+      eq(app.db.tables.pds_host_credentials.host_id, row.host_id),
+    ),
+  );
+  await app.runtime.checkRegistryKeys();
+  const withdrawn = await app.call("/_readyz", { method: "GET" });
+  assert.equal(withdrawn.status, 503);
+  assert.equal(withdrawn.body.status, "unavailable");
+  assert.equal((await app.call("/_ready", basic)).status, 503);
+  assert.equal((await app.bootstrapCall("/_ready", basic)).status, 503);
+  assert.equal((await app.call("/_health", { method: "GET" })).status, 200);
+  assert.equal(
+    (await app.bootstrapCall("/_health", { method: "GET" })).status,
+    200,
+  );
+  assert.equal(events.length, 1);
+  const event = JSON.parse(events[0]);
+  assert.equal(typeof event.hostname, "string");
+  assert.deepEqual(event, {
+    event: "registry.keyring.unavailable",
+    code: "PdsRegistryKeyUnavailable",
+    missingCount: 1,
+    referencedKeyIds: [
+      ...new Set(
+        [
+          ...(await app.db.read("pds_host_credentials")),
+          ...(await app.db.read("pds_host_credential_requests")),
+        ].map((stored) => stored.key_id),
+      ),
+    ].sort(),
+    instanceId: withdrawn.headers["x-entryway-instance"],
+    hostname: event.hostname,
+  });
+  for (const key of app.seeded.keyring.keys.values())
+    assert.ok(!events[0].includes(key.toString("base64")));
+
+  await app.runtime.checkRegistryKeys();
+  assert.equal((await app.call("/_readyz", { method: "GET" })).status, 503);
+});
+
+test("a node that holds every referenced key stays ready", async (t) => {
+  const app = await application(t);
+  const events = [];
+  t.mock.method(console, "error", (line) => events.push(line));
+  for (let check = 0; check < 3; check++) {
+    await app.runtime.checkRegistryKeys();
+    assert.equal((await app.call("/_readyz", { method: "GET" })).status, 200);
+  }
+  assert.deepEqual(events, []);
 });
 
 test("through the real application, a registry refusal keeps its documented code in the body and the log event", async (t) => {
