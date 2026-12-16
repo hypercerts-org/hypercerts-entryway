@@ -41,8 +41,7 @@ export const refusedWhilePending = [
 
 export type PermittedPendingAction = (typeof permittedWhilePending)[number];
 export type PendingArrivalAction =
-  | PermittedPendingAction
-  | (typeof refusedWhilePending)[number];
+  PermittedPendingAction | (typeof refusedWhilePending)[number];
 
 const permitted: ReadonlySet<string> = new Set(permittedWhilePending);
 

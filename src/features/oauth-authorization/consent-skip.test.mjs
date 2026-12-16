@@ -75,7 +75,7 @@ async function fixture(
       },
       async setAuthorized(_uri, _client, authorizedAccount) {
         authorized.push(authorizedAccount.did);
-        return "authorization-code";
+        return { code: "authorization-code", parameters };
       },
     },
     accountManager: {

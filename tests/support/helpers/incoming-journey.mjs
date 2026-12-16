@@ -91,7 +91,7 @@ export function carFrames(car) {
 export async function malformedCars(car, record) {
   const frames = carFrames(car);
   const { blocks } = await readCarWithRoot(car);
-  const block = blocks.entries().find((entry) => `${entry.cid}` === record.cid);
+  const block = [...blocks].find((entry) => `${entry.cid}` === record.cid);
   const frame = frames
     .slice(1)
     .find(({ data }) => car.subarray(data, data + 36).equals(block.cid.bytes));

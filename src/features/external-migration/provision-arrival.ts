@@ -101,9 +101,7 @@ type ProvisionContext = {
 };
 
 type DestinationStep =
-  | "incoming-creation"
-  | "incoming-reuse-handle"
-  | "incoming-pause";
+  "incoming-creation" | "incoming-reuse-handle" | "incoming-pause";
 
 type InspectedAccount = Awaited<ReturnType<ProvisionBackend["inspect"]>>;
 

@@ -452,8 +452,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         throw invalid("Invalid host configuration or credentials");
 
       const outboundPassword = credentialsInput.outboundPassword as
-        | string
-        | undefined;
+        string | undefined;
       const inboundToken = credentialsInput.inboundToken as string | undefined;
       const reserved = [config.adminPassword].filter(
         (value) => typeof value === "string" && value.length > 0,

@@ -137,7 +137,7 @@ async function fixture(
       },
       async setAuthorized(_uri, _client, account) {
         approved.push(account.did);
-        return "authorization-code";
+        return { code: "authorization-code", parameters };
       },
       async delete() {},
     },

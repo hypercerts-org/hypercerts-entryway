@@ -54,18 +54,16 @@ async function fixture() {
 
 const blockCid = async (car, frame) => {
   const { blocks } = await readCar(car);
-  return blocks
-    .entries()
-    .find((entry) =>
-      car.subarray(frame.data, frame.data + 36).equals(entry.cid.bytes),
-    ).cid;
+  return [...blocks].find((entry) =>
+    car.subarray(frame.data, frame.data + 36).equals(entry.cid.bytes),
+  ).cid;
 };
 
 test("frames cover the header and every block of the CAR", async () => {
   const { car } = await fixture();
   const frames = carFrames(car);
   const { blocks } = await readCar(car);
-  assert.equal(frames.length, blocks.entries().length + 1);
+  assert.equal(frames.length, blocks.size + 1);
   assert.equal(frames[0].start, 0);
   assert.equal(frames.at(-1).end, car.length);
   for (const [index, frame] of frames.entries()) {
@@ -129,7 +127,7 @@ test("the missing record block CAR is every frame except that record's, and stil
     (await readCar(car)).roots.map((root) => `${root}`),
   );
   const cids = async (bytes) =>
-    (await readCar(bytes)).blocks.entries().map(({ cid }) => `${cid}`);
+    [...(await readCar(bytes)).blocks].map(({ cid }) => `${cid}`);
   assert.deepEqual(
     await cids(missingRecordBlock),
     (await cids(car)).filter((cid) => cid !== droppedBlock),

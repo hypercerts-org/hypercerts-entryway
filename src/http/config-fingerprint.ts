@@ -33,8 +33,7 @@ export interface ConfigFingerprintInput {
   /** Check values already computed with keyringCheckValue; the builder never
    * receives key bytes. */
   keyring:
-    | { activeKeyId: string; keyChecks: ReadonlyMap<string, string> }
-    | undefined;
+    { activeKeyId: string; keyChecks: ReadonlyMap<string, string> } | undefined;
   verifier: { fingerprint: VerifierFingerprint } | undefined;
   trust: SigningIdentifiers | undefined;
   plcRecoveryKeyDid: string;
@@ -43,8 +42,7 @@ export interface ConfigFingerprintInput {
   /** The resolved list (trustedClientIds(config)); the builder only hashes it. */
   trustedClientIds: readonly string[];
   healthContacts:
-    | { fleet?: string; hosts?: Record<string, string> }
-    | undefined;
+    { fleet?: string; hosts?: Record<string, string> } | undefined;
 }
 
 export interface ConfigFingerprint {

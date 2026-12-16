@@ -142,6 +142,7 @@ The implemented sign-in path serves established account bindings after email OTP
 Freshness and consent follow explicit policies:
 
 - **Remembered devices.** A remembered device stays fresh for seven days. Stale device authentication returns to email OTP for the selected DID, and the check revalidates the live DID binding before refreshing device membership.
+- **Authorization-code replay.** Exchanging an already-used authorization code fails with `invalid_grant` and revokes the session issued for that code. As in the stock OAuth provider, the replay does not sign the browser out: a fresh remembered device can authorize again without a new email code.
 - **Sensitive console actions.** Account-console changes enforce a separate ten-minute freshness rule on the Better Auth session, renewable via email code (see [Confirm it's you](#confirm-its-you)).
 - **Consent skips.** Client trust uses one Entryway-wide list. Consent is skipped only through the opt-in [signup consent skip](#client-trust-and-signup-consent-skip), provider silent sign-on, or [email-hint sign-on](#email-hint-sign-on). Local public and confidential client tests verify hint acceptance, seven-day freshness, and consent behavior; full ePDS production parity remains open.
 

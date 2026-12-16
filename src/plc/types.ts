@@ -27,12 +27,7 @@ export type KeyPurpose =
   | "pds-repository"
   | "oauth-issuer";
 export type KeyCustodian =
-  | "user"
-  | "entryway"
-  | "pds"
-  | "oauth-issuer"
-  | "operator"
-  | "unknown";
+  "user" | "entryway" | "pds" | "oauth-issuer" | "operator" | "unknown";
 export type KeyLifecycle = "active" | "retired" | "revoked";
 
 export interface PublicKeyInventoryItem {

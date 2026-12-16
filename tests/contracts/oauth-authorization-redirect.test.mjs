@@ -21,7 +21,7 @@ const outcomes = {
 function withoutComments(markup) {
   let text = "";
   let cursor = 0;
-  for (let open = markup.indexOf("<!--"); open !== -1; ) {
+  for (let open = markup.indexOf("<!--"); open !== -1;) {
     text += markup.slice(cursor, open);
     const close = markup.indexOf("-->", open + 4);
     assert.notEqual(close, -1, "unterminated comment in button label");

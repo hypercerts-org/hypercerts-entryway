@@ -114,7 +114,7 @@ async function signin(page, identity, create = false) {
   await record(await page.goto(`${config.issuer}/account`), nodes[0]);
   await expect(page.getByTestId("account-did")).toHaveText(identity.did);
 }
-async function authorize(page, identity, { newProof = false } = {}) {
+async function authorize(page, identity) {
   const login = new URL("/client/login", config.clientUrl);
   login.searchParams.set("identifier", config.issuer);
   login.searchParams.set("prompt", "consent");
@@ -122,24 +122,6 @@ async function authorize(page, identity, { newProof = false } = {}) {
   const form = page.locator('form[action="/auth/consent"]').filter({
     has: page.locator(`input[name="did"][value="${identity.did}"]`),
   });
-  if (newProof) {
-    await expect(
-      page.getByRole("heading", { name: "Sign in to authorize" }),
-    ).toBeVisible();
-    await expect(form).toHaveCount(0);
-    await page.getByLabel("Email address").fill(identity.email);
-    const since = Date.now();
-    await page.getByRole("button", { name: "Send sign-in code" }).click();
-    await expect(
-      page.getByRole("heading", { name: "Check your email" }),
-    ).toBeVisible();
-    const { code } = await waitForMailpitCode({
-      recipient: identity.email,
-      since,
-    });
-    await page.getByLabel("Sign-in code").fill(code);
-    await page.getByRole("button", { name: "Verify code" }).click();
-  }
   await expect(form).toBeVisible();
   await form.getByRole("button", { name: "Allow access" }).click();
   await expect(page.getByTestId("signed-in-did")).toHaveText(identity.did);
@@ -409,7 +391,9 @@ test(`fresh deployment profile ${stage}`, async ({ browser }) => {
       );
       expect(revokedByReplay.status).toBe(400);
       expect(revokedByReplay.body.error).toBe("invalid_grant");
-      await authorize(page, identity, { newProof: true });
+      // A replayed code revokes its session but, as in the stock provider since
+      // @atproto/oauth-provider 0.29, does not sign the browser out.
+      await authorize(page, identity);
       const beforeRevoke = await db.get(
         "client:primary:sessions",
         identity.did,

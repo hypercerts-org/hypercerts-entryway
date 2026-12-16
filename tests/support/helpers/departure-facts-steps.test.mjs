@@ -48,15 +48,12 @@ test("O+ is a separate, wider grant that contains O whole", () => {
 });
 
 test("both scope sets parse with the OAuth scope library the stack uses", () => {
-  // The installed library does not know the Spaces scope and drops it, as a PDS
-  // that does not know a scope drops it from a grant; nothing else is lost.
+  // The installed library knows the Spaces scope, so every token survives.
   for (const scope of [MIGRATION_SCOPE, O_PLUS_SCOPE]) {
     const kept = scopeTokens(normalizeAtprotoOauthScope(scope));
     assert.deepEqual(
       kept.map((token) => decodeURIComponent(token)).sort(),
-      scopeTokens(scope)
-        .filter((token) => token !== SPACES_SCOPE)
-        .sort(),
+      scopeTokens(scope).sort(),
     );
   }
 });

@@ -16,13 +16,12 @@ const lock = read("package-lock.json");
  * a class Entryway exchanges between packages: review it before listing it.
  */
 const reviewedDuplicates = {
-  "@atproto-labs/fetch":
-    "reached only by the test OAuth client; function boundary",
-  "@atproto-labs/fetch-node":
-    "reached only by the test OAuth client; function boundary",
   "@atproto/common": "pre-existing; under @did-plc/* only",
   "@atproto/crypto": "pre-existing; under @did-plc/* only",
-  "@atproto/syntax": "pre-existing; Entryway passes strings, no class crosses",
+  "@atproto/lex-json":
+    "one version nested under each consumer because @atproto/pds holds the root slot; JSON values only, no class crosses",
+  "@atproto/oauth-resolver":
+    "one version nested under oauth-client and oauth-provider; each resolves internally, no instance crosses",
   jose: "pre-existing nested copy",
   multiformats: "pre-existing nested copy",
   zod: "pre-existing; each @atproto package has its own zod 3",

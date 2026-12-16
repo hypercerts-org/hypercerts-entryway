@@ -14,12 +14,10 @@ export function createAuthorityPhase(
     if (rows.length !== 1 || rows[0]?.id !== 1)
       throw new Error("AuthorityPhaseConflict");
     const row = rows[0];
-    if (
-      !(
-        (row.phase === "bootstrap" && row.generation === 1) ||
-        (row.phase === "registry-serving" && row.generation === 2)
-      )
-    )
+    if (!(
+      (row.phase === "bootstrap" && row.generation === 1) ||
+      (row.phase === "registry-serving" && row.generation === 2)
+    ))
       throw new Error("AuthorityPhaseConflict");
     return { phase: row.phase, generation: row.generation };
   }

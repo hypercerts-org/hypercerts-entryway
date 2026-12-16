@@ -14,8 +14,7 @@ export const incomingCreationMethod =
   "com.atproto.server.createAccount" as const;
 
 export type IncomingMethod =
-  | typeof incomingHandoffMethod
-  | typeof incomingCreationMethod;
+  typeof incomingHandoffMethod | typeof incomingCreationMethod;
 
 /** Verified, secret-free facts. Replay admission of these facts stays with the
  * caller's fenced storage transaction; this verifier consumes nothing. */

@@ -416,8 +416,7 @@ export function createRegistration({
     pds: PlacedPds,
   ): Promise<AccountRow> => {
     let reservation:
-      | Awaited<ReturnType<Context["placement"]["reserve"]>>
-      | undefined;
+      Awaited<ReturnType<Context["placement"]["reserve"]>> | undefined;
     const reserve = async () => {
       reservation = await placement.reserve(
         ownership.currentClaim!,
@@ -500,8 +499,7 @@ export function createRegistration({
     }
     // Recovery reuses custody selected before allocation, not deployment defaults.
     const savedIntent = (await db.get("registration:intents", email)) as
-      | (RegistrationInput & { rotationKeys: string[] })
-      | null;
+      (RegistrationInput & { rotationKeys: string[] }) | null;
     if (
       !savedIntent?.rotationKeys ||
       savedIntent.recoveryKey !== (recoveryKey ?? null)

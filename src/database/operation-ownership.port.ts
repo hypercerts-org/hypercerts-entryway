@@ -58,10 +58,7 @@ export interface ExternalAttempt extends ExternalAttemptInput {
   readonly workerId: string;
   readonly fence: number;
   readonly state:
-    | "dispatched"
-    | "acknowledged"
-    | "recovery-approved"
-    | "rejected";
+    "dispatched" | "acknowledged" | "recovery-approved" | "rejected";
   /** Explicitly projected public result only; never credentials or raw responses. */
   readonly result: unknown;
   readonly recovery: RecoveryAuthorization | null;
