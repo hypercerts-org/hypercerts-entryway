@@ -4,7 +4,7 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 : "${SANDBOX_CHECKOUT:?}" "${SANDBOX_PROJECT:?}"
 source "$root/tests/support/rootless-docker.sh"
 mode=${1:-bootstrap}
-[[ "$mode" == bootstrap || "$mode" == stock-check || "$mode" == operator ]] || exit 2
+[[ "$mode" == bootstrap || "$mode" == stock-check || "$mode" == operator || "$mode" == skew ]] || exit 2
 export REGISTRY_BOOTSTRAP_DATABASE="registry_bootstrap_$(date +%s)_$$"
 base=(-f "$SANDBOX_CHECKOUT/compose.yaml" -f "$root/tests/atmosphere/stacks/incoming-source-mail.yaml")
 registry=(-f "$root/tests/atmosphere/stacks/registry-bootstrap.yaml")
@@ -40,11 +40,13 @@ registry_origin=$(node --input-type=module -e 'import {readFileSync} from "node:
 export REGISTRY_TEST_DNS=$(node --input-type=module -e 'import {readFileSync} from "node:fs"; const access=JSON.parse(readFileSync(process.argv[1],"utf8")); console.log(access.network.dnsAddress)' "$SANDBOX_CHECKOUT/access.json")
 gateway=$(node --input-type=module -e 'import {readFileSync} from "node:fs"; const access=JSON.parse(readFileSync(process.argv[1],"utf8")); console.log(access.network.httpsGatewayAddress)' "$SANDBOX_CHECKOUT/access.json")
 compose up -d --wait entryway-postgres
-compose build test
+if [[ "${ENTRYWAY_NO_BUILD:-0}" != 1 && "${ENTRYWAY_PREBUILT_RUNTIME:-0}" != 1 ]]; then
+  compose build test
+fi
 # Verify the fixture boundary and callers inside the candidate image before use.
-fixture_files=(tests/atmosphere/registry-http.mjs tests/atmosphere/registry-bootstrap.mjs tests/atmosphere/registry-operator.mjs tests/atmosphere/registry-stock-check.mjs tests/atmosphere/registry-serving.mjs tests/atmosphere/registry-serving-browser.mjs tests/atmosphere/registry-stale.mjs tests/atmosphere/registry-shipped-ingress.mjs)
+fixture_files=(tests/atmosphere/registry-http.mjs tests/atmosphere/registry-bootstrap.mjs tests/atmosphere/registry-operator.mjs tests/atmosphere/registry-stock-check.mjs tests/atmosphere/registry-serving.mjs tests/atmosphere/registry-serving-browser.mjs tests/atmosphere/registry-stale.mjs tests/atmosphere/registry-shipped-ingress.mjs tests/atmosphere/registry-skew.mjs)
 expected=$(cd "$root" && sha256sum "${fixture_files[@]}")
-actual=$(docker --context "$DOCKER_CONTEXT" run --rm --entrypoint sha256sum "$SANDBOX_PROJECT:local" "${fixture_files[@]}")
+actual=$(docker --context "$DOCKER_CONTEXT" run --rm --entrypoint sha256sum "${ENTRYWAY_RUNTIME_IMAGE:-$SANDBOX_PROJECT:local}" "${fixture_files[@]}")
 [[ "$actual" == "$expected" ]] || { echo 'Candidate fixture image mismatch' >&2; exit 1; }
 echo 'candidate-fixture-image=verified'
 compose run --rm --no-deps configure
@@ -60,6 +62,26 @@ compose up -d --no-deps --wait entryway-ingress
 compose run --rm --no-deps test node tests/atmosphere/pds-health-network.mjs
 if [[ "$mode" == stock-check ]]; then
   compose run --rm --no-deps -e SERVICE_CONFIG_PATH=/config/bootstrap.json -e "REGISTRY_TEST_ENTRYWAY_ORIGIN=$registry_origin" test node tests/atmosphere/registry-stock-check.mjs
+  exit 0
+fi
+if [[ "$mode" == skew ]]; then
+  # Configuration skew between two serving nodes, on its own fresh authority.
+  # Both nodes start from the same inputs; a later step changes one node's.
+  compose stop bootstrap-a bootstrap-b
+  export REGISTRY_BOOTSTRAP_DATABASE="registry_skew_$(date +%s)_$$"
+  compose exec -T entryway-postgres createdb -U authority_owner "$REGISTRY_BOOTSTRAP_DATABASE"
+  skew_compose() { docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" "${base[@]}" "${registry[@]}" -f "$root/tests/atmosphere/stacks/registry-serving.yaml" -f "$root/tests/atmosphere/stacks/registry-skew.yaml" "$@"; }
+  skew() { skew_compose run --rm --no-deps -e "REGISTRY_TEST_ENTRYWAY_ORIGIN=$registry_origin" test node tests/atmosphere/registry-skew.mjs "$@"; }
+  # Stop one node and start it again with the inputs exported at this moment.
+  roll() { skew_compose stop "$1" && skew_compose up -d --no-deps --wait "$1"; }
+  skew_compose up -d --no-deps --wait bootstrap-a bootstrap-b
+  skew_compose run --rm --no-deps -e "REGISTRY_TEST_ENTRYWAY_ORIGIN=$registry_origin" -e "REGISTRY_TEST_DATABASE_URL=postgresql://authority_owner@entryway-postgres/$REGISTRY_BOOTSTRAP_DATABASE" test node tests/atmosphere/registry-serving.mjs activate
+  skew activation-stale
+  roll bootstrap-a
+  skew activation-one-restarted
+  roll bootstrap-b
+  skew activation-converged
+  skew_compose run --rm --no-deps -e "REGISTRY_TEST_ENTRYWAY_ORIGIN=$registry_origin" test node tests/atmosphere/registry-serving.mjs verify
   exit 0
 fi
 compose run --rm --no-deps test node tests/atmosphere/registry-bootstrap-startup.mjs

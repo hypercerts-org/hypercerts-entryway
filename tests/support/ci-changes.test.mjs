@@ -11,6 +11,7 @@ test("non-PR events and run-full-ci label always select the full suite", () => {
     assert.equal(plan.full, true);
     assert.deepEqual(plan.database_domains, allDomains);
     assert.equal(plan.run_profiles, true);
+    assert.equal(plan.run_rollout, true);
     assert.equal(plan.run_transfer_helpers, true);
   }
   const labeled = classifyChanges({
@@ -40,6 +41,7 @@ test("docs-only PR skips all Docker and live AiaB jobs", () => {
   assert.equal(plan.run_browser_oauth, false);
   assert.equal(plan.run_registry, false);
   assert.equal(plan.run_incoming, false);
+  assert.equal(plan.run_rollout, false);
   assert.equal(plan.run_profiles, false);
   assert.equal(plan.run_transfer_helpers, false);
 });
@@ -65,6 +67,7 @@ test("registry-only PR runs registry DB domain and registry E2E", () => {
   assert.deepEqual(plan.database_domains, ["registry"]);
   assert.equal(plan.run_registry, true);
   assert.equal(plan.run_browser_oauth, true);
+  assert.equal(plan.run_rollout, true);
   assert.equal(plan.run_incoming, false);
   assert.equal(plan.run_profiles, false);
 });
@@ -159,4 +162,41 @@ test("shared core and unknown paths fail closed to the full suite", () => {
     assert.equal(plan.full, true, file);
     assert.deepEqual(plan.database_domains, allDomains, file);
   }
+});
+
+test("a change to the rollout tests runs the rollout gate and nothing wider", () => {
+  for (const file of [
+    "tests/atmosphere/registry-skew.mjs",
+    "tests/atmosphere/stacks/registry-skew.yaml",
+  ]) {
+    const plan = classifyChanges({ event: "pull_request", files: [file] });
+    assert.equal(plan.full, false, file);
+    assert.equal(plan.run_rollout, true, file);
+    assert.equal(plan.run_build_images, true, file);
+    assert.equal(plan.run_image_smoke, true, file);
+    assert.equal(plan.run_registry, false, file);
+    assert.equal(plan.run_database_pg, false, file);
+    assert.equal(plan.run_profiles, false, file);
+  }
+});
+
+test("a change to the config fingerprint stays fail-closed to the full suite", () => {
+  const plan = classifyChanges({
+    event: "pull_request",
+    files: ["src/http/config-fingerprint.ts"],
+  });
+  assert.equal(plan.full, true);
+  assert.equal(plan.run_rollout, true);
+});
+
+test("a shared file next to the rollout tests still selects everything", () => {
+  const plan = classifyChanges({
+    event: "pull_request",
+    files: [
+      "tests/atmosphere/registry-skew.mjs",
+      "tests/support/run-registry-bootstrap.sh",
+    ],
+  });
+  assert.equal(plan.full, true);
+  assert.equal(plan.run_rollout, true);
 });

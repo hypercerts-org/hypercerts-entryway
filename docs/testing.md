@@ -90,6 +90,7 @@ Run all commands from the repository root. `npm run test:e2e:atmosphere` is an o
 | `./tests/local.sh registry-mode-change` | Stock-to-staged mode change mechanics on stock hosts (CI) |
 | `./tests/local.sh registry-rotation` | Outbound password, inbound token, and keyring rotation (CI) |
 | `./tests/local.sh fresh-group registry-placement-two-node` | Concurrent placement and drain race on two-node PostgreSQL (local) |
+| `./tests/local.sh fresh-group registry-skew` | Configuration skew between two serving PostgreSQL nodes: activation with one node not restarted (CI job `registry-skew`) |
 | `./tests/local.sh fresh-group registry-drain` | Full drain `pds1` -> `pds2`, restart, retention release, and retire (local) |
 | `./tests/local.sh fresh-group registry-drain-cancel` | Stopped source, `drain-cancel`, `enable`, and second drain run (local) |
 | `./tests/local.sh incoming-mode-change` | Mode change with an active staged migration across restart (local) |
@@ -122,6 +123,10 @@ Per-PR CI job `registry` runs three steps in order (rotation last because it rew
 - **`registry-placement`** (`accounts`, `drained`, `unhealthy`, `recovered`): verifies implicit signup lands on the highest-priority host, explicit host selection works, drained or stopped hosts are skipped (explicit requests return `PdsLifecycleIneligible`), and a recovered host re-enters placement automatically.
 - **`registry-mode-change`**: moves `pds1` from stock to staged and back via `stage-successor`, `check`, and `promote`. Verifies `PdsModeChangeBlocked` during unfinished work, `ArrivalDestinationChanged` for stale unclaimed offers, and clean completion of a fresh stock arrival. CI uses stock hosts where the mode flag is Entryway's registry declaration only (`fixture-declaration=configurationApplied`).
 - **`registry-rotation`**: rotates `pds2`'s outbound admin password and inbound callback token via successor revisions, verifies `revoke-callback` revokes the token across every revision of the host, and rotates Entryway's registry keyring via `rewrap` across restarts.
+
+Per-PR CI job `registry-skew` runs one gate on its own sandbox:
+
+- **`registry-skew`**: runs two nodes on an isolated PostgreSQL authority inside the sandbox. After activation both nodes report `fingerprint.authority` `bootstrap` while `authorityPhase` is `registry-serving`; after one restart only `authority` differs between the nodes; after both restart the digests match. The ingress behaviour in the same window is covered by `fresh-group registry-bootstrap`, which stays a local target; this gate runs in CI.
 
 Local and release acceptance targets (not run in per-PR CI; run one at a time in a fresh project):
 
@@ -249,7 +254,8 @@ node tests/browser/support/visual-gallery.mjs \
    - `unit-tests` runs `npm run test:unit` (parallel SQLite/offline contracts) and `npm run test:incoming-reconciliation`.
    - `transfer-helpers` runs `npm run test:transfer-helpers` when selected by `changes`.
    - `database-pg` runs PostgreSQL database contract domains in parallel against a GitHub Actions `postgres:16.15-alpine3.24` service container.
-   - Live sandbox jobs (`browser-account`, `browser-oauth`, `migration`, `faults`, `process-crash`, `registry`, `incoming-journey`, `incoming-failures`, and `profiles` — including `postgresql-profile`) reuse the built images and `aiab` binary, run in parallel, and register every owned project in a manifest (`scripts/ci-ownership.py`) for guaranteed `always()` cleanup. `profiles-assert` verifies the three deployment profile reports natively on Node.js 24. The `image` job runs `tests/support/container-smoke.sh` (the sole live check outside AiaB).
+   - Live sandbox jobs (`browser-account`, `browser-oauth`, `migration`, `faults`, `process-crash`, `registry`, `registry-skew`, `incoming-journey`, `incoming-failures`, and `profiles` — including `postgresql-profile`) reuse the built images and `aiab` binary, run in parallel, and register every owned project in a manifest (`scripts/ci-ownership.py`) for guaranteed `always()` cleanup. `profiles-assert` verifies the three deployment profile reports natively on Node.js 24. The `image` job runs `tests/support/container-smoke.sh` (the sole live check outside AiaB).
+   - `registry-skew` runs when a pull request touches the registry, keyring or verifier code or the rollout tests (`run_rollout` in `scripts/ci-changes.mjs`), and on every full run.
 4. `ci-gate` aggregates every downstream job so branch protection needs a single required check.
 
 ### Native checks

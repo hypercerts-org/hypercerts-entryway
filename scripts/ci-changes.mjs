@@ -106,7 +106,21 @@ const RULES = [
       database_pg: true,
       domains: ["registry"],
       registry: true,
+      rollout: true,
       browser_oauth: true,
+      build_images: true,
+    },
+  },
+  {
+    // Files owned by the multi-node rollout tests.
+    name: "rollout",
+    patterns: [
+      /^tests\/atmosphere\/registry-skew\.mjs$/,
+      /^tests\/atmosphere\/stacks\/registry-skew\.yaml$/,
+    ],
+    enable: {
+      rollout: true,
+      image_smoke: true,
       build_images: true,
     },
   },
@@ -202,6 +216,7 @@ function fullSuite(reason) {
     run_registry: true,
     run_incoming: true,
     run_profiles: true,
+    run_rollout: true,
   };
 }
 
@@ -217,6 +232,7 @@ const RULE_FLAG_MAP = [
   ["registry", "run_registry"],
   ["incoming", "run_incoming"],
   ["profiles", "run_profiles"],
+  ["rollout", "run_rollout"],
 ];
 
 function applyRuleEnable(plan, enable) {
@@ -280,6 +296,7 @@ export function classifyChanges({ event = "", files = [], labels = [] } = {}) {
     run_registry: false,
     run_incoming: false,
     run_profiles: false,
+    run_rollout: false,
   };
 
   for (const file of normalized) {

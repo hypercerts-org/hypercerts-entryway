@@ -56,6 +56,14 @@ test("registry fixture requests require the controller origin and exact route an
     assert.equal(requests.length, 1);
     assert.equal(requests[0].url, `${origin}/admin/pds-registry/hosts`);
     assert.equal(requests[0].options.redirect, "error");
+    await registryRequest(origin, "/_ready", { method: "GET" }, origin);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].url, `${origin}/_ready`);
+    assert.throws(
+      () => registryRequest(origin, "/_ready", { method: "POST" }, origin),
+      /InvalidRegistryTestRoute/,
+    );
+    assert.equal(requests.length, 2);
   } finally {
     globalThis.fetch = originalFetch;
   }
