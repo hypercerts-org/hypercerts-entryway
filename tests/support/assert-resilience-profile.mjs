@@ -227,10 +227,12 @@ async function evaluateShippedIngress() {
   };
   const graceful = between(at["graceful-stop"], at["graceful-rejoin"]);
   const bounds = {
+    // The loop probes /_readyz, which returns 503 without Retry-After while
+    // draining; an ingress refusal (no instance header) still requires Retry-After.
     gracefulStop:
       graceful.every((row) =>
         row.status === 503
-          ? row.retryAfter !== null
+          ? row.instance === stopped || row.retryAfter !== null
           : ![0, 502, 504].includes(row.status),
       ) && settled(at["graceful-stop"], at.kill, [survivor, restarted[0]]),
     kill:
@@ -246,9 +248,12 @@ async function evaluateShippedIngress() {
     rejoin:
       within10s(
         at["graceful-rejoin"],
-        (row) => row.instance === restarted[0],
+        (row) => row.status === 200 && row.instance === restarted[0],
       ) &&
-      within10s(at["kill-rejoin"], (row) => row.instance === restarted[1]) &&
+      within10s(
+        at["kill-rejoin"],
+        (row) => row.status === 200 && row.instance === restarted[1],
+      ) &&
       within10s(at["database-start"], (row) => row.status === 200),
   };
   const instances = [
