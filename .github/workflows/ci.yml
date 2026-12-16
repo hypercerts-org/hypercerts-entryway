@@ -835,6 +835,56 @@ jobs:
             python3 scripts/ci-ownership.py cleanup "$CI_OWNERSHIP_MANIFEST"
           fi
 
+  rolling-restart:
+    needs: [changes, checks, build-images]
+    if: needs.changes.outputs.run_rollout == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      SOURCE_CHECKOUT: ${{ github.workspace }}
+      SANDBOX_PROJECT: hypercerts-entryway-ci-rolling-${{ github.run_id }}-${{ github.run_attempt }}
+      SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-rolling-${{ github.run_id }}-${{ github.run_attempt }}
+      ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-rolling-${{ github.run_id }}-${{ github.run_attempt }}/reports
+      CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-rolling-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
+      ENTRYWAY_RUNTIME_IMAGE: entryway-ci-runtime:local
+      ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
+      ENTRYWAY_PREBUILT_RUNTIME: "1"
+      TEST_IMAGES: browser
+      DATABASE_BACKEND: postgresql
+      DEPLOYMENT_MODE: multi-node
+      ENTRYWAY_PROFILE_NODE_COUNT: "2"
+      DATABASE_URL: postgresql://authority_owner@entryway-postgres/account_authority
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.22.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-shared-runtime
+          path: ${{ runner.temp }}/ci-bundle
+      - name: Load shared images and verify standard hosted Docker
+        run: *load-shared-runtime
+      - name: Register owned project before provisioning
+        run: |
+          python3 scripts/ci-ownership.py init "$CI_OWNERSHIP_MANIFEST"
+          python3 scripts/ci-ownership.py register "$CI_OWNERSHIP_MANIFEST" "$SANDBOX_CHECKOUT" "$SANDBOX_PROJECT"
+          mkdir -p "$SANDBOX_CHECKOUT" "$ACCEPTANCE_REPORT_DIR"
+      - name: Configure sandbox
+        run: bash tests/local.sh prepare
+      - name: Start sandbox and enroll registry
+        run: bash tests/local.sh up
+      - name: Staggered restart of two nodes under traffic
+        run: bash tests/local.sh rolling-restart-two-node
+      - name: Clean only recorded projects and children
+        if: always()
+        run: |
+          if test -f "$CI_OWNERSHIP_MANIFEST"; then
+            python3 scripts/ci-ownership.py cleanup "$CI_OWNERSHIP_MANIFEST"
+          fi
+
   ci-gate:
     name: CI Gate
     if: always()
@@ -859,6 +909,7 @@ jobs:
         profiles,
         profiles-assert,
         registry-skew,
+        rolling-restart,
       ]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

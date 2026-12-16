@@ -22,6 +22,7 @@ EXPECTED_LIVE_JOBS = {
     "process-crash",
     "registry",
     "registry-skew",
+    "rolling-restart",
     "incoming-journey",
     "incoming-failures",
     "public-return",
@@ -166,7 +167,7 @@ esac
                      "run: bash tests/local.sh _public-return-roundtrip-run",
                      "ci-ownership.py cleanup"]:
             self.assertIn(step, public_ret)
-        skew = block(workflow, "\n  registry-skew:\n", "\n  ci-gate:\n")
+        skew = block(workflow, "\n  registry-skew:\n", "\n  rolling-restart:\n")
         steps = ["ci-ownership.py register",
                  "run: bash tests/local.sh prepare", "run: bash tests/local.sh up",
                  "run: bash tests/local.sh registry-skew", "if: always()",
@@ -175,11 +176,23 @@ esac
         self.assertEqual(positions, sorted(positions))
         self.assertIn("needs.changes.outputs.run_rollout == 'true'", skew)
         self.assertIn("needs: [changes, checks, build-images]", skew)
+        rolling = block(workflow, "\n  rolling-restart:\n", "\n  ci-gate:\n")
+        steps = ["ci-ownership.py register",
+                 "run: bash tests/local.sh prepare", "run: bash tests/local.sh up",
+                 "run: bash tests/local.sh rolling-restart-two-node", "if: always()",
+                 "ci-ownership.py cleanup"]
+        positions = [rolling.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        for setting in ["needs.changes.outputs.run_rollout == 'true'",
+                        "DEPLOYMENT_MODE: multi-node",
+                        'ENTRYWAY_PROFILE_NODE_COUNT: "2"',
+                        "DATABASE_BACKEND: postgresql"]:
+            self.assertIn(setting, rolling)
         gate = workflow.split("\n  ci-gate:\n", 1)[1]
         for job in ["changes", "checks", "unit-tests", "transfer-helpers",
                     "database-pg", "browser-account", "browser-oauth",
                     "migration", "faults", "process-crash", "registry", "incoming-journey",
-                    "incoming-failures", "public-return", "profiles", "profiles-assert", "registry-skew", "image"]:
+                    "incoming-failures", "public-return", "profiles", "profiles-assert", "registry-skew", "rolling-restart", "image"]:
             self.assertIn(job, gate)
 
     def test_incoming_failure_phases_and_restart_proof(self):
@@ -469,6 +482,26 @@ esac
         self.assertIn("main-keyring=unchanged", runner)
         self.assertIn("main-keyring=changed", runner)
 
+    def test_rolling_restart_is_selectable_and_restarts_one_node_at_a_time(self):
+        source = Path(__file__).resolve().parents[2]
+        local = (source / "tests/local.sh").read_text()
+        top = block(local, "case \"$command\" in\n  fresh|", "\n")
+        group = block(local, "    for step in \"$@\"; do\n      case \"$step\" in\n", "\n")
+        usage = block(local, "Usage: ", "\n")
+        for where in [top, group, usage]:
+            self.assertRegex(where, r"(?<![a-z-])rolling-restart-two-node(?![a-z-])")
+        self.assertIn('"$step" == account-lifecycle-two-node || "$step" == rolling-restart-two-node || "$step" == registry-placement-two-node ]]; then', local)
+        target = block(local, "\n  rolling-restart-two-node)\n", "\n    ;;\n")
+        increasing(target, ["rolling-restart-loop.mjs", "ROLLING_RESTART_TWO_NODE=1",
+                            "roll_node entryway first", "roll_node entryway-replica second",
+                            'wait "$browser_pid"', "rolling-restart-verdict.mjs"])
+        roll = block(target, "    roll_node() {\n", "\n    }\n")
+        self.assertIn("wait_profile_ingress_ready", roll)
+        self.assertIn("RESTART_NOT_OBSERVED", roll)
+        self.assertRegex(target, r"trap '[^']*rolling_cleanup[^']*' EXIT")
+        self.assertEqual(local.count("wait_profile_ingress_ready() {"), 1)
+        self.assertLess(local.index("wait_profile_ingress_ready() {"), local.index("\n  registry-enroll)\n"))
+
     def test_registry_skew_gate_is_selectable_and_ordered(self):
         source = Path(__file__).resolve().parents[2]
         local = (source / "tests/local.sh").read_text()
@@ -624,7 +657,8 @@ esac
                    "tests/support/registry-request-hook.test.mjs",
                    "tests/atmosphere/project-incoming-access.test.mjs",
                    "tests/atmosphere/registry-http.test.mjs",
-                   "tests/support/registry-admin.test.mjs"]
+                   "tests/support/registry-admin.test.mjs",
+                   "tests/support/rolling-restart-verdict.test.mjs"]
         self.assertEqual(package["scripts"]["test:incoming-helpers"].split(),
                          ["node", "--test", *helpers])
         workflow = (source / ".github/workflows/ci.yml").read_text()
