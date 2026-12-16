@@ -123,9 +123,29 @@ export function snapshotPdsRegistryVerifier(verifier) {
     ]),
   );
   const ca = Buffer.from(verifier.ca);
+  const sha256 = (value) => createHash("sha256").update(value).digest("hex");
+  const sorted = [...entries].sort(([a], [b]) => Number(a > b) - Number(a < b));
+  const targetsDigest = sha256(
+    JSON.stringify(["pds-registry-targets", 1, sorted]),
+  );
+  const caDigest = sha256(ca);
+  const fingerprint = Object.freeze({
+    digest: sha256(
+      JSON.stringify([
+        "pds-registry-verifier-snapshot",
+        1,
+        targetsDigest,
+        caDigest,
+      ]),
+    ),
+    targetsDigest,
+    caDigest,
+    origins: entries.size,
+  });
   const targets = Object.freeze({ get: (origin) => entries.get(origin) });
   const snapshot = {
     targets,
+    fingerprint,
     get ca() {
       return Buffer.from(ca);
     },

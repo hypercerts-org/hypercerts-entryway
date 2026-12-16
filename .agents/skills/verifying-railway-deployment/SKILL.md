@@ -13,7 +13,7 @@ You compare what the operator pasted with what the repository says it should be.
 - Run no `railway` command at all. In particular never run a command that changes Railway state: `railway up`, `railway redeploy`, `railway variable set`, `railway service delete`, `railway environment edit`, `railway add`, `railway domain`, `railway connect`. Never run `railway variable list` or anything else whose output holds secrets.
 - Never ask for, print or summarise `ADMIN_PASSWORD`, `DATABASE_URL`, any `*_SECRET`, `JWT_SIGNING_KEY_JWK`, `PLC_ROTATION_KEY_HEX`, registry keyring content, SMTP credentials, cookies, tokens or an `Authorization` header. If the operator pastes one, say so without repeating it and recommend rotating it.
 - Read repository files at the commit the operator named, without switching branches: `git show <commit>:<path>`. If the pasted commit is missing or not in the repository, every `Reference` is provisional; say so.
-- `instanceId`, host names, deployment IDs, request IDs, status codes and header names are not secrets.
+- `instanceId`, host names, deployment IDs, request IDs, status codes, header names, fingerprint digests and secret check values are not secrets.
 - A verdict is about what was pasted. `not observed` is a valid verdict; never infer a pass.
 - Every observation should start with its date, source commit, Railway CLI version, environment and node count. The date is part of the header: if it is missing, ask for it and say so above the table. Questions about a single non-secret variable (for example the value of `CLIENT_IP_HEADERS` on the ingress) are allowed; ask for that variable by name, never for a listing.
 
@@ -23,7 +23,7 @@ Read these at the commit the operator names. Do not rely on values remembered fr
 
 | Topic | Read |
 | --- | --- |
-| `/_ready` `instance` object, both phases | `src/http/instance-status.ts`; the handlers `src/app.mjs` (serving) and `src/compose-registry-bootstrap.mjs` (bootstrap); [Observe](../../../docs/deployment.md#observe) |
+| `/_ready` `instance` object, both phases | `src/http/instance-status.ts`; `src/http/config-fingerprint.ts`; the handlers `src/app.mjs` (serving) and `src/compose-registry-bootstrap.mjs` (bootstrap); [Observe](../../../docs/deployment.md#observe) |
 | Log event names and fields | `src/main.mjs` (`entryway.started`, `entryway.stopped`, `worker.failed`, `entryway.stop.failed`); [Observe](../../../docs/deployment.md#observe) |
 | Ingress variables and defaults | `ingress/Caddyfile`, `ingress/entrypoint.sh`; the ingress variable table under [Deploy on Railway](../../../docs/deployment.md#deploy-on-railway) |
 | Failover and withdrawal bounds | `tests/support/container-smoke-multi-node.sh` (sourced by `tests/support/container-smoke.sh`); [What clients see](../../../docs/deployment.md#what-clients-see) |
@@ -47,7 +47,7 @@ Development environment: all seven. Production confirmation: only the non-disrup
 
 ## 4. How to compare
 
-- Parse the pasted `/_ready` JSON. The serving phase's keys come from `src/http/instance-status.ts` and the `/_ready` handler; the bootstrap phase answers only `instance`. Flag a missing or extra key, and a `platform` key that is present but empty.
+- Parse the pasted `/_ready` JSON. The serving phase's keys come from `src/http/instance-status.ts` and the `/_ready` handler; both phases also answer `fingerprint` and `authorityPhase`; the bootstrap phase answers nothing else. Flag a missing or extra key, and a `platform` key that is present but empty.
 - Match `instance.instanceId` to the pasted `x-entryway-instance` header and to one `entryway.started` line. A restarted node has a new ID, so compare only lines from the same deployment.
 - Classify every pasted status line against the bounds in the guide and the multi-node smoke steps. Quote the bound from the file, not from memory. Judge a stop time only against the stop signal, and a held refusal of about `lb_try_duration` in 3b as expected, not a gap.
 - Compute the connection formula from the pasted numbers; the superuser-reserved and operator-session terms are the operator's to state. If a term is missing or the node count is not stated as peak, item 6 is `not observed`, with the missing term as the next observation.

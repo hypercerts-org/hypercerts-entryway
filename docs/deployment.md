@@ -444,7 +444,7 @@ Use these endpoints, admin pages, and structured logs to monitor a running deplo
 
 - **Liveness.** `GET /_health` returns `{"status":"ok","role":…}` (`registry-bootstrap` before activation, `entryway` afterward).
 - **Readiness.** `GET /_readyz` returns HTTP 200 `ready`, or HTTP 503 `unavailable` or `draining`. Railway gates deploys on it.
-- **Operator status.** `GET /_ready` requires `ADMIN_PASSWORD` in both phases and answers a bare 401 without it (429 after 60 rejected credentials from one client address within 15 minutes, per process; valid requests are not counted). Its `instance` object names the process that answered: `instanceId` (equal to the `x-entryway-instance` response header and to the `instanceId` in that process's `entryway.started` log line), `deploymentMode`, `hostname`, and `platform` with `replicaId` and `deploymentId` when Railway sets `RAILWAY_REPLICA_ID` or `RAILWAY_DEPLOYMENT_ID`. Before activation the response is only `{"instance":{…}}`; afterward it also carries `status`, `schema`, `pending`, and `custody`:
+- **Operator status.** `GET /_ready` requires `ADMIN_PASSWORD` in both phases and answers a bare 401 without it (429 after 60 rejected credentials from one client address within 15 minutes, per process; valid requests are not counted). Its `instance` object names the process that answered: `instanceId` (equal to the `x-entryway-instance` response header and to the `instanceId` in that process's `entryway.started` log line), `deploymentMode`, `hostname`, and `platform` with `replicaId` and `deploymentId` when Railway sets `RAILWAY_REPLICA_ID` or `RAILWAY_DEPLOYMENT_ID`. In both phases the response carries `instance`, `fingerprint` and `authorityPhase`; after activation it also carries `status`, `schema`, `pending`, and `custody`:
 
   ```sh
   curl -fsS -u "admin:$ADMIN_PASSWORD" https://entryway.example.org/_ready
@@ -456,9 +456,24 @@ Use these endpoints, admin pages, and structured logs to monitor a running deplo
   {"instance":{"instanceId":"00000000-0000-4000-8000-000000000000","deploymentMode":"multi-node","hostname":"entryway-b","platform":{"replicaId":"replica-1","deploymentId":"deployment-1"}}}
   ```
 
+  The `fingerprint` object reports what this process loaded at start; it never changes while the process runs. Its parts:
+
+  - `digest`: one SHA-256 over every part below.
+  - `application`: `version`, and `revision` when `RAILWAY_GIT_COMMIT_SHA` is a 40-character commit.
+  - `schema`: `backend`, `identity`, `migrations` and `head` of the database schema this release expects.
+  - `authority`: the application this process mounted, `bootstrap` or `registry-serving`.
+  - `keyring`: `activeKeyId`, the sorted `keyIds` it loaded, and `keyChecks`, one 12-character check value per loaded registry key. The check value is a one-way keyed function of the key bytes, so two nodes that hold the same key ID with different key bytes differ; equal `keyIds` alone do not show equal keys.
+  - `verifier`: `digest`, `targetsDigest`, `caDigest` (the SHA-256 that `sha256sum` prints for the CA file) and the number of `origins`.
+  - `signing`: the public identifiers `issuer`, `serviceDid`, `jwtPublicKeyHex`, `plcRotationKeyDid` and `plcRecoveryKeyDid`; `null` when the issuer or a key setting is unusable.
+  - `secrets`: `dpop` and `session`, 12-character check values derived from `OAUTH_DPOP_SECRET` and `BETTER_AUTH_SECRET` with a one-way keyed function, never the secrets. Each is `null` when the secret is not 64 hexadecimal characters with at least 10 distinct characters, as `scripts/generate-secrets.mjs` produces; nothing derived from such a secret is published, so the fingerprint cannot show whether nodes agree on it.
+  - `clients.trustedDigest`: the trusted-client list as resolved, including the default built from `OAUTH_CLIENT_URL`.
+  - `healthContacts.digest`: a plain SHA-256 of the contact list. It shows a difference between nodes; someone who can read it could confirm a guessed list.
+
+  Nodes that report the same `fingerprint.digest` loaded the same values for these inputs. Other settings are not covered: `ADMIN_PASSWORD`, the private signing keys, SMTP, `SERVICE_HANDLE_DOMAINS`, `PLC_DIRECTORY_URL` and the tuning variables. The fingerprint holds identifiers, digests and check values only. `authorityPhase` is read from the database on every request and is not part of the digest; a node whose `fingerprint.authority` differs from `authorityPhase.phase` needs a restart.
+
 - **Which node answered.** The `x-entryway-instance` response header carries the same `instanceId`; `/_readyz` sends it as well.
 - **Admin interface and XRPC.** Inspect fleet health, per-host details, active drains, and retirement blockers at `/admin` and `/admin/pds/<hostId>`, or query `/xrpc/org.hypercerts.entryway.admin.*` from scripts.
-- **Structured JSON logs.** `entryway.started` (with `issuer`, `instanceId`, `deploymentMode`, `databaseBackend`, `hostname` and the optional `platform`) and `entryway.stopped` (with `outcome`, `instanceId`, `hostname` and the optional `platform`) write to stdout; `worker.failed`, `request.failed`, `pds-health.sample.failed`, `login-hint.lookup-failed`, and `entryway.stop.failed` write to stderr. `railway logs --json` flattens the JSON line to top-level fields (`.event`, `.code`, `.outcome`, `.operationId`). Correlate requests by `x-request-id` (which equals `operationId`):
+- **Structured JSON logs.** `entryway.started` (with `issuer`, `instanceId`, `deploymentMode`, `databaseBackend`, `hostname`, the optional `platform` and `fingerprint`; the log line is how to read the configuration of a node the ingress has withdrawn) and `entryway.stopped` (with `outcome`, `instanceId`, `hostname` and the optional `platform`) write to stdout; `worker.failed`, `request.failed`, `pds-health.sample.failed`, `login-hint.lookup-failed`, and `entryway.stop.failed` write to stderr. `railway logs --json` flattens the JSON line to top-level fields (`.event`, `.code`, `.outcome`, `.operationId`). Correlate requests by `x-request-id` (which equals `operationId`):
 
   ```sh
   railway logs --service entryway --lines 200 --json

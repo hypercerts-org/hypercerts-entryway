@@ -7,6 +7,7 @@ import {
 import { oauthMiddleware } from "@atproto/oauth-provider/middleware";
 import { createOAuthStores } from "../../database/drizzle/oauth-stores.mjs";
 import { createAuthentication } from "../../compose-authentication.mjs";
+import { trustedClientIds } from "./trusted-clients.mjs";
 
 /** Serve registry-backed discovery from current associated resources on each request. */
 export function mountAssociatedResourceMetadata(app, provider, accounts) {
@@ -150,13 +151,7 @@ export async function createOAuth({
     availableUserDomains: config.handleDomains,
     safeFetch: clientFetch,
     getClientInfo(clientId) {
-      return {
-        isTrusted: (
-          config.trustedClientIds ?? [
-            `${config.clientUrl}/client-metadata.json`,
-          ]
-        ).includes(clientId),
-      };
+      return { isTrusted: trustedClientIds(config).includes(clientId) };
     },
     async onAuthorized({ account, client }) {
       await db.set("events", `${Date.now()}-${crypto.randomUUID()}`, {
