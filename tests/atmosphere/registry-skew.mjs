@@ -100,7 +100,8 @@ const rewrap = (node, activeKeyId) =>
     150_000,
   );
 const readyz = (node) => request(node, "/_readyz", undefined, null);
-const sorted = (...ids) => [...ids].sort();
+const ascending = (a, b) => Number(a > b) - Number(a < b);
+const sorted = (...ids) => [...ids].sort(ascending);
 const withoutKeyring = ({
   digest: _digest,
   authority: _authority,
@@ -571,7 +572,7 @@ if (phase === "activation-stale") {
   assert.notEqual(a.fingerprint.digest, b.fingerprint.digest);
   const checks = b.fingerprint.keyring.keyChecks;
   assert.equal(a.fingerprint.keyring.keyChecks[oldKey], checks[oldKey]);
-  assert.deepEqual(Object.keys(checks).sort(), sorted(oldKey, newKey));
+  assert.deepEqual(sorted(...Object.keys(checks)), sorted(oldKey, newKey));
   for (const value of Object.values(checks))
     assert.match(value, /^[0-9a-f]{12}$/);
   const statusA = await keyStatus("bootstrap-a");
