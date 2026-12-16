@@ -156,8 +156,8 @@ The check records its direction, generation, receipt ID, manifest fingerprint, a
 After changing the verifier policy (`PDS_REGISTRY_TARGETS` or `PDS_REGISTRY_CA`) for an already associated host:
 
 1. Restart every Entryway node with the updated target allowlist and CA bundle. With several nodes, read [With several nodes](#with-several-nodes) first.
-2. Run `policy-status` and `policy` to advance the host's verifier policy generation.
-3. Run `check` against the serving revision to obtain a fresh passing receipt under the new policy generation.
+2. Run `getPdsPolicy` and `transitionPdsPolicy` to advance the host's verifier policy generation.
+3. Run `checkPdsHost` against the serving revision to obtain a fresh passing receipt under the new policy generation.
 4. Write a `0600` request file using the revision and policy generation from the receipt:
 
    ```json
@@ -177,7 +177,7 @@ After changing the verifier policy (`PDS_REGISTRY_TARGETS` or `PDS_REGISTRY_CA`)
      https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.reauthorizePdsHost
    ```
 
-Reauthorization restores outbound authorization for the existing revision while retaining its association, credentials, account targets, and lifecycle. New account placement also requires fresh passing health samples under the new policy. If another policy transition invalidates the receipt before reauthorization, run a new `check` and use a new `idempotencyKey`.
+Reauthorization restores outbound authorization for the existing revision while retaining its association, credentials, account targets, and lifecycle. New account placement also requires fresh passing health samples under the new policy. If another policy transition invalidates the receipt before reauthorization, run a new `checkPdsHost` and use a new `idempotencyKey`.
 
 #### With several nodes
 
