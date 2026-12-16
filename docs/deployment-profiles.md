@@ -1,8 +1,8 @@
 # Deployment lifecycle and profile verification
 
-Entryway supports one process backed by SQLite or PostgreSQL, or multiple processes backed by shared PostgreSQL. `DATABASE_BACKEND`, `DEPLOYMENT_MODE`, and `DATABASE_URL` select the active topology; [Database configuration](database.md) rejects shared SQLite.
+Entryway supports one process backed by SQLite or PostgreSQL, or multiple processes backed by shared PostgreSQL. `DATABASE_BACKEND`, `DEPLOYMENT_MODE`, and `DATABASE_URL` select the active topology; [Database configuration](database.md) rejects shared SQLite. `DEPLOYMENT_MODE` declares the topology; it does not detect other processes.
 
-All replicas in a deployment share the same canonical issuer, signing configuration, and authority database. Each process generates a per-boot instance ID rather than maintaining a durable node registry. Load-balancing requests across Entryway replicas neither relocates repositories nor replicates PDS data.
+All replicas in a deployment share the same canonical issuer, signing configuration, and authority database. Each process generates a per-boot instance ID rather than maintaining a durable node registry. Load-balancing requests across Entryway replicas neither relocates repositories nor replicates PDS data. The shipped ingress image (`ingress/Dockerfile`) balances across several replicas and withdraws unready ones; see [Run multiple nodes](deployment.md#run-multiple-nodes). The Caddy example under [Browser access to XRPC](#browser-access-to-xrpc) is a separate configuration for your own proxy.
 
 Database-aware admission, graceful worker draining, three consumer-owned verification profiles, and the registry CLI implementing the [operator onboarding gate](architecture.md#operator-onboarding) are implemented. Complete production resilience, fleet qualification, and existing-PDS conversion qualification remain separate work.
 
@@ -19,7 +19,7 @@ Replicas serve one issuer and share authority state; they are not independent id
 Entryway separates liveness, ingress readiness, and authenticated operator diagnostics across three endpoints:
 
 - `GET /_health`: confirms that the HTTP process is alive.
-- `GET /_readyz`: lightweight, nonsecret ingress probe that passes only when initialization is complete, authority storage is usable, and the process is not draining. Returns status and the per-boot instance ID.
+- `GET /_readyz`: lightweight, nonsecret ingress probe that passes only when initialization is complete, authority storage is usable, and the process is not draining. Returns status and the per-boot instance ID, which is also sent as the `x-entryway-instance` response header.
 - `GET /_ready`: authenticated endpoint exposing detailed operator status, including an `instance` object that identifies the answering process (`instanceId`, `deploymentMode`, `hostname`, and an optional `platform` locator). Before activation it returns only `instance`.
 
 When readiness fails, Entryway rejects new application requests with HTTP 503 and `Retry-After: 2`. The browser refusal page states that the request did not start, makes no claim that unsent details were saved, and links back to the previous page. This refusal is distinct from [durable pending recovery](shared-operations.md) for an already-dispatched account operation.
@@ -101,7 +101,7 @@ entryway.example.com, *.handles.example.com {
 }
 ```
 
-Replace the site addresses and upstreams with your deployment's values (the second address represents the hosted handle domain). Only a request that cannot have started reaches a second upstream: Caddy retries any method when the connection failed and only `GET` after a failed round trip. A wildcard site requires a covering certificate: Caddy issues wildcard certificates only via the ACME DNS challenge, so configure a DNS provider module or load a certificate with the `tls` directive. The proxy also terminates TLS and must forward the client address for per-IP request budgets (`trust proxy` is set to `1` hop).
+Replace the site addresses and upstreams with your deployment's values (the second address represents the hosted handle domain). In this example a request goes to another upstream when its connection failed or, for `GET`, after a failed round trip. The example has no error handler: the 503 with `Retry-After: 2` and the page that says the service is unavailable come from the shipped ingress image (`ingress/Dockerfile`), which sends that 503 only after waiting up to 5 seconds for a node to become ready, so a short outage may pass without a refusal (see the [ingress reference](deployment.md#deploy-on-railway)). A wildcard site requires a covering certificate: Caddy issues wildcard certificates only via the ACME DNS challenge, so configure a DNS provider module or load a certificate with the `tls` directive. The proxy also terminates TLS and must forward the client address for per-IP request budgets (`trust proxy` is set to `1` hop).
 
 ## Repeatable profile checks
 
