@@ -1,0 +1,10 @@
+# The shipped ingress image (built from ingress/Dockerfile by the registry
+# runner) in front of the two bootstrap nodes, beside the test ingress chain.
+services:
+  shipped-ingress:
+    image: ${SANDBOX_PROJECT}-shipped-ingress:local
+    networks: [atmosinabox]
+    environment:
+      PORT: "8080"
+      ENTRYWAY_UPSTREAM: bootstrap-a:3000 bootstrap-b:3000
+      ENTRYWAY_LB_POLICY: round_robin

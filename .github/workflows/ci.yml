@@ -81,6 +81,8 @@ jobs:
         run: npm run schema:check
       - name: build
         run: npm run build
+      - name: ingress:page:check
+        run: npm run ingress:page:check
       - name: test:incoming-helpers
         run: npm run test:incoming-helpers
       - name: test:registry-transport

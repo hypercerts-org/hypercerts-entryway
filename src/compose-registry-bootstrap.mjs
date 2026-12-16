@@ -3,6 +3,12 @@ import express from "express";
 import { HttpError } from "./http/http-error.mjs";
 import { canonicalBasic } from "./http/authorization-scheme.js";
 import { equalSecret } from "./secret-equality.js";
+import {
+  instanceStatus,
+  operatorStatusAuthorized,
+  operatorStatusRateLimit,
+  readInstanceLocator,
+} from "./http/instance-status.js";
 import { requestFailureEvent } from "./logging/request-event.js";
 import { createPdsHealthSweep } from "./database/drizzle/pds-health-sweep.js";
 import { createPdsHealthIncidents } from "./database/drizzle/pds-health-incidents.js";
@@ -52,6 +58,7 @@ export function createRegistryBootstrap({
   workerId,
   adminOAuthAdapter,
   adminHandleResolver,
+  instanceLocator = readInstanceLocator({}),
 }) {
   registryTargets = snapshotPdsRegistryVerifier(registryTargets);
   const app = express();
@@ -71,6 +78,19 @@ export function createRegistryBootstrap({
     lifecycle.readinessWithProbe((timeout) => db.probeBootstrap(timeout)),
   );
   app.use(lifecycle.admission);
+  app.get("/_ready", operatorStatusRateLimit(), (req, res) => {
+    if (
+      !operatorStatusAuthorized(req.get("authorization"), config.adminPassword)
+    )
+      return res.sendStatus(401);
+    res.json({
+      instance: instanceStatus({
+        instanceId: lifecycle.instanceId,
+        deploymentMode: config.database.mode,
+        locator: instanceLocator,
+      }),
+    });
+  });
   app.use("/admin/pds-registry", express.json({ limit: "64kb" }));
   app.use("/admin/pds-registry", (error, _req, _res, next) => {
     if (error.type === "entity.parse.failed")

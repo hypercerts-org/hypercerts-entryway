@@ -170,7 +170,7 @@ curl -fsS --retry 30 --retry-connrefused http://127.0.0.1:3000/_readyz
 
 - **Secret cleanup.** Both `entryway.env` and `local.env` contain generated secrets (and `recovery.txt` contains the offline PLC recovery key). Store them securely or delete both `entryway.env` and `local.env` after a throwaway local run.
 - **Optional Mailpit.** If you skip Mailpit and omit all `MAIL_SMTP_*` variables, Entryway falls back to the sandbox default `mail-capture:2525`. Product mail is not initialized until the registry leaves `bootstrap` phase; once serving (or if a health incident triggers a notice), delivery attempts to `mail-capture:2525` fail visibly in the service logs and mail outbox.
-- **Optional CORS ingress.** Build and run `ingress/Dockerfile` to add CORS headers for browser clients:
+- **Optional CORS ingress.** Build and run `ingress/Dockerfile` to add CORS headers for browser clients. For several nodes, list each one in `ENTRYWAY_UPSTREAM`, separated by spaces (for example `ENTRYWAY_UPSTREAM='entryway-a:3000 entryway-b:3000'`):
 
 ```sh
 docker build -f ingress/Dockerfile -t entryway-ingress:local .
@@ -273,9 +273,14 @@ railway link --project <project> --environment <environment>
    | Variable | Required | Example | Note |
    | --- | --- | --- | --- |
    | `PORT` | yes | `8080` | |
-   | `ENTRYWAY_UPSTREAM` | yes | `${{entryway.RAILWAY_PRIVATE_DOMAIN}}:3000` | `host:port` of `entryway`. |
+   | `ENTRYWAY_UPSTREAM` | yes | `${{entryway.RAILWAY_PRIVATE_DOMAIN}}:3000` | One or more `host:port` values of Entryway nodes, space-separated. |
+   | `ENTRYWAY_LB_POLICY` | no | `least_conn` | Default `least_conn`, the production policy. `round_robin` exists for deterministic tests. Any other value, including the sticky policies, stops the ingress at startup. |
+   | `ENTRYWAY_HEALTH_INTERVAL` | no | `2s` | Default `2s`. A Caddy duration: how often each upstream's `/_readyz` is probed. |
+   | `ENTRYWAY_HEALTH_TIMEOUT` | no | `3s` | Default `3s`. A Caddy duration; keep it above Entryway's `DATABASE_PROBE_TIMEOUT_MS`. |
    | `TRUSTED_PROXIES` | no | `100.64.0.0/10` | Replaces Caddy's `private_ranges` default (which excludes `100.64.0.0/10`). List every trusted hop, space-separated. |
    | `CLIENT_IP_HEADERS` | no | `X-Real-IP` | Default `X-Forwarded-For`. Header Caddy reads from a trusted proxy for `{client_ip}`, space-separated. |
+
+   The ingress probes `/_readyz` on every upstream and sends traffic only to upstreams whose last probe returned HTTP 200; one failed probe withdraws an upstream and one success restores it. A request is sent to another upstream only when it cannot have started (the connection failed), or for `GET` after a failed round trip. When no upstream is ready, the ingress itself answers HTTP 503 with `Retry-After: 2`, `Cache-Control: no-store` and a body pointing to https://certified.instatus.com; a failed upstream round trip keeps Caddy's 502 or 504 with the same body and no `Retry-After`. A browser (a request whose `Accept` header contains `text/html`) gets a branded page that says the service is unavailable and links to the status page; an API client gets a JSON body. The page is `ingress/unavailable.html`, generated from the application's page renderer: after a change to the shared page styling, run `npm run build` and `npm run ingress:page` and commit the result, otherwise CI fails. After `Activate authority`, every node that started in bootstrap is withdrawn, so the ingress refuses requests until at least one node restarts: activation and restart are one maintenance step.
 
    On Railway, requests reach `ingress` through two rotating hops: an inner CGNAT proxy (`100.64.0.0/10`, outside Caddy's `private_ranges`) behind undocumented edge PoP addresses. Because Railway sets `X-Real-IP` to the client's remote address, setting `TRUSTED_PROXIES=100.64.0.0/10` and `CLIENT_IP_HEADERS=X-Real-IP` recovers client addresses across PoPs without guessing public edge CIDRs. Verify this with the forged-header probes in step 8 of [Verify a new deployment](#verify-a-new-deployment). Keep all other services in the project under your control and assign a public domain only to `ingress`.
 
@@ -396,7 +401,7 @@ Use these endpoints, admin pages, and structured logs to monitor a running deplo
 
 - **Liveness.** `GET /_health` returns `{"status":"ok","role":…}` (`registry-bootstrap` before activation, `entryway` afterward).
 - **Readiness.** `GET /_readyz` returns HTTP 200 `ready`, or HTTP 503 `unavailable` or `draining`. Railway gates deploys on it.
-- **Operator status.** `GET /_ready` requires `ADMIN_PASSWORD`:
+- **Operator status.** `GET /_ready` requires `ADMIN_PASSWORD` in both phases and answers a bare 401 without it (429 after 60 rejected credentials from one client address within 15 minutes, per process; valid requests are not counted). Its `instance` object names the process that answered: `instanceId` (equal to the `x-entryway-instance` response header and to the `instanceId` in that process's `entryway.started` log line), `deploymentMode`, `hostname`, and `platform` with `replicaId` and `deploymentId` when Railway sets `RAILWAY_REPLICA_ID` or `RAILWAY_DEPLOYMENT_ID`. Before activation the response is only `{"instance":{…}}`; afterward it also carries `status`, `schema`, `pending`, and `custody`:
 
   ```sh
   curl -fsS -u "admin:$ADMIN_PASSWORD" https://entryway.example.org/_ready

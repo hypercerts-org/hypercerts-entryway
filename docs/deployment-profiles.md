@@ -20,7 +20,7 @@ Entryway separates liveness, ingress readiness, and authenticated operator diagn
 
 - `GET /_health`: confirms that the HTTP process is alive.
 - `GET /_readyz`: lightweight, nonsecret ingress probe that passes only when initialization is complete, authority storage is usable, and the process is not draining. Returns status and the per-boot instance ID.
-- `GET /_ready`: authenticated endpoint exposing detailed operator status.
+- `GET /_ready`: authenticated endpoint exposing detailed operator status, including an `instance` object that identifies the answering process (`instanceId`, `deploymentMode`, `hostname`, and an optional `platform` locator). Before activation it returns only `instance`.
 
 When readiness fails, Entryway rejects new application requests with HTTP 503 and `Retry-After: 2`. The browser refusal page states that the request did not start, makes no claim that unsent details were saved, and links back to the previous page. This refusal is distinct from [durable pending recovery](shared-operations.md) for an already-dispatched account operation.
 
@@ -91,11 +91,17 @@ Use the following Caddy configuration for the reverse proxy:
 
 entryway.example.com, *.handles.example.com {
 	import atproto_cors
-	reverse_proxy entryway:3000
+	reverse_proxy entryway-a:3000 entryway-b:3000 {
+		lb_policy least_conn
+		lb_try_duration 5s
+		health_uri /_readyz
+		health_interval 2s
+		health_timeout 3s
+	}
 }
 ```
 
-Replace the site addresses and upstream with your deployment's values (the second address represents the hosted handle domain). A wildcard site requires a covering certificate: Caddy issues wildcard certificates only via the ACME DNS challenge, so configure a DNS provider module or load a certificate with the `tls` directive. The proxy also terminates TLS and must forward the client address for per-IP request budgets (`trust proxy` is set to `1` hop).
+Replace the site addresses and upstreams with your deployment's values (the second address represents the hosted handle domain). Only a request that cannot have started reaches a second upstream: Caddy retries any method when the connection failed and only `GET` after a failed round trip. A wildcard site requires a covering certificate: Caddy issues wildcard certificates only via the ACME DNS challenge, so configure a DNS provider module or load a certificate with the `tls` directive. The proxy also terminates TLS and must forward the client address for per-IP request budgets (`trust proxy` is set to `1` hop).
 
 ## Repeatable profile checks
 
@@ -112,6 +118,7 @@ The harness creates separate fresh Compose projects for SQLite single-node, Post
 - **Core journeys across all profiles.** Fresh Mailpit signup, returning OTP and session use, independent-client OAuth, and direct PDS reads and writes.
 - **Two-node PostgreSQL crossover.** Crosses observed boot IDs for OTP completion, session use, authorization-code consumption, token refresh and replay, and revocation. A separate shared-email OAuth sign-in alternates nodes across code request, verification, account choice, and consent, confirming each response's boot ID, session DID, token audience, and account-scoped write. Submitting another email's DID in the chooser fails on both nodes. Concurrent cold client initialization retains identical public metadata keys across nodes. Safe attempt receipts tie work to boot identity while keeping private keys and credentials in private volumes.
 - **Process and database faults.** Graceful stop and `SIGKILL` followed by survivor session and PDS use and node rejoin. PostgreSQL profiles interrupt the authority PostgreSQL service; the SQLite profile uses controlled schema-probe unavailability rather than simulating disk failure. Both paths verify HTTP refusal, liveness, recovery, and a browser journey retaining an entered draft through Back navigation and resubmission, with desktop, narrow-viewport, and keyboard-focus captures for application and ingress refusal.
+- **Shipped ingress under traffic (two-node PostgreSQL).** An ingress built from `ingress/Dockerfile`, balancing `round_robin`, runs in front of both nodes beside the test ingress. A request loop of `GET /_readyz` through it spans the stop, kill and database stages. The receipt's `shippedIngress` summary records whether each check held: the graceful-stop and kill failover bounds; during the database outage, no connection failure, 502 or 504, and any ingress refusal is the documented 503 with `Retry-After: 2`; and each node rejoining within 10 seconds. The verifier rejects a two-node receipt without the summary or with a failed check.
 - **Replica worker takeover.** Uses distinct OS processes and PostgreSQL connections with production reconciliation and mail code under default leases. Holds and terminates an owner at deterministic checkpoints to verify takeover and stale-completion rejection over controlled transport (upstream PDS fencing and arbitrary scheduler failures are outside this check). Uncertain PDS work keeps its exact attempt and target while unrelated accounts proceed; SMTP takeover still allows uncertain duplicate delivery.
 
 ### Timing bounds and receipt integrity

@@ -6,7 +6,7 @@ This guide explains how to run native checks, local Atmosphere in a Box (AiaB) i
 
 Install Docker Compose v2, Node.js 24, Python 3, Git, Bash, `curl`, and `flock` on the host for live integration tests. Atmosphere in a Box `v1.0.0` (`aiab` Go CLI) is automatically downloaded and SHA-256 verified into `tests/.runtime/bin/` by `tests/atmosphere/aiab-bin.sh` (or supply `AIAB_BIN` to use a pre-installed binary). Install `openssl` on `PATH` for the operator CLI contract test (`pds-registry-cli.test.mjs`, which skips without it) and for `npm run test:registry-transport` (which requires `openssl` to generate loopback certificates).
 
-Run dependency installation, formatting, linting, syntax, type checking, builds, unit and offline contract tests, schema checks, and architecture checks natively with Node.js 24 (see [Development: automated CI checks](#development-automated-ci-checks)). Run PostgreSQL database contracts locally with `npm run test:pg` (ephemeral tmpfs PostgreSQL container, no full sandbox). Run multi-service integration and end-to-end tests through Atmosphere in a Box containers (with Playwright 1.58.2); do not start live application servers on the host. The one live check outside AiaB is the standalone image smoke check (`tests/support/container-smoke.sh`, CI job `image`).
+Run dependency installation, formatting, linting, syntax, type checking, builds, unit and offline contract tests, schema checks, and architecture checks natively with Node.js 24 (see [Development: automated CI checks](#development-automated-ci-checks)). Run PostgreSQL database contracts locally with `npm run test:pg` (ephemeral tmpfs PostgreSQL container, no full sandbox). Run multi-service integration and end-to-end tests through Atmosphere in a Box containers (with Playwright 1.58.2); do not start live application servers on the host. The one live check outside AiaB is the standalone image smoke check (`tests/support/container-smoke.sh`, CI job `image`). Besides the single-node image, it starts two `multi-node` Entryway replicas on one PostgreSQL behind the shipped ingress and checks distribution, graceful stop, kill, an unready replica and no ready replica against the accepted failover bounds; those steps live in `tests/support/container-smoke-multi-node.sh`, which only the smoke check sources.
 
 `tests/atmosphere/` owns sandbox installation scripts, stack templates, examples, and provenance, initializing a disposable Atmosphere in a Box workspace via `aiab v1.0.0` (pinned to `e3b32aab6b177b9c6727ba42c9304397a800add4` with checksums in `tests/atmosphere/aiab-release.json`). The reference manifest is `tests/sandbox.json`. Generated runtime trees stay untracked; stack installation and application runtime run as separate phases.
 
@@ -85,7 +85,7 @@ Run all commands from the repository root. `npm run test:e2e:atmosphere` is an o
 | `./tests/local.sh database-contracts` | Run SQLite and PostgreSQL contract suites plus one-node PostgreSQL profile |
 | `./tests/local.sh database-dialects` | Run SQLite and PostgreSQL contract suites after `up` (skips app profile) |
 | `./tests/local.sh database-profile` | Run the one-node PostgreSQL login/restart/`pg_dump`/`pg_restore` profile |
-| `./tests/local.sh resilience-profiles` | Run all three deployment profiles (SQLite, 1-node PG, 2-node PG) |
+| `./tests/local.sh resilience-profiles` | Run all three deployment profiles (SQLite, 1-node PG, 2-node PG); the 2-node profile also sends traffic through the shipped ingress image (service `shipped-ingress` in `tests/atmosphere/stacks/entryway-profile-shipped-ingress.yaml`), which later two-node traffic tests should target instead of adding another proxy |
 | `./tests/local.sh registry-placement` | Registry placement order, drain, unhealthy exclusion, explicit host (CI) |
 | `./tests/local.sh registry-mode-change` | Stock-to-staged mode change mechanics on stock hosts (CI) |
 | `./tests/local.sh registry-rotation` | Outbound password, inbound token, and keyring rotation (CI) |
@@ -269,6 +269,7 @@ npm run check:architecture
 npm run test:architecture
 npm run schema:check
 npm run build
+npm run ingress:page:check
 npm run test:unit
 npm run test:incoming-reconciliation
 npm run test:incoming-helpers

@@ -10,6 +10,8 @@ base=(-f "$SANDBOX_CHECKOUT/compose.yaml" -f "$root/tests/atmosphere/stacks/inco
 registry=(-f "$root/tests/atmosphere/stacks/registry-bootstrap.yaml")
 compose() { docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" "${base[@]}" "${registry[@]}" "$@"; }
 stale_compose() { docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" "${base[@]}" "${registry[@]}" -f "$root/tests/atmosphere/stacks/registry-stale.yaml" "$@"; }
+ingress_image="$SANDBOX_PROJECT-shipped-ingress:local"
+ingress_compose() { docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" "${base[@]}" "${registry[@]}" -f "$root/tests/atmosphere/stacks/registry-shipped-ingress.yaml" "$@"; }
 main_keyring_digest=
 # SHA-256 of the main authority's keyring, computed in the configure container
 # and never printed; the bootstrap fixture must not replace that file.
@@ -27,6 +29,8 @@ restore() {
     fi
   fi
   compose stop bootstrap-a bootstrap-b bootstrap-router || result=1
+  ingress_compose rm --force --stop shipped-ingress || result=1
+  docker --context "$DOCKER_CONTEXT" image rm --force "$ingress_image" >/dev/null 2>&1 || :
   docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" "${base[@]}" up -d --no-deps --wait entryway-ingress pds1 || result=1
   exit "$result"
 }
@@ -38,7 +42,7 @@ gateway=$(node --input-type=module -e 'import {readFileSync} from "node:fs"; con
 compose up -d --wait entryway-postgres
 compose build test
 # Verify the fixture boundary and callers inside the candidate image before use.
-fixture_files=(tests/atmosphere/registry-http.mjs tests/atmosphere/registry-bootstrap.mjs tests/atmosphere/registry-operator.mjs tests/atmosphere/registry-stock-check.mjs tests/atmosphere/registry-serving.mjs tests/atmosphere/registry-serving-browser.mjs tests/atmosphere/registry-stale.mjs)
+fixture_files=(tests/atmosphere/registry-http.mjs tests/atmosphere/registry-bootstrap.mjs tests/atmosphere/registry-operator.mjs tests/atmosphere/registry-stock-check.mjs tests/atmosphere/registry-serving.mjs tests/atmosphere/registry-serving-browser.mjs tests/atmosphere/registry-stale.mjs tests/atmosphere/registry-shipped-ingress.mjs)
 expected=$(cd "$root" && sha256sum "${fixture_files[@]}")
 actual=$(docker --context "$DOCKER_CONTEXT" run --rm --entrypoint sha256sum "$SANDBOX_PROJECT:local" "${fixture_files[@]}")
 [[ "$actual" == "$expected" ]] || { echo 'Candidate fixture image mismatch' >&2; exit 1; }
@@ -77,6 +81,15 @@ compose exec -T entryway-postgres createdb -U authority_owner "$REGISTRY_BOOTSTR
 serving_compose() { docker --context "$DOCKER_CONTEXT" compose --project-name "$SANDBOX_PROJECT" "${base[@]}" "${registry[@]}" -f "$root/tests/atmosphere/stacks/registry-serving.yaml" "$@"; }
 serving_compose up -d --no-deps --wait bootstrap-a bootstrap-b
 serving_compose run --rm --no-deps -e "REGISTRY_TEST_ENTRYWAY_ORIGIN=$registry_origin" -e "REGISTRY_TEST_DATABASE_URL=postgresql://authority_owner@entryway-postgres/$REGISTRY_BOOTSTRAP_DATABASE" test node tests/atmosphere/registry-serving.mjs activate
+# The shipped ingress follows /_readyz: it refuses while both nodes are stale
+# bootstrap processes, then serves only from the one node that restarted.
+docker --context "$DOCKER_CONTEXT" build --quiet --file "$root/ingress/Dockerfile" --tag "$ingress_image" "$root" >/dev/null
+ingress_compose up -d --no-deps shipped-ingress
+serving_compose run --rm --no-deps test node tests/atmosphere/registry-shipped-ingress.mjs stale
+serving_compose stop bootstrap-a
+serving_compose up -d --no-deps --wait bootstrap-a
+serving_compose run --rm --no-deps test node tests/atmosphere/registry-shipped-ingress.mjs one-restarted
+ingress_compose rm --force --stop shipped-ingress
 serving_compose stop bootstrap-a bootstrap-b
 serving_compose up -d --no-deps --wait bootstrap-a bootstrap-b
 serving_compose run --rm --no-deps -e "REGISTRY_TEST_ENTRYWAY_ORIGIN=$registry_origin" test node tests/atmosphere/registry-serving.mjs verify
