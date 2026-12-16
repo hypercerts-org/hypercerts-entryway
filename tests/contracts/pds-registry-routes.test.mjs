@@ -22,6 +22,7 @@ import { createApp } from "../../dist/src/app.mjs";
 import { createMailFeature } from "../../dist/src/mail/create-mail.js";
 import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
 import { mountPdsRegistryRoutes } from "../../dist/src/features/pds-registry/routes.mjs";
+import { mapAdminHttpError } from "../../dist/src/features/admin/operations.js";
 import {
   insertPlacedAccount,
   passingRegistryObservation,
@@ -778,6 +779,7 @@ test("store failures without a route of their own map through the shared table",
     PdsSuccessorIdentityChanged: [409, "PdsSuccessorIdentityChanged"],
     PdsModeChangeBlocked: [409, "PdsModeChangeBlocked"],
     PdsRegistryKeyringMismatch: [409, "PdsRegistryKeyringMismatch"],
+    PdsRegistryKeyUnavailable: [503, "PdsRegistryKeyUnavailable"],
     PdsInboundCredentialConflict: [409, "OperationConflict"],
     PdsEnrollmentConflict: [409, "OperationConflict"],
     PdsLifecycleConflict: [409, "OperationConflict"],
@@ -804,6 +806,12 @@ test("store failures without a route of their own map through the shared table",
       );
     }
   }
+});
+
+test("both administrator route families give a missing keyring key the same status and code", () => {
+  const mapped = mapAdminHttpError(new Error("PdsRegistryKeyUnavailable"));
+  assert.equal(mapped.status, 503);
+  assert.equal(mapped.error, "PdsRegistryKeyUnavailable");
 });
 
 /** One request as an operator sends it, answered with its status and text.

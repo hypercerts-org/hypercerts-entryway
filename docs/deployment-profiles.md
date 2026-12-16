@@ -19,7 +19,7 @@ Replicas serve one issuer and share authority state; they are not independent id
 Entryway separates liveness, ingress readiness, and authenticated operator diagnostics across three endpoints:
 
 - `GET /_health`: confirms that the HTTP process is alive.
-- `GET /_readyz`: lightweight, nonsecret ingress probe that passes only when initialization is complete, authority storage is usable, and the process is not draining. Returns status and the per-boot instance ID, which is also sent as the `x-entryway-instance` response header.
+- `GET /_readyz`: lightweight, nonsecret ingress probe that passes only when initialization is complete, authority storage is usable, the process is not draining and, with several nodes, the registry keyring holds every key that stored credentials reference. Returns status and the per-boot instance ID, which is also sent as the `x-entryway-instance` response header.
 - `GET /_ready`: authenticated endpoint exposing detailed operator status, including an `instance` object that identifies the answering process (`instanceId`, `deploymentMode`, `hostname`, and an optional `platform` locator). In both phases it also returns `fingerprint` and `authorityPhase`; see [Observe](deployment.md#observe).
 
 When readiness fails, Entryway rejects new application requests with HTTP 503 and `Retry-After: 2`. The browser refusal page states that the request did not start, makes no claim that unsent details were saved, and links back to the previous page. This refusal is distinct from [durable pending recovery](shared-operations.md) for an already-dispatched account operation.

@@ -443,7 +443,7 @@ Entryway upgrades databases forward automatically, but fails closed with `Schema
 Use these endpoints, admin pages, and structured logs to monitor a running deployment:
 
 - **Liveness.** `GET /_health` returns `{"status":"ok","role":…}` (`registry-bootstrap` before activation, `entryway` afterward).
-- **Readiness.** `GET /_readyz` returns HTTP 200 `ready`, or HTTP 503 `unavailable` or `draining`. Railway gates deploys on it.
+- **Readiness.** `GET /_readyz` returns HTTP 200 `ready`, or HTTP 503 `unavailable` or `draining`. Railway gates deploys on it. `unavailable` also covers a multi-node process whose registry keyring lacks a key that stored credentials reference; see [Rotate the registry keyring](pds-registry.md#rotate-the-registry-keyring).
 - **Operator status.** `GET /_ready` requires `ADMIN_PASSWORD` in both phases and answers a bare 401 without it (429 after 60 rejected credentials from one client address within 15 minutes, per process; valid requests are not counted). Its `instance` object names the process that answered: `instanceId` (equal to the `x-entryway-instance` response header and to the `instanceId` in that process's `entryway.started` log line), `deploymentMode`, `hostname`, and `platform` with `replicaId` and `deploymentId` when Railway sets `RAILWAY_REPLICA_ID` or `RAILWAY_DEPLOYMENT_ID`. In both phases the response carries `instance`, `fingerprint` and `authorityPhase`; after activation it also carries `status`, `schema`, `pending`, and `custody`:
 
   ```sh
@@ -473,7 +473,7 @@ Use these endpoints, admin pages, and structured logs to monitor a running deplo
 
 - **Which node answered.** The `x-entryway-instance` response header carries the same `instanceId`; `/_readyz` sends it as well.
 - **Admin interface and XRPC.** Inspect fleet health, per-host details, active drains, and retirement blockers at `/admin` and `/admin/pds/<hostId>`, or query `/xrpc/org.hypercerts.entryway.admin.*` from scripts.
-- **Structured JSON logs.** `entryway.started` (with `issuer`, `instanceId`, `deploymentMode`, `databaseBackend`, `hostname`, the optional `platform` and `fingerprint`; the log line is how to read the configuration of a node the ingress has withdrawn) and `entryway.stopped` (with `outcome`, `instanceId`, `hostname` and the optional `platform`) write to stdout; `worker.failed`, `request.failed`, `pds-health.sample.failed`, `login-hint.lookup-failed`, and `entryway.stop.failed` write to stderr. `railway logs --json` flattens the JSON line to top-level fields (`.event`, `.code`, `.outcome`, `.operationId`). Correlate requests by `x-request-id` (which equals `operationId`):
+- **Structured JSON logs.** `entryway.started` (with `issuer`, `instanceId`, `deploymentMode`, `databaseBackend`, `hostname`, the optional `platform` and `fingerprint`; the log line is how to read the configuration of a node the ingress has withdrawn) and `entryway.stopped` (with `outcome`, `instanceId`, `hostname` and the optional `platform`) write to stdout; `registry.keyring.unavailable`, `worker.failed`, `request.failed`, `pds-health.sample.failed`, `login-hint.lookup-failed`, and `entryway.stop.failed` write to stderr. `railway logs --json` flattens the JSON line to top-level fields (`.event`, `.code`, `.outcome`, `.operationId`). Correlate requests by `x-request-id` (which equals `operationId`):
 
   ```sh
   railway logs --service entryway --lines 200 --json

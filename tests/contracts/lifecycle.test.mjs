@@ -94,6 +94,58 @@ test("initialization, failed authority and drain refuse admission while liveness
   assert.equal(f.mutations(), 1);
 });
 
+test("a process marked unusable stops being ready, admits nothing and starts no worker", async (t) => {
+  let probes = 0;
+  const f = await serverFixture(t, async () => {
+    probes++;
+    return true;
+  });
+  f.lifecycle.initialize();
+  const other = express();
+  other.get(
+    "/_other",
+    f.lifecycle.readinessWithProbe(async () => true),
+  );
+  const otherServer = other.listen(0, "127.0.0.1");
+  await once(otherServer, "listening");
+  t.after(() => {
+    otherServer.closeAllConnections();
+    otherServer.close();
+  });
+  const otherRequest = () =>
+    fetch(`http://127.0.0.1:${otherServer.address().port}/_other`);
+  assert.equal((await f.request("/_readyz")).status, 200);
+  assert.equal((await f.request("/mutate", { method: "POST" })).status, 200);
+  assert.equal((await otherRequest()).status, 200);
+
+  f.lifecycle.markUnusable();
+  const afterMark = probes;
+  const readiness = await f.request("/_readyz");
+  assert.equal(readiness.status, 503);
+  assert.equal((await readiness.json()).status, "unavailable");
+  assert.equal(
+    readiness.headers.get("x-entryway-instance"),
+    f.lifecycle.instanceId,
+  );
+  const refused = await f.request("/mutate", { method: "POST" });
+  assert.equal(refused.status, 503);
+  assert.equal(refused.headers.get("retry-after"), "2");
+  assert.equal(f.mutations(), 1);
+  assert.equal((await f.request("/_health")).status, 200);
+  let worked = false;
+  await f.lifecycle.runWorker("late", async () => {
+    worked = true;
+  });
+  assert.equal(worked, false);
+  const second = await otherRequest();
+  assert.equal(second.status, 503);
+  assert.deepEqual(await second.json(), {
+    status: "unavailable",
+    instanceId: f.lifecycle.instanceId,
+  });
+  assert.equal(probes, afterMark);
+});
+
 test("a ready probe completing after drain cannot admit a waiting request or worker", async (t) => {
   const entered = barrier(),
     release = barrier();
