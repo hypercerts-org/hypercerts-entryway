@@ -63,6 +63,24 @@ test("lifecycle configuration bounds are explicit and invalid values fail startu
   assert.deepEqual(loadLifecycleConfiguration({}), {
     probeTimeoutMs: 2000,
     shutdownTimeoutMs: 15000,
+    withdrawalMs: 5000,
+  });
+  for (const value of ["", "  ", "-1", "no", "1.5", "30001"])
+    assert.throws(
+      () => loadLifecycleConfiguration({ SHUTDOWN_WITHDRAWAL_MS: value }),
+      /InvalidLifecycleConfiguration/,
+    );
+  assert.equal(
+    loadLifecycleConfiguration({ SHUTDOWN_WITHDRAWAL_MS: "0" }).withdrawalMs,
+    0,
+  );
+  assert.throws(
+    () => loadLifecycleConfiguration({ SHUTDOWN_TIMEOUT_MS: "5000" }),
+    /InvalidLifecycleConfiguration/,
+  );
+  loadLifecycleConfiguration({
+    SHUTDOWN_TIMEOUT_MS: "5000",
+    SHUTDOWN_WITHDRAWAL_MS: "1000",
   });
   for (const value of ["0", "-1", "no", "1.5", "10001"])
     assert.throws(
@@ -392,6 +410,154 @@ test("a refusal written while draining closes its connection", async (t) => {
   await sent.finished;
   assert.equal(f.mutations(), 0);
   assert.equal(await stopping, "complete");
+});
+
+const withdrawing = {
+  probeTimeoutMs: 50,
+  shutdownTimeoutMs: 3000,
+  withdrawalMs: 1000,
+};
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+test("a stopping process reports draining at once and keeps serving until the withdrawal ends", async (t) => {
+  const f = await serverFixture(t, async () => true, withdrawing);
+  f.lifecycle.initialize();
+  const started = performance.now();
+  let closed = false;
+  const stopping = f.lifecycle.stop(f.server, async () => {
+    closed = true;
+  });
+  const probe = keepAliveClient(t, f)("/_readyz");
+  const probed = await probe.headers;
+  assert.equal(probed.statusCode, 503);
+  assert.equal(probed.headers.connection, "close");
+  assert.equal(JSON.parse(await probe.finished).status, "draining");
+  const mutation = keepAliveClient(t, f)("/mutate", "POST");
+  const mutated = await mutation.headers;
+  assert.equal(mutated.statusCode, 200);
+  assert.equal(mutated.headers.connection, "close");
+  await mutation.finished;
+  assert.equal(f.mutations(), 1);
+  assert.equal(closed, false);
+  assert.equal(await stopping, "complete");
+  assert.ok(performance.now() - started >= 900);
+  assert.equal(closed, true);
+  assert.equal(f.server.listening, false);
+});
+
+test("an idle kept-alive connection still serves a request during the withdrawal", async (t) => {
+  const f = await serverFixture(t, async () => true, withdrawing);
+  let connections = 0;
+  f.server.on("connection", () => connections++);
+  f.lifecycle.initialize();
+  const send = keepAliveClient(t, f);
+  const first = send("/_health");
+  assert.equal((await first.headers).statusCode, 200);
+  await first.finished;
+  const stopping = f.lifecycle.stop(f.server, async () => {});
+  const second = send("/_health");
+  const response = await second.headers;
+  assert.equal(second.outgoing.reusedSocket, true);
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers.connection, "close");
+  await second.finished;
+  assert.equal(connections, 1);
+  assert.equal(await stopping, "complete");
+});
+
+test("a request admitted during the withdrawal finishes before storage closes", async (t) => {
+  const entered = barrier(),
+    release = barrier();
+  const f = await serverFixture(t, async () => true, withdrawing);
+  f.app.post("/held", async (_request, response) => {
+    entered.resolve();
+    await release.promise;
+    response.json({ status: "held" });
+  });
+  f.lifecycle.initialize();
+  let closed = false;
+  const stopping = f.lifecycle.stop(f.server, async () => {
+    closed = true;
+  });
+  const sent = keepAliveClient(t, f)("/held", "POST");
+  await entered.promise;
+  await sleep(1200);
+  assert.equal(closed, false);
+  release.resolve();
+  const response = await sent.headers;
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers.connection, "close");
+  await sent.finished;
+  assert.equal(await stopping, "complete");
+  assert.equal(closed, true);
+});
+
+test("the shutdown deadline counts from the stop and includes the withdrawal", async (t) => {
+  const entered = barrier(),
+    release = barrier();
+  const f = await serverFixture(t, async () => true, {
+    probeTimeoutMs: 50,
+    shutdownTimeoutMs: 500,
+    withdrawalMs: 250,
+  });
+  f.app.post("/held", async (_request, response) => {
+    entered.resolve();
+    await release.promise;
+    response.json({ status: "held" });
+  });
+  t.after(() => release.resolve());
+  f.lifecycle.initialize();
+  const sent = keepAliveClient(t, f)("/held", "POST");
+  sent.headers.catch(() => {});
+  await entered.promise;
+  const started = performance.now();
+  let closed = false;
+  assert.equal(
+    await f.lifecycle.stop(f.server, async () => {
+      closed = true;
+    }),
+    "deadline",
+  );
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed >= 450 && elapsed < 750, `elapsed ${elapsed}`);
+  assert.equal(closed, false);
+});
+
+test("beginDrain before stop skips the withdrawal", async (t) => {
+  const f = await serverFixture(t, async () => true, {
+    probeTimeoutMs: 50,
+    shutdownTimeoutMs: 3000,
+    withdrawalMs: 1500,
+  });
+  f.lifecycle.initialize();
+  f.lifecycle.beginDrain();
+  const started = performance.now();
+  assert.equal(await f.lifecycle.stop(f.server, async () => {}), "complete");
+  assert.ok(performance.now() - started < 700);
+});
+
+test("no worker starts during the withdrawal", async (t) => {
+  const f = await serverFixture(t, async () => true, withdrawing);
+  f.lifecycle.initialize();
+  const stopping = f.lifecycle.stop(f.server, async () => {});
+  let started = false;
+  await f.lifecycle.runWorker("late", async () => {
+    started = true;
+  });
+  assert.equal(started, false);
+  assert.equal(await stopping, "complete");
+});
+
+test("a zero withdrawal closes at once", async (t) => {
+  const f = await serverFixture(t, async () => true, {
+    probeTimeoutMs: 50,
+    shutdownTimeoutMs: 3000,
+    withdrawalMs: 0,
+  });
+  f.lifecycle.initialize();
+  const started = performance.now();
+  assert.equal(await f.lifecycle.stop(f.server, async () => {}), "complete");
+  assert.ok(performance.now() - started < 300);
 });
 
 test("coalesced workers drain before storage closes and repeated stop shares the result", async (t) => {
