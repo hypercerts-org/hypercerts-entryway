@@ -1,0 +1,103 @@
+<script lang="ts">
+  import { Button, Input } from "@hypercerts-org/ui-svelte";
+  import type {
+    AdminRuntimeSettingEntry,
+    AdminTrustedClientEntry,
+  } from "./types.js";
+
+  interface Props {
+    csrf: string;
+    clients: AdminTrustedClientEntry[];
+    settings: AdminRuntimeSettingEntry[];
+  }
+
+  let { csrf, clients, settings }: Props = $props();
+
+  function formatTime(ms: number): string {
+    return `${new Date(ms).toISOString().replace("T", " ").slice(0, 19)} UTC`;
+  }
+</script>
+
+<section class="admin-card" aria-labelledby="add-trusted-client-heading">
+  <h2 id="add-trusted-client-heading">Whitelist OAuth Client</h2>
+  <p class="muted">
+    Whitelisted OAuth clients are trusted by Entryway's OAuth provider in
+    addition to any clients configured via <code>OAUTH_TRUSTED_CLIENTS</code>.
+    Provide the exact normalized HTTPS client metadata URL.
+  </p>
+
+  <form method="post" action="/admin/clients/add" class="admin-form">
+    <input type="hidden" name="csrf" value={csrf} />
+    <label for="trusted-client-id">Client metadata URL (client_id)</label>
+    <Input
+      id="trusted-client-id"
+      name="clientId"
+      type="url"
+      placeholder="https://app.example.org/client-metadata.json"
+      required
+    />
+    <div class="admin-form-actions">
+      <Button type="submit">Add whitelisted client</Button>
+    </div>
+  </form>
+</section>
+
+<section class="admin-card" aria-labelledby="trusted-clients-heading">
+  <h2 id="trusted-clients-heading">
+    Whitelisted OAuth Clients ({clients.length})
+  </h2>
+  {#if clients.length === 0}
+    <p class="muted">No OAuth clients have been whitelisted yet.</p>
+  {:else}
+    <ul class="settings-list" data-testid="trusted-clients-list">
+      {#each clients as client (client.clientId)}
+        <li data-testid={`trusted-client-row-${client.clientId}`}>
+          <div>
+            <code>{client.clientId}</code>
+          </div>
+          <span>
+            Added {formatTime(client.createdAt)}
+            {#if client.addedByDid}
+              by <code>{client.addedByDid}</code>
+            {/if}
+          </span>
+          <div>
+            <form method="post" action="/admin/clients/remove">
+              <input type="hidden" name="csrf" value={csrf} />
+              <input type="hidden" name="clientId" value={client.clientId} />
+              <button type="submit">Remove</button>
+            </form>
+          </div>
+        </li>
+      {/each}
+    </ul>
+  {/if}
+</section>
+
+<section class="admin-card" aria-labelledby="runtime-settings-heading">
+  <h2 id="runtime-settings-heading">Runtime Settings ({settings.length})</h2>
+  <p class="muted">
+    Runtime settings stored in the authority database are available to Entryway
+    features that read them without environment variable changes or restarts.
+  </p>
+  {#if settings.length === 0}
+    <p class="muted">No runtime settings have been stored yet.</p>
+  {:else}
+    <ul class="settings-list" data-testid="runtime-settings-list">
+      {#each settings as setting (setting.key)}
+        <li data-testid={`runtime-setting-row-${setting.key}`}>
+          <div>
+            <strong><code>{setting.key}</code></strong>
+            <code>{JSON.stringify(setting.value)}</code>
+          </div>
+          <span>
+            Updated {formatTime(setting.updatedAt)}
+            {#if setting.updatedByDid}
+              by <code>{setting.updatedByDid}</code>
+            {/if}
+          </span>
+        </li>
+      {/each}
+    </ul>
+  {/if}
+</section>

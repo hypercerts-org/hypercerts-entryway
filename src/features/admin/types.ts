@@ -160,3 +160,16 @@ export interface AdminRosterEntry {
   addedByDid: string | null;
   createdAt: number;
 }
+
+export interface AdminTrustedClientEntry {
+  clientId: string;
+  addedByDid: string | null;
+  createdAt: number;
+}
+
+export interface AdminRuntimeSettingEntry {
+  key: string;
+  value: unknown;
+  updatedByDid: string | null;
+  updatedAt: number;
+}
