@@ -108,6 +108,79 @@ test.describe("email login_hint on the authorize redirect", () => {
   });
 });
 
+test.describe("code page heartbeat", () => {
+  let fresh;
+  test.beforeEach(async ({ browser }) => {
+    fresh = await (
+      await browser.newContext({ ignoreHTTPSErrors: false })
+    ).newPage();
+  });
+  test.afterEach(async () => fresh.context().close());
+
+  test("an open code page pings the request, then offers a clean exit to the client once it expires", async () => {
+    // Answers for successive pings: a blip, the real answer, then expiry.
+    const answers = [
+      (route) =>
+        route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ ok: false, reason: "transient" }),
+        }),
+      (route) => route.continue(),
+      (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ok: false, reason: "par_expired" }),
+        }),
+    ];
+    const pings = [];
+    await fresh.route("**/auth/ping?*", (route) => {
+      pings.push(new URL(route.request().url()).searchParams.get("flow"));
+      return answers[pings.length - 1](route);
+    });
+    await fresh.clock.install();
+    await beginAuthorization(fresh, { email: account.email });
+    const resend = fresh.getByRole("button", {
+      name: "Send a new code",
+      exact: true,
+    });
+    const startOver = fresh.getByRole("button", { name: "Start over" });
+    await expect(resend).toBeVisible();
+    await expect(startOver).toBeHidden();
+
+    // A transient failure and a live answer both keep the page as it is.
+    for (const count of [1, 2]) {
+      await fresh.clock.fastForward(60_000);
+      await expect.poll(() => pings.length).toBe(count);
+      await expect(resend).toBeVisible();
+      await expect(startOver).toBeHidden();
+    }
+    // The ping carries this page's own flow.
+    expect(new Set(pings).size).toBe(1);
+    expect(pings[0]).toBeTruthy();
+
+    await fresh.clock.fastForward(60_000);
+    await expect(fresh.getByRole("alert")).toContainText(
+      "Your sign-in session expired",
+    );
+    await expect(startOver).toBeVisible();
+    await expect(resend).toBeHidden();
+    await expect(
+      fresh.getByRole("button", { name: "Change email and send a new code" }),
+    ).toBeHidden();
+
+    const callback = fresh.waitForRequest((request) =>
+      callbackPattern("primary").test(request.url()),
+    );
+    await startOver.click();
+    const returned = new URL((await callback).url());
+    expect(returned.searchParams.get("error")).toBe("access_denied");
+    expect(returned.searchParams.get("iss")).toBe(config.issuer);
+    expect(returned.searchParams.get("state")).toBeTruthy();
+  });
+});
+
 test.describe("prompt=none", () => {
   test("a remembered approved account signs in silently from its handle", async () => {
     const entrywayPages = [];

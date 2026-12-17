@@ -62,19 +62,33 @@
   {/if}
   <Button class="primary-action" type="submit">Verify code</Button>
 </form>
-<div class="code-actions">
-  <form method="post" action="/auth/resend">
+<div
+  class="code-actions"
+  data-par-heartbeat={oauth ? "" : undefined}
+  data-ping-url={oauth
+    ? `/auth/ping?flow=${encodeURIComponent(flow)}`
+    : undefined}
+>
+  <form
+    method="post"
+    action="/auth/resend"
+    data-par-live={oauth ? "" : undefined}
+  >
     <input type="hidden" name="flow" value={flow} />
     <input type="hidden" name="csrf" value={csrf} />
     <Button variant="ghost" class="secondary-action" type="submit">
       Send a new code
     </Button>
   </form>
-  <p class="muted">
+  <p class="muted" data-par-live={oauth ? "" : undefined}>
     Wait five seconds between code requests. Each email address has a ten-minute
     request limit.
   </p>
-  <form method="post" action="/auth/email">
+  <form
+    method="post"
+    action="/auth/email"
+    data-par-live={oauth ? "" : undefined}
+  >
     <input type="hidden" name="flow" value={flow} />
     <input type="hidden" name="csrf" value={csrf} />
     <label for="change-email">Use a different email address</label>
@@ -90,4 +104,13 @@
       Change email and send a new code
     </Button>
   </form>
+  {#if oauth}
+    <!-- The heartbeat script fills this alert and reveals the form below when the sign-in can no longer finish. -->
+    <p id="par-expired-message" role="alert"></p>
+    <form id="par-expired-form" method="post" action="/auth/abort" hidden>
+      <input type="hidden" name="flow" value={flow} />
+      <input type="hidden" name="csrf" value={csrf} />
+      <Button type="submit" class="primary-action">Start over</Button>
+    </form>
+  {/if}
 </div>

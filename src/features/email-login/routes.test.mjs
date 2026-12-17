@@ -26,13 +26,14 @@ async function fixture(t, { realForms = false } = {}) {
     save,
     guarded: (fn) => fn,
     form: () => {},
-    pageForFlow(res, title, body, flow, status = 200) {
+    pageForFlow(res, title, body, flow, status = 200, options) {
       res.result = {
         status,
         title,
         body,
         email: flow.email,
         count: flow.otpRequestCount,
+        options,
       };
     },
   };
@@ -1525,4 +1526,51 @@ test("the Atmosphere hand-off ignores a target posted with the form", async (t) 
   });
 
   assert.equal(new URL(res.redirectUrl).origin, "https://client.example.test");
+});
+
+test("an authorization flow's code pages carry one nonced heartbeat and the policy it needs", async (t) => {
+  const f = await fixture(t, { realForms: true });
+  const flow = await f.flow("oauth-heartbeat", {
+    requestUri: "request",
+    email: "owner@example.test",
+  });
+  const pages = [
+    await f.route("/auth/resend", flow),
+    // Refused by the cooldown, still the code page.
+    await f.route("/auth/resend", flow),
+  ];
+
+  assert.deepEqual(
+    pages.map((rendered) => rendered.status),
+    [200, 429],
+  );
+  for (const rendered of pages) {
+    const nonce = /<script nonce="([^"]+)">/.exec(rendered.body)?.[1];
+    assert.ok(nonce);
+    assert.equal(rendered.body.match(/<script/g).length, 1);
+    assert.deepEqual(rendered.options, {
+      scriptNonce: nonce,
+      connectSelf: true,
+    });
+  }
+});
+
+test("a standalone sign-in's code page and an authorization flow's email form get no script", async (t) => {
+  const f = await fixture(t, { realForms: true });
+  const standalone = await f.flow("standalone-code", {
+    email: "owner@example.test",
+  });
+  const rendered = await f.route("/auth/resend", standalone);
+  assert.equal(rendered.status, 200);
+  assert.doesNotMatch(rendered.body, /<script/);
+  assert.equal(rendered.options, undefined);
+
+  // Nothing was sent, so the refusal shows the email form, not a code page.
+  const unsent = await f.flow("oauth-unsent", {
+    requestUri: "request",
+    otpRequestCount: 5,
+  });
+  const refused = await f.request(unsent, "owner@example.test");
+  assert.equal(refused.status, 429);
+  assert.doesNotMatch(refused.body, /<script/);
 });

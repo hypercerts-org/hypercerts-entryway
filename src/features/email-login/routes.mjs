@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { InvalidRequestError } from "@atproto/oauth-provider/errors";
 import { accountEmailSchema } from "../../accounts/input-schema.js";
 import {
@@ -11,6 +12,7 @@ import {
   matchesFlowHints,
 } from "../../accounts/rules.js";
 import { escapeHtml, page } from "../../ui/html.mjs";
+import { parHeartbeatScript } from "./par-heartbeat.js";
 const RESEND_COOLDOWN = 5_000;
 const EMAIL_CODE_LIMIT = 5;
 const AUTOMATIC_CODE_LIMIT = 2;
@@ -103,17 +105,26 @@ export function mountEmailLogin({
     form,
   } = flows;
   const { loginForm, loginPage, otpForm } = forms;
+  // The code page of an authorization flow carries the heartbeat, so it needs
+  // a script nonce and a policy that lets the script reach /auth/ping. A
+  // standalone sign-in has no request to keep alive and gets neither.
+  const codePage = (res, title, flow, body, status = 200) => {
+    if (!flow.requestUri) return pageForFlow(res, title, body, flow, status);
+    const scriptNonce = randomBytes(16).toString("base64");
+    return pageForFlow(
+      res,
+      title,
+      body + parHeartbeatScript(scriptNonce),
+      flow,
+      status,
+      { scriptNonce, connectSelf: true },
+    );
+  };
   const refusalPage = (res, flow, browser, reason, email) => {
     const [title, message] = REFUSALS[reason];
     // Nothing was sent yet without flow.email, so there is no code to resend.
     return flow.email
-      ? pageForFlow(
-          res,
-          title,
-          otpForm(flow, browser, message, email),
-          flow,
-          429,
-        )
+      ? codePage(res, title, flow, otpForm(flow, browser, message, email), 429)
       : loginPage(res, title, flow, browser, {
           before: `<p role="alert">${escapeHtml(message)}</p>`,
           status: 429,
@@ -204,20 +215,20 @@ export function mountEmailLogin({
       await reserved.dispatch.deliver();
     } catch (error) {
       if (!reserved && !preparingMail) throw error;
-      return pageForFlow(
+      return codePage(
         res,
         "Code not delivered",
+        flow,
         otpForm(
           flow,
           browser,
           "The email service could not deliver your code. Wait five seconds and try again.",
           email,
         ),
-        flow,
         503,
       );
     }
-    return pageForFlow(res, "Check your email", otpForm(flow, browser), flow);
+    return codePage(res, "Check your email", flow, otpForm(flow, browser));
   };
   app.get(
     "/login",
@@ -367,15 +378,15 @@ export function mountEmailLogin({
           otp: String(req.body.otp ?? "").trim(),
         });
         if (!response.ok)
-          return pageForFlow(
+          return codePage(
             res,
             "Check your email",
+            flow,
             otpForm(
               flow,
               browser,
               "Invalid or expired code. Please try again.",
             ),
-            flow,
             400,
           );
         const identity = response.principal;
@@ -474,11 +485,11 @@ export function mountEmailLogin({
         });
       } catch (error) {
         if (!(error instanceof ChangedFlowIntentError)) throw error;
-        return pageForFlow(
+        return codePage(
           res,
           "Use your latest email code",
-          otpForm(error.flow, error.browser, error.message),
           error.flow,
+          otpForm(error.flow, error.browser, error.message),
           400,
         );
       }
@@ -734,7 +745,7 @@ export function mountEmailLogin({
       );
     }
     if (flow.email)
-      return pageForFlow(res, "Check your email", otpForm(flow, browser), flow);
+      return codePage(res, "Check your email", flow, otpForm(flow, browser));
     return loginPage(res, "Sign in", flow, browser);
   };
   return { startEmailCode: sendCode, resumeFlow };

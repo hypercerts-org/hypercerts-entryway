@@ -333,3 +333,27 @@ for (const reason of [
     assert.equal(calls.redirected[0].toJSON().error_description, reason);
   });
 }
+
+test("a page's own script nonce and connect access reach the policy only when the caller passes them", () => {
+  const render = (options) => {
+    const res = fakeResponse();
+    res.type = () => res;
+    pageForFlow(
+      res,
+      "Title",
+      "<p>Body</p>",
+      authorization("https://client.example.test/cb"),
+      200,
+      options,
+    );
+    return res.headers["Content-Security-Policy"];
+  };
+
+  const plain = render();
+  assert.doesNotMatch(plain, /script-src|connect-src/);
+  const widened = render({ scriptNonce: "nonce-value", connectSelf: true });
+  assert.match(widened, /script-src 'nonce-nonce-value';/);
+  assert.match(widened, /connect-src 'self';/);
+  // The flow's own form-action policy survives the merge.
+  assert.match(widened, /form-action 'self' https:\/\/client\.example\.test;/);
+});
