@@ -904,11 +904,16 @@ export function mountAdminPages(options: {
             (item): item is string => typeof item === "string",
           )
         : [];
+      const previewEntry = settings.find(
+        (entry) => entry.key === "previewRoutesEnabled",
+      );
+      const previewRoutesEnabled = previewEntry?.value === true;
       const content = renderClientsSettingsPage({
         csrf: session.csrf,
         clients,
         settings,
         emailTemplateAllowedDomains,
+        previewRoutesEnabled,
       }).body;
       await renderShell(req, res, session, {
         title: "Clients & Settings · Admin",
@@ -979,6 +984,25 @@ export function mountAdminPages(options: {
         return domains.length
           ? `Updated allowed email template domains (${domains.length}).`
           : "Cleared allowed email template domain restriction.";
+      },
+    ),
+  );
+
+  app.post(
+    "/admin/clients/preview-routes",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      () => "/admin/clients",
+      async (_req, _res, session, body) => {
+        const enabled = boolField(body, "enabled");
+        await operations.updateRuntimeSettings(
+          { settings: { previewRoutesEnabled: enabled } },
+          session.did,
+        );
+        return enabled
+          ? "Enabled branding and email preview routes."
+          : "Disabled branding and email preview routes.";
       },
     ),
   );
