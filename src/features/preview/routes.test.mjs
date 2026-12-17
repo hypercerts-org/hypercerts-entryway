@@ -112,8 +112,10 @@ test("preview routes return 404 when disabled and render branded light/dark prev
   const loginHtml1 = await login1.text();
   assert.match(loginHtml1, /data-color-scheme="dark"/);
   assert.match(loginHtml1, /--page-bg: #101010/);
-  assert.match(loginHtml1, /https:\/\/partner\.example\.org\/fav\.svg/);
-  assert.match(loginHtml1, /https:\/\/partner\.example\.org\/fav-dark\.svg/);
+  assert.ok(loginHtml1.includes('href="https://partner.example.org/fav.svg"'));
+  assert.ok(
+    loginHtml1.includes('href="https://partner.example.org/fav-dark.svg"'),
+  );
   const countAfterFirst = getFetchCount();
 
   // Second request bypasses cache (noCache: true).
