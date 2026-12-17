@@ -52,7 +52,7 @@ Follow these ownership and boundary rules:
 
 Run static and unit checks natively, and run live multi-service suites inside containers:
 
-- **Native checks (Node.js 24).** Contributors run dependency installation, formatting, linting, syntax checks, type checks, builds, unit tests, schema checks, and architecture checks natively with Node.js 24.
+- **Native checks (Node.js 26).** Contributors run dependency installation, formatting, linting, syntax checks, type checks, builds, unit tests, schema checks, and architecture checks natively with Node.js 26.
 - **Live suites (Atmosphere in a Box).** Live integration and E2E tests requiring PDS, Entryway, or other services run through Atmosphere in a Box; never start live application servers on the host. Follow [Testing](docs/testing.md). Use a pinned disposable Atmosphere in a Box checkout and repository-owned stack templates, and keep installation and runtime phases explicit.
 - **Container smoke exception.** The image smoke check (`tests/support/container-smoke.sh`, CI job `image`) is the one live check outside Atmosphere in a Box; it runs the shipped image alone in containers with plain Docker, no PDS, and nothing on the host.
 - **Sandbox hygiene.** Obtain connection information through `sandbox access --json`, and exclude generated secrets from reports. Use Mailpit for sandbox delivery, keep TLS verification enabled, and isolate projects and state. Never stop another worker's sandbox. Local live lifecycle commands default to rootless Docker; GitHub-hosted CI uses the standard `default` Docker context with endpoint validation. Keep commands and safe progress visible in individual workflow steps.

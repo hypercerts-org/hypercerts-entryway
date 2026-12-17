@@ -36,7 +36,6 @@ updates:
       - /tests/atmosphere/examples/entryway-oauth-web-app
       - /tests/support
       - /tests/support/goat
-      - /tests/support/pds-moover
     schedule:
       interval: weekly
     cooldown:
@@ -48,6 +47,28 @@ updates:
       - dependency-name: "playwright"
     groups:
       docker-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  # A separate entry because ignore rules apply to every directory in an entry.
+  # The pds-moover image mirrors upstream on Node 24: its Dockerfile runs
+  # `corepack enable`, which Node 25 and later no longer ship. Take Node 24
+  # minor and patch releases only.
+  - package-ecosystem: docker
+    directories:
+      - /tests/support/pds-moover
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: "node"
+        versions: [">= 25"]
+    groups:
+      pds-moover-minor-and-patch:
         patterns:
           - "*"
         update-types:
