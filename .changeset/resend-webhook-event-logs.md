@@ -1,0 +1,9 @@
+---
+"hypercerts-entryway": minor
+---
+
+Operators who send Entryway mail through Resend can now log delivery events. Open **Clients & Settings** (`/admin/clients`) and use **Resend Email Event Logs**, or call the `org.hypercerts.entryway.admin.setResendWebhook` procedure with `{"enabled": true, "secret": "whsec_…"}`. Until it is enabled, `POST /webhooks/resend` answers `404`. When enabled, the route verifies Resend's Svix signature (five-minute tolerance) and writes one JSON log line per event for the sender address in `MAIL_FROM`: `eventId`, `eventType`, `occurredAt`, `messageId` and `recipientDomain` (omitted when the domain is not a plain host name of letters, digits, dots and hyphens). The recipient address and the subject are never logged. The route accepts at most 300 requests per minute per client address, counted before the setting is checked, so a flood can see `429` even while the receiver is disabled. Nothing is stored. No environment variable is added.
+
+The signing secret is stored encrypted under the registry keyring in the new `resend_webhook_settings` table, is never returned by the Admin page or `getRuntimeSettings` (which report only `resendWebhook.enabled` and `resendWebhook.configured`), is re-encrypted by `rewrapKeyring`, and counts in the keyring status `referencedKeyIds`, so a keyring that drops its key is refused at startup like any other stored credential. It requires a configured registry keyring.
+
+This release adds a schema migration, so it is a coordinated cutover: nodes of the previous release stop serving once the first new node migrates the database. See [Upgrade several nodes](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#upgrade-several-nodes). For setup, see [Log Resend email events](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#log-resend-email-events-optional).

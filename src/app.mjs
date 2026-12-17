@@ -33,12 +33,14 @@ import { pdsPublicTrust } from "./features/pds-registry/trust.mjs";
 import { createHostDrainer } from "./features/pds-registry/drain-hosts.js";
 import { mountAdminFeature } from "./features/admin/index.js";
 import { mountPreviewRoutes } from "./features/preview/routes.js";
+import { mountResendWebhook } from "./mail/resend-webhook.js";
 import { renderCodeForm, renderEmailForm } from "#entryway-ssr/email-login";
 import { renderSignup } from "#entryway-ssr/account-registration";
 import { renderRecovery } from "#entryway-ssr/account-recovery";
 import { renderConsent } from "#entryway-ssr/oauth-authorization";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
+import { createResendWebhookSettings } from "./database/drizzle/resend-webhook-settings.js";
 import { mountIncomingRoutes } from "./features/external-migration/routes.js";
 import { validateRegistryServingConfiguration } from "./pds/registry-serving-config.mjs";
 
@@ -140,6 +142,14 @@ export async function createApp({
     next();
   });
   const runtimeSettingsStore = createRuntimeSettingsStore(db);
+  const resendWebhook = createResendWebhookSettings(db, registryKeyring);
+  // Mounted before any body parser: the signature covers the raw bytes. The
+  // route answers 404 until an administrator enables it.
+  mountResendWebhook({
+    app,
+    sender: config.mail.sender,
+    readSecret: () => resendWebhook.readActiveSecret(),
+  });
   const faviconLight = readFileSync(
     new URL(import.meta.resolve("#entryway-favicon")),
     "utf8",
@@ -352,6 +362,7 @@ export async function createApp({
     config,
     adminStore,
     runtimeSettingsStore,
+    resendWebhook,
     trust: () => pdsPublicTrust(config),
     keyring: registryKeyring,
     registry: registryRuntime.registry,
@@ -424,6 +435,8 @@ export async function createApp({
     const status = Number(error.status ?? error.statusCode ?? 500);
     const failure = requestFailureEvent(status, error, res.locals.operationId);
     console.error(JSON.stringify(failure));
+    // Authority-lock contention clears within seconds; tell clients to retry.
+    if (failure.code === "AuthorityBusy") res.set("Retry-After", "1");
     res.status(status >= 400 && status < 600 ? status : 500).json({
       error: failure.code,
       message:

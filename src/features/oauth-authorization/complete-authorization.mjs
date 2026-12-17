@@ -71,7 +71,7 @@ export async function completeAuthorization({
       deviceAccount.account.did,
     );
     const grant = authorizedClients.get(flow.clientId);
-    if (stillApproved && !stillApproved(grant))
+    if (stillApproved && !(await stillApproved(grant)))
       throw new GrantNoLongerApprovedError();
     const membership = await provider.accountManager.getDeviceAccount(
       browser.deviceId,

@@ -1174,3 +1174,20 @@ export const runtime_settings = table("runtime_settings", {
   updated_by_did: text("updated_by_did"),
   updated_at: count("updated_at").notNull(),
 });
+
+// The Resend webhook signing secret, sealed under the registry keyring so a
+// keyring rotation can re-wrap it like any other stored credential.
+export const resend_webhook_settings = table(
+  "resend_webhook_settings",
+  {
+    id: text("id").primaryKey(),
+    enabled: boolean("enabled").notNull(),
+    key_id: text("key_id").notNull(),
+    nonce: text("nonce").notNull(),
+    ciphertext: text("ciphertext").notNull(),
+    tag: text("tag").notNull(),
+    updated_by_did: text("updated_by_did"),
+    updated_at: count("updated_at").notNull(),
+  },
+  (t) => [check("resend_webhook_settings_singleton", sql`${t.id} = 'default'`)],
+);

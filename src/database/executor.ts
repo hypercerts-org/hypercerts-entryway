@@ -52,6 +52,12 @@ export interface DatabaseExecutor {
   ): Promise<number>;
   remove<K extends TableName>(table: K, where: SQL): Promise<number>;
   transact<T>(operation: () => Promise<T>): Promise<T>;
+  /** Runs reads in one consistent view without the authority lock, so writers
+   * are not blocked by it: PostgreSQL REPEATABLE READ READ ONLY, SQLite a
+   * deferred transaction. Inside a transaction or snapshot it runs inline, in
+   * that view. `transact` and every write inside it reject with
+   * `ReadOnlyTransaction`. */
+  snapshot<T>(operation: () => Promise<T>): Promise<T>;
   /** Initialization, database locks and explicitly reviewed dialect expressions. */
   execute(
     query: SQL,

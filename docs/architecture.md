@@ -226,6 +226,14 @@ An email `login_hint` skips the email code when the address belongs to exactly o
 
 Both the provider request's `login_hint` and any selected-account hint remain binding across authentication and flow restarts, and live account binding is rechecked before refreshing device membership. Security-revocation flows invalidate all Better Auth sessions for a DID's shared user. Ordinary verified email changes instead keep sessions on the previous user while atomically moving only the selected DID binding to the verified destination user without migrating sessions. OAuth and account data remain DID-scoped.
 
+### Atmosphere handle hand-off
+
+A client whose metadata declares `epds_handle_login_url` gets a "Sign in with Atmosphere" option on its Entryway sign-in page, for users whose account lives on another PDS. The page shows an "or" divider and a handle form that posts to `POST /auth/atmosphere-handoff`, so the option works without scripting. A small nonce-gated script, emitted by the email-login sign-in page itself, then hides the handle form behind a "Sign in with Atmosphere" button that switches between the two forms.
+
+Entryway validates the URL when the authorization request is admitted (absolute `https:`, or `http:` for `localhost` and `127.0.0.1`; no credentials) and stores it on the sign-in flow, so the browser never supplies the target. The route requires the flow's CSRF token and browser, then answers `303` to that URL with `handle`, `iss` (the Entryway issuer) and the pushed request's `state` set through the URL's query, keeping the client's other query parameters. The client resolves the handle and starts a new authorization at the user's own PDS; Entryway does not resolve handles, and the original request stays pending until it expires. Standalone `/login` has no client and never offers the option.
+
+Because Chromium applies `form-action` to the redirect that follows a form submission, the sign-in page that renders the option adds the hand-off URL's origin to its `form-action` directive, next to the client's `redirect_uri` origin. The page's render code decides this (`pageForFlow` options `scriptNonce` and `formOrigins`); it is never inferred from the page content.
+
 ### Client trust and signup consent skip
 
 Because Entryway acts as the authorization server for every associated PDS, client trust uses a single Entryway-wide list and ignores each PDS's `PDS_OAUTH_TRUSTED_CLIENTS` setting. When neither `OAUTH_TRUSTED_CLIENTS` nor `trustedClientIds` in the service configuration file is set, only the primary client (`<clientUrl>/client-metadata.json`) is trusted. Setting `OAUTH_TRUSTED_CLIENTS` replaces both the config-file list and the default, so include every client that must remain trusted, including the primary client; setting an empty value trusts no client.

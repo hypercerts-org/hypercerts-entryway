@@ -31,6 +31,7 @@ import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
 import { mountAdminFeature } from "./features/admin/index.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
+import { createResendWebhookSettings } from "./database/drizzle/resend-webhook-settings.js";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
 import { validateRegistryServingConfiguration } from "./pds/registry-serving-config.mjs";
 import {
@@ -242,6 +243,7 @@ export function createRegistryBootstrap({
     config,
     adminStore,
     runtimeSettingsStore,
+    resendWebhook: createResendWebhookSettings(db, registryKeyring),
     trust: () => pdsPublicTrust(config),
     keyring: registryKeyring,
     registry,

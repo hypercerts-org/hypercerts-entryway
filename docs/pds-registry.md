@@ -29,6 +29,7 @@ The following table maps each admin area to its web page and XRPC endpoints unde
 | Policy and credentials | `/admin/pds/<hostId>` | `getPdsPolicy`, `transitionPdsPolicy`, `revokePdsCallback` |
 | Lifecycle, drain, and retirement | `/admin/pds/<hostId>` | `transitionPdsLifecycle`, `getPdsDrain`, `startPdsDrain`, `cancelPdsDrain`, `getPdsRetirement`, `releasePdsRetention` |
 | Administrators | `/admin/admins` | `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle` |
+| Clients and settings | `/admin/clients` | `listTrustedClients`, `addTrustedClient`, `removeTrustedClient`, `getRuntimeSettings`, `updateRuntimeSettings`, `setResendWebhook` |
 
 ## Stage a PDS configuration
 
@@ -118,7 +119,7 @@ Before running an outbound check, mount a protected JSON target allowlist on eve
 - **Startup snapshot and linearization.** Each process loads a startup snapshot of its target allowlist and CA bytes; edits take effect only after restart. Outbound registry calls authorize the saved host revision against the database verifier-policy generation and consumed association evidence immediately before dispatch. That check is the linearization point: a later policy transition blocks new authorizations without cancelling an already-authorized request.
 - **Policy generations and transitions.** The host's target addresses and fixed verification settings form a fingerprint; the CA bundle does not. The first check initializes generation `1`. Changing verifier policy, or restaging an unassociated host, requires an explicit transition that invalidates pending and previous checks (including returning to an older fingerprint). A successor of an associated host is checked under the serving revision's policy without a transition.
 
-To inspect the current database policy generation and a node's intended fingerprint, then commit a policy transition, open `/admin/pds/pds-new` or call the XRPC endpoints:
+To inspect the current database policy generation and a node's intended fingerprint, then commit a policy transition, open `/admin/pds/pds-new` or call the XRPC endpoints. In the admin interface, **Verifier policy & inbound callback credentials** offers **Record verifier policy as generation 1** before a host's first check. `getPdsPolicy` also returns `authorized`: for an associated host, whether its serving revision is authorized under the stored policy generation; `null` for an unassociated host.
 
 ```sh
 curl -fsS -u "admin:$ADMIN_PASSWORD" \
@@ -153,12 +154,28 @@ The check records its direction, generation, receipt ID, manifest fingerprint, a
 
 ### Reauthorize after a verifier policy change
 
-After changing the verifier policy (`PDS_REGISTRY_TARGETS`) for an already associated host:
+After changing the verifier policy (`PDS_REGISTRY_TARGETS`) for an already associated host, or after a release that changes how the policy is computed, reauthorize the host. First restart every Entryway node with the updated target allowlist or release; with several nodes, read [With several nodes](#with-several-nodes) first. Then follow the steps from the admin interface or through XRPC.
 
-1. Restart every Entryway node with the updated target allowlist. With several nodes, read [With several nodes](#with-several-nodes) first.
-2. Run `getPdsPolicy` and `transitionPdsPolicy` to advance the host's verifier policy generation.
-3. Run `checkPdsHost` against the serving revision to obtain a fresh passing receipt under the new policy generation.
-4. Write a `0600` request file using the revision and policy generation from the receipt:
+#### From the admin interface
+
+The fleet overview at `/admin` lists every host whose policy needs attention and marks it **Verifier policy changed** or **Reauthorization required**. The host's page opens with a **Verifier policy changed** card that shows each step as done, next or waiting, and offers the form for the next one:
+
+1. Select **Advance to generation N**. Health sampling resumes on its own.
+2. Select **Run outbound check**. If the check fails, the receipt under **Outbound Verification** shows which probe failed.
+3. Select **Reauthorize revision N under generation N**. The card disappears once the host is authorized.
+
+The card adjusts the steps in two cases:
+
+- **Pending successor.** The transition, the check and the reauthorization all refuse while a successor revision is staged, so the card first offers **Withdraw successor revision N**. Without a policy change, checking and promoting the successor also resolves it.
+- **Retired host.** Entryway never places accounts on, calls, departs from or samples a retired host, so its policy needs no steps and the card does not appear.
+
+`listPdsHosts` and `getPdsHost` report the same next step as `policyAction`: `resolve-successor`, `advance`, `check`, `reauthorize` or `null`.
+
+#### Through XRPC
+
+1. Run `getPdsPolicy` and `transitionPdsPolicy` to advance the host's verifier policy generation.
+2. Run `checkPdsHost` against the serving revision to obtain a fresh passing receipt under the new policy generation.
+3. Write a `0600` request file using the revision and policy generation from the receipt:
 
    ```json
    {
@@ -169,7 +186,7 @@ After changing the verifier policy (`PDS_REGISTRY_TARGETS`) for an already assoc
    }
    ```
 
-5. Submit reauthorization from `/admin/pds/pds-new` or via `reauthorizePdsHost` (include `"hostId": "pds-new"` in the JSON payload):
+4. Submit the reauthorization through `reauthorizePdsHost`, including `"hostId": "pds-new"` in the JSON payload:
 
    ```sh
    curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
@@ -186,8 +203,8 @@ Restart the nodes one at a time and compare `fingerprint.verifier.targetsDigest`
 - **Adding an origin for a new host** is not a policy change for existing hosts: their fingerprints are computed per host. Restart the nodes one at a time. Stage and check the new host only after every node reports the new `fingerprint.verifier.targetsDigest`.
 - **Changing an existing host's addresses** is a cutover for that host:
   1. A restarted node intends a new fingerprint. The policy status (`getPdsPolicy`) on it shows `intended` different from `current`; the check (`checkPdsHost`) on it answers 409 `OperationConflict`; it stops sampling the host's health. Nodes not yet restarted keep working and keep sampling.
-  2. Do not run `transitionPdsPolicy` yet. A node that has not restarted refuses the new fingerprint with 409, and after a transition it would refuse the host until it restarts.
-  3. When every node has restarted, no node samples the host until the transition. Run the policy transition (`transitionPdsPolicy`), `checkPdsHost` and the reauthorization (`reauthorizePdsHost`) without delay; any node can run each of them. A host that is not sampled for 45 seconds opens a monitoring-stale incident.
+  2. Do not run `transitionPdsPolicy` yet, even though a restarted node's admin pages already show the host as **Verifier policy changed** with the advance step next. A node that has not restarted refuses the new fingerprint with 409, and after a transition it would refuse the host until it restarts.
+  3. When every node has restarted, no node samples the host until the transition. Run the policy transition (`transitionPdsPolicy`), `checkPdsHost` and the reauthorization (`reauthorizePdsHost`) without delay, either through XRPC or from the host's **Verifier policy changed** card at `/admin/pds/<host>`; any node can run each of them. A host that is not sampled for 45 seconds opens a monitoring-stale incident.
   4. Done when every node reports the same `fingerprint.verifier.digest` and `getPdsPolicy` shows `intended` equal to `current` and the host `healthy` and `fresh`. Read the digest from each node's `/_ready`, repeating the request with `-si` until every instance ID in `x-entryway-instance` has answered:
 
      ```sh
@@ -673,7 +690,7 @@ To retire an old registry encryption key without disrupting health, lifecycle, o
 
 1. Add the new 32-byte base64 key to the keyring file (or `PDS_REGISTRY_KEYRING` variable) on every Entryway node, keep the old key in `keys`, set `activeKeyId` to the new key ID, and restart the nodes one at a time. **While nodes differ, do not stage hosts or successor revisions and do not run `rewrapKeyring`.** A credential written by a restarted node is encrypted under the new key, and a node that does not hold that key yet then takes itself out of service (see [If a node is left behind](#if-a-node-is-left-behind)). Continue only when every node reports the new `fingerprint.keyring.activeKeyId`, both key IDs in `keyIds`, and the same `keyChecks` value for each key (see [Compare what each node loaded](deployment.md#compare-what-each-node-loaded)). Equal key IDs with different `keyChecks` mean two nodes hold different keys under one name, for example two keyrings generated separately: give every node the same keyring file before you go on.
 
-2. Run `rewrapKeyring` once against any node from `/admin/authority` or via XRPC (it re-encrypts the shared authority rows across every host and revision):
+2. Run `rewrapKeyring` once against any node from `/admin/authority` or via XRPC (it re-encrypts the shared authority rows across every host and revision, and the Resend webhook signing secret if one is stored):
 
    ```sh
    curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \

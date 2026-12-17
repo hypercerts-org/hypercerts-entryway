@@ -1,11 +1,18 @@
+import { randomBytes } from "node:crypto";
 import { InvalidRequestError } from "@atproto/oauth-provider/errors";
 import { accountEmailSchema } from "../../accounts/input-schema.js";
-import { ChangedFlowIntentError } from "../../http/browser-flow.mjs";
+import {
+  ChangedFlowIntentError,
+  StaleDeviceSessionError,
+} from "../../http/browser-flow.mjs";
+import { isSafeHandleLoginUrl } from "../../oauth/client-metadata.js";
+import { requestFailureEvent } from "../../logging/request-event.js";
 import {
   flowLoginHints as loginHints,
   matchesFlowHints,
 } from "../../accounts/rules.js";
 import { escapeHtml, page } from "../../ui/html.mjs";
+import { parHeartbeatScript } from "./par-heartbeat.js";
 const RESEND_COOLDOWN = 5_000;
 const EMAIL_CODE_LIMIT = 5;
 const AUTOMATIC_CODE_LIMIT = 2;
@@ -46,6 +53,17 @@ const codeBudget = (flow, emailValue, options, email, now) => {
         reason: "email-limit",
       };
 };
+const MAX_HANDLE_LENGTH = 255;
+// A typed Atmosphere handle (or DID) is handed to the client untouched except
+// for surrounding whitespace; resolving it is the client's job. Anything that
+// cannot be one, such as an empty value or control characters, is refused.
+const typedHandle = (value) => {
+  if (typeof value !== "string") return null;
+  const handle = value.trim();
+  return handle && handle.length <= MAX_HANDLE_LENGTH && !/\p{Cc}/u.test(handle)
+    ? handle
+    : null;
+};
 const matchesLoginHint = (flow, account) => matchesFlowHints(account, flow);
 const linkedAccounts = (resolution) => {
   if (resolution?.kind === "single") return [resolution.account];
@@ -56,6 +74,7 @@ const linkedAccounts = (resolution) => {
 export function mountEmailLogin({
   app,
   db,
+  issuer,
   authentication,
   mail,
   flows,
@@ -77,22 +96,39 @@ export function mountEmailLogin({
     loadBrowser,
     checkCsrf,
     pageForFlow,
+    peekBrowser,
+    peekFlow,
+    pingPar,
+    cleanExit,
+    retireFlow,
     guarded,
     form,
   } = flows;
-  const { loginForm, otpForm } = forms;
-  const refusalPage = (res, flow, browser, reason, email) => {
-    const [title, message] = REFUSALS[reason];
+  const { loginForm, loginPage, otpForm } = forms;
+  // The code page of an authorization flow carries the heartbeat, so it needs
+  // a script nonce and a policy that lets the script reach /auth/ping. A
+  // standalone sign-in has no request to keep alive and gets neither.
+  const codePage = (res, title, flow, body, status = 200) => {
+    if (!flow.requestUri) return pageForFlow(res, title, body, flow, status);
+    const scriptNonce = randomBytes(16).toString("base64");
     return pageForFlow(
       res,
       title,
-      flow.email
-        ? otpForm(flow, browser, message, email)
-        : // Nothing was sent yet, so there is no code to resend.
-          `<p role="alert">${escapeHtml(message)}</p>${loginForm(flow, browser)}`,
+      body + parHeartbeatScript(scriptNonce),
       flow,
-      429,
+      status,
+      { scriptNonce, connectSelf: true },
     );
+  };
+  const refusalPage = (res, flow, browser, reason, email) => {
+    const [title, message] = REFUSALS[reason];
+    // Nothing was sent yet without flow.email, so there is no code to resend.
+    return flow.email
+      ? codePage(res, title, flow, otpForm(flow, browser, message, email), 429)
+      : loginPage(res, title, flow, browser, {
+          before: `<p role="alert">${escapeHtml(message)}</p>`,
+          status: 429,
+        });
   };
   // Sends a sign-in code and renders the code page. A send the user did not
   // type the address for spends the account's own small budget, never the
@@ -179,20 +215,20 @@ export function mountEmailLogin({
       await reserved.dispatch.deliver();
     } catch (error) {
       if (!reserved && !preparingMail) throw error;
-      return pageForFlow(
+      return codePage(
         res,
         "Code not delivered",
+        flow,
         otpForm(
           flow,
           browser,
           "The email service could not deliver your code. Wait five seconds and try again.",
           email,
         ),
-        flow,
         503,
       );
     }
-    return pageForFlow(res, "Check your email", otpForm(flow, browser), flow);
+    return codePage(res, "Check your email", flow, otpForm(flow, browser));
   };
   app.get(
     "/login",
@@ -214,12 +250,111 @@ export function mountEmailLogin({
       });
     }),
   );
+  // Logs only an event name, a stable code and the operation ID.
+  const logFailure = (res, event, error) => {
+    const { code, operationId } = requestFailureEvent(
+      500,
+      error,
+      res.locals?.operationId,
+    );
+    console.error(JSON.stringify({ event, code, operationId }));
+  };
+  // Heartbeat for an open code page. It reports whether the sign-in can still
+  // finish and renews only the provider request's inactivity window. It never
+  // renews or rotates the device session and sets no cookie, and it changes no
+  // flow, code budget, mail or sign-in session. The provider's own cleanup of a
+  // broken cookie pair or a dead request is the only other write.
+  app.get("/auth/ping", async (req, res) => {
+    let status = 200;
+    let result;
+    try {
+      const browser = await peekBrowser(req);
+      const flow = browser && (await peekFlow(req.query?.flow, browser));
+      result = flow
+        ? await pingPar(flow, browser)
+        : { ok: false, reason: "flow_expired" };
+    } catch (error) {
+      // A session another request just rotated is expected; anything else is
+      // a failure an operator should be able to see.
+      if (!(error instanceof StaleDeviceSessionError))
+        logFailure(res, "par.ping-failed", error);
+      status = 503;
+      result = { ok: false, reason: "transient" };
+    }
+    res
+      .set({
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      })
+      .status(status)
+      .type("json")
+      .send(JSON.stringify(result));
+  });
+  // The way out of a sign-in the user cannot finish. Like the other flow forms
+  // it needs the browser's CSRF token, but it works for an expired flow and a
+  // dead request too, which is when it is offered.
+  app.post(
+    "/auth/abort",
+    form,
+    guarded(async (req, res) => {
+      const browser = await loadBrowser(req, res);
+      checkCsrf(req, browser);
+      const flow = await peekFlow(req.body?.flow, browser);
+      if (flow)
+        try {
+          await retireFlow(flow);
+        } catch (error) {
+          // The request may still be usable, so the client is not told the
+          // sign-in ended. The user sees a generic failure and can retry.
+          logFailure(res, "par.retire-failed", error);
+          throw Object.assign(
+            new Error("The sign-in could not be ended. Try again."),
+            { status: 500 },
+          );
+        }
+      return cleanExit(res, flow);
+    }),
+  );
   app.post(
     "/auth/email",
     form,
     guarded(async (req, res) => {
       const { flow, browser } = await getFlow(req, res);
       await sendCode(res, flow, browser, req.body.email ?? "");
+    }),
+  );
+  // Sends the browser to the client's own hand-off page, which resolves the
+  // handle to its PDS and starts a new authorization there. The client gets
+  // `handle`, this issuer and the live PAR `state`, so it can tell which sign-in
+  // the user left. The target comes from the flow, never from the form.
+  app.post(
+    "/auth/atmosphere-handoff",
+    form,
+    guarded(async (req, res) => {
+      const { flow } = await getFlow(req, res);
+      const target = flow.requestUri
+        ? isSafeHandleLoginUrl(flow.handleLoginUrl)
+        : null;
+      if (!target)
+        throw new InvalidRequestError(
+          "Atmosphere sign-in is not available for this application",
+        );
+      const handle = typedHandle(req.body.handle);
+      if (!handle)
+        throw new InvalidRequestError("Enter your Atmosphere handle");
+      const url = new URL(target);
+      url.searchParams.set("handle", handle);
+      url.searchParams.set("iss", issuer);
+      const state = flow.parameters?.state;
+      if (typeof state === "string" && state)
+        url.searchParams.set("state", state);
+      else url.searchParams.delete("state");
+      res.set({
+        "Cache-Control": "no-store",
+        // The client's page must not learn the sign-in URL it was sent from.
+        "Referrer-Policy": "no-referrer",
+      });
+      res.redirect(303, url.href);
     }),
   );
   app.post(
@@ -243,15 +378,15 @@ export function mountEmailLogin({
           otp: String(req.body.otp ?? "").trim(),
         });
         if (!response.ok)
-          return pageForFlow(
+          return codePage(
             res,
             "Check your email",
+            flow,
             otpForm(
               flow,
               browser,
               "Invalid or expired code. Please try again.",
             ),
-            flow,
             400,
           );
         const identity = response.principal;
@@ -350,11 +485,11 @@ export function mountEmailLogin({
         });
       } catch (error) {
         if (!(error instanceof ChangedFlowIntentError)) throw error;
-        return pageForFlow(
+        return codePage(
           res,
           "Use your latest email code",
-          otpForm(error.flow, error.browser, error.message),
           error.flow,
+          otpForm(error.flow, error.browser, error.message),
           400,
         );
       }
@@ -380,14 +515,11 @@ export function mountEmailLogin({
   };
   // The shared refusal for a verified email that matches no offered account.
   const accountNotLinkedPage = (res, flow, browser) =>
-    pageForFlow(
-      res,
-      "Account not linked",
-      '<p role="alert">Your verified email is not linked to the requested account. Use the email associated with that account.</p>' +
-        loginForm(flow, browser),
-      flow,
-      403,
-    );
+    loginPage(res, "Account not linked", flow, browser, {
+      before:
+        '<p role="alert">Your verified email is not linked to the requested account. Use the email associated with that account.</p>',
+      status: 403,
+    });
   app.post(
     "/auth/another-account",
     form,
@@ -613,8 +745,8 @@ export function mountEmailLogin({
       );
     }
     if (flow.email)
-      return pageForFlow(res, "Check your email", otpForm(flow, browser), flow);
-    return pageForFlow(res, "Sign in", loginForm(flow, browser), flow);
+      return codePage(res, "Check your email", flow, otpForm(flow, browser));
+    return loginPage(res, "Sign in", flow, browser);
   };
   return { startEmailCode: sendCode, resumeFlow };
 }

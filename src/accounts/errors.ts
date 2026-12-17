@@ -18,7 +18,10 @@ export type DomainErrorCode =
   | "OperationLeaseLost"
   | "OperationScopeMismatch"
   | "OperationRecoveryRequired"
-  | "InvalidOperationRecovery";
+  | "InvalidOperationRecovery"
+  | "AuthorityBusy"
+  | "DatabaseStatementTimeout"
+  | "DatabaseTransactionAborted";
 
 export class DomainError extends Error {
   constructor(

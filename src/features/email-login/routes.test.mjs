@@ -26,13 +26,14 @@ async function fixture(t, { realForms = false } = {}) {
     save,
     guarded: (fn) => fn,
     form: () => {},
-    pageForFlow(res, title, body, flow, status = 200) {
+    pageForFlow(res, title, body, flow, status = 200, options) {
       res.result = {
         status,
         title,
         body,
         email: flow.email,
         count: flow.otpRequestCount,
+        options,
       };
     },
   };
@@ -51,14 +52,22 @@ async function fixture(t, { realForms = false } = {}) {
   const { startEmailCode } = mountEmailLogin({
     app,
     db,
+    issuer: "https://entryway.example.test",
     flows,
     authentication,
     mail: { async supersedeOtp() {} },
     forms: realForms
-      ? createLoginForms({ fields: () => "" })
+      ? createLoginForms(flows)
       : {
           otpForm: (_flow, _browser, message) => message,
           loginForm: () => "",
+          loginPage: (
+            res,
+            title,
+            flow,
+            _browser,
+            { before = "", status } = {},
+          ) => flows.pageForFlow(res, title, before, flow, status),
         },
   });
   const originalGet = db.get;
@@ -86,6 +95,14 @@ async function fixture(t, { realForms = false } = {}) {
       };
       await save(value);
       return value;
+    },
+    async handoff(flow, body = {}) {
+      const res = fakeResponse();
+      await handlers.get("/auth/atmosphere-handoff")(
+        { body: { flow: flow.id, ...body } },
+        res,
+      );
+      return res;
     },
     async route(path, flow, body = {}) {
       const res = {};
@@ -1112,7 +1129,7 @@ test("an unbound DID login_hint cannot turn verified email into a different sign
   assert.equal(await f.db.get("fixture-device-accounts", "browser"), null);
 
   // The page offers a way out: the same flow, so the request and restriction stay.
-  assert.match(response.body, /<form method="post" action="\/auth\/email">/);
+  assert.match(response.body, /<form method="post" action="\/auth\/email"/);
   assert.match(response.body, new RegExp(`name="flow" value="${f.flow.id}"`));
   const retried = await f.request("/auth/email", {
     email: "other@example.test",
@@ -1414,4 +1431,146 @@ test("a resumed signup still refuses a mailbox whose account needs repair", asyn
   assert.match(repair.body, /Account requires repair/);
   assert.doesNotMatch(repair.body, /Signup form/);
   assert.equal(f.sent, 0);
+});
+
+const handoffTarget =
+  "https://client.example.test/atmosphere?mode=signin&iss=old";
+
+test("the Atmosphere hand-off redirects to the client's URL with handle, issuer and state", async (t) => {
+  const f = await fixture(t);
+  const flow = await f.flow("handoff", {
+    requestUri: "request-uri",
+    handleLoginUrl: handoffTarget,
+    parameters: { state: "client state/1" },
+  });
+
+  const res = await f.handoff(flow, { handle: "  alice.bsky.social " });
+
+  assert.equal(res.statusCode, 303);
+  const location = new URL(res.redirectUrl);
+  assert.equal(
+    location.origin + location.pathname,
+    "https://client.example.test/atmosphere",
+  );
+  // The client's own parameters stay; the reserved ones are overwritten.
+  assert.equal(location.searchParams.get("mode"), "signin");
+  assert.deepEqual(location.searchParams.getAll("iss"), [
+    "https://entryway.example.test",
+  ]);
+  assert.equal(location.searchParams.get("handle"), "alice.bsky.social");
+  assert.equal(location.searchParams.get("state"), "client state/1");
+  assert.equal(res.headers["Cache-Control"], "no-store");
+  assert.equal(res.headers["Referrer-Policy"], "no-referrer");
+});
+
+test("the Atmosphere hand-off drops a client-supplied state when the request has none", async (t) => {
+  const f = await fixture(t);
+  const flow = await f.flow("handoff-no-state", {
+    requestUri: "request-uri",
+    handleLoginUrl: `${handoffTarget}&state=forged`,
+    parameters: {},
+  });
+
+  const res = await f.handoff(flow, { handle: "alice.bsky.social" });
+
+  assert.equal(new URL(res.redirectUrl).searchParams.has("state"), false);
+});
+
+test("the Atmosphere hand-off refuses a missing or unsafe target and an unusable handle", async (t) => {
+  const f = await fixture(t);
+  const withTarget = await f.flow("handoff-target", {
+    requestUri: "request-uri",
+    handleLoginUrl: handoffTarget,
+    parameters: {},
+  });
+  for (const extra of [
+    { requestUri: "request-uri" },
+    { requestUri: "request-uri", handleLoginUrl: "javascript:alert(1)" },
+    // A standalone sign-in has no client to hand off to.
+    { handleLoginUrl: handoffTarget },
+  ]) {
+    const flow = await f.flow(
+      `handoff-refused-${JSON.stringify(extra).length}`,
+      extra,
+    );
+    await assert.rejects(
+      f.handoff(flow, { handle: "alice.bsky.social" }),
+      /not available/,
+    );
+  }
+  for (const handle of [
+    undefined,
+    "",
+    "   ",
+    ["a.example"],
+    "a\nb.example",
+    "a".repeat(256),
+  ])
+    await assert.rejects(
+      f.handoff(withTarget, { handle }),
+      /Enter your Atmosphere handle/,
+    );
+});
+
+test("the Atmosphere hand-off ignores a target posted with the form", async (t) => {
+  const f = await fixture(t);
+  const flow = await f.flow("handoff-posted-target", {
+    requestUri: "request-uri",
+    handleLoginUrl: handoffTarget,
+    parameters: {},
+  });
+
+  const res = await f.handoff(flow, {
+    handle: "alice.bsky.social",
+    handleLoginUrl: "https://evil.example.test/",
+  });
+
+  assert.equal(new URL(res.redirectUrl).origin, "https://client.example.test");
+});
+
+test("an authorization flow's code pages carry one nonced heartbeat and the policy it needs", async (t) => {
+  const f = await fixture(t, { realForms: true });
+  const flow = await f.flow("oauth-heartbeat", {
+    requestUri: "request",
+    email: "owner@example.test",
+  });
+  const pages = [
+    await f.route("/auth/resend", flow),
+    // Refused by the cooldown, still the code page.
+    await f.route("/auth/resend", flow),
+  ];
+
+  assert.deepEqual(
+    pages.map((rendered) => rendered.status),
+    [200, 429],
+  );
+  for (const rendered of pages) {
+    const nonce = /<script nonce="([^"]+)">/.exec(rendered.body)?.[1];
+    assert.ok(nonce);
+    assert.equal(rendered.body.match(/<script/g).length, 1);
+    assert.deepEqual(rendered.options, {
+      scriptNonce: nonce,
+      connectSelf: true,
+    });
+  }
+});
+
+test("a standalone sign-in's code page and an authorization flow's email form get no script", async (t) => {
+  const f = await fixture(t, { realForms: true });
+  const standalone = await f.flow("standalone-code", {
+    email: "owner@example.test",
+  });
+  const rendered = await f.route("/auth/resend", standalone);
+  assert.equal(rendered.status, 200);
+  assert.doesNotMatch(rendered.body, /<script/);
+  assert.equal(rendered.options, undefined);
+
+  // Nothing was sent, so the refusal shows the email form, not a code page.
+  const unsent = await f.flow("oauth-unsent", {
+    requestUri: "request",
+    otpRequestCount: 5,
+  });
+  const refused = await f.request(unsent, "owner@example.test");
+  assert.equal(refused.status, 429);
+  assert.doesNotMatch(refused.body, /<script/);
 });

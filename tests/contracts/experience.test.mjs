@@ -9,6 +9,10 @@ import {
 } from "../../dist/src/ui/experience.js";
 import { createMailFeature } from "../../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
+import { createBrowserFlow } from "../../dist/src/http/browser-flow.mjs";
+import { createLoginForms } from "../../dist/src/features/email-login/page.mjs";
+import { mountEmailLogin } from "../../dist/src/features/email-login/routes.mjs";
+import { fakeApp, fakeResponse } from "../support/fake-http.mjs";
 
 async function fixture() {
   const sqlite = await openTestDatabase(":memory:");
@@ -534,4 +538,110 @@ test("exhausted delivery stores no fixture message or code and returns a safe er
     ).count,
     0,
   );
+});
+
+// The Atmosphere hand-off end to end across the real flow, login page and
+// route: client metadata -> stored flow -> rendered page and policy -> POST.
+async function handoffFixture(t, metadata) {
+  const db = await openTestDatabase(":memory:");
+  t.after(() => db.close());
+  const issuer = "https://entryway.example.test";
+  const browser = { deviceId: "handoff-browser" };
+  const flows = createBrowserFlow({
+    db,
+    config: { issuer, clientUrl: "https://client.example.test" },
+    provider: {
+      deviceManager: { load: async () => browser },
+      requestManager: { get: async () => ({}) },
+    },
+    clientMetadataResolver: { resolve: async () => metadata },
+    redirectAuthorizationError() {},
+  });
+  const forms = createLoginForms(flows);
+  const handlers = new Map();
+  mountEmailLogin({ app: fakeApp(handlers), db, issuer, flows, forms });
+  const { csrf } = await flows.loadBrowser({}, {});
+  const handleLoginUrl = await flows.resolveHandleLoginUrl("client");
+  const flow = await flows.newFlow(browser, {
+    requestUri: "request-uri",
+    clientId: "client",
+    parameters: {
+      redirect_uri: "https://client.example.test/callback",
+      state: "client-state",
+    },
+    ...(handleLoginUrl ? { handleLoginUrl } : {}),
+  });
+  return {
+    page() {
+      const res = fakeResponse();
+      forms.loginPage(res, "Sign in", flow, { csrf });
+      return res;
+    },
+    post(body) {
+      const res = fakeResponse();
+      return handlers
+        .get("/auth/atmosphere-handoff")(
+          {
+            headers: { origin: issuer },
+            body: { flow: flow.id, csrf, ...body },
+          },
+          res,
+        )
+        .then(() => res);
+    },
+  };
+}
+
+test("a client declaring epds_handle_login_url gets the option, its form-action origin and a 303 hand-off", async (t) => {
+  const f = await handoffFixture(t, {
+    epds_handle_login_url: "https://login.partner.example.org/atmosphere?x=1",
+  });
+
+  const page = f.page();
+  const policy = page.headers["Content-Security-Policy"];
+  assert.match(page.body, /action="\/auth\/atmosphere-handoff"/);
+  assert.match(page.body, /id="atmosphere-toggle"/);
+  assert.match(
+    policy,
+    /form-action 'self' https:\/\/client\.example\.test https:\/\/login\.partner\.example\.org;/,
+  );
+  const nonce = /script-src 'nonce-([^']+)'/.exec(policy)?.[1];
+  assert.ok(nonce);
+  assert.ok(page.body.includes(`<script nonce="${nonce}">`));
+
+  const res = await f.post({ handle: "alice.bsky.social" });
+  assert.equal(res.statusCode, 303);
+  const target = new URL(res.redirectUrl);
+  assert.equal(
+    target.origin + target.pathname,
+    "https://login.partner.example.org/atmosphere",
+  );
+  assert.equal(target.searchParams.get("x"), "1");
+  assert.equal(target.searchParams.get("handle"), "alice.bsky.social");
+  assert.equal(target.searchParams.get("iss"), "https://entryway.example.test");
+  assert.equal(target.searchParams.get("state"), "client-state");
+  assert.equal(res.headers["Referrer-Policy"], "no-referrer");
+});
+
+test("a client without a usable epds_handle_login_url gets no option and a refused hand-off", async (t) => {
+  for (const metadata of [
+    {},
+    { epds_handle_login_url: "javascript:alert(1)" },
+  ]) {
+    const f = await handoffFixture(t, metadata);
+
+    const page = f.page();
+    assert.doesNotMatch(
+      page.body,
+      /Sign in with Atmosphere|atmosphere-handoff|atmosphere-login/,
+    );
+    assert.doesNotMatch(
+      page.headers["Content-Security-Policy"],
+      /script-src|login\.partner/,
+    );
+
+    const res = await f.post({ handle: "alice.bsky.social" });
+    assert.equal(res.redirectUrl, undefined);
+    assert.equal(res.statusCode, 400);
+  }
 });

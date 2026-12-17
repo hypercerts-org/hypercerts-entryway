@@ -239,7 +239,15 @@ export function createOperationOwnership({
               if (!renewal && context.active && !context.lost) {
                 renewal = store
                   .renew(claim, leaseMs)
-                  .catch(() => {
+                  .catch((error) => {
+                    // A renewal that could not get the authority lock in
+                    // time changed nothing; the database still enforces the
+                    // lease, so try again at the next heartbeat.
+                    if (
+                      error instanceof DomainError &&
+                      error.code === "AuthorityBusy"
+                    )
+                      return;
                     context.lost = true;
                   })
                   .finally(() => {
