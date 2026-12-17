@@ -1,0 +1,572 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createRandomHandleProvisioner } from "../../../dist/src/features/account-registration/auto-provision.mjs";
+import { createSignupForm } from "../../../dist/src/features/account-registration/page.mjs";
+
+const email = "owner@example.test";
+const identity = { userId: "user-1", email, emailVerified: true };
+const config = { handleDomains: ["entryway.example.test"] };
+const LABEL = /^[a-z][a-z0-9]{11,15}$/;
+const taken = () =>
+  Object.assign(new Error("taken"), { error: "HandleNotAvailable" });
+
+function accountsFixture({
+  rows = [],
+  pending = null,
+  choices = [{ id: "pds-a", url: "https://pds-a.example.test" }],
+  selected = choices[0]?.id,
+  create,
+  validate,
+  dispatched = false,
+} = {}) {
+  const created = [];
+  return {
+    created,
+    accounts: {
+      storage: {
+        async listByEmail() {
+          return rows;
+        },
+        async hasPendingExternalMigration() {
+          return false;
+        },
+      },
+      async pendingRegistration() {
+        return pending;
+      },
+      placement: {
+        async choices() {
+          return choices;
+        },
+      },
+      async selectRegistrationPds() {
+        return selected;
+      },
+      async validateHandle(handle) {
+        await validate?.(handle);
+      },
+      async get() {
+        return null;
+      },
+      ownership: {
+        async pendingExternal() {
+          return dispatched ? { state: "dispatched" } : null;
+        },
+      },
+      async create(input) {
+        created.push(input);
+        if (create) return await create(input, created.length);
+        return { did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", status: "active" };
+      },
+    },
+  };
+}
+
+// The flow records the way the database keeps them: every read is a copy.
+function flowStore(reservation) {
+  const stored = new Map();
+  return {
+    stored,
+    db: {
+      async get() {
+        return reservation;
+      },
+      async list() {
+        return [];
+      },
+      async transact(operation) {
+        return await operation();
+      },
+    },
+    flows: {
+      async readFlow(id) {
+        return { ...stored.get(id) };
+      },
+      async save(flow) {
+        stored.set(flow.id, { ...flow });
+      },
+    },
+  };
+}
+
+const browser = { deviceId: "device", csrf: "csrf" };
+
+function provisioner(options = {}, overrides = {}) {
+  const { created, accounts } = accountsFixture(options);
+  const store = flowStore(
+    overrides.reservedInvite ? { code: overrides.reservedInvite } : undefined,
+  );
+  const run = createRandomHandleProvisioner({
+    db: store.db,
+    flows: store.flows,
+    config: overrides.config ?? config,
+    accounts,
+    defaultHandleMode: async () => overrides.adminMode,
+  });
+  // Every request loads the flow afresh, so each call gets a copy of what is
+  // stored (the flow as first seen, until an attempt stores a handle on it).
+  const provision = ({ flow, identity }) => {
+    if (!store.stored.has(flow.id)) store.stored.set(flow.id, { ...flow });
+    return run({ flow: { ...flow }, browser, identity });
+  };
+  return { created, provision, store, accounts };
+}
+
+const randomFlow = (extra = {}) => ({
+  id: "flow",
+  authEmail: email,
+  handleMode: "random",
+  ...extra,
+});
+
+test("a random-mode signup that needs no input creates the account with a generated handle", async () => {
+  const { created, provision } = provisioner();
+
+  const result = await provision({ flow: randomFlow(), identity });
+
+  assert.equal(result.row.status, "active");
+  assert.equal(created.length, 1);
+  const [input] = created;
+  assert.match(input.handle, /^[a-z][a-z0-9]{11,15}\.entryway\.example\.test$/);
+  assert.deepEqual(
+    { ...input, handle: undefined },
+    {
+      email,
+      handle: undefined,
+      pdsId: "pds-a",
+      pdsSelection: "implicit",
+      inviteCode: undefined,
+      registrationIdentity: {
+        kind: "better-auth",
+        userId: "user-1",
+        email,
+        emailVerified: true,
+      },
+    },
+  );
+});
+
+test("an invite already reserved for the email is carried into the creation", async () => {
+  const { created, provision } = provisioner(
+    {},
+    { reservedInvite: "invite-1" },
+  );
+  await provision({ flow: randomFlow(), identity });
+  assert.equal(created[0].inviteCode, "invite-1");
+});
+
+test("the Admin default decides a flow with no stored mode, and a stored mode beats it", async () => {
+  const standalone = provisioner({}, { adminMode: "random" });
+  assert.ok(
+    await standalone.provision({
+      flow: randomFlow({ handleMode: undefined }),
+      identity,
+    }),
+  );
+  const overridden = provisioner({}, { adminMode: "picker" });
+  assert.ok(await overridden.provision({ flow: randomFlow(), identity }));
+  for (const [handleMode, adminMode] of [
+    ["picker", "random"],
+    ["picker-with-random", "random"],
+    [undefined, "picker"],
+    [undefined, undefined],
+  ]) {
+    const { created, provision } = provisioner({}, { adminMode });
+    assert.equal(
+      await provision({ flow: randomFlow({ handleMode }), identity }),
+      null,
+      `${handleMode} ${adminMode}`,
+    );
+    assert.deepEqual(created, []);
+  }
+});
+
+test("a signup that needs the user is left to the form", async () => {
+  const two = [
+    { id: "pds-a", url: "https://a.example.test" },
+    { id: "pds-b", url: "https://b.example.test" },
+  ];
+  const cases = [
+    [
+      "a required invite code",
+      {},
+      { config: { ...config, inviteCodeRequired: true } },
+      {},
+    ],
+    ["two eligible servers", { choices: two }, {}, {}],
+    ["no eligible server", { choices: [], selected: undefined }, {}, {}],
+    [
+      "automatic placement picking another server",
+      { selected: "pds-z" },
+      {},
+      {},
+    ],
+    [
+      "an existing account for the email",
+      { rows: [{ status: "departed" }] },
+      {},
+      {},
+    ],
+    [
+      "a saved unfinished setup",
+      { pending: { handle: "x.entryway.example.test" } },
+      {},
+      {},
+    ],
+    [
+      "a requested DID",
+      {},
+      {},
+      { accountHint: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb" },
+    ],
+    [
+      "a requested handle",
+      {},
+      {},
+      { parameters: { login_hint: "bob.entryway.example.test" } },
+    ],
+    [
+      "no hosted domain",
+      {},
+      { config: { handleDomains: ["x.test"], publicHandles: ["a.x.test"] } },
+      {},
+    ],
+    ["an unverified flow", {}, {}, { authEmail: undefined }],
+  ];
+  for (const [name, options, overrides, flowExtra] of cases) {
+    const { created, provision } = provisioner(options, overrides);
+    assert.equal(
+      await provision({ flow: randomFlow(flowExtra), identity }),
+      null,
+      name,
+    );
+    assert.deepEqual(created, [], name);
+  }
+});
+
+test("a handle claimed between check and creation is retried with a new handle, a bounded number of times", async () => {
+  const flaky = provisioner({
+    create(_input, call) {
+      if (call < 3) throw taken();
+      return { did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", status: "active" };
+    },
+  });
+  const result = await flaky.provision({ flow: randomFlow(), identity });
+  assert.ok(result.row);
+  assert.equal(flaky.created.length, 3);
+  assert.equal(new Set(flaky.created.map(({ handle }) => handle)).size, 3);
+
+  const hopeless = provisioner({
+    create() {
+      throw Object.assign(taken(), { status: 409 });
+    },
+  });
+  const failed = await hopeless.provision({ flow: randomFlow(), identity });
+  assert.equal(hopeless.created.length, 3);
+  assert.deepEqual(failed, { error: "taken", status: 409, unassigned: false });
+});
+
+test("generating a free handle gives up with a retryable failure", async () => {
+  const { created, provision } = provisioner({
+    validate() {
+      throw taken();
+    },
+  });
+  const failed = await provision({ flow: randomFlow(), identity });
+  assert.deepEqual(created, []);
+  assert.equal(failed.status, 503);
+  assert.equal(failed.unassigned, true);
+  assert.match(failed.error, /Could not find a free handle/);
+});
+
+test("the handle tried automatically is the one the form shows and a reopened link creates", async () => {
+  const { created, accounts, store, provision } = provisioner({
+    create(_input, call) {
+      if (call === 1)
+        throw Object.assign(new Error("Data server unavailable"), {
+          status: 502,
+        });
+      return { did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", status: "active" };
+    },
+  });
+
+  // Verification: the automatic creation fails.
+  const failed = await provision({ flow: randomFlow(), identity });
+  assert.equal(failed.status, 502);
+  const [tried] = created;
+
+  // The form it falls back to shows that same handle.
+  const form = createSignupForm({
+    db: store.db,
+    flows: store.flows,
+    config,
+    accounts,
+  });
+  const page = await form(randomFlow(), { csrf: "csrf" });
+  const label = tried.handle.slice(0, tried.handle.indexOf("."));
+  assert.match(handleInput(page.body), new RegExp(`value="${label}"`));
+
+  // Reopening the link creates the account under it.
+  const resumed = await provision({ flow: randomFlow(), identity });
+  assert.ok(resumed.row);
+  assert.equal(created.length, 2);
+  assert.equal(created[1].handle, tried.handle);
+});
+
+test("a taken handle is replaced and the replacement is the one stored", async () => {
+  const { created, store, provision } = provisioner({
+    create(_input, call) {
+      if (call === 1) throw taken();
+      return { did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", status: "active" };
+    },
+  });
+
+  await provision({ flow: randomFlow(), identity });
+
+  assert.equal(created.length, 2);
+  assert.notEqual(created[0].handle, created[1].handle);
+  assert.equal(store.stored.get("flow").assignedHandle, created[1].handle);
+});
+
+test("a misconfigured handle domain is passed on, not shown", async () => {
+  const { provision } = provisioner(
+    {},
+    {
+      config: { handleDomains: ["not a domain"] },
+    },
+  );
+  await assert.rejects(provision({ flow: randomFlow(), identity }), {
+    code: "InvalidHandleDomain",
+  });
+});
+
+test("any other creation failure stops at once and is reported for the form", async () => {
+  const outage = provisioner({
+    create() {
+      throw Object.assign(new Error("Data server unavailable"), {
+        status: 502,
+      });
+    },
+  });
+  assert.deepEqual(await outage.provision({ flow: randomFlow(), identity }), {
+    error: "Data server unavailable",
+    status: 502,
+    unassigned: false,
+  });
+  assert.equal(outage.created.length, 1);
+
+  const uncertain = provisioner({
+    dispatched: true,
+    create() {
+      throw new Error("socket closed");
+    },
+  });
+  const result = await uncertain.provision({ flow: randomFlow(), identity });
+  assert.match(result.error, /waiting for operator recovery/);
+  assert.equal(result.status, 503);
+
+  // An error with no status has no message written for users.
+  const unexpected = provisioner({
+    create() {
+      throw new Error("connect ECONNREFUSED 10.0.0.5:5432");
+    },
+  });
+  const generic = await unexpected.provision({ flow: randomFlow(), identity });
+  assert.deepEqual(generic, {
+    error: "Account setup could not be completed. Try again.",
+    status: 503,
+    unassigned: false,
+  });
+});
+
+function signupFixture({ adminMode, overrides = {}, ...options } = {}) {
+  const { accounts } = accountsFixture({
+    choices: [
+      { id: "pds-a", url: "https://a.example.test" },
+      { id: "pds-b", url: "https://b.example.test" },
+    ],
+    ...options,
+  });
+  const { stored, db, flows } = flowStore();
+  const form = createSignupForm({
+    db,
+    flows,
+    config: overrides.config ?? config,
+    accounts,
+    defaultHandleMode: async () => adminMode,
+  });
+  // Each render starts from the flow as it was first stored, the way every
+  // request loads it from the database.
+  const render = (flow, extra) => {
+    if (!stored.has("flow-1"))
+      stored.set("flow-1", { id: "flow-1", authEmail: email, ...flow });
+    return form(
+      { id: "flow-1", authEmail: email, ...flow },
+      { csrf: "csrf" },
+      extra,
+    );
+  };
+  render.stored = stored;
+  return render;
+}
+
+// The form markup without the script element, whose text names the same ids.
+const markup = (html) => html.replace(/<script[\s\S]*<\/script>/, "");
+const handleInput = (html) => /<input[^>]*id="handle"[^>]*>/.exec(html)?.[0];
+
+test("picker mode offers no random handle, and checks availability while typing", async () => {
+  const { body, policy } = await signupFixture()({ handleMode: "picker" });
+
+  assert.doesNotMatch(markup(body), /random-handle|generate-handle/);
+  assert.match(
+    handleInput(body),
+    /data-check-url="\/auth\/check-handle\?flow=flow-1"/,
+  );
+  assert.match(body, /<p id="handle-status" role="status" aria-live="polite">/);
+  assert.match(
+    handleInput(body),
+    /aria-describedby="handle-help handle-status"/,
+  );
+  // The nonce is base64, so compare it as text, not as a pattern.
+  assert.ok(body.includes(`<script nonce="${policy.scriptNonce}">`));
+  assert.equal(policy.connectSelf, true);
+});
+
+test("picker-with-random mode adds a generate button that works without the script", async () => {
+  for (const flow of [{ handleMode: "picker-with-random" }, {}]) {
+    const { body } = await signupFixture()(flow);
+    const button = /<button[^>]*id="random-handle"[^>]*>/.exec(body)?.[0];
+    assert.ok(button, "the generate button is rendered");
+    assert.match(button, /form="generate-handle-form"/);
+    assert.match(button, /type="submit"/);
+    // The fallback form is separate from the signup form, so Enter in the
+    // handle field still creates the account.
+    assert.match(
+      body,
+      /<form id="generate-handle-form" method="post" action="\/auth\/generate-handle">/,
+    );
+    const signupForm =
+      /<form method="post" action="\/auth\/account"[\s\S]*?<\/form>/.exec(
+        body,
+      )[0];
+    assert.match(signupForm, /id="random-handle"/);
+    assert.doesNotMatch(signupForm, /name="generate"/);
+  }
+});
+
+test("random mode shows a generated, read-only handle with no picker script", async () => {
+  const page = await signupFixture()({ handleMode: "random" });
+
+  const input = handleInput(page.body);
+  assert.match(input, /readonly/);
+  assert.match(input, new RegExp(`value="${LABEL.source.slice(1, -1)}"`));
+  assert.doesNotMatch(page.body, /random-handle|handle-status|<script/);
+  assert.match(page.body, /A handle was picked for you/);
+  assert.equal(page.policy, undefined);
+});
+
+test("random mode keeps the handle it assigned across renders", async () => {
+  const render = signupFixture();
+  const first = await render({ handleMode: "random" });
+  const label = /value="([a-z0-9]+)"/.exec(handleInput(first.body))[1];
+  assert.equal(
+    render.stored.get("flow-1").assignedHandle,
+    `${label}.entryway.example.test`,
+  );
+
+  // A refresh, or the form coming back after an invite or server error.
+  for (let i = 0; i < 3; i += 1) {
+    const again = await render({ handleMode: "random" });
+    assert.match(handleInput(again.body), new RegExp(`value="${label}"`));
+  }
+});
+
+test("random mode that finds no free handle offers a retry, never a field to type in", async () => {
+  let free = false;
+  const render = signupFixture({
+    validate() {
+      if (!free) throw taken();
+    },
+  });
+
+  const page = await render({ handleMode: "random" });
+
+  assert.equal(handleInput(page.body), undefined);
+  assert.doesNotMatch(page.body, /name="handle"/);
+  assert.doesNotMatch(page.body, /<script/);
+  assert.match(page.body, /We could not pick a handle for you just now/);
+  assert.match(page.body, />\s*Try again\s*</);
+  assert.equal(render.stored.get("flow-1").assignedHandle, undefined);
+
+  // The retry picks one and the form shows it.
+  free = true;
+  const retried = await render({ handleMode: "random" });
+  assert.match(handleInput(retried.body), /readonly/);
+  assert.match(handleInput(retried.body), /value="[a-z][a-z0-9]{11,15}"/);
+});
+
+test("a page reporting no free handle shows no handle, even when the flow stores one", async () => {
+  const stored = "takenlabel123.entryway.example.test";
+  for (const render of [signupFixture(), signupFixture()]) {
+    const page = await render(
+      { handleMode: "random", assignedHandle: stored },
+      { error: "Could not find a free handle. Try again.", unassigned: true },
+    );
+
+    assert.equal(handleInput(page.body), undefined);
+    assert.doesNotMatch(page.body, /takenlabel123/);
+    assert.doesNotMatch(page.body, /name="handle"/);
+    assert.match(page.body, />\s*Try again\s*</);
+    assert.match(page.body, /Could not find a free handle/);
+  }
+});
+
+test("a failure other than finding no free handle is not turned into a picker", async () => {
+  const outage = signupFixture({
+    validate() {
+      throw new Error("database offline");
+    },
+  });
+  await assert.rejects(outage({ handleMode: "random" }), {
+    message: "database offline",
+  });
+  const misconfigured = signupFixture({
+    overrides: { config: { handleDomains: ["not a domain"] } },
+  });
+  await assert.rejects(misconfigured({ handleMode: "random" }), {
+    code: "InvalidHandleDomain",
+  });
+});
+
+test("a requested handle or fixed public handles keep the form a plain picker", async () => {
+  const hinted = await signupFixture()({
+    handleMode: "random",
+    parameters: { login_hint: "bob.entryway.example.test" },
+  });
+  assert.match(handleInput(hinted.body), /value="bob.entryway.example.test"/);
+  assert.match(handleInput(hinted.body), /readonly/);
+  assert.doesNotMatch(hinted.body, /random-handle|<script/);
+
+  const fixed = await signupFixture({
+    overrides: {
+      config: { handleDomains: ["x.test"], publicHandles: ["a.x.test"] },
+    },
+  })({ handleMode: "picker-with-random" });
+  assert.doesNotMatch(fixed.body, /random-handle|<script/);
+});
+
+test("the Admin default applies to a flow that stores no mode", async () => {
+  const random = await signupFixture({ adminMode: "random" })({});
+  assert.match(handleInput(random.body), /readonly/);
+  const picker = await signupFixture({ adminMode: "picker" })({});
+  assert.doesNotMatch(markup(picker.body), /random-handle/);
+});
+
+test("a generated handle prefills the field, and a chosen server stays chosen", async () => {
+  const page = await signupFixture()(
+    { handleMode: "picker-with-random" },
+    { handle: "abcdefghijkl" },
+  );
+  assert.match(handleInput(page.body), /value="abcdefghijkl"/);
+  assert.doesNotMatch(handleInput(page.body), /readonly/);
+});

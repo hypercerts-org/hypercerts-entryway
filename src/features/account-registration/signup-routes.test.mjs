@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { InvalidRequestError } from "@atproto/oauth-provider/errors";
 import { mountSignupRoutes } from "../../../dist/src/features/account-registration/signup-routes.mjs";
-import { fakeApp } from "../../../tests/support/fake-http.mjs";
+import { fakeApp, fakeResponse } from "../../../tests/support/fake-http.mjs";
 
 const email = "owner@example.test";
 const row = {
@@ -16,38 +17,59 @@ function fixture({
   handleDomain,
   loginHint,
   savedIntent,
+  // `random`-mode tests: the flow's stored mode, what handle validation says,
+  // and how many creations fail because the handle was taken.
+  handleMode,
+  validate,
+  takenCreations = 0,
 } = {}) {
   const handlers = new Map();
   const created = [];
   const authenticatedCalls = [];
   const pages = [];
+  const signupCalls = [];
   const flow = {
     id: "flow",
     requestUri: "request-uri",
     authEmail: email,
+    ...(handleMode ? { handleMode } : {}),
     parameters: {
       redirect_uri: "https://client.example.test/callback",
       login_hint: loginHint,
     },
   };
+  let stored = { ...flow };
   mountSignupRoutes({
     app: fakeApp(handlers),
     db: {
       async get() {
         return null;
       },
+      async transact(operation) {
+        return await operation();
+      },
     },
+    config: { handleDomains: ["entryway.example.test"] },
+    defaultHandleMode: async () => undefined,
     accounts: {
       storage: {
         async listByEmail() {
           return existing ? [existing] : [];
         },
       },
+      async validateHandle(handle) {
+        await validate?.(handle);
+      },
       async pendingRegistration() {
         return savedIntent ?? null;
       },
       async create(input) {
-        created.push(input);
+        created.push({ ...input });
+        if (created.length <= takenCreations)
+          throw Object.assign(new Error("Handle is taken"), {
+            error: "HandleNotAvailable",
+            status: 409,
+          });
         if (createError) throw createError;
         return row;
       },
@@ -69,7 +91,13 @@ function fixture({
     },
     flows: {
       async getFlow() {
-        return { flow, browser: {} };
+        return { flow: { ...stored }, browser: {} };
+      },
+      async readFlow() {
+        return { ...stored };
+      },
+      async save(next) {
+        stored = { ...next };
       },
       pageForFlow(_res, title, _body, _flow, status) {
         pages.push({ title, status });
@@ -77,10 +105,10 @@ function fixture({
       guarded: (handler) => handler,
       form() {},
     },
-    signupForm: async () => ({
-      title: "Create your account",
-      body: "<signup-form>",
-    }),
+    signupForm: async (_flow, _browser, options) => {
+      signupCalls.push(options);
+      return { title: "Create your account", body: "<signup-form>" };
+    },
     async authenticated(_req, _res, _flow, _browser, account, options) {
       authenticatedCalls.push({ account, options });
     },
@@ -90,6 +118,10 @@ function fixture({
     authenticatedCalls,
     created,
     pages,
+    signupCalls,
+    get storedHandle() {
+      return stored.assignedHandle;
+    },
     submit: (handle = "owner.example.test") =>
       handlers.get("/auth/account")({ body: { handle } }, {}),
   };
@@ -169,4 +201,408 @@ test("browser continuation retains saved selection shape from XRPC and legacy in
       assert.equal(f.created[0].pdsSelection, selection);
     }
   }
+});
+
+function lookupFixture({
+  flow = { id: "flow", authEmail: email },
+  session = { email, emailVerified: true, userId: "user" },
+  validate,
+  readFlowError,
+  adminMode,
+} = {}) {
+  const handlers = new Map();
+  const validated = [];
+  const pages = [];
+  const signupCalls = [];
+  mountSignupRoutes({
+    app: fakeApp(handlers),
+    db: {},
+    config: { handleDomains: ["entryway.example.test"] },
+    accounts: {
+      async validateHandle(handle) {
+        validated.push(handle);
+        await validate?.(handle, validated.length);
+      },
+    },
+    accountAccess: {},
+    authentication: {
+      async requireSession() {
+        return session;
+      },
+    },
+    flows: {
+      async loadBrowser() {
+        return { deviceId: "device", csrf: "csrf" };
+      },
+      async readFlow(id) {
+        if (readFlowError) throw readFlowError;
+        if (id !== flow.id) throw new InvalidRequestError("Unknown flow");
+        return flow;
+      },
+      async getFlow() {
+        return { flow, browser: { csrf: "csrf" } };
+      },
+      pageForFlow(_res, title, body, _flow, status, policy) {
+        pages.push({ title, body, status, policy });
+      },
+      guarded: (handler) => handler,
+      form() {},
+    },
+    async signupForm(_flow, _browser, options) {
+      signupCalls.push(options);
+      return {
+        title: "Create your account",
+        body: `<form data-handle="${options?.handle ?? ""}">${options?.error ?? ""}</form>`,
+        policy: { scriptNonce: "nonce" },
+      };
+    },
+    async authenticated() {},
+    handleDomain: "entryway.example.test",
+    defaultHandleMode: async () => adminMode,
+  });
+  return {
+    validated,
+    pages,
+    signupCalls,
+    async check(query) {
+      const res = Object.assign(fakeResponse(), {
+        json(body) {
+          this.jsonBody = body;
+          return this;
+        },
+      });
+      let failure;
+      await handlers.get("/auth/check-handle")({ query }, res, (error) => {
+        failure = error;
+      });
+      return { res, failure };
+    },
+    generate: () => handlers.get("/auth/generate-handle")({ body: {} }, {}),
+  };
+}
+
+test("the availability check answers truthfully and generically", async () => {
+  const f = lookupFixture({
+    validate(handle) {
+      if (handle.startsWith("taken."))
+        throw Object.assign(new Error("private detail"), {
+          error: "HandleNotAvailable",
+        });
+      if (handle.startsWith("ab."))
+        throw Object.assign(new Error("Invalid handle"), {
+          error: "InvalidHandle",
+        });
+    },
+  });
+
+  const free = await f.check({ flow: "flow", handle: " Karma " });
+  assert.equal(free.res.statusCode, 200);
+  assert.deepEqual(free.res.jsonBody, { available: true });
+  assert.equal(free.res.headers["Cache-Control"], "no-store");
+  assert.deepEqual(f.validated, ["karma.entryway.example.test"]);
+
+  const taken = await f.check({ flow: "flow", handle: "taken" });
+  assert.deepEqual(taken.res.jsonBody, {
+    available: false,
+    reason: "unavailable",
+  });
+  const invalid = await f.check({ flow: "flow", handle: "ab" });
+  assert.deepEqual(invalid.res.jsonBody, {
+    available: false,
+    reason: "invalid",
+  });
+});
+
+test("a full handle is checked as typed and an unexpected failure is not reported as availability", async () => {
+  const f = lookupFixture({
+    validate() {
+      throw new Error("database offline");
+    },
+  });
+
+  const { res, failure } = await f.check({
+    flow: "flow",
+    handle: "alice.elsewhere.test",
+  });
+
+  assert.deepEqual(f.validated, ["alice.elsewhere.test"]);
+  assert.equal(res.jsonBody, undefined);
+  assert.equal(failure.message, "database offline");
+});
+
+test("malformed handle queries are refused before any lookup", async () => {
+  const f = lookupFixture();
+  for (const handle of [
+    undefined,
+    "",
+    "   ",
+    ["a", "b"],
+    { nested: "x" },
+    "a b",
+    "caf\u00e9",
+    "slash/handle",
+    "x".repeat(254),
+  ]) {
+    const { res } = await f.check({ flow: "flow", handle });
+    assert.equal(res.statusCode, 400, JSON.stringify(handle));
+    assert.deepEqual(res.jsonBody, { error: "InvalidHandle" });
+  }
+  assert.deepEqual(f.validated, []);
+});
+
+test("the availability check needs a flow this browser owns, whose email is verified", async () => {
+  const cases = [
+    ["no flow in the query", {}, { flow: undefined }, 403],
+    ["a flow list", {}, { flow: ["flow", "flow"] }, 403],
+    ["an unknown flow", {}, { flow: "other" }, 403],
+    [
+      "a flow whose email is not verified yet",
+      { flow: { id: "flow" } },
+      {},
+      403,
+    ],
+    ["no sign-in session", { session: null }, {}, 403],
+    [
+      "a session for another email",
+      { session: { email: "other@example.test", emailVerified: true } },
+      {},
+      403,
+    ],
+    [
+      "a session whose email is unverified",
+      { session: { email, emailVerified: false } },
+      {},
+      403,
+    ],
+    [
+      "an expired flow",
+      { readFlowError: Object.assign(new Error("expired"), { status: 410 }) },
+      {},
+      410,
+    ],
+  ];
+  for (const [name, options, query, status] of cases) {
+    const f = lookupFixture(options);
+    const { res } = await f.check({ flow: "flow", handle: "karma", ...query });
+    assert.equal(res.statusCode, status, name);
+    assert.deepEqual(res.jsonBody, { error: "InvalidFlow" }, name);
+    assert.deepEqual(f.validated, [], name);
+  }
+});
+
+test("a storage failure while reading the flow is passed on, not reported as a refusal", async () => {
+  const f = lookupFixture({ readFlowError: new Error("database offline") });
+  const { res, failure } = await f.check({ flow: "flow", handle: "karma" });
+  assert.equal(failure.message, "database offline");
+  assert.equal(res.jsonBody, undefined);
+});
+
+test("without the script, generating a handle returns the form with a free random handle", async () => {
+  // The first two draws are taken; the third is free.
+  const f = lookupFixture({
+    flow: { id: "flow", authEmail: email, handleMode: "picker-with-random" },
+    validate(_handle, call) {
+      if (call < 3)
+        throw Object.assign(new Error("taken"), {
+          error: "HandleNotAvailable",
+        });
+    },
+  });
+
+  await f.generate();
+
+  assert.equal(f.validated.length, 3);
+  assert.deepEqual(
+    f.pages.map(({ status }) => status),
+    [200],
+  );
+  assert.match(f.signupCalls[0].handle, /^[a-z][a-z0-9]{11,15}$/);
+  assert.equal(
+    f.validated.at(-1),
+    `${f.signupCalls[0].handle}.entryway.example.test`,
+  );
+  assert.deepEqual(f.pages[0].policy, { scriptNonce: "nonce" });
+});
+
+test("generating a handle reports failure when every draw is taken", async () => {
+  const f = lookupFixture({
+    flow: { id: "flow", authEmail: email, handleMode: "picker-with-random" },
+    validate() {
+      throw Object.assign(new Error("taken"), { error: "HandleNotAvailable" });
+    },
+  });
+
+  await f.generate();
+
+  assert.deepEqual(
+    f.pages.map(({ status }) => status),
+    [503],
+  );
+  assert.match(f.pages[0].body, /Could not find a free handle/);
+});
+
+test("generating a handle is offered only where the mode allows it", async () => {
+  for (const [name, options] of [
+    [
+      "picker flow",
+      { flow: { id: "flow", authEmail: email, handleMode: "picker" } },
+    ],
+    [
+      "random flow",
+      { flow: { id: "flow", authEmail: email, handleMode: "random" } },
+    ],
+    ["Admin default random", { adminMode: "random" }],
+    ["Admin default picker", { adminMode: "picker" }],
+  ]) {
+    const f = lookupFixture(options);
+    await assert.rejects(f.generate(), { message: /not offered/ }, name);
+    assert.deepEqual(f.pages, [], name);
+  }
+
+  const allowed = lookupFixture({ adminMode: "picker-with-random" });
+  await allowed.generate();
+  assert.equal(allowed.pages.length, 1);
+
+  const unverified = lookupFixture({
+    flow: { id: "flow", handleMode: "picker-with-random" },
+  });
+  await assert.rejects(unverified.generate(), { message: /Verify your email/ });
+});
+
+const ASSIGNED = /^[a-z][a-z0-9]{11,15}\.entryway\.example\.test$/;
+
+test("random mode creates the stored handle whatever the form submitted", async () => {
+  const f = fixture({ handleMode: "random" });
+
+  await f.submit("chosen");
+
+  assert.equal(f.created.length, 1);
+  assert.match(f.created[0].handle, ASSIGNED);
+  assert.equal(f.created[0].handle, f.storedHandle);
+  assert.equal(f.authenticatedCalls[0].options.newAccount, true);
+});
+
+test("a random-mode handle that failed to create is the same on the next attempt", async () => {
+  const f = fixture({
+    handleMode: "random",
+    createError: Object.assign(new Error("Data server unavailable"), {
+      status: 502,
+    }),
+  });
+
+  await f.submit("one");
+  await f.submit("two");
+
+  assert.equal(f.created.length, 2);
+  assert.equal(f.created[0].handle, f.created[1].handle);
+  assert.deepEqual(
+    f.pages.map(({ status }) => status),
+    [502, 502],
+  );
+});
+
+test("a stored random handle that was taken is replaced, a bounded number of times", async () => {
+  const f = fixture({ handleMode: "random", takenCreations: 2 });
+
+  await f.submit();
+
+  assert.equal(f.created.length, 3);
+  assert.equal(new Set(f.created.map(({ handle }) => handle)).size, 3);
+  assert.equal(f.storedHandle, f.created[2].handle);
+  assert.equal(f.authenticatedCalls.length, 1);
+
+  const hopeless = fixture({ handleMode: "random", takenCreations: 9 });
+  await hopeless.submit();
+  assert.equal(hopeless.created.length, 3);
+  assert.deepEqual(hopeless.authenticatedCalls, []);
+  assert.deepEqual(
+    hopeless.pages.map(({ status }) => status),
+    [409],
+  );
+});
+
+test("random mode with no free handle renders the retry form and creates nothing", async () => {
+  const f = fixture({
+    handleMode: "random",
+    validate() {
+      throw Object.assign(new Error("taken"), { error: "HandleNotAvailable" });
+    },
+  });
+
+  await f.submit("chosen");
+
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(
+    f.pages.map(({ status }) => status),
+    [503],
+  );
+  assert.equal(
+    f.signupCalls[0].error,
+    "Could not find a free handle. Try again.",
+  );
+});
+
+test("a saved random-mode setup keeps its own handle", async () => {
+  const savedIntent = {
+    email,
+    handle: "saved.entryway.example.test",
+    pdsId: "original",
+    recoveryKey: null,
+    registrationIdentity: { kind: "better-auth", userId: "user", email },
+  };
+  const f = fixture({ handleMode: "random", savedIntent });
+
+  await f.submit("chosen");
+
+  assert.equal(f.created[0].handle, "saved.entryway.example.test");
+});
+
+test("random mode offers no availability lookup", async () => {
+  for (const options of [
+    { flow: { id: "flow", authEmail: email, handleMode: "random" } },
+    { adminMode: "random" },
+  ]) {
+    const f = lookupFixture(options);
+    const { res } = await f.check({ flow: "flow", handle: "karma" });
+    assert.equal(res.statusCode, 403);
+    assert.deepEqual(res.jsonBody, { error: "HandleChoiceNotOffered" });
+    assert.deepEqual(f.validated, []);
+  }
+});
+
+test("generating a handle passes on a failure that is not 'no free handle'", async () => {
+  const f = lookupFixture({
+    flow: { id: "flow", authEmail: email, handleMode: "picker-with-random" },
+    validate() {
+      throw new Error("database offline");
+    },
+  });
+
+  await assert.rejects(f.generate(), { message: "database offline" });
+  assert.deepEqual(f.pages, []);
+  assert.deepEqual(f.signupCalls, []);
+});
+
+test("a failed replacement shows the retry form, not the taken handle", async () => {
+  let draws = 0;
+  const f = fixture({
+    handleMode: "random",
+    takenCreations: 1,
+    validate() {
+      draws += 1;
+      if (draws > 1)
+        throw Object.assign(new Error("taken"), {
+          error: "HandleNotAvailable",
+        });
+    },
+  });
+
+  await f.submit();
+
+  assert.equal(f.created.length, 1);
+  assert.deepEqual(
+    f.pages.map(({ status }) => status),
+    [503],
+  );
+  assert.match(f.signupCalls[0].error, /Could not find a free handle/);
 });

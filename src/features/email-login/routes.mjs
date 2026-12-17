@@ -61,6 +61,7 @@ export function mountEmailLogin({
   flows,
   forms,
   signupForm,
+  provisionRandomHandleAccount,
   authenticated,
   getAccountSecurity,
   prepareOtpEmailBranding,
@@ -318,9 +319,31 @@ export function mountEmailLogin({
           (resolution.kind === "single" &&
             resolution.account.status === "provisioning")
         ) {
-          const { title, body } = await signupForm(
-            { ...flow, authEmail: verifiedEmail },
+          const verifiedFlow = { ...flow, authEmail: verifiedEmail };
+          // `random` handle mode creates the account right here when the
+          // signup needs nothing from the user; otherwise the form follows.
+          const provisioned = await provisionRandomHandleAccount?.({
+            flow: verifiedFlow,
+            browser: rotated,
+            identity,
+          });
+          if (provisioned?.row)
+            return await authenticated(
+              req,
+              res,
+              verifiedFlow,
+              rotated,
+              provisioned.row,
+              {
+                identity,
+                newAccount: true,
+                commitCookies: () => response.commitCookies(res),
+              },
+            );
+          const { title, body, policy } = await signupForm(
+            verifiedFlow,
             rotated,
+            { error: provisioned?.error, unassigned: provisioned?.unassigned },
           );
           const current = await db.transact(async () => {
             const current = await readCurrentIntent(flow, rotated);
@@ -329,7 +352,14 @@ export function mountEmailLogin({
             return current;
           });
           response.commitCookies(res);
-          return pageForFlow(res, title, body, current);
+          return pageForFlow(
+            res,
+            title,
+            body,
+            current,
+            provisioned?.status,
+            policy,
+          );
         }
         if (resolution.kind === "selection-required") {
           response.commitCookies(res);
@@ -595,8 +625,23 @@ export function mountEmailLogin({
         return authenticated(req, res, flow, browser, resolution.account, {
           identity,
         });
-      const { title, body } = await signupForm(flow, browser);
-      return pageForFlow(res, title, body, flow);
+      // Reopening retries an automatic creation that failed before, under the
+      // same conditions as at verification.
+      const provisioned = await provisionRandomHandleAccount?.({
+        flow,
+        browser,
+        identity,
+      });
+      if (provisioned?.row)
+        return authenticated(req, res, flow, browser, provisioned.row, {
+          identity,
+          newAccount: true,
+        });
+      const { title, body, policy } = await signupForm(flow, browser, {
+        error: provisioned?.error,
+        unassigned: provisioned?.unassigned,
+      });
+      return pageForFlow(res, title, body, flow, provisioned?.status, policy);
     }
     if (flow.consentDid) {
       const account = await getFreshDeviceAccount(

@@ -12,7 +12,7 @@ const { pageForFlow } = createBrowserFlow({
 });
 
 // The page's form-action directive and the whole header.
-function policyFor(flow) {
+function policyFor(flow, policy) {
   const res = {
     headers: {},
     set(headers) {
@@ -29,7 +29,7 @@ function policyFor(flow) {
       return this;
     },
   };
-  pageForFlow(res, "Title", "<p>Body</p>", flow);
+  pageForFlow(res, "Title", "<p>Body</p>", flow, 200, policy);
   const header = res.headers["Content-Security-Policy"];
   return { header, formAction: /form-action ([^;]*);/.exec(header)[1] };
 }
@@ -69,3 +69,18 @@ for (const [name, redirectUri, source] of [
     assert.doesNotMatch(header, /sandbox|\*/);
   });
 }
+
+test("a page's own script policy adds a nonce and same-origin requests, and nothing by default", () => {
+  const flow = authorization("https://client.example.test/cb");
+
+  const { header } = policyFor(flow, {
+    scriptNonce: "abc",
+    connectSelf: true,
+  });
+  assert.match(header, /script-src 'nonce-abc'; connect-src 'self'; /);
+
+  const plain = policyFor(flow).header;
+  assert.doesNotMatch(plain, /script-src|connect-src/);
+  // The default policy still blocks every request a script could make.
+  assert.match(plain, /default-src 'none'/);
+});

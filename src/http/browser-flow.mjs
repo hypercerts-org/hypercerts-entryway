@@ -89,7 +89,8 @@ export function createBrowserFlow({
       return null;
     }
   };
-  const pageForFlow = (res, title, body, flow, status = 200) =>
+  // `options` (`scriptNonce`, `connectSelf`) adds what only this response needs, such as a script nonce.
+  const pageForFlow = (res, title, body, flow, status = 200, options = {}) =>
     page(
       res,
       title,
@@ -98,6 +99,7 @@ export function createBrowserFlow({
       {
         ...clientFormPolicy(flow),
         ...(flow?.branding ?? {}),
+        ...options,
         layout: flow?.requestUri ? "oauth" : "standalone",
       },
       resolveBrand(flow?.clientId, brandClients),
@@ -148,6 +150,7 @@ export function createBrowserFlow({
       clientName: current.clientName,
       branding: current.branding ?? null,
       handleMode: current.handleMode,
+      assignedHandle: current.assignedHandle,
       parameters: current.parameters,
       accountHint: current.accountHint,
       // A restart earns a fresh per-flow code budget: the new attempt sends
