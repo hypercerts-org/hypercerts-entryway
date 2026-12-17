@@ -17,7 +17,7 @@ import {
 } from "drizzle-orm/node-postgres";
 import { migrate as postgresMigrate } from "drizzle-orm/node-postgres/migrator";
 import { readMigrationFiles } from "drizzle-orm/migrator";
-import { sql, type SQL } from "drizzle-orm";
+import { sql, type Column, type SQL } from "drizzle-orm";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import type { BetterAuthOptions } from "better-auth";
 import * as sqliteSchema from "./schema/sqlite.js";
@@ -30,7 +30,7 @@ import type {
   NewRow,
   SelectOptions,
 } from "./executor.js";
-import { and, eq, asc, lt, ne, inArray } from "drizzle-orm";
+import { and, count, eq, asc, lt, ne, inArray } from "drizzle-orm";
 import type { SQLiteTable } from "drizzle-orm/sqlite-core";
 import type { PgTable } from "drizzle-orm/pg-core";
 import { serialize, deserialize } from "./serialization.js";
@@ -493,6 +493,34 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
         // The checked table-name mapping selects the same declared fields on
         // both dialects. Dynamic dispatch cannot retain the generic row in TS.
         return rows as StoredRow<K>[];
+      });
+    },
+    async countBy<K extends TableName>(
+      name: K,
+      by: Column,
+      where?: SQL,
+    ): Promise<Map<unknown, number>> {
+      return connected(async (current) => {
+        // Selected and grouped as SQL, so one field list serves the query
+        // builders of both dialects. `mapWith(by)` decodes the keys as
+        // `read` decodes that column.
+        const column = sql`${by}`.mapWith(by);
+        const fields = { value: column, rows: count() };
+        const rows =
+          current.backend === "sqlite"
+            ? await current.orm
+                .select(fields)
+                .from(sqliteSchema[name] as SQLiteTable)
+                .where(where)
+                .groupBy(column)
+            : await current.orm
+                .select(fields)
+                .from(postgresSchema[name] as PgTable)
+                .where(where)
+                .groupBy(column);
+        return new Map(
+          rows.map((row): [unknown, number] => [row.value, row.rows]),
+        );
       });
     },
     async insert<K extends TableName>(
