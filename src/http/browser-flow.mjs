@@ -136,14 +136,14 @@ export function createBrowserFlow({
   };
   // `options` is chosen by the code that renders the page, never inferred from
   // the body: `scriptNonce` for a script that code appended, `formOrigins` for
-  // origins the page's forms may be redirected to.
+  // origins the page's forms may be redirected to, `connectSelf` for /auth/ping.
   const pageForFlow = (
     res,
     title,
     body,
     flow,
     status = 200,
-    { scriptNonce, formOrigins } = {},
+    { scriptNonce, formOrigins, connectSelf } = {},
   ) =>
     page(
       res,
@@ -153,6 +153,7 @@ export function createBrowserFlow({
       {
         ...clientFormPolicy(flow, formOrigins),
         ...(scriptNonce ? { scriptNonce } : {}),
+        ...(connectSelf ? { connectSelf } : {}),
         ...(flow?.branding ?? {}),
         layout: flow?.requestUri ? "oauth" : "standalone",
       },
