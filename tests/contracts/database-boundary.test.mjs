@@ -24,7 +24,7 @@ import {
 import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
 import { createConnectedAppsActions } from "../../dist/src/features/connected-apps/actions.mjs";
 import { loadDatabaseConfiguration } from "../../dist/src/config.mjs";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 
 const deferred = () => {
   let resolve;
@@ -1076,4 +1076,30 @@ test("transact terminates when thrown error has cyclic .cause", async (t) => {
       }),
     /cyclic/,
   );
+});
+
+test("insert writes several rows in one statement; ignoreConflict skips only the rows that exist, and a statement that fails leaves none of its rows", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  const row = (key) => ({ namespace: "rows", key, value: "1" });
+  const keys = async () =>
+    (
+      await db.read("key_value_state", {
+        where: eq(db.tables.key_value_state.namespace, "rows"),
+      })
+    )
+      .map((stored) => stored.key)
+      .sort();
+  await db.insert("key_value_state", [row("a"), row("b")]);
+  assert.deepEqual(await keys(), ["a", "b"]);
+  await db.insert("key_value_state", [row("b"), row("c"), row("d")], {
+    ignoreConflict: true,
+  });
+  assert.deepEqual(await keys(), ["a", "b", "c", "d"]);
+  // Without ignoreConflict the duplicate fails the statement, and the row
+  // before it in the same statement is not kept.
+  await assert.rejects(db.insert("key_value_state", [row("e"), row("a")]));
+  assert.deepEqual(await keys(), ["a", "b", "c", "d"]);
+  await db.insert("key_value_state", row("e"));
+  assert.deepEqual(await keys(), ["a", "b", "c", "d", "e"]);
 });

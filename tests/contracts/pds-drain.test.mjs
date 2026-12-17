@@ -101,6 +101,7 @@ async function fixture(t, { activate = true } = {}) {
     db,
     peer,
     seeded,
+    nodeFor,
     drains: nodeFor(db),
     peerDrains: nodeFor(peer),
     /** Account placed through the real placement authority (host must be enabled). */
@@ -129,6 +130,32 @@ async function fixture(t, { activate = true } = {}) {
       });
       return didFor(name);
     },
+    /** `count` active rows landing on a host, written 500 rows a statement.
+     * Names are `<prefix>00000`, `<prefix>00001`, …, so DID order is name
+     * order and also the order the rows are written in. Sequences rise from
+     * `firstSequence`, or fall to it when `descending`, so sequence order
+     * can be the reverse of both. Returns the DIDs in sequence order. */
+    async landMany(
+      hostId,
+      count,
+      { prefix, firstSequence, descending = false },
+    ) {
+      const rows = Array.from({ length: count }, (_, index) => {
+        const name = `${prefix}${String(index).padStart(5, "0")}`;
+        return {
+          did: didFor(name),
+          email: `${name}@example.test`,
+          handle: `${name}.example.test`,
+          pds_id: hostId,
+          status: "active",
+          data: "{}",
+          sequence: firstSequence + (descending ? count - 1 - index : index),
+        };
+      });
+      for (let offset = 0; offset < rows.length; offset += 500)
+        await db.insert("accounts", rows.slice(offset, offset + 500));
+      return rows.sort((a, b) => a.sequence - b.sequence).map((row) => row.did);
+    },
     host: (id) => seeded.registry.readHost(id),
     /** Everything a refused start must leave untouched. */
     async snapshot() {
@@ -150,6 +177,28 @@ const start = (version = 1, extra = {}) => ({
   commandKey: "drain-1",
   ...extra,
 });
+
+/** A drain store on a connection that records each insert into
+ * `pds_host_drain_items`: the DIDs of the statement, and whether the
+ * database stored it. */
+function recordingItemInserts(db, nodeFor) {
+  const statements = [];
+  const drains = nodeFor({
+    ...db,
+    async insert(table, value, options) {
+      if (table !== "pds_host_drain_items")
+        return db.insert(table, value, options);
+      const statement = {
+        dids: [value].flat().map((row) => row.did),
+        stored: false,
+      };
+      statements.push(statement);
+      await db.insert(table, value, options);
+      statement.stored = true;
+    },
+  });
+  return { drains, statements };
+}
 
 test("starting a drain sets the host draining and creates one pending item per account, touching no other host", async (t) => {
   const { drains, place, host, db } = await fixture(t);
@@ -437,6 +486,97 @@ test("a failure while inserting items leaves the host enabled with no event and 
   assert.deepEqual(await snapshot(), before);
   await removeFailureTrigger(db, "drain_item_failure", "pds_host_drain_items");
   assert.equal((await drains.start("source", start())).counts.pending, 1);
+});
+
+test("a start over more than one chunk creates one pending item per account, in sequence order, at most 500 rows a statement", async (t) => {
+  const { db, nodeFor, landMany } = await fixture(t);
+  const byOrder = (a, b) => Number(a > b) - Number(a < b);
+  // Sequences fall while the rows are written and their DIDs rise, so the
+  // sequence order is the reverse of both the write order and the DID order.
+  const bySequence = await landMany("source", 1_201, {
+    prefix: "b",
+    firstSequence: 2_000_000,
+    descending: true,
+  });
+  const { drains, statements } = recordingItemInserts(db, nodeFor);
+  const run = await drains.start("source", start());
+  assert.equal(run.counts.pending, 1_201);
+  assert.deepEqual(
+    statements.map((statement) => statement.dids.length),
+    [500, 500, 201],
+  );
+  assert.ok(statements.every((statement) => statement.stored));
+  assert.deepEqual(
+    statements.flatMap((statement) => statement.dids),
+    bySequence,
+  );
+  const items = await db.read("pds_host_drain_items");
+  assert.deepEqual(
+    items.map((item) => item.did).sort(byOrder),
+    [...bySequence].sort(byOrder),
+  );
+  assert.ok(
+    items.every((item) => item.state === "pending" && item.drain_id === run.id),
+  );
+  assert.equal(await drains.topUp(run.id), 0);
+});
+
+test("a failure in the middle of the second chunk rolls the whole start back: no item of the first chunk, no run, and the host still enabled", async (t) => {
+  const { db, nodeFor, landMany, host, snapshot } = await fixture(t);
+  const bySequence = await landMany("source", 1_001, {
+    prefix: "c",
+    firstSequence: 2_000_000,
+  });
+  const before = await snapshot();
+  // Row 251 of the second statement.
+  await failureTrigger(
+    db,
+    "drain_item_failure",
+    "pds_host_drain_items",
+    "Injected drain item failure",
+    { column: "did", value: bySequence[750] },
+  );
+  const { drains, statements } = recordingItemInserts(db, nodeFor);
+  await assert.rejects(
+    drains.start("source", start()),
+    hasFailure("Injected drain item failure"),
+  );
+  // The first chunk was stored inside the transaction before the failure.
+  assert.deepEqual(
+    statements.map((statement) => [statement.dids.length, statement.stored]),
+    [
+      [500, true],
+      [500, false],
+    ],
+  );
+  const source = await host("source");
+  assert.equal(source.lifecycle, "enabled");
+  assert.equal(source.lifecycleVersion, 1);
+  assert.deepEqual(await snapshot(), before);
+  await removeFailureTrigger(db, "drain_item_failure", "pds_host_drain_items");
+  assert.equal((await drains.start("source", start())).counts.pending, 1_001);
+});
+
+test("topUp over more than one chunk reports exactly the items it added", async (t) => {
+  const { db, drains, place, landMany } = await fixture(t);
+  await place("source", "alice");
+  const run = await drains.start("source", start());
+  await landMany("source", 501, { prefix: "d", firstSequence: 2_000_000 });
+  await landMany("other", 2, { prefix: "e", firstSequence: 3_000_000 });
+  await db.insert("accounts", {
+    did: didFor("dora"),
+    email: "dora@example.test",
+    handle: "dora.example.test",
+    pds_id: "source",
+    status: "deleted",
+    data: "{}",
+    sequence: 3_100_000,
+  });
+  assert.equal(await drains.topUp(run.id), 501);
+  assert.equal(await drains.topUp(run.id), 0);
+  const report = await drains.read("source");
+  assert.equal(report.counts.pending, 502);
+  assert.equal((await db.read("pds_host_drain_items")).length, 502);
 });
 
 test("refused starts write nothing", async (t) => {
