@@ -8,7 +8,7 @@
     Plus,
     Server,
   } from "@lucide/svelte";
-  import type { AdminHostListItem } from "./types.js";
+  import type { AdminHostListItem, VerifierPolicyAction } from "./types.js";
 
   interface Props {
     phase: string;
@@ -26,6 +26,17 @@
   const associatedCount = $derived(
     hosts.filter((h) => h.association === "associated").length,
   );
+  const policyHosts = $derived(
+    hosts.flatMap(({ hostId, policyAction }) =>
+      policyAction ? [{ hostId, policyAction }] : [],
+    ),
+  );
+
+  const policySteps: Record<VerifierPolicyAction, string> = {
+    advance: "advance the verifier policy",
+    check: "run an outbound check under the new policy",
+    reauthorize: "reauthorize the active revision",
+  };
 
   function healthLabel(host: AdminHostListItem): {
     text: string;
@@ -69,6 +80,35 @@
       {:else}
         <a class="button" href="/admin/authority">View trust &amp; phase</a>
       {/if}
+    </div>
+  </div>
+{/if}
+
+{#if policyHosts.length > 0}
+  <div
+    class="admin-banner admin-banner-warn"
+    data-testid="policy-change-banner"
+  >
+    <div>
+      <strong>
+        Verifier policy changed for {policyHosts.length}
+        {policyHosts.length === 1 ? "host" : "hosts"}
+      </strong>
+      <p>
+        While a host's stored verifier policy differs from this node's, Entryway
+        refuses its health samples and outbound checks. Until an associated host
+        is then checked and reauthorized, Entryway places no new accounts on it
+        and makes no authenticated calls to it.
+      </p>
+      <ul>
+        {#each policyHosts as host (host.hostId)}
+          <li>
+            <a href={`/admin/pds/${encodeURIComponent(host.hostId)}`}>
+              {host.hostId}
+            </a>: next, {policySteps[host.policyAction]}
+          </li>
+        {/each}
+      </ul>
     </div>
   </div>
 {/if}
@@ -136,6 +176,17 @@
             {/if}
             {#if host.incident?.open || host.incident?.state === "open"}
               <span class="admin-badge admin-badge-error">Open incident</span>
+            {/if}
+            {#if host.policyAction}
+              <span
+                class="admin-badge admin-badge-error"
+                data-testid={`pds-policy-badge-${host.hostId}`}
+              >
+                <AlertTriangle aria-hidden="true" size={14} />
+                {host.policyAction === "advance"
+                  ? "Verifier policy changed"
+                  : "Reauthorization required"}
+              </span>
             {/if}
           </div>
           <div class="admin-host-meta">

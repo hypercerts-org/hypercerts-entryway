@@ -464,6 +464,7 @@ export function mountAdminPages(options: {
         incident: detail.incident,
         attestation: detail.attestation,
         policy: detail.policy,
+        policyAction: detail.policyAction,
         drain: detail.drain,
         retention: detail.retention,
         drainTargets,

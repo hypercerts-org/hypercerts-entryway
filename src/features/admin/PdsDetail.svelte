@@ -11,6 +11,7 @@
     AdminPolicySide,
     AdminPublicTrustView,
     AdminRetentionStatusView,
+    VerifierPolicyAction,
   } from "./types.js";
 
   interface CandidateView {
@@ -60,6 +61,7 @@
       current: AdminPolicySide | null;
       intended: AdminPolicySide | null;
     } | null;
+    policyAction: VerifierPolicyAction | null;
     drain: AdminDrainStatusView | null;
     retention: AdminRetentionStatusView | null;
     drainTargets: AdminHostListItem[];
@@ -80,6 +82,7 @@
     incident,
     attestation,
     policy,
+    policyAction,
     drain,
     retention,
     drainTargets,
@@ -94,25 +97,26 @@
       lastCheck.reason === "ok" &&
       !lastCheck.expired,
   );
-  const checkMatchesActive = $derived(
-    lastCheck !== null &&
-      host.activeRevision !== null &&
-      lastCheck.revision === host.activeRevision &&
-      lastCheck.reason === "ok" &&
-      !lastCheck.expired,
-  );
   const hasCandidate = $derived(
     host.association === "associated" &&
       host.activeRevision !== null &&
       host.stagedRevision !== host.activeRevision,
   );
-  const policyChanged = $derived(
-    Boolean(
-      policy?.intended &&
-      (!policy.current ||
-        policy.current.fingerprint !== policy.intended.fingerprint),
-    ),
-  );
+  const policyStepOrder: VerifierPolicyAction[] = [
+    "advance",
+    "check",
+    "reauthorize",
+  ];
+  function policyStep(step: VerifierPolicyAction): {
+    text: string;
+    tone: "ok" | "warn" | "neutral";
+  } {
+    const next = policyAction ? policyStepOrder.indexOf(policyAction) : -1;
+    const index = policyStepOrder.indexOf(step);
+    if (index < next) return { text: "Done", tone: "ok" };
+    if (index === next) return { text: "Next", tone: "warn" };
+    return { text: "Waiting", tone: "neutral" };
+  }
   const modeChangedOnCandidate = $derived(
     Boolean(
       active &&
@@ -211,6 +215,133 @@
   </div>
 </div>
 
+<!-- 0. Verifier Policy Change -->
+{#if policyAction && policy?.current && policy.intended}
+  <section
+    class="admin-card admin-card-accent"
+    aria-labelledby="policy-change-heading"
+    data-testid="policy-change-card"
+  >
+    <h3 id="policy-change-heading">Verifier policy changed</h3>
+    {#if host.association === "associated"}
+      <p>
+        This host is not authorized under this node's verifier policy, for
+        example after a change to <code>PDS_REGISTRY_TARGETS</code> or a release that
+        changes how the policy is computed. Until all three steps are done, Entryway
+        places no new accounts on this host and makes no authenticated calls to it.
+      </p>
+      <ol>
+        <li>
+          <span class={`admin-badge admin-badge-${policyStep("advance").tone}`}>
+            {policyStep("advance").text}
+          </span>
+          <strong>Advance the verifier policy.</strong>
+          Entryway refuses health samples and outbound checks for this host until
+          the stored policy matches this node's; sampling resumes on its own afterwards.
+          {#if policyAction === "advance"}
+            <form method="post" action={`${hostPath}/policy`}>
+              <input type="hidden" name="csrf" value={csrf} />
+              <input
+                type="hidden"
+                name="revision"
+                value={policy.intended.revision}
+              />
+              <input
+                type="hidden"
+                name="expectedGeneration"
+                value={policy.current.generation}
+              />
+              <input
+                type="hidden"
+                name="fingerprint"
+                value={policy.intended.fingerprint}
+              />
+              <Button type="submit">
+                Advance to generation {policy.current.generation + 1}
+              </Button>
+            </form>
+          {/if}
+        </li>
+        <li>
+          <span class={`admin-badge admin-badge-${policyStep("check").tone}`}>
+            {policyStep("check").text}
+          </span>
+          <strong>Run an outbound check under the new policy.</strong>
+          If it fails, the receipt under Outbound Verification shows which probe failed.
+          {#if policyAction === "check"}
+            <form method="post" action={`${hostPath}/check`}>
+              <input type="hidden" name="csrf" value={csrf} />
+              <input
+                type="hidden"
+                name="expectedRevision"
+                value={host.activeRevision}
+              />
+              <Button type="submit">
+                Run outbound check (rev {host.activeRevision})
+              </Button>
+            </form>
+          {/if}
+        </li>
+        <li>
+          <span
+            class={`admin-badge admin-badge-${policyStep("reauthorize").tone}`}
+          >
+            {policyStep("reauthorize").text}
+          </span>
+          <strong>Reauthorize the active revision</strong> with that check's
+          receipt.
+          {#if policyAction === "reauthorize" && lastCheck}
+            <form method="post" action={`${hostPath}/reauthorize`}>
+              <input type="hidden" name="csrf" value={csrf} />
+              <input
+                type="hidden"
+                name="revision"
+                value={host.activeRevision}
+              />
+              <input
+                type="hidden"
+                name="policyGeneration"
+                value={lastCheck.verifierPolicyGeneration}
+              />
+              <input
+                type="hidden"
+                name="receiptId"
+                value={lastCheck.receiptId}
+              />
+              <Button type="submit">
+                Reauthorize revision {host.activeRevision} under generation {lastCheck.verifierPolicyGeneration}
+              </Button>
+            </form>
+          {/if}
+        </li>
+      </ol>
+    {:else}
+      <p>
+        The stored verifier policy does not cover staged revision
+        {policy.intended.revision} under this node's policy. Advancing it discards
+        earlier checks; then run the outbound check and continue onboarding below.
+      </p>
+      <form method="post" action={`${hostPath}/policy`}>
+        <input type="hidden" name="csrf" value={csrf} />
+        <input type="hidden" name="revision" value={policy.intended.revision} />
+        <input
+          type="hidden"
+          name="expectedGeneration"
+          value={policy.current.generation}
+        />
+        <input
+          type="hidden"
+          name="fingerprint"
+          value={policy.intended.fingerprint}
+        />
+        <Button type="submit">
+          Advance to generation {policy.current.generation + 1}
+        </Button>
+      </form>
+    {/if}
+  </section>
+{/if}
+
 <!-- 1. Health & Incidents -->
 {#if host.association === "associated"}
   <section class="admin-card" aria-labelledby="health-heading">
@@ -244,6 +375,17 @@
       </dl>
     {:else}
       <p class="muted">No health observations recorded yet.</p>
+    {/if}
+    {#if policyAction === "advance"}
+      <div
+        class="admin-flash admin-flash-error"
+        role="status"
+        data-testid="health-policy-refused"
+      >
+        Health samples are refused under the stored verifier policy, so these
+        results stop updating. Sampling resumes on its own once you advance the
+        policy.
+      </div>
     {/if}
     {#if incident && (incident.open || incident.state === "open")}
       <div class="admin-flash admin-flash-error" role="status">
@@ -882,38 +1024,10 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY_K256_PUBLIC_KEY_DID=${trust.plcRotationKeyDid}`}</
       </dd>
     </dl>
 
-    {#if policyChanged && policy.intended}
-      <form method="post" action={`${hostPath}/policy`}>
-        <input type="hidden" name="csrf" value={csrf} />
-        <input type="hidden" name="revision" value={policy.intended.revision} />
-        <input
-          type="hidden"
-          name="expectedGeneration"
-          value={policy.current?.generation ?? 0}
-        />
-        <input
-          type="hidden"
-          name="fingerprint"
-          value={policy.intended.fingerprint}
-        />
-        <Button type="submit">Advance verifier policy</Button>
-      </form>
-    {/if}
-
-    {#if host.association === "associated" && checkMatchesActive && lastCheck && lastCheck.verifierPolicyGeneration}
-      <form method="post" action={`${hostPath}/reauthorize`}>
-        <input type="hidden" name="csrf" value={csrf} />
-        <input type="hidden" name="revision" value={host.activeRevision} />
-        <input
-          type="hidden"
-          name="policyGeneration"
-          value={lastCheck.verifierPolicyGeneration}
-        />
-        <input type="hidden" name="receiptId" value={lastCheck.receiptId} />
-        <button type="submit" class="secondary">
-          Reauthorize active revision under policy gen {lastCheck.verifierPolicyGeneration}
-        </button>
-      </form>
+    {#if policyAction}
+      <p class="muted">
+        Finish the steps under Verifier policy changed at the top of this page.
+      </p>
     {/if}
   {/if}
 

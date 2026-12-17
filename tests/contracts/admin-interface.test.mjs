@@ -84,17 +84,27 @@ async function createAdminHarness(t, { seedDid = SEED_DID } = {}) {
     ["mallory.example.test", OUTSIDER_DID],
   ]);
 
-  const targets = snapshotPdsRegistryVerifier({
-    targets: new Map([
-      ["https://pds-a.example", ["192.0.2.10"]],
-      ["https://pds-a.internal.example", ["192.0.2.11"]],
-      ["https://pds-b.example", ["192.0.2.20"]],
-      ["https://pds-b.internal.example", ["192.0.2.21"]],
-    ]),
-    ca: Buffer.from(
-      "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n",
-    ),
+  const verifierTargets = new Map([
+    ["https://pds-a.example", ["192.0.2.10"]],
+    ["https://pds-a.internal.example", ["192.0.2.11"]],
+    ["https://pds-b.example", ["192.0.2.20"]],
+    ["https://pds-b.internal.example", ["192.0.2.21"]],
+  ]);
+  const verifierCa = Buffer.from(
+    "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n",
+  );
+  // Reassigned to simulate a node restarted with a changed target allowlist.
+  let targets = snapshotPdsRegistryVerifier({
+    targets: verifierTargets,
+    ca: verifierCa,
   });
+  const retarget = (origin, addresses) => {
+    verifierTargets.set(origin, addresses);
+    targets = snapshotPdsRegistryVerifier({
+      targets: verifierTargets,
+      ca: verifierCa,
+    });
+  };
   const trust = () => pdsPublicTrust(config);
   const registry = createPdsRegistry(db, keyring, trust);
   const checks = createPdsOutboundCheckStore(db, trust, (rev) =>
@@ -245,9 +255,15 @@ async function createAdminHarness(t, { seedDid = SEED_DID } = {}) {
     loginAs,
     phase,
     health,
-    targets,
+    retarget,
     registry,
   };
+}
+
+function sectionByTestId(html, testId) {
+  const start = html.indexOf(`data-testid="${testId}"`);
+  if (start === -1) return null;
+  return html.slice(start, html.indexOf("</section>", start));
 }
 
 test("ADMIN_SEED_DID validates syntax in loadServiceConfiguration", () => {
@@ -437,6 +453,161 @@ test("ATProto handle login, non-admin refusal, seed admin replacement, and CSRF/
   );
   assert.equal(removeLast.status, 409);
   assert.equal((await removeLast.json()).error, "LastAdminCannotBeRemoved");
+});
+
+test("a verifier policy change is flagged on the fleet and host pages and resolved through the guided steps", async (t) => {
+  const { origin, config, loginAs, retarget } = await createAdminHarness(t);
+  const basic = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+  async function xrpc(name, body) {
+    const response = await fetch(
+      `${origin}/xrpc/org.hypercerts.entryway.admin.${name}`,
+      body === undefined
+        ? { headers: { authorization: basic } }
+        : {
+            method: "POST",
+            headers: {
+              authorization: basic,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify(body),
+          },
+    );
+    const json = await response.json();
+    assert.equal(response.status, 200, `${name}: ${JSON.stringify(json)}`);
+    return json;
+  }
+  const listed = async () =>
+    (await xrpc("listPdsHosts")).hosts.find((host) => host.hostId === "pds-a")
+      .policyAction;
+
+  await xrpc("stagePdsHost", {
+    host: {
+      hostId: "pds-a",
+      serviceDid: "did:web:pds-a.example",
+      publicUrl: "https://pds-a.example",
+      internalUrl: "https://pds-a.internal.example",
+      order: 10,
+    },
+    credentials: {
+      outboundPassword: randomBytes(32).toString("base64url"),
+      inboundToken: randomBytes(32).toString("base64url"),
+    },
+    expectedRevision: 0,
+    idempotencyKey: "stage-pds-a",
+  });
+  const onboardingCheck = await xrpc("checkPdsHost", {
+    hostId: "pds-a",
+    expectedRevision: 1,
+  });
+  const { attestationId } = await xrpc("attestPdsHost", {
+    hostId: "pds-a",
+    revision: 1,
+    receiptId: onboardingCheck.outbound.last.receiptId,
+    idempotencyKey: "attest-pds-a",
+    emptyStock: true,
+    manifestApplied: true,
+    callbackCredentialApplied: true,
+    restartedBeforeCheck: true,
+  });
+  await xrpc("associatePdsHost", {
+    hostId: "pds-a",
+    revision: 1,
+    attestationId,
+    idempotencyKey: "associate-pds-a",
+  });
+  assert.equal((await xrpc("getPdsPolicy?hostId=pds-a")).authorized, true);
+  assert.equal(await listed(), null);
+
+  const { jar } = await loginAs("alice.example.test");
+  const page = async (path) =>
+    (
+      await fetch(`${origin}${path}`, {
+        headers: { cookie: cookieHeader(jar) },
+      })
+    ).text();
+  const submit = async (path, fields) => {
+    const response = await fetch(`${origin}${path}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: cookieHeader(jar),
+      },
+      body: new URLSearchParams(fields),
+      redirect: "manual",
+    });
+    assert.equal(response.status, 303);
+    assert.match(response.headers.get("location"), /[?&]notice=/);
+  };
+  const formFields = (card, action, names) => {
+    const start = card.indexOf(`action="${action}"`);
+    assert.notEqual(start, -1, `card offers ${action}`);
+    const form = card.slice(start, card.indexOf("</form>", start));
+    return Object.fromEntries(
+      names.map((name) => [name, extractHiddenInput(form, name)]),
+    );
+  };
+  assert.doesNotMatch(await page("/admin"), /policy-change-banner/);
+
+  // The node restarts with a new address for pds-a: its policy fingerprint changes.
+  retarget("https://pds-a.example", ["192.0.2.99"]);
+  const fleet = await page("/admin");
+  assert.match(fleet, /data-testid="policy-change-banner"/);
+  assert.match(
+    fleet,
+    /data-testid="pds-policy-badge-pds-a"[^>]*>[\s\S]*?Verifier policy changed/,
+  );
+  assert.equal(await listed(), "advance");
+
+  let detail = await page("/admin/pds/pds-a");
+  let card = sectionByTestId(detail, "policy-change-card");
+  assert.ok(card, "host page shows the policy change card");
+  assert.match(detail, /data-testid="health-policy-refused"/);
+  assert.doesNotMatch(card, /action="\/admin\/pds\/pds-a\/reauthorize"/);
+  await submit("/admin/pds/pds-a/policy", {
+    csrf: extractHiddenInput(detail, "csrf"),
+    ...formFields(card, "/admin/pds/pds-a/policy", [
+      "revision",
+      "expectedGeneration",
+      "fingerprint",
+    ]),
+  });
+
+  // Advancing restores health sampling but not authorization.
+  assert.equal(await listed(), "check");
+  assert.match(
+    await page("/admin"),
+    /data-testid="pds-policy-badge-pds-a"[^>]*>[\s\S]*?Reauthorization required/,
+  );
+  detail = await page("/admin/pds/pds-a");
+  card = sectionByTestId(detail, "policy-change-card");
+  assert.doesNotMatch(detail, /data-testid="health-policy-refused"/);
+  assert.doesNotMatch(card, /action="\/admin\/pds\/pds-a\/policy"/);
+  await submit("/admin/pds/pds-a/check", {
+    csrf: extractHiddenInput(detail, "csrf"),
+    ...formFields(card, "/admin/pds/pds-a/check", ["expectedRevision"]),
+  });
+
+  assert.equal(await listed(), "reauthorize");
+  detail = await page("/admin/pds/pds-a");
+  card = sectionByTestId(detail, "policy-change-card");
+  const reauthorization = formFields(card, "/admin/pds/pds-a/reauthorize", [
+    "revision",
+    "policyGeneration",
+    "receiptId",
+  ]);
+  assert.equal(reauthorization.policyGeneration, "2");
+  await submit("/admin/pds/pds-a/reauthorize", {
+    csrf: extractHiddenInput(detail, "csrf"),
+    ...reauthorization,
+  });
+
+  assert.equal(await listed(), null);
+  assert.equal((await xrpc("getPdsPolicy?hostId=pds-a")).authorized, true);
+  assert.doesNotMatch(await page("/admin"), /policy-change-banner/);
+  assert.equal(
+    sectionByTestId(await page("/admin/pds/pds-a"), "policy-change-card"),
+    null,
+  );
 });
 
 test("full PDS onboarding, activation, successor staging, lifecycle, and keyring rewrap via structured UI and XRPC", async (t) => {

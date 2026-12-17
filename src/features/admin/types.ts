@@ -50,6 +50,14 @@ export interface AdminDrainStatusView {
   } | null;
 }
 
+/**
+ * The next operator step after this node's verifier policy for a host diverges
+ * from the stored one: advance the stored policy, run an outbound check under
+ * it, then reauthorize the serving revision. An unassociated host needs only
+ * the advance; its onboarding check and association follow as usual.
+ */
+export type VerifierPolicyAction = "advance" | "check" | "reauthorize";
+
 export interface AdminHostListItem {
   hostId: string;
   revision: number;
@@ -67,6 +75,7 @@ export interface AdminHostListItem {
   health: AdminHealthSummary | null;
   incident: AdminIncidentSummary | null;
   drain: AdminDrainStatusView | null;
+  policyAction: VerifierPolicyAction | null;
 }
 
 export interface AdminHostRevisionView {

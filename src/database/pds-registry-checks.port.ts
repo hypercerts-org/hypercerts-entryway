@@ -37,11 +37,18 @@ export interface PdsVerifierPolicy {
   generation: number;
   fingerprint: string;
 }
+export interface PdsVerifierPolicyStatus {
+  current: PdsVerifierPolicy | null;
+  intended: { revision: number; fingerprint: string } | null;
+  /**
+   * Whether the serving revision holds association, promotion or
+   * reauthorization evidence under the stored policy generation; `null` for a
+   * host that is not associated.
+   */
+  authorized: boolean | null;
+}
 export interface PdsOutboundCheckStore {
-  policyStatus(hostId: string): Promise<{
-    current: PdsVerifierPolicy | null;
-    intended: { revision: number; fingerprint: string } | null;
-  }>;
+  policyStatus(hostId: string): Promise<PdsVerifierPolicyStatus>;
   transitionPolicy(
     hostId: string,
     revision: number,
