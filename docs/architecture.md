@@ -192,7 +192,7 @@ Administrators set the shape of emailed sign-in codes on **Clients & Settings** 
 - **`otpLength`.** An integer from 4 to 12. The default is 8.
 - **`otpCharset`.** `numeric` (digits, the default) or `alphanumeric` (upper-case letters and digits). Typed codes are matched case-insensitively.
 
-Entryway reads both values each time it issues a code, so a change applies to the next code without a restart. An invalid or missing value falls back to the default, and the Admin interface rejects values outside these rules. Codes already sent stay valid under the policy they were issued with, because verification compares the stored code and never checks its length. Recovery, account-confirmation and other account-proof codes keep their fixed eight-digit format, which the `<challengeId>.<code>` proof token used by XRPC callers depends on.
+Entryway reads both values each time it issues a code, so a change applies to the next code without a restart. An invalid or missing value falls back to the default, and the Admin interface rejects values outside these rules. The code page and the incoming-migration code field render the live policy, and a small script (see [Server-rendered UI and browser proofs](#server-rendered-ui-and-browser-proofs)) drops disallowed characters and spreads pasted codes. Codes already sent stay valid under the policy they were issued with, because verification compares the stored code and never checks its length; a code page re-rendered after a change uses the new limits. Recovery, account-confirmation and other account-proof codes keep their fixed eight-digit format, which the `<challengeId>.<code>` proof token used by XRPC callers depends on.
 
 ### Hinted login and code budgets
 

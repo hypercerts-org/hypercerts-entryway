@@ -7,6 +7,9 @@ import {
   renderExperiencePage,
   resolveBrand,
 } from "../../dist/src/ui/experience.js";
+import { renderRecovery } from "#entryway-ssr/account-recovery";
+import { renderCodeForm } from "#entryway-ssr/email-login";
+import { renderIncoming } from "#entryway-ssr/external-migration";
 import { createMailFeature } from "../../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
 import { createBrowserFlow } from "../../dist/src/http/browser-flow.mjs";
@@ -138,6 +141,63 @@ test("page renderer injects trusted custom CSS, light/dark favicons, theme-color
   assert.match(darkForced.html, /color-scheme:dark/);
   assert.match(darkForced.html, /href="\/favicon\.svg"/);
   assert.match(darkForced.html, /href="\/favicon-dark\.svg"/);
+});
+
+const otpInputs = (html) =>
+  [...html.matchAll(/<input(?=[^>]*data-otp-length)[^>]*>/g)].map(
+    (match) => match[0],
+  );
+
+test("recovery code inputs keep the fixed eight-digit proof shape", () => {
+  for (const step of ["verify", "complete"]) {
+    const body = renderRecovery({ step, csrf: "csrf", challengeId: "id" }).body;
+    const [input, ...rest] = otpInputs(body);
+    assert.equal(rest.length, 0);
+    assert.match(input, /maxlength="8"/);
+    assert.match(input, /minlength="8"/);
+    assert.match(input, /inputmode="numeric"/);
+    assert.match(input, /data-otp-length="8"/);
+    assert.match(input, /data-otp-charset="numeric"/);
+    assert.doesNotMatch(input, /maxlength="256"/);
+  }
+});
+
+test("code entry pages follow a configured policy and need no script to be usable", () => {
+  const props = { otpLength: 10, otpCharset: "alphanumeric" };
+  const bodies = {
+    standalone: renderCodeForm({
+      flow: "flow",
+      csrf: "csrf",
+      shownEmail: "a@example.test",
+      changeEmail: "",
+      oauth: false,
+      ...props,
+    }).body,
+    oauth: renderCodeForm({
+      flow: "flow",
+      csrf: "csrf",
+      shownEmail: "a@example.test",
+      changeEmail: "",
+      oauth: true,
+      ...props,
+    }).body,
+    incoming: renderIncoming({ csrf: "csrf", summary: null, ...props }).body,
+  };
+  for (const [name, body] of Object.entries(bodies)) {
+    const inputs = otpInputs(body);
+    assert.ok(inputs.length > 0, name);
+    for (const input of inputs) {
+      assert.match(input, /maxlength="10"/, name);
+      assert.match(input, /minlength="10"/, name);
+      assert.match(input, /pattern="\[A-Za-z0-9\]\+"/, name);
+      assert.match(input, /inputmode="text"/, name);
+      assert.match(input, /data-otp-charset="alphanumeric"/, name);
+    }
+  }
+  // The native attributes alone enforce the policy when the script is blocked.
+  assert.match(bodies.standalone, /pattern="\[A-Za-z0-9\]\+"/);
+  assert.match(bodies.standalone, /minlength="10"/);
+  assert.equal(bodies.oauth.match(/class="otp-cell"/g)?.length, 10);
 });
 
 test("SMTP acceptance marks delivery and clears the stored code", async (t) => {

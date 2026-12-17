@@ -10,8 +10,17 @@
   interface Props {
     csrf: string;
     summary: ArrivalSummary | null;
+    /** The live sign-in code policy (Admin settings `otpLength`, `otpCharset`). */
+    otpLength?: number;
+    otpCharset?: "numeric" | "alphanumeric";
   }
-  let { csrf, summary }: Props = $props();
+  let {
+    csrf,
+    summary,
+    otpLength = 8,
+    otpCharset = "numeric",
+  }: Props = $props();
+  const numeric = $derived(otpCharset === "numeric");
 
   const stateText: Record<ArrivalSummary["state"], string> = {
     prepared:
@@ -47,9 +56,15 @@
     Fresh email code<Input
       name="otp"
       type="text"
-      inputmode="numeric"
+      inputmode={numeric ? "numeric" : "text"}
       autocomplete="one-time-code"
-      maxlength="8"
+      autocapitalize={numeric ? "off" : "characters"}
+      spellcheck="false"
+      pattern={numeric ? "[0-9]+" : "[A-Za-z0-9]+"}
+      minlength={otpLength}
+      maxlength={otpLength}
+      data-otp-length={otpLength}
+      data-otp-charset={otpCharset}
       required
     />
   </label>

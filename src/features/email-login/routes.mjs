@@ -1,4 +1,3 @@
-import { randomBytes } from "node:crypto";
 import { InvalidRequestError } from "@atproto/oauth-provider/errors";
 import { accountEmailSchema } from "../../accounts/input-schema.js";
 import {
@@ -13,6 +12,7 @@ import {
 } from "../../accounts/rules.js";
 import { escapeHtml } from "../../ui/html.mjs";
 import { parHeartbeatScript } from "./par-heartbeat.js";
+import { newScriptNonce } from "../../ui/page-script.js";
 const RESEND_COOLDOWN = 5_000;
 const EMAIL_CODE_LIMIT = 5;
 const AUTOMATIC_CODE_LIMIT = 2;
@@ -106,26 +106,38 @@ export function mountEmailLogin({
     form,
   } = flows;
   const { loginPage, otpForm } = forms;
-  // The code page of an authorization flow carries the heartbeat, so it needs
-  // a script nonce and a policy that lets the script reach /auth/ping. A
-  // standalone sign-in has no request to keep alive and gets neither.
-  const codePage = (res, title, flow, body, status = 200) => {
-    if (!flow.requestUri) return pageForFlow(res, title, body, flow, status);
-    const scriptNonce = randomBytes(16).toString("base64");
-    return pageForFlow(
-      res,
-      title,
-      body + parHeartbeatScript(scriptNonce),
+  // A code page with its input script (and heartbeat for OAuth flows): one
+  // nonce, drawn here, covers both.
+  const codePage = async (
+    res,
+    title,
+    flow,
+    browser,
+    status = 200,
+    error = "",
+    changeEmail = undefined,
+  ) => {
+    const scriptNonce = newScriptNonce();
+    const formHtml = await otpForm(
       flow,
-      status,
-      { scriptNonce, connectSelf: true },
+      browser,
+      error,
+      changeEmail,
+      scriptNonce,
     );
+    const body = flow.requestUri
+      ? formHtml + parHeartbeatScript(scriptNonce)
+      : formHtml;
+    return pageForFlow(res, title, body, flow, status, {
+      scriptNonce,
+      ...(flow.requestUri ? { connectSelf: true } : {}),
+    });
   };
-  const refusalPage = (res, flow, browser, reason, email) => {
+  const refusalPage = async (res, flow, browser, reason, email) => {
     const [title, message] = REFUSALS[reason];
     // Nothing was sent yet without flow.email, so there is no code to resend.
     return flow.email
-      ? codePage(res, title, flow, otpForm(flow, browser, message, email), 429)
+      ? codePage(res, title, flow, browser, 429, message, email)
       : loginPage(res, title, flow, browser, {
           before: `<p role="alert">${escapeHtml(message)}</p>`,
           status: 429,
@@ -220,16 +232,13 @@ export function mountEmailLogin({
         res,
         "Code not delivered",
         flow,
-        otpForm(
-          flow,
-          browser,
-          "The email service could not deliver your code. Wait five seconds and try again.",
-          email,
-        ),
+        browser,
         503,
+        "The email service could not deliver your code. Wait five seconds and try again.",
+        email,
       );
     }
-    return codePage(res, "Check your email", flow, otpForm(flow, browser));
+    return codePage(res, "Check your email", flow, browser, 200);
   };
   app.get(
     "/login",
@@ -381,12 +390,9 @@ export function mountEmailLogin({
             res,
             "Check your email",
             flow,
-            otpForm(
-              flow,
-              browser,
-              "Invalid or expired code. Please try again.",
-            ),
+            browser,
             400,
+            "Invalid or expired code. Please try again.",
           );
         const identity = response.principal;
         if (
@@ -517,8 +523,9 @@ export function mountEmailLogin({
           res,
           "Use your latest email code",
           error.flow,
-          otpForm(error.flow, error.browser, error.message),
+          error.browser,
           400,
+          error.message,
         );
       }
     }),
@@ -788,7 +795,7 @@ export function mountEmailLogin({
       );
     }
     if (flow.email)
-      return codePage(res, "Check your email", flow, otpForm(flow, browser));
+      return codePage(res, "Check your email", flow, browser, 200);
     return loginPage(res, "Sign in", flow, browser);
   };
   return { startEmailCode: sendCode, resumeFlow };

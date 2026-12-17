@@ -94,10 +94,16 @@ export class NoMailpitMessageError extends Error {
   }
 }
 
+/**
+ * Waits for a message to the recipient and returns its verification code. The
+ * default reads the eight-digit code; pass `codePattern` (one capture group)
+ * to read a code shaped by a non-default sign-in code policy.
+ */
 export async function waitForMailpitCode({
   recipient,
   since,
   excludeIds = [],
+  codePattern,
   baseUrl = process.env.MAILPIT_URL,
   timeoutMs = defaultTimeoutMs,
 } = {}) {
@@ -153,12 +159,15 @@ export async function waitForMailpitCode({
       const detail = await readJson(detailUrl, requestSignal);
       if (!includesRecipient(detail, recipient))
         throw new Error("Mailpit message recipient did not match");
-      const token =
-        /(?:^|[^A-Za-z0-9_-])([A-Za-z0-9_-]{20,}\.\d{8})(?!\d)/.exec(
-          detail.Text ?? "",
-        )?.[1];
-      const code =
-        token?.slice(-8) ?? /(?<!\d)(\d{8})(?!\d)/.exec(detail.Text ?? "")?.[1];
+      const token = codePattern
+        ? undefined
+        : /(?:^|[^A-Za-z0-9_-])([A-Za-z0-9_-]{20,}\.\d{8})(?!\d)/.exec(
+            detail.Text ?? "",
+          )?.[1];
+      const code = codePattern
+        ? codePattern.exec(detail.Text ?? "")?.[1]
+        : (token?.slice(-8) ??
+          /(?<!\d)(\d{8})(?!\d)/.exec(detail.Text ?? "")?.[1]);
       if (code)
         return {
           code,

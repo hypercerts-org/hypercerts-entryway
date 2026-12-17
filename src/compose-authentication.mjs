@@ -10,6 +10,7 @@ import { createConsent } from "./features/oauth-authorization/consent.mjs";
 import { mountAuthorizationRoutes } from "./features/oauth-authorization/authorization-routes.mjs";
 import { authorizationRedirect } from "./features/oauth-authorization/redirect.mjs";
 import { createPendingArrivalGuard } from "./accounts/pending-arrival.js";
+import { readOtpPolicy } from "./accounts/otp-policy.js";
 
 export async function createAuthentication({
   app,
@@ -51,7 +52,9 @@ export async function createAuthentication({
         error.toJSON(),
       ),
   });
-  const forms = createLoginForms(flows);
+  const forms = createLoginForms(flows, {
+    otpPolicy: () => readOtpPolicy(runtimeSettingsStore),
+  });
   const signupForm = createSignupForm({
     db,
     flows,

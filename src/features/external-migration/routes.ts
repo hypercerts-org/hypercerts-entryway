@@ -3,8 +3,11 @@ import type { Express, NextFunction, Request, Response } from "express";
 import { z } from "zod";
 import { HttpError } from "../../http/http-error.mjs";
 import { page } from "../../ui/html.mjs";
+import { otpInputScript } from "../../ui/otp-input.js";
+import { newScriptNonce, scriptTag } from "../../ui/page-script.js";
 import type { PrepareArrivalInput } from "./prepare-arrival.js";
 import type { ArrivalSummary } from "./arrival-summary.js";
+import type { OtpPolicy } from "../../accounts/otp-policy.js";
 import {
   incomingLayout,
   renderFailure,
@@ -125,10 +128,13 @@ export function mountIncomingRoutes({
   incoming,
   oauth,
   rateLimit,
+  otpPolicy,
 }: {
   app: Express;
   issuer: string;
   incoming: IncomingBrowserOperations;
+  /** The live sign-in code policy, read per page render. */
+  otpPolicy: () => Promise<OtpPolicy>;
   oauth: {
     loadBrowser(
       request: Request,
@@ -329,12 +335,14 @@ export function mountIncomingRoutes({
       if (id !== undefined && typeof id !== "string") throw invalid();
       const summary =
         id === undefined ? null : await incoming.describeArrival(req, id);
+      const scriptNonce = newScriptNonce();
       return page(
         res,
         "Incoming migration",
-        renderIncomingPage(browser.csrf, summary),
+        renderIncomingPage(browser.csrf, summary, await otpPolicy()) +
+          scriptTag(scriptNonce, otpInputScript()),
         200,
-        incomingLayout,
+        { ...incomingLayout, scriptNonce },
       );
     } catch (error) {
       failure(req, res, next, error);

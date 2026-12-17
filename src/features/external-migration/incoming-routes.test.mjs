@@ -273,6 +273,15 @@ test("the status page shows only the saved user's facts and honest wording", asy
   const start = await h.call("/incoming", { method: "GET" });
   assert.equal(start.status, 200);
   assert.equal(start.headers["cache-control"], "no-store");
+  // The code field's script runs under this response's own nonce.
+  const nonce = /<script nonce="([^"]+)">/.exec(start.text)?.[1];
+  assert.ok(nonce);
+  assert.match(start.text, /<input[^>]*data-otp-length="8"/);
+  assert.ok(
+    start.headers["content-security-policy"].includes(
+      `script-src 'nonce-${nonce}'`,
+    ),
+  );
   const detail = await h.call(
     `/incoming?operationId=${encodeURIComponent(prepared.operationId)}`,
     { method: "GET" },
