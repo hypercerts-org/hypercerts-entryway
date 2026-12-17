@@ -71,7 +71,7 @@ Group reports are written to `tests/artifacts/<run>/<group>` and group logs to `
 - [Documentation index and diagram conventions](docs/README.md)
 - [Data model and identity custody](docs/data-custody.md)
 - [Reuse assessment and source evidence](docs/reuse-assessment.md)
-- [Release notes and version preparation](RELEASING.md)
+- [Release notes and releases](RELEASING.md)
 - [Contributor and agent rules](AGENTS.md)
 
 ## Provenance

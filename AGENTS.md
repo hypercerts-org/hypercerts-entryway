@@ -73,7 +73,9 @@ Never commit credentials, session or token dumps, OTP captures, private keys, ge
 
 ## Release notes and documentation
 
-Add a named Changeset for operator-visible behavior, configuration, or recovery changes, following [.agents/skills/writing-changesets/SKILL.md](.agents/skills/writing-changesets/SKILL.md). Use the managed authoring, status, and version commands in [RELEASING.md](RELEASING.md); writing a note does not authorize applying a version or making a release. Internal refactors, tests, and prose alone do not require a Changeset.
+Add a named Changeset for operator-visible behavior, configuration, or recovery changes, following [.agents/skills/writing-changesets/SKILL.md](.agents/skills/writing-changesets/SKILL.md). Use the managed authoring and status commands in [RELEASING.md](RELEASING.md). Internal refactors, tests, and prose alone do not require a Changeset.
+
+The `Release` workflow on `main` opens a version pull request, and its merge creates and validates the `vX.Y.Z` source tag. Create the GitHub Release from that tag with [.agents/skills/hypercerts-github-release/SKILL.md](.agents/skills/hypercerts-github-release/SKILL.md). Do not hand-edit `CHANGELOG.md` or create a tag. Writing a note does not authorize running the Release workflow, merging its version pull request, or creating a GitHub Release; none of these publishes an image or deploys a service.
 
 Keep lasting design rationale in existing architecture or domain guides. Do not create a separate evidence folder, task-completion reports, scanner triage files, agent ledgers, acceptance tables, generated source or hash inventories, or per-run results. Report validation in PR checks, comments, or the final handoff; keep raw private artifacts in ignored `tests/artifacts/` and working plans local. Preserve source provenance in [Reuse assessment](docs/reuse-assessment.md) or the harness provenance guide (`tests/atmosphere/PROVENANCE.md`).
 
