@@ -63,7 +63,7 @@ Follow these steps in order whenever adding, altering, or dropping any table, co
 
 Before opening a PR that touches `src/database/`, `drizzle.*.config.ts`, or `scripts/copy-database-schema.mjs`:
 
-1. **Static & build checks (Node.js 24):**
+1. **Static & build checks (Node.js 26):**
    - `npm run build`
    - `npm run schema:check`
    - `npm run format:check && npm run lint && npm run typecheck && npm run check`

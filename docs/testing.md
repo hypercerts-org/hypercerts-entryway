@@ -4,9 +4,9 @@ This guide explains how to run native checks, local Atmosphere in a Box (AiaB) i
 
 ## Boundaries and prerequisites
 
-Install Docker Compose v2, Node.js 24, Python 3, Git, Bash, `curl`, and `flock` on the host for live integration tests. Atmosphere in a Box `v1.0.0` (`aiab` Go CLI) is automatically downloaded and SHA-256 verified into `tests/.runtime/bin/` by `tests/atmosphere/aiab-bin.sh` (or supply `AIAB_BIN` to use a pre-installed binary). Install `openssl` on `PATH` for the operator CLI contract test (`pds-registry-cli.test.mjs`, which skips without it) and for `npm run test:registry-transport` (which requires `openssl` to generate loopback certificates).
+Install Docker Compose v2, Node.js 26, Python 3, Git, Bash, `curl`, and `flock` on the host for live integration tests. Atmosphere in a Box `v1.0.0` (`aiab` Go CLI) is automatically downloaded and SHA-256 verified into `tests/.runtime/bin/` by `tests/atmosphere/aiab-bin.sh` (or supply `AIAB_BIN` to use a pre-installed binary). Install `openssl` on `PATH` for the operator CLI contract test (`pds-registry-cli.test.mjs`, which skips without it) and for `npm run test:registry-transport` (which requires `openssl` to generate loopback certificates).
 
-Run dependency installation, formatting, linting, syntax, type checking, builds, unit and offline contract tests, schema checks, and architecture checks natively with Node.js 24 (see [Development: automated CI checks](#development-automated-ci-checks)). Run PostgreSQL database contracts locally with `npm run test:pg` (ephemeral tmpfs PostgreSQL container, no full sandbox). Run multi-service integration and end-to-end tests through Atmosphere in a Box containers (with Playwright 1.66.0); do not start live application servers on the host. The one live check outside AiaB is the standalone image smoke check (`tests/support/container-smoke.sh`, CI job `image`). Besides the single-node image, it starts two `multi-node` Entryway replicas on one PostgreSQL behind the shipped ingress and checks distribution, graceful stop, kill, an unready replica and no ready replica against the accepted failover bounds; those steps live in `tests/support/container-smoke-multi-node.sh`, which only the smoke check sources.
+Run dependency installation, formatting, linting, syntax, type checking, builds, unit and offline contract tests, schema checks, and architecture checks natively with Node.js 26 (see [Development: automated CI checks](#development-automated-ci-checks)). Run PostgreSQL database contracts locally with `npm run test:pg` (ephemeral tmpfs PostgreSQL container, no full sandbox). Run multi-service integration and end-to-end tests through Atmosphere in a Box containers (with Playwright 1.66.0); do not start live application servers on the host. The one live check outside AiaB is the standalone image smoke check (`tests/support/container-smoke.sh`, CI job `image`). Besides the single-node image, it starts two `multi-node` Entryway replicas on one PostgreSQL behind the shipped ingress and checks distribution, graceful stop, kill, an unready replica and no ready replica against the accepted failover bounds; those steps live in `tests/support/container-smoke-multi-node.sh`, which only the smoke check sources.
 
 `tests/atmosphere/` owns sandbox installation scripts, stack templates, examples, and provenance, initializing a disposable Atmosphere in a Box workspace via `aiab v1.0.0` (pinned to `e3b32aab6b177b9c6727ba42c9304397a800add4` with checksums in `tests/atmosphere/aiab-release.json`). The reference manifest is `tests/sandbox.json`. Generated runtime trees stay untracked; stack installation and application runtime run as separate phases.
 
@@ -251,18 +251,18 @@ node tests/browser/support/visual-gallery.mjs \
 `.github/workflows/ci.yml` defines a gated, parallel, selective pipeline:
 
 1. `changes` classifies modified paths via `scripts/ci-changes.mjs` (fail-closed: full suite on `main`, `workflow_dispatch`, and changes to core/shared/CI files; scoped live jobs on docs-only or isolated feature PRs).
-2. Tier-1 fast gate: `checks` (native Node.js 24 static checks, lint, typecheck, architecture, schema, build, and fast native suites) and `build-images` (builds the shared runtime and OAuth app images once and fetches the verified `aiab` binary) run in parallel right after `changes`.
+2. Tier-1 fast gate: `checks` (native Node.js 26 static checks, lint, typecheck, architecture, schema, build, and fast native suites) and `build-images` (builds the shared runtime and OAuth app images once and fetches the verified `aiab` binary) run in parallel right after `changes`.
 3. Tier-2 parallel execution starts as soon as `checks` passes:
    - `unit-tests` runs `npm run test:unit` (parallel SQLite/offline contracts) and `npm run test:incoming-reconciliation`.
    - `transfer-helpers` runs `npm run test:transfer-helpers` when selected by `changes`.
    - `database-pg` runs PostgreSQL database contract domains in parallel against a GitHub Actions `postgres:16.15-alpine3.24` service container.
-   - Live sandbox jobs (`browser-account`, `browser-oauth`, `migration`, `faults`, `process-crash`, `registry`, `registry-skew`, `rolling-restart`, `incoming-journey`, `incoming-failures`, and `profiles` — including `postgresql-profile`) reuse the built images and `aiab` binary, run in parallel, and register every owned project in a manifest (`scripts/ci-ownership.py`) for guaranteed `always()` cleanup. `profiles-assert` verifies the three deployment profile reports natively on Node.js 24. The `image` job runs `tests/support/container-smoke.sh` (the sole live check outside AiaB).
+   - Live sandbox jobs (`browser-account`, `browser-oauth`, `migration`, `faults`, `process-crash`, `registry`, `registry-skew`, `rolling-restart`, `incoming-journey`, `incoming-failures`, and `profiles` — including `postgresql-profile`) reuse the built images and `aiab` binary, run in parallel, and register every owned project in a manifest (`scripts/ci-ownership.py`) for guaranteed `always()` cleanup. `profiles-assert` verifies the three deployment profile reports natively on Node.js 26. The `image` job runs `tests/support/container-smoke.sh` (the sole live check outside AiaB).
    - `registry-skew` runs when a pull request touches the registry, keyring or verifier code or the rollout tests (`run_rollout` in `scripts/ci-changes.mjs`), and on every full run. `rolling-restart` runs under the same selector, which also fires when a pull request touches `ingress/`, the rolling-restart tests, or sign-in, OAuth and account code (`src/features/oauth-authorization/`, `src/oauth/`, `src/features/email-login/`, `src/accounts/`).
 4. `ci-gate` aggregates every downstream job so branch protection needs a single required check.
 
 ### Native checks
 
-Reproduce the CI `checks` job natively on Node.js 24 from the repository root:
+Reproduce the CI `checks` job natively on Node.js 26 from the repository root:
 
 ```sh
 npm ci --ignore-scripts
@@ -446,7 +446,7 @@ This creates a source via browser signup and Mailpit, adds a user key via public
 
 ### Independent recovery and operator offline recovery
 
-Run the offline PLC recovery helper unit tests natively on Node.js 24 (also included in `npm run test:transfer-helpers`):
+Run the offline PLC recovery helper unit tests natively on Node.js 26 (also included in `npm run test:transfer-helpers`):
 
 ```sh
 node --test tests/support/independent-recovery.test.mjs

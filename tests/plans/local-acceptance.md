@@ -4,7 +4,7 @@ Use this plan to run the local acceptance checks against the managed Atmosphere 
 
 ## Prerequisites and sandbox modes
 
-Install Docker with Compose v2 (`up --wait` support), Deno 2.8.3, Node 24, Git, Python 3, Bash, and `flock`.
+Install Docker with Compose v2 (`up --wait` support), Deno 2.8.3, Node 26, Git, Python 3, Bash, and `flock`.
 
 Runtime services and browser clients run inside Atmosphere in a Box with private DNS and TLS, and Mailpit captures sandbox SMTP. No host port or DNS changes are required.
 

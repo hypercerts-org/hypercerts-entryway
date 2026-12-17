@@ -26,11 +26,11 @@ Entryway runs as one application organized by vertical features, with port/adapt
 
 ## Prerequisites and quick start
 
-Install Docker Compose v2, Node.js 24, Deno 2.8.3, Python 3, Git, Bash, and `flock` on the host before running local checks or the sandbox.
+Install Docker Compose v2, Node.js 26, Deno 2.8.3, Python 3, Git, Bash, and `flock` on the host before running local checks or the sandbox.
 
 ### Install native dependencies and run checks
 
-Dependency installation, formatting, linting, syntax checks, type checking, builds, unit tests, schema checks, and architecture checks run natively on Node.js 24. Install both the root and `scripts/lint` dependencies first:
+Dependency installation, formatting, linting, syntax checks, type checking, builds, unit tests, schema checks, and architecture checks run natively on Node.js 26. Install both the root and `scripts/lint` dependencies first:
 
 ```sh
 npm ci --ignore-scripts

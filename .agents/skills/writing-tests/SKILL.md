@@ -66,4 +66,4 @@ Before opening a PR that adds or moves a test file, verify every applicable regi
 5. **New CI job or matrix entry:**
    - Wire `needs: [changes, checks]` (and `build-images` if it runs AiaB), add a fail-closed selector output in `scripts/ci-changes.mjs`, add the job to `ci-gate`'s `needs:` list in `.github/workflows/ci.yml`, and update `tests/support/ci-lifecycle.test.py` and `tests/support/ci-changes.test.mjs`.
 6. **Before pushing:**
-   - Run `npm run format:check`, `npm run lint`, `npm run check`, `npm run typecheck`, `npm run test:architecture`, `npm run test:ci-lifecycle`, and the relevant unit/PG/live target on Node.js 24.
+   - Run `npm run format:check`, `npm run lint`, `npm run check`, `npm run typecheck`, `npm run test:architecture`, `npm run test:ci-lifecycle`, and the relevant unit/PG/live target on Node.js 26.

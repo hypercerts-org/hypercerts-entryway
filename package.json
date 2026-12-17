@@ -5,7 +5,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=24"
+    "node": ">=26"
   },
   "scripts": {
     "build": "node node_modules/typescript/bin/tsc -p tsconfig.json && node scripts/copy-database-schema.mjs && node scripts/build-svelte.mjs",
@@ -78,7 +78,7 @@
     "@sveltejs/vite-plugin-svelte": "7.3.3",
     "@types/better-sqlite3": "9.6.0",
     "@types/express": "4.17.25",
-    "@types/node": "24.19.0",
+    "@types/node": "26.6.12",
     "@types/nodemailer": "8.0.2",
     "@types/pg": "8.23.1",
     "@types/smtp-server": "3.5.13",
