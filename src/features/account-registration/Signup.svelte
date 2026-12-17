@@ -5,6 +5,7 @@
     Input,
     Select,
   } from "@hypercerts-org/ui-svelte";
+  import type { HandleMode } from "../../accounts/handle-mode.js";
 
   interface Server {
     id: string;
@@ -26,7 +27,14 @@
       suffix: string;
       hint: string;
       suggestions: string[] | null;
+      /** `random` mode found no free handle: no field, just a way to retry. */
+      unassigned?: boolean;
     };
+    /** How the handle is chosen; `picker-with-random` adds a generate button. */
+    handleMode?: HandleMode;
+    /** Enables the live availability check; set only when the page carries the
+     * nonce-gated script that uses it. */
+    checkHandleUrl?: string;
     servers?: Server[];
     serverLocked?: boolean;
     chooseServer?: boolean;
@@ -42,6 +50,8 @@
     button = "Create account",
     disabled = false,
     handle,
+    handleMode = "picker",
+    checkHandleUrl,
     servers = [],
     serverLocked = false,
     chooseServer = false,
@@ -61,28 +71,52 @@
   <form method="post" action="/auth/account" class="signup-form">
     <input type="hidden" name="flow" value={flow} />
     <input type="hidden" name="csrf" value={csrf} />
-    <label for="handle">Handle</label>
-    <div class="handle-field">
-      <Input
-        id="handle"
-        name="handle"
-        placeholder={handle.placeholder}
-        value={handle.value}
-        readonly={handle.readonly}
-        list={handle.suggestions ? "public-handles" : undefined}
-        aria-describedby="handle-help"
-        required
-      />
-      {#if handle.suffix}<span id="handle-suffix">{handle.suffix}</span>{/if}
-    </div>
-    {#if handle.suggestions}
-      <datalist id="public-handles">
-        {#each handle.suggestions as suggestion (suggestion)}
-          <option value={suggestion}></option>
-        {/each}
-      </datalist>
+    {#if !handle.unassigned}
+      <label for="handle">Handle</label>
+      <div class="handle-field">
+        <Input
+          id="handle"
+          name="handle"
+          placeholder={handle.placeholder}
+          value={handle.value}
+          readonly={handle.readonly}
+          list={handle.suggestions ? "public-handles" : undefined}
+          aria-describedby={checkHandleUrl
+            ? "handle-help handle-status"
+            : "handle-help"}
+          data-check-url={checkHandleUrl}
+          autocomplete="off"
+          autocapitalize="none"
+          spellcheck="false"
+          required
+        />
+        {#if handle.suffix}<span id="handle-suffix">{handle.suffix}</span>{/if}
+      </div>
+      {#if handleMode === "picker-with-random" && !handle.readonly}
+        <!-- Owned by the form below so that Enter in the handle field still
+           creates the account instead of generating a handle. -->
+        <Button
+          type="submit"
+          variant="secondary"
+          id="random-handle"
+          form="generate-handle-form"
+          {disabled}
+        >
+          Generate random handle
+        </Button>
+      {/if}
+      {#if checkHandleUrl}
+        <p id="handle-status" role="status" aria-live="polite"></p>
+      {/if}
+      {#if handle.suggestions}
+        <datalist id="public-handles">
+          {#each handle.suggestions as suggestion (suggestion)}
+            <option value={suggestion}></option>
+          {/each}
+        </datalist>
+      {/if}
+      <small id="handle-help">{handle.hint}</small>
     {/if}
-    <small id="handle-help">{handle.hint}</small>
     <label for="pdsId">Personal data server</label>
     <Select
       id="pdsId"
@@ -91,7 +125,13 @@
       disabled={serverLocked || serversUnavailable}
     >
       {#if chooseServer}
-        <option value="" selected disabled>Choose a data server</option>
+        <option
+          value=""
+          selected={!servers.some((server) => server.selected)}
+          disabled
+        >
+          Choose a data server
+        </option>
       {/if}
       {#each servers as server (server.id)}
         <option value={server.id} selected={server.selected}>
@@ -124,4 +164,14 @@
       {button}
     </Button>
   </form>
+  {#if handleMode === "picker-with-random" && !handle.readonly}
+    <form
+      id="generate-handle-form"
+      method="post"
+      action="/auth/generate-handle"
+    >
+      <input type="hidden" name="flow" value={flow} />
+      <input type="hidden" name="csrf" value={csrf} />
+    </form>
+  {/if}
 {/if}

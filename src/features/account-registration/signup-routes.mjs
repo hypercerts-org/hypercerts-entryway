@@ -1,7 +1,19 @@
 import { InvalidRequestError } from "@atproto/oauth-provider/errors";
+import { rateLimit } from "express-rate-limit";
 import { HttpError } from "../../http/http-error.mjs";
 import { matchesFlowHints } from "../../accounts/rules.js";
+import { creationFailure } from "./auto-provision.mjs";
 import { registrationAccountForEmail } from "./create-account.js";
+import {
+  HANDLE_GENERATION_FAILED_MESSAGE,
+  assignHandle,
+  effectiveHandleMode,
+  generateAvailableHandle,
+  isHandleGenerationFailure,
+} from "./handle-selection.mjs";
+
+// A handle taken between assigning and creating is replaced this many times.
+const ASSIGNED_HANDLE_ATTEMPTS = 3;
 async function registrationInput({
   db,
   existing,
@@ -10,6 +22,7 @@ async function registrationInput({
   body,
   registrationIdentity,
   handleDomain,
+  assignedHandle,
 }) {
   if (existing)
     return {
@@ -30,7 +43,7 @@ async function registrationInput({
     recoveryKey: savedIntent?.recoveryKey ?? undefined,
     handle: savedIntent?.handle
       ? String(savedIntent.handle).trim().toLowerCase()
-      : withHandleDomain(body.handle, handleDomain),
+      : (assignedHandle ?? withHandleDomain(body.handle, handleDomain)),
     pdsId: String(savedIntent?.pdsId ?? body.pdsId ?? ""),
     ...(savedIntent?.pdsSelection
       ? { pdsSelection: savedIntent.pdsSelection }
@@ -79,9 +92,14 @@ function assertRegistrationAcquirable(existing, savedIntent, ownerMatches) {
     );
 }
 
+// A handle query is a name or a handle: letters, digits, hyphens and dots only.
+// Whether it is a usable handle is for the account rules to say.
+const HANDLE_QUERY = /^[a-z0-9.-]{1,253}$/;
+
 export function mountSignupRoutes({
   app,
   db,
+  config,
   accounts,
   accountAccess,
   authentication,
@@ -89,8 +107,116 @@ export function mountSignupRoutes({
   signupForm,
   authenticated,
   handleDomain,
+  defaultHandleMode,
 }) {
-  const { getFlow, pageForFlow, guarded, form } = flows;
+  const { getFlow, pageForFlow, guarded, form, loadBrowser, readFlow } = flows;
+  // The signup form after no free handle could be found; it offers a retry.
+  const retryPage = async (res, flow, browser, status) => {
+    const { title, body, policy } = await signupForm(flow, browser, {
+      error: HANDLE_GENERATION_FAILED_MESSAGE,
+      unassigned: true,
+    });
+    return pageForFlow(res, title, body, flow, status, policy);
+  };
+  // Both routes answer a question a script asks while the user types, and each
+  // answer is a lookup in the account table, so they are limited per client.
+  const handleLookupLimit = rateLimit({
+    windowMs: 60_000,
+    limit: 120,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    handler: (_req, res) =>
+      res
+        .status(429)
+        .set("Cache-Control", "no-store")
+        .json({ error: "RateLimitExceeded" }),
+  });
+  // The flow of a browser that has verified the email it is signing up with.
+  const assertVerifiedSignup = async (req, flow) => {
+    if (!flow.authEmail)
+      throw new InvalidRequestError(
+        "Verify your email before choosing a handle",
+      );
+    const session = await authentication.requireSession(req);
+    if (
+      session?.email.toLowerCase() !== flow.authEmail ||
+      !session.emailVerified
+    )
+      throw new InvalidRequestError("Sign-in session expired");
+  };
+  app.get("/auth/check-handle", handleLookupLimit, async (req, res, next) => {
+    res.set({
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    });
+    let flow;
+    try {
+      const browser = await loadBrowser(req, res);
+      if (typeof req.query?.flow !== "string")
+        throw new InvalidRequestError("A sign-in flow is required");
+      flow = await readFlow(req.query.flow, browser);
+      await assertVerifiedSignup(req, flow);
+    } catch (error) {
+      if (error instanceof InvalidRequestError || error?.status === 410)
+        return res
+          .status(error.status === 410 ? 410 : 403)
+          .json({ error: "InvalidFlow" });
+      return next(error);
+    }
+    // Nobody types a handle in `random` mode, so there is nothing to look up.
+    if (
+      (await effectiveHandleMode({ flow, config, defaultHandleMode })) ===
+      "random"
+    )
+      return res.status(403).json({ error: "HandleChoiceNotOffered" });
+    const handle =
+      typeof req.query.handle === "string"
+        ? req.query.handle.trim().toLowerCase()
+        : "";
+    if (!HANDLE_QUERY.test(handle))
+      return res.status(400).json({ error: "InvalidHandle" });
+    try {
+      await accounts.validateHandle(withHandleDomain(handle, handleDomain));
+      return res.json({ available: true });
+    } catch (error) {
+      // Taken, claimed and reserved handles all answer the same way, so the
+      // reply says nothing about whose account holds one.
+      if (error?.error === "HandleNotAvailable")
+        return res.json({ available: false, reason: "unavailable" });
+      if (error?.error === "InvalidHandle")
+        return res.json({ available: false, reason: "invalid" });
+      return next(error);
+    }
+  });
+  // The fallback for the "Generate random handle" button when the page's script
+  // did not run: the form comes back with a free random handle filled in.
+  app.post(
+    "/auth/generate-handle",
+    handleLookupLimit,
+    form,
+    guarded(async (req, res) => {
+      const { flow, browser } = await getFlow(req, res);
+      await assertVerifiedSignup(req, flow);
+      if (
+        (await effectiveHandleMode({ flow, config, defaultHandleMode })) !==
+        "picker-with-random"
+      )
+        throw new InvalidRequestError(
+          "Random handles are not offered for this sign-in",
+        );
+      let generated;
+      try {
+        generated = (await generateAvailableHandle({ accounts, config })).label;
+      } catch (error) {
+        if (!isHandleGenerationFailure(error)) throw error;
+        return await retryPage(res, flow, browser, error.status);
+      }
+      const { title, body, policy } = await signupForm(flow, browser, {
+        handle: generated,
+      });
+      pageForFlow(res, title, body, flow, 200, policy);
+    }),
+  );
   app.post(
     "/auth/account",
     form,
@@ -129,6 +255,24 @@ export function mountSignupRoutes({
       }
       assertRegistrationAcquirable(existing, savedIntent, ownerMatches);
       const registrationIdentity = savedOwner ?? identity;
+      // In `random` mode the user never chooses a handle: a new account gets
+      // the one stored on the flow, whatever the form submitted. A saved setup
+      // keeps its own handle.
+      let assignedHandle;
+      const assignment = { db, flows, accounts, config, flow, browser };
+      if (
+        !existing &&
+        !savedIntent &&
+        (await effectiveHandleMode({ flow, config, defaultHandleMode })) ===
+          "random"
+      ) {
+        try {
+          assignedHandle = await assignHandle(assignment);
+        } catch (error) {
+          if (!isHandleGenerationFailure(error)) throw error;
+          return await retryPage(res, flow, browser, error.status);
+        }
+      }
       const input = await registrationInput({
         db,
         existing,
@@ -137,6 +281,7 @@ export function mountSignupRoutes({
         body: req.body,
         registrationIdentity,
         handleDomain,
+        assignedHandle,
       });
       // A signup started for a requested DID or handle may only create that account.
       if (!matchesFlowHints({ did: existing?.did, handle: input.handle }, flow))
@@ -146,26 +291,37 @@ export function mountSignupRoutes({
           "This sign-in can only create the account requested by the application",
         );
       let row;
-      try {
-        row = await accounts.create(input);
-      } catch (error) {
-        const pending = await accounts.ownership.pendingExternal(
-          `email:${flow.authEmail}`,
-        );
-        const message =
-          pending?.state === "dispatched"
-            ? "Account setup is saved and waiting for operator recovery. Contact the service operator; retrying alone cannot resolve this pending request."
-            : error.message;
-        const { title, body } = await signupForm(flow, browser, {
-          error: message,
-        });
-        return pageForFlow(
-          res,
-          title,
-          body,
-          flow,
-          error.status >= 400 && error.status < 600 ? error.status : 503,
-        );
+      for (let attempt = 1; !row; attempt += 1) {
+        try {
+          row = await accounts.create(input);
+        } catch (error) {
+          if (
+            assignedHandle &&
+            error?.error === "HandleNotAvailable" &&
+            attempt < ASSIGNED_HANDLE_ATTEMPTS
+          ) {
+            try {
+              assignedHandle = await assignHandle({
+                ...assignment,
+                replacing: assignedHandle,
+              });
+            } catch (failure) {
+              if (!isHandleGenerationFailure(failure)) throw failure;
+              return await retryPage(res, flow, browser, failure.status);
+            }
+            input.handle = assignedHandle;
+            continue;
+          }
+          const { message, status } = await creationFailure(
+            accounts,
+            flow.authEmail,
+            error,
+          );
+          const { title, body, policy } = await signupForm(flow, browser, {
+            error: message,
+          });
+          return pageForFlow(res, title, body, flow, status, policy);
+        }
       }
       await authenticated(req, res, flow, browser, row, {
         identity,

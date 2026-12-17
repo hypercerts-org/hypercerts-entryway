@@ -4,6 +4,7 @@ import { page, escapeHtml } from "./ui/html.mjs";
 import { createLoginForms, maskEmail } from "./features/email-login/page.mjs";
 import { mountEmailLogin } from "./features/email-login/routes.mjs";
 import { createSignupForm } from "./features/account-registration/page.mjs";
+import { createRandomHandleProvisioner } from "./features/account-registration/auto-provision.mjs";
 import { mountSignupRoutes } from "./features/account-registration/signup-routes.mjs";
 import { createConsent } from "./features/oauth-authorization/consent.mjs";
 import { mountAuthorizationRoutes } from "./features/oauth-authorization/authorization-routes.mjs";
@@ -49,7 +50,20 @@ export async function createAuthentication({
       ),
   });
   const forms = createLoginForms(flows);
-  const signupForm = createSignupForm({ db, config, accounts });
+  const signupForm = createSignupForm({
+    db,
+    flows,
+    config,
+    accounts,
+    defaultHandleMode,
+  });
+  const provisionRandomHandleAccount = createRandomHandleProvisioner({
+    db,
+    flows,
+    config,
+    accounts,
+    defaultHandleMode,
+  });
   const {
     consentForm,
     authenticated,
@@ -75,6 +89,7 @@ export async function createAuthentication({
     flows,
     forms,
     signupForm,
+    provisionRandomHandleAccount,
     authenticated,
     getFreshDeviceAccount,
     consentForm,
@@ -104,6 +119,7 @@ export async function createAuthentication({
   mountSignupRoutes({
     app,
     db,
+    config,
     accounts,
     accountAccess,
     authentication,
@@ -111,6 +127,7 @@ export async function createAuthentication({
     signupForm,
     authenticated,
     handleDomain: config.publicHandles ? undefined : config.handleDomains?.[0],
+    defaultHandleMode,
   });
   mountAuthorizationRoutes({
     app,

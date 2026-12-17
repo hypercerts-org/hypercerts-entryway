@@ -443,10 +443,14 @@ async function verificationFixture(
     inactiveSecond = false,
     standalone = false,
     loginHint,
+    // What the random-handle provisioner answers; omitted, the form follows.
+    provisioned,
   } = {},
 ) {
   const db = await openTestDatabase();
   t.after(() => db.close());
+  const provisionCalls = [];
+  const signupCalls = [];
   const gate = barrier(),
     handlers = new Map(),
     browser = { deviceId: "browser" };
@@ -607,10 +611,22 @@ async function verificationFixture(
     },
     mail: { async supersedeOtp() {} },
     forms: createLoginForms(flows),
-    async signupForm() {
+    async signupForm(_flow, _browser, options) {
+      signupCalls.push(options);
       if (stage === "signup") await gate.pause();
       return { title: "Create your account", body: "Signup form" };
     },
+    ...(provisioned
+      ? {
+          async provisionRandomHandleAccount(args) {
+            provisionCalls.push(args);
+            // A list answers one call each; anything else, every call.
+            return Array.isArray(provisioned)
+              ? provisioned.shift()
+              : provisioned;
+          },
+        }
+      : {}),
     getAccountSecurity: () => ({
       async assertLoginEmail(identity) {
         loginEmailResolutions++;
@@ -637,6 +653,8 @@ async function verificationFixture(
       return res;
     },
     gate,
+    provisionCalls,
+    signupCalls,
     setConsentMembership(membership) {
       consentMembership = membership;
     },
@@ -1111,6 +1129,113 @@ test("live account binding is rechecked against login_hint before device freshne
   assert.equal(f.cookies, 0);
   assert.equal(await f.db.get("fixture-device-accounts", "browser"), null);
   assert.equal((await f.db.get("auth-flows", f.flow.id)).authDid, undefined);
+});
+
+test("a verified unbound email whose account was provisioned automatically continues as a new account", async (t) => {
+  const row = {
+    did: "did:plc:cccccccccccccccccccccccc",
+    email: "old@example.test",
+    handle: "randomhandle1.example.test",
+    status: "active",
+  };
+  const f = await verificationFixture(t, "unbound", {
+    provisioned: { row },
+  });
+
+  const response = await f.request("/auth/verify", {
+    otp: "controlled-proof",
+  });
+
+  assert.equal(response.statusCode, 200);
+  assert.doesNotMatch(response.body, /Signup form/);
+  assert.match(response.body, new RegExp(row.did));
+  assert.equal(f.cookies, 1);
+  assert.equal(f.provisionCalls.length, 1);
+  assert.equal(f.provisionCalls[0].flow.authEmail, "old@example.test");
+  assert.equal(f.provisionCalls[0].identity.userId, "verified-user");
+  assert.equal((await f.db.get("auth-flows", f.flow.id)).authDid, row.did);
+});
+
+test("a failed automatic provisioning shows the signup form with its failure status", async (t) => {
+  const f = await verificationFixture(t, "unbound", {
+    provisioned: { error: "Could not find a free handle.", status: 503 },
+  });
+
+  const response = await f.request("/auth/verify", {
+    otp: "controlled-proof",
+  });
+
+  assert.equal(response.statusCode, 503);
+  assert.match(response.body, /Signup form/);
+  assert.equal(f.cookies, 1);
+  assert.equal(
+    (await f.db.get("auth-flows", f.flow.id)).authEmail,
+    "old@example.test",
+  );
+});
+
+test("reopening the authorization link retries an automatic creation that failed", async (t) => {
+  const row = {
+    did: "did:plc:cccccccccccccccccccccccc",
+    email: "old@example.test",
+    handle: "randomhandle1.example.test",
+    status: "active",
+  };
+  const f = await verificationFixture(t, "unbound", {
+    provisioned: [{ error: "Data server unavailable", status: 502 }, { row }],
+  });
+  const verified = await f.request("/auth/verify", {
+    otp: "controlled-proof",
+  });
+  assert.equal(verified.statusCode, 502);
+  assert.match(verified.body, /Signup form/);
+
+  const resumed = await f.resume();
+
+  assert.equal(resumed.statusCode, 200);
+  assert.doesNotMatch(resumed.body, /Signup form/);
+  assert.match(resumed.body, new RegExp(row.did));
+  assert.equal(f.provisionCalls.length, 2);
+  assert.equal(f.provisionCalls[1].flow.authEmail, "old@example.test");
+  assert.equal(f.provisionCalls[1].identity.userId, "verified-user");
+});
+
+test("reopening the authorization link shows the form when no automatic creation applies, with the failure status", async (t) => {
+  const f = await verificationFixture(t, "unbound", {
+    provisioned: [null, { error: "Data server unavailable", status: 502 }],
+  });
+  await f.request("/auth/verify", { otp: "controlled-proof" });
+
+  const resumed = await f.resume();
+
+  assert.equal(resumed.statusCode, 502);
+  assert.match(resumed.body, /Signup form/);
+});
+
+test("a failed search for a free handle tells the signup form to offer a retry, at verification and on reopening", async (t) => {
+  const failure = {
+    error: "Could not find a free handle. Try again.",
+    status: 503,
+    unassigned: true,
+  };
+  const f = await verificationFixture(t, "unbound", {
+    provisioned: [failure, failure],
+  });
+
+  const verified = await f.request("/auth/verify", {
+    otp: "controlled-proof",
+  });
+  const resumed = await f.resume();
+
+  assert.equal(verified.statusCode, 503);
+  assert.equal(resumed.statusCode, 503);
+  assert.deepEqual(
+    f.signupCalls.map(({ error, unassigned }) => ({ error, unassigned })),
+    [
+      { error: failure.error, unassigned: true },
+      { error: failure.error, unassigned: true },
+    ],
+  );
 });
 
 test("an unbound DID login_hint cannot turn verified email into a different signup", async (t) => {
