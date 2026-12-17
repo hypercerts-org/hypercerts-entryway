@@ -33,6 +33,7 @@ import { pdsPublicTrust } from "./features/pds-registry/trust.mjs";
 import { createHostDrainer } from "./features/pds-registry/drain-hosts.js";
 import { mountAdminFeature } from "./features/admin/index.js";
 import { mountPreviewRoutes } from "./features/preview/routes.js";
+import { mountResendWebhook } from "./mail/resend-webhook.js";
 import { renderCodeForm, renderEmailForm } from "#entryway-ssr/email-login";
 import { renderSignup } from "#entryway-ssr/account-registration";
 import { renderRecovery } from "#entryway-ssr/account-recovery";
@@ -142,6 +143,13 @@ export async function createApp({
   });
   const runtimeSettingsStore = createRuntimeSettingsStore(db);
   const resendWebhook = createResendWebhookSettings(db, registryKeyring);
+  // Mounted before any body parser: the signature covers the raw bytes. The
+  // route answers 404 until an administrator enables it.
+  mountResendWebhook({
+    app,
+    sender: config.mail.sender,
+    readSecret: () => resendWebhook.readActiveSecret(),
+  });
   const faviconLight = readFileSync(
     new URL(import.meta.resolve("#entryway-favicon")),
     "utf8",
