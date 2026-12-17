@@ -148,11 +148,20 @@ test.describe("code page heartbeat", () => {
     const startOver = fresh.getByRole("button", { name: "Start over" });
     await expect(resend).toBeVisible();
     await expect(startOver).toBeHidden();
+    // The route sees a ping before the page has handled its answer, and the
+    // page skips a tick while a ping is still open. Advance the clock again
+    // until the expected ping arrives; a tick during an open ping adds none.
+    const nextPing = (count) =>
+      expect
+        .poll(async () => {
+          if (pings.length < count) await fresh.clock.fastForward(60_000);
+          return pings.length;
+        })
+        .toBe(count);
 
     // A transient failure and a live answer both keep the page as it is.
     for (const count of [1, 2]) {
-      await fresh.clock.fastForward(60_000);
-      await expect.poll(() => pings.length).toBe(count);
+      await nextPing(count);
       await expect(resend).toBeVisible();
       await expect(startOver).toBeHidden();
     }
@@ -160,7 +169,7 @@ test.describe("code page heartbeat", () => {
     expect(new Set(pings).size).toBe(1);
     expect(pings[0]).toBeTruthy();
 
-    await fresh.clock.fastForward(60_000);
+    await nextPing(3);
     await expect(fresh.getByRole("alert")).toContainText(
       "Your sign-in session expired",
     );
