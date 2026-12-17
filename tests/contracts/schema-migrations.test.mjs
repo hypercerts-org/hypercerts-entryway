@@ -12,6 +12,11 @@ import { openDatabase } from "../../dist/src/database/connection.js";
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 
+// These contracts exercise fresh initialization and upgrade, so no database
+// here may be cloned from the migrated template.
+const freshDatabaseConfiguration = (path) =>
+  testDatabaseConfiguration(path, { fresh: true });
+
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
 
 function splitStatements(ddl) {
@@ -111,10 +116,10 @@ test("pre-migrator PR #101 baseline database upgrades via Drizzle migrate() unde
   const dir = mkdtempSync(join(tmpdir(), "entryway-drizzle-upgrade-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  const upgradedConfig = await testDatabaseConfiguration(
+  const upgradedConfig = await freshDatabaseConfiguration(
     join(dir, "upgraded.sqlite"),
   );
-  const freshConfig = await testDatabaseConfiguration(
+  const freshConfig = await freshDatabaseConfiguration(
     join(dir, "fresh.sqlite"),
   );
   const backend = upgradedConfig.backend;
@@ -219,7 +224,7 @@ test("pre-migrator PR #101 baseline database upgrades via Drizzle migrate() unde
   );
 
   // Also verify Drizzle's migrated schema matches a raw fresh schema/<backend>.sql export.
-  const exportedConfig = await testDatabaseConfiguration(
+  const exportedConfig = await freshDatabaseConfiguration(
     join(dir, "exported.sqlite"),
   );
   const exportedDdl = readFileSync(
@@ -287,7 +292,7 @@ test("pre-migrator TECH-690 B1 database bridges into Drizzle migrations without 
   const dir = mkdtempSync(join(tmpdir(), "entryway-drizzle-b1-upgrade-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  const config = await testDatabaseConfiguration(join(dir, "b1.sqlite"));
+  const config = await freshDatabaseConfiguration(join(dir, "b1.sqlite"));
   const backend = config.backend;
   const migrations = readMigrationFiles({
     migrationsFolder: `src/database/migrations/${backend}`,
@@ -377,7 +382,7 @@ test("pre-migrator TECH-690 B1 database bridges into Drizzle migrations without 
 test("unknown or tampered schema_identity fails closed with SchemaConflict", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "entryway-drizzle-unknown-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const config = await testDatabaseConfiguration(join(dir, "unknown.sqlite"));
+  const config = await freshDatabaseConfiguration(join(dir, "unknown.sqlite"));
   const db = await openDatabase(config);
   await db.execute(
     sql`UPDATE schema_identity SET identity = ${"0".repeat(64)} WHERE version = 1`,
@@ -390,7 +395,7 @@ test("unknown or tampered schema_identity fails closed with SchemaConflict", asy
 test("tampered or extra __drizzle_migrations rows fail closed even when schema_identity matches", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "entryway-drizzle-tampered-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const config = await testDatabaseConfiguration(join(dir, "tampered.sqlite"));
+  const config = await freshDatabaseConfiguration(join(dir, "tampered.sqlite"));
   const db = await openDatabase(config);
   await db.execute(
     sql`UPDATE __drizzle_migrations SET hash = ${"f".repeat(64)} WHERE id = 1`,
@@ -405,7 +410,7 @@ test("interrupted baseline upgrade and interrupted fresh initialization recover 
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   // Case 1: migrations committed, but process stopped before updating schema_identity.
-  const upgradeConfig = await testDatabaseConfiguration(
+  const upgradeConfig = await freshDatabaseConfiguration(
     join(dir, "interrupted-upgrade.sqlite"),
   );
   const migrations = readMigrationFiles({
@@ -431,7 +436,7 @@ test("interrupted baseline upgrade and interrupted fresh initialization recover 
   assert.deepEqual(idRows, [{ version: 1, identity: currentHash }]);
 
   // Case 2: fresh DB stopped after inserting authority_phase before inserting schema_identity.
-  const freshConfig = await testDatabaseConfiguration(
+  const freshConfig = await freshDatabaseConfiguration(
     join(dir, "interrupted-fresh.sqlite"),
   );
   const fresh = await openDatabase(freshConfig);
@@ -452,7 +457,7 @@ test("databases initialized on PR #102 two-record ledger start cleanly and norma
   const dir = mkdtempSync(join(tmpdir(), "entryway-drizzle-pr102-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  const config = await testDatabaseConfiguration(join(dir, "pr102.sqlite"));
+  const config = await freshDatabaseConfiguration(join(dir, "pr102.sqlite"));
   const backend = config.backend;
   const migrations = readMigrationFiles({
     migrationsFolder: `src/database/migrations/${backend}`,
@@ -561,7 +566,7 @@ test("databases initialized on PR #102 two-record ledger start cleanly and norma
   assert.equal((await first.read("account_departure_holds")).length, 0);
 
   // Tampering with either PR #102 ledger entry still fails closed.
-  const tamperedConfig = await testDatabaseConfiguration(
+  const tamperedConfig = await freshDatabaseConfiguration(
     join(dir, "pr102-tampered.sqlite"),
   );
   await seedPr102Database(tamperedConfig, [
@@ -577,7 +582,7 @@ test("SQLite refuses pre-migrator and interrupted upgrades when foreign-key viol
   const dir = mkdtempSync(join(tmpdir(), "entryway-drizzle-fk-corrupt-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  const legacyConfig = await testDatabaseConfiguration(
+  const legacyConfig = await freshDatabaseConfiguration(
     join(dir, "legacy-corrupt.sqlite"),
   );
   if (legacyConfig.backend !== "sqlite") {
@@ -626,7 +631,7 @@ test("SQLite refuses pre-migrator and interrupted upgrades when foreign-key viol
   }
 
   // Case 2: An interrupted upgrade whose migrations committed while an orphan exists must not finalize on restart.
-  const interruptedConfig = await testDatabaseConfiguration(
+  const interruptedConfig = await freshDatabaseConfiguration(
     join(dir, "interrupted-corrupt.sqlite"),
   );
   const db = await openDatabase(interruptedConfig);

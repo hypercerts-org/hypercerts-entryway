@@ -53,8 +53,8 @@ function fixture(t) {
 
 // Registry setup precedes every product row. Reopened/restored databases keep
 // the existing authority; read-only storage does not need decrypted credentials.
-async function openRegistryDatabase(path) {
-  return openDatabase(await testDatabaseConfiguration(path));
+async function openRegistryDatabase(path, options) {
+  return openDatabase(await testDatabaseConfiguration(path, options));
 }
 async function registryStorage(db) {
   const seeded = await seedRegistry(db, pds);
@@ -153,7 +153,7 @@ async function foreignKeyTables(db, table) {
 
 test("fresh account schema has versioned DID foreign keys and rejects future versions", async (t) => {
   const { path } = fixture(t);
-  const db = await openRegistryDatabase(path);
+  const db = await openRegistryDatabase(path, { fresh: true });
   assert.equal(db.schema.version, 1);
   for (const table of [
     "handle_claims",

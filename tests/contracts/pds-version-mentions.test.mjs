@@ -105,6 +105,11 @@ const allowed = [
     reason: KEM_FAKE,
   },
   {
+    file: "tests/support/migration-fixture.mjs",
+    version: "0.5.36",
+    reason: KEM_FAKE,
+  },
+  {
     file: "tests/support/account-fixture.mjs",
     version: "0.5.36",
     reason: KEM_FAKE,
