@@ -6,9 +6,14 @@ import type {
   PdsHostRevision,
   PdsRegistryStore,
 } from "../../database/pds-registry.port.js";
+import type {
+  PdsOutboundReceipt,
+  PdsVerifierPolicyStatus,
+} from "../../database/pds-registry-checks.port.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { createRegistryErrorMapper } from "../../http/registry-errors.js";
 import { equalSecret } from "../../secret-equality.js";
+import type { VerifierPolicyAction } from "./types.js";
 
 const RELEASE_COUNTS = [
   "retainedSources",
@@ -146,6 +151,33 @@ function validReleasePayload(body: unknown): body is {
   );
 }
 
+function verifierPolicyAction(
+  host: PdsHost,
+  policy: PdsVerifierPolicyStatus | null,
+  last: PdsOutboundReceipt | null,
+): VerifierPolicyAction | null {
+  if (!policy?.current || !policy.intended) return null;
+  const changed = policy.current.fingerprint !== policy.intended.fingerprint;
+  if (host.association !== "associated")
+    return changed || policy.current.revision !== policy.intended.revision
+      ? "advance"
+      : null;
+  // Placement, authenticated calls, departures and health sampling all refuse
+  // a retired host before they read its policy, so no step unblocks anything.
+  if (host.lifecycle === "retired") return null;
+  if (!changed && policy.authorized !== false) return null;
+  // The transition, the serving check and reauthorization all refuse while a
+  // successor is staged.
+  if (host.stagedRevision !== host.activeRevision) return "resolve-successor";
+  if (changed) return "advance";
+  return last?.reason === "ok" &&
+    !last.expired &&
+    last.revision === host.activeRevision &&
+    last.verifierPolicyGeneration === policy.current.generation
+    ? "reauthorize"
+    : "check";
+}
+
 export interface AdminOperationsDependencies {
   config: {
     issuer: string;
@@ -188,8 +220,10 @@ export interface AdminOperationsDependencies {
       attemptId: string,
       observation: unknown,
     ) => Promise<unknown>;
-    status: (hostId: string) => Promise<unknown>;
-    policyStatus: (hostId: string) => Promise<unknown>;
+    status: (
+      hostId: string,
+    ) => Promise<{ pending: boolean; last: PdsOutboundReceipt | null }>;
+    policyStatus: (hostId: string) => Promise<PdsVerifierPolicyStatus>;
     transitionPolicy: (
       hostId: string,
       revision: number,
@@ -272,6 +306,26 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     phase,
   } = deps;
 
+  /**
+   * Fleet rows tolerate a host restaged after listing, or saved manifests that
+   * no longer match this node's trust settings; the host page reports those.
+   */
+  async function listedPolicyAction(host: PdsHost) {
+    if (!checks) return null;
+    const [policy, outbound] = await Promise.all([
+      checks.policyStatus(host.hostId).catch((error: unknown) => {
+        if (
+          error instanceof Error &&
+          error.message === "PdsHostRevisionConflict"
+        )
+          return null;
+        throw error;
+      }),
+      checks.status(host.hostId),
+    ]);
+    return verifierPolicyAction(host, policy, outbound.last);
+  }
+
   return {
     async getAuthorityPhase() {
       if (!phase)
@@ -329,12 +383,14 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       const enriched = await Promise.all(
         hosts.map(async (host) => {
           const revNumber = host.activeRevision ?? host.stagedRevision;
-          const [rev, hostHealth, hostIncident, hostDrain] = await Promise.all([
-            registry.readHostRevision(host.hostId, revNumber),
-            health ? health.status(host.hostId) : Promise.resolve(null),
-            incidents ? incidents.status(host.hostId) : Promise.resolve(null),
-            drain ? drain.status(host.hostId) : Promise.resolve(null),
-          ]);
+          const [rev, hostHealth, hostIncident, hostDrain, policyAction] =
+            await Promise.all([
+              registry.readHostRevision(host.hostId, revNumber),
+              health ? health.status(host.hostId) : Promise.resolve(null),
+              incidents ? incidents.status(host.hostId) : Promise.resolve(null),
+              drain ? drain.status(host.hostId) : Promise.resolve(null),
+              listedPolicyAction(host),
+            ]);
           return {
             ...host,
             serviceDid: rev?.serviceDid ?? null,
@@ -347,6 +403,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
             health: hostHealth,
             incident: hostIncident,
             drain: hostDrain,
+            policyAction,
           };
         }),
       );
@@ -405,6 +462,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         attestation,
         manifest,
         policy,
+        policyAction: verifierPolicyAction(host, policy, outbound.last),
       };
     },
 

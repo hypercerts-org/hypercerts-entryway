@@ -883,6 +883,7 @@ test("policy transitions fence stale nodes and never resurrect receipts on rollb
   assert.deepEqual(await newNode.policyStatus("policy"), {
     current: { revision: 1, generation: 1, fingerprint: "old-policy" },
     intended: { revision: 1, fingerprint: "new-policy" },
+    authorized: null,
   });
   await assert.rejects(
     newNode.transitionPolicy("policy", 1, 1, "wrong-policy"),
