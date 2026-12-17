@@ -23,7 +23,14 @@ const OUTBOX_RETENTION_MS = 24 * 60 * 60_000;
 function toEntry(row: StoredRow<"mail_outbox">): MailOutboxEntry {
   let payload: MailPayload;
   if (row.message_kind === "otp" && row.code)
-    payload = { kind: "otp", code: row.code };
+    payload = {
+      kind: "otp",
+      code: row.code,
+      ...(row.subject ? { subject: row.subject } : {}),
+      ...(row.text ? { text: row.text } : {}),
+      ...(row.html ? { html: row.html } : {}),
+      ...(row.from_name ? { fromName: row.from_name } : {}),
+    };
   else if (row.message_kind === "proof" && row.proof_token)
     payload = { kind: "proof", token: row.proof_token };
   else if (row.message_kind === "admin" && row.subject && row.text)
@@ -76,6 +83,8 @@ export function createMailOutbox(db: DatabaseExecutor): MailOutboxTransactor {
           code: null,
           subject: null,
           text: null,
+          html: null,
+          from_name: null,
           proof_token: null,
           last_error_code: "Superseded",
           delivery_uncertain: sql`${t.delivery_uncertain} OR ${t.state}='sending'`,
@@ -100,6 +109,8 @@ export function createMailOutbox(db: DatabaseExecutor): MailOutboxTransactor {
           code: null,
           subject: null,
           text: null,
+          html: null,
+          from_name: null,
           proof_token: null,
           last_error_code: sql`coalesce(${t.last_error_code},'Expired')`,
           delivery_uncertain: sql`${t.delivery_uncertain} OR ${t.state}='sending'`,
@@ -116,6 +127,8 @@ export function createMailOutbox(db: DatabaseExecutor): MailOutboxTransactor {
           code: null,
           subject: null,
           text: null,
+          html: null,
+          from_name: null,
           proof_token: null,
           last_error_code: "DeliveryUnknown",
           delivery_uncertain: true,
@@ -199,8 +212,23 @@ export function createMailOutbox(db: DatabaseExecutor): MailOutboxTransactor {
           purpose: entry.purpose,
           code: entry.payload.kind === "otp" ? entry.payload.code : null,
           subject:
-            entry.payload.kind === "admin" ? entry.payload.subject : null,
-          text: entry.payload.kind === "admin" ? entry.payload.text : null,
+            entry.payload.kind === "admin"
+              ? entry.payload.subject
+              : entry.payload.kind === "otp"
+                ? (entry.payload.subject ?? null)
+                : null,
+          text:
+            entry.payload.kind === "admin"
+              ? entry.payload.text
+              : entry.payload.kind === "otp"
+                ? (entry.payload.text ?? null)
+                : null,
+          html:
+            entry.payload.kind === "otp" ? (entry.payload.html ?? null) : null,
+          from_name:
+            entry.payload.kind === "otp"
+              ? (entry.payload.fromName ?? null)
+              : null,
           message_kind: entry.payload.kind,
           proof_token:
             entry.payload.kind === "proof" ? entry.payload.token : null,
@@ -321,7 +349,14 @@ export function createMailOutbox(db: DatabaseExecutor): MailOutboxTransactor {
                 : "failed",
             ...(retry
               ? { next_attempt_at: retryAt }
-              : { code: null, subject: null, text: null, proof_token: null }),
+              : {
+                  code: null,
+                  subject: null,
+                  text: null,
+                  html: null,
+                  from_name: null,
+                  proof_token: null,
+                }),
             last_error_code:
               outcome === "unknown"
                 ? "DeliveryUnknown"

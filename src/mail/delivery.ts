@@ -50,7 +50,18 @@ function messageFor(
       entry.purpose,
       payload.token,
     );
-  return createOtpMessage(entry.recipient, payload.code, entry.purpose);
+  return createOtpMessage(
+    entry.recipient,
+    payload.code,
+    entry.purpose,
+    undefined,
+    {
+      ...(payload.subject ? { subject: payload.subject } : {}),
+      ...(payload.text ? { text: payload.text } : {}),
+      ...(payload.html ? { html: payload.html } : {}),
+      ...(payload.fromName ? { fromName: payload.fromName } : {}),
+    },
+  );
 }
 
 function retryDelayFor(entry: MailOutboxEntry): number | undefined {
@@ -65,8 +76,31 @@ function createEntry(
   proofKind: "otp" | "token",
   proofToken: string | undefined,
   now: number,
+  branding?: OtpMailRequest["branding"],
 ): MailOutboxEntry {
-  const message = createOtpMessage(recipientValue, code, purpose);
+  const message = createOtpMessage(
+    recipientValue,
+    code,
+    purpose,
+    undefined,
+    branding,
+  );
+  const otpPayload =
+    branding &&
+    (branding.subject ||
+      branding.html ||
+      branding.text ||
+      branding.fromName ||
+      branding.isNewUser)
+      ? {
+          kind: "otp" as const,
+          code,
+          subject: message.subject,
+          text: message.text,
+          html: message.html,
+          ...(message.fromName ? { fromName: message.fromName } : {}),
+        }
+      : { kind: "otp" as const, code };
   return {
     id: randomUUID(),
     recipient: message.recipient,
@@ -74,7 +108,7 @@ function createEntry(
     payload:
       proofKind === "token" && proofToken
         ? { kind: "proof", token: proofToken }
-        : { kind: "otp", code },
+        : otpPayload,
     createdAt: now,
     expiresAt: now + CODE_LIFETIME_MS,
     attemptCount: 0,
@@ -184,6 +218,7 @@ export function createMailFeature({
     purpose: string,
     proofKind: "otp" | "token",
     proofToken?: string,
+    branding?: OtpMailRequest["branding"],
   ): Promise<{ deliver(): Promise<void> }> {
     const recipient = validateMailAddress(recipientValue);
     const now = currentTime();
@@ -194,6 +229,7 @@ export function createMailFeature({
       proofKind,
       proofToken,
       now,
+      branding,
     );
     await outbox.enqueue(entry);
     return {
@@ -246,16 +282,18 @@ export function createMailFeature({
         throw new MailDeliveryError();
       }
     },
-    async sendOtp({ email, otp, type }: OtpMailRequest) {
-      await (await queue(email, otp, type, "otp")).deliver();
+    async sendOtp({ email, otp, type, branding }: OtpMailRequest) {
+      await (
+        await queue(email, otp, type, "otp", undefined, branding)
+      ).deliver();
     },
     async sendProof({ email, token, purpose }: ProofMailRequest) {
       await (
         await queue(email, proofCode(token), purpose, "token", token)
       ).deliver();
     },
-    async queueOtp({ email, otp, type }: OtpMailRequest) {
-      return queue(email, otp, type, "otp");
+    async queueOtp({ email, otp, type, branding }: OtpMailRequest) {
+      return queue(email, otp, type, "otp", undefined, branding);
     },
     /** Queue within the challenge transaction; invoke delivery only after commit.
      * The returned dispatcher cannot enqueue again or resurrect a superseded row. */

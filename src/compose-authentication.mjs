@@ -21,6 +21,7 @@ export async function createAuthentication({
   mail,
   clientMetadataResolver,
   isTrustedClient,
+  clientEmailRenderer,
   clientRequestsSignupConsentSkip,
 }) {
   let accountSecurity;
@@ -74,6 +75,17 @@ export async function createAuthentication({
     getFreshDeviceAccount,
     consentForm,
     getAccountSecurity,
+    prepareOtpEmailBranding: clientEmailRenderer
+      ? async ({ clientId, email }) => {
+          const existing = await accounts.storage.listByEmail(email);
+          const isNewUser = existing.every((row) => row.status === "deleted");
+          return clientEmailRenderer.prepareOtpBranding({
+            clientId,
+            email,
+            isNewUser,
+          });
+        }
+      : undefined,
     async forgetBrowserAccounts(deviceId) {
       for (const entry of await provider.accountManager.listDeviceAccounts(
         deviceId,
