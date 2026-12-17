@@ -1,7 +1,8 @@
-import { renderFlowError } from "#entryway-ssr/ui";
+import { renderFlowError, renderNotice } from "#entryway-ssr/ui";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import express from "express";
 import {
+  AccessDeniedError,
   AuthorizationError,
   InvalidRequestError,
 } from "@atproto/oauth-provider/errors";
@@ -31,6 +32,16 @@ export class ChangedFlowIntentError extends Error {
     this.flow = flow;
     this.browser = browser;
     this.status = 400;
+  }
+}
+
+// The provider request this flow is bound to no longer exists or no longer
+// belongs to the flow: it expired, was consumed, or was removed. Still an
+// InvalidRequestError for callers that only care that the flow cannot go on.
+export class DeadRequestError extends InvalidRequestError {
+  constructor(flow, cause) {
+    super("Authorization attempt is no longer active", cause);
+    this.flow = flow;
   }
 }
 
@@ -203,6 +214,30 @@ export function createBrowserFlow({
     await db.delete("auth-flows", current.id);
     return next;
   };
+  const flowLifetimeExceeded = (flow) => {
+    const createdAt = new Date(flow.createdAt).getTime();
+    return (
+      !Number.isFinite(createdAt) ||
+      createdAt > Date.now() ||
+      Date.now() - createdAt > FLOW_LIFETIME
+    );
+  };
+  const assertRequestActive = async (flow) => {
+    try {
+      await stores.assertAuthorizationFlow(flow);
+    } catch (error) {
+      throw error instanceof InvalidRequestError
+        ? new DeadRequestError(flow, error)
+        : error;
+    }
+  };
+  // The flow record when it exists and belongs to this browser, whatever its
+  // age or its provider request's state. Exits and heartbeats use it because
+  // they must answer for flows that readFlow would refuse.
+  const peekFlow = async (id, browser) => {
+    const flow = await db.get("auth-flows", String(id ?? ""));
+    return flow?.deviceId === browser.deviceId ? flow : undefined;
+  };
   const readFlow = async (id, browser) => {
     const flow = await db.get("auth-flows", String(id ?? ""));
     if (!flow || flow.deviceId !== browser.deviceId) {
@@ -210,14 +245,8 @@ export function createBrowserFlow({
         "This sign-in has expired. Start again from your application.",
       );
     }
-    if (flow.requestRecordId) await stores.assertAuthorizationFlow(flow);
-    const createdAt = new Date(flow.createdAt).getTime();
-    if (
-      !Number.isFinite(createdAt) ||
-      createdAt > Date.now() ||
-      Date.now() - createdAt > FLOW_LIFETIME
-    )
-      throw new ExpiredFlowError(flow, browser);
+    if (flow.requestRecordId) await assertRequestActive(flow);
+    if (flowLifetimeExceeded(flow)) throw new ExpiredFlowError(flow, browser);
     return flow;
   };
   const refreshFlow = (flow, browser) => readFlow(flow.id, browser);
@@ -237,14 +266,76 @@ export function createBrowserFlow({
     flow.requestRecordId
       ? stores.runAuthorizationFlow(flow, operation)
       : operation();
-  const request = (flow, browser) =>
-    runRequest(flow, () =>
-      provider.requestManager.get(
-        flow.requestUri,
-        browser.deviceId,
-        flow.clientId,
-      ),
+  // The provider's refusal of a request past its inactivity window, after it
+  // removed the request. Pinned against the real RequestManager by the
+  // par-liveness contract, so a changed upstream wording fails there.
+  const PROVIDER_EXPIRED = "This request has expired";
+  // An expired request ends this flow, so it leaves through cleanExit with one
+  // description. The provider's other access_denied refusals (already
+  // authorized, another client, another device) keep their own error.
+  const request = async (flow, browser) => {
+    try {
+      return await runRequest(flow, () =>
+        provider.requestManager.get(
+          flow.requestUri,
+          browser.deviceId,
+          flow.clientId,
+        ),
+      );
+    } catch (error) {
+      throw error instanceof AccessDeniedError &&
+        error.error_description === PROVIDER_EXPIRED
+        ? new DeadRequestError(flow, error)
+        : error;
+    }
+  };
+  // Whether the flow's provider request is alive, for the page heartbeat.
+  // The provider's own get() renews its inactivity window and persists the
+  // new expiry through the request store, so a live answer keeps the request
+  // alive. Nothing about the flow, its code budget, or any session is touched,
+  // and a flow past FLOW_LIFETIME is not renewed.
+  const pingPar = async (flow, browser) => {
+    if (!flow.requestUri) return { ok: false, reason: "no_par" };
+    if (flowLifetimeExceeded(flow))
+      return { ok: false, reason: "flow_expired" };
+    try {
+      if (flow.requestRecordId) await stores.assertAuthorizationFlow(flow);
+      await request(flow, browser);
+      return { ok: true };
+    } catch (error) {
+      return error instanceof AuthorizationError ||
+        error instanceof InvalidRequestError
+        ? { ok: false, reason: "par_expired" }
+        : { ok: false, reason: "transient" };
+    }
+  };
+  // Ends a sign-in without a result. An authorization flow returns to the
+  // redirect_uri its pushed request already validated, as an access_denied
+  // error (RFC 6749 section 4.1.2.1, with iss per RFC 9207); anything else
+  // gets a notice, because no validated destination exists.
+  const cleanExit = (res, flow) => {
+    if (flow?.requestUri && flow.parameters?.redirect_uri)
+      return redirectAuthorizationError(
+        res,
+        new AccessDeniedError(flow.parameters, "Sign-in session expired"),
+      );
+    return pageForFlow(
+      res,
+      "Session expired",
+      renderNotice({
+        message: "Your sign-in session expired.",
+        tone: "alert",
+        details: flow?.requestUri
+          ? ["Return to your app and start signing in again."]
+          : [],
+        action: flow?.requestUri
+          ? null
+          : { href: "/login", label: "Start a new sign-in" },
+      }).body,
+      flow,
+      410,
     );
+  };
   const getFlow = async (req, res) => {
     const browser = await loadBrowser(req, res);
     checkCsrf(req, browser);
@@ -259,6 +350,7 @@ export function createBrowserFlow({
       if (res.headersSent) return next(err);
       if (err instanceof AuthorizationError)
         return redirectAuthorizationError(res, err);
+      if (err instanceof DeadRequestError) return cleanExit(res, err.flow);
       if (err instanceof ExpiredFlowError) {
         const restart = err.flow.requestUri
           ? { flow: err.flow.id, csrf: err.browser.csrf }
@@ -301,6 +393,9 @@ export function createBrowserFlow({
     getFlow,
     refreshFlow,
     readFlow,
+    peekFlow,
+    pingPar,
+    cleanExit,
     request,
     runRequest,
     readCurrentIntent,

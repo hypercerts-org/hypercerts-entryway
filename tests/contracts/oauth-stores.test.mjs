@@ -844,3 +844,44 @@ test("oauth-device-accounts ignores non-string JSON scalars identically across d
     false,
   );
 });
+
+test("the provider renews a pushed request's inactivity window through the store, and a dead one is removed", async (t) => {
+  const f = await fixture(t);
+  const { RequestManager } =
+    await import("../../node_modules/@atproto/oauth-provider/dist/request/request-manager.js");
+  const { AUTHORIZATION_INACTIVITY_TIMEOUT } =
+    await import("@atproto/oauth-provider/constants");
+  const requestManager = new RequestManager(f.store, null, null, {}, {});
+  const clientId = "https://client.example/metadata";
+  const requestUri = (id) => `urn:ietf:params:oauth:request_uri:${id}`;
+
+  await f.store.createRequest("live", {
+    clientId,
+    deviceId: "device",
+    did: null,
+    code: null,
+    parameters: { redirect_uri: "https://client.example/cb" },
+    expiresAt: new Date(Date.now() + 1_000),
+  });
+  const before = Date.now();
+  await requestManager.get(requestUri("live"), "device", clientId);
+  const renewed = (await f.store.readRequest("live")).expiresAt;
+  assert.ok(
+    new Date(renewed).getTime() >=
+      before + AUTHORIZATION_INACTIVITY_TIMEOUT - 1_000,
+  );
+
+  await f.store.createRequest("dead", {
+    clientId,
+    deviceId: "device",
+    did: null,
+    code: null,
+    parameters: { redirect_uri: "https://client.example/cb" },
+    expiresAt: new Date(Date.now() - 1_000),
+  });
+  await assert.rejects(
+    requestManager.get(requestUri("dead"), "device", clientId),
+    /This request has expired/,
+  );
+  assert.equal(await f.store.readRequest("dead"), null);
+});
