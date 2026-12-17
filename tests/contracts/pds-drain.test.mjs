@@ -199,6 +199,18 @@ function recordingItemInserts(db, nodeFor) {
   });
   return { drains, statements };
 }
+/** A drain store on a connection that counts its reads by table. */
+function countingReads(db, nodeFor) {
+  const reads = {};
+  const drains = nodeFor({
+    ...db,
+    async read(table, options) {
+      reads[table] = (reads[table] ?? 0) + 1;
+      return db.read(table, options);
+    },
+  });
+  return { drains, reads };
+}
 
 test("starting a drain sets the host draining and creates one pending item per account, touching no other host", async (t) => {
   const { drains, place, host, db } = await fixture(t);
@@ -456,6 +468,126 @@ test("complete is refused while an account landed after the last top-up, and suc
   const done = await drains.complete(run.id, 1);
   assert.equal(done.state, "complete");
   assert.equal(done.counts.complete, 2);
+});
+
+test("complete is refused exactly while a top-up would add an item: one accounts read finds the accounts without one, in sequence order, whatever else is on the host", async (t) => {
+  const { db, drains, nodeFor, place, land } = await fixture(t);
+  const { eq } = await import("drizzle-orm");
+  const alice = await place("source", "alice");
+  const run = await drains.start("source", start());
+  await drains.recordAdmitted(run.id, alice, "transfer-1");
+  await drains.recordOutcome(run.id, alice, "transfer-1", {
+    state: "complete",
+    errorCode: null,
+  });
+  const now = await db.databaseTime();
+  const row = (name, hostId, status, sequence) => ({
+    did: didFor(name),
+    email: `${name}@example.test`,
+    handle: `${name}.example.test`,
+    pds_id: hostId,
+    status,
+    data: "{}",
+    sequence,
+  });
+  // Rows a drain never tracks: gone, on another host, or held on the
+  // current hosting generation by a hold recorded for this host.
+  await db.insert("accounts", [
+    row("dora", "source", "deleted", 1_000_001),
+    row("dina", "source", "departed", 1_000_002),
+    row("gina", "other", "active", 1_000_003),
+  ]);
+  const held = await land("source", "held", 1_000_004);
+  await db.insert(
+    "account_departure_holds",
+    await departureHold(db, {
+      did: held,
+      source: "source",
+      now,
+      idPrefix: "held",
+    }),
+  );
+  // Rows without an item. They are written in DID order with falling
+  // sequences, so only the sequence order gives [late, elsewhere, moved].
+  // `moved` carries a hold on a generation it has left.
+  const moved = await land("source", "moved", 1_000_008);
+  await db.update(
+    "accounts",
+    { hosting_generation: 2 },
+    eq(db.tables.accounts.did, moved),
+  );
+  await db.insert(
+    "account_departure_holds",
+    await departureHold(db, {
+      did: moved,
+      source: "source",
+      now,
+      hostingGeneration: 1,
+      idPrefix: "stale",
+    }),
+  );
+  // `elsewhere` is held on its current generation, but the hold names
+  // another host as its source. Production never writes such a hold: a
+  // hold's source is the account's host at that generation, and moving an
+  // account to another host starts a new generation. The row is a fixture
+  // that guards the two hold lookups against drifting into each other. The
+  // untracked lookup only leaves out holds recorded for the run's host, so
+  // this account gets an item; the release of held items matches a hold
+  // from any host, so the next top-up cancels it.
+  const elsewhere = await land("source", "nora", 1_000_007);
+  await db.insert(
+    "account_departure_holds",
+    await departureHold(db, {
+      did: elsewhere,
+      source: "other",
+      now,
+      idPrefix: "other-source",
+    }),
+  );
+  const late = await land("source", "zoe", 1_000_006);
+
+  // No item is open; only the three rows without an item refuse completion.
+  const counted = countingReads(db, nodeFor);
+  await assert.rejects(counted.drains.complete(run.id, 1), /PdsDrainConflict/);
+  assert.equal(counted.reads.accounts, 1);
+  assert.equal(counted.reads.account_departure_holds, undefined);
+  assert.equal(counted.reads.pds_host_drain_items, 1);
+
+  // The top-up adds exactly those three, in sequence order.
+  const recorded = recordingItemInserts(db, nodeFor);
+  assert.equal(await recorded.drains.topUp(run.id), 3);
+  assert.deepEqual(
+    recorded.statements.flatMap((statement) => statement.dids),
+    [late, elsewhere, moved],
+  );
+  // Nothing is left to add. This top-up releases the item of `elsewhere`.
+  assert.equal(await drains.topUp(run.id), 0);
+  const stateOf = async (did) =>
+    (await db.read("pds_host_drain_items")).find((item) => item.did === did)
+      ?.state;
+  assert.equal(await stateOf(elsewhere), "cancelled");
+
+  // Once the other two are finished, completion passes with the untracked
+  // kinds of row still on the host.
+  for (const [did, transferId] of [
+    [late, "transfer-2"],
+    [moved, "transfer-3"],
+  ]) {
+    await drains.recordAdmitted(run.id, did, transferId);
+    await drains.recordOutcome(run.id, did, transferId, {
+      state: "complete",
+      errorCode: null,
+    });
+  }
+  const done = await drains.complete(run.id, 1);
+  assert.equal(done.state, "complete");
+  assert.equal(done.counts.complete, 3);
+  assert.equal(done.counts.cancelled, 1);
+  const tracked = (await db.read("pds_host_drain_items")).map(
+    (item) => item.did,
+  );
+  for (const name of ["dora", "dina", "gina", "held"])
+    assert.ok(!tracked.includes(didFor(name)), name);
 });
 
 test("topUp refuses a run that is not active", async (t) => {
