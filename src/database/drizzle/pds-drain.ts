@@ -4,6 +4,7 @@ import {
   asc,
   desc,
   eq,
+  exists,
   inArray,
   isNull,
   ne,
@@ -170,45 +171,26 @@ export function createPdsDrainStore(
   }
 
   /** Cancels any unstarted open item whose account now carries a departure
-   * hold on its current hosting generation. Items whose move already started
-   * (a row exists in `migration:history`) are left to reconciliation. */
+   * hold on its current hosting generation, whichever host the hold was
+   * recorded for. Items whose move already started (a row exists in
+   * `migration:history`) are left to reconciliation. One query, the same on
+   * both dialects, returns those items only. */
   async function releaseHeldUnstarted(
     run: StoredRow<"pds_host_drains">,
   ): Promise<void> {
-    const open = await db.read("pds_host_drain_items", {
+    const held = await db.read("pds_host_drain_items", {
       where: and(
         eq(items.drain_id, run.id),
         inArray(items.state, ["pending", "admitted"]),
+        exists(
+          sql`(select 1 from ${holds} inner join ${accounts} on ${and(
+            eq(accounts.did, holds.did),
+            eq(accounts.hosting_generation, holds.hosting_generation),
+          )} where ${eq(holds.did, items.did)})`,
+        ),
       ),
     });
-    if (open.length === 0) return;
-    const openDids = open.map((item) => item.did);
-    const heldRows = await readInChunks(openDids, (chunk) =>
-      db.read("account_departure_holds", {
-        where: inArray(holds.did, chunk),
-      }),
-    );
-    if (heldRows.length === 0) return;
-    const heldKeys = new Set(
-      heldRows.map((hold) => `${hold.did}\0${hold.hosting_generation}`),
-    );
-    const accountRows = await readInChunks(openDids, (chunk) =>
-      db.read("accounts", {
-        where: inArray(accounts.did, chunk),
-      }),
-    );
-    const heldDids = new Set(
-      accountRows
-        .filter((account) =>
-          heldKeys.has(`${account.did}\0${account.hosting_generation}`),
-        )
-        .map((account) => account.did),
-    );
-    if (heldDids.size === 0) return;
-    await cancelUnstartedItems(
-      run,
-      open.filter((item) => heldDids.has(item.did)),
-    );
+    await cancelUnstartedItems(run, held);
   }
 
   async function summarize(
