@@ -310,6 +310,16 @@ MULTI_NODE_MEASURE=1 DATABASE_CONTRACT_CONCURRENCY=1 DATABASE_DOMAIN=registry np
 
 The command also runs the rest of the `registry` domain. The measurement prints one JSON document and writes it to `tests/artifacts/multi-node-measurement.json`. It asserts no threshold. Put the numbers in the pull request with the conditions the document records, never in the repository.
 
+### Measure drain bookkeeping on a large host
+
+`tests/contracts/pds-drain-measurement.test.mjs` measures what the store calls of a host drain cost on the shared authority lock on a host with 15,000 accounts: the drain start, the status read and top-up of one worker pass, the last top-up and completion, and the status read after the run has ended. It is skipped unless `PDS_DRAIN_MEASURE=1` and the backend is PostgreSQL. Run it alone, with no other database work on the machine:
+
+```sh
+PDS_DRAIN_MEASURE=1 DATABASE_CONTRACT_CONCURRENCY=1 DATABASE_DOMAIN=registry npm run test:pg
+```
+
+The command also runs the rest of the `registry` domain. The measurement prints one JSON document and writes it to `tests/artifacts/pds-drain-measurement.json`. Each call is one authority transaction timed on an idle schema, so its duration is the lock hold time plus the `BEGIN` and lock round trips. `calls` counts the statements the store issued under the lock and `rows` the rows they returned. `npm run test:pg` reaches PostgreSQL through a Node TCP bridge to the server's Unix socket on the same machine, with `fsync` off; the times therefore do not transfer to a deployment where every statement crosses a network, while the statement and row counts do. `PDS_DRAIN_MEASURE_ACCOUNTS` changes the host size. It asserts no threshold. Put the numbers in the pull request with the conditions the document records, never in the repository.
+
 ### Database domain matrix and live CI reproduction
 
 Database contracts are partitioned by `tests/support/database-domains.mjs`. SQLite contracts run unfiltered natively in `npm run test:unit` (CI `checks`), and PostgreSQL contracts run in parallel in `database-pg` against a standalone PostgreSQL service container (locally via `npm run test:pg`). The one-node PostgreSQL application profile runs in the `profiles` matrix (`postgresql-profile`).
