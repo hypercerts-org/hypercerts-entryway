@@ -6,6 +6,7 @@ export type DomainErrorCode =
   | "IdentityConflict"
   | "EmailNotAvailable"
   | "HandleNotAvailable"
+  | "InvalidHandleDomain"
   | "InvalidAccount"
   | "SchemaConflict"
   | "PdsLifecycleIneligible"

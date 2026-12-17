@@ -12,6 +12,11 @@ import {
   renderPdsDetail,
   renderPdsStageForm,
 } from "#entryway-ssr/admin";
+import {
+  DEFAULT_HANDLE_MODE,
+  VALID_HANDLE_MODES,
+  isHandleMode,
+} from "../../accounts/handle-mode.js";
 import type { AdminSession } from "../../database/admin-store.port.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { page } from "../../ui/html.mjs";
@@ -909,6 +914,12 @@ export function mountAdminPages(options: {
         (entry) => entry.key === "previewRoutesEnabled",
       );
       const previewRoutesEnabled = previewEntry?.value === true;
+      const handleModeValue = settings.find(
+        (entry) => entry.key === "defaultHandleMode",
+      )?.value;
+      const defaultHandleMode = isHandleMode(handleModeValue)
+        ? handleModeValue
+        : DEFAULT_HANDLE_MODE;
       const content = renderClientsSettingsPage({
         csrf: session.csrf,
         clients,
@@ -916,6 +927,8 @@ export function mountAdminPages(options: {
         emailTemplateAllowedDomains,
         previewRoutesEnabled,
         resendWebhook,
+        handleModes: VALID_HANDLE_MODES,
+        defaultHandleMode,
       }).body;
       await renderShell(req, res, session, {
         title: "Clients & Settings · Admin",
@@ -986,6 +999,23 @@ export function mountAdminPages(options: {
         return domains.length
           ? `Updated allowed email template domains (${domains.length}).`
           : "Cleared allowed email template domain restriction.";
+      },
+    ),
+  );
+
+  app.post(
+    "/admin/clients/handle-mode",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      () => "/admin/clients",
+      async (_req, _res, session, body) => {
+        const mode = stringField(body, "mode");
+        await operations.updateRuntimeSettings(
+          { settings: { defaultHandleMode: mode } },
+          session.did,
+        );
+        return `Set the default signup handle mode to ${mode}.`;
       },
     ),
   );
