@@ -312,6 +312,9 @@ export function mountAuthorizationRoutes({
             provider.authorize(query, browser),
           );
           if ("redirect" in result) return { result };
+          // Fetch client branding metadata before opening the SQLite/PG
+          // transaction so HTTP I/O never runs under the authority lock.
+          const branding = await flows.resolveFlowBranding?.(result.client.id);
           const flow = await db.transact(async () => {
             const created = await newFlow(browser, {
               requestUri: result.requestUri,
@@ -320,6 +323,7 @@ export function mountAuthorizationRoutes({
               initialEntry: true,
               clientId: result.client.id,
               clientName: result.client.metadata.client_name,
+              branding,
               parameters: result.parameters,
             });
             await flows.bindFlow(created);

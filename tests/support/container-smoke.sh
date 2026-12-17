@@ -346,7 +346,7 @@ check_page_refusal() {
   grep -qx 'Retry-After: 2' <<< "$page" || { echo "entryway-smoke: the $path page lacks Retry-After: 2" >&2; exit 1; }
   grep -qx 'Cache-Control: no-store' <<< "$page" || { echo "entryway-smoke: the $path page may be cached" >&2; exit 1; }
   grep -qi '^content-type: text/html' <<< "$page" || { echo "entryway-smoke: the $path page is not HTML" >&2; exit 1; }
-  grep -qx "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" <<< "$page" || { echo "entryway-smoke: the $path page has an unexpected policy" >&2; exit 1; }
+  grep -qx "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" <<< "$page" || { echo "entryway-smoke: the $path page has an unexpected policy" >&2; exit 1; }
   grep -qx 'Referrer-Policy: same-origin' <<< "$page" || { echo "entryway-smoke: the $path page lacks Referrer-Policy" >&2; exit 1; }
   grep -qx 'X-Content-Type-Options: nosniff' <<< "$page" || { echo "entryway-smoke: the $path page lacks nosniff" >&2; exit 1; }
   grep -qF 'https://certified.instatus.com' <<< "$page" || { echo "entryway-smoke: the $path page lacks the status link" >&2; exit 1; }

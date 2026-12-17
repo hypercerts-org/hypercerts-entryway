@@ -18,8 +18,24 @@ export interface TrustedBrandClientIds {
   secondary: string;
 }
 
+export interface PageFavicons {
+  light: string;
+  dark?: string;
+  origin?: string;
+}
+
+export interface PageThemeColors {
+  light?: string;
+  dark?: string;
+}
+
 export interface PagePolicy {
   formOrigin?: string;
   scriptNonce?: string;
   layout?: "oauth" | "standalone" | "settings" | "account";
+  customCss?: string;
+  favicons?: PageFavicons;
+  brandColor?: string;
+  themeColors?: PageThemeColors;
+  colorScheme?: "light" | "dark";
 }
