@@ -60,11 +60,22 @@ function formActionSource(redirectUri) {
 // An OAuth flow ends at the client's redirect_uri, and the form-action policy
 // applies to that redirect after a form POST. Every page of an authorization
 // flow therefore allows the client's origin; a standalone flow does not.
-function clientFormPolicy(flow) {
-  const source = flow?.requestUri
-    ? formActionSource(flow.parameters?.redirect_uri)
-    : undefined;
-  return source ? { formOrigin: source } : {};
+//
+// A page whose form is answered by a redirect to another origin lists that
+// origin in `formOrigins`: Chromium applies form-action to the redirects that
+// follow a form submission. Each one goes through the same strict source check.
+function clientFormPolicy(flow, formOrigins = []) {
+  const sources = [
+    ...new Set(
+      [
+        flow?.requestUri
+          ? formActionSource(flow.parameters?.redirect_uri)
+          : undefined,
+        ...formOrigins.map(formActionSource),
+      ].filter(Boolean),
+    ),
+  ];
+  return sources.length ? { formOrigin: sources.join(" ") } : {};
 }
 
 export function createBrowserFlow({
@@ -104,14 +115,25 @@ export function createBrowserFlow({
       return null;
     }
   };
-  const pageForFlow = (res, title, body, flow, status = 200) =>
+  // `options` is chosen by the code that renders the page, never inferred from
+  // the body: `scriptNonce` for a script that code appended, `formOrigins` for
+  // origins the page's forms may be redirected to.
+  const pageForFlow = (
+    res,
+    title,
+    body,
+    flow,
+    status = 200,
+    { scriptNonce, formOrigins } = {},
+  ) =>
     page(
       res,
       title,
       body,
       status,
       {
-        ...clientFormPolicy(flow),
+        ...clientFormPolicy(flow, formOrigins),
+        ...(scriptNonce ? { scriptNonce } : {}),
         ...(flow?.branding ?? {}),
         layout: flow?.requestUri ? "oauth" : "standalone",
       },

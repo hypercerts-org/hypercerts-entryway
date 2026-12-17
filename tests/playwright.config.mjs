@@ -44,6 +44,7 @@ const oauthBrowserSpecs = [
   "account-chooser-layout.spec.mjs",
   "oauth-remembered-device.spec.mjs",
   "oauth-sign-in-hints.spec.mjs",
+  "oauth-atmosphere-handoff.spec.mjs",
   "consent-map.spec.mjs",
   "hinted-code-limit.spec.mjs",
 ];

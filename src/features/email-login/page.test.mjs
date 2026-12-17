@@ -9,6 +9,76 @@ const { otpForm } = createLoginForms({
   fields: (flow) => `<input type="hidden" name="flow" value="${flow.id}">`,
 });
 
+const pages = [];
+const { loginForm, loginPage } = createLoginForms({
+  pageForFlow: (...args) => pages.push(args),
+});
+const handoffUrl = "https://login.partner.example.org:8443/atmosphere?x=1";
+const oauthFlow = { id: "flow", requestUri: "request" };
+const handoffFlow = { ...oauthFlow, handleLoginUrl: handoffUrl };
+
+test("the sign-in form offers Atmosphere to an OAuth flow with a hand-off URL, visible without scripting", () => {
+  const html = loginForm(handoffFlow, { csrf: "token" });
+
+  // Without the page script the handle form is shown and usable; the toggle,
+  // which needs the script, is the only hidden control.
+  const handleForm = /<form[^>]*action="\/auth\/atmosphere-handoff"[^>]*>/.exec(
+    html,
+  )?.[0];
+  assert.ok(handleForm);
+  assert.doesNotMatch(handleForm, /\bhidden\b/);
+  assert.match(
+    html,
+    /<input[^>]*name="handle"[^>]*placeholder="you\.bsky\.social"/,
+  );
+  assert.match(html, /<input[^>]*name="csrf"[^>]*value="token"/);
+  assert.match(html, /<p class="auth-divider"[^>]*>or<\/p>/);
+  const toggle = /<button[^>]*id="atmosphere-toggle"[^>]*>/.exec(html)?.[0];
+  assert.ok(toggle);
+  assert.match(toggle, /\bhidden\b/);
+  assert.match(html, /Sign in with Atmosphere/);
+  // A mode switch, not a disclosure: it controls both forms and has no
+  // expanded state.
+  assert.match(toggle, /aria-controls="email-login atmosphere-login"/);
+  assert.doesNotMatch(html, /aria-expanded/);
+  assert.match(html, /<form[^>]*action="\/auth\/email"[^>]*id="email-login"/);
+  // The hand-off target never reaches the browser; the server holds it.
+  assert.ok(!html.includes("partner.example.org"));
+});
+
+test("the sign-in form has no Atmosphere controls without a usable hand-off", () => {
+  for (const flow of [
+    oauthFlow,
+    { ...oauthFlow, handleLoginUrl: "" },
+    // Standalone sign-in has no client to hand off to.
+    { id: "flow", handleLoginUrl: handoffUrl },
+  ]) {
+    const html = loginForm(flow, { csrf: "token" });
+
+    assert.doesNotMatch(html, /atmosphere/i);
+    assert.match(html, /action="\/auth\/email"/);
+  }
+});
+
+test("the sign-in page carries its script and hand-off origin only for a flow with a hand-off URL", () => {
+  pages.length = 0;
+  loginPage({}, "Sign in", handoffFlow, { csrf: "t" }, { before: "<p>x</p>" });
+  loginPage({}, "Sign in", oauthFlow, { csrf: "t" }, { status: 429 });
+
+  const [[, , body, , , options], [, , plainBody, , plainStatus, plain]] =
+    pages;
+  assert.ok(body.startsWith("<p>x</p>"));
+  const nonce = /<script nonce="([^"]+)">/.exec(body)?.[1];
+  assert.ok(nonce);
+  assert.deepEqual(options, {
+    scriptNonce: nonce,
+    formOrigins: ["https://login.partner.example.org:8443"],
+  });
+  assert.doesNotMatch(plainBody, /<script/);
+  assert.equal(plainStatus, 429);
+  assert.equal(plain, undefined);
+});
+
 test("a masked code page never contains the address or its local part", () => {
   const flow = { id: "flow", email: "karma.secret@zoepa.com", maskEmail: true };
 
