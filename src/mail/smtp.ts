@@ -11,6 +11,15 @@ export interface SmtpTransportConfig {
   password?: string;
 }
 
+function senderWithDisplayName(sender: string, fromName?: string): string {
+  if (!fromName) return sender;
+  const cleanName = fromName.replace(/[\r\n"<>]+/g, " ").trim();
+  if (!cleanName) return sender;
+  const angle = /<([^<>]+)>\s*$/.exec(sender);
+  const address = (angle?.[1] ?? sender).trim();
+  return `"${cleanName}" <${address}>`;
+}
+
 export function createSmtpMailTransport({
   host,
   port,
@@ -37,7 +46,7 @@ export function createSmtpMailTransport({
     async deliver(message: MailMessage) {
       try {
         await transporter.sendMail({
-          from: sender,
+          from: senderWithDisplayName(sender, message.fromName),
           to: message.recipient,
           subject: message.subject,
           text: message.text,

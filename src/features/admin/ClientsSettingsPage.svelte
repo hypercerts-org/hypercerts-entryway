@@ -9,9 +9,15 @@
     csrf: string;
     clients: AdminTrustedClientEntry[];
     settings: AdminRuntimeSettingEntry[];
+    emailTemplateAllowedDomains?: string[];
   }
 
-  let { csrf, clients, settings }: Props = $props();
+  let {
+    csrf,
+    clients,
+    settings,
+    emailTemplateAllowedDomains = [],
+  }: Props = $props();
 
   function formatTime(ms: number): string {
     return `${new Date(ms).toISOString().replace("T", " ").slice(0, 19)} UTC`;
@@ -72,6 +78,29 @@
       {/each}
     </ul>
   {/if}
+</section>
+
+<section class="admin-card" aria-labelledby="email-domains-heading">
+  <h2 id="email-domains-heading">Allowed Email Template Domains</h2>
+  <p class="muted">
+    Optional list of HTTPS hostnames allowed for whitelisted clients'
+    <code>email_template_uri</code> templates (comma or newline separated). Leave
+    blank to allow any HTTPS host for whitelisted clients.
+  </p>
+  <form method="post" action="/admin/clients/email-domains" class="admin-form">
+    <input type="hidden" name="csrf" value={csrf} />
+    <label for="email-template-domains">Allowed hostnames</label>
+    <Input
+      id="email-template-domains"
+      name="domains"
+      type="text"
+      value={emailTemplateAllowedDomains.join(", ")}
+      placeholder="app.example.org, cdn.example.org"
+    />
+    <div class="admin-form-actions">
+      <Button type="submit">Save allowed domains</Button>
+    </div>
+  </form>
 </section>
 
 <section class="admin-card" aria-labelledby="runtime-settings-heading">

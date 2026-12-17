@@ -8,6 +8,7 @@ import { oauthMiddleware } from "@atproto/oauth-provider/middleware";
 import { createOAuthStores } from "../../database/drizzle/oauth-stores.mjs";
 import { createAuthentication } from "../../compose-authentication.mjs";
 import { createClientMetadataResolver } from "../../oauth/client-metadata.js";
+import { createClientEmailRenderer } from "../../mail/client-template.js";
 import { trustedClientIds } from "./trusted-clients.mjs";
 
 /** Serve registry-backed discovery from current associated resources on each request. */
@@ -135,6 +136,15 @@ export async function createOAuth({
       ? await runtimeSettingsStore.isTrustedClient(clientId)
       : false;
   };
+  const clientEmailRenderer = createClientEmailRenderer({
+    fetchTemplateImpl: clientFetch,
+    isTrustedClient,
+    resolveClientMetadata: (clientId, opts) =>
+      clientMetadataResolver.resolve(clientId, opts),
+    getAllowedDomains: async () =>
+      (await runtimeSettingsStore?.getSetting("emailTemplateAllowedDomains")) ??
+      [],
+  });
   const provider = new OAuthProvider({
     issuer: config.issuer,
     keyset: [await JoseKey.fromJWK(config.jwtJwk)],
@@ -173,6 +183,7 @@ export async function createOAuth({
     mail,
     clientMetadataResolver,
     isTrustedClient,
+    clientEmailRenderer,
     clientRequestsSignupConsentSkip: async (clientId) =>
       (await clientMetadataResolver.resolve(clientId))
         .epds_skip_consent_on_signup === true,
@@ -202,6 +213,7 @@ export async function createOAuth({
     stores,
     clientMetadataResolver,
     isTrustedClient,
+    clientEmailRenderer,
     clientFetch,
     ...authentication,
   };

@@ -28,7 +28,15 @@ export async function createBetterAuthAuthentication({ db, config, mail }) {
           const scope = verificationMail.getStore();
           if (!scope) throw new Error("MissingVerificationMailScope");
           try {
-            scope.dispatch = await mail.queueOtp({ email, otp, type });
+            const branding = scope.resolveBranding
+              ? await scope.resolveBranding(otp)
+              : undefined;
+            scope.dispatch = await mail.queueOtp({
+              email,
+              otp,
+              type,
+              branding,
+            });
           } catch (error) {
             // Better Auth deliberately catches mail callback failures. Retain the
             // error for the public API wrapper so verification and queue roll back.
@@ -55,8 +63,8 @@ export async function createBetterAuthAuthentication({ db, config, mail }) {
     for (const value of response.headers.getSetCookie())
       res.append("Set-Cookie", value);
   };
-  const queueSignInCode = async (email) => {
-    const scope = { dispatch: null, failure: null };
+  const queueSignInCode = async (email, resolveBranding) => {
+    const scope = { dispatch: null, failure: null, resolveBranding };
     await db.transact(() =>
       verificationMail.run(scope, async () => {
         // Consume the provider's entire sign-in identifier before issuing a

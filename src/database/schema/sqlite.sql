@@ -370,6 +370,8 @@ CREATE TABLE `mail_outbox` (
 	`code` text,
 	`subject` text,
 	`text` text,
+	`html` text,
+	`from_name` text,
 	`message_kind` text NOT NULL,
 	`proof_token` text,
 	`state` text NOT NULL,
