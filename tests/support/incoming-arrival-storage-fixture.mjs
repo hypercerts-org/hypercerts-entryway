@@ -225,6 +225,14 @@ export async function fixture({ stagedHost = false } = {}) {
     assert.deepEqual(result, { kind: "applied", version: version + 2 });
     return result.version;
   };
+  const prepareAllocated = async (overrides = {}) =>
+    allocate((await prepare(overrides)).version);
+  const recordSigned = (version, operation) =>
+    arrivals.recordSignedOperation(claim, version, {
+      operationId: "op-1",
+      did,
+      ...operation,
+    });
   const bind = (version, overrides = {}) =>
     arrivals.bindProvisionedArrival({
       owner: claim,
@@ -251,6 +259,8 @@ export async function fixture({ stagedHost = false } = {}) {
     prepareUnclaimed,
     claimArrival,
     allocate,
+    prepareAllocated,
+    recordSigned,
     bind,
   };
 }

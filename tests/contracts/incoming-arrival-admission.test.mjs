@@ -1,166 +1,20 @@
-import { createArrivalStorageFixture } from "../support/arrival-storage-fixture.mjs";
-import { openDatabase as openRegistryDatabase } from "../../dist/src/database/connection.js";
-import { testDatabaseConfiguration as registryDatabaseConfiguration } from "../support/database-fixture.mjs";
 import { registryAccountResources } from "../support/registry-fixture.mjs";
 import { createLegacy } from "../../dist/src/oauth/legacy-credentials.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { generateKeyPairSync } from "node:crypto";
-import { query, verifiedUser } from "../support/database-fixture.mjs";
-import { createArrivalStorage } from "../../dist/src/database/drizzle/migration-arrival.js";
-import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
-import { Secp256k1Keypair } from "@atproto/crypto";
-import * as plc from "@did-plc/lib";
-import { cidForCbor } from "@atproto/common";
+import {
+  did,
+  fixture,
+  hash,
+  hotKey,
+  otherDid,
+  persistedVersion,
+} from "../support/incoming-arrival-storage-fixture.mjs";
 
 import { createArrivalAdmission } from "../../dist/src/database/arrival-admission.js";
 import { composeIncomingArrival } from "../../dist/src/compose-incoming-arrival.mjs";
 import { createInvites } from "../../dist/src/features/account-registration/invites.mjs";
-const hosts = [
-  {
-    id: "pds1",
-    url: "https://pds1.example.test/",
-    did: "did:web:pds1.example.test",
-  },
-  {
-    id: "pds2",
-    url: "https://pds2.example.test/",
-    did: "did:web:pds2.example.test",
-  },
-];
-const endpoint = hosts[0].url;
-const did = "did:plc:arrivalstorage00000000000";
-const otherDid = "did:plc:arrivalother000000000000";
-const day = 86_400_000;
-
-const hash = (char) => char.repeat(64);
-const persistedVersion = async (db, operationId) =>
-  (
-    await query(db, "SELECT version FROM arrivals WHERE operation_id = ?", [
-      operationId,
-    ])
-  )[0].version;
-const sourceKey = await Secp256k1Keypair.create();
-const hotKey = await Secp256k1Keypair.create();
-const reservedKey = await Secp256k1Keypair.create();
-const rotationKeys = [sourceKey.did(), hotKey.did()];
-const sourcePredecessor = await plc.signOperation(
-  plc.formatAtprotoOp({
-    signingKey: sourceKey.did(),
-    handle: "dest.entryway.test",
-    pds: endpoint,
-    rotationKeys: [sourceKey.did()],
-    prev: null,
-  }),
-  sourceKey,
-);
-const source = {
-  verificationMethods: sourcePredecessor.verificationMethods,
-  services: sourcePredecessor.services,
-  alsoKnownAs: sourcePredecessor.alsoKnownAs,
-};
-const sourcePlcHead = String(await cidForCbor(sourcePredecessor));
-const preparationAuthority = {
-  sourcePredecessor,
-  source,
-  sourcePlcHead,
-  approvedRotationKeys: rotationKeys,
-};
-
-async function fixture() {
-  const db = await openRegistryDatabase(await registryDatabaseConfiguration());
-  const registryFixture = await createArrivalStorageFixture(db, hosts);
-  const { accounts, storage } = registryFixture;
-  const arrivals = createArrivalStorage(
-    db,
-    {
-      readAccount: (value) => accounts.getByDid(value),
-      readBinding: (value) => accounts.getVerifiedBinding(value),
-      reserveEmailClaim: (email, value, purpose, userId) =>
-        accounts.reserveEmail(email, value, purpose, userId),
-      reserveHandleClaim: (handle, value) =>
-        accounts.reserveHandle(handle, value),
-      recordSavedUserBinding: (value, userId) =>
-        db.insert(
-          "account_bindings",
-          { did: value, user_id: userId },
-          { ignoreConflict: true },
-        ),
-      activatePlacedAccount: (subject) =>
-        accounts.activatePlacedAccount(subject),
-      insertPlacedAccount: (input) =>
-        storage.insertAccount(
-          {
-            did: input.did,
-            email: input.email,
-            emailVerified: true,
-            handle: input.handle,
-            pdsId: input.pdsId,
-            pdsUrl: input.pdsUrl,
-            pdsRevision: input.pdsRevision,
-            status: "provisioning",
-            createdAt: new Date().toISOString(),
-          },
-          input.userId,
-        ),
-    },
-    registryFixture.offer,
-  );
-  const ownership = createOperationOwnershipStore(db);
-  const claim = await ownership.acquire({
-    resource: `arrival:${did}`,
-    kind: "public-arrival",
-    requestDigest: hash("c"),
-    workerId: "worker-1",
-    leaseMs: 120_000,
-  });
-  const prepare = (overrides = {}) =>
-    arrivals.createArrival({
-      operationId: "op-1",
-      did,
-      userId: "user-a",
-      email: "dest@example.test",
-      handle: "dest.entryway.test",
-      pdsId: "pds1",
-      endpoint,
-      pdsRevision: registryFixture.revision,
-      stagedIncomingMigration: false,
-      ...preparationAuthority,
-      codeHash: hash("a"),
-      codeLifetimeMs: day,
-      ...overrides,
-    });
-  const allocate = async (
-    version,
-    operationId = "op-1",
-    operationDid = did,
-    key = reservedKey.did(),
-  ) => {
-    await registryFixture.authorizeArrival(claim);
-    const intent = await arrivals.recordAllocationIntent(claim, version, {
-      operationId,
-      did: operationDid,
-      pdsId: "pds1",
-      endpoint,
-    });
-    assert.deepEqual(intent, { kind: "applied", version: version + 1 });
-    const result = await arrivals.recordReservationResult(
-      claim,
-      intent.version,
-      {
-        operationId,
-        did: operationDid,
-        pdsId: "pds1",
-        endpoint,
-        signingKey: key,
-      },
-    );
-    assert.deepEqual(result, { kind: "applied", version: version + 2 });
-    return result.version;
-  };
-  await verifiedUser(db, "user-a", "dest@example.test");
-  return { db, accounts, registryFixture, arrivals, claim, prepare, allocate };
-}
 
 async function admissionFixture(required = true) {
   const f = await fixture();
@@ -188,7 +42,7 @@ async function admissionFixture(required = true) {
     legacy: await createLegacy({ db: f.db, config, accounts }),
     browserFlow: { checkCsrf() {}, loadBrowser() {} },
   });
-  const prepared = await f.prepare();
+  const prepared = await f.prepareUnclaimed();
   // Creation admission needs the claim that handoff admission takes.
   const claimed = await f.arrivals.claimArrival(f.claim, prepared.version, {
     operationId: prepared.operationId,

@@ -8,7 +8,7 @@ import { eq } from "drizzle-orm";
 import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/migration-custody.js";
 import { createActiveDidTransferStore } from "../../dist/src/database/drizzle/active-did-transfer.js";
 import { publishRetainedReturn } from "../../dist/src/features/pds-migration/publish-retained-return.mjs";
-import { fixture } from "../support/migration-fixture.mjs";
+import { fixture, importAccountTo } from "../support/migration-fixture.mjs";
 
 for (const fault of [
   "target-changed-after-verification",
@@ -17,13 +17,7 @@ for (const fault of [
   test(`${fault} prevents placement after bulk verification`, async (t) => {
     const f = await fixture(t);
     f.state.failures.set(fault, true);
-    await assert.rejects(
-      f.migration.importAccount(f.actor, {
-        did: f.row.did,
-        pdsId: "pds2",
-        token: "migration-proof",
-      }),
-    );
+    await assert.rejects(importAccountTo(f, "pds2"));
     assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds1");
     const operation = await f.db.get(
       "migration:operations",
@@ -41,11 +35,7 @@ for (const fault of [
     const f = await fixture(t);
     f.state.failures.set(fault, true);
     await assert.rejects(
-      f.migration.importAccount(f.actor, {
-        did: f.row.did,
-        pdsId: "pds2",
-        token: "migration-proof",
-      }),
+      importAccountTo(f, "pds2"),
       /Source is active or changed before target activation/,
     );
     assert.equal(f.state.target.active, false);
@@ -53,28 +43,33 @@ for (const fault of [
   });
 }
 
+/** Signs the move's return to the second host and returns the saved journal row. */
+async function signRetainedReturn(f) {
+  let saved;
+  const signed = await f.accounts.plcSigner.signManagedMove(
+    f.getCurrent(),
+    { repositoryKey: f.targetKey.did(), kemKey: undefined },
+    f.hosts[1].url,
+    async (operation, _facts, cid) => {
+      saved = {
+        id: crypto.randomUUID(),
+        did: f.row.did,
+        returnIntent: {
+          signingKey: f.targetKey.did(),
+          targetPdsUrl: f.hosts[1].url,
+        },
+        plcOp: operation,
+        plcOpCid: cid,
+      };
+    },
+  );
+  return { saved, signed };
+}
+
 for (const outcome of ["success", "lost-response", "foreign-head"]) {
   test(`retained return PLC publication ${outcome} uses the durable exact intent`, async (t) => {
     const f = await fixture(t);
-    const previous = f.getCurrent();
-    let saved;
-    const signed = await f.accounts.plcSigner.signManagedMove(
-      previous,
-      { repositoryKey: f.targetKey.did(), kemKey: undefined },
-      f.hosts[1].url,
-      async (operation, _facts, cid) => {
-        saved = {
-          id: crypto.randomUUID(),
-          did: f.row.did,
-          returnIntent: {
-            signingKey: f.targetKey.did(),
-            targetPdsUrl: f.hosts[1].url,
-          },
-          plcOp: operation,
-          plcOpCid: cid,
-        };
-      },
-    );
+    const { saved, signed } = await signRetainedReturn(f);
     const transfers = createActiveDidTransferStore(f.db);
     let sends = 0;
     f.accounts.plcClient.sendOperation = async (_did, op) => {
@@ -138,27 +133,10 @@ for (const boundary of ["send", "recovery", "final-head"]) {
   test(`retained return rejects transfer replacement during ${boundary} read`, async (t) => {
     const f = await fixture(t);
     const transfers = createActiveDidTransferStore(f.db);
-    let saved,
-      sends = 0,
+    const { saved } = await signRetainedReturn(f);
+    let sends = 0,
       reads = 0,
       replaceAt = Infinity;
-    await f.accounts.plcSigner.signManagedMove(
-      f.getCurrent(),
-      { repositoryKey: f.targetKey.did(), kemKey: undefined },
-      f.hosts[1].url,
-      async (op, _facts, cid) => {
-        saved = {
-          id: crypto.randomUUID(),
-          did: f.row.did,
-          returnIntent: {
-            signingKey: f.targetKey.did(),
-            targetPdsUrl: f.hosts[1].url,
-          },
-          plcOp: op,
-          plcOpCid: cid,
-        };
-      },
-    );
     const owner = () => ({
       did: saved.did,
       operationId: saved.id,
@@ -243,25 +221,7 @@ for (const fault of [
   test(`retained return publication refuses ${fault} without a dispatch`, async (t) => {
     const f = await fixture(t);
     const transfers = createActiveDidTransferStore(f.db);
-    const previous = f.getCurrent();
-    let saved;
-    await f.accounts.plcSigner.signManagedMove(
-      previous,
-      { repositoryKey: f.targetKey.did(), kemKey: undefined },
-      f.hosts[1].url,
-      async (op, _facts, cid) => {
-        saved = {
-          id: crypto.randomUUID(),
-          did: f.row.did,
-          returnIntent: {
-            signingKey: f.targetKey.did(),
-            targetPdsUrl: f.hosts[1].url,
-          },
-          plcOp: op,
-          plcOpCid: cid,
-        };
-      },
-    );
+    const { saved } = await signRetainedReturn(f);
     if (fault === "wrong-signer") {
       const rogue = await Secp256k1Keypair.create({ exportable: true });
       const { sig: _sig, ...unsigned } = saved.plcOp;
@@ -357,26 +317,9 @@ for (const fault of [
 test("retained return refuses a successor claim even with an earlier uncertain attempt", async (t) => {
   const f = await fixture(t);
   const transfers = createActiveDidTransferStore(f.db);
-  let saved,
-    sends = 0,
+  const { saved } = await signRetainedReturn(f);
+  let sends = 0,
     reads = 0;
-  await f.accounts.plcSigner.signManagedMove(
-    f.getCurrent(),
-    { repositoryKey: f.targetKey.did(), kemKey: undefined },
-    f.hosts[1].url,
-    async (op, _facts, cid) => {
-      saved = {
-        id: crypto.randomUUID(),
-        did: f.row.did,
-        returnIntent: {
-          signingKey: f.targetKey.did(),
-          targetPdsUrl: f.hosts[1].url,
-        },
-        plcOp: op,
-        plcOpCid: cid,
-      };
-    },
-  );
   f.accounts.plcClient.sendOperation = async () => {
     sends++;
     throw new Error("uncertain");
@@ -445,14 +388,7 @@ for (const method of ["signManagedMove", "signManagedRepair"])
     const f = await fixture(t);
     if (method === "signManagedRepair") {
       f.state.failures.set("target-create-after-plc", true);
-      await assert.rejects(
-        f.migration.importAccount(f.actor, {
-          did: f.row.did,
-          pdsId: "pds2",
-          token: "migration-proof",
-        }),
-        /after PLC commit/,
-      );
+      await assert.rejects(importAccountTo(f, "pds2"), /after PLC commit/);
       await f.recover();
     }
     const signer = f.accounts.plcSigner;
@@ -470,11 +406,7 @@ for (const method of ["signManagedMove", "signManagedRepair"])
     };
     if (method === "signManagedMove")
       await assert.rejects(
-        f.migration.importAccount(f.actor, {
-          did: f.row.did,
-          pdsId: "pds2",
-          token: "migration-proof",
-        }),
+        importAccountTo(f, "pds2"),
         /fault after signed journal/,
       );
     else assert.equal((await f.migration.reconcile())[0].status, "pending");
@@ -513,11 +445,7 @@ for (const method of ["signManagedMove", "signManagedRepair"])
 
 test("same-entryway migration preserves DID, snapshots before cutover, imports data and retains inactive source", async (t) => {
   const f = await fixture(t);
-  const result = await f.migration.importAccount(f.actor, {
-    did: f.row.did,
-    pdsId: "pds2",
-    token: "migration-proof",
-  });
+  const result = await importAccountTo(f, "pds2");
   assert.equal(result.status, "complete");
   assert.equal(result.did, f.row.did);
   assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds2");
@@ -552,11 +480,7 @@ test("a managed move names the KEM key the destination reserved", async (t) => {
   const f = await fixture(t);
   const kemKey = (await P256Keypair.create()).did();
   f.state.kem = { pds2: { body: { kemKey } } };
-  await f.migration.importAccount(f.actor, {
-    did: f.row.did,
-    pdsId: "pds2",
-    token: "migration-proof",
-  });
+  await importAccountTo(f, "pds2");
   assert.equal(f.getCurrent().verificationMethods.atproto_kem, kemKey);
   assert.equal(f.getCurrent().verificationMethods.atproto, f.targetKey.did());
   const calls = f.state.calls.filter((call) =>
@@ -574,18 +498,10 @@ test("a retained return names the KEM key the retained host reports, not the des
   const retainedKem = (await P256Keypair.create()).did();
   f.state.kem = { pds2: { body: { kemKey: destinationKem } } };
   f.state.credentialsKem = { pds1: retainedKem, pds2: destinationKem };
-  await f.migration.importAccount(f.actor, {
-    did: f.row.did,
-    pdsId: "pds2",
-    token: "migration-proof",
-  });
+  await importAccountTo(f, "pds2");
   assert.equal(f.getCurrent().verificationMethods.atproto_kem, destinationKem);
   f.newProof("pds1");
-  const result = await f.migration.importAccount(f.actor, {
-    did: f.row.did,
-    pdsId: "pds1",
-    token: "migration-proof",
-  });
+  const result = await importAccountTo(f, "pds1");
   assert.equal(result.status, "complete");
   const operation = await f.db.get(
     "migration:operations",
@@ -618,11 +534,7 @@ for (const [name, reply] of [
   test(`a managed move to a destination answering ${name} names no KEM key`, async (t) => {
     const f = await fixture(t);
     f.state.kem = { pds2: reply };
-    await f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    });
+    await importAccountTo(f, "pds2");
     assert.equal(f.getCurrent().verificationMethods.atproto_kem, undefined);
     assert.equal(f.getCurrent().verificationMethods.atproto, f.targetKey.did());
   });
@@ -707,11 +619,7 @@ for (const [name, reply, status, code] of [
       return sign(...args);
     };
     await assert.rejects(
-      f.migration.importAccount(f.actor, {
-        did: f.row.did,
-        pdsId: "pds2",
-        token: "migration-proof",
-      }),
+      importAccountTo(f, "pds2"),
       (error) => error.status === status && error.error === code,
     );
     assert.equal(f.getCurrent(), before);
@@ -741,11 +649,7 @@ for (const [name, reply, status, code] of [
 for (const registryMode of [true])
   test(`managed retained return publishes and completes with both histories (registry=${registryMode})`, async (t) => {
     const f = await fixture(t, { registryMode, initialExtraRecord: true });
-    await f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    });
+    await importAccountTo(f, "pds2");
     const custody = createCustodyInventoryStorage(f.db);
     const { readCustodyObservation } =
       await import("../../dist/src/plc/observations.js");
@@ -764,11 +668,7 @@ for (const registryMode of [true])
     const bHead = f.state.target.commit;
     const returnStart = f.state.calls.length;
     f.newProof("pds1");
-    const result = await f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds1",
-      token: "migration-proof",
-    });
+    const result = await importAccountTo(f, "pds1");
     assert.equal(result.status, "complete");
     const operation = await f.db.get(
       "migration:operations",
@@ -848,11 +748,7 @@ for (const fault of [
 ]) {
   test(`return custody ${fault} leaves authority unchanged and retries`, async (t) => {
     const f = await fixture(t);
-    await f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    });
+    await importAccountTo(f, "pds2");
     const custody = createCustodyInventoryStorage(f.db);
     const { readCustodyObservation } =
       await import("../../dist/src/plc/observations.js");
@@ -867,13 +763,7 @@ for (const fault of [
         (await audit()).slice(0, -1);
     else f.state.failures.set(fault, true);
     f.newProof("pds1");
-    await assert.rejects(
-      f.migration.importAccount(f.actor, {
-        did: f.row.did,
-        pdsId: "pds1",
-        token: "migration-proof",
-      }),
-    );
+    await assert.rejects(importAccountTo(f, "pds1"));
     assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds2");
     assert.deepEqual(await custody.getByDid(f.row.did), before);
     const after = await custody.getHistory(f.row.did);
@@ -905,21 +795,11 @@ for (const fault of [
 for (const fault of ["same-count replacement", "foreign PLC"]) {
   test(`return activation requalifies ${fault} after checkpoint restart`, async (t) => {
     const f = await fixture(t, { registryMode: true });
-    await f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    });
+    await importAccountTo(f, "pds2");
     await f.addTargetBlob();
     f.newProof("pds1");
     f.state.failures.set("pause-before-return-activation", true);
-    await assert.rejects(
-      f.migration.importAccount(f.actor, {
-        did: f.row.did,
-        pdsId: "pds1",
-        token: "migration-proof",
-      }),
-    );
+    await assert.rejects(importAccountTo(f, "pds1"));
     const saved = await f.db.get(
       "migration:operations",
       `migrate:${f.row.did}`,

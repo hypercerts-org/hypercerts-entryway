@@ -3,26 +3,18 @@ import test from "node:test";
 import * as plc from "@did-plc/lib";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import { cidForCbor } from "@atproto/common";
-import { fixture } from "../support/migration-fixture.mjs";
+import { fixture, importAccountTo } from "../support/migration-fixture.mjs";
 
 test("return activation rejects a late incomplete aggregate status", async (t) => {
   const f = await fixture(t, { registryMode: true });
-  await f.migration.importAccount(f.actor, {
-    did: f.row.did,
-    pdsId: "pds2",
-    token: "migration-proof",
-  });
+  await importAccountTo(f, "pds2");
   await f.addTargetBlob();
   const returnStart = f.state.calls.length;
   const statuses = [];
   f.state.failures.set("late-incomplete-statuses", statuses);
   f.newProof("pds1");
   await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds1",
-      token: "migration-proof",
-    }),
+    importAccountTo(f, "pds1"),
     (error) => error.error === "IncompleteImport",
   );
   assert.equal(statuses.length, 2);
@@ -46,21 +38,11 @@ test("return activation rejects a late incomplete aggregate status", async (t) =
 
 test("return observes lost activation response without replay", async (t) => {
   const f = await fixture(t, { registryMode: true });
-  await f.migration.importAccount(f.actor, {
-    did: f.row.did,
-    pdsId: "pds2",
-    token: "migration-proof",
-  });
+  await importAccountTo(f, "pds2");
   await f.addTargetBlob();
   f.newProof("pds1");
   f.state.failures.set("pds1/com.atproto.admin.updateSubjectStatus", true);
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds1",
-      token: "migration-proof",
-    }),
-  );
+  await assert.rejects(importAccountTo(f, "pds1"));
   const count = () =>
     f.state.calls.filter(
       (call) => call === "pds1/com.atproto.admin.updateSubjectStatus",
@@ -77,11 +59,7 @@ test("return observes lost activation response without replay", async (t) => {
 for (const interruption of ["plc-response", "resign-response"])
   test(`retained return recovers ${interruption} without replaying the applied write`, async (t) => {
     const f = await fixture(t, { registryMode: true });
-    await f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    });
+    await importAccountTo(f, "pds2");
     await f.addTargetBlob();
     await f.addTargetRecord();
     let sends = 0;
@@ -94,13 +72,7 @@ for (const interruption of ["plc-response", "resign-response"])
     if (interruption === "resign-response")
       f.state.failures.set("pds1/com.atproto.repo.applyWrites", true);
     f.newProof("pds1");
-    await assert.rejects(
-      f.migration.importAccount(f.actor, {
-        did: f.row.did,
-        pdsId: "pds1",
-        token: "migration-proof",
-      }),
-    );
+    await assert.rejects(importAccountTo(f, "pds1"));
     const saved = await f.db.get(
       "migration:operations",
       `migrate:${f.row.did}`,
@@ -125,22 +97,12 @@ for (const interruption of ["plc-response", "resign-response"])
 
 test("retained blob response loss requires recovery and observes the exact attempt", async (t) => {
   const f = await fixture(t, { registryMode: true });
-  await f.migration.importAccount(f.actor, {
-    did: f.row.did,
-    pdsId: "pds2",
-    token: "migration-proof",
-  });
+  await importAccountTo(f, "pds2");
   const { cid, bytes } = await f.addTargetBlob();
   f.state.target.references = new Set([cid, ...f.state.target.references]);
   f.newProof("pds1");
   f.state.failures.set("pds1/com.atproto.repo.uploadBlob", true);
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds1",
-      token: "migration-proof",
-    }),
-  );
+  await assert.rejects(importAccountTo(f, "pds1"));
   const uploads = () =>
     f.state.calls.filter((call) => call === "pds1/com.atproto.repo.uploadBlob")
       .length;
@@ -165,23 +127,13 @@ test("retained blob response loss requires recovery and observes the exact attem
 for (const fault of ["disqualified", "lease-lost"])
   test(`retained blob ${fault} during qualification prevents POST`, async (t) => {
     const f = await fixture(t);
-    await f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    });
+    await importAccountTo(f, "pds2");
     const { cid } = await f.addTargetBlob();
     f.newProof("pds1");
     f.state.failures.set("watch-qualification", true);
     if (fault === "disqualified") f.state.failures.set("disqualify-blob", true);
     else f.state.failures.set("expire-blob-lease", true);
-    await assert.rejects(
-      f.migration.importAccount(f.actor, {
-        did: f.row.did,
-        pdsId: "pds1",
-        token: "migration-proof",
-      }),
-    );
+    await assert.rejects(importAccountTo(f, "pds1"));
     assert.equal(
       f.state.calls.filter(
         (call) => call === "pds1/com.atproto.repo.uploadBlob",
@@ -200,23 +152,13 @@ for (const fault of ["disqualified", "lease-lost"])
 for (const action of ["observe", "retry-if-safe"])
   test(`stock missing blob after lost response permits only ${action} recovery`, async (t) => {
     const f = await fixture(t);
-    await f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    });
+    await importAccountTo(f, "pds2");
     const { cid } = await f.addTargetBlob();
     f.state.target.references = new Set([cid, ...f.state.target.references]);
     f.newProof("pds1");
     f.state.failures.set("drop-blob-upload", true);
     f.state.failures.set("pds1/com.atproto.repo.uploadBlob", true);
-    await assert.rejects(
-      f.migration.importAccount(f.actor, {
-        did: f.row.did,
-        pdsId: "pds1",
-        token: "migration-proof",
-      }),
-    );
+    await assert.rejects(importAccountTo(f, "pds1"));
     assert.equal(f.state.source.blobs.has(cid), false);
     f.state.failures.delete("drop-blob-upload");
     await f.recover(action);
@@ -231,21 +173,11 @@ for (const action of ["observe", "retry-if-safe"])
 
 test("retained import response loss observes the verified root before publication", async (t) => {
   const f = await fixture(t);
-  await f.migration.importAccount(f.actor, {
-    did: f.row.did,
-    pdsId: "pds2",
-    token: "migration-proof",
-  });
+  await importAccountTo(f, "pds2");
   await f.addTargetRecord();
   f.newProof("pds1");
   f.state.failures.set("pds1/com.atproto.repo.importRepo", true);
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds1",
-      token: "migration-proof",
-    }),
-  );
+  await assert.rejects(importAccountTo(f, "pds1"));
   const before = f.state.calls.filter(
     (call) => call === "pds1/com.atproto.repo.importRepo",
   ).length;
@@ -266,22 +198,13 @@ test("retained import response loss observes the verified root before publicatio
 
 test("retained return rejects a changed retained head before import", async (t) => {
   const f = await fixture(t);
-  await f.migration.importAccount(f.actor, {
-    did: f.row.did,
-    pdsId: "pds2",
-    token: "migration-proof",
-  });
+  await importAccountTo(f, "pds2");
   await f.replaceRetainedRecord();
   f.newProof("pds1");
   const before = f.state.calls.length;
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds1",
-      token: "migration-proof",
-    }),
-    { error: "TargetAccountExists" },
-  );
+  await assert.rejects(importAccountTo(f, "pds1"), {
+    error: "TargetAccountExists",
+  });
   assert.ok(
     !f.state.calls.slice(before).includes("pds1/com.atproto.repo.importRepo"),
   );
@@ -302,22 +225,13 @@ test("retained return rejects a changed retained head before import", async (t) 
 
 test("retained return refuses import when drain wins after target probe", async (t) => {
   const f = await fixture(t, { registryMode: true });
-  await f.migration.importAccount(f.actor, {
-    did: f.row.did,
-    pdsId: "pds2",
-    token: "migration-proof",
-  });
+  await importAccountTo(f, "pds2");
   f.newProof("pds1");
   f.state.failures.set("drain-return-probe", true);
   const before = f.state.calls.length;
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds1",
-      token: "migration-proof",
-    }),
-    { code: "PdsLifecycleIneligible" },
-  );
+  await assert.rejects(importAccountTo(f, "pds1"), {
+    code: "PdsLifecycleIneligible",
+  });
   assert.ok(
     !f.state.calls.slice(before).includes("pds1/com.atproto.repo.importRepo"),
   );
@@ -325,20 +239,10 @@ test("retained return refuses import when drain wins after target probe", async 
 
 test("retained import recovers the same dispatched attempt after reopen", async (t) => {
   const f = await fixture(t, { registryMode: true });
-  await f.migration.importAccount(f.actor, {
-    did: f.row.did,
-    pdsId: "pds2",
-    token: "migration-proof",
-  });
+  await importAccountTo(f, "pds2");
   f.newProof("pds1");
   f.state.failures.set("pds1/com.atproto.repo.importRepo", true);
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds1",
-      token: "migration-proof",
-    }),
-  );
+  await assert.rejects(importAccountTo(f, "pds1"));
   const pending = (await f.db.read("external_operation_attempts")).filter(
     (attempt) => attempt.step === "import-repository",
   );
@@ -363,14 +267,7 @@ test("retained import recovers the same dispatched attempt after reopen", async 
 test("unobserved source deactivation prevents snapshot and target creation", async (t) => {
   const f = await fixture(t);
   f.state.failures.set("source-freeze-noop", true);
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    }),
-    { error: "SourceChanged" },
-  );
+  await assert.rejects(importAccountTo(f, "pds2"), { error: "SourceChanged" });
   assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds1");
   assert.ok(!f.state.calls.includes("pds1/com.atproto.sync.getRepo"));
   assert.ok(!f.state.calls.includes("pds2/com.atproto.server.createAccount"));
@@ -379,14 +276,7 @@ test("unobserved source deactivation prevents snapshot and target creation", asy
 test("acknowledged empty write without target signature cannot complete placement", async (t) => {
   const f = await fixture(t);
   f.state.failures.set("empty-write-noop", true);
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    }),
-    { error: "TargetNotReady" },
-  );
+  await assert.rejects(importAccountTo(f, "pds2"), { error: "TargetNotReady" });
   assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds1");
   assert.equal(await f.targetSignatureValid(), false);
   assert.equal((await f.db.read("active_did_transfers")).length, 1);
@@ -396,14 +286,9 @@ for (const fault of ["retained-source-active", "retained-source-changed"])
   test(`retained source observation ${fault} prevents placement completion`, async (t) => {
     const f = await fixture(t);
     f.state.failures.set(fault, true);
-    await assert.rejects(
-      f.migration.importAccount(f.actor, {
-        did: f.row.did,
-        pdsId: "pds2",
-        token: "migration-proof",
-      }),
-      { error: "SourceChanged" },
-    );
+    await assert.rejects(importAccountTo(f, "pds2"), {
+      error: "SourceChanged",
+    });
     assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds1");
     const operation = await f.db.get(
       "migration:operations",
@@ -417,14 +302,7 @@ for (const fault of ["retained-source-active", "retained-source-changed"])
 test("lost target-create response converges after database reopen without issuing a second PLC operation", async (t) => {
   const f = await fixture(t);
   f.state.failures.set("pds2/com.atproto.server.createAccount", true);
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    }),
-    /connection loss/,
-  );
+  await assert.rejects(importAccountTo(f, "pds2"), /connection loss/);
   assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds1");
   assert.equal((await f.migration.status(f.actor)).phase, "operation-ready");
   const operation = f.getCurrent();
@@ -444,14 +322,7 @@ test("lost target-create response converges after database reopen without issuin
 test("repository or blob import response loss is retryable with the original snapshot", async (t) => {
   const f = await fixture(t);
   f.state.failures.set("pds2/com.atproto.repo.importRepo", true);
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    }),
-    /connection loss/,
-  );
+  await assert.rejects(importAccountTo(f, "pds2"), /connection loss/);
   assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds1");
   assert.equal((await f.migration.status(f.actor)).phase, "target-created");
   assert.equal(f.state.target.imported, true);
@@ -477,14 +348,7 @@ test("repository or blob import response loss is retryable with the original sna
 test("PLC-only partial creation is repaired by journaling an equivalent update before retrying target creation", async (t) => {
   const f = await fixture(t);
   f.state.failures.set("target-create-after-plc", true);
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    }),
-    /after PLC commit/,
-  );
+  await assert.rejects(importAccountTo(f, "pds2"), /after PLC commit/);
   assert.equal(f.state.target.exists, false);
   const published = f.getCurrent();
   await f.reopen();
@@ -514,14 +378,7 @@ test("unknown or foreign DIDs, invalid target and missing email proof cannot sta
     ),
     { error: "AuthorityNotManaged" },
   );
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds3",
-      token: "migration-proof",
-    }),
-    { error: "InvalidPds" },
-  );
+  await assert.rejects(importAccountTo(f, "pds3"), { error: "InvalidPds" });
   await assert.rejects(
     f.migration.importAccount(f.actor, {
       did: f.row.did,
@@ -538,14 +395,9 @@ test("unknown or foreign DIDs, invalid target and missing email proof cannot sta
 test("an existing destination account is refused before any target write or source effect", async (t) => {
   const f = await fixture(t);
   f.state.target.exists = true;
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    }),
-    { error: "TargetAccountExists" },
-  );
+  await assert.rejects(importAccountTo(f, "pds2"), {
+    error: "TargetAccountExists",
+  });
   assert.equal(f.getProofUsed(), true);
   // The registry path consumes the migration proof at admission, before the
   // durable destination probe; the refusal must still precede every target
@@ -602,14 +454,9 @@ test("a foreign rotation authority is rejected before source deactivation", asyn
       rotationKeys: [foreign.did()],
     })),
   );
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    }),
-    { error: "AuthorityNotManaged" },
-  );
+  await assert.rejects(importAccountTo(f, "pds2"), {
+    error: "AuthorityNotManaged",
+  });
   assert.equal(f.state.source.active, true);
   assert.equal(f.state.target.exists, false);
 });
@@ -652,13 +499,7 @@ test("a matching supplied signed PLC update is accepted and persisted unchanged"
 test("external PLC edits after partial cutover block automatic local authority commit", async (t) => {
   const f = await fixture(t);
   f.state.failures.set("pds2/com.atproto.repo.importRepo", true);
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    }),
-  );
+  await assert.rejects(importAccountTo(f, "pds2"));
   f.setCurrent(
     await plc.createUpdateOp(f.getCurrent(), f.rotation, (op) => ({
       ...op,
@@ -675,13 +516,7 @@ test("external PLC edits after partial cutover block automatic local authority c
 test("lost empty-write response is acknowledged only after complete snapshot and target signature verification", async (t) => {
   const f = await fixture(t);
   f.state.failures.set("pds2/com.atproto.repo.applyWrites", true);
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    }),
-  );
+  await assert.rejects(importAccountTo(f, "pds2"));
   await assert.rejects(
     f.migration.importAccount(f.actor, { did: f.row.did, pdsId: "pds2" }),
     { code: "OperationRecoveryRequired" },
@@ -699,13 +534,7 @@ test("lost empty-write response is acknowledged only after complete snapshot and
 test("recovery refuses a snapshot when its saved predecessor key does not verify it", async (t) => {
   const f = await fixture(t);
   f.state.failures.set("before-empty-write", true);
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    }),
-  );
+  await assert.rejects(importAccountTo(f, "pds2"));
   const id = `migrate:${f.row.did}`;
   const journal = await f.db.get("migration:operations", id);
   assert.equal(journal.sourceSigningKey, f.sourceKey.did());
@@ -726,13 +555,7 @@ test("recovery refuses a snapshot when its saved predecessor key does not verify
 test("verified empty-write replay records replay-safe history and signs the unchanged saved snapshot", async (t) => {
   const f = await fixture(t);
   f.state.failures.set("before-empty-write", true);
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    }),
-  );
+  await assert.rejects(importAccountTo(f, "pds2"));
   await f.recover("retry-if-safe");
   assert.equal((await f.migration.reconcile())[0].status, "complete");
   const attempts = (await f.db.read("external_operation_attempts")).filter(
@@ -749,14 +572,7 @@ test("verified empty-write replay records replay-safe history and signs the unch
 test("swapCommit rejects same-count replacement between snapshot observation and empty write, and recovery cannot overwrite it", async (t) => {
   const f = await fixture(t);
   f.state.failures.set("same-count-during-empty-write", true);
-  await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    }),
-    { error: "InvalidSwap" },
-  );
+  await assert.rejects(importAccountTo(f, "pds2"), { error: "InvalidSwap" });
   const changedCommit = f.state.target.commit;
   await f.recover("retry-if-safe");
   const recovered = (await f.migration.reconcile())[0];
@@ -774,11 +590,7 @@ test("swapCommit rejects same-count replacement between snapshot observation and
 test("completed migration reconciles its acknowledged admission after interruption without another external effect", async (t) => {
   const f = await fixture(t, { interruptCompletion: true });
   await assert.rejects(
-    f.migration.importAccount(f.actor, {
-      did: f.row.did,
-      pdsId: "pds2",
-      token: "migration-proof",
-    }),
+    importAccountTo(f, "pds2"),
     /Interrupted after migration local completion/,
   );
   assert.equal(

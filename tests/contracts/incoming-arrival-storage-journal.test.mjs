@@ -461,23 +461,33 @@ for (const action of [
   }
 }
 
+// Opens one external attempt on the arrival's claim.
+async function beginAttempt(f, { step, method, intentDigest }) {
+  const store = createOperationOwnershipStore(f.db);
+  const receipt = await store.beginExternal(f.claim, {
+    step,
+    target: endpoint,
+    method,
+    intentDigest,
+  });
+  const input = {
+    operationId: "op-1",
+    did,
+    externalAttemptId: receipt.id,
+    step,
+  };
+  return { store, receipt, input };
+}
+
 test("generic arrival attempts settle only exact acknowledged receipts without allocation uncertainty", async () => {
   const f = await fixture();
-  const store = createOperationOwnershipStore(f.db);
   try {
     let version = await f.allocate((await f.prepare()).version);
-    const receipt = await store.beginExternal(f.claim, {
+    const { store, receipt, input } = await beginAttempt(f, {
       step: "incoming-creation",
-      target: endpoint,
       method: "com.atproto.server.createAccount",
       intentDigest: hash("e"),
     });
-    const input = {
-      operationId: "op-1",
-      did,
-      externalAttemptId: receipt.id,
-      step: "incoming-creation",
-    };
     version = (
       await f.arrivals.associateArrivalAttempt(f.claim, version, input)
     ).version;
@@ -523,21 +533,13 @@ test("generic arrival attempts settle only exact acknowledged receipts without a
 
 test("settlement accepts only a null result or an approved safe-retry disposition", async () => {
   const f = await fixture();
-  const store = createOperationOwnershipStore(f.db);
   try {
     let version = await f.allocate((await f.prepare()).version);
-    const receipt = await store.beginExternal(f.claim, {
+    const { store, receipt, input } = await beginAttempt(f, {
       step: "incoming-activation",
-      target: endpoint,
       method: "com.atproto.admin.updateSubjectStatus",
       intentDigest: hash("f"),
     });
-    const input = {
-      operationId: "op-1",
-      did,
-      externalAttemptId: receipt.id,
-      step: "incoming-activation",
-    };
     version = (
       await f.arrivals.associateArrivalAttempt(f.claim, version, input)
     ).version;
@@ -580,22 +582,14 @@ test("settlement accepts only a null result or an approved safe-retry dispositio
 
 test("completed generic receipt association never clears allocation uncertainty", async () => {
   const f = await fixture();
-  const store = createOperationOwnershipStore(f.db);
   try {
     let version = await f.allocate((await f.prepare()).version);
-    const receipt = await store.beginExternal(f.claim, {
+    const { store, receipt, input } = await beginAttempt(f, {
       step: "incoming-pause",
-      target: endpoint,
       method: "com.atproto.admin.updateSubjectStatus",
       intentDigest: hash("f"),
     });
     await store.acknowledgeExternal(f.claim, receipt, null);
-    const input = {
-      operationId: "op-1",
-      did,
-      externalAttemptId: receipt.id,
-      step: "incoming-pause",
-    };
     // Completed receipts can be associated after dispatch, including recovery.
     version = (
       await f.arrivals.associateArrivalAttempt(f.claim, version, input)

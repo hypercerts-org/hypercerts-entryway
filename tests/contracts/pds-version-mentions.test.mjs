@@ -40,6 +40,16 @@ const accepted = [recorded, imageTag];
 const KEM_FAKE =
   "the 0.5.x reserveKemKey fakes model a 0.5.x host's catch-all answer (decision 2026-12-05-tech992-reserve-kem-unsupported); 0.5.36 names the host they imitate, not the recorded release";
 
+const kemFakeFiles = [
+  "src/features/external-migration/incoming-xrpc.test.mjs",
+  "tests/contracts/external-workflow.test.mjs",
+  "tests/contracts/kem-signed-moves.test.mjs",
+  "tests/contracts/migration.test.mjs",
+  "tests/support/migration-fixture.mjs",
+  "tests/support/account-fixture.mjs",
+  "tests/support/helpers/incoming-arrival-fixture.mjs",
+];
+
 const allowed = [
   {
     file: "tests/contracts/pds-release-drift.test.mjs",
@@ -84,41 +94,11 @@ const allowed = [
     version: "0.5.34",
     reason: "the separately pinned standalone qualification image",
   },
-  {
-    file: "src/features/external-migration/incoming-xrpc.test.mjs",
+  ...kemFakeFiles.map((file) => ({
+    file,
     version: "0.5.36",
     reason: KEM_FAKE,
-  },
-  {
-    file: "tests/contracts/external-workflow.test.mjs",
-    version: "0.5.36",
-    reason: KEM_FAKE,
-  },
-  {
-    file: "tests/contracts/kem-signed-moves.test.mjs",
-    version: "0.5.36",
-    reason: KEM_FAKE,
-  },
-  {
-    file: "tests/contracts/migration.test.mjs",
-    version: "0.5.36",
-    reason: KEM_FAKE,
-  },
-  {
-    file: "tests/support/migration-fixture.mjs",
-    version: "0.5.36",
-    reason: KEM_FAKE,
-  },
-  {
-    file: "tests/support/account-fixture.mjs",
-    version: "0.5.36",
-    reason: KEM_FAKE,
-  },
-  {
-    file: "tests/support/helpers/incoming-arrival-fixture.mjs",
-    version: "0.5.36",
-    reason: KEM_FAKE,
-  },
+  })),
   {
     file: ".changeset/oauth-account-refusals.md",
     version: "0.5.36",

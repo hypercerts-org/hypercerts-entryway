@@ -28,12 +28,29 @@ import {
   sourcePlcHead,
 } from "../support/incoming-arrival-storage-fixture.mjs";
 
+// A refused signed operation leaves no journal row and no version advance.
+async function assertNothingJournaled(db, version) {
+  assert.equal(
+    (await query(db, "SELECT cid FROM arrival_signed_operations")).length,
+    0,
+  );
+  assert.equal(await persistedVersion(db, "op-1"), version);
+}
+
+// Journals a freshly signed handoff on an allocated arrival.
+async function journalSignedHandoff(prepareAllocated, recordSigned) {
+  const version = await prepareAllocated();
+  const handoff = await signed();
+  const recorded = await recordSigned(version, { kind: "handoff", ...handoff });
+  assert.deepEqual(recorded, { kind: "applied", version: version + 1 });
+  return { version, handoff };
+}
+
 test("access projection prefers the active arrival and breaks identical milliseconds by operation id", async () => {
-  const { db, registryFixture, arrivals, claim, prepare, allocate, bind } =
+  const { db, registryFixture, arrivals, claim, prepareAllocated, bind } =
     await fixture();
   try {
-    const prepared = await prepare();
-    const version = await allocate(prepared.version);
+    const version = await prepareAllocated();
     const bound = await bind(version);
     await arrivals.completeArrivalActivation({
       owner: claim,
@@ -236,18 +253,12 @@ test("the arrival row has a source endpoint slot for the approved handoff facts"
 });
 
 test("a signed handoff is journaled with a new version and an exact repeat does not advance", async () => {
-  const { db, arrivals, claim, prepare, allocate } = await fixture();
+  const { db, recordSigned, prepareAllocated } = await fixture();
   try {
-    const prepared = await prepare();
-    const version = await allocate(prepared.version);
-    const handoff = await signed();
-    const recorded = await arrivals.recordSignedOperation(claim, version, {
-      kind: "handoff",
-      operationId: "op-1",
-      did,
-      ...handoff,
-    });
-    assert.deepEqual(recorded, { kind: "applied", version: version + 1 });
+    const { version, handoff } = await journalSignedHandoff(
+      prepareAllocated,
+      recordSigned,
+    );
     assert.equal(await persistedVersion(db, "op-1"), version + 1);
     assert.deepEqual(
       await query(
@@ -266,12 +277,7 @@ test("a signed handoff is journaled with a new version and an exact repeat does 
       ],
     );
     assert.deepEqual(
-      await arrivals.recordSignedOperation(claim, version + 1, {
-        kind: "handoff",
-        operationId: "op-1",
-        did,
-        ...handoff,
-      }),
+      await recordSigned(version + 1, { kind: "handoff", ...handoff }),
       { kind: "already-settled", version: version + 1 },
     );
     assert.equal(await persistedVersion(db, "op-1"), version + 1);
@@ -285,17 +291,11 @@ test("a signed handoff is journaled with a new version and an exact repeat does 
 });
 
 test("a changed handoff CID or operation is a conflict and never overwrites the saved bytes", async () => {
-  const { db, arrivals, claim, prepare, allocate } = await fixture();
+  const { db, recordSigned, prepareAllocated } = await fixture();
   try {
-    const prepared = await prepare();
-    const version = await allocate(prepared.version);
+    const version = await prepareAllocated();
     const handoff = await signed();
-    await arrivals.recordSignedOperation(claim, version, {
-      kind: "handoff",
-      operationId: "op-1",
-      did,
-      ...handoff,
-    });
+    await recordSigned(version, { kind: "handoff", ...handoff });
     const other = await signed("a", {
       alsoKnownAs: ["at://changed.entryway.test"],
     });
@@ -305,12 +305,7 @@ test("a changed handoff CID or operation is a conflict and never overwrites the 
       { ...other, cid: handoff.cid },
     ])
       await assert.rejects(
-        arrivals.recordSignedOperation(claim, version + 1, {
-          kind: "handoff",
-          operationId: "op-1",
-          did,
-          ...changed,
-        }),
+        recordSigned(version + 1, { kind: "handoff", ...changed }),
         { code: "OperationConflict" },
       );
     assert.deepEqual(
@@ -328,18 +323,12 @@ test("a changed handoff CID or operation is a conflict and never overwrites the 
 });
 
 test("a signed handoff journals its signed bytes and a CID over those bytes", async () => {
-  const { db, arrivals, claim, prepare, allocate } = await fixture();
+  const { db, recordSigned, prepareAllocated } = await fixture();
   try {
-    const prepared = await prepare();
-    const version = await allocate(prepared.version);
-    const handoff = await signed();
-    const recorded = await arrivals.recordSignedOperation(claim, version, {
-      kind: "handoff",
-      operationId: "op-1",
-      did,
-      ...handoff,
-    });
-    assert.deepEqual(recorded, { kind: "applied", version: version + 1 });
+    const { handoff } = await journalSignedHandoff(
+      prepareAllocated,
+      recordSigned,
+    );
     const saved = await query(
       db,
       "SELECT cid, operation FROM arrival_signed_operations WHERE operation_id = ?",
@@ -356,62 +345,47 @@ test("a signed handoff journals its signed bytes and a CID over those bytes", as
 });
 
 test("a journaled operation without a signature is refused", async () => {
-  const { db, arrivals, claim, prepare, allocate } = await fixture();
+  const { db, recordSigned, prepareAllocated } = await fixture();
   try {
-    const prepared = await prepare();
-    const version = await allocate(prepared.version);
+    const version = await prepareAllocated();
     const { sig: _signature, ...facts } = (await signed()).operation;
     await assert.rejects(
-      arrivals.recordSignedOperation(claim, version, {
+      recordSigned(version, {
         kind: "handoff",
-        operationId: "op-1",
-        did,
         operation: facts,
         cid: String(await cidForCbor(facts)),
       }),
       { code: "InvalidAccount" },
     );
-    assert.equal(
-      (await query(db, "SELECT cid FROM arrival_signed_operations")).length,
-      0,
-    );
-    assert.equal(await persistedVersion(db, "op-1"), version);
+    await assertNothingJournaled(db, version);
   } finally {
     await db.close();
   }
 });
 
 test("a signed operation whose CID covers only its unsigned facts is a conflict", async () => {
-  const { db, arrivals, claim, prepare, allocate } = await fixture();
+  const { db, recordSigned, prepareAllocated } = await fixture();
   try {
-    const prepared = await prepare();
-    const version = await allocate(prepared.version);
+    const version = await prepareAllocated();
     const { sig: _signature, ...facts } = (await signed()).operation;
     await assert.rejects(
-      arrivals.recordSignedOperation(claim, version, {
+      recordSigned(version, {
         kind: "handoff",
-        operationId: "op-1",
-        did,
         operation: (await signed()).operation,
         cid: String(await cidForCbor(facts)),
       }),
       { code: "OperationConflict" },
     );
-    assert.equal(
-      (await query(db, "SELECT cid FROM arrival_signed_operations")).length,
-      0,
-    );
-    assert.equal(await persistedVersion(db, "op-1"), version);
+    await assertNothingJournaled(db, version);
   } finally {
     await db.close();
   }
 });
 
 test("a stale owner records no signed operation and leaves the arrival version unchanged", async () => {
-  const { db, arrivals, claim, prepare, allocate } = await fixture();
+  const { db, claim, recordSigned, prepareAllocated } = await fixture();
   try {
-    const prepared = await prepare();
-    const version = await allocate(prepared.version);
+    const version = await prepareAllocated();
     await query(
       db,
       "UPDATE authority_operations SET lease_expires_at = ? WHERE id = ?",
@@ -419,65 +393,41 @@ test("a stale owner records no signed operation and leaves the arrival version u
       "run",
     );
     await assert.rejects(
-      arrivals.recordSignedOperation(claim, version, {
-        kind: "handoff",
-        operationId: "op-1",
-        did,
-        ...(await signed()),
-      }),
+      recordSigned(version, { kind: "handoff", ...(await signed()) }),
       { code: "OperationLeaseLost" },
     );
-    assert.equal(
-      (await query(db, "SELECT cid FROM arrival_signed_operations")).length,
-      0,
-    );
-    assert.equal(await persistedVersion(db, "op-1"), version);
+    await assertNothingJournaled(db, version);
   } finally {
     await db.close();
   }
 });
 
 test("a destination move is refused before a handoff and accepted after it", async () => {
-  const { db, arrivals, claim, prepare, allocate } = await fixture();
+  const { db, recordSigned, prepareAllocated } = await fixture();
   try {
-    const prepared = await prepare();
-    const version = await allocate(prepared.version);
+    const version = await prepareAllocated();
     const move = await signed("b");
     await assert.rejects(
-      arrivals.recordSignedOperation(claim, version, {
+      recordSigned(version, {
         kind: "destination-move",
-        operationId: "op-1",
-        did,
         repositoryKey: reservedKey.did(),
         ...move,
       }),
       { code: "OperationConflict" },
     );
-    assert.equal(
-      (await query(db, "SELECT cid FROM arrival_signed_operations")).length,
-      0,
-    );
-    assert.equal(await persistedVersion(db, "op-1"), version);
+    await assertNothingJournaled(db, version);
 
     const handoff = await signed();
-    const handedOff = await arrivals.recordSignedOperation(claim, version, {
+    const handedOff = await recordSigned(version, {
       kind: "handoff",
-      operationId: "op-1",
-      did,
       ...handoff,
     });
     assert.deepEqual(handedOff, { kind: "applied", version: version + 1 });
-    const recorded = await arrivals.recordSignedOperation(
-      claim,
-      handedOff.version,
-      {
-        kind: "destination-move",
-        operationId: "op-1",
-        did,
-        repositoryKey: reservedKey.did(),
-        ...move,
-      },
-    );
+    const recorded = await recordSigned(handedOff.version, {
+      kind: "destination-move",
+      repositoryKey: reservedKey.did(),
+      ...move,
+    });
     assert.deepEqual(recorded, { kind: "applied", version: version + 2 });
     assert.deepEqual(
       await query(
@@ -496,16 +446,13 @@ test("a destination move is refused before a handoff and accepted after it", asy
 });
 
 test("signed operations must match their CID and carry no private material", async () => {
-  const { db, arrivals, claim, prepare, allocate } = await fixture();
+  const { db, recordSigned, prepareAllocated } = await fixture();
   try {
-    const prepared = await prepare();
-    const version = await allocate(prepared.version);
+    const version = await prepareAllocated();
     const handoff = await signed();
     await assert.rejects(
-      arrivals.recordSignedOperation(claim, version, {
+      recordSigned(version, {
         kind: "handoff",
-        operationId: "op-1",
-        did,
         operation: {
           ...handoff.operation,
           verificationMethods: { atproto: "did:key:zPrivateMaterial" },
@@ -519,37 +466,29 @@ test("signed operations must match their CID and carry no private material", asy
       verificationMethods: { atproto: "did:key:zQ3shnotavalidkey" },
     };
     await assert.rejects(
-      arrivals.recordSignedOperation(claim, version, {
+      recordSigned(version, {
         kind: "handoff",
-        operationId: "op-1",
-        did,
         operation: unsigned,
         cid: String(await cidForCbor(unsigned)),
       }),
       { code: "InvalidAccount" },
     );
-    assert.equal(
-      (await query(db, "SELECT cid FROM arrival_signed_operations")).length,
-      0,
-    );
-    assert.equal(await persistedVersion(db, "op-1"), version);
+    await assertNothingJournaled(db, version);
   } finally {
     await db.close();
   }
 });
 
 test("signed journal rejects privateKey on otherwise valid signed authority without writes", async () => {
-  const { db, arrivals, claim, prepare, allocate } = await fixture();
+  const { db, prepare, allocate, recordSigned } = await fixture();
   try {
     const version = await allocate((await prepare()).version);
     const handoff = await signed();
     await plc.assureValidSig([sourceKey.did()], handoff.operation);
     const before = await claimSnapshot(db);
     await assert.rejects(
-      arrivals.recordSignedOperation(claim, version, {
+      recordSigned(version, {
         kind: "handoff",
-        operationId: "op-1",
-        did,
         ...handoff,
         operation: {
           ...handoff.operation,
@@ -565,12 +504,7 @@ test("signed journal rejects privateKey on otherwise valid signed authority with
     assert.equal(await persistedVersion(db, "op-1"), version);
     assert.equal((await db.read("arrival_signed_operations")).length, 0);
     assert.deepEqual(
-      await arrivals.recordSignedOperation(claim, version, {
-        kind: "handoff",
-        operationId: "op-1",
-        did,
-        ...handoff,
-      }),
+      await recordSigned(version, { kind: "handoff", ...handoff }),
       { kind: "applied", version: version + 1 },
     );
   } finally {
@@ -579,65 +513,36 @@ test("signed journal rejects privateKey on otherwise valid signed authority with
 });
 
 test("signed operation rows reject duplicates, invalid kinds and orphans on both dialects", async () => {
-  const { db, arrivals, claim, prepare, allocate } = await fixture();
+  const { db, recordSigned, prepareAllocated } = await fixture();
   try {
-    const prepared = await prepare();
-    const version = await allocate(prepared.version);
+    const version = await prepareAllocated();
     const handoff = await signed();
-    await arrivals.recordSignedOperation(claim, version, {
-      kind: "handoff",
-      operationId: "op-1",
-      did,
-      ...handoff,
-    });
-    await assert.rejects(
+    await recordSigned(version, { kind: "handoff", ...handoff });
+    // Writes one journal row directly, bypassing the storage operations.
+    const insertRow = (operationId, kind) =>
       query(
         db,
-        "INSERT INTO arrival_signed_operations (operation_id, kind, did, cid, operation, kind_operation_cid, recorded_at) VALUES (?, 'handoff', ?, ?, ?, ?, ?)",
+        "INSERT INTO arrival_signed_operations (operation_id, kind, did, cid, operation, kind_operation_cid, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         [
-          "op-1",
+          operationId,
+          kind,
           did,
           handoff.cid,
           JSON.stringify(handoff.operation),
-          `handoff:${handoff.cid}`,
+          `${kind}:${handoff.cid}`,
           Date.now(),
         ],
         "run",
-      ),
-      hasFailure("arrival_signed_operations"),
-    );
-    await assert.rejects(
-      query(
-        db,
-        "INSERT INTO arrival_signed_operations (operation_id, kind, did, cid, operation, kind_operation_cid, recorded_at) VALUES (?, 'move', ?, ?, ?, ?, ?)",
-        [
-          "op-1",
-          did,
-          handoff.cid,
-          JSON.stringify(handoff.operation),
-          `move:${handoff.cid}`,
-          Date.now(),
-        ],
-        "run",
-      ),
-      hasFailure("arrival_signed_kind"),
-    );
-    await assert.rejects(
-      query(
-        db,
-        "INSERT INTO arrival_signed_operations (operation_id, kind, did, cid, operation, kind_operation_cid, recorded_at) VALUES (?, 'handoff', ?, ?, ?, ?, ?)",
-        [
-          "op-missing",
-          did,
-          handoff.cid,
-          JSON.stringify(handoff.operation),
-          `handoff:${handoff.cid}`,
-          Date.now(),
-        ],
-        "run",
-      ),
-      hasFailure("arrival_signed_operations"),
-    );
+      );
+    for (const [operationId, kind, constraint] of [
+      ["op-1", "handoff", "arrival_signed_operations"],
+      ["op-1", "move", "arrival_signed_kind"],
+      ["op-missing", "handoff", "arrival_signed_operations"],
+    ])
+      await assert.rejects(
+        insertRow(operationId, kind),
+        hasFailure(constraint),
+      );
   } finally {
     await db.close();
   }
@@ -909,10 +814,9 @@ for (const kind of [
     });
 
 test("exact pending arrival binding restores all claims if the binding write fails", async () => {
-  const { db, accounts, prepare, allocate, bind } = await fixture();
+  const { db, accounts, bind, prepareAllocated } = await fixture();
   try {
-    const prepared = await prepare();
-    const version = await allocate(prepared.version);
+    const version = await prepareAllocated();
     const before = await claimSnapshot(db);
     await failureTrigger(
       db,
@@ -1050,10 +954,9 @@ for (const [label, change] of [
   ],
 ]) {
   test(`signed destination move rejects changed ${label} despite correct DTO and valid signature`, async () => {
-    const { db, arrivals, claim, prepare, allocate } = await fixture();
+    const { db, arrivals, claim, prepareAllocated } = await fixture();
     try {
-      const prepared = await prepare();
-      const version = await allocate(prepared.version);
+      const version = await prepareAllocated();
       await arrivals.recordSignedOperation(claim, version, {
         operationId: "op-1",
         did,

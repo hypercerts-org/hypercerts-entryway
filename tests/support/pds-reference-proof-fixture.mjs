@@ -266,59 +266,95 @@ export async function referenceHosts({
     createdAt: "2026-12-06T00:00:00.000Z",
   };
   const json = (value, status = 200) => Response.json(value, { status });
-  return async (input, options = {}) => {
-    const url = new URL(input);
-    const id = hosts.find((host) => `${host}.example` === url.hostname);
-    if (!id) throw new Error(`No request may leave the hosts: ${url}`);
-    const method = url.pathname.split("/").at(-1);
-    const authorization = options.headers?.authorization;
-    const param = url.searchParams;
-    let did;
-    if (authorization?.startsWith("Bearer ")) {
-      const claims = JSON.parse(
-        Buffer.from(
-          authorization.slice(7).split(".")[1],
-          "base64url",
-        ).toString(),
+  const car = async (repo, storage) =>
+    new Response(await blocksToCarFile(repo.cid, storage.blocks), {
+      headers: { "content-type": "application/vnd.ipld.car" },
+    });
+  const adminCredential = (id) => {
+    const encoded = Buffer.from(
+      `admin:${credentials[id].adminPassword}`,
+    ).toString("base64");
+    return `Basic ${encoded}`;
+  };
+  // The account the bearer token names, once it is addressed to the host.
+  const bearerSubject = (id, authorization) => {
+    if (!authorization?.startsWith("Bearer ")) return undefined;
+    const claims = JSON.parse(
+      Buffer.from(authorization.slice(7).split(".")[1], "base64url").toString(),
+    );
+    if (claims.aud !== `did:web:${id}.example`)
+      throw new Error("Wrong audience");
+    return claims.sub;
+  };
+  const assertAdmin = ({ authorization, admin }) => {
+    if (authorization !== admin) throw new Error("Not the admin credential");
+  };
+  const hostStatus = async ({ id, did, node }) => {
+    const current = node();
+    if (!current?.repo) return json({ error: "AccountNotFound" }, 404);
+    const operation = await head(did);
+    return json({
+      activated: current.active,
+      validDid:
+        operation?.services.atproto_pds.endpoint === `https://${id}.example`,
+      indexedRecords: current.imported ? 1 : 0,
+      expectedBlobs: (carried.get(did) ?? new Set()).size,
+      importedBlobs: current.blobs.size,
+      repoCommit: String(current.repo.cid),
+    });
+  };
+  const createHostedAccount = async ({ id, did, method, body }) => {
+    const signup = body.plcOp.prev === null;
+    // The destination publishes the signed move; the registration's genesis
+    // is the directory's first entry.
+    if (!signup) await publish(did, body.plcOp);
+    if (afterDirectory.delete(`${id}/${method}`))
+      throw new Error(
+        "Simulated destination failure after the directory write, before its account record",
       );
-      if (claims.aud !== `did:web:${id}.example`)
-        throw new Error("Wrong audience");
-      did = claims.sub;
-    }
-    const admin = `Basic ${Buffer.from(`admin:${credentials[id].adminPassword}`).toString("base64")}`;
-    const body =
-      typeof options.body === "string" ? JSON.parse(options.body) : undefined;
-    did ??=
-      body?.did ??
-      body?.repo ??
-      body?.subject?.did ??
-      param.get("did") ??
-      param.get("repo");
-    const node = () => held.get(`${id}/${did}`);
-    const car = async (repo, storage) =>
-      new Response(await blocksToCarFile(repo.cid, storage.blocks), {
-        headers: { "content-type": "application/vnd.ipld.car" },
-      });
-    const status = async () => {
-      const current = node();
-      if (!current?.repo) return json({ error: "AccountNotFound" }, 404);
-      const operation = await head(did);
-      return json({
-        activated: current.active,
-        validDid:
-          operation?.services.atproto_pds.endpoint === `https://${id}.example`,
-        indexedRecords: current.imported ? 1 : 0,
-        expectedBlobs: (carried.get(did) ?? new Set()).size,
-        importedBlobs: current.blobs.size,
-        repoCommit: String(current.repo.cid),
-      });
-    };
-    let result;
-    if (method === "com.atproto.server.reserveSigningKey") {
+    const key = reserved
+      .get(id)
+      .find((item) => item.did() === body.plcOp.verificationMethods.atproto);
+    if (!key) throw new Error(`No key of ${id} was reserved for ${did}`);
+    const storage = new MemoryBlockstore();
+    held.set(`${id}/${did}`, {
+      handle: body.handle,
+      active: true,
+      // A new actor starts with an empty repository.
+      imported: signup,
+      blobs: new Map(signup ? [[blobCid, blob]] : []),
+      repo: await Repo.create(
+        storage,
+        did,
+        key,
+        signup
+          ? [
+              {
+                action: "create",
+                collection: "app.bsky.feed.post",
+                rkey: "post",
+                record: post,
+              },
+            ]
+          : [],
+      ),
+      storage,
+      key,
+      // The KEM key the account was created with, when its document names one.
+      kem: body.plcOp.verificationMethods.atproto_kem,
+    });
+    if (signup) carried.set(did, new Set([blobCid]));
+    return { accessJwt: "unused", handle: body.handle, did };
+  };
+  // One handler per PDS method. A handler returns a `Response` to answer
+  // directly, or the JSON result that a request in `failures` may still lose.
+  const hostHandlers = {
+    "com.atproto.server.reserveSigningKey": async ({ id }) => {
       const key = await Secp256k1Keypair.create();
       reserved.get(id).push(key);
-      result = { signingKey: key.did() };
-    } else if (method === "com.atproto.server.reserveKemKey") {
+      return { signingKey: key.did() };
+    },
+    "com.atproto.server.reserveKemKey": ({ id, method }) => {
       const key = kemOf.get(id);
       if (!key)
         return json(
@@ -328,82 +364,49 @@ export async function referenceHosts({
           },
           400,
         );
-      result = { kemKey: key.did() };
-    } else if (method === "com.atproto.server.createAccount") {
-      const signup = body.plcOp.prev === null;
-      // The destination publishes the signed move; the registration's genesis
-      // is the directory's first entry.
-      if (!signup) await publish(did, body.plcOp);
-      if (afterDirectory.delete(`${id}/${method}`))
-        throw new Error(
-          "Simulated destination failure after the directory write, before its account record",
-        );
-      const key = reserved
-        .get(id)
-        .find((item) => item.did() === body.plcOp.verificationMethods.atproto);
-      if (!key) throw new Error(`No key of ${id} was reserved for ${did}`);
-      const storage = new MemoryBlockstore();
-      held.set(`${id}/${did}`, {
-        handle: body.handle,
-        active: true,
-        // A new actor starts with an empty repository.
-        imported: signup,
-        blobs: new Map(signup ? [[blobCid, blob]] : []),
-        repo: await Repo.create(
-          storage,
-          did,
-          key,
-          signup
-            ? [
-                {
-                  action: "create",
-                  collection: "app.bsky.feed.post",
-                  rkey: "post",
-                  record: post,
-                },
-              ]
-            : [],
-        ),
-        storage,
-        key,
-        // The KEM key the account was created with, when its document names one.
-        kem: body.plcOp.verificationMethods.atproto_kem,
-      });
-      if (signup) carried.set(did, new Set([blobCid]));
-      result = { accessJwt: "unused", handle: body.handle, did };
-    } else if (method === "com.atproto.repo.describeRepo") {
-      result = { handle: node()?.handle, did, didDoc: {} };
-    } else if (method === "com.atproto.identity.getRecommendedDidCredentials") {
+      return { kemKey: key.did() };
+    },
+    "com.atproto.server.createAccount": createHostedAccount,
+    "com.atproto.repo.describeRepo": ({ did, node }) => ({
+      handle: node()?.handle,
+      did,
+      didDoc: {},
+    }),
+    "com.atproto.identity.getRecommendedDidCredentials": ({ node }) => {
       // The keys the host holds for the account: its repository's and, when
       // it was created with one, its KEM key.
       if (!node()) return json({ error: "AccountNotFound" }, 404);
-      result = {
+      return {
         verificationMethods: {
           atproto: node().key.did(),
           ...(node().kem ? { atproto_kem: node().kem } : {}),
         },
       };
-    } else if (method === "com.atproto.admin.getAccountInfo") {
+    },
+    "com.atproto.admin.getAccountInfo": async ({ id, did, node }) => {
       // Asked once the destination answered, whether or not it holds the actor.
       await afterProbe?.(id);
       if (!node()) return json({ error: "NotFound" }, 400);
-      result = { did, handle: node().handle };
-    } else if (method === "com.atproto.admin.updateSubjectStatus") {
-      if (authorization !== admin) throw new Error("Not the admin credential");
-      if (!node()) return json({ error: "AccountNotFound" }, 404);
-      node().active = !body.deactivated.applied;
-    } else if (method === "com.atproto.admin.deleteAccount") {
-      if (authorization !== admin) throw new Error("Not the admin credential");
-      held.delete(`${id}/${did}`);
-    } else if (method === "com.atproto.admin.updateAccountHandle")
+      return { did, handle: node().handle };
+    },
+    "com.atproto.admin.updateSubjectStatus": (request) => {
+      assertAdmin(request);
+      if (!request.node()) return json({ error: "AccountNotFound" }, 404);
+      request.node().active = !request.body.deactivated.applied;
+    },
+    "com.atproto.admin.deleteAccount": (request) => {
+      assertAdmin(request);
+      held.delete(`${request.id}/${request.did}`);
+    },
+    "com.atproto.admin.updateAccountHandle": ({ node, body }) => {
       node().handle = body.handle;
-    else if (method === "com.atproto.server.checkAccountStatus")
-      return status();
-    else if (method === "com.atproto.sync.getRepo")
-      return car(node().repo, node().storage);
-    else if (method === "com.atproto.sync.listBlobs")
-      result = { cids: [...carried.get(did)] };
-    else if (method === "com.atproto.sync.getBlob") {
+    },
+    "com.atproto.server.checkAccountStatus": hostStatus,
+    "com.atproto.sync.getRepo": ({ node }) => car(node().repo, node().storage),
+    "com.atproto.sync.listBlobs": ({ did }) => ({
+      cids: [...carried.get(did)],
+    }),
+    "com.atproto.sync.getBlob": ({ node, param }) => {
       const bytes = node().blobs.get(param.get("cid"));
       if (!bytes)
         return json(
@@ -411,7 +414,8 @@ export async function referenceHosts({
           400,
         );
       return new Response(bytes, { headers: { "content-type": "text/plain" } });
-    } else if (method === "com.atproto.repo.importRepo") {
+    },
+    "com.atproto.repo.importRepo": async ({ node, options }) => {
       // The authenticated account's repository: a move's new actor, or the
       // retained actor of a return.
       const current = node();
@@ -419,19 +423,53 @@ export async function referenceHosts({
       current.storage = new MemoryBlockstore(parsed.blocks);
       current.repo = await Repo.load(current.storage, parsed.root);
       current.imported = true;
-    } else if (method === "com.atproto.repo.uploadBlob") {
+    },
+    "com.atproto.repo.uploadBlob": async ({ node, options }) => {
       const bytes = Buffer.from(options.body);
       const cid = CID.createV1(0x55, await sha256.digest(bytes)).toString();
       node().blobs.set(cid, bytes);
-      result = { blob: { ref: { $link: cid } } };
-    } else if (method === "com.atproto.repo.applyWrites") {
+      return { blob: { ref: { $link: cid } } };
+    },
+    "com.atproto.repo.applyWrites": async ({ node, body }) => {
       if (body.swapCommit !== String(node().repo.cid))
         return json({ error: "InvalidSwap" }, 400);
       node().repo = await node().repo.applyWrites([], node().key);
-    } else throw new Error(`Unexpected request ${id}/${method}`);
+    },
+  };
+  return async (input, options = {}) => {
+    const url = new URL(input);
+    const id = hosts.find((host) => `${host}.example` === url.hostname);
+    if (!id) throw new Error(`No request may leave the hosts: ${url}`);
+    const method = url.pathname.split("/").at(-1);
+    const authorization = options.headers?.authorization;
+    const param = url.searchParams;
+    const bearer = bearerSubject(id, authorization);
+    const body =
+      typeof options.body === "string" ? JSON.parse(options.body) : undefined;
+    const did =
+      bearer ??
+      body?.did ??
+      body?.repo ??
+      body?.subject?.did ??
+      param.get("did") ??
+      param.get("repo");
+    const handler = hostHandlers[method];
+    if (!handler) throw new Error(`Unexpected request ${id}/${method}`);
+    const reply = await handler({
+      id,
+      did,
+      method,
+      authorization,
+      admin: adminCredential(id),
+      body,
+      options,
+      param,
+      node: () => held.get(`${id}/${did}`),
+    });
+    if (reply instanceof Response) return reply;
     if (failures.delete(`${id}/${method}`))
       throw new Error("Simulated connection loss after upstream commit");
-    return json(result ?? {});
+    return json(reply ?? {});
   };
 }
 
@@ -598,7 +636,7 @@ export async function observedWithInventory(db, did, id, operationId) {
  * what a directory that published the changed operation would have observed.
  */
 export async function publishedAlike(db, did, cid, change) {
-  const [record] = (await db.read("custody_operations")).filter(
+  const record = (await db.read("custody_operations")).find(
     (row) => row.did === did && row.cid === cid,
   );
   await db.update(
@@ -705,7 +743,7 @@ export async function signedFor(f, did, request, { refused } = {}) {
     assert.ok(result?.operation);
     signedOperation = result.operation;
   }
-  const [operation] = (await f.db.read("authority_operations")).filter(
+  const operation = (await f.db.read("authority_operations")).find(
     (row) => !before.has(row.id),
   );
   const history = (await f.db.read("custody_history")).filter(
@@ -740,7 +778,7 @@ export async function moved(t, from, to, moves = {}) {
 
 /** The journal row of the account's move in `migration:history`. */
 export async function movedFacts(db, did) {
-  const [history] = (await db.list("migration:history")).filter(
+  const history = (await db.list("migration:history")).find(
     ({ value }) => value.did === did,
   );
   return { did, history, operationId: history.value.authorityOperationId };
@@ -796,10 +834,11 @@ export async function resigned({ db }, { did, history, operationId }, edit) {
       plcOp: { ...after, sig },
       plcOpCid: next,
     });
+  const oldStep = `create-target:${old}`;
   await db.update(
     "external_operation_attempts",
     { step: `create-target:${next}` },
-    sql`operation_id = ${operationId} AND step = ${`create-target:${old}`}`,
+    sql`operation_id = ${operationId} AND step = ${oldStep}`,
   );
 }
 

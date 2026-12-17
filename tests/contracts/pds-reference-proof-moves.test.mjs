@@ -40,6 +40,33 @@ import {
   world,
 } from "../support/pds-reference-proof-fixture.mjs";
 
+/** The enrollment guard for `host`, counting only references of `kinds`, in a transaction. */
+const transactNoReferences = (f, host, kinds) =>
+  f.db.transact(() => assertNoPdsHostReferences(f.db, host, new Set(kinds)));
+
+/**
+ * With a historical receipt on the returned account, unrelated host `three`
+ * passes, `one` is retention only and `two` refuses as placement.
+ */
+async function assertReceiptOutlivesReturn(f) {
+  await f.guard("three");
+  await f.proof("three");
+  await transactNoReferences(f, "one", ["placement"]);
+  await assert.rejects(
+    transactNoReferences(f, "one", ["placement", "retention"]),
+    EXISTS,
+  );
+  await assert.rejects(transactNoReferences(f, "two", ["placement"]), EXISTS);
+}
+
+/** An unrelated host `three` passes, while `one` and `two` are refused. */
+async function assertOnlyThreeIsFree(f) {
+  await f.guard("three");
+  await f.proof("three");
+  await assert.rejects(f.guard("one"), EXISTS);
+  await assert.rejects(f.guard("two"), EXISTS);
+}
+
 // A move that ended without moving the account: refused at admission, or
 // abandoned before it started.
 
@@ -505,10 +532,7 @@ test("after a move refused at admission an unrelated host passes, and the source
   await t.test("the destination holds an account", async (sub) => {
     const f = await refusedWorld(sub, "one", "two");
     assert.equal(f.history.value.placementRefused, true);
-    await f.guard("three");
-    await f.proof("three");
-    await assert.rejects(f.guard("one"), EXISTS);
-    await assert.rejects(f.guard("two"), EXISTS);
+    await assertOnlyThreeIsFree(f);
     assert.deepEqual(await referencesOf(f), {
       [f.signups.one.operationId]: ["placement one"],
       [f.signups.two.operationId]: ["placement two"],
@@ -571,10 +595,7 @@ test("after a drain's move was abandoned following a cancel, with its custody ob
       .state,
     "abandoned",
   );
-  await f.guard("three");
-  await f.proof("three");
-  await assert.rejects(f.guard("one"), EXISTS);
-  await assert.rejects(f.guard("two"), EXISTS);
+  await assertOnlyThreeIsFree(f);
 });
 
 test("after the dead end was abandoned an unrelated host passes", async (t) => {
@@ -1049,10 +1070,7 @@ test("after a return A→B→A an unrelated host passes; A is the placement and 
   assert.equal(back.value.retainedPublicationCid, back.value.plcOpCid);
   // The move before the return lost the account's operations row to it.
   assert.equal((await f.db.list("migration:operations")).length, 1);
-  await f.guard("three");
-  await f.proof("three");
-  await assert.rejects(f.guard("one"), EXISTS);
-  await assert.rejects(f.guard("two"), EXISTS);
+  await assertOnlyThreeIsFree(f);
   assert.deepEqual(await referencesOf(f), {
     [f.signups.one.operationId]: ["placement one"],
     [f.signups.two.operationId]: ["placement two"],
@@ -1084,10 +1102,7 @@ test("after a return to a former host that is not the signup's an unrelated host
   assert.equal(back.value.kemKey, undefined);
   assert.equal(typeof again.value.returnIntent.kemKey, "string");
   assert.equal(again.value.returnIntent.priorOperationId, back.key);
-  await f.guard("three");
-  await f.proof("three");
-  await assert.rejects(f.guard("one"), EXISTS);
-  await assert.rejects(f.guard("two"), EXISTS);
+  await assertOnlyThreeIsFree(f);
 });
 
 test("after a repaired destination creation A→B an unrelated host passes; B is the placement and A keeps the inactive copy", async (t) => {
@@ -1465,18 +1480,10 @@ async function assertDeletedAccountRetires(f, hostId, releaseKey) {
 
   // Both the deleted account row and its placing reservation classify as retention.
   await assert.rejects(
-    f.db.transact(() =>
-      assertNoPdsHostReferences(
-        f.db,
-        hostId,
-        new Set(["placement", "retention"]),
-      ),
-    ),
+    transactNoReferences(f, hostId, ["placement", "retention"]),
     EXISTS,
   );
-  await f.db.transact(() =>
-    assertNoPdsHostReferences(f.db, hostId, new Set(["placement"])),
-  );
+  await transactNoReferences(f, hostId, ["placement"]);
 
   const before = await retention.status(hostId);
   assert.equal(before.references, "blocked");
@@ -1543,12 +1550,7 @@ test("persisted departure holds emit a placement reference, refuse moveForDrain,
   // Unrelated host passes; source host is refused even when only `placement` refuses.
   await f.guard("three");
   await f.proof("three");
-  await assert.rejects(
-    f.db.transact(() =>
-      assertNoPdsHostReferences(f.db, "one", new Set(["placement"])),
-    ),
-    EXISTS,
-  );
+  await assert.rejects(transactNoReferences(f, "one", ["placement"]), EXISTS);
 
   // moveForDrain refuses a held account with DrainAccountIneligible and writes no journal row.
   const transferId = "drain-held-move";
@@ -1715,27 +1717,7 @@ test("historical account_departures receipts decode on returned accounts while m
     },
     sql`did = ${did}`,
   );
-  await f.guard("three");
-  await f.proof("three");
-  await f.db.transact(() =>
-    assertNoPdsHostReferences(f.db, "one", new Set(["placement"])),
-  );
-  await assert.rejects(
-    f.db.transact(() =>
-      assertNoPdsHostReferences(
-        f.db,
-        "one",
-        new Set(["placement", "retention"]),
-      ),
-    ),
-    EXISTS,
-  );
-  await assert.rejects(
-    f.db.transact(() =>
-      assertNoPdsHostReferences(f.db, "two", new Set(["placement"])),
-    ),
-    EXISTS,
-  );
+  await assertReceiptOutlivesReturn(f);
   // Tampering host revision or URL on a different-host return still fails closed.
   await refusedThen(
     f,
@@ -1778,12 +1760,7 @@ test("historical account_departures receipts decode on returned accounts while m
   // passes, and `one` refuses as `placement` (not separate retention).
   await f.guard("three");
   await f.proof("three");
-  await assert.rejects(
-    f.db.transact(() =>
-      assertNoPdsHostReferences(f.db, "one", new Set(["placement"])),
-    ),
-    EXISTS,
-  );
+  await assert.rejects(transactNoReferences(f, "one", ["placement"]), EXISTS);
 
   // Move the returned account from `one` to `two` via a real managed move (gen 3),
   // exercising a historical gen-1 receipt whose source_host_id (`one`) differs from
@@ -1796,27 +1773,7 @@ test("historical account_departures receipts decode on returned accounts while m
   assert.equal(movedRow.pds_id, "two");
   assert.equal(movedRow.hosting_generation, 3);
   const movedData = JSON.parse(movedRow.data);
-  await f.guard("three");
-  await f.proof("three");
-  await f.db.transact(() =>
-    assertNoPdsHostReferences(f.db, "one", new Set(["placement"])),
-  );
-  await assert.rejects(
-    f.db.transact(() =>
-      assertNoPdsHostReferences(
-        f.db,
-        "one",
-        new Set(["placement", "retention"]),
-      ),
-    ),
-    EXISTS,
-  );
-  await assert.rejects(
-    f.db.transact(() =>
-      assertNoPdsHostReferences(f.db, "two", new Set(["placement"])),
-    ),
-    EXISTS,
-  );
+  await assertReceiptOutlivesReturn(f);
 
   // Tampering cases fail closed as UNMAPPED.
   const alterations = {
@@ -1881,9 +1838,7 @@ test("deleted and superseded held accounts decode cleanly for unrelated hosts wh
       await f.guard("three");
       await f.proof("three");
       await assert.rejects(
-        f.db.transact(() =>
-          assertNoPdsHostReferences(f.db, "one", new Set(["placement"])),
-        ),
+        transactNoReferences(f, "one", ["placement"]),
         EXISTS,
       );
     });

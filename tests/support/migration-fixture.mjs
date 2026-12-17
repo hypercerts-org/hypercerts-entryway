@@ -321,41 +321,307 @@ export async function fixture(
     failures: new Map(),
     calls: [],
   };
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (input, init = {}) => {
-    const url = new URL(input);
-    const pds = hosts.find((p) => new URL(p.internalUrl).host === url.host);
-    assert.ok(pds, "No request may leave the configured PDS allowlist");
-    const node =
-      pds.id === "pds1"
-        ? state.source
-        : pds.id === "pds2"
-          ? state.target
-          : state.third;
-    const method = url.pathname.split("/").at(-1);
-    state.calls.push(`${pds.id}/${method}`);
-    const authorization = init.headers?.authorization;
-    if (authorization?.startsWith("Bearer ")) {
-      const { payload, protectedHeader } = await jwtVerify(
-        authorization.slice(7),
-        publicKey,
-        {
-          audience: pds.did,
-          issuer: config.issuer,
-        },
+  const hostRole = (pds) => {
+    if (pds.id === "pds1") return "source";
+    if (pds.id === "pds2") return "target";
+    return "third";
+  };
+  const hostKeys = { source: sourceKey, target: targetKey, third: thirdKey };
+  const invalidSwap = () =>
+    Response.json({ error: "InvalidSwap" }, { status: 400 });
+  const savedOperation = () =>
+    db.get("migration:operations", `migrate:${row.did}`);
+  // A return that has retained its publication and imported blobs, but has not
+  // yet activated the original host.
+  const returnActivationPending = async () => {
+    const saved = await savedOperation();
+    return Boolean(
+      saved?.retainedPublicationCid && saved.phase === "blobs-imported",
+    );
+  };
+  const verifyBearer = async (authorization, pds) => {
+    const { payload, protectedHeader } = await jwtVerify(
+      authorization.slice(7),
+      publicKey,
+      {
+        audience: pds.did,
+        issuer: config.issuer,
+      },
+    );
+    assert.equal(payload.sub, row.did);
+    assert.equal(payload.scope, "com.atproto.access");
+    assert.equal(protectedHeader.typ, "at+jwt");
+    assert.ok(payload.exp - payload.iat <= 60);
+  };
+  const sourceStatusFaults = async (node) => {
+    if (state.failures.get("source-freeze-noop")) node.active = true;
+    if (!state.target.active) return;
+    if (state.failures.get("retained-source-active")) node.active = true;
+    if (state.failures.get("retained-source-changed"))
+      node.commit = "unexpected-retained-commit";
+    if (state.failures.get("target-changed-after-verification"))
+      state.target.commit = "foreign-target-head";
+    if (state.failures.get("plc-changed-after-verification"))
+      currentOp = await accounts.plcSigner.signManagedMove(
+        currentOp,
+        { repositoryKey: sourceKey.did(), kemKey: undefined },
+        hosts[0].url,
+        async () => {},
       );
-      assert.equal(payload.sub, row.did);
-      assert.equal(payload.scope, "com.atproto.access");
-      assert.equal(protectedHeader.typ, "at+jwt");
-      assert.ok(payload.exp - payload.iat <= 60);
+  };
+  const observeTargetProbe = async () => {
+    const attempts = await db.read("external_operation_attempts");
+    state.probeMarkedBeforeRequest = attempts.some(
+      (attempt) =>
+        attempt.step === "probe-target" && attempt.state === "dispatched",
+    );
+    if (state.failures.get("probe-loss")) {
+      state.failures.delete("probe-loss");
+      throw new Error("fixture response lost");
     }
-    const body = typeof init.body === "string" ? JSON.parse(init.body) : null;
-    let result = {};
-    if (method === "com.atproto.server.reserveSigningKey")
-      result = {
-        signingKey: pds.id === "pds3" ? thirdKey.did() : targetKey.did(),
-      };
-    else if (method === "com.atproto.server.reserveKemKey") {
+    if (drainAfterProbe) {
+      await registryLifecycle.transition(
+        "pds2",
+        "drain",
+        1,
+        1,
+        "drain-after-probe",
+      );
+      drainAfterProbe = false;
+    }
+  };
+  const drainSourceDuringReturnProbe = async () => {
+    if (!state.failures.get("drain-return-probe")) return;
+    state.failures.delete("drain-return-probe");
+    await registryLifecycle.transition(
+      "pds1",
+      "drain",
+      1,
+      1,
+      "drain-return-probe",
+    );
+  };
+  const sourceQualificationFaults = async () => {
+    if (
+      state.failures.get("pause-before-return-activation") &&
+      (await returnActivationPending())
+    ) {
+      state.failures.delete("pause-before-return-activation");
+      throw new Error("restart before return activation");
+    }
+    if (state.failures.get("foreign-plc-before-activation")) {
+      state.failures.delete("foreign-plc-before-activation");
+      currentOp = await accounts.plcSigner.signManagedMove(
+        currentOp,
+        { repositoryKey: targetKey.did(), kemKey: undefined },
+        hosts[1].url,
+        async () => {},
+      );
+    }
+    const statusCount = state.failures.get("qualification-status-count");
+    if (statusCount !== undefined)
+      state.failures.set("qualification-status-count", statusCount + 1);
+    if (
+      state.failures.get("expire-blob-lease") &&
+      state.failures.get("qualification-status-count") === 3
+    )
+      await db.update(
+        "authority_operations",
+        { lease_expires_at: 0 },
+        eq(
+          db.tables.authority_operations.id,
+          accounts.ownership.currentClaim.operationId,
+        ),
+      );
+  };
+  const sourceActivated = (node) =>
+    node.active ||
+    (state.failures.get("qualification-status-count") === 2 &&
+      state.failures.get("disqualify-blob"));
+  const recordLateStatus = async (result) => {
+    const lateStatuses = state.failures.get("late-incomplete-statuses");
+    if (!lateStatuses || !(await returnActivationPending())) return;
+    if (lateStatuses.length > 0) result.importedBlobs = 0;
+    lateStatuses.push({ ...result });
+  };
+  const accountStatus = async (pds, node) => {
+    const result = {
+      activated: pds.id === "pds1" ? sourceActivated(node) : node.active,
+      validDid:
+        currentOp.services.atproto_pds.endpoint === new URL(pds.url).origin,
+      indexedRecords: node.imported ? 1 : 0,
+      expectedBlobs: node.references.size,
+      importedBlobs: node.blobs.size,
+      repoCommit: node.commit,
+    };
+    if (pds.id === "pds1") await recordLateStatus(result);
+    return result;
+  };
+  const repoCar = async (role) => {
+    if (role === "source") return car;
+    if (role === "target")
+      return blocksToCarFile(targetRepo.cid, targetStorage.blocks);
+    return blocksToCarFile(thirdRepo.cid, thirdStorage.blocks);
+  };
+  const missingBlob = () =>
+    Response.json(
+      {
+        error: "InvalidRequest",
+        message: state.failures.get("blob-unrelated-error")
+          ? "Other failure"
+          : "Blob not found",
+      },
+      { status: 400 },
+    );
+  const createHostAccount = async (node, body) => {
+    assert.equal(node.exists, false);
+    await plc.assureValidSig([rotation.did()], body.plcOp);
+    assert.equal(body.plcOp.prev, (await cidForCbor(currentOp)).toString());
+    const persisted = await savedOperation();
+    assert.deepEqual(
+      persisted.plcOp,
+      body.plcOp,
+      "Signed operation must be durable before PLC publication",
+    );
+    currentOp = body.plcOp;
+    audit.push(body.plcOp);
+    if (state.failures.get("target-create-after-plc")) {
+      state.failures.delete("target-create-after-plc");
+      throw new Error(
+        "Simulated failure after PLC commit before account record",
+      );
+    }
+    node.exists = true;
+    node.active = true;
+  };
+  const storeImportedRepo = async (pds, imported, parsed) => {
+    if (pds.id === "pds1") {
+      car = imported;
+    } else if (pds.id === "pds2") {
+      assert.deepEqual(imported, car);
+      targetStorage = new MemoryBlockstore(parsed.blocks);
+      targetRepo = await Repo.load(targetStorage, parsed.root);
+    } else {
+      thirdStorage = new MemoryBlockstore(parsed.blocks);
+      thirdRepo = await Repo.load(thirdStorage, parsed.root);
+    }
+  };
+  // The host whose references an import copies.
+  const importSource = (pds) => {
+    if (pds.id === "pds3") return state.target;
+    if (pds.id === "pds2") return state.source;
+    const thirdOrigin = new URL(hosts[2]?.url ?? hosts[1].url).origin;
+    const movedToThird =
+      currentOp.services.atproto_pds.endpoint === thirdOrigin && thirdHost;
+    return movedToThird ? state.third : state.target;
+  };
+  const addReturnHistorySuccessor = async () => {
+    const saved = await savedOperation();
+    const prior = await db.get(
+      "migration:history",
+      saved.returnIntent.priorOperationId,
+    );
+    const successor = {
+      ...prior,
+      id: crypto.randomUUID(),
+      completedAt: new Date(Date.parse(prior.completedAt) + 1000).toISOString(),
+    };
+    await db.set("migration:history", successor.id, successor);
+  };
+  const sourceImportFaults = async () => {
+    if (state.failures.get("change-return-history")) {
+      state.failures.delete("change-return-history");
+      await addReturnHistorySuccessor();
+    }
+    if (state.failures.get("watch-qualification"))
+      state.failures.set("qualification-status-count", 0);
+  };
+  const importRepo = async (pds, node, init) => {
+    assert.equal(node.active, false);
+    node.imported = true;
+    const imported = Buffer.from(init.body);
+    const parsed = await readCarWithRoot(imported);
+    await storeImportedRepo(pds, imported, parsed);
+    node.references = new Set(importSource(pds).references);
+    node.commit = String(parsed.root);
+    if (pds.id === "pds1") await sourceImportFaults();
+  };
+  const uploadBlob = async (node, init) => {
+    const bytes = Buffer.from(init.body);
+    const uploadedCid = CID.createV1(
+      0x55,
+      await sha256.digest(bytes),
+    ).toString();
+    if (!state.failures.get("drop-blob-upload"))
+      node.blobs.set(uploadedCid, bytes);
+    node.blob = true;
+    if (state.failures.get("source-active-after-import"))
+      state.source.active = true;
+    if (state.failures.get("source-changed-after-import"))
+      state.source.commit = "foreign-head";
+    return { blob: { ref: { $link: uploadedCid } } };
+  };
+  const concurrentTargetUpdate = async (node) => {
+    targetRepo = await targetRepo.applyWrites(
+      [
+        {
+          action: "update",
+          collection: "app.bsky.feed.post",
+          rkey: "snapshot-record",
+          record: {
+            $type: "app.bsky.feed.post",
+            text: "concurrent different content",
+            createdAt: "2026-10-06T00:00:00Z",
+          },
+        },
+      ],
+      targetKey,
+    );
+    node.commit = targetRepo.cid.toString();
+  };
+  const emptyWriters = {
+    async source(node, body) {
+      const parsed = await readCarWithRoot(car);
+      const storage = new MemoryBlockstore(parsed.blocks);
+      let repo = await Repo.load(storage, parsed.root);
+      if (body.swapCommit !== String(repo.cid)) return invalidSwap();
+      repo = await repo.applyWrites([], sourceKey);
+      car = Buffer.from(await blocksToCarFile(repo.cid, storage.blocks));
+      node.commit = String(repo.cid);
+    },
+    async third(node, body) {
+      if (body.swapCommit !== thirdRepo.cid.toString()) return invalidSwap();
+      thirdRepo = await thirdRepo.applyWrites([], thirdKey);
+      node.commit = thirdRepo.cid.toString();
+    },
+    async target(node, body) {
+      if (body.swapCommit !== targetRepo.cid.toString()) return invalidSwap();
+      if (state.failures.get("empty-write-noop")) return;
+      targetRepo = await targetRepo.applyWrites([], targetKey);
+      node.commit = targetRepo.cid.toString();
+    },
+  };
+  const applyEmptyWrite = async ({ role, node, body }) => {
+    assert.deepEqual(body.writes, []);
+    assert.ok(node.active && node.imported && node.blob);
+    if (state.failures.get("before-empty-write")) {
+      state.failures.delete("before-empty-write");
+      throw new Error("Simulated empty write before dispatch completion");
+    }
+    if (state.failures.get("same-count-during-empty-write")) {
+      state.failures.delete("same-count-during-empty-write");
+      await concurrentTargetUpdate(node);
+    }
+    return emptyWriters[role](node, body);
+  };
+  // One handler per PDS method. A handler returns a `Response` to answer
+  // directly, or the JSON result that the connection-loss fault may still
+  // interrupt.
+  const hostHandlers = {
+    "com.atproto.server.reserveSigningKey": ({ pds }) => ({
+      signingKey: pds.id === "pds3" ? thirdKey.did() : targetKey.did(),
+    }),
+    "com.atproto.server.reserveKemKey": ({ pds }) => {
       // 0.5.36-like hosts have no such method; a test sets `state.kem` for a
       // 0.6.0-like destination or a failing reply.
       const reply = state.kem?.[pds.id] ?? {
@@ -366,171 +632,56 @@ export async function fixture(
         },
       };
       return Response.json(reply.body, { status: reply.status ?? 200 });
-    } else if (method === "com.atproto.admin.updateSubjectStatus") {
-      assert.equal(
-        authorization,
-        `Basic ${Buffer.from(`admin:${pds.adminPassword}`).toString("base64")}`,
+    },
+    "com.atproto.admin.updateSubjectStatus": async ({
+      pds,
+      node,
+      body,
+      authorization,
+    }) => {
+      const credentials = Buffer.from(`admin:${pds.adminPassword}`).toString(
+        "base64",
       );
+      assert.equal(authorization, `Basic ${credentials}`);
       assert.ok(node.exists);
       node.active = !body.deactivated.applied;
-      if (pds.id === "pds1" && state.failures.get("source-freeze-noop"))
-        node.active = true;
-      if (pds.id === "pds1" && state.target.active) {
-        if (state.failures.get("retained-source-active")) node.active = true;
-        if (state.failures.get("retained-source-changed"))
-          node.commit = "unexpected-retained-commit";
-        if (state.failures.get("target-changed-after-verification"))
-          state.target.commit = "foreign-target-head";
-        if (state.failures.get("plc-changed-after-verification"))
-          currentOp = await accounts.plcSigner.signManagedMove(
-            currentOp,
-            { repositoryKey: sourceKey.did(), kemKey: undefined },
-            hosts[0].url,
-            async () => {},
-          );
-      }
-    } else if (method === "com.atproto.admin.getAccountInfo") {
-      if (pds.id === "pds1" && state.failures.get("drain-return-probe")) {
-        state.failures.delete("drain-return-probe");
-        await registryLifecycle.transition(
-          "pds1",
-          "drain",
-          1,
-          1,
-          "drain-return-probe",
-        );
-      }
-      if (pds.id === "pds2") {
-        const attempts = await db.read("external_operation_attempts");
-        state.probeMarkedBeforeRequest = attempts.some(
-          (attempt) =>
-            attempt.step === "probe-target" && attempt.state === "dispatched",
-        );
-        if (state.failures.get("probe-loss")) {
-          state.failures.delete("probe-loss");
-          throw new Error("fixture response lost");
-        }
-        if (drainAfterProbe) {
-          await registryLifecycle.transition(
-            "pds2",
-            "drain",
-            1,
-            1,
-            "drain-after-probe",
-          );
-          drainAfterProbe = false;
-        }
-      }
+      if (pds.id === "pds1") await sourceStatusFaults(node);
+    },
+    "com.atproto.admin.getAccountInfo": async ({ pds, node }) => {
+      if (pds.id === "pds1") await drainSourceDuringReturnProbe();
+      if (pds.id === "pds2") await observeTargetProbe();
       if (!node.exists)
         return Response.json({ error: "NotFound" }, { status: 400 });
-      result = { did: row.did, handle: row.handle };
-    } else if (method === "com.atproto.server.checkAccountStatus") {
-      if (
-        pds.id === "pds1" &&
-        state.failures.get("pause-before-return-activation")
-      ) {
-        const saved = await db.get(
-          "migration:operations",
-          `migrate:${row.did}`,
-        );
-        if (saved?.retainedPublicationCid && saved.phase === "blobs-imported") {
-          state.failures.delete("pause-before-return-activation");
-          throw Error("restart before return activation");
-        }
-      }
-      if (
-        pds.id === "pds1" &&
-        state.failures.get("foreign-plc-before-activation")
-      ) {
-        state.failures.delete("foreign-plc-before-activation");
-        currentOp = await accounts.plcSigner.signManagedMove(
-          currentOp,
-          { repositoryKey: targetKey.did(), kemKey: undefined },
-          hosts[1].url,
-          async () => {},
-        );
-      }
-      if (
-        pds.id === "pds1" &&
-        state.failures.get("qualification-status-count") !== undefined
-      )
-        state.failures.set(
-          "qualification-status-count",
-          state.failures.get("qualification-status-count") + 1,
-        );
-      if (
-        pds.id === "pds1" &&
-        state.failures.get("expire-blob-lease") &&
-        state.failures.get("qualification-status-count") === 3
-      )
-        await db.update(
-          "authority_operations",
-          { lease_expires_at: 0 },
-          eq(
-            db.tables.authority_operations.id,
-            accounts.ownership.currentClaim.operationId,
-          ),
-        );
+      return { did: row.did, handle: row.handle };
+    },
+    "com.atproto.server.checkAccountStatus": async ({ pds, node }) => {
+      if (pds.id === "pds1") await sourceQualificationFaults();
       if (!node.exists)
         return Response.json({ error: "AccountNotFound" }, { status: 404 });
-      result = {
-        activated:
-          node.active ||
-          (pds.id === "pds1" &&
-            state.failures.get("qualification-status-count") === 2 &&
-            state.failures.get("disqualify-blob")),
-        validDid:
-          currentOp.services.atproto_pds.endpoint === new URL(pds.url).origin,
-        indexedRecords: node.imported ? 1 : 0,
-        expectedBlobs: node.references.size,
-        importedBlobs: node.blobs.size,
-        repoCommit: node.commit,
-      };
-      const lateStatuses = state.failures.get("late-incomplete-statuses");
-      if (pds.id === "pds1" && lateStatuses) {
-        const saved = await db.get(
-          "migration:operations",
-          `migrate:${row.did}`,
-        );
-        if (saved?.retainedPublicationCid && saved.phase === "blobs-imported") {
-          if (lateStatuses.length > 0) result.importedBlobs = 0;
-          lateStatuses.push({ ...result });
-        }
-      }
-    } else if (method === "com.atproto.identity.getRecommendedDidCredentials") {
-      result = {
-        verificationMethods: {
-          atproto:
-            pds.id === "pds1"
-              ? sourceKey.did()
-              : pds.id === "pds2"
-                ? targetKey.did()
-                : thirdKey.did(),
-          // A host whose account holds a KEM key names it, as a 0.6.0 PDS does.
-          ...(state.credentialsKem?.[pds.id]
-            ? { atproto_kem: state.credentialsKem[pds.id] }
-            : {}),
-        },
-      };
-    } else if (method === "com.atproto.sync.getRepo") {
-      return new Response(
-        pds.id === "pds1"
-          ? car
-          : pds.id === "pds2"
-            ? await blocksToCarFile(targetRepo.cid, targetStorage.blocks)
-            : await blocksToCarFile(thirdRepo.cid, thirdStorage.blocks),
-        {
-          headers: { "content-type": "application/vnd.ipld.car" },
-        },
-      );
-    } else if (method === "com.atproto.sync.listBlobs") {
+      return accountStatus(pds, node);
+    },
+    "com.atproto.identity.getRecommendedDidCredentials": ({ pds, role }) => ({
+      verificationMethods: {
+        atproto: hostKeys[role].did(),
+        // A host whose account holds a KEM key names it, as a 0.6.0 PDS does.
+        ...(state.credentialsKem?.[pds.id]
+          ? { atproto_kem: state.credentialsKem[pds.id] }
+          : {}),
+      },
+    }),
+    "com.atproto.sync.getRepo": async ({ role }) =>
+      new Response(await repoCar(role), {
+        headers: { "content-type": "application/vnd.ipld.car" },
+      }),
+    "com.atproto.sync.listBlobs": ({ node, url }) => {
       const cids = [...node.references];
       const offset = Number(url.searchParams.get("cursor") ?? 0);
-      result = {
+      return {
         cids: cids.slice(offset, offset + 1),
         ...(offset + 1 < cids.length ? { cursor: String(offset + 1) } : {}),
       };
-    } else if (method === "com.atproto.sync.getBlob") {
+    },
+    "com.atproto.sync.getBlob": ({ pds, node, url }) => {
       const bytes = node.blobs.get(url.searchParams.get("cid"));
       if (
         pds.id === "pds1" &&
@@ -538,157 +689,46 @@ export async function fixture(
         state.failures.get("watch-qualification")
       )
         state.failures.set("qualification-status-count", 0);
-      if (!bytes) {
-        if (state.failures.get("blob-unrelated-error"))
-          return Response.json(
-            { error: "InvalidRequest", message: "Other failure" },
-            { status: 400 },
-          );
-        return Response.json(
-          { error: "InvalidRequest", message: "Blob not found" },
-          { status: 400 },
-        );
-      }
+      if (!bytes) return missingBlob();
       return new Response(bytes, { headers: { "content-type": "text/plain" } });
-    } else if (method === "com.atproto.server.createAccount") {
-      assert.equal(node.exists, false);
-      await plc.assureValidSig([rotation.did()], body.plcOp);
-      assert.equal(body.plcOp.prev, (await cidForCbor(currentOp)).toString());
-      const persisted = await db.get(
-        "migration:operations",
-        `migrate:${row.did}`,
-      );
-      assert.deepEqual(
-        persisted.plcOp,
-        body.plcOp,
-        "Signed operation must be durable before PLC publication",
-      );
-      currentOp = body.plcOp;
-      audit.push(body.plcOp);
-      if (state.failures.get("target-create-after-plc")) {
-        state.failures.delete("target-create-after-plc");
-        throw new Error(
-          "Simulated failure after PLC commit before account record",
-        );
-      }
-      node.exists = true;
-      node.active = true;
-    } else if (method === "com.atproto.repo.importRepo") {
-      assert.equal(node.active, false);
-      node.imported = true;
-      const imported = Buffer.from(init.body);
-      const parsed = await readCarWithRoot(imported);
-      if (pds.id === "pds1") {
-        car = imported;
-      } else if (pds.id === "pds2") {
-        assert.deepEqual(imported, car);
-        targetStorage = new MemoryBlockstore(parsed.blocks);
-        targetRepo = await Repo.load(targetStorage, parsed.root);
-      } else {
-        thirdStorage = new MemoryBlockstore(parsed.blocks);
-        thirdRepo = await Repo.load(thirdStorage, parsed.root);
-      }
-      const currentSource =
-        pds.id === "pds3"
-          ? state.target
-          : pds.id === "pds2"
-            ? state.source
-            : currentOp.services.atproto_pds.endpoint ===
-                  new URL(hosts[2]?.url ?? hosts[1].url).origin && thirdHost
-              ? state.third
-              : state.target;
-      node.references = new Set(currentSource.references);
-      node.commit = String(parsed.root);
-      if (pds.id === "pds1" && state.failures.get("change-return-history")) {
-        state.failures.delete("change-return-history");
-        const saved = await db.get(
-          "migration:operations",
-          `migrate:${row.did}`,
-        );
-        const prior = await db.get(
-          "migration:history",
-          saved.returnIntent.priorOperationId,
-        );
-        const successor = {
-          ...prior,
-          id: crypto.randomUUID(),
-          completedAt: new Date(
-            Date.parse(prior.completedAt) + 1000,
-          ).toISOString(),
-        };
-        await db.set("migration:history", successor.id, successor);
-      }
-      if (pds.id === "pds1" && state.failures.get("watch-qualification"))
-        state.failures.set("qualification-status-count", 0);
-    } else if (method === "com.atproto.repo.uploadBlob") {
-      const bytes = Buffer.from(init.body);
-      const uploadedCid = CID.createV1(
-        0x55,
-        await sha256.digest(bytes),
-      ).toString();
-      if (!state.failures.get("drop-blob-upload"))
-        node.blobs.set(uploadedCid, bytes);
-      node.blob = true;
-      if (state.failures.get("source-active-after-import"))
-        state.source.active = true;
-      if (state.failures.get("source-changed-after-import"))
-        state.source.commit = "foreign-head";
-      result = { blob: { ref: { $link: uploadedCid } } };
-    } else if (method === "com.atproto.repo.applyWrites") {
-      assert.deepEqual(body.writes, []);
-      assert.ok(node.active && node.imported && node.blob);
-      if (state.failures.get("before-empty-write")) {
-        state.failures.delete("before-empty-write");
-        throw new Error("Simulated empty write before dispatch completion");
-      }
-      if (state.failures.get("same-count-during-empty-write")) {
-        state.failures.delete("same-count-during-empty-write");
-        targetRepo = await targetRepo.applyWrites(
-          [
-            {
-              action: "update",
-              collection: "app.bsky.feed.post",
-              rkey: "snapshot-record",
-              record: {
-                $type: "app.bsky.feed.post",
-                text: "concurrent different content",
-                createdAt: "2026-10-06T00:00:00Z",
-              },
-            },
-          ],
-          targetKey,
-        );
-        node.commit = targetRepo.cid.toString();
-      }
-      if (pds.id === "pds1") {
-        const parsed = await readCarWithRoot(car);
-        const storage = new MemoryBlockstore(parsed.blocks);
-        let repo = await Repo.load(storage, parsed.root);
-        if (body.swapCommit !== String(repo.cid))
-          return Response.json({ error: "InvalidSwap" }, { status: 400 });
-        repo = await repo.applyWrites([], sourceKey);
-        car = Buffer.from(await blocksToCarFile(repo.cid, storage.blocks));
-        node.commit = String(repo.cid);
-      } else if (pds.id === "pds3") {
-        if (body.swapCommit !== thirdRepo.cid.toString())
-          return Response.json({ error: "InvalidSwap" }, { status: 400 });
-        thirdRepo = await thirdRepo.applyWrites([], thirdKey);
-        node.commit = thirdRepo.cid.toString();
-      } else {
-        if (body.swapCommit !== targetRepo.cid.toString())
-          return Response.json({ error: "InvalidSwap" }, { status: 400 });
-        if (!state.failures.get("empty-write-noop")) {
-          targetRepo = await targetRepo.applyWrites([], targetKey);
-          node.commit = targetRepo.cid.toString();
-        }
-      }
-    } else throw new Error(`Unexpected request ${method}`);
+    },
+    "com.atproto.server.createAccount": ({ node, body }) =>
+      createHostAccount(node, body),
+    "com.atproto.repo.importRepo": ({ pds, node, init }) =>
+      importRepo(pds, node, init),
+    "com.atproto.repo.uploadBlob": ({ node, init }) => uploadBlob(node, init),
+    "com.atproto.repo.applyWrites": applyEmptyWrite,
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(input);
+    const pds = hosts.find((p) => new URL(p.internalUrl).host === url.host);
+    assert.ok(pds, "No request may leave the configured PDS allowlist");
+    const role = hostRole(pds);
+    const method = url.pathname.split("/").at(-1);
+    state.calls.push(`${pds.id}/${method}`);
+    const authorization = init.headers?.authorization;
+    if (authorization?.startsWith("Bearer "))
+      await verifyBearer(authorization, pds);
+    const body = typeof init.body === "string" ? JSON.parse(init.body) : null;
+    const handler = hostHandlers[method];
+    if (!handler) throw new Error(`Unexpected request ${method}`);
+    const reply = await handler({
+      pds,
+      role,
+      node: state[role],
+      url,
+      init,
+      body,
+      authorization,
+    });
+    if (reply instanceof Response) return reply;
     const key = `${pds.id}/${method}`;
     if (state.failures.get(key)) {
       state.failures.delete(key);
       throw new Error("Simulated connection loss after upstream commit");
     }
-    return Response.json(result);
+    return Response.json(reply ?? {});
   };
   const f = {
     db,
@@ -911,7 +951,7 @@ export async function fixture(
         async recordObservation(observation) {
           await custody.recordObservation(observation);
           if (state.failures.get("custody-after-write"))
-            throw Error("custody commit fault");
+            throw new Error("custody commit fault");
         },
       },
       transfers: {
@@ -978,11 +1018,15 @@ export const drainMove = (f, overrides = {}) => ({
   ...overrides,
 });
 
-export const userMove = (f) => ({
+export const userMove = (f, pdsId = "pds2") => ({
   did: f.row.did,
-  pdsId: "pds2",
+  pdsId,
   token: "migration-proof",
 });
+
+/** The user's own move of the account to `pdsId`, with the fixture's proof. */
+export const importAccountTo = (f, pdsId = "pds2") =>
+  f.migration.importAccount(f.actor, userMove(f, pdsId));
 
 export const effects = async (f) =>
   JSON.stringify({
