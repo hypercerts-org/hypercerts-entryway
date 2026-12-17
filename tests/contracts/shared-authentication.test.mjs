@@ -361,6 +361,63 @@ test("resending replaces same-timestamp sign-in proofs without invalidating othe
   );
 });
 
+test("sign-in codes follow the live policy and earlier codes stay verifiable after it changes", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  const mail = createMailFeature({
+    outbox: createMailOutbox(db),
+    transport: {
+      async deliver(message) {
+        const otp = /Use ([A-Z0-9]+) to/.exec(message.text)?.[1];
+        await db.set("fixture:mail", message.recipient, { otp });
+      },
+    },
+  });
+  const settings = {};
+  const authentication = await createBetterAuthAuthentication({
+    db,
+    config: {
+      issuer: "https://entryway.example.test",
+      betterAuthSecret: "contract-only-authentication-secret-long-enough",
+    },
+    mail,
+    runtimeSettingsStore: { getSetting: async (key) => settings[key] },
+  });
+  const issued = async (email) => {
+    await authentication.sendSignInCode(email);
+    return (await db.get("fixture:mail", email)).otp;
+  };
+  const early = "early@example.test";
+  const earlyCode = await issued(early);
+  assert.match(earlyCode, /^\d{8}$/, "defaults apply when nothing is stored");
+
+  Object.assign(settings, { otpLength: 6, otpCharset: "alphanumeric" });
+  const late = "late@example.test";
+  const lateCode = await issued(late);
+  assert.match(lateCode, /^[A-Z0-9]{6}$/);
+
+  settings.otpLength = 4;
+  settings.otpCharset = "numeric";
+  assert.equal(
+    (await authentication.verifySignInCode({ email: early, otp: earlyCode }))
+      .ok,
+    true,
+    "an eight-digit code issued before the change still verifies",
+  );
+  assert.equal(
+    (
+      await authentication.verifySignInCode({
+        email: late,
+        otp: lateCode.toLowerCase(),
+      })
+    ).ok,
+    true,
+    "an alphanumeric code verifies however its case was typed",
+  );
+  settings.otpLength = 99;
+  assert.match(await issued("invalid@example.test"), /^\d{8}$/);
+});
+
 test("independent authentication instances order wrong guesses with replacement and commit all five attempts", async (t) => {
   const db = await openDatabase(await testDatabaseConfiguration());
   t.after(() => db.close());

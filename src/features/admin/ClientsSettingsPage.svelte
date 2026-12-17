@@ -16,6 +16,8 @@
     resendWebhook?: AdminResendWebhookStatus;
     handleModes: readonly HandleMode[];
     defaultHandleMode: HandleMode;
+    otpLength?: number;
+    otpCharset?: "numeric" | "alphanumeric";
   }
 
   let {
@@ -27,6 +29,8 @@
     resendWebhook = { enabled: false, configured: false },
     handleModes,
     defaultHandleMode,
+    otpLength = 8,
+    otpCharset = "numeric",
   }: Props = $props();
 
   const handleModeLabels: Record<HandleMode, string> = {
@@ -228,6 +232,51 @@
     </label>
     <div class="admin-form-actions">
       <Button type="submit">Save Resend webhook</Button>
+    </div>
+  </form>
+</section>
+
+<section class="admin-card" aria-labelledby="otp-policy-heading">
+  <h2 id="otp-policy-heading">Sign-in Code Policy</h2>
+  <p class="muted">
+    Length (4–12) and characters of the one-time codes emailed for sign-in. The
+    sign-in and code-entry pages follow this policy immediately, and codes
+    already sent stay valid under the policy they were issued with, but a code
+    page shown again after a change uses the new length and characters. Recovery
+    and account-confirmation codes keep their fixed 8-digit format. Codes
+    shorter than 8 characters are weaker: each code allows 5 attempts.
+  </p>
+  <p>
+    Current policy:
+    <strong data-testid="otp-policy-status">
+      {otpLength}
+      {otpCharset === "numeric" ? "digits" : "letters and digits"}
+    </strong>
+  </p>
+  <form method="post" action="/admin/clients/otp-policy" class="admin-form">
+    <input type="hidden" name="csrf" value={csrf} />
+    <label for="otp-length">Code length</label>
+    <Input
+      id="otp-length"
+      name="otpLength"
+      type="number"
+      min="4"
+      max="12"
+      step="1"
+      value={String(otpLength)}
+      required
+    />
+    <label for="otp-charset">Characters</label>
+    <select id="otp-charset" name="otpCharset">
+      <option value="numeric" selected={otpCharset === "numeric"}>
+        Digits only (0–9)
+      </option>
+      <option value="alphanumeric" selected={otpCharset === "alphanumeric"}>
+        Letters and digits (A–Z, 0–9)
+      </option>
+    </select>
+    <div class="admin-form-actions">
+      <Button type="submit">Save code policy</Button>
     </div>
   </form>
 </section>

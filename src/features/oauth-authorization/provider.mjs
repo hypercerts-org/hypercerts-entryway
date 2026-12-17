@@ -184,6 +184,7 @@ export async function createOAuth({
     clientMetadataResolver,
     isTrustedClient,
     clientEmailRenderer,
+    runtimeSettingsStore,
     clientRequestsSignupConsentSkip: async (clientId) =>
       (await clientMetadataResolver.resolve(clientId))
         .epds_skip_consent_on_signup === true,

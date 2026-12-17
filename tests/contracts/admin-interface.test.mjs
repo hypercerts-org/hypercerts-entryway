@@ -1188,3 +1188,81 @@ test("Resend webhook secret is set through its own form and procedure and is nev
       !JSON.stringify(rows).includes(replacement),
   );
 });
+
+test("admin interface validates and applies the sign-in code policy", async (t) => {
+  const { origin, loginAs } = await createAdminHarness(t);
+  const { jar } = await loginAs("alice.example.test");
+  const read = async (path) =>
+    await fetch(`${origin}${path}`, { headers: { cookie: cookieHeader(jar) } });
+  const html = await (await read("/admin/clients")).text();
+  const csrf = extractHiddenInput(html, "csrf");
+  assert.match(html, /data-testid="otp-policy-status"[^>]*>\s*8\s+digits/);
+
+  const update = (settings) =>
+    fetch(
+      `${origin}/xrpc/org.hypercerts.entryway.admin.updateRuntimeSettings`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: cookieHeader(jar),
+          "x-admin-csrf": csrf,
+        },
+        body: JSON.stringify({ settings }),
+      },
+    );
+  const stored = async () =>
+    Object.fromEntries(
+      (
+        await (
+          await read("/xrpc/org.hypercerts.entryway.admin.getRuntimeSettings")
+        ).json()
+      ).settings.map(({ key, value }) => [key, value]),
+    );
+
+  for (const settings of [
+    { otpLength: 3 },
+    { otpLength: 13 },
+    { otpLength: 6.5 },
+    { otpLength: "8" },
+    { otpCharset: "hex" },
+    { otpLength: 6, otpCharset: "hex" },
+  ]) {
+    const response = await update(settings);
+    assert.equal(response.status, 400, JSON.stringify(settings));
+    assert.equal((await response.json()).error, "InvalidRequest");
+  }
+  assert.deepEqual(await stored(), {}, "a rejected update stores nothing");
+
+  assert.equal(
+    (await update({ otpLength: 12, otpCharset: "alphanumeric" })).status,
+    200,
+  );
+  assert.deepEqual(await stored(), {
+    otpLength: 12,
+    otpCharset: "alphanumeric",
+  });
+
+  const uiUpdate = (fields) =>
+    fetch(`${origin}/admin/clients/otp-policy`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: cookieHeader(jar),
+      },
+      body: new URLSearchParams({ csrf, ...fields }),
+      redirect: "manual",
+    });
+  const rejected = await uiUpdate({ otpLength: "3", otpCharset: "numeric" });
+  assert.equal(rejected.status, 303);
+  assert.match(rejected.headers.get("location"), /[?&]error=/);
+  assert.equal((await stored()).otpLength, 12);
+
+  const accepted = await uiUpdate({ otpLength: "6", otpCharset: "numeric" });
+  assert.equal(accepted.status, 303);
+  assert.match(accepted.headers.get("location"), /[?&]notice=/);
+  assert.deepEqual(await stored(), { otpLength: 6, otpCharset: "numeric" });
+  const updated = await (await read("/admin/clients")).text();
+  assert.match(updated, /data-testid="otp-policy-status"[^>]*>\s*6\s+digits/);
+  assert.match(updated, /<option value="numeric" selected/);
+});

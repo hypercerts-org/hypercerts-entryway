@@ -17,6 +17,7 @@ import {
   VALID_HANDLE_MODES,
   isHandleMode,
 } from "../../accounts/handle-mode.js";
+import { resolveOtpPolicy } from "../../accounts/otp-policy.js";
 import type { AdminSession } from "../../database/admin-store.port.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { page } from "../../ui/html.mjs";
@@ -920,6 +921,9 @@ export function mountAdminPages(options: {
       const defaultHandleMode = isHandleMode(handleModeValue)
         ? handleModeValue
         : DEFAULT_HANDLE_MODE;
+      const otpPolicy = resolveOtpPolicy(
+        Object.fromEntries(settings.map(({ key, value }) => [key, value])),
+      );
       const content = renderClientsSettingsPage({
         csrf: session.csrf,
         clients,
@@ -929,6 +933,8 @@ export function mountAdminPages(options: {
         resendWebhook,
         handleModes: VALID_HANDLE_MODES,
         defaultHandleMode,
+        otpLength: otpPolicy.length,
+        otpCharset: otpPolicy.charset,
       }).body;
       await renderShell(req, res, session, {
         title: "Clients & Settings · Admin",
@@ -1056,6 +1062,24 @@ export function mountAdminPages(options: {
           return "No Resend webhook signing secret is stored; nothing changed.";
         const saved = secret ? "Saved the signing secret. " : "";
         return `${saved}Resend webhook logging is ${result.enabled ? "enabled" : "disabled"}.`;
+      },
+    ),
+  );
+
+  app.post(
+    "/admin/clients/otp-policy",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      () => "/admin/clients",
+      async (_req, _res, session, body) => {
+        const otpLength = intField(body, "otpLength");
+        const otpCharset = stringField(body, "otpCharset");
+        await operations.updateRuntimeSettings(
+          { settings: { otpLength, otpCharset } },
+          session.did,
+        );
+        return `Updated sign-in code policy (${otpLength} ${otpCharset} characters).`;
       },
     ),
   );
