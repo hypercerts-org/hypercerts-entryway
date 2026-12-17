@@ -889,10 +889,10 @@ test("a move is kept while another worker holds its operation, and is abandoned 
 });
 
 // Two workers on two connections: PostgreSQL only. A held pass that a failed
-// assertion leaves pending must fail the test, not hang the suite.
+// assertion leaves pending fails at the runner's per-test limit
+// (DATABASE_CONTRACT_TEST_TIMEOUT_MS) instead of hanging the suite.
 const postgresqlOnly = {
   skip: process.env.CONTRACT_DATABASE_BACKEND !== "postgresql",
-  timeout: 120_000,
 };
 
 test(

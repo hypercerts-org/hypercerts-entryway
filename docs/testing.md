@@ -364,8 +364,8 @@ Each PostgreSQL contract gets its own database, so contracts never see each othe
 
 1. The runner creates a database named `contract_template_<id>` and migrates it once with the production `openDatabase`.
 2. It exports the name as `CONTRACT_DATABASE_TEMPLATE` to the test processes.
-3. The fixture in `tests/support/database-fixture.mjs` clones the template with `CREATE DATABASE ... TEMPLATE ...` for every test database. `openDatabase` still verifies the schema identity and the migration history of each clone, and finds nothing to migrate.
-4. Each test file drops its clones with `DROP DATABASE ... WITH (FORCE)` when it finishes, and the runner drops the template when the run ends.
+3. The fixture in `tests/support/database-fixture.mjs` clones the template with `CREATE DATABASE ... TEMPLATE ...` for every test database, naming each clone `contract_template_<id>_<suffix>`. `openDatabase` still verifies the schema identity and the migration history of each clone, and finds nothing to migrate.
+4. Each test file drops its clones with `DROP DATABASE ... WITH (FORCE)` when it finishes. When the run ends, the runner drops any clone of its run still present, for example after a crashed test process or an unacknowledged `CREATE DATABASE`, and then the template.
 
 All handles opened with the same fixture `path` share one database, so the race contracts still use separate backend connections against one database.
 
@@ -383,7 +383,7 @@ A stuck contract fails with a message instead of holding the run until the CI jo
 
 | Limit | Default | What happens at the limit |
 | --- | --- | --- |
-| Test (`DATABASE_CONTRACT_TEST_TIMEOUT_MS`) | 180000 ms | Node's test runner fails the test. The value must be a positive integer. |
+| Test (`DATABASE_CONTRACT_TEST_TIMEOUT_MS`) | 180000 ms | Node's test runner fails the test. The value must be a positive integer. The same limit bounds the runner's template setup, which then drops the template and exits 1. |
 | Worker command (`ownershipProcess`) | 10000 ms | The test fails and the worker process is killed. |
 | Worker event (`event(name)`) | 30000 ms | The test fails and the worker process is killed. |
 | Administrative connection | 30000 ms to connect, 60000 ms per statement | The fixture or runner call fails. |
@@ -395,7 +395,7 @@ A worker failure names the last command sent, the last event received, and the l
 The servers behind the contracts trade durability for speed. They keep data in a tmpfs, set `fsync=off`, `synchronous_commit=off` and `full_page_writes=off`, and allow 300 connections. `tests/support/local-postgres.sh` defines the image and these settings for both local entry points:
 
 - **`npm run test:pg`** starts one server on a private Unix socket with a loopback TCP bridge and removes it when the run ends.
-- **`./tests/local.sh database-contracts` and `database-dialects`** start `<project>-contract-postgres` on the sandbox network for the PostgreSQL pass and remove it when the pass ends. The sandbox's durable `entryway-postgres` serves only the standalone PostgreSQL profile (`database-profile`) and sandboxes that start with `DATABASE_BACKEND=postgresql`.
+- **`./tests/local.sh database-contracts` and `database-dialects`** start `<project>-contract-postgres-<pid>` on the sandbox network, reachable as `contract-postgres-<pid>`, for the PostgreSQL pass, remove it when the pass ends, and fail the step if it is still present. They forward `DATABASE_CONTRACT_CONCURRENCY` and `DATABASE_CONTRACT_TEST_TIMEOUT_MS` to the test container. The sandbox's durable `entryway-postgres` serves only the standalone PostgreSQL profile (`database-profile`) and sandboxes that start with `DATABASE_BACKEND=postgresql`.
 - **CI `database-pg`** uses a tmpfs service container. A service container cannot take server options, so it keeps default durability and 100 connections. The runner clones the template there as well.
 
 ### Development: native incoming checks

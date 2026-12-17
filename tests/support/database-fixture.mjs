@@ -28,8 +28,10 @@ const createSchema = async () => {
   return { schema, url: String(url) };
 };
 
+// Clones carry the template's name as a prefix, so the runner can drop every
+// clone of its run, including one whose creation was not acknowledged.
 const cloneTemplate = async () => {
-  const database = `contract_${randomBytes(16).toString("hex")}`;
+  const database = `${template}_${randomBytes(8).toString("hex")}`;
   await createDatabase(admin, database, template);
   return { database, url: contractDatabaseUrl(adminUrl, database) };
 };

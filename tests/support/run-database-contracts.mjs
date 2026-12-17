@@ -46,37 +46,94 @@ let admin;
 let templateName;
 const environment = { ...process.env };
 delete environment[templateVariable];
-// Registered before the template exists, so an interrupt during its creation
-// still reaches the cleanup below instead of leaving the template behind. A
-// second signal before the tests start exits at once, in case setup hangs.
+const signalExit = (name) => (name === "SIGINT" ? 130 : 143);
+const writeReceipt = (exit, signal, setupError) =>
+  writeFileSync(
+    `${directory}/${reportName}.json`,
+    JSON.stringify(
+      {
+        backend,
+        domain: domain ?? "all",
+        exit,
+        signal,
+        ...(setupError ? { setupError } : {}),
+        command: [process.execPath, ...args],
+        contracts: files,
+        ...(domain
+          ? {}
+          : {
+              independentRaceConnections:
+                exit === 0 ? (backend === "postgresql" ? 2 : 1) : null,
+            }),
+        identity,
+      },
+      null,
+      2,
+    ),
+  );
+/** Drops the template and every clone of this run; reports what failed. */
+async function dropRunDatabases() {
+  const { rows } = await admin.query(
+    "SELECT datname FROM pg_database WHERE starts_with(datname, $1)",
+    [`${templateName}_`],
+  );
+  if (rows.length)
+    console.error(`Dropping ${rows.length} leftover contract database(s)`);
+  for (const { datname } of rows) await dropDatabase(admin, datname);
+  await dropDatabase(admin, templateName);
+}
+
+// Registered before the template exists. During setup a signal abandons the
+// setup and drops what it created; a second signal exits at once. While the
+// tests run, a signal goes to the test process.
 let child;
 let interrupted;
-for (const signal of ["SIGINT", "SIGTERM"])
-  process.on(signal, () => {
-    if (interrupted && !child)
-      process.exit(128 + (signal === "SIGINT" ? 2 : 15));
-    interrupted ??= signal;
-    child?.kill(signal);
+const setup = Promise.withResolvers();
+setup.promise.catch(() => {});
+for (const name of ["SIGINT", "SIGTERM"])
+  process.on(name, () => {
+    if (interrupted && !child) process.exit(signalExit(name));
+    interrupted ??= name;
+    if (child) child.kill(name);
+    else setup.reject(new Error(`Interrupted by ${name}`));
   });
 if (backend === "postgresql" && adminUrl) {
   // Production code migrates the template, so clones carry the exact schema
-  // identity and migration history that `openDatabase` verifies.
+  // identity and migration history that `openDatabase` verifies. Its pool has
+  // no deadline of its own, so the setup shares the per-test limit.
   const { openDatabase } =
     await import("../../dist/src/database/connection.js");
   admin = adminPool(adminUrl);
   templateName = `contract_template_${randomBytes(8).toString("hex")}`;
+  const deadline = setTimeout(
+    () => setup.reject(new Error(`Template setup exceeded ${testTimeout} ms`)),
+    Number(testTimeout),
+  );
+  // The admin statement limit bounds the creation, so a setup that gives up
+  // can wait for it before dropping; otherwise a late CREATE would survive.
+  const creating = createDatabase(admin, templateName);
   try {
-    await createDatabase(admin, templateName);
-    const migrated = await openDatabase({
-      backend,
-      url: contractDatabaseUrl(adminUrl, templateName),
-    });
+    await Promise.race([creating, setup.promise]);
+    const migrated = await Promise.race([
+      openDatabase({
+        backend,
+        url: contractDatabaseUrl(adminUrl, templateName),
+      }),
+      setup.promise,
+    ]);
     await migrated.close();
-    if (interrupted) throw new Error(`Interrupted by ${interrupted}`);
   } catch (error) {
+    // FORCE ends a migration session still running, so the drop is bounded
+    // by the admin statement limit. A setup left running is abandoned.
+    await creating.catch(() => {});
     await dropDatabase(admin, templateName).catch(() => {});
-    await admin.end();
-    throw error;
+    await admin.end().catch(() => {});
+    console.error(`Contract template setup failed: ${error.message}`);
+    const exit = interrupted ? signalExit(interrupted) : 1;
+    writeReceipt(exit, interrupted ?? null, error.message);
+    process.exit(exit);
+  } finally {
+    clearTimeout(deadline);
   }
   environment[templateVariable] = templateName;
 }
@@ -89,36 +146,15 @@ const [status, signal] = await once(child, "exit");
 let cleanupFailed = false;
 if (admin) {
   try {
-    await dropDatabase(admin, templateName);
+    await dropRunDatabases();
   } catch (error) {
     cleanupFailed = true;
-    console.error(`Contract template database was not dropped: ${error}`);
+    console.error(`Contract databases were not dropped: ${error}`);
   } finally {
     await admin.end();
   }
 }
 let exit = (status ?? 1) || Number(cleanupFailed);
-if (interrupted) exit = interrupted === "SIGINT" ? 130 : 143;
-writeFileSync(
-  `${directory}/${reportName}.json`,
-  JSON.stringify(
-    {
-      backend,
-      domain: domain ?? "all",
-      exit,
-      signal,
-      command: [process.execPath, ...args],
-      contracts: files,
-      ...(domain
-        ? {}
-        : {
-            independentRaceConnections:
-              exit === 0 ? (backend === "postgresql" ? 2 : 1) : null,
-          }),
-      identity,
-    },
-    null,
-    2,
-  ),
-);
+if (interrupted) exit = signalExit(interrupted);
+writeReceipt(exit, signal);
 process.exit(exit);

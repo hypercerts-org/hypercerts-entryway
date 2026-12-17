@@ -32,6 +32,17 @@ local_postgres_stop() {
   docker --context "$DOCKER_CONTEXT" rm --force --volumes "$container" >/dev/null 2>&1 || true
 }
 
+# local_postgres_assert_removed <container>
+# Fails if the container still exists, for callers that must not report a
+# passing run while test data stays reachable.
+local_postgres_assert_removed() {
+  local container=$1
+  if docker --context "$DOCKER_CONTEXT" container inspect "$container" >/dev/null 2>&1; then
+    echo "PostgreSQL container $container was not removed" >&2
+    return 1
+  fi
+}
+
 # local_postgres_wait <container>
 # Waits until the final server answers on TCP inside the container. The image
 # first runs a temporary socket-only server to initialize the database, so a
