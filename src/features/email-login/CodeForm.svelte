@@ -8,6 +8,9 @@
     changeEmail: string;
     error?: string;
     oauth: boolean;
+    /** The live sign-in code policy (Admin settings `otpLength`, `otpCharset`). */
+    otpLength?: number;
+    otpCharset?: "numeric" | "alphanumeric";
   }
   let {
     flow,
@@ -16,7 +19,10 @@
     changeEmail,
     error = "",
     oauth,
+    otpLength = 8,
+    otpCharset = "numeric",
   }: Props = $props();
+  const numeric = $derived(otpCharset === "numeric");
 </script>
 
 {#if error}
@@ -31,8 +37,8 @@
   <input type="hidden" name="csrf" value={csrf} />
   <label for="otp">Sign-in code</label>
   {#if oauth}
-    <div class="otp-cells">
-      {#each Array.from({ length: 8 }, (_, index) => index) as index (index)}<span
+    <div class="otp-cells" style={`--otp-length:${otpLength}`}>
+      {#each Array.from({ length: otpLength }, (_, index) => index) as index (index)}<span
           class="otp-cell"
           aria-hidden="true"
         ></span>{/each}
@@ -40,10 +46,15 @@
         id="otp"
         name="otp"
         class="oauth-code"
-        inputmode="numeric"
+        inputmode={numeric ? "numeric" : "text"}
         autocomplete="one-time-code"
-        minlength="8"
-        maxlength="8"
+        autocapitalize={numeric ? "off" : "characters"}
+        spellcheck="false"
+        pattern={numeric ? "[0-9]+" : "[A-Za-z0-9]+"}
+        minlength={otpLength}
+        maxlength={otpLength}
+        data-otp-length={otpLength}
+        data-otp-charset={otpCharset}
         aria-describedby={`${error ? "otp-error " : ""}otp-help`}
         required
       />
@@ -52,10 +63,15 @@
     <Input
       id="otp"
       name="otp"
-      inputmode="numeric"
+      inputmode={numeric ? "numeric" : "text"}
       autocomplete="one-time-code"
-      minlength="8"
-      maxlength="8"
+      autocapitalize={numeric ? "off" : "characters"}
+      spellcheck="false"
+      pattern={numeric ? "[0-9]+" : "[A-Za-z0-9]+"}
+      minlength={otpLength}
+      maxlength={otpLength}
+      data-otp-length={otpLength}
+      data-otp-charset={otpCharset}
       aria-describedby={`${error ? "otp-error " : ""}otp-help`}
       required
     />

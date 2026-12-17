@@ -78,12 +78,12 @@ test("the sign-in page carries its hand-off script and origin only for a flow wi
   assert.deepEqual(plain, { scriptNonce: plainNonce });
 });
 
-test("a masked code page never contains the address or its local part", () => {
+test("a masked code page never contains the address or its local part", async () => {
   const flow = { id: "flow", email: "karma.secret@zoepa.com", maskEmail: true };
 
   for (const html of [
-    otpForm(flow, {}),
-    otpForm(flow, {}, "Wait five seconds.", flow.email),
+    await otpForm(flow, {}),
+    await otpForm(flow, {}, "Wait five seconds.", flow.email),
   ]) {
     assert.ok(html.includes("***a.***t@***a.***m"));
     assert.ok(!html.includes("karma.secret"));
@@ -94,8 +94,8 @@ test("a masked code page never contains the address or its local part", () => {
   }
 });
 
-test("a typed address is shown in full and prefilled for changes", () => {
-  const html = otpForm({ id: "flow", email: "karma@zoepa.com" }, {});
+test("a typed address is shown in full and prefilled for changes", async () => {
+  const html = await otpForm({ id: "flow", email: "karma@zoepa.com" }, {});
 
   assert.ok(html.includes("<strong>karma@zoepa.com</strong>"));
   assert.match(
@@ -120,5 +120,58 @@ test("the email form carries the typo guard only when its page supplies a nonce"
 
   const scripted = loginForm(flow, { csrf: "token" }, "page-nonce");
   assert.equal(scripted.match(/<script nonce="page-nonce">/g)?.length, 1);
+  assert.ok(scripted.indexOf("<script") > scripted.indexOf("<form"));
+});
+
+const codeInput = (html) =>
+  /<input(?=[^>]*id="otp")[^>]*>/.exec(html)?.[0] ?? "";
+
+test("the code input follows the live sign-in code policy on every render", async () => {
+  const policy = { length: 8, charset: "numeric" };
+  const forms = createLoginForms({ otpPolicy: async () => policy });
+  const flow = { id: "flow", email: "karma@zoepa.com" };
+
+  const digits = codeInput(await forms.otpForm(flow, {}));
+  assert.match(digits, /maxlength="8"/);
+  assert.match(digits, /minlength="8"/);
+  assert.match(digits, /inputmode="numeric"/);
+  assert.match(digits, /data-otp-charset="numeric"/);
+
+  Object.assign(policy, { length: 6, charset: "alphanumeric" });
+  const letters = codeInput(await forms.otpForm(flow, {}));
+  assert.match(letters, /maxlength="6"/);
+  assert.match(letters, /minlength="6"/);
+  assert.match(letters, /inputmode="text"/);
+  assert.match(letters, /autocapitalize="characters"/);
+  assert.match(letters, /data-otp-length="6"/);
+  assert.match(letters, /data-otp-charset="alphanumeric"/);
+});
+
+test("the OAuth code grid draws one cell for each character of the policy", async () => {
+  const forms = createLoginForms({
+    otpPolicy: async () => ({ length: 11, charset: "alphanumeric" }),
+  });
+  const html = await forms.otpForm(
+    { id: "flow", email: "karma@zoepa.com", requestUri: "urn:par:1" },
+    {},
+  );
+  assert.equal(html.match(/class="otp-cell"/g)?.length, 11);
+  assert.match(html, /style="--otp-length:11"/);
+  assert.match(codeInput(html), /maxlength="11"/);
+});
+
+test("without a policy source the code page keeps the eight-digit default", async () => {
+  const html = await otpForm({ id: "flow", email: "karma@zoepa.com" }, {});
+  assert.match(codeInput(html), /maxlength="8"/);
+  assert.match(codeInput(html), /data-otp-charset="numeric"/);
+});
+
+test("the code form carries its input script only when its page supplies a nonce", async () => {
+  const flow = { id: "flow", email: "karma@zoepa.com" };
+  assert.ok(!(await otpForm(flow, {})).includes("<script"));
+
+  const scripted = await otpForm(flow, {}, "", flow.email, "page-nonce");
+  assert.equal(scripted.match(/<script nonce="page-nonce">/g)?.length, 1);
+  assert.match(scripted, /filterOtpInput/);
   assert.ok(scripted.indexOf("<script") > scripted.indexOf("<form"));
 });

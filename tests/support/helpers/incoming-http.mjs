@@ -3,6 +3,7 @@ import http from "node:http";
 import express from "express";
 import { requestFailureEvent } from "../../../dist/src/logging/request-event.js";
 import { createProtocolChallenges } from "../../../dist/src/accounts/challenges.mjs";
+import { DEFAULT_OTP_POLICY } from "../../../dist/src/accounts/otp-policy.js";
 import { mountIncomingRoutes } from "../../../dist/src/features/external-migration/routes.js";
 import { mountIncomingXrpc } from "../../../dist/src/features/external-migration/xrpc-routes.js";
 
@@ -28,6 +29,7 @@ export async function incomingHttp(t, f, { ordinary = true } = {}) {
       requireSession: async () => f.principal,
     },
     rateLimit,
+    otpPolicy: async () => DEFAULT_OTP_POLICY,
   });
   mountIncomingXrpc({
     app,

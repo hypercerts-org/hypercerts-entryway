@@ -8,8 +8,13 @@ export const incomingLayout = { layout: "settings" };
 
 /** The start page, or the saved arrival's status and the actions that are
  * honest for its state. */
-export const renderIncomingPage = (csrf, summary) =>
-  renderIncoming({ csrf, summary }).body;
+export const renderIncomingPage = (csrf, summary, otpPolicy) =>
+  renderIncoming({
+    csrf,
+    summary,
+    otpLength: otpPolicy.length,
+    otpCharset: otpPolicy.charset,
+  }).body;
 
 /**
  * A refused request, with the saved user's own arrival when preparation

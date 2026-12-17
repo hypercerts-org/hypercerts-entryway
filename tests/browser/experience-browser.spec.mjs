@@ -794,6 +794,168 @@ test("a domain that is not a close match for a common provider is never flagged"
   }
 });
 
+// These tests change the live sign-in code policy for the whole stack, so they
+// need a single Playwright worker (the default, `workers: 1` in
+// tests/playwright.config.mjs); parallel specs would see the changed codes. The
+// returned function puts back exactly the rows that were stored before.
+function setSignInCodePolicy(policy) {
+  const keys = ["otpLength", "otpCharset"];
+  const prior = fixtureDb
+    .prepare(
+      `SELECT key, value_json, updated_by_did, updated_at FROM runtime_settings WHERE key IN (${keys.map(() => "?").join(",")})`,
+    )
+    .all(...keys);
+  const write = fixtureDb.prepare(
+    `INSERT INTO runtime_settings (key, value_json, updated_by_did, updated_at)
+     VALUES (?, ?, NULL, ?)
+     ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at`,
+  );
+  for (const [key, value] of Object.entries(policy))
+    write.run(key, JSON.stringify(value), Date.now());
+  return () => {
+    fixtureDb
+      .prepare(
+        `DELETE FROM runtime_settings WHERE key IN (${keys.map(() => "?").join(",")})`,
+      )
+      .run(...keys);
+    const restore = fixtureDb.prepare(
+      "INSERT INTO runtime_settings (key, value_json, updated_by_did, updated_at) VALUES (?, ?, ?, ?)",
+    );
+    for (const row of prior)
+      restore.run(row.key, row.value_json, row.updated_by_did, row.updated_at);
+  };
+}
+
+async function pasteInto(locator, text) {
+  await locator.evaluate((element, pasted) => {
+    const data = new DataTransfer();
+    data.setData("text/plain", pasted);
+    element.focus();
+    element.dispatchEvent(
+      new ClipboardEvent("paste", {
+        clipboardData: data,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  }, text);
+}
+
+test("the default sign-in code input drops disallowed characters and spreads a pasted code", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({ ignoreHTTPSErrors: false });
+  const page = await context.newPage();
+  const email = `otp-filter-${runId}@example.test`;
+  try {
+    await page.goto(new URL("/login", config.issuer).href);
+    await page.getByLabel("Email address").fill(email);
+    const requestedAt = Date.now();
+    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Check your email" }),
+    ).toBeVisible();
+    const { code } = await waitForMailpitCode({
+      recipient: email,
+      since: requestedAt,
+    });
+
+    const otp = page.getByLabel("Sign-in code");
+    await expect(otp).toHaveAttribute("maxlength", "8");
+    await expect(otp).toHaveAttribute("inputmode", "numeric");
+    await otp.pressSequentially("a1-!");
+    await expect(otp).toHaveValue("1");
+
+    await otp.fill("");
+    await pasteInto(otp, ` ${code.slice(0, 4)}-${code.slice(4)}\n`);
+    await expect(otp).toHaveValue(code);
+    await page.getByRole("button", { name: "Verify code" }).click();
+    await expect(page.locator("#otp-error")).toHaveCount(0);
+    await expect(
+      page.getByRole("heading", { name: "Create your account" }),
+    ).toBeVisible();
+  } finally {
+    await context.close();
+  }
+});
+
+test("an Admin-configured alphanumeric six-character policy shapes the OAuth code grid and accepts typed lower case", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({ ignoreHTTPSErrors: false });
+  const page = await context.newPage();
+  const email = `otp-policy-${runId}@example.test`;
+  const restoreSignInCodePolicy = setSignInCodePolicy({
+    otpLength: 6,
+    otpCharset: "alphanumeric",
+  });
+  try {
+    await openOauthLogin(page, "primary");
+    await page.getByLabel("Email address").fill(email);
+    const requestedAt = Date.now();
+    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Check your email" }),
+    ).toBeVisible();
+    const { code } = await waitForMailpitCode({
+      recipient: email,
+      since: requestedAt,
+      codePattern: /Use ([A-Z0-9]+) to/,
+    });
+    expect(code).toMatch(/^[A-Z0-9]{6}$/);
+
+    await expect(page.locator(".otp-cell")).toHaveCount(6);
+    const otp = page.getByLabel("Sign-in code");
+    await expect(otp).toHaveAttribute("maxlength", "6");
+    await expect(otp).toHaveAttribute("inputmode", "text");
+    await otp.pressSequentially("-");
+    await expect(otp).toHaveValue("");
+    await otp.pressSequentially("b");
+    await expect(otp).toHaveValue("B");
+
+    await otp.fill("");
+    await otp.pressSequentially(code.toLowerCase());
+    await expect(otp).toHaveValue(code);
+    await page.getByRole("button", { name: "Verify code" }).click();
+    await expect(page.locator("#otp-error")).toHaveCount(0);
+    await expect(
+      page.getByRole("heading", { name: "Create your account" }),
+    ).toBeVisible();
+  } finally {
+    restoreSignInCodePolicy();
+    await context.close();
+  }
+});
+
+test("the recovery code input keeps its eight-digit shape whatever the sign-in policy", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({ ignoreHTTPSErrors: false });
+  const page = await context.newPage();
+  const restoreSignInCodePolicy = setSignInCodePolicy({
+    otpLength: 6,
+    otpCharset: "alphanumeric",
+  });
+  try {
+    await page.goto(new URL("/recover", config.issuer).href);
+    await page
+      .getByLabel("Verified recovery email")
+      .fill(`recovery-input-${runId}@example.test`);
+    await page.getByRole("button", { name: "Send recovery code" }).click();
+    const code = page.getByLabel("Recovery code");
+    await expect(code).toBeVisible();
+    await expect(code).toHaveAttribute("maxlength", "8");
+    await code.pressSequentially("a1-!");
+    await expect(code).toHaveValue("1");
+    await code.fill("");
+    await pasteInto(code, "1234-5678 9");
+    await expect(code).toHaveValue("12345678");
+  } finally {
+    restoreSignInCodePolicy();
+    await context.close();
+  }
+});
+
 test.afterAll(() => {
   fixtureDb.close();
 });

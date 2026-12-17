@@ -113,9 +113,9 @@ test("the heartbeat does not poll a hidden tab, and checks at once when it retur
 });
 
 // The script finds these by attribute and id, so the form must carry them.
-test("an authorization code page carries what the heartbeat script looks for", () => {
+test("an authorization code page carries what the heartbeat script looks for", async () => {
   const { otpForm } = createLoginForms();
-  const html = otpForm(
+  const html = await otpForm(
     { id: "flow+id", email: "a@example.test", requestUri: "request" },
     { csrf: "token" },
   );
@@ -133,9 +133,9 @@ test("an authorization code page carries what the heartbeat script looks for", (
   assert.match(html, /name="csrf" value="token"/);
 });
 
-test("a standalone code page has no heartbeat or exit controls", () => {
+test("a standalone code page has no heartbeat or exit controls", async () => {
   const { otpForm } = createLoginForms();
-  const html = otpForm({ id: "flow", email: "a@example.test" }, {});
+  const html = await otpForm({ id: "flow", email: "a@example.test" }, {});
 
   assert.doesNotMatch(
     html,

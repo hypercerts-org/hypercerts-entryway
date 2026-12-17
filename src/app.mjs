@@ -41,6 +41,7 @@ import { renderConsent } from "#entryway-ssr/oauth-authorization";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
 import { createResendWebhookSettings } from "./database/drizzle/resend-webhook-settings.js";
+import { readOtpPolicy } from "./accounts/otp-policy.js";
 import { mountIncomingRoutes } from "./features/external-migration/routes.js";
 import { validateRegistryServingConfiguration } from "./pds/registry-serving-config.mjs";
 
@@ -332,6 +333,7 @@ export async function createApp({
     incoming,
     oauth,
     rateLimit: protocolOperations.rateLimit,
+    otpPolicy: () => readOtpPolicy(runtimeSettingsStore),
   });
   const { admin } = await mountXrpc({
     app,

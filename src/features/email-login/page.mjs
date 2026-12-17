@@ -3,6 +3,8 @@ import { renderAccountChooser } from "#entryway-ssr/ui";
 import { atmosphereToggleScript } from "./atmosphere-handoff.js";
 import { newScriptNonce, scriptTag } from "../../ui/page-script.js";
 import { emailTypoGuardScript } from "./email-typo-guard.js";
+import { DEFAULT_OTP_POLICY } from "../../accounts/otp-policy.js";
+import { otpInputScript } from "../../ui/otp-input.js";
 // ePDS format: each dot-separated part of the local name and domain keeps only
 // its last character (karma.secret@zoepa.com -> ***a.***t@***a.***m), so the
 // owner can recognize the address without it being disclosed to someone else at
@@ -20,11 +22,17 @@ export function maskEmail(email) {
   return `${maskDottedSegments(text.slice(0, at))}@${maskDottedSegments(text.slice(at + 1))}`;
 }
 
-export function createLoginForms(flows) {
+/**
+ * @param {any} [flowsOrOptions]
+ * @param {{ otpPolicy?: () => Promise<import("../../accounts/otp-policy.js").OtpPolicy> }} [options]
+ */
+export function createLoginForms(flowsOrOptions = {}, options = {}) {
+  const flows = flowsOrOptions;
+  const otpPolicy = options.otpPolicy ?? flowsOrOptions?.otpPolicy;
   // Only an OAuth flow has a client to hand off to, and only when the client
   // declared a safe hand-off URL (stored on the flow at authorization).
-  // The page that shows this form draws the nonce and passes it here and in
-  // its page policy, so the typo suggestion script can run.
+  // The page that shows a form draws the nonce, passes it here and in its page
+  // policy, so the form's script can run. Without a nonce no script is added.
   const loginForm = (flow, browser, scriptNonce) =>
     renderEmailForm({
       flow: flow.id,
@@ -59,19 +67,30 @@ export function createLoginForms(flows) {
         : {}),
     });
   };
-  const otpForm = (flow, browser, error = "", changeEmail = flow.email) => {
+  const otpForm = async (
+    flow,
+    browser,
+    error = "",
+    changeEmail = flow.email,
+    scriptNonce = undefined,
+  ) => {
+    const policy = otpPolicy ? await otpPolicy() : DEFAULT_OTP_POLICY;
     // Remembered email addresses stay masked until the user types them.
     const shown = flow.maskEmail
       ? maskEmail(flow.email ?? changeEmail)
       : (flow.email ?? changeEmail);
-    return renderCodeForm({
-      flow: flow.id,
-      csrf: browser.csrf,
-      shownEmail: shown ?? "your account email",
-      changeEmail: flow.maskEmail ? "" : (changeEmail ?? ""),
-      error,
-      oauth: Boolean(flow.requestUri),
-    }).body;
+    return (
+      renderCodeForm({
+        flow: flow.id,
+        csrf: browser.csrf,
+        shownEmail: shown ?? "your account email",
+        changeEmail: flow.maskEmail ? "" : (changeEmail ?? ""),
+        error,
+        oauth: Boolean(flow.requestUri),
+        otpLength: policy.length,
+        otpCharset: policy.charset,
+      }).body + (scriptNonce ? scriptTag(scriptNonce, otpInputScript()) : "")
+    );
   };
   const accountSelectionForm = (flow, browser, accounts) =>
     renderAccountChooser({

@@ -3,11 +3,17 @@
     step,
     csrf,
     challengeId = "",
+    otpLength = 8,
+    otpCharset = "numeric",
   }: {
     step: "request" | "verify" | "complete" | "done";
     csrf: string;
     challengeId?: string;
+    /** The recovery code's shape; the page supplies the fixed account-proof policy. */
+    otpLength?: number;
+    otpCharset?: "numeric" | "alphanumeric";
   } = $props();
+  const numeric = $derived(otpCharset === "numeric");
 </script>
 
 {#if step === "request"}
@@ -41,8 +47,15 @@
       Recovery code<input
         name="token"
         type="text"
+        inputmode={numeric ? "numeric" : "text"}
         autocomplete="one-time-code"
-        maxlength="256"
+        autocapitalize={numeric ? "off" : "characters"}
+        spellcheck="false"
+        pattern={numeric ? "[0-9]+" : "[A-Za-z0-9]+"}
+        minlength={otpLength}
+        maxlength={otpLength}
+        data-otp-length={otpLength}
+        data-otp-charset={otpCharset}
         required
       />
     </label><label>
@@ -69,8 +82,15 @@
       New primary email verification code<input
         name="token"
         type="text"
+        inputmode={numeric ? "numeric" : "text"}
         autocomplete="one-time-code"
-        maxlength="256"
+        autocapitalize={numeric ? "off" : "characters"}
+        spellcheck="false"
+        pattern={numeric ? "[0-9]+" : "[A-Za-z0-9]+"}
+        minlength={otpLength}
+        maxlength={otpLength}
+        data-otp-length={otpLength}
+        data-otp-charset={otpCharset}
         required
       />
     </label><button type="submit">Complete account recovery</button>

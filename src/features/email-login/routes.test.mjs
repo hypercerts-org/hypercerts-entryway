@@ -1670,11 +1670,14 @@ test("an authorization flow's code pages carry one nonced heartbeat and the poli
     [200, 429],
   );
   for (const rendered of pages) {
-    const nonce = /<script nonce="([^"]+)">/.exec(rendered.body)?.[1];
-    assert.ok(nonce);
-    assert.equal(rendered.body.match(/<script/g).length, 1);
+    const nonces = [...rendered.body.matchAll(/<script nonce="([^"]+)">/g)].map(
+      (match) => match[1],
+    );
+    assert.ok(nonces.length >= 1);
+    assert.equal(new Set(nonces).size, 1);
+    assert.equal(rendered.body.match(/data-ping-url="/g)?.length, 1);
     assert.deepEqual(rendered.options, {
-      scriptNonce: nonce,
+      scriptNonce: nonces[0],
       connectSelf: true,
     });
   }
@@ -1687,8 +1690,8 @@ test("a standalone sign-in's code page and an authorization flow's email form ge
   });
   const rendered = await f.route("/auth/resend", standalone);
   assert.equal(rendered.status, 200);
-  assert.doesNotMatch(rendered.body, /<script/);
-  assert.equal(rendered.options, undefined);
+  assert.doesNotMatch(rendered.body, /data-par-heartbeat|data-ping-url/);
+  assert.equal(rendered.options?.connectSelf, undefined);
 
   // Nothing was sent, so the refusal shows the email form, not a code page.
   const unsent = await f.flow("oauth-unsent", {
@@ -1697,7 +1700,6 @@ test("a standalone sign-in's code page and an authorization flow's email form ge
   });
   const refused = await f.request(unsent, "owner@example.test");
   assert.equal(refused.status, 429);
-  // The email form carries only the typo guard script.
   assert.doesNotMatch(refused.body, /data-par-heartbeat|data-ping-url/);
   assert.equal(refused.options?.connectSelf, undefined);
 });

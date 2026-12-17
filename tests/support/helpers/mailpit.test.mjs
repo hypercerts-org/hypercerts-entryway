@@ -54,3 +54,20 @@ test("mail without a verification code cannot establish an empty mailbox", async
     /without a verification code/,
   );
 });
+
+test("a code pattern reads codes the default eight-digit match would miss", async (t) => {
+  t.mock.method(globalThis, "fetch", async (url) =>
+    url.pathname === "/api/v1/search"
+      ? Response.json({ messages: [message] })
+      : Response.json({
+          ...message,
+          Text: "Use 7F3K9Q to sign in. Reference 12345678.",
+        }),
+  );
+  const alphanumeric = await waitForMailpitCode({
+    ...options,
+    codePattern: /Use ([A-Z0-9]+) to/,
+  });
+  assert.equal(alphanumeric.code, "7F3K9Q");
+  assert.equal((await waitForMailpitCode(options)).code, "12345678");
+});
