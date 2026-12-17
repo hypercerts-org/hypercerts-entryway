@@ -53,10 +53,12 @@ export interface AdminDrainStatusView {
 /**
  * The next operator step after this node's verifier policy for a host diverges
  * from the stored one: advance the stored policy, run an outbound check under
- * it, then reauthorize the serving revision. An unassociated host needs only
- * the advance; its onboarding check and association follow as usual.
+ * it, then reauthorize the serving revision. A pending successor must be
+ * withdrawn (or, without a policy change, promoted) first. An unassociated or
+ * retired host needs only the advance; onboarding follows as usual.
  */
-export type VerifierPolicyAction = "advance" | "check" | "reauthorize";
+export type VerifierPolicyAction =
+  "resolve-successor" | "advance" | "check" | "reauthorize";
 
 export interface AdminHostListItem {
   hostId: string;

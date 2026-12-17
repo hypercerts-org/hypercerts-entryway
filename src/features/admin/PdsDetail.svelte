@@ -102,6 +102,13 @@
       host.activeRevision !== null &&
       host.stagedRevision !== host.activeRevision,
   );
+  const policyDiffers = $derived(
+    Boolean(
+      policy?.current &&
+      policy.intended &&
+      policy.current.fingerprint !== policy.intended.fingerprint,
+    ),
+  );
   const policyStepOrder: VerifierPolicyAction[] = [
     "advance",
     "check",
@@ -223,13 +230,34 @@
     data-testid="policy-change-card"
   >
     <h3 id="policy-change-heading">Verifier policy changed</h3>
-    {#if host.association === "associated"}
+    {#if host.association === "associated" && host.lifecycle !== "retired"}
       <p>
         This host is not authorized under this node's verifier policy, for
         example after a change to <code>PDS_REGISTRY_TARGETS</code> or a release that
         changes how the policy is computed. Until all three steps are done, Entryway
         places no new accounts on this host and makes no authenticated calls to it.
       </p>
+      {#if policyAction === "resolve-successor"}
+        <div class="admin-subnote" data-testid="policy-successor-step">
+          <strong>
+            First resolve pending successor revision {host.stagedRevision}.
+          </strong>
+          The steps below refuse while a successor is staged.
+          {#if policyDiffers}
+            Withdraw it now and stage it again after reauthorization.
+          {:else}
+            Withdraw it, or check and promote it under Pending successor
+            revision.
+          {/if}
+          <form method="post" action={`${hostPath}/withdraw`}>
+            <input type="hidden" name="csrf" value={csrf} />
+            <input type="hidden" name="revision" value={host.stagedRevision} />
+            <button type="submit" class="secondary">
+              Withdraw successor revision {host.stagedRevision}
+            </button>
+          </form>
+        </div>
+      {/if}
       <ol>
         <li>
           <span class={`admin-badge admin-badge-${policyStep("advance").tone}`}>
@@ -321,9 +349,14 @@
       </ol>
     {:else}
       <p>
-        The stored verifier policy does not cover staged revision
-        {policy.intended.revision} under this node's policy. Advancing it discards
-        earlier checks; then run the outbound check and continue onboarding below.
+        {#if host.association === "associated"}
+          This retired host's stored verifier policy differs from this node's.
+          Advance it to match; a retired host needs no check or reauthorization.
+        {:else}
+          The stored verifier policy does not cover staged revision
+          {policy.intended.revision} under this node's policy. Advancing it discards
+          earlier checks; then run the outbound check and continue onboarding below.
+        {/if}
       </p>
       <form method="post" action={`${hostPath}/policy`}>
         <input type="hidden" name="csrf" value={csrf} />
@@ -380,7 +413,7 @@
     {:else}
       <p class="muted">No health observations recorded yet.</p>
     {/if}
-    {#if policyAction === "advance"}
+    {#if policyDiffers && host.lifecycle !== "retired"}
       <div
         class="admin-flash admin-flash-error"
         role="status"
@@ -1032,6 +1065,24 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY_K256_PUBLIC_KEY_DID=${trust.plcRotationKeyDid}`}</
       <p class="muted">
         Finish the steps under Verifier policy changed at the top of this page.
       </p>
+    {:else if !policy.current && policy.intended}
+      <p class="muted">
+        The first outbound check records this policy as generation 1. To record
+        it before checking:
+      </p>
+      <form method="post" action={`${hostPath}/policy`}>
+        <input type="hidden" name="csrf" value={csrf} />
+        <input type="hidden" name="revision" value={policy.intended.revision} />
+        <input type="hidden" name="expectedGeneration" value="0" />
+        <input
+          type="hidden"
+          name="fingerprint"
+          value={policy.intended.fingerprint}
+        />
+        <button type="submit" class="secondary">
+          Record verifier policy as generation 1
+        </button>
+      </form>
     {/if}
   {/if}
 

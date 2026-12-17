@@ -33,6 +33,7 @@
   );
 
   const policySteps: Record<VerifierPolicyAction, string> = {
+    "resolve-successor": "resolve the pending successor revision",
     advance: "advance the verifier policy",
     check: "run an outbound check under the new policy",
     reauthorize: "reauthorize the active revision",

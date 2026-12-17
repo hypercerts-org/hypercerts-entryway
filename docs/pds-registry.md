@@ -118,7 +118,7 @@ Before running an outbound check, mount a protected JSON target allowlist on eve
 - **Startup snapshot and linearization.** Each process loads a startup snapshot of its target allowlist and CA bytes; edits take effect only after restart. Outbound registry calls authorize the saved host revision against the database verifier-policy generation and consumed association evidence immediately before dispatch. That check is the linearization point: a later policy transition blocks new authorizations without cancelling an already-authorized request.
 - **Policy generations and transitions.** The host's target addresses and fixed verification settings form a fingerprint; the CA bundle does not. The first check initializes generation `1`. Changing verifier policy, or restaging an unassociated host, requires an explicit transition that invalidates pending and previous checks (including returning to an older fingerprint). A successor of an associated host is checked under the serving revision's policy without a transition.
 
-To inspect the current database policy generation and a node's intended fingerprint, then commit a policy transition, open `/admin/pds/pds-new` or call the XRPC endpoints. `getPdsPolicy` also returns `authorized`: for an associated host, whether its serving revision is authorized under the stored policy generation; `null` for an unassociated host.
+To inspect the current database policy generation and a node's intended fingerprint, then commit a policy transition, open `/admin/pds/pds-new` or call the XRPC endpoints. In the admin interface, **Verifier policy & inbound callback credentials** offers **Record verifier policy as generation 1** before a host's first check. `getPdsPolicy` also returns `authorized`: for an associated host, whether its serving revision is authorized under the stored policy generation; `null` for an unassociated host.
 
 ```sh
 curl -fsS -u "admin:$ADMIN_PASSWORD" \
@@ -163,7 +163,12 @@ The fleet overview at `/admin` lists every host whose policy needs attention and
 2. Select **Run outbound check**. If the check fails, the receipt under **Outbound Verification** shows which probe failed.
 3. Select **Reauthorize revision N under generation N**. The card disappears once the host is authorized.
 
-`listPdsHosts` and `getPdsHost` report the same next step as `policyAction`: `advance`, `check`, `reauthorize` or `null`.
+The card adjusts the steps in two cases:
+
+- **Pending successor.** The transition, the check and the reauthorization all refuse while a successor revision is staged, so the card first offers **Withdraw successor revision N**. Without a policy change, checking and promoting the successor also resolves it.
+- **Retired host.** A retired host is not reauthorized; the card offers only the advance.
+
+`listPdsHosts` and `getPdsHost` report the same next step as `policyAction`: `resolve-successor`, `advance`, `check`, `reauthorize` or `null`.
 
 #### Through XRPC
 
