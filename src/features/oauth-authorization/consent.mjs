@@ -24,6 +24,7 @@ export function createConsent({
   flows,
   accountAccess,
   pendingArrival,
+  isTrustedClient,
   clientRequestsSignupConsentSkip,
 }) {
   const { save, readCurrentIntent, pageForFlow } = flows;
@@ -120,8 +121,8 @@ export function createConsent({
   // ePDS parity: a brand-new account skips consent only when the client is on
   // the Entryway trusted list and the client's metadata opts in with epds_skip_consent_on_signup. As in ePDS, a
   // prompt=consent request does not override that opt-in.
-  const signupConsentSkip = (flow, browser, did) =>
-    consentSkip(
+  const signupConsentSkip = async (flow, browser, did) => {
+    const skip = await consentSkip(
       flow,
       browser,
       did,
@@ -129,6 +130,16 @@ export function createConsent({
         client.isTrusted === true &&
         (await clientRequestsSignupConsentSkip(flow.clientId)) === true,
     );
+    return (
+      skip && {
+        ...skip,
+        // Re-check dynamic client trust inside completeAuthorization's
+        // transaction so a concurrent Admin removal falls back to consent.
+        stillApproved: async () =>
+          !isTrustedClient || (await isTrustedClient(flow.clientId)) === true,
+      }
+    );
+  };
   // The email hint's sign-on without a code skips consent when the stock
   // provider policy says this client already holds every requested scope. That policy also keeps
   // prompt=consent and new scopes on the consent page. An untrusted public
@@ -151,7 +162,15 @@ export function createConsent({
     return (
       skip && {
         ...skip,
-        stillApproved: (grant) => priorGrantApproves(skip, grant),
+        stillApproved: async (grant) => {
+          if (
+            !skip.client.isConfidential &&
+            isTrustedClient &&
+            (await isTrustedClient(flow.clientId)) !== true
+          )
+            return false;
+          return priorGrantApproves(skip, grant);
+        },
       }
     );
   };

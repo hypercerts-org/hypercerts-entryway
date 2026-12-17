@@ -21,7 +21,7 @@ The following table lists each repository document, its primary audience, and wh
 | [Source mapping](source-map.json) | Contributors | Original imported modules, current locations, and ownership |
 | [Source ownership](source-ownership.json) | Contributors | Inventory of preserved `.mjs` files and their feature owners |
 
-For named Changesets and the managed version and changelog workflow, see [Release preparation](../RELEASING.md). Keep lasting design rationale in the preceding domain guides.
+For named Changesets and the Release workflow, see [Release Entryway](../RELEASING.md). Keep lasting design rationale in the preceding domain guides.
 
 ## Diagram conventions
 

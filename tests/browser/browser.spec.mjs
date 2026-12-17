@@ -222,9 +222,11 @@ async function signup(identity, { negativeOtp = false } = {}) {
       .getByLabel("Sign-in code")
       .fill(otp === "00000000" ? "11111111" : "00000000");
     await page.getByRole("button", { name: "Verify code" }).click();
-    await expect(page.getByRole("alert")).toHaveText(
-      "Error: Invalid or expired code. Please try again.",
-    );
+    // The code page also holds the PAR heartbeat's alert region, empty until
+    // the sign-in expires, so name the code error itself.
+    await expect(
+      page.getByRole("alert").and(page.locator("#otp-error")),
+    ).toHaveText("Error: Invalid or expired code. Please try again.");
   }
   await page.getByLabel("Sign-in code").fill(otp);
   await page.getByRole("button", { name: "Verify code" }).click();

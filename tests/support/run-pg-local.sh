@@ -6,6 +6,7 @@
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 source "$root/tests/support/rootless-docker.sh"
+source "$root/tests/support/local-postgres.sh"
 
 if [[ ${DATABASE_DOMAIN+x} && -n "$DATABASE_DOMAIN" ]]; then
   node "$root/tests/support/database-domains.mjs" --validate "$DATABASE_DOMAIN"
@@ -23,23 +24,14 @@ cleanup() {
     wait "$bridge_pid" 2>/dev/null || true
   fi
   rm -f "$portfile"
-  # Graceful stop makes postgres unlink its own socket/lock files before exit.
-  docker --context "$DOCKER_CONTEXT" stop --time 5 "$container" >/dev/null 2>&1 || true
-  docker --context "$DOCKER_CONTEXT" rm --force --volumes "$container" >/dev/null 2>&1 || true
+  local_postgres_stop "$container"
   rm -rf "$sockdir" 2>/dev/null || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-docker --context "$DOCKER_CONTEXT" run --detach --name "$container" \
-  --volume "$sockdir:/var/run/postgresql" \
-  --tmpfs /var/lib/postgresql/data:rw \
-  --env POSTGRES_DB=account_authority \
-  --env POSTGRES_USER=authority_owner \
-  --env POSTGRES_HOST_AUTH_METHOD=trust \
-  postgres:16.15-alpine3.24 \
-  -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=300 -c listen_addresses= >/dev/null
+local_postgres_start "$container" '' --volume "$sockdir:/var/run/postgresql"
 
 # Wait until the Unix socket accepts queries, then bridge loopback TCP -> socket.
 cd "$root"

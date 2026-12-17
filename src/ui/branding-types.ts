@@ -32,7 +32,7 @@ export interface PageThemeColors {
 export interface PagePolicy {
   formOrigin?: string;
   scriptNonce?: string;
-  /** Lets the page's scripts call this origin (`connect-src 'self'`). */
+  /** Lets the page's script request this origin (connect-src 'self'). */
   connectSelf?: boolean;
   layout?: "oauth" | "standalone" | "settings" | "account";
   customCss?: string;

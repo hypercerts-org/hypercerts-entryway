@@ -2,6 +2,7 @@
   import { Button, Input, Select } from "@hypercerts-org/ui-svelte";
   import type { HandleMode } from "../../accounts/handle-mode.js";
   import type {
+    AdminResendWebhookStatus,
     AdminRuntimeSettingEntry,
     AdminTrustedClientEntry,
   } from "./types.js";
@@ -12,6 +13,7 @@
     settings: AdminRuntimeSettingEntry[];
     emailTemplateAllowedDomains?: string[];
     previewRoutesEnabled?: boolean;
+    resendWebhook?: AdminResendWebhookStatus;
     handleModes: readonly HandleMode[];
     defaultHandleMode: HandleMode;
   }
@@ -22,6 +24,7 @@
     settings,
     emailTemplateAllowedDomains = [],
     previewRoutesEnabled = false,
+    resendWebhook = { enabled: false, configured: false },
     handleModes,
     defaultHandleMode,
   }: Props = $props();
@@ -176,6 +179,56 @@
         ? "Disable preview routes"
         : "Enable preview routes"}
     </Button>
+  </form>
+</section>
+
+<section class="admin-card" aria-labelledby="resend-webhook-heading">
+  <h2 id="resend-webhook-heading">Resend Email Event Logs</h2>
+  <p class="muted">
+    Only for operators who send Entryway mail through Resend. When enabled,
+    <code>POST /webhooks/resend</code> verifies Resend's signed webhooks and
+    writes delivery events for this instance's sender address to the service
+    logs. Paste the endpoint's signing secret (<code>whsec_…</code>); it is
+    stored encrypted with the registry keyring and is never shown again.
+  </p>
+  <p>
+    Status:
+    <strong data-testid="resend-webhook-status">
+      {#if !resendWebhook.configured}
+        Not configured
+      {:else}
+        {resendWebhook.enabled ? "Enabled" : "Disabled"}, signing secret stored
+      {/if}
+    </strong>
+  </p>
+  <form method="post" action="/admin/clients/resend-webhook" class="admin-form">
+    <input type="hidden" name="csrf" value={csrf} />
+    <label for="resend-webhook-secret">
+      {resendWebhook.configured
+        ? "Replace signing secret (leave blank to keep the stored one)"
+        : "Signing secret"}
+    </label>
+    <Input
+      id="resend-webhook-secret"
+      name="secret"
+      type="password"
+      autocomplete="off"
+      spellcheck={false}
+      placeholder="whsec_…"
+    />
+    <label for="resend-webhook-enabled">
+      <input
+        id="resend-webhook-enabled"
+        type="checkbox"
+        name="enabled"
+        value="true"
+        checked={resendWebhook.enabled}
+      />
+      Log Resend delivery events
+    </label>
+    <div class="admin-form-actions">
+      <Button type="submit">Save Resend webhook</Button>
+    </div>
   </form>
 </section>
 

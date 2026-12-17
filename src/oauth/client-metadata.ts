@@ -88,6 +88,40 @@ const BRANDING_STRING_FIELDS = [
   "theme_color_dark",
 ] as const;
 
+const MAX_HANDLE_LOGIN_URL_LENGTH = 2048;
+// The sign-in page allows this host as a CSP form-action source, which takes
+// plain host names only: no IPv6 literals and no unusual characters.
+const FORM_ACTION_HOST = /^[a-z0-9-]+(\.[a-z0-9-]+)*$/i;
+// Plain http is for a client running on the developer's own machine.
+const LOOPBACK_HOSTS: Record<string, true> = {
+  localhost: true,
+  "127.0.0.1": true,
+};
+
+/**
+ * The normalized `epds_handle_login_url` a sign-in page may send the browser
+ * to, or null. Only an absolute https URL qualifies, plus http for a loopback
+ * host; credentials, other schemes and unparseable values never do. The
+ * browser follows this URL after a form POST, so a value that survives here is
+ * a navigation target, never markup.
+ */
+export function isSafeHandleLoginUrl(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > MAX_HANDLE_LOGIN_URL_LENGTH)
+    return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  const allowed =
+    url.protocol === "https:" ||
+    (url.protocol === "http:" && LOOPBACK_HOSTS[url.hostname] === true);
+  if (!allowed || url.username || url.password) return null;
+  if (!FORM_ACTION_HOST.test(url.hostname)) return null;
+  return url.href;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

@@ -20,6 +20,7 @@ async function fixture(
     deviceAccountMissing = false,
     approvedScopes,
     revokedBeforeCompletion = false,
+    trustRevokedBeforeCompletion = false,
     failing,
     prompt,
   } = {},
@@ -117,6 +118,7 @@ async function fixture(
   });
   const { authenticated } = createConsent({
     pendingArrival: { isPending: async () => false },
+    isTrustedClient: async () => !trustRevokedBeforeCompletion && trusted,
     db,
     config,
     provider,
@@ -282,4 +284,20 @@ test("the signup consent opt-in is read only as a literal true from an https met
     throw new Error("network");
   });
   assert.equal(await failing(id), false);
+});
+
+test("signup consent skip falls back to consent when client trust is removed before completion commits", async (t) => {
+  const f = await fixture(t, {
+    trusted: true,
+    clientOptsIn: true,
+    trustRevokedBeforeCompletion: true,
+  });
+
+  const response = await f.complete({ newAccount: true });
+
+  assert.equal(response.statusCode, 200);
+  assert.match(response.body, /Authorize application/);
+  assert.deepEqual(f.authorized, []);
+  assert.deepEqual(f.grants, []);
+  assert.ok(await f.pendingFlow());
 });

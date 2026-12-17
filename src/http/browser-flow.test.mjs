@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createBrowserFlow } from "../../dist/src/http/browser-flow.mjs";
+import { fakeResponse } from "../../tests/support/fake-http.mjs";
+import {
+  AccessDeniedError,
+  InvalidRequestError,
+} from "@atproto/oauth-provider/errors";
+import {
+  createBrowserFlow,
+  DeadRequestError,
+} from "../../dist/src/http/browser-flow.mjs";
 
 const { pageForFlow } = createBrowserFlow({
   db: {},
@@ -12,7 +20,7 @@ const { pageForFlow } = createBrowserFlow({
 });
 
 // The page's form-action directive and the whole header.
-function policyFor(flow, policy) {
+function policyFor(flow, body = "<p>Body</p>", options) {
   const res = {
     headers: {},
     set(headers) {
@@ -25,13 +33,18 @@ function policyFor(flow, policy) {
     type() {
       return this;
     },
-    send() {
+    send(html) {
+      this.html = html;
       return this;
     },
   };
-  pageForFlow(res, "Title", "<p>Body</p>", flow, 200, policy);
+  pageForFlow(res, "Title", body, flow, 200, options);
   const header = res.headers["Content-Security-Policy"];
-  return { header, formAction: /form-action ([^;]*);/.exec(header)[1] };
+  return {
+    header,
+    html: res.html,
+    formAction: /form-action ([^;]*);/.exec(header)[1],
+  };
 }
 const authorization = (redirectUri) => ({
   requestUri: "request",
@@ -70,17 +83,277 @@ for (const [name, redirectUri, source] of [
   });
 }
 
-test("a page's own script policy adds a nonce and same-origin requests, and nothing by default", () => {
-  const flow = authorization("https://client.example.test/cb");
+const withOptions = (flow, options) => policyFor(flow, "<p>Body</p>", options);
 
-  const { header } = policyFor(flow, {
-    scriptNonce: "abc",
-    connectSelf: true,
+test("a page that names a form origin allows it next to the client's and carries its own nonce", () => {
+  // The same-origin POST is answered with a cross-origin 303; Chromium checks
+  // form-action on that redirect.
+  const { header, formAction } = withOptions(
+    authorization("https://client.example.test/cb"),
+    {
+      scriptNonce: "page-nonce",
+      formOrigins: ["https://login.partner.example.org:8443"],
+    },
+  );
+
+  assert.equal(
+    formAction,
+    "'self' https://client.example.test https://login.partner.example.org:8443",
+  );
+  assert.match(header, /script-src 'nonce-page-nonce'/);
+});
+
+test("a form origin equal to the redirect origin is listed once", () => {
+  const { formAction } = withOptions(
+    authorization("https://client.example.test/cb"),
+    { formOrigins: ["https://client.example.test"] },
+  );
+
+  assert.equal(formAction, "'self' https://client.example.test");
+});
+
+test("a form origin that is not a strict source never widens the policy", () => {
+  const { header, formAction } = withOptions(
+    authorization("https://client.example.test/cb"),
+    { formOrigins: ["https://*.com", "https://a.example;sandbox"] },
+  );
+
+  assert.equal(formAction, "'self' https://client.example.test");
+  assert.doesNotMatch(header, /sandbox|\*/);
+});
+
+test("a page given no options keeps the client's policy and no script", () => {
+  const { header } = policyFor(authorization("https://client.example.test/cb"));
+
+  assert.doesNotMatch(header, /script-src/);
+});
+
+const parameters = {
+  redirect_uri: "https://client.example.test/cb",
+  state: "client-state",
+};
+const config = {
+  issuer: "https://entryway.example.test",
+  clientUrl: "https://client.example.test",
+};
+const oauthFlow = (extra = {}) => ({
+  id: "flow",
+  deviceId: "device",
+  createdAt: new Date(),
+  requestUri: "request",
+  requestRecordId: "record",
+  clientId: "client",
+  parameters,
+  ...extra,
+});
+
+function liveness({ get, assert: assertActive } = {}) {
+  const calls = { get: 0, assert: 0, redirected: [] };
+  const flows = createBrowserFlow({
+    db: {},
+    config,
+    provider: {
+      requestManager: {
+        async get(...args) {
+          calls.get++;
+          return get?.(...args);
+        },
+      },
+    },
+    stores: {
+      async assertAuthorizationFlow() {
+        calls.assert++;
+        return assertActive?.();
+      },
+      runAuthorizationFlow: (_flow, operation) => operation(),
+    },
+    redirectAuthorizationError: (_res, error) => calls.redirected.push(error),
   });
-  assert.match(header, /script-src 'nonce-abc'; connect-src 'self'; /);
+  return { flows, calls };
+}
 
-  const plain = policyFor(flow).header;
+for (const [name, setup, expected] of [
+  ["a live request", {}, { ok: true }],
+  [
+    "a request the provider reports expired",
+    {
+      get: () => {
+        throw new AccessDeniedError(parameters, "This request has expired");
+      },
+    },
+    { ok: false, reason: "par_expired" },
+  ],
+  [
+    "a request row that is gone",
+    {
+      assert: () => {
+        throw new InvalidRequestError(
+          "Authorization attempt is no longer active",
+        );
+      },
+    },
+    { ok: false, reason: "par_expired" },
+  ],
+  [
+    "a store failure",
+    {
+      get: () => {
+        throw new Error("database unavailable");
+      },
+    },
+    { ok: false, reason: "transient" },
+  ],
+]) {
+  test(`pingPar reports ${name}`, async () => {
+    const { flows } = liveness(setup);
+    assert.deepEqual(
+      await flows.pingPar(oauthFlow(), { deviceId: "device" }),
+      expected,
+    );
+  });
+}
+
+test("pingPar renews only through the provider and never for a standalone or lapsed flow", async () => {
+  const { flows, calls } = liveness();
+  const browser = { deviceId: "device" };
+
+  assert.deepEqual(await flows.pingPar(oauthFlow(), browser), { ok: true });
+  assert.equal(calls.get, 1);
+
+  assert.deepEqual(
+    await flows.pingPar(oauthFlow({ requestUri: undefined }), browser),
+    { ok: false, reason: "no_par" },
+  );
+  assert.deepEqual(
+    await flows.pingPar(
+      oauthFlow({ createdAt: new Date(Date.now() - 16 * 60_000) }),
+      browser,
+    ),
+    { ok: false, reason: "flow_expired" },
+  );
+  assert.equal(
+    calls.get,
+    1,
+    "a standalone or lapsed flow must not renew the request",
+  );
+});
+
+test("cleanExit returns an authorization flow to its validated redirect_uri as access_denied", () => {
+  const { flows, calls } = liveness();
+  flows.cleanExit({}, oauthFlow());
+  const [error] = calls.redirected;
+  assert.ok(error instanceof AccessDeniedError);
+  assert.equal(error.parameters, parameters);
+  assert.deepEqual(error.toJSON(), {
+    error: "access_denied",
+    error_description: "Sign-in session expired",
+  });
+});
+
+test("cleanExit never redirects without a validated authorization redirect_uri", () => {
+  const { flows, calls } = liveness();
+  for (const flow of [
+    undefined,
+    oauthFlow({ parameters: {} }),
+    oauthFlow({ requestUri: undefined }),
+  ]) {
+    const res = fakeResponse();
+    flows.cleanExit(res, flow);
+    assert.equal(res.statusCode, 410);
+    assert.match(res.body, /Your sign-in session expired/);
+  }
+  assert.deepEqual(calls.redirected, []);
+});
+
+test("an authorization flow whose request row is gone fails with the flow attached", async () => {
+  const flow = oauthFlow();
+  const flows = createBrowserFlow({
+    db: { get: async () => flow },
+    config,
+    provider: {},
+    stores: {
+      assertAuthorizationFlow() {
+        throw new InvalidRequestError(
+          "Authorization attempt is no longer active",
+        );
+      },
+    },
+  });
+  const error = await flows
+    .readFlow("flow", { deviceId: "device" })
+    .catch((caught) => caught);
+  assert.ok(error instanceof DeadRequestError);
+  assert.equal(error.flow, flow);
+  assert.ok(error instanceof InvalidRequestError);
+});
+
+test("an expired request leaves through the clean exit with one description", async () => {
+  const { flows, calls } = liveness({
+    get: () => {
+      throw new AccessDeniedError(parameters, "This request has expired");
+    },
+  });
+  const flow = oauthFlow();
+  const error = await flows
+    .request(flow, { deviceId: "device" })
+    .catch((caught) => caught);
+
+  assert.ok(error instanceof DeadRequestError);
+  assert.equal(error.flow, flow);
+  await flows.guarded(async () => {
+    throw error;
+  })({}, fakeResponse(), () => assert.fail("handled"));
+  assert.equal(calls.redirected.length, 1);
+  assert.equal(
+    calls.redirected[0].toJSON().error_description,
+    "Sign-in session expired",
+  );
+});
+
+for (const reason of [
+  "This request was already authorized",
+  "This request was initiated for another client",
+  "This request was initiated from another device",
+]) {
+  test(`the provider's refusal "${reason}" keeps its own error`, async () => {
+    const refusal = new AccessDeniedError(parameters, reason);
+    const { flows, calls } = liveness({
+      get: () => {
+        throw refusal;
+      },
+    });
+    const error = await flows
+      .request(oauthFlow(), { deviceId: "device" })
+      .catch((caught) => caught);
+
+    assert.equal(error, refusal);
+    await flows.guarded(async () => {
+      throw error;
+    })({}, fakeResponse(), () => assert.fail("handled"));
+    assert.equal(calls.redirected[0].toJSON().error_description, reason);
+  });
+}
+
+test("a page's own script nonce and connect access reach the policy only when the caller passes them", () => {
+  const render = (options) => {
+    const res = fakeResponse();
+    res.type = () => res;
+    pageForFlow(
+      res,
+      "Title",
+      "<p>Body</p>",
+      authorization("https://client.example.test/cb"),
+      200,
+      options,
+    );
+    return res.headers["Content-Security-Policy"];
+  };
+
+  const plain = render();
   assert.doesNotMatch(plain, /script-src|connect-src/);
-  // The default policy still blocks every request a script could make.
-  assert.match(plain, /default-src 'none'/);
+  const widened = render({ scriptNonce: "nonce-value", connectSelf: true });
+  assert.match(widened, /script-src 'nonce-nonce-value';/);
+  assert.match(widened, /connect-src 'self';/);
+  // The flow's own form-action policy survives the merge.
+  assert.match(widened, /form-action 'self' https:\/\/client\.example\.test;/);
 });

@@ -77,11 +77,13 @@ export async function createAuthentication({
     flows,
     accountAccess,
     pendingArrival: createPendingArrivalGuard(accounts.storage),
+    isTrustedClient,
     clientRequestsSignupConsentSkip,
   });
   const { startEmailCode, resumeFlow } = mountEmailLogin({
     app,
     db,
+    issuer: config.issuer,
     authentication,
     mail,
     flows,
@@ -135,7 +137,7 @@ export async function createAuthentication({
     runAuthorization: stores.runAuthorization,
     admitAuthorization: stores.admitAuthorization,
     flows,
-    loginForm: forms.loginForm,
+    loginPage: forms.loginPage,
     consentForm,
     startEmailCode,
     resumeFlow,

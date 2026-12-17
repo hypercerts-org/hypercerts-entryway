@@ -9,6 +9,7 @@ import {
   getClientCss,
   getClientFavicons,
   getClientThemeColors,
+  isSafeHandleLoginUrl,
   isValidHexColor,
   sanitizeClientMetadata,
 } from "../../dist/src/oauth/client-metadata.js";
@@ -51,6 +52,39 @@ test("sanitizeClientMetadata keeps typed ePDS fields and drops wrong types", () 
   );
   assert.equal(sanitized.branding?.theme_color, "#ffffff");
   assert.equal(sanitized.branding?.theme_color_dark, "#111111");
+});
+
+test("isSafeHandleLoginUrl accepts https and loopback http only, without credentials", () => {
+  assert.equal(
+    isSafeHandleLoginUrl("https://partner.example.org/handoff?mode=a"),
+    "https://partner.example.org/handoff?mode=a",
+  );
+  assert.equal(
+    isSafeHandleLoginUrl("http://localhost:3000/handoff"),
+    "http://localhost:3000/handoff",
+  );
+  assert.equal(
+    isSafeHandleLoginUrl("http://127.0.0.1:3000/handoff"),
+    "http://127.0.0.1:3000/handoff",
+  );
+  for (const value of [
+    "http://partner.example.org/handoff",
+    "javascript:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "https://user:secret@partner.example.org/handoff",
+    "https://:secret@partner.example.org/handoff",
+    "https://[::1]/handoff",
+    "https://my_host.example.org/handoff",
+    "/relative/path",
+    "not a url",
+    `https://partner.example.org/${"a".repeat(2100)}`,
+    "",
+    undefined,
+    null,
+    42,
+    { href: "https://partner.example.org/" },
+  ])
+    assert.equal(isSafeHandleLoginUrl(value), null, String(value));
 });
 
 test("CSS escaping, size cap, and trusted-client gate", () => {

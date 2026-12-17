@@ -1,15 +1,22 @@
 import { isValidDid } from "@atproto/syntax";
 import type { AdminStore } from "../../database/admin-store.port.js";
 import type { RuntimeSettingsStore } from "../../database/runtime-settings.port.js";
+import type { ResendWebhookSettingsStore } from "../../database/resend-webhook-settings.port.js";
 import type {
   PdsHost,
   PdsHostRevision,
   PdsRegistryStore,
 } from "../../database/pds-registry.port.js";
+import type {
+  PdsOutboundReceipt,
+  PdsVerifierPolicyStatus,
+} from "../../database/pds-registry-checks.port.js";
 import { isHandleMode } from "../../accounts/handle-mode.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { createRegistryErrorMapper } from "../../http/registry-errors.js";
 import { equalSecret } from "../../secret-equality.js";
+import type { VerifierPolicyAction } from "./types.js";
+import { isResendWebhookSecret } from "../../mail/resend-webhook-secret.js";
 
 const RELEASE_COUNTS = [
   "retainedSources",
@@ -147,6 +154,33 @@ function validReleasePayload(body: unknown): body is {
   );
 }
 
+function verifierPolicyAction(
+  host: PdsHost,
+  policy: PdsVerifierPolicyStatus | null,
+  last: PdsOutboundReceipt | null,
+): VerifierPolicyAction | null {
+  if (!policy?.current || !policy.intended) return null;
+  const changed = policy.current.fingerprint !== policy.intended.fingerprint;
+  if (host.association !== "associated")
+    return changed || policy.current.revision !== policy.intended.revision
+      ? "advance"
+      : null;
+  // Placement, authenticated calls, departures and health sampling all refuse
+  // a retired host before they read its policy, so no step unblocks anything.
+  if (host.lifecycle === "retired") return null;
+  if (!changed && policy.authorized !== false) return null;
+  // The transition, the serving check and reauthorization all refuse while a
+  // successor is staged.
+  if (host.stagedRevision !== host.activeRevision) return "resolve-successor";
+  if (changed) return "advance";
+  return last?.reason === "ok" &&
+    !last.expired &&
+    last.revision === host.activeRevision &&
+    last.verifierPolicyGeneration === policy.current.generation
+    ? "reauthorize"
+    : "check";
+}
+
 export interface AdminOperationsDependencies {
   config: {
     issuer: string;
@@ -158,6 +192,7 @@ export interface AdminOperationsDependencies {
   };
   adminStore: AdminStore;
   runtimeSettingsStore?: RuntimeSettingsStore;
+  resendWebhook?: ResendWebhookSettingsStore;
   resolveHandle: (raw: unknown) => Promise<{ handle: string; did: string }>;
   trust: () => {
     issuer: string;
@@ -189,8 +224,10 @@ export interface AdminOperationsDependencies {
       attemptId: string,
       observation: unknown,
     ) => Promise<unknown>;
-    status: (hostId: string) => Promise<unknown>;
-    policyStatus: (hostId: string) => Promise<unknown>;
+    status: (
+      hostId: string,
+    ) => Promise<{ pending: boolean; last: PdsOutboundReceipt | null }>;
+    policyStatus: (hostId: string) => Promise<PdsVerifierPolicyStatus>;
     transitionPolicy: (
       hostId: string,
       revision: number,
@@ -262,6 +299,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     config,
     adminStore,
     runtimeSettingsStore,
+    resendWebhook,
     resolveHandle,
     trust,
     keyring,
@@ -277,6 +315,26 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     drain,
     phase,
   } = deps;
+
+  /**
+   * Fleet rows tolerate a host restaged after listing, or saved manifests that
+   * no longer match this node's trust settings; the host page reports those.
+   */
+  async function listedPolicyAction(host: PdsHost) {
+    if (!checks) return null;
+    const [policy, outbound] = await Promise.all([
+      checks.policyStatus(host.hostId).catch((error: unknown) => {
+        if (
+          error instanceof Error &&
+          error.message === "PdsHostRevisionConflict"
+        )
+          return null;
+        throw error;
+      }),
+      checks.status(host.hostId),
+    ]);
+    return verifierPolicyAction(host, policy, outbound.last);
+  }
 
   return {
     async getAuthorityPhase() {
@@ -327,6 +385,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         body.activeKeyId.length > 256
       )
         throw invalid("Provide a valid activeKeyId");
+      // The registry also re-wraps the Resend webhook signing secret.
       return registry.rewrapAll(body.activeKeyId);
     },
 
@@ -335,12 +394,14 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       const enriched = await Promise.all(
         hosts.map(async (host) => {
           const revNumber = host.activeRevision ?? host.stagedRevision;
-          const [rev, hostHealth, hostIncident, hostDrain] = await Promise.all([
-            registry.readHostRevision(host.hostId, revNumber),
-            health ? health.status(host.hostId) : Promise.resolve(null),
-            incidents ? incidents.status(host.hostId) : Promise.resolve(null),
-            drain ? drain.status(host.hostId) : Promise.resolve(null),
-          ]);
+          const [rev, hostHealth, hostIncident, hostDrain, policyAction] =
+            await Promise.all([
+              registry.readHostRevision(host.hostId, revNumber),
+              health ? health.status(host.hostId) : Promise.resolve(null),
+              incidents ? incidents.status(host.hostId) : Promise.resolve(null),
+              drain ? drain.status(host.hostId) : Promise.resolve(null),
+              listedPolicyAction(host),
+            ]);
           return {
             ...host,
             serviceDid: rev?.serviceDid ?? null,
@@ -353,6 +414,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
             health: hostHealth,
             incident: hostIncident,
             drain: hostDrain,
+            policyAction,
           };
         }),
       );
@@ -411,6 +473,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         attestation,
         manifest,
         policy,
+        policyAction: verifierPolicyAction(host, policy, outbound.last),
       };
     },
 
@@ -975,8 +1038,52 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     },
 
     async getRuntimeSettings() {
-      if (!runtimeSettingsStore) return { settings: [] };
-      return { settings: await runtimeSettingsStore.listSettings() };
+      const resendWebhookStatus = resendWebhook
+        ? await resendWebhook.status()
+        : { enabled: false, configured: false };
+      if (!runtimeSettingsStore)
+        return { settings: [], resendWebhook: resendWebhookStatus };
+      return {
+        settings: await runtimeSettingsStore.listSettings(),
+        resendWebhook: resendWebhookStatus,
+      };
+    },
+
+    /** Never echoes the secret, in the result or in an error. */
+    async setResendWebhook(body: unknown, actorDid: string | null) {
+      if (!resendWebhook)
+        throw new HttpError(
+          409,
+          "OperationConflict",
+          "Resend webhook settings are unavailable",
+        );
+      if (
+        !isObjectRecord(body) ||
+        !Object.keys(body).every(
+          (key) => key === "enabled" || key === "secret",
+        ) ||
+        typeof body.enabled !== "boolean" ||
+        (body.secret !== undefined && typeof body.secret !== "string")
+      )
+        throw invalid("Provide enabled and, optionally, a signing secret");
+      const secret = body.secret === "" ? undefined : body.secret;
+      if (secret !== undefined && !isResendWebhookSecret(secret))
+        throw invalid("The signing secret must look like whsec_<base64>");
+      if (secret !== undefined && !keyring)
+        throw new HttpError(
+          503,
+          "InvalidRequest",
+          "Registry keyring is not configured",
+        );
+      if (secret === undefined && !(await resendWebhook.status()).configured) {
+        if (body.enabled)
+          throw invalid("Provide the signing secret before enabling");
+        return { enabled: false, configured: false };
+      }
+      return resendWebhook.save(
+        { enabled: body.enabled, ...(secret === undefined ? {} : { secret }) },
+        actorDid,
+      );
     },
 
     async updateRuntimeSettings(body: unknown, actorDid: string | null) {

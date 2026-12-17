@@ -10,6 +10,7 @@ import type {
   PdsCheckReason,
   PdsOutboundCheckStore,
 } from "../pds-registry-checks.port.js";
+import { hasPdsPolicyEvidence } from "./pds-registry-enrollment.js";
 
 const CHECK_LEASE_MS = 30_000;
 const RECEIPT_LIFETIME_MS = 600_000;
@@ -84,14 +85,25 @@ export function createPdsOutboundCheckStore(
         });
         if (!host || host.staged_revision === null)
           throw new Error("PdsHostRevisionConflict");
-        const { revision } = await currentManifest(
-          hostId,
-          host.staged_revision,
-        );
-        const fingerprint = verifierPolicy(revision);
+        const staged = await currentManifest(hostId, host.staged_revision);
+        const fingerprint = verifierPolicy(staged.revision);
         const [policy] = await db.read("pds_host_verifier_policies", {
           where: eq(policies.host_id, hostId),
         });
+        let authorized: boolean | null = null;
+        if (host.association === "associated" && host.active_revision !== null)
+          authorized =
+            policy?.revision === host.active_revision &&
+            (await hasPdsPolicyEvidence(
+              db,
+              hostId,
+              host.active_revision,
+              host.active_revision === host.staged_revision
+                ? staged.fingerprint
+                : (await currentManifest(hostId, host.active_revision))
+                    .fingerprint,
+              policy,
+            ));
         return {
           current: policy
             ? {
@@ -101,8 +113,9 @@ export function createPdsOutboundCheckStore(
               }
             : null,
           intended: fingerprint
-            ? { revision: revision.revision, fingerprint }
+            ? { revision: staged.revision.revision, fingerprint }
             : null,
+          authorized,
         };
       });
     },
