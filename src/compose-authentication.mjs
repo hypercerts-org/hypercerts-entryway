@@ -23,6 +23,8 @@ export async function createAuthentication({
   isTrustedClient,
   clientEmailRenderer,
   clientRequestsSignupConsentSkip,
+  clientHandleMode,
+  defaultHandleMode,
 }) {
   let accountSecurity;
   const getAccountSecurity = () => accountSecurity;
@@ -126,6 +128,8 @@ export async function createAuthentication({
     listAccountsByEmail: (email) => accounts.storage.listByEmail(email),
     priorConsentSkip,
     maskEmail,
+    clientHandleMode,
+    defaultHandleMode,
   });
   return {
     ...authentication,

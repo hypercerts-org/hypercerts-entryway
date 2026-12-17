@@ -12,6 +12,7 @@ import {
 import { matchesAuthorizationHint } from "../../accounts/rules.js";
 import { requestFailureEvent } from "../../logging/request-event.js";
 import { accountEmailSchema } from "../../accounts/input-schema.js";
+import { resolveHandleMode } from "../../accounts/handle-mode.js";
 
 // PAR accepts only a handle or DID as login_hint, so email-first clients put
 // the email on this redirect URL instead. Only exactly one value that passes
@@ -22,6 +23,14 @@ function redirectEmailHint(params) {
   if (values.length !== 1) return null;
   const parsed = accountEmailSchema.safeParse(values[0]);
   return parsed.success ? parsed.data : null;
+}
+
+// Like the email hint, the handle mode rides on the redirect URL, not the PAR.
+// Only exactly one value is used; the resolver ignores anything that is not a
+// mode, so the raw query value is never reflected.
+function redirectHandleMode(params) {
+  const values = params.getAll("epds_handle_mode");
+  return values.length === 1 ? values[0] : undefined;
 }
 
 // These prompts promise silent sign-on, a new account, or a choice among
@@ -60,6 +69,8 @@ export function mountAuthorizationRoutes({
   listAccountsByEmail,
   priorConsentSkip,
   maskEmail,
+  clientHandleMode,
+  defaultHandleMode,
 }) {
   const {
     newFlow,
@@ -130,6 +141,23 @@ export function mountAuthorizationRoutes({
     });
     if (refusal === "auto-limit")
       return askForEmail(res, browser, selectedFlow, email);
+  };
+  // The handle mode this authorization's signup offers: the redirect URL's
+  // `epds_handle_mode`, the client metadata's, the Admin default, then the
+  // built-in default. A client whose metadata cannot be read gets the next
+  // source instead of failing the sign-in.
+  const flowHandleMode = async (clientId, params) => {
+    let clientMetadataMode;
+    try {
+      clientMetadataMode = await clientHandleMode(clientId);
+    } catch {
+      clientMetadataMode = undefined;
+    }
+    return resolveHandleMode({
+      queryParam: redirectHandleMode(params),
+      clientMetadataMode,
+      configDefault: await defaultHandleMode(),
+    });
   };
   // Lookup failures log only a stable code and the operation ID.
   const logHintLookupFailure = (res, error) => {
@@ -307,6 +335,7 @@ export function mountAuthorizationRoutes({
           const handleLoginUrl = await flows.resolveHandleLoginUrl?.(
             result.client.id,
           );
+          const handleMode = await flowHandleMode(result.client.id, params);
           const flow = await db.transact(async () => {
             const created = await newFlow(browser, {
               requestUri: result.requestUri,
@@ -317,6 +346,7 @@ export function mountAuthorizationRoutes({
               clientName: result.client.metadata.client_name,
               branding,
               ...(handleLoginUrl ? { handleLoginUrl } : {}),
+              handleMode,
               parameters: result.parameters,
             });
             await flows.bindFlow(created);

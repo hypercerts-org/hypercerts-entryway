@@ -221,6 +221,7 @@ export function createBrowserFlow({
       clientName: current.clientName,
       branding: current.branding ?? null,
       handleLoginUrl: current.handleLoginUrl,
+      handleMode: current.handleMode,
       parameters: current.parameters,
       accountHint: current.accountHint,
       // A restart earns a fresh per-flow code budget: the new attempt sends

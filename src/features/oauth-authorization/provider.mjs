@@ -187,6 +187,10 @@ export async function createOAuth({
     clientRequestsSignupConsentSkip: async (clientId) =>
       (await clientMetadataResolver.resolve(clientId))
         .epds_skip_consent_on_signup === true,
+    clientHandleMode: async (clientId) =>
+      (await clientMetadataResolver.resolve(clientId)).epds_handle_mode,
+    defaultHandleMode: () =>
+      runtimeSettingsStore?.getSetting("defaultHandleMode"),
   });
   // Mount the supported provider middleware after our authorization page and
   // before any global Express body parser. No provider routers are mutated.
