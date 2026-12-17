@@ -232,8 +232,10 @@ async function signup(identity, { negativeOtp = false } = {}) {
     page.getByRole("heading", { name: "Create your account" }),
   ).toBeVisible();
   if (negativeOtp) {
-    const flow = await page.locator('input[name="flow"]').inputValue();
-    const csrf = await page.locator('input[name="csrf"]').inputValue();
+    // The signup page also carries the random-handle form with its own copy.
+    const signupForm = page.locator('form[action="/auth/account"]');
+    const flow = await signupForm.locator('input[name="flow"]').inputValue();
+    const csrf = await signupForm.locator('input[name="csrf"]').inputValue();
     const replay = await page.request.post(`${config.issuer}/auth/verify`, {
       form: { flow, csrf, otp },
       headers: { origin: config.issuer },
