@@ -684,6 +684,13 @@ CREATE TABLE `pds_placement_reservations` (
 	CONSTRAINT `fk_pds_placement_reservations_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
 );
 --> statement-breakpoint
+CREATE TABLE `runtime_settings` (
+	`key` text PRIMARY KEY,
+	`value_json` text NOT NULL,
+	`updated_by_did` text,
+	`updated_at` integer NOT NULL
+);
+--> statement-breakpoint
 CREATE TABLE `session` (
 	`id` text PRIMARY KEY,
 	`expiresAt` integer NOT NULL,
@@ -694,6 +701,12 @@ CREATE TABLE `session` (
 	`userAgent` text,
 	`userId` text NOT NULL,
 	CONSTRAINT `fk_session_userId_user_id_fk` FOREIGN KEY (`userId`) REFERENCES `user`(`id`) ON DELETE CASCADE
+);
+--> statement-breakpoint
+CREATE TABLE `trusted_clients` (
+	`client_id` text PRIMARY KEY,
+	`added_by_did` text,
+	`created_at` integer NOT NULL
 );
 --> statement-breakpoint
 CREATE TABLE `user` (

@@ -129,12 +129,20 @@ export async function createOAuth({
   accounts,
   accountAccess,
   mail,
+  runtimeSettingsStore,
 }) {
   const stores = createOAuthStores(db, accounts);
   const clientFetch = createClientMetadataFetch({
     config,
     safeFetch: safeFetchWrap(),
   });
+  const isTrustedClient = async (clientId) => {
+    if (typeof clientId !== "string" || !clientId) return false;
+    if (trustedClientIds(config).includes(clientId)) return true;
+    return runtimeSettingsStore
+      ? await runtimeSettingsStore.isTrustedClient(clientId)
+      : false;
+  };
   const provider = new OAuthProvider({
     issuer: config.issuer,
     keyset: [await JoseKey.fromJWK(config.jwtJwk)],
@@ -150,8 +158,8 @@ export async function createOAuth({
     inviteCodeRequired: Boolean(config.inviteCodeRequired),
     availableUserDomains: config.handleDomains,
     safeFetch: clientFetch,
-    getClientInfo(clientId) {
-      return { isTrusted: trustedClientIds(config).includes(clientId) };
+    async getClientInfo(clientId) {
+      return { isTrusted: await isTrustedClient(clientId) };
     },
     async onAuthorized({ account, client }) {
       await db.set("events", `${Date.now()}-${crypto.randomUUID()}`, {
@@ -171,6 +179,7 @@ export async function createOAuth({
     provider,
     stores,
     mail,
+    isTrustedClient,
     clientRequestsSignupConsentSkip: createSignupConsentSkipReader(clientFetch),
   });
   // Mount the supported provider middleware after our authorization page and
@@ -193,5 +202,5 @@ export async function createOAuth({
       ? stores.runExchange(() => protocol(req, res, next))
       : next(),
   );
-  return { provider, stores, ...authentication };
+  return { provider, stores, isTrustedClient, ...authentication };
 }

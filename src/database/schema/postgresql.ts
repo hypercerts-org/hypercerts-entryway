@@ -1165,3 +1165,16 @@ export const admin_oauth_store = table(
     check("admin_oauth_store_kind", sql`${t.kind} IN ('state','session')`),
   ],
 );
+
+export const trusted_clients = table("trusted_clients", {
+  client_id: text("client_id").primaryKey(),
+  added_by_did: text("added_by_did"),
+  created_at: count("created_at").notNull(),
+});
+
+export const runtime_settings = table("runtime_settings", {
+  key: text("key").primaryKey(),
+  value_json: text("value_json").notNull(),
+  updated_by_did: text("updated_by_did"),
+  updated_at: count("updated_at").notNull(),
+});

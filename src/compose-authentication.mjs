@@ -19,6 +19,7 @@ export async function createAuthentication({
   provider,
   stores,
   mail,
+  isTrustedClient,
   clientRequestsSignupConsentSkip,
 }) {
   let accountSecurity;
@@ -56,6 +57,7 @@ export async function createAuthentication({
     flows,
     accountAccess,
     pendingArrival: createPendingArrivalGuard(accounts.storage),
+    isTrustedClient,
     clientRequestsSignupConsentSkip,
   });
   const { startEmailCode, resumeFlow } = mountEmailLogin({

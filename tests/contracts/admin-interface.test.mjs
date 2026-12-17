@@ -7,6 +7,7 @@ import { openTestDatabase } from "../support/database-fixture.mjs";
 import { loadServiceConfiguration } from "../../dist/src/config.mjs";
 import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
+import { createRuntimeSettingsStore } from "../../dist/src/database/drizzle/runtime-settings-store.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
 import { createPdsOutboundCheckStore } from "../../dist/src/database/drizzle/pds-registry-checks.js";
 import { createPdsEnrollment } from "../../dist/src/database/drizzle/pds-registry-enrollment.js";
@@ -109,6 +110,7 @@ async function createAdminHarness(t, { seedDid = SEED_DID } = {}) {
   const drains = createPdsDrainStore(db, pdsLifecycle);
   const retention = createPdsRetention(db);
   const adminStore = createAdminStore(db);
+  const runtimeSettingsStore = createRuntimeSettingsStore(db);
   if (seedDid) await adminStore.seedInitialAdmin(seedDid);
 
   const pendingOAuth = new Map();
@@ -164,6 +166,7 @@ async function createAdminHarness(t, { seedDid = SEED_DID } = {}) {
     app,
     config,
     adminStore,
+    runtimeSettingsStore,
     oauthAdapter,
     handleResolver,
     trust,
@@ -627,4 +630,156 @@ test("full PDS onboarding, activation, successor staging, lifecycle, and keyring
   });
   assert.equal(rewrapRes.status, 303);
   assert.match(rewrapRes.headers.get("location"), /notice=Keyring%20rewrap/);
+});
+
+test("admin interface manages trusted OAuth clients and runtime settings via UI and XRPC", async (t) => {
+  const { origin, loginAs } = await createAdminHarness(t);
+  const { jar } = await loginAs("alice.example.test");
+  const clientA = "https://partner-a.example.org/client-metadata.json";
+  const clientB = "https://partner-b.example.org/client-metadata.json";
+
+  // 1. UI page loads empty state.
+  const initialPage = await fetch(`${origin}/admin/clients`, {
+    headers: { cookie: cookieHeader(jar) },
+  });
+  assert.equal(initialPage.status, 200);
+  const initialHtml = await initialPage.text();
+  const csrf = extractHiddenInput(initialHtml, "csrf");
+  assert.ok(csrf, "clients page includes csrf token");
+  assert.match(initialHtml, /Whitelist OAuth Client/);
+  assert.match(initialHtml, /No OAuth clients have been whitelisted yet/);
+
+  // 2. Add client via UI form.
+  const addUiRes = await fetch(`${origin}/admin/clients/add`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      cookie: cookieHeader(jar),
+    },
+    body: new URLSearchParams({ csrf, clientId: clientA }),
+    redirect: "manual",
+  });
+  assert.equal(addUiRes.status, 303);
+  assert.match(
+    addUiRes.headers.get("location"),
+    /\/admin\/clients\?notice=Whitelisted/,
+  );
+
+  // 3. Add second client and update runtime settings via XRPC.
+  const addXrpc = await fetch(
+    `${origin}/xrpc/org.hypercerts.entryway.admin.addTrustedClient`,
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        cookie: cookieHeader(jar),
+        "x-admin-csrf": csrf,
+      },
+      body: JSON.stringify({ clientId: clientB }),
+    },
+  );
+  assert.equal(addXrpc.status, 200);
+  assert.equal((await addXrpc.json()).client.clientId, clientB);
+
+  const listRes = await fetch(
+    `${origin}/xrpc/org.hypercerts.entryway.admin.listTrustedClients`,
+    { headers: { cookie: cookieHeader(jar) } },
+  );
+  assert.equal(listRes.status, 200);
+  assert.deepEqual(
+    (await listRes.json()).clients.map((c) => c.clientId),
+    [clientA, clientB],
+  );
+
+  // Invalid URL rejected with 400.
+  const badAdd = await fetch(
+    `${origin}/xrpc/org.hypercerts.entryway.admin.addTrustedClient`,
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        cookie: cookieHeader(jar),
+        "x-admin-csrf": csrf,
+      },
+      body: JSON.stringify({ clientId: "http://insecure.example/meta.json" }),
+    },
+  );
+  assert.equal(badAdd.status, 400);
+
+  // Update & read runtime settings via XRPC.
+  const updateRes = await fetch(
+    `${origin}/xrpc/org.hypercerts.entryway.admin.updateRuntimeSettings`,
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        cookie: cookieHeader(jar),
+        "x-admin-csrf": csrf,
+      },
+      body: JSON.stringify({
+        settings: {
+          previewRoutesEnabled: true,
+          emailTemplateAllowedDomains: ["partner-a.example.org"],
+        },
+      }),
+    },
+  );
+  assert.equal(updateRes.status, 200);
+  const settingsRes = await fetch(
+    `${origin}/xrpc/org.hypercerts.entryway.admin.getRuntimeSettings`,
+    { headers: { cookie: cookieHeader(jar) } },
+  );
+  assert.equal(settingsRes.status, 200);
+  const settingsJson = await settingsRes.json();
+  assert.equal(settingsJson.settings.length, 2);
+
+  // 4. UI page shows both clients and settings; remove via UI form.
+  const updatedHtml = await (
+    await fetch(`${origin}/admin/clients`, {
+      headers: { cookie: cookieHeader(jar) },
+    })
+  ).text();
+  assert.ok(updatedHtml.includes(clientA));
+  assert.match(updatedHtml, /previewRoutesEnabled/);
+
+  const removeUiRes = await fetch(`${origin}/admin/clients/remove`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      cookie: cookieHeader(jar),
+    },
+    body: new URLSearchParams({ csrf, clientId: clientA }),
+    redirect: "manual",
+  });
+  assert.equal(removeUiRes.status, 303);
+  assert.match(
+    removeUiRes.headers.get("location"),
+    /\/admin\/clients\?notice=Removed/,
+  );
+
+  // 5. Remove via XRPC.
+  const removeXrpc = await fetch(
+    `${origin}/xrpc/org.hypercerts.entryway.admin.removeTrustedClient`,
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        cookie: cookieHeader(jar),
+        "x-admin-csrf": csrf,
+      },
+      body: JSON.stringify({ clientId: clientB }),
+    },
+  );
+  assert.equal(removeXrpc.status, 200);
+  assert.deepEqual(
+    (
+      await (
+        await fetch(
+          `${origin}/xrpc/org.hypercerts.entryway.admin.listTrustedClients`,
+          { headers: { cookie: cookieHeader(jar) } },
+        )
+      ).json()
+    ).clients,
+    [],
+  );
 });

@@ -30,6 +30,7 @@ import { pdsPublicTrust } from "./features/pds-registry/trust.mjs";
 import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
 import { mountAdminFeature } from "./features/admin/index.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
+import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
 import { validateRegistryServingConfiguration } from "./pds/registry-serving-config.mjs";
 import {
@@ -231,6 +232,7 @@ export function createRegistryBootstrap({
     ...config.pdsHealth,
   });
   const adminStore = createAdminStore(db);
+  const runtimeSettingsStore = createRuntimeSettingsStore(db);
   const seedAdmin = async () => {
     if (config.adminSeedDid)
       await adminStore.seedInitialAdmin(config.adminSeedDid);
@@ -239,6 +241,7 @@ export function createRegistryBootstrap({
     app,
     config,
     adminStore,
+    runtimeSettingsStore,
     trust: () => pdsPublicTrust(config),
     keyring: registryKeyring,
     registry,

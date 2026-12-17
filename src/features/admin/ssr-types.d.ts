@@ -22,4 +22,7 @@ declare module "#entryway-ssr/admin" {
   export function renderAdminsPage(
     props: Record<string, unknown>,
   ): RenderedHtml;
+  export function renderClientsSettingsPage(
+    props: Record<string, unknown>,
+  ): RenderedHtml;
 }

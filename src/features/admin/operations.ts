@@ -1,5 +1,6 @@
 import { isValidDid } from "@atproto/syntax";
 import type { AdminStore } from "../../database/admin-store.port.js";
+import type { RuntimeSettingsStore } from "../../database/runtime-settings.port.js";
 import type {
   PdsHost,
   PdsHostRevision,
@@ -55,8 +56,25 @@ export const mapAdminHttpError = createRegistryErrorMapper({
       "AdminNotAuthorized",
       [403, "Forbidden", "Account is not an administrator"],
     ],
+    [
+      "TrustedClientAlreadyExists",
+      [
+        409,
+        "TrustedClientAlreadyExists",
+        "That client_id is already whitelisted",
+      ],
+    ],
+    [
+      "TrustedClientNotFound",
+      [404, "TrustedClientNotFound", "Whitelisted client_id not found"],
+    ],
   ],
-  invalidCodes: ["InvalidAdminDid"],
+  invalidCodes: [
+    "InvalidAdminDid",
+    "InvalidTrustedClientUrl",
+    "InvalidRuntimeSettingKey",
+    "InvalidRuntimeSettingValue",
+  ],
   invalidMessage: "Invalid admin request",
 });
 
@@ -138,6 +156,7 @@ export interface AdminOperationsDependencies {
     adminSeedDid?: string;
   };
   adminStore: AdminStore;
+  runtimeSettingsStore?: RuntimeSettingsStore;
   resolveHandle: (raw: unknown) => Promise<{ handle: string; did: string }>;
   trust: () => {
     issuer: string;
@@ -236,6 +255,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
   const {
     config,
     adminStore,
+    runtimeSettingsStore,
     resolveHandle,
     trust,
     keyring,
@@ -907,6 +927,66 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
 
     async resolveAtprotoHandle(rawHandle: unknown) {
       return resolveHandle(rawHandle);
+    },
+
+    async listTrustedClients() {
+      if (!runtimeSettingsStore) return { clients: [] };
+      return { clients: await runtimeSettingsStore.listTrustedClients() };
+    },
+
+    async addTrustedClient(body: unknown, actorDid: string | null) {
+      if (!runtimeSettingsStore)
+        throw new HttpError(
+          409,
+          "OperationConflict",
+          "Runtime settings store is unavailable",
+        );
+      if (
+        !hasExactKeys(body, ["clientId"]) ||
+        typeof body.clientId !== "string"
+      )
+        throw invalid("Provide a valid clientId URL");
+      const client = await runtimeSettingsStore.addTrustedClient(
+        body.clientId.trim(),
+        actorDid,
+      );
+      return { client };
+    },
+
+    async removeTrustedClient(body: unknown) {
+      if (!runtimeSettingsStore)
+        throw new HttpError(
+          409,
+          "OperationConflict",
+          "Runtime settings store is unavailable",
+        );
+      if (
+        !hasExactKeys(body, ["clientId"]) ||
+        typeof body.clientId !== "string"
+      )
+        throw invalid("Provide a valid clientId URL");
+      return runtimeSettingsStore.removeTrustedClient(body.clientId.trim());
+    },
+
+    async getRuntimeSettings() {
+      if (!runtimeSettingsStore) return { settings: [] };
+      return { settings: await runtimeSettingsStore.listSettings() };
+    },
+
+    async updateRuntimeSettings(body: unknown, actorDid: string | null) {
+      if (!runtimeSettingsStore)
+        throw new HttpError(
+          409,
+          "OperationConflict",
+          "Runtime settings store is unavailable",
+        );
+      if (
+        !isObjectRecord(body) ||
+        !isObjectRecord(body.settings) ||
+        Object.keys(body).length !== 1
+      )
+        throw invalid("Provide a settings object");
+      return runtimeSettingsStore.updateSettings(body.settings, actorDid);
     },
   };
 }

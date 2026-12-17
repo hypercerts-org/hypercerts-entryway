@@ -155,4 +155,17 @@ export function mountAdminXrpcRoutes(options: {
   query("resolveHandle", (req) =>
     operations.resolveAtprotoHandle(req.query.handle),
   );
+
+  // Trusted OAuth clients & runtime settings
+  query("listTrustedClients", () => operations.listTrustedClients());
+  procedure("addTrustedClient", (body, principal) =>
+    operations.addTrustedClient(body, principal.did),
+  );
+  procedure("removeTrustedClient", (body) =>
+    operations.removeTrustedClient(body),
+  );
+  query("getRuntimeSettings", () => operations.getRuntimeSettings());
+  procedure("updateRuntimeSettings", (body, principal) =>
+    operations.updateRuntimeSettings(body, principal.did),
+  );
 }
