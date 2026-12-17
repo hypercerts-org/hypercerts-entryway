@@ -58,6 +58,10 @@ async function fixture(
     approvedScopes,
     revokedBeforeCompletion = false,
     realAdmission = false,
+    // The `epds_handle_mode` the client metadata names, `"fail"` when reading
+    // the metadata fails, and the Admin default handle mode.
+    metadataHandleMode,
+    adminHandleMode,
   } = {},
 ) {
   const db = await openTestDatabase();
@@ -280,6 +284,11 @@ async function fixture(
     },
     priorConsentSkip,
     maskEmail,
+    async clientHandleMode() {
+      if (metadataHandleMode === "fail") throw new Error("metadata-private");
+      return metadataHandleMode;
+    },
+    defaultHandleMode: async () => adminHandleMode,
   });
   const response = fakeResponse;
   return {
@@ -565,6 +574,62 @@ test("restart gives a spent per-flow code budget a fresh count", async (t) => {
   assert.equal(restartedFlow.otpRequestCount, undefined);
   assert.equal(restartedFlow.lastOtpSentAt, undefined);
   assert.equal(restartedFlow.accountHint, selectedDid);
+});
+
+async function startedFlow(f, extraQuery) {
+  const response = await f.startAuthorization(extraQuery);
+  const id = response.body.match(/name="flow" value="([^"]+)"/)?.[1];
+  assert.ok(id, "the sign-in page carries the new flow");
+  return await f.db.get("auth-flows", id);
+}
+
+test("a new authorization stores the handle mode: query, then client metadata, then Admin default, then picker-with-random", async (t) => {
+  const cases = [
+    [{}, "", "picker-with-random"],
+    [{ adminHandleMode: "random" }, "", "random"],
+    [{ adminHandleMode: "random", metadataHandleMode: "picker" }, "", "picker"],
+    [
+      { adminHandleMode: "random", metadataHandleMode: "picker" },
+      "&epds_handle_mode=picker-with-random",
+      "picker-with-random",
+    ],
+    // Values that are not a mode, a repeated parameter and an unreadable
+    // client document all fall through to the next source.
+    [
+      { adminHandleMode: "random", metadataHandleMode: "Picker" },
+      "&epds_handle_mode=RANDOM",
+      "random",
+    ],
+    [
+      { adminHandleMode: "random", metadataHandleMode: "picker" },
+      "&epds_handle_mode=random&epds_handle_mode=picker-with-random",
+      "picker",
+    ],
+    [{ adminHandleMode: "random", metadataHandleMode: "fail" }, "", "random"],
+    [{ adminHandleMode: "bogus" }, "", "picker-with-random"],
+  ];
+  for (const [options, query, expected] of cases) {
+    const f = await fixture(t, options);
+    const created = await startedFlow(f, query);
+    assert.equal(
+      created.handleMode,
+      expected,
+      `${JSON.stringify(options)} ${query}`,
+    );
+  }
+});
+
+test("a replaced or restarted flow keeps the handle mode its authorization resolved", async (t) => {
+  const f = await fixture(t);
+  const created = await startedFlow(f, "&epds_handle_mode=random");
+  const replaced = await f.db.transact(() =>
+    f.flows.replaceFlow(created, f.browser, { email: "other@example.test" }),
+  );
+  assert.equal(replaced.handleMode, "random");
+  const restarted = await f.db.transact(() =>
+    f.flows.replaceFlow(replaced, f.browser, {}, true),
+  );
+  assert.equal(restarted.handleMode, "random");
 });
 
 test("initial authorization uses the stock authorization context", async (t) => {
