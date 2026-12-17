@@ -891,7 +891,7 @@ export function mountAdminPages(options: {
     "/admin/clients",
     adminPageRateLimit,
     requireAdminPage(async (req, res, session) => {
-      const [{ clients }, { settings }] = await Promise.all([
+      const [{ clients }, { settings, resendWebhook }] = await Promise.all([
         operations.listTrustedClients(),
         operations.getRuntimeSettings(),
       ]);
@@ -915,6 +915,7 @@ export function mountAdminPages(options: {
         settings,
         emailTemplateAllowedDomains,
         previewRoutesEnabled,
+        resendWebhook,
       }).body;
       await renderShell(req, res, session, {
         title: "Clients & Settings · Admin",
@@ -1004,6 +1005,27 @@ export function mountAdminPages(options: {
         return enabled
           ? "Enabled branding and email preview routes."
           : "Disabled branding and email preview routes.";
+      },
+    ),
+  );
+
+  app.post(
+    "/admin/clients/resend-webhook",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      () => "/admin/clients",
+      async (_req, _res, session, body) => {
+        const enabled = boolField(body, "enabled");
+        const secret = stringField(body, "secret");
+        const result = await operations.setResendWebhook(
+          { enabled, ...(secret ? { secret } : {}) },
+          session.did,
+        );
+        if (!result.configured)
+          return "No Resend webhook signing secret is stored; nothing changed.";
+        const saved = secret ? "Saved the signing secret. " : "";
+        return `${saved}Resend webhook logging is ${result.enabled ? "enabled" : "disabled"}.`;
       },
     ),
   );

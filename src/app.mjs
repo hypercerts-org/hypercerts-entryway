@@ -39,6 +39,7 @@ import { renderRecovery } from "#entryway-ssr/account-recovery";
 import { renderConsent } from "#entryway-ssr/oauth-authorization";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
+import { createResendWebhookSettings } from "./database/drizzle/resend-webhook-settings.js";
 import { mountIncomingRoutes } from "./features/external-migration/routes.js";
 import { validateRegistryServingConfiguration } from "./pds/registry-serving-config.mjs";
 
@@ -140,6 +141,7 @@ export async function createApp({
     next();
   });
   const runtimeSettingsStore = createRuntimeSettingsStore(db);
+  const resendWebhook = createResendWebhookSettings(db, registryKeyring);
   const faviconLight = readFileSync(
     new URL(import.meta.resolve("#entryway-favicon")),
     "utf8",
@@ -352,6 +354,7 @@ export async function createApp({
     config,
     adminStore,
     runtimeSettingsStore,
+    resendWebhook,
     trust: () => pdsPublicTrust(config),
     keyring: registryKeyring,
     registry: registryRuntime.registry,

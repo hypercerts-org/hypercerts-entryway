@@ -55,6 +55,7 @@ export const databaseDomains = {
     "admin-interface",
     "admin-store",
     "runtime-settings-store",
+    "resend-webhook-settings",
     "authority-phase",
     "pds-registry",
     "pds-registry-enrollment",
