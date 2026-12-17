@@ -2260,3 +2260,66 @@ test("accounts with an active departure hold are excluded from drain start/topUp
   assert.equal(done.counts.complete, 2);
   assert.equal(done.counts.cancelled, 2);
 });
+
+test("topUp releases the unstarted items of newly held accounts among more than 500 open items, whichever host the hold was recorded for, without a hold or account read per DID list", async (t) => {
+  const { db, drains, nodeFor, landMany } = await fixture(t);
+  const { eq } = await import("drizzle-orm");
+  const dids = await landMany("source", 600, {
+    prefix: "f",
+    firstSequence: 2_000_000,
+  });
+  const run = await drains.start("source", start());
+  assert.equal(run.counts.pending, 600);
+  const now = await db.databaseTime();
+  const [stale, elsewhere, held] = [dids[10], dids[300], dids[550]];
+  // `stale` moved on to generation 2; its hold is on generation 1.
+  await db.update(
+    "accounts",
+    { hosting_generation: 2 },
+    eq(db.tables.accounts.did, stale),
+  );
+  await db.insert(
+    "account_departure_holds",
+    await departureHold(db, {
+      did: stale,
+      source: "source",
+      now,
+      hostingGeneration: 1,
+      idPrefix: "stale",
+    }),
+  );
+  await db.insert(
+    "account_departure_holds",
+    await departureHold(db, {
+      did: held,
+      source: "source",
+      now,
+      idPrefix: "held",
+    }),
+  );
+  // A current-generation hold recorded for another host releases the item
+  // too: this lookup has no source-host condition, unlike the lookup of
+  // accounts without an item. Production never writes such a hold: a hold's
+  // source is the account's host at that generation, and moving an account
+  // to another host starts a new generation. The row is a fixture that
+  // guards the two lookups against drifting into each other.
+  await db.insert(
+    "account_departure_holds",
+    await departureHold(db, {
+      did: elsewhere,
+      source: "other",
+      now,
+      idPrefix: "other-source",
+    }),
+  );
+  const counted = countingReads(db, nodeFor);
+  assert.equal(await counted.drains.topUp(run.id), 0);
+  assert.equal(counted.reads.account_departure_holds, undefined);
+  assert.equal(counted.reads.accounts, 1);
+  const items = await db.read("pds_host_drain_items");
+  const stateOf = (did) => items.find((item) => item.did === did)?.state;
+  assert.equal(stateOf(held), "cancelled");
+  assert.equal(stateOf(elsewhere), "cancelled");
+  assert.equal(stateOf(stale), "pending");
+  assert.equal(items.filter((item) => item.state === "pending").length, 598);
+});
