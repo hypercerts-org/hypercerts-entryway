@@ -6,7 +6,7 @@ import {
   createGrantHolder,
   createTransport,
 } from "./departure-facts-transport.mjs";
-import { createOtpMessage } from "../../src/mail/templates.ts";
+import { createOtpMessage } from "../../dist/src/mail/templates.js";
 import {
   StageFailedError,
   createMailboxReader,

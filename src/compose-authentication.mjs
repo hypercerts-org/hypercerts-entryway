@@ -26,6 +26,7 @@ export async function createAuthentication({
   clientRequestsSignupConsentSkip,
   clientHandleMode,
   defaultHandleMode,
+  runtimeSettingsStore,
 }) {
   let accountSecurity;
   const getAccountSecurity = () => accountSecurity;
@@ -33,6 +34,7 @@ export async function createAuthentication({
     db,
     config,
     mail,
+    runtimeSettingsStore,
   });
   const flows = createBrowserFlow({
     db,

@@ -2,9 +2,19 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { betterAuth } from "better-auth";
 import { fromNodeHeaders } from "better-auth/node";
 import { emailOTP } from "better-auth/plugins";
+import {
+  DEFAULT_OTP_POLICY,
+  generateOtp,
+  readOtpPolicy,
+} from "../accounts/otp-policy.js";
 
 /** @returns {Promise<import('./port.js').BrowserAuthentication>} */
-export async function createBetterAuthAuthentication({ db, config, mail }) {
+export async function createBetterAuthAuthentication({
+  db,
+  config,
+  mail,
+  runtimeSettingsStore,
+}) {
   const origin = new URL(config.issuer).origin;
   const verificationMail = new AsyncLocalStorage();
   const authOptions = {
@@ -20,7 +30,14 @@ export async function createBetterAuthAuthentication({ db, config, mail }) {
     },
     plugins: [
       emailOTP({
-        otpLength: 8,
+        otpLength: DEFAULT_OTP_POLICY.length,
+        // The plugin calls this synchronously, so queueSignInCode reads the live
+        // Admin policy first and hands it over through the issuance scope.
+        generateOTP: () => {
+          const scope = verificationMail.getStore();
+          if (!scope) throw new Error("MissingVerificationMailScope");
+          return generateOtp(scope.otpPolicy);
+        },
         expiresIn: 600,
         allowedAttempts: 5,
         storeOTP: "hashed",
@@ -64,7 +81,12 @@ export async function createBetterAuthAuthentication({ db, config, mail }) {
       res.append("Set-Cookie", value);
   };
   const queueSignInCode = async (email, resolveBranding) => {
-    const scope = { dispatch: null, failure: null, resolveBranding };
+    const scope = {
+      dispatch: null,
+      failure: null,
+      resolveBranding,
+      otpPolicy: await readOtpPolicy(runtimeSettingsStore),
+    };
     await db.transact(() =>
       verificationMail.run(scope, async () => {
         // Consume the provider's entire sign-in identifier before issuing a
@@ -103,7 +125,10 @@ export async function createBetterAuthAuthentication({ db, config, mail }) {
       // asResponse preserves expected 4xx results so invalid-attempt writes commit.
       const response = await db.transact(() =>
         auth.api.signInEmailOTP({
-          body: { email, otp },
+          // Codes issued under an earlier Admin policy stay verifiable; the
+          // provider compares the stored hash and never checks the length.
+          // Alphanumeric codes are issued upper-case, so ignore the case typed.
+          body: { email, otp: String(otp).toUpperCase() },
           asResponse: true,
         }),
       );

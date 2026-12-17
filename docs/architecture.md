@@ -184,6 +184,15 @@ sequenceDiagram
 
 The Better Auth session proves email identity only; it does not select or authenticate a DID. The email chooser differs from the OAuth device-account picker: it appears only after OTP verification and binds the pending flow to that verified browser identity. Submitting a choice re-reads live bindings, requires a bound DID, and scopes consent to that DID while preserving the original PAR, client, and requested scope. Until consent is approved or denied, the verified session can switch to another bound DID from the consent page, and consent applies only to the latest choice. Stale selected accounts re-enter the visible email-OTP flow.
 
+### Sign-in code policy
+
+Administrators set the shape of emailed sign-in codes on **Clients & Settings** (`/admin/clients`) or through the `updateRuntimeSettings` XRPC procedure, not through environment variables:
+
+- **`otpLength`.** An integer from 4 to 12. The default is 8.
+- **`otpCharset`.** `numeric` (digits, the default) or `alphanumeric` (upper-case letters and digits). Typed codes are matched case-insensitively.
+
+Entryway reads both values each time it issues a code, so a change applies to the next code without a restart. An invalid or missing value falls back to the default, and the Admin interface rejects values outside these rules. Codes already sent stay valid under the policy they were issued with, because verification compares the stored code and never checks its length. Recovery, account-confirmation and other account-proof codes keep their fixed eight-digit format, which the `<challengeId>.<code>` proof token used by XRPC callers depends on.
+
 ### Hinted login and code budgets
 
 When an authorization request includes a handle or DID `login_hint` for an active account with an email that this browser does not remember, Entryway skips the email-entry screen and sends an automatic code to the masked address. If the hint matches one fresh remembered session, the OAuth provider performs silent sign-on instead. Unknown hints, stale sessions, `prompt=create`, and `prompt=select_account` display the standard sign-in page. Untrusted public clients store every prompt except `create` as `consent`, making `select_account` undetectable for those clients.

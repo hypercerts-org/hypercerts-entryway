@@ -1,5 +1,6 @@
 import { isValidDid } from "@atproto/syntax";
 import type { AdminStore } from "../../database/admin-store.port.js";
+import { isOtpCharset, isOtpLength } from "../../accounts/otp-policy.js";
 import type { RuntimeSettingsStore } from "../../database/runtime-settings.port.js";
 import type { ResendWebhookSettingsStore } from "../../database/resend-webhook-settings.port.js";
 import type {
@@ -292,6 +293,8 @@ export interface AdminOperationsDependencies {
 // Value rules for runtime settings that features read. Keys without a rule are stored as given.
 const RUNTIME_SETTING_RULES: Record<string, (value: unknown) => boolean> = {
   defaultHandleMode: isHandleMode,
+  otpLength: isOtpLength,
+  otpCharset: isOtpCharset,
 };
 
 export function createAdminOperations(deps: AdminOperationsDependencies) {

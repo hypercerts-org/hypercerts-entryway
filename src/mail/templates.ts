@@ -1,3 +1,4 @@
+import { isWellFormedOtp } from "../accounts/otp-policy.js";
 import type { MailMessage, OtpEmailBranding } from "./types.js";
 
 const MAX_ADDRESS_LENGTH = 320;
@@ -35,7 +36,7 @@ export function createOtpMessage(
   branding?: OtpEmailBranding,
 ): MailMessage {
   const recipient = validateMailAddress(recipientValue);
-  if (!/^\d{8}$/.test(code))
+  if (!isWellFormedOtp(code))
     throw Object.assign(new Error("The verification code is invalid"), {
       code: "MailInputInvalid",
     });
