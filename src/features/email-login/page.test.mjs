@@ -5,12 +5,8 @@ import {
   maskEmail,
 } from "../../../dist/src/features/email-login/page.mjs";
 
-const { otpForm } = createLoginForms({
-  fields: (flow) => `<input type="hidden" name="flow" value="${flow.id}">`,
-});
-
 const pages = [];
-const { loginForm, loginPage } = createLoginForms({
+const { loginForm, loginPage, otpForm } = createLoginForms({
   pageForFlow: (...args) => pages.push(args),
 });
 const handoffUrl = "https://login.partner.example.org:8443/atmosphere?x=1";
@@ -60,7 +56,7 @@ test("the sign-in form has no Atmosphere controls without a usable hand-off", ()
   }
 });
 
-test("the sign-in page carries its script and hand-off origin only for a flow with a hand-off URL", () => {
+test("the sign-in page carries its hand-off script and origin only for a flow with a hand-off URL", () => {
   pages.length = 0;
   loginPage({}, "Sign in", handoffFlow, { csrf: "t" }, { before: "<p>x</p>" });
   loginPage({}, "Sign in", oauthFlow, { csrf: "t" }, { status: 429 });
@@ -74,9 +70,12 @@ test("the sign-in page carries its script and hand-off origin only for a flow wi
     scriptNonce: nonce,
     formOrigins: ["https://login.partner.example.org:8443"],
   });
-  assert.doesNotMatch(plainBody, /<script/);
+  assert.match(body, /"atmosphere-toggle"/);
+  assert.doesNotMatch(plainBody, /"atmosphere-toggle"/);
   assert.equal(plainStatus, 429);
-  assert.equal(plain, undefined);
+  const plainNonce = /<script nonce="([^"]+)">/.exec(plainBody)?.[1];
+  assert.ok(plainNonce);
+  assert.deepEqual(plain, { scriptNonce: plainNonce });
 });
 
 test("a masked code page never contains the address or its local part", () => {
@@ -112,4 +111,14 @@ test("a single-character part of a masked address becomes three stars", () => {
 test("an address without a usable local part is not partially echoed", () => {
   assert.equal(maskEmail("@zoepa.com"), "your account email");
   assert.equal(maskEmail(undefined), "your account email");
+});
+
+test("the email form carries the typo guard only when its page supplies a nonce", () => {
+  const flow = { id: "flow" };
+  const plain = loginForm(flow, { csrf: "token" });
+  assert.ok(!plain.includes("<script"));
+
+  const scripted = loginForm(flow, { csrf: "token" }, "page-nonce");
+  assert.equal(scripted.match(/<script nonce="page-nonce">/g)?.length, 1);
+  assert.ok(scripted.indexOf("<script") > scripted.indexOf("<form"));
 });

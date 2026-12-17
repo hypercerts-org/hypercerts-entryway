@@ -24,6 +24,19 @@
     value={email}
     required
   />
+  <div class="email-typo-status" role="status" aria-live="polite">
+    <div class="email-typo" data-email-typo="banner" hidden>
+      <p>
+        Did you mean <strong data-email-typo="suggestion"></strong>?
+      </p>
+      <div class="email-typo-actions">
+        <button type="button" data-email-typo="accept">Yes, fix it</button>
+        <button type="button" data-email-typo="dismiss">
+          No, keep what I typed
+        </button>
+      </div>
+    </div>
+  </div>
   <Button class="primary-action" type="submit">Send sign-in code</Button>
 </form>
 {#if atmosphereHandoff?.enabled}

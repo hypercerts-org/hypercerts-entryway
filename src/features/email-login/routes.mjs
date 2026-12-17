@@ -11,7 +11,7 @@ import {
   flowLoginHints as loginHints,
   matchesFlowHints,
 } from "../../accounts/rules.js";
-import { escapeHtml, page } from "../../ui/html.mjs";
+import { escapeHtml } from "../../ui/html.mjs";
 import { parHeartbeatScript } from "./par-heartbeat.js";
 const RESEND_COOLDOWN = 5_000;
 const EMAIL_CODE_LIMIT = 5;
@@ -105,7 +105,7 @@ export function mountEmailLogin({
     guarded,
     form,
   } = flows;
-  const { loginForm, loginPage, otpForm } = forms;
+  const { loginPage, otpForm } = forms;
   // The code page of an authorization flow carries the heartbeat, so it needs
   // a script nonce and a policy that lets the script reach /auth/ping. A
   // standalone sign-in has no request to keep alive and gets neither.
@@ -246,9 +246,7 @@ export function mountEmailLogin({
       const flow = await newFlow(browser, {
         ...(requestedDid ? { accountHint: requestedDid } : {}),
       });
-      page(res, "Sign in", loginForm(flow, browser), 200, {
-        layout: "standalone",
-      });
+      loginPage(res, "Sign in", flow, browser);
     }),
   );
   // Logs only an event name, a stable code and the operation ID.

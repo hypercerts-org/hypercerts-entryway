@@ -1002,6 +1002,49 @@ main[data-layout="account"] .account-main > :not(header) {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/*
+ * Email typo suggestion banner (login email form). Trusted client branding.css
+ * can theme it with --email-typo-bg, --email-typo-border and
+ * --email-typo-foreground; each falls back to the page palette, so light and
+ * dark schemes follow the surrounding page unless a client overrides them.
+ */
+.email-typo {
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--email-typo-border, var(--border));
+  border-radius: 8px;
+  background: var(--email-typo-bg, var(--panel-bg));
+  color: var(--email-typo-foreground, var(--text));
+  font-size: 14px;
+  line-height: 1.5;
+}
+.email-typo[hidden] {
+  display: none;
+}
+.email-typo p {
+  margin: 0 0 8px;
+}
+.email-typo-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.email-typo-actions button {
+  min-height: 36px;
+  padding: 4px 12px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+.email-typo-actions button:focus-visible {
+  outline: 2px solid var(--focus-border, var(--focus));
+  outline-offset: 2px;
+}
 </style></head><body><main data-layout="standalone"><small>Entryway account service</small><h1>Service unavailable</h1><p>The service is currently unavailable.</p><p><a href="https://certified.instatus.com">Service status</a></p></main><footer class="auth-attribution">Powered by <span role="img" aria-label="Certified"><svg width="92" height="18" viewBox="0 0 92 18" fill="none" xmlns="http://www.w3.org/2000/svg">
 <g clip-path="url(#clip0_299_2889)">
 <path d="M9.81325 9.16943L11.3531 10.8458L4.9139 17.0071C4.31188 17.5832 3.3657 17.5525 2.80111 16.9381L2.4216 16.5254L0 13.8888L1.64282 12.3174L3.92613 14.8023L9.81325 9.16943Z" fill="#726A60"/>

@@ -694,6 +694,106 @@ test("reserved external migration email remains usable by its verified owner", a
   }
 });
 
+async function openStandaloneLogin(page) {
+  await page.goto(new URL("/login", config.issuer).href);
+  await expect(page.getByLabel("Email address")).toBeVisible();
+}
+
+const typoOpeners = {
+  standalone: openStandaloneLogin,
+  oauth: (page) => openOauthLogin(page, "primary"),
+};
+
+for (const [journey, open] of Object.entries(typoOpeners)) {
+  test(`${journey} sign-in applies an accepted email typo suggestion before any code is sent`, async ({
+    browser,
+  }) => {
+    const context = await browser.newContext({ ignoreHTTPSErrors: false });
+    const page = await context.newPage();
+    const local = `typo-accept-${journey}-${runId}`;
+    try {
+      await open(page);
+      const email = page.getByLabel("Email address");
+      const send = page.getByRole("button", { name: "Send sign-in code" });
+      const banner = page.locator(".email-typo");
+      await email.fill(`${local}@gmial.com`);
+      await expect(banner).toContainText(`${local}@gmail.com`);
+      // The button stays enabled; submitting is held until the person chooses.
+      await send.click();
+      await expect(banner).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Yes, fix it" }),
+      ).toBeFocused();
+      await expect(email).toHaveValue(`${local}@gmial.com`);
+
+      const requestedAt = Date.now();
+      await page.getByRole("button", { name: "Yes, fix it" }).click();
+      await expect(email).toHaveValue(`${local}@gmail.com`);
+      await expect(banner).toBeHidden();
+      await send.click();
+      await expect(
+        page.getByRole("heading", { name: "Check your email" }),
+      ).toBeVisible();
+      await waitForMailpitCode({
+        recipient: `${local}@gmail.com`,
+        since: requestedAt,
+      });
+      expect(
+        await countMailpitMessages({
+          recipient: `${local}@gmial.com`,
+          since: requestedAt,
+        }),
+      ).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  test(`${journey} sign-in keeps the typed address when the email typo suggestion is dismissed`, async ({
+    browser,
+  }) => {
+    const context = await browser.newContext({ ignoreHTTPSErrors: false });
+    const page = await context.newPage();
+    const typed = `typo-dismiss-${journey}-${runId}@gnail.com`;
+    try {
+      await open(page);
+      const email = page.getByLabel("Email address");
+      const send = page.getByRole("button", { name: "Send sign-in code" });
+      await email.fill(typed);
+      await send.click();
+      await expect(page.locator(".email-typo")).toBeVisible();
+
+      const requestedAt = Date.now();
+      await page.getByRole("button", { name: "No, keep what I typed" }).click();
+      await expect(email).toHaveValue(typed);
+      await send.click();
+      await expect(
+        page.getByRole("heading", { name: "Check your email" }),
+      ).toBeVisible();
+      await waitForMailpitCode({ recipient: typed, since: requestedAt });
+    } finally {
+      await context.close();
+    }
+  });
+}
+
+test("a domain that is not a close match for a common provider is never flagged", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({ ignoreHTTPSErrors: false });
+  const page = await context.newPage();
+  try {
+    await openStandaloneLogin(page);
+    await page.getByLabel("Email address").fill("someone@example.test");
+    await expect(page.locator(".email-typo")).toBeHidden();
+    await expect(
+      page.getByRole("button", { name: "Send sign-in code" }),
+    ).toBeEnabled();
+  } finally {
+    await context.close();
+  }
+});
+
 test.afterAll(() => {
   fixtureDb.close();
 });

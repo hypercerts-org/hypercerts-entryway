@@ -1,7 +1,8 @@
 import { renderCodeForm, renderEmailForm } from "#entryway-ssr/email-login";
 import { renderAccountChooser } from "#entryway-ssr/ui";
-import { randomBytes } from "node:crypto";
 import { atmosphereToggleScript } from "./atmosphere-handoff.js";
+import { newScriptNonce, scriptTag } from "../../ui/page-script.js";
+import { emailTypoGuardScript } from "./email-typo-guard.js";
 // ePDS format: each dot-separated part of the local name and domain keeps only
 // its last character (karma.secret@zoepa.com -> ***a.***t@***a.***m), so the
 // owner can recognize the address without it being disclosed to someone else at
@@ -22,19 +23,22 @@ export function maskEmail(email) {
 export function createLoginForms(flows) {
   // Only an OAuth flow has a client to hand off to, and only when the client
   // declared a safe hand-off URL (stored on the flow at authorization).
-  const loginForm = (flow, browser) =>
+  // The page that shows this form draws the nonce and passes it here and in
+  // its page policy, so the typo suggestion script can run.
+  const loginForm = (flow, browser, scriptNonce) =>
     renderEmailForm({
       flow: flow.id,
       csrf: browser.csrf,
       atmosphereHandoff: {
         enabled: Boolean(flow.requestUri && flow.handleLoginUrl),
       },
-    }).body;
-  // The OAuth sign-in page. A flow with an Atmosphere hand-off URL gets the
-  // script that switches modes, under its own nonce, and its CSP lets the
-  // forms' redirect reach the client's hand-off origin: the handle form posts
-  // to this origin, which answers 303 to the client, and Chromium applies
-  // form-action to such redirects. `before` is markup shown above the form.
+    }).body +
+    (scriptNonce ? scriptTag(scriptNonce, emailTypoGuardScript()) : "");
+  // The sign-in page. Every login page carries the email typo guard script
+  // under a fresh nonce. A flow with an Atmosphere hand-off URL also gets the
+  // mode-toggle script under that same nonce, and its CSP lets the form's
+  // redirect reach the client's hand-off origin. `before` is markup shown
+  // above the form.
   const loginPage = (
     res,
     title,
@@ -42,18 +46,18 @@ export function createLoginForms(flows) {
     browser,
     { before = "", status = 200 } = {},
   ) => {
-    const body = before + loginForm(flow, browser);
-    if (!(flow.requestUri && flow.handleLoginUrl))
-      return flows.pageForFlow(res, title, body, flow, status);
-    const scriptNonce = randomBytes(16).toString("base64");
-    return flows.pageForFlow(
-      res,
-      title,
-      body + atmosphereToggleScript(scriptNonce),
-      flow,
-      status,
-      { scriptNonce, formOrigins: [new URL(flow.handleLoginUrl).origin] },
-    );
+    const scriptNonce = newScriptNonce();
+    const hasHandoff = Boolean(flow.requestUri && flow.handleLoginUrl);
+    const body =
+      before +
+      loginForm(flow, browser, scriptNonce) +
+      (hasHandoff ? atmosphereToggleScript(scriptNonce) : "");
+    return flows.pageForFlow(res, title, body, flow, status, {
+      scriptNonce,
+      ...(hasHandoff
+        ? { formOrigins: [new URL(flow.handleLoginUrl).origin] }
+        : {}),
+    });
   };
   const otpForm = (flow, browser, error = "", changeEmail = flow.email) => {
     // Remembered email addresses stay masked until the user types them.
