@@ -32,6 +32,7 @@ const ROUNDS = 3;
 const REPEATS = 5;
 const COUNTED = [
   "read",
+  "countBy",
   "insert",
   "update",
   "remove",
@@ -63,6 +64,7 @@ function counting(db) {
       calls[method] = (calls[method] ?? 0) + 1;
       const result = await db[method](...args);
       if (Array.isArray(result)) rows += result.length;
+      else if (result instanceof Map) rows += result.size;
       return result;
     };
   return {

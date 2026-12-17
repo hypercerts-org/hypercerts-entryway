@@ -1,4 +1,4 @@
-import type { SQL } from "drizzle-orm";
+import type { Column, SQL } from "drizzle-orm";
 import type { OperationClaim } from "./operation-ownership.port.js";
 import type * as SQLiteSchema from "./schema/sqlite.js";
 import type * as PostgreSQLSchema from "./schema/postgresql.js";
@@ -27,6 +27,14 @@ export interface DatabaseExecutor {
     table: K,
     options?: SelectOptions,
   ): Promise<StoredRow<K>[]>;
+  /** Number of rows per value of `by`, a column of `table`, among the rows
+   * `where` selects, from one grouped query. Keys are decoded as `read`
+   * decodes that column. A value with no row has no entry. */
+  countBy<K extends TableName>(
+    table: K,
+    by: Column,
+    where?: SQL,
+  ): Promise<Map<unknown, number>>;
   /** Inserts one row, or several rows in one statement. An array must not be
    * empty, and its statement must stay within the dialects' bind-parameter
    * limits (SQLite 32,766; PostgreSQL 65,535): the caller chunks. With

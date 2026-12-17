@@ -15,7 +15,7 @@ Follow these steps in order whenever adding, altering, or dropping any table, co
    - `src/database/schema/sqlite.ts`
    - `src/database/schema/postgresql.ts`
    - Keep table names, column names, primary/foreign keys, uniqueness constraints, and indexes semantically identical across dialects. Name tables and columns for their purpose without project-name prefixes; preserve upstream protocol and Better Auth contract names.
-   - If the table will be accessed through `DatabaseExecutor` CRUD helpers (`read`, `insert`, `update`, `remove`), register it in `src/database/executor.ts` (`sqliteTables` and `postgresTables`).
+   - If the table will be accessed through `DatabaseExecutor` CRUD helpers (`read`, `countBy`, `insert`, `update`, `remove`), register it in `src/database/executor.ts` (`sqliteTables` and `postgresTables`).
 
 2. **Generate native Drizzle Kit migrations for both dialects:**
    - With a descriptive slug (recommended):

@@ -1103,3 +1103,45 @@ test("insert writes several rows in one statement; ignoreConflict skips only the
   await db.insert("key_value_state", row("e"));
   assert.deepEqual(await keys(), ["a", "b", "c", "d", "e"]);
 });
+
+test("countBy counts the selected rows per value as numbers, has no entry for a value without rows, and sees rows of its own transaction", async (t) => {
+  const db = await openDatabase(await testDatabaseConfiguration());
+  t.after(() => db.close());
+  const state = db.tables.key_value_state;
+  const row = (namespace, key, value) => ({ namespace, key, value });
+  await db.insert("key_value_state", [
+    row("counted", "a", "x"),
+    row("counted", "b", "x"),
+    row("counted", "c", "y"),
+    row("elsewhere", "d", "x"),
+  ]);
+  const counted = async () =>
+    [
+      ...(await db.countBy(
+        "key_value_state",
+        state.value,
+        eq(state.namespace, "counted"),
+      )),
+    ].sort();
+  assert.deepEqual(await counted(), [
+    ["x", 2],
+    ["y", 1],
+  ]);
+  assert.equal(
+    (
+      await db.countBy(
+        "key_value_state",
+        state.value,
+        eq(state.namespace, "nothing"),
+      )
+    ).size,
+    0,
+  );
+  await db.transact(async () => {
+    await db.insert("key_value_state", row("counted", "e", "y"));
+    assert.deepEqual(await counted(), [
+      ["x", 2],
+      ["y", 2],
+    ]);
+  });
+});

@@ -212,6 +212,25 @@ function countingReads(db, nodeFor) {
   return { drains, reads };
 }
 
+/** A drain store on a connection that records how many rows each read of
+ * `pds_host_drain_items` returned, and how often its items were counted. */
+function observingItemReads(db, nodeFor) {
+  const seen = { itemRows: [], counts: 0 };
+  const drains = nodeFor({
+    ...db,
+    async read(table, options) {
+      const rows = await db.read(table, options);
+      if (table === "pds_host_drain_items") seen.itemRows.push(rows.length);
+      return rows;
+    },
+    async countBy(table, by, where) {
+      if (table === "pds_host_drain_items") seen.counts++;
+      return db.countBy(table, by, where);
+    },
+  });
+  return { drains, seen };
+}
+
 test("starting a drain sets the host draining and creates one pending item per account, touching no other host", async (t) => {
   const { drains, place, host, db } = await fixture(t);
   const mine = [
@@ -1056,6 +1075,99 @@ test("read reports the latest run with the 50 lowest errored DIDs in DID order",
     })),
   );
   assert.equal(await drains.read("target"), null);
+});
+
+test("a run's counts are the exact number of its items in each state, zero for a state without items, and never another run's items", async (t) => {
+  const { db, drains, place } = await fixture(t);
+  await place("source", "alice");
+  await place("other", "bob");
+  const run = await drains.start("source", start());
+  const otherRun = await drains.start("other", start());
+  const now = await db.databaseTime();
+  const many = (drainId, state, count) =>
+    Array.from({ length: count }, (_, index) => ({
+      drain_id: drainId,
+      did: `did:plc:${state}${String(index).padStart(3, "0")}`,
+      state,
+      created_at: now,
+      updated_at: now,
+    }));
+  await db.insert("pds_host_drain_items", [
+    ...many(run.id, "pending", 6),
+    ...many(run.id, "admitted", 2),
+    ...many(run.id, "complete", 5),
+    ...many(run.id, "cancelled", 3),
+    ...many(run.id, "abandoned", 1),
+    ...many(otherRun.id, "complete", 4),
+  ]);
+  const mine = {
+    pending: 7,
+    admitted: 2,
+    complete: 5,
+    cancelled: 3,
+    abandoned: 1,
+  };
+  assert.deepEqual((await drains.read("source")).counts, mine);
+  assert.deepEqual((await drains.read("other")).counts, {
+    pending: 1,
+    admitted: 0,
+    complete: 4,
+    cancelled: 0,
+    abandoned: 0,
+  });
+  // A replayed start answers the run as it is now.
+  assert.deepEqual((await drains.start("source", start())).counts, mine);
+  // A cancel counts after its own writes: the 7 pending items and the 2
+  // admitted ones without a move end cancelled.
+  const cancelled = await drains.cancel("source", run.id, 1);
+  assert.deepEqual(cancelled.counts, {
+    pending: 0,
+    admitted: 0,
+    complete: 5,
+    cancelled: 12,
+    abandoned: 1,
+  });
+  assert.equal(cancelled.finishing, 0);
+  assert.equal((await drains.read("other")).counts.complete, 4);
+});
+
+test("a drain's status counts its items in the database and reads only the reported errors, however many items the run has", async (t) => {
+  const { db, nodeFor, place } = await fixture(t);
+  await place("source", "alice");
+  const { drains, seen } = observingItemReads(db, nodeFor);
+  const run = await drains.start("source", start());
+  // The start answers with counts without reading an item back.
+  assert.deepEqual(seen, { itemRows: [], counts: 1 });
+  const now = await db.databaseTime();
+  // 120 more items in an order that is neither ascending nor descending;
+  // the 55 with an odd index below 110 carry an error code.
+  await db.insert(
+    "pds_host_drain_items",
+    Array.from({ length: 120 }, (_, step) => {
+      const index = (step * 17) % 120;
+      return {
+        drain_id: run.id,
+        did: `did:plc:item${String(index).padStart(3, "0")}`,
+        state: "pending",
+        last_error_code: index % 2 === 1 && index < 110 ? "Boom" : null,
+        created_at: now,
+        updated_at: now,
+      };
+    }),
+  );
+  seen.itemRows.length = 0;
+  seen.counts = 0;
+  const report = await drains.read("source");
+  assert.equal(report.counts.pending, 121);
+  assert.deepEqual(
+    report.errors,
+    Array.from({ length: 50 }, (_, index) => ({
+      did: `did:plc:item${String(2 * index + 1).padStart(3, "0")}`,
+      errorCode: "Boom",
+    })),
+  );
+  // One read of 50 error rows and one count; never the 121 items.
+  assert.deepEqual(seen, { itemRows: [50], counts: 1 });
 });
 
 test("listOpen lists pending and admitted items, least recently updated first, and leaves out finished items", async (t) => {

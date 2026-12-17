@@ -6,6 +6,7 @@ import {
   eq,
   exists,
   inArray,
+  isNotNull,
   isNull,
   ne,
   notExists,
@@ -193,9 +194,10 @@ export function createPdsDrainStore(
     await cancelUnstartedItems(run, held);
   }
 
+  /** The run with the number of its items in each state. The database counts
+   * them in one grouped query; no item row is read. */
   async function summarize(
     run: StoredRow<"pds_host_drains">,
-    rows?: StoredRow<"pds_host_drain_items">[],
   ): Promise<PdsDrain> {
     const counts: Record<PdsDrainItemState, number> = {
       pending: 0,
@@ -204,11 +206,12 @@ export function createPdsDrainStore(
       cancelled: 0,
       abandoned: 0,
     };
-    for (const item of rows ??
-      (await db.read("pds_host_drain_items", {
-        where: eq(items.drain_id, run.id),
-      })))
-      counts[item.state as PdsDrainItemState]++;
+    for (const [state, rows] of await db.countBy(
+      "pds_host_drain_items",
+      items.state,
+      eq(items.drain_id, run.id),
+    ))
+      counts[state as PdsDrainItemState] = rows;
     return {
       id: run.id,
       hostId: run.host_id,
@@ -447,17 +450,22 @@ export function createPdsDrainStore(
       return db.transact(async () => {
         const run = await currentRun(hostId);
         if (!run) return null;
-        const rows = await db.read("pds_host_drain_items", {
-          where: eq(items.drain_id, run.id),
+        // The lowest DIDs that carry an error code. Item writers hold the
+        // same authority transaction, so this read and the count in
+        // `summarize` see the same items.
+        const errored = await db.read("pds_host_drain_items", {
+          where: and(
+            eq(items.drain_id, run.id),
+            isNotNull(items.last_error_code),
+          ),
           orderBy: [asc(items.did)],
+          limit: maxReportedErrors,
         });
         const errors = [];
-        for (const item of rows) {
-          if (item.last_error_code === null) continue;
-          errors.push({ did: item.did, errorCode: item.last_error_code });
-          if (errors.length === maxReportedErrors) break;
-        }
-        return { ...(await summarize(run, rows)), errors };
+        for (const item of errored)
+          if (item.last_error_code !== null)
+            errors.push({ did: item.did, errorCode: item.last_error_code });
+        return { ...(await summarize(run)), errors };
       });
     },
     async cancelledWithAdmitted(hostId) {
