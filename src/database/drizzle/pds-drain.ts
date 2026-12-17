@@ -9,7 +9,7 @@ import {
   ne,
   notInArray,
 } from "drizzle-orm";
-import type { DatabaseExecutor, StoredRow } from "../executor.js";
+import type { DatabaseExecutor, NewRow, StoredRow } from "../executor.js";
 import type { PdsLifecycleStore } from "../pds-lifecycle.port.js";
 import type {
   PdsDrain,
@@ -23,6 +23,10 @@ import type {
 
 const maxReportedErrors = 50;
 const inArrayChunkSize = 500;
+/** Rows per item insert. A row binds five values (`drain_id`, `did`, `state`,
+ * `created_at`, `updated_at`), so one statement binds 2,500: within SQLite's
+ * 32,766 and PostgreSQL's 65,535. */
+const itemInsertChunkSize = 500;
 const outcomeStates: readonly string[] = [
   "pending",
   "admitted",
@@ -318,26 +322,33 @@ export function createPdsDrainStore(
         !heldKeys.has(`${account.did}\0${account.hosting_generation}`),
     );
   }
-  /** Pending item for every live account on the host that has none. The count
-   * is exact: callers run inside a serialized top-level transaction, so no
-   * other writer adds items between the snapshot read and the inserts. */
+  /** Pending item for every live account on the host that has none, written
+   * in statements of at most `itemInsertChunkSize` rows, in the order
+   * `untrackedAccounts` returns them. The count is exact: callers run inside
+   * a serialized top-level transaction, so no other writer adds items between
+   * the snapshot read and the inserts. A failed statement fails that
+   * transaction, so nothing of an earlier chunk is kept. */
   async function addMissingItems(
     run: StoredRow<"pds_host_drains">,
   ): Promise<number> {
     const missing = await untrackedAccounts(run);
+    if (missing.length === 0) return 0;
     const now = await db.databaseTime();
-    for (const account of missing) {
-      await db.insert(
-        "pds_host_drain_items",
-        {
+    for (
+      let offset = 0;
+      offset < missing.length;
+      offset += itemInsertChunkSize
+    ) {
+      const rows: NewRow<"pds_host_drain_items">[] = missing
+        .slice(offset, offset + itemInsertChunkSize)
+        .map((account) => ({
           drain_id: run.id,
           did: account.did,
           state: "pending",
           created_at: now,
           updated_at: now,
-        },
-        { ignoreConflict: true },
-      );
+        }));
+      await db.insert("pds_host_drain_items", rows, { ignoreConflict: true });
     }
     return missing.length;
   }

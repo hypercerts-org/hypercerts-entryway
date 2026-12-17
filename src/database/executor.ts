@@ -27,9 +27,14 @@ export interface DatabaseExecutor {
     table: K,
     options?: SelectOptions,
   ): Promise<StoredRow<K>[]>;
+  /** Inserts one row, or several rows in one statement. An array must not be
+   * empty, and its statement must stay within the dialects' bind-parameter
+   * limits (SQLite 32,766; PostgreSQL 65,535): the caller chunks. With
+   * `ignoreConflict`, a row that conflicts is skipped and the others are
+   * inserted. */
   insert<K extends TableName>(
     table: K,
-    value: NewRow<K>,
+    value: NewRow<K> | NewRow<K>[],
     options?: { ignoreConflict?: boolean },
   ): Promise<void>;
   update<K extends TableName>(

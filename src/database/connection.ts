@@ -497,16 +497,18 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
     },
     async insert<K extends TableName>(
       name: K,
-      value: NewRow<K>,
+      value: NewRow<K> | NewRow<K>[],
       options = {} as { ignoreConflict?: boolean },
     ) {
+      // `values` is overloaded for one row or an array, and a union argument
+      // matches neither. Pass an array; Drizzle wraps a single row the same
+      // way, so its SQL is unchanged.
+      const rows: NewRow<K>[] = Array.isArray(value) ? value : [value];
       await mutation(async (current) => {
         const query =
           current.backend === "sqlite"
-            ? current.orm
-                .insert(sqliteSchema[name] as SQLiteTable)
-                .values(value)
-            : current.orm.insert(postgresSchema[name] as PgTable).values(value);
+            ? current.orm.insert(sqliteSchema[name] as SQLiteTable).values(rows)
+            : current.orm.insert(postgresSchema[name] as PgTable).values(rows);
         if (options.ignoreConflict) await query.onConflictDoNothing();
         else await query;
       });

@@ -36,17 +36,23 @@ export async function query(db, text, parameters = [], mode = "all") {
       ? result
       : result.rows;
 }
-export async function failureTrigger(db, name, table, message) {
+/** Fails every insert into `table`, or with `when` only the row whose
+ * `when.column` holds `when.value`. */
+export async function failureTrigger(db, name, table, message, when) {
   if (
     !/^[a-z_]+$/.test(name) ||
     !/^[a-z_]+$/.test(table) ||
-    !/^[a-zA-Z -]+$/.test(message)
+    !/^[a-zA-Z -]+$/.test(message) ||
+    (when !== undefined &&
+      (!/^[a-z_]+$/.test(when.column) ||
+        !/^[a-zA-Z0-9:._-]+$/.test(when.value)))
   )
     throw new Error("InvalidFailureFixture");
+  const only = when ? `NEW.${when.column} = '${when.value}'` : null;
   if (db.backend === "sqlite")
     await query(
       db,
-      `CREATE TRIGGER ${name} BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT, '${message}'); END`,
+      `CREATE TRIGGER ${name} BEFORE INSERT ON ${table} ${only ? `WHEN ${only} ` : ""}BEGIN SELECT RAISE(ABORT, '${message}'); END`,
       [],
       "run",
     );
@@ -59,7 +65,7 @@ export async function failureTrigger(db, name, table, message) {
     );
     await query(
       db,
-      `CREATE TRIGGER ${name} BEFORE INSERT ON ${table} FOR EACH ROW EXECUTE FUNCTION ${name}()`,
+      `CREATE TRIGGER ${name} BEFORE INSERT ON ${table} FOR EACH ROW ${only ? `WHEN (${only}) ` : ""}EXECUTE FUNCTION ${name}()`,
       [],
       "run",
     );
