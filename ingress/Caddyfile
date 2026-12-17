@@ -64,7 +64,7 @@
 		@browser header Accept *text/html*
 		handle @browser {
 			header Content-Type "text/html; charset=utf-8"
-			header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+			header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 			header Referrer-Policy "same-origin"
 			header X-Content-Type-Options "nosniff"
 			rewrite * /unavailable.html

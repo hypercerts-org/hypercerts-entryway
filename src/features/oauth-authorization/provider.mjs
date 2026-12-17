@@ -7,6 +7,7 @@ import {
 import { oauthMiddleware } from "@atproto/oauth-provider/middleware";
 import { createOAuthStores } from "../../database/drizzle/oauth-stores.mjs";
 import { createAuthentication } from "../../compose-authentication.mjs";
+import { createClientMetadataResolver } from "../../oauth/client-metadata.js";
 import { trustedClientIds } from "./trusted-clients.mjs";
 
 /** Serve registry-backed discovery from current associated resources on each request. */
@@ -105,20 +106,10 @@ export function createClientMetadataFetch({
  * failure answers false, which keeps the consent screen.
  */
 export function createSignupConsentSkipReader(fetchMetadata) {
+  const resolver = createClientMetadataResolver(fetchMetadata);
   return async (clientId) => {
-    try {
-      const url = new URL(clientId);
-      if (url.protocol !== "https:") return false;
-      const response = await fetchMetadata(url.href, {
-        headers: { accept: "application/json" },
-        redirect: "error",
-      });
-      if (!response.ok) return false;
-      const metadata = await response.json();
-      return metadata?.epds_skip_consent_on_signup === true;
-    } catch {
-      return false;
-    }
+    const metadata = await resolver.resolve(clientId);
+    return metadata.epds_skip_consent_on_signup === true;
   };
 }
 
@@ -136,6 +127,7 @@ export async function createOAuth({
     config,
     safeFetch: safeFetchWrap(),
   });
+  const clientMetadataResolver = createClientMetadataResolver(clientFetch);
   const isTrustedClient = async (clientId) => {
     if (typeof clientId !== "string" || !clientId) return false;
     if (trustedClientIds(config).includes(clientId)) return true;
@@ -179,7 +171,11 @@ export async function createOAuth({
     provider,
     stores,
     mail,
-    clientRequestsSignupConsentSkip: createSignupConsentSkipReader(clientFetch),
+    clientMetadataResolver,
+    isTrustedClient,
+    clientRequestsSignupConsentSkip: async (clientId) =>
+      (await clientMetadataResolver.resolve(clientId))
+        .epds_skip_consent_on_signup === true,
   });
   // Mount the supported provider middleware after our authorization page and
   // before any global Express body parser. No provider routers are mutated.
@@ -201,5 +197,12 @@ export async function createOAuth({
       ? stores.runExchange(() => protocol(req, res, next))
       : next(),
   );
-  return { provider, stores, isTrustedClient, ...authentication };
+  return {
+    provider,
+    stores,
+    clientMetadataResolver,
+    isTrustedClient,
+    clientFetch,
+    ...authentication,
+  };
 }

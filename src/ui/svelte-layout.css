@@ -1,11 +1,27 @@
 [data-hc-theme="certified"][data-brand] {
   --hc-text-ink: var(--text);
+  --hc-text-muted: var(--muted-foreground, var(--muted));
   --hc-text-on-fill: var(--accent-text);
-  --hc-surface-panel: var(--surface);
+  --hc-surface-panel: var(--card-bg, var(--surface));
+  --hc-surface-field: var(--input-bg);
   --hc-fill-solid: var(--accent);
   --hc-fill-solid-hover: color-mix(in oklab, var(--accent) 90%, transparent);
-  --hc-focus-ring: var(--focus);
+  --hc-focus-ring: var(--focus-border, var(--focus));
   --hc-line-hairline: var(--border);
+}
+@media (prefers-color-scheme: dark) {
+  [data-hc-theme="certified"]:not([data-color-scheme="light"])
+    .auth-attribution
+    svg
+    path {
+    fill: var(--muted-foreground, var(--muted));
+  }
+}
+[data-hc-theme="certified"][data-color-scheme="dark"]
+  .auth-attribution
+  svg
+  path {
+  fill: var(--muted-foreground, var(--muted));
 }
 body {
   background: var(--page);
@@ -878,7 +894,7 @@ main[data-layout="account"] .account-main > :not(header) {
   margin-top: 16px;
   padding: 12px 14px;
   border-radius: 8px;
-  background: color-mix(in srgb, var(--page) 70%, white);
+  background: var(--panel-bg);
 }
 .admin-subnote p {
   margin: 4px 0 0;

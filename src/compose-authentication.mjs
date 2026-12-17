@@ -19,6 +19,8 @@ export async function createAuthentication({
   provider,
   stores,
   mail,
+  clientMetadataResolver,
+  isTrustedClient,
   clientRequestsSignupConsentSkip,
 }) {
   let accountSecurity;
@@ -33,6 +35,8 @@ export async function createAuthentication({
     config,
     provider,
     stores,
+    clientMetadataResolver,
+    isTrustedClient,
     redirectAuthorizationError: (res, error) =>
       authorizationRedirect(
         res,

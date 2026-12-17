@@ -8,6 +8,7 @@ import {
 import { page } from "../ui/html.mjs";
 import { hidden } from "../ui/forms.mjs";
 import { resolveBrand } from "../ui/experience.js";
+import { extractTrustedBranding } from "../oauth/client-metadata.js";
 const FLOW_LIFETIME = 15 * 60_000;
 const opaque = () => randomBytes(32).toString("base64url");
 class ExpiredFlowError extends Error {
@@ -69,11 +70,24 @@ export function createBrowserFlow({
   provider,
   redirectAuthorizationError,
   stores,
+  clientMetadataResolver,
+  isTrustedClient,
 }) {
   const origin = new URL(config.issuer).origin;
   const brandClients = {
     primary: `${new URL(config.clientUrl).origin}/client-metadata.json`,
     secondary: `${new URL(config.clientUrl).origin}/client-metadata-secondary.json`,
+  };
+  const resolveFlowBranding = async (clientId) => {
+    if (!clientId || !clientMetadataResolver || !isTrustedClient) return null;
+    try {
+      if (!(await isTrustedClient(clientId))) return null;
+      const metadata = await clientMetadataResolver.resolve(clientId);
+      const branding = extractTrustedBranding(clientId, metadata, true);
+      return Object.keys(branding).length ? branding : null;
+    } catch {
+      return null;
+    }
   };
   const pageForFlow = (res, title, body, flow, status = 200) =>
     page(
@@ -83,6 +97,7 @@ export function createBrowserFlow({
       status,
       {
         ...clientFormPolicy(flow),
+        ...(flow?.branding ?? {}),
         layout: flow?.requestUri ? "oauth" : "standalone",
       },
       resolveBrand(flow?.clientId, brandClients),
@@ -111,11 +126,13 @@ export function createBrowserFlow({
     hidden("flow", flow.id) + hidden("csrf", browser.csrf);
   const save = async (flow) => await db.set("auth-flows", flow.id, flow);
   const newFlow = async (browser, extra = {}) => {
+    const { branding, ...rest } = extra;
     const flow = {
       id: opaque(),
       deviceId: browser.deviceId,
       createdAt: new Date(),
-      ...extra,
+      ...rest,
+      ...(branding ? { branding } : {}),
     };
     await save(flow);
     return flow;
@@ -129,6 +146,7 @@ export function createBrowserFlow({
       requestOwner: current.requestOwner,
       clientId: current.clientId,
       clientName: current.clientName,
+      branding: current.branding ?? null,
       parameters: current.parameters,
       accountHint: current.accountHint,
       // A restart earns a fresh per-flow code budget: the new attempt sends
@@ -235,6 +253,7 @@ export function createBrowserFlow({
     fields,
     save,
     newFlow,
+    resolveFlowBranding,
     replaceFlow,
     async bindFlow(flow, previousId) {
       if (flow.requestRecordId)
