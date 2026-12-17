@@ -14,8 +14,8 @@ const { version } = JSON.parse(
 );
 const tag = `v${version}`;
 
-// Preserve child output: Changesets reports a published release by the
-// "New tag" line that `changeset git-tag` prints.
+// Children inherit the environment: changesets/action detects a release from the
+// report `changeset git-tag` writes to the CHANGESETS_OUTPUT path it sets.
 function run(command, args) {
   execFileSync(command, args, { cwd: root, stdio: "inherit" });
 }
