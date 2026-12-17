@@ -8,7 +8,10 @@ import {
 import { page } from "../ui/html.mjs";
 import { hidden } from "../ui/forms.mjs";
 import { resolveBrand } from "../ui/experience.js";
-import { extractTrustedBranding } from "../oauth/client-metadata.js";
+import {
+  extractTrustedBranding,
+  isSafeHandleLoginUrl,
+} from "../oauth/client-metadata.js";
 const FLOW_LIFETIME = 15 * 60_000;
 const opaque = () => randomBytes(32).toString("base64url");
 class ExpiredFlowError extends Error {
@@ -89,6 +92,18 @@ export function createBrowserFlow({
       return null;
     }
   };
+  // The client's validated hand-off URL for Atmosphere handle sign-in. Any
+  // client may declare it: it is the client's own destination, like its
+  // redirect_uri. An unresolvable client simply offers no hand-off.
+  const resolveHandleLoginUrl = async (clientId) => {
+    if (!clientId || !clientMetadataResolver) return null;
+    try {
+      const metadata = await clientMetadataResolver.resolve(clientId);
+      return isSafeHandleLoginUrl(metadata.epds_handle_login_url);
+    } catch {
+      return null;
+    }
+  };
   const pageForFlow = (res, title, body, flow, status = 200) =>
     page(
       res,
@@ -147,6 +162,7 @@ export function createBrowserFlow({
       clientId: current.clientId,
       clientName: current.clientName,
       branding: current.branding ?? null,
+      handleLoginUrl: current.handleLoginUrl,
       parameters: current.parameters,
       accountHint: current.accountHint,
       // A restart earns a fresh per-flow code budget: the new attempt sends
@@ -254,6 +270,7 @@ export function createBrowserFlow({
     save,
     newFlow,
     resolveFlowBranding,
+    resolveHandleLoginUrl,
     replaceFlow,
     async bindFlow(flow, previousId) {
       if (flow.requestRecordId)

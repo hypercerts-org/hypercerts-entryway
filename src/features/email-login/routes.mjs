@@ -1,6 +1,7 @@
 import { InvalidRequestError } from "@atproto/oauth-provider/errors";
 import { accountEmailSchema } from "../../accounts/input-schema.js";
 import { ChangedFlowIntentError } from "../../http/browser-flow.mjs";
+import { isSafeHandleLoginUrl } from "../../oauth/client-metadata.js";
 import {
   flowLoginHints as loginHints,
   matchesFlowHints,
@@ -46,6 +47,17 @@ const codeBudget = (flow, emailValue, options, email, now) => {
         reason: "email-limit",
       };
 };
+const MAX_HANDLE_LENGTH = 255;
+// A typed Atmosphere handle (or DID) is handed to the client untouched except
+// for surrounding whitespace; resolving it is the client's job. Anything that
+// cannot be one, such as an empty value or control characters, is refused.
+const typedHandle = (value) => {
+  if (typeof value !== "string") return null;
+  const handle = value.trim();
+  return handle && handle.length <= MAX_HANDLE_LENGTH && !/\p{Cc}/u.test(handle)
+    ? handle
+    : null;
+};
 const matchesLoginHint = (flow, account) => matchesFlowHints(account, flow);
 const linkedAccounts = (resolution) => {
   if (resolution?.kind === "single") return [resolution.account];
@@ -56,6 +68,7 @@ const linkedAccounts = (resolution) => {
 export function mountEmailLogin({
   app,
   db,
+  issuer,
   authentication,
   mail,
   flows,
@@ -220,6 +233,40 @@ export function mountEmailLogin({
     guarded(async (req, res) => {
       const { flow, browser } = await getFlow(req, res);
       await sendCode(res, flow, browser, req.body.email ?? "");
+    }),
+  );
+  // Sends the browser to the client's own hand-off page, which resolves the
+  // handle to its PDS and starts a new authorization there. The client gets
+  // `handle`, this issuer and the live PAR `state`, so it can tell which sign-in
+  // the user left. The target comes from the flow, never from the form.
+  app.post(
+    "/auth/atmosphere-handoff",
+    form,
+    guarded(async (req, res) => {
+      const { flow } = await getFlow(req, res);
+      const target = flow.requestUri
+        ? isSafeHandleLoginUrl(flow.handleLoginUrl)
+        : null;
+      if (!target)
+        throw new InvalidRequestError(
+          "Atmosphere sign-in is not available for this application",
+        );
+      const handle = typedHandle(req.body.handle);
+      if (!handle)
+        throw new InvalidRequestError("Enter your Atmosphere handle");
+      const url = new URL(target);
+      url.searchParams.set("handle", handle);
+      url.searchParams.set("iss", issuer);
+      const state = flow.parameters?.state;
+      if (typeof state === "string" && state)
+        url.searchParams.set("state", state);
+      else url.searchParams.delete("state");
+      res.set({
+        "Cache-Control": "no-store",
+        // The client's page must not learn the sign-in URL it was sent from.
+        "Referrer-Policy": "no-referrer",
+      });
+      res.redirect(303, url.href);
     }),
   );
   app.post(

@@ -51,6 +51,7 @@ async function fixture(t, { realForms = false } = {}) {
   const { startEmailCode } = mountEmailLogin({
     app,
     db,
+    issuer: "https://entryway.example.test",
     flows,
     authentication,
     mail: { async supersedeOtp() {} },
@@ -86,6 +87,14 @@ async function fixture(t, { realForms = false } = {}) {
       };
       await save(value);
       return value;
+    },
+    async handoff(flow, body = {}) {
+      const res = fakeResponse();
+      await handlers.get("/auth/atmosphere-handoff")(
+        { body: { flow: flow.id, ...body } },
+        res,
+      );
+      return res;
     },
     async route(path, flow, body = {}) {
       const res = {};
@@ -1414,4 +1423,99 @@ test("a resumed signup still refuses a mailbox whose account needs repair", asyn
   assert.match(repair.body, /Account requires repair/);
   assert.doesNotMatch(repair.body, /Signup form/);
   assert.equal(f.sent, 0);
+});
+
+const handoffTarget =
+  "https://client.example.test/atmosphere?mode=signin&iss=old";
+
+test("the Atmosphere hand-off redirects to the client's URL with handle, issuer and state", async (t) => {
+  const f = await fixture(t);
+  const flow = await f.flow("handoff", {
+    requestUri: "request-uri",
+    handleLoginUrl: handoffTarget,
+    parameters: { state: "client state/1" },
+  });
+
+  const res = await f.handoff(flow, { handle: "  alice.bsky.social " });
+
+  assert.equal(res.statusCode, 303);
+  const location = new URL(res.redirectUrl);
+  assert.equal(
+    location.origin + location.pathname,
+    "https://client.example.test/atmosphere",
+  );
+  // The client's own parameters stay; the reserved ones are overwritten.
+  assert.equal(location.searchParams.get("mode"), "signin");
+  assert.deepEqual(location.searchParams.getAll("iss"), [
+    "https://entryway.example.test",
+  ]);
+  assert.equal(location.searchParams.get("handle"), "alice.bsky.social");
+  assert.equal(location.searchParams.get("state"), "client state/1");
+  assert.equal(res.headers["Cache-Control"], "no-store");
+  assert.equal(res.headers["Referrer-Policy"], "no-referrer");
+});
+
+test("the Atmosphere hand-off drops a client-supplied state when the request has none", async (t) => {
+  const f = await fixture(t);
+  const flow = await f.flow("handoff-no-state", {
+    requestUri: "request-uri",
+    handleLoginUrl: `${handoffTarget}&state=forged`,
+    parameters: {},
+  });
+
+  const res = await f.handoff(flow, { handle: "alice.bsky.social" });
+
+  assert.equal(new URL(res.redirectUrl).searchParams.has("state"), false);
+});
+
+test("the Atmosphere hand-off refuses a missing or unsafe target and an unusable handle", async (t) => {
+  const f = await fixture(t);
+  const withTarget = await f.flow("handoff-target", {
+    requestUri: "request-uri",
+    handleLoginUrl: handoffTarget,
+    parameters: {},
+  });
+  for (const extra of [
+    { requestUri: "request-uri" },
+    { requestUri: "request-uri", handleLoginUrl: "javascript:alert(1)" },
+    // A standalone sign-in has no client to hand off to.
+    { handleLoginUrl: handoffTarget },
+  ]) {
+    const flow = await f.flow(
+      `handoff-refused-${JSON.stringify(extra).length}`,
+      extra,
+    );
+    await assert.rejects(
+      f.handoff(flow, { handle: "alice.bsky.social" }),
+      /not available/,
+    );
+  }
+  for (const handle of [
+    undefined,
+    "",
+    "   ",
+    ["a.example"],
+    "a\nb.example",
+    "a".repeat(256),
+  ])
+    await assert.rejects(
+      f.handoff(withTarget, { handle }),
+      /Enter your Atmosphere handle/,
+    );
+});
+
+test("the Atmosphere hand-off ignores a target posted with the form", async (t) => {
+  const f = await fixture(t);
+  const flow = await f.flow("handoff-posted-target", {
+    requestUri: "request-uri",
+    handleLoginUrl: handoffTarget,
+    parameters: {},
+  });
+
+  const res = await f.handoff(flow, {
+    handle: "alice.bsky.social",
+    handleLoginUrl: "https://evil.example.test/",
+  });
+
+  assert.equal(new URL(res.redirectUrl).origin, "https://client.example.test");
 });

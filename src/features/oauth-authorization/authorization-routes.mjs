@@ -315,6 +315,9 @@ export function mountAuthorizationRoutes({
           // Fetch client branding metadata before opening the SQLite/PG
           // transaction so HTTP I/O never runs under the authority lock.
           const branding = await flows.resolveFlowBranding?.(result.client.id);
+          const handleLoginUrl = await flows.resolveHandleLoginUrl?.(
+            result.client.id,
+          );
           const flow = await db.transact(async () => {
             const created = await newFlow(browser, {
               requestUri: result.requestUri,
@@ -324,6 +327,7 @@ export function mountAuthorizationRoutes({
               clientId: result.client.id,
               clientName: result.client.metadata.client_name,
               branding,
+              ...(handleLoginUrl ? { handleLoginUrl } : {}),
               parameters: result.parameters,
             });
             await flows.bindFlow(created);
