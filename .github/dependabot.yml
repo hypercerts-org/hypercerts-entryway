@@ -14,7 +14,7 @@ updates:
     cooldown:
       default-days: 7
     ignore:
-      # Coupled to mcr.microsoft.com/playwright:v1.58.2-noble in
+      # Coupled to mcr.microsoft.com/playwright:v1.66.0-noble in
       # tests/support/Dockerfile.browser.
       - dependency-name: "@playwright/test"
       # Pinned by AGENTS.md (Drizzle 1.0.0-rc.4) and tests/atmosphere/pds-release.json.
@@ -42,9 +42,10 @@ updates:
     cooldown:
       default-days: 7
     ignore:
-      # Coupled to @playwright/test 1.58.2 in package.json; bumping the image
-      # independently breaks every browser CI job.
-      - dependency-name: "mcr.microsoft.com/playwright"
+      # Coupled to @playwright/test 1.66.0 in package.json; bumping the image
+      # independently breaks every browser CI job. Dependabot names this
+      # image "playwright", without the registry host.
+      - dependency-name: "playwright"
     groups:
       docker-minor-and-patch:
         patterns:
