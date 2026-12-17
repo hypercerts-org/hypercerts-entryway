@@ -1,9 +1,16 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import { Server, KeyRound, Shield, Menu, ArrowLeft } from "@lucide/svelte";
+  import {
+    Server,
+    KeyRound,
+    Shield,
+    SlidersHorizontal,
+    Menu,
+    ArrowLeft,
+  } from "@lucide/svelte";
   import type { AdminFlashMessage } from "./types.js";
 
-  type Section = "fleet" | "authority" | "admins";
+  type Section = "fleet" | "authority" | "clients" | "admins";
 
   interface Props {
     section: Section;
@@ -43,6 +50,12 @@
       href: "/admin/authority",
       label: "Authority & Keyring",
       icon: KeyRound,
+    },
+    {
+      section: "clients",
+      href: "/admin/clients",
+      label: "Clients & Settings",
+      icon: SlidersHorizontal,
     },
     {
       section: "admins",

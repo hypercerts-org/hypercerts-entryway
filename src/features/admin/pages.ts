@@ -7,6 +7,7 @@ import {
   renderAdminShell,
   renderAdminsPage,
   renderAuthorityPage,
+  renderClientsSettingsPage,
   renderFleetOverview,
   renderPdsDetail,
   renderPdsStageForm,
@@ -135,7 +136,7 @@ export function mountAdminPages(options: {
     opts: {
       title: string;
       heading: string;
-      section: "fleet" | "authority" | "admins";
+      section: "fleet" | "authority" | "clients" | "admins";
       content: string;
       backHref?: string;
       backLabel?: string;
@@ -880,6 +881,60 @@ export function mountAdminPages(options: {
           return;
         }
         return `Removed administrator ${did}.`;
+      },
+    ),
+  );
+
+  // Trusted OAuth clients & runtime settings
+  app.get(
+    "/admin/clients",
+    adminPageRateLimit,
+    requireAdminPage(async (req, res, session) => {
+      const [{ clients }, { settings }] = await Promise.all([
+        operations.listTrustedClients(),
+        operations.getRuntimeSettings(),
+      ]);
+      const content = renderClientsSettingsPage({
+        csrf: session.csrf,
+        clients,
+        settings,
+      }).body;
+      await renderShell(req, res, session, {
+        title: "Clients & Settings · Admin",
+        heading: "Clients & Settings",
+        section: "clients",
+        content,
+      });
+    }),
+  );
+
+  app.post(
+    "/admin/clients/add",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      () => "/admin/clients",
+      async (_req, _res, session, body) => {
+        const clientId = stringField(body, "clientId");
+        const { client } = await operations.addTrustedClient(
+          { clientId },
+          session.did,
+        );
+        return `Whitelisted OAuth client ${client.clientId}.`;
+      },
+    ),
+  );
+
+  app.post(
+    "/admin/clients/remove",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      () => "/admin/clients",
+      async (_req, _res, _session, body) => {
+        const clientId = stringField(body, "clientId");
+        await operations.removeTrustedClient({ clientId });
+        return `Removed whitelisted OAuth client ${clientId}.`;
       },
     ),
   );

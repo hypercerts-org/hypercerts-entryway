@@ -49,6 +49,7 @@ export const databaseDomains = {
   registry: [
     "admin-interface",
     "admin-store",
+    "runtime-settings-store",
     "authority-phase",
     "pds-registry",
     "pds-registry-enrollment",

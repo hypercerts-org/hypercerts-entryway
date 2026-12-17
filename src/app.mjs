@@ -32,6 +32,7 @@ import { pdsPublicTrust } from "./features/pds-registry/trust.mjs";
 import { createHostDrainer } from "./features/pds-registry/drain-hosts.js";
 import { mountAdminFeature } from "./features/admin/index.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
+import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
 import { mountIncomingRoutes } from "./features/external-migration/routes.js";
 import { validateRegistryServingConfiguration } from "./pds/registry-serving-config.mjs";
 
@@ -132,6 +133,7 @@ export async function createApp({
       return res.sendStatus(404);
     next();
   });
+  const runtimeSettingsStore = createRuntimeSettingsStore(db);
   const oauth = await createOAuth({
     app,
     db,
@@ -139,6 +141,7 @@ export async function createApp({
     accounts,
     accountAccess,
     mail,
+    runtimeSettingsStore,
   });
   const legacy = await createLegacy({ db, config, accounts });
   const security = await createAccountSecurity({
@@ -326,6 +329,7 @@ export async function createApp({
     app,
     config,
     adminStore,
+    runtimeSettingsStore,
     trust: () => pdsPublicTrust(config),
     keyring: registryKeyring,
     registry: registryRuntime.registry,
