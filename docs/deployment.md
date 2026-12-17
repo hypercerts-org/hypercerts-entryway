@@ -654,6 +654,27 @@ Use these endpoints, admin pages, and structured logs to monitor a running deplo
 
 - **Health incidents.** Incident notices mail contacts in `PDS_HEALTH_CONTACTS`; unresolved notices appear on `/admin/pds/<hostId>`.
 
+### Log Resend email events (optional)
+
+If you send Entryway mail through Resend, you can have Resend report delivery events (delayed, bounced, complained) to Entryway, which writes them to the service logs. This is for operators diagnosing mail that does not arrive. Entryway works the same without it, and with any other SMTP provider. No environment variable is involved: you configure it in the Admin interface, and until you enable it `POST /webhooks/resend` answers `404` like any unknown path.
+
+1. In the Resend dashboard, add a webhook for `https://entryway.example.org/webhooks/resend` (your issuer URL) and subscribe it to `email.sent`, `email.delivered`, `email.delivery_delayed`, `email.opened`, `email.bounced`, `email.failed`, `email.complained`, `email.suppressed` and `email.scheduled`. Entryway acknowledges `email.clicked`, `email.received` and any other event type without logging it. `email.opened` arrives only if you turn on open tracking for the sending domain in Resend.
+2. Copy the webhook's signing secret (`whsec_…`) from the Resend dashboard.
+3. Open **Clients & Settings** (`/admin/clients`), find **Resend Email Event Logs**, paste the secret, tick **Log Resend delivery events** and save. From a script, call `setResendWebhook` instead:
+
+   ```sh
+   curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+     --data '{"enabled":true,"secret":"whsec_…"}' \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.setResendWebhook
+   ```
+
+   The response, the page and `getRuntimeSettings` show only `{"enabled":…,"configured":…}`. The secret is stored encrypted under the registry keyring, never shown again, and re-encrypted by `rewrapKeyring` during a [keyring rotation](pds-registry.md#rotate-the-registry-keyring). To replace it, save a new secret; to stop logging, save with `enabled` off (the stored secret is kept, and you can switch back on without pasting it again).
+4. Send a sign-in code through your production SMTP configuration and look for `mail.provider-event` lines with `eventType` `sent` and `delivered` in the logs. Resend does not document whether SMTP-submitted mail emits webhooks, so confirm this before relying on the logs.
+
+Each logged event is one JSON line: `event` (`mail.provider-event`), `provider` (`resend`), `eventId`, `eventType` (`sent`, `delivered`, `delayed`, `opened`, `bounced`, `failed`, `complained`, `suppressed` or `scheduled`), `occurredAt`, `messageId` and `recipientDomain` (the lower-cased domain of the recipient, for example `hotmail.com`, which is enough to see that one provider is deferring your mail; it is left out when the recipient cannot be parsed or its domain is not a plain host name of letters, digits, dots and hyphens, such as an internationalized domain name or one containing `_`, and the event is still logged). `delayed`, `complained` and `suppressed` log at `warn` (stderr); the rest log at `info` (stdout). The recipient address and the subject are never logged, because a subject can carry a sign-in code; to find the recipient of one message, look up its `messageId` in the Resend dashboard. Nothing is stored in the database. A request with a missing or invalid signature, or a timestamp more than five minutes from the server's clock, is refused with `401` and logs `mail.provider-event.rejected` with a `reason`.
+
+Resend webhooks cover your whole Resend account, so Entryway logs only events whose `from` mailbox equals the address in `MAIL_FROM`; others are acknowledged without logging. Entryway environments that share a Resend account must use distinct `MAIL_FROM` addresses, or their events cannot be told apart. Resend retries and may deliver one message's events out of order: deduplicate by `eventId` and order each `messageId` by `occurredAt`. An `opened` event only means the tracking pixel was fetched. The route accepts at most 300 requests per minute from one client address. That limit applies before the check of the setting, so a flood of requests to `/webhooks/resend` gets `429` even while the receiver is disabled; within the limit, a disabled receiver answers `404`.
+
 ## Verify a new deployment
 
 Run these checks once after the first deployment:

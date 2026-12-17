@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import test from "node:test";
+import express from "express";
 import { openTestDatabase } from "../support/database-fixture.mjs";
 import { createResendWebhookSettings } from "../../dist/src/database/drizzle/resend-webhook-settings.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
 import { pdsRegistryKeyStatus } from "../../dist/src/database/pds-registry-bootstrap.js";
 import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
+import { mountResendWebhook } from "../../dist/src/mail/resend-webhook.js";
 
 const ADMIN_DID = "did:plc:seedadmin123456789012345";
 const secret = () => `whsec_${randomBytes(24).toString("base64")}`;
@@ -160,4 +162,70 @@ test("two first saves at once both succeed and leave one stored secret", async (
   ]);
   assert.equal((await db.read("resend_webhook_settings")).length, 1);
   assert.ok([first, second].includes(await store.readActiveSecret()));
+});
+
+test("the webhook route follows the live setting and keeps verifying after a rewrap", async (t) => {
+  const { db, before, rotating } = await fixture(t);
+  const store = createResendWebhookSettings(db, rotating);
+  const logs = [];
+  const app = express();
+  mountResendWebhook({
+    app,
+    sender: "Entryway <entryway@entryway.example>",
+    readSecret: () => store.readActiveSecret(),
+    log: (level, fields) => logs.push({ level, ...fields }),
+  });
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const url = `http://127.0.0.1:${server.address().port}/webhooks/resend`;
+  const signing = secret();
+  const deliver = () => {
+    const body = JSON.stringify({
+      type: "email.delivered",
+      created_at: new Date().toISOString(),
+      data: {
+        email_id: "msg_1",
+        from: "entryway@entryway.example",
+        to: ["alice@example.org"],
+        subject: "Your code is 12345678",
+      },
+    });
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signed = createHmac(
+      "sha256",
+      Buffer.from(signing.slice("whsec_".length), "base64"),
+    )
+      .update(`evt_1.${timestamp}.${body}`)
+      .digest("base64");
+    return fetch(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "svix-id": "evt_1",
+        "svix-timestamp": timestamp,
+        "svix-signature": `v1,${signed}`,
+      },
+      body,
+    });
+  };
+
+  assert.equal((await deliver()).status, 404);
+  // Sealed by a node still on the old key, then served after the rotation.
+  await createResendWebhookSettings(db, before).save(
+    { enabled: false, secret: signing },
+    ADMIN_DID,
+  );
+  assert.equal((await deliver()).status, 404);
+  await store.save({ enabled: true }, ADMIN_DID);
+  assert.equal((await deliver()).status, 200);
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].recipientDomain, "example.org");
+  assert.ok(!JSON.stringify(logs).includes("alice"));
+
+  await createPdsRegistry(db, rotating, () => ({})).rewrapAll("b");
+  assert.equal((await deliver()).status, 200);
+  await store.save({ enabled: false }, ADMIN_DID);
+  assert.equal((await deliver()).status, 404);
+  assert.equal(logs.length, 2);
 });
