@@ -32,6 +32,11 @@ import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
 import { pdsPublicTrust } from "./features/pds-registry/trust.mjs";
 import { createHostDrainer } from "./features/pds-registry/drain-hosts.js";
 import { mountAdminFeature } from "./features/admin/index.js";
+import { mountPreviewRoutes } from "./features/preview/routes.js";
+import { renderCodeForm, renderEmailForm } from "#entryway-ssr/email-login";
+import { renderSignup } from "#entryway-ssr/account-registration";
+import { renderRecovery } from "#entryway-ssr/account-recovery";
+import { renderConsent } from "#entryway-ssr/oauth-authorization";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
 import { mountIncomingRoutes } from "./features/external-migration/routes.js";
@@ -381,6 +386,21 @@ export async function createApp({
     retention,
     outboundCheck: (revision, password) =>
       checkPdsOutbound(revision, config.issuer, password, registryTargets),
+  });
+  mountPreviewRoutes({
+    app,
+    isPreviewEnabled: async () =>
+      (await runtimeSettingsStore.getSetting("previewRoutesEnabled")) === true,
+    isTrustedClient: oauth.isTrustedClient,
+    clientMetadataResolver: oauth.clientMetadataResolver,
+    clientEmailRenderer: oauth.clientEmailRenderer,
+    renderers: {
+      emailForm: renderEmailForm,
+      codeForm: renderCodeForm,
+      signup: renderSignup,
+      recovery: renderRecovery,
+      consent: renderConsent,
+    },
   });
   app.get("/", (_req, res) =>
     page(

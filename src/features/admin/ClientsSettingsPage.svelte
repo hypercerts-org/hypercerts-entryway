@@ -10,6 +10,7 @@
     clients: AdminTrustedClientEntry[];
     settings: AdminRuntimeSettingEntry[];
     emailTemplateAllowedDomains?: string[];
+    previewRoutesEnabled?: boolean;
   }
 
   let {
@@ -17,6 +18,7 @@
     clients,
     settings,
     emailTemplateAllowedDomains = [],
+    previewRoutesEnabled = false,
   }: Props = $props();
 
   function formatTime(ms: number): string {
@@ -100,6 +102,38 @@
     <div class="admin-form-actions">
       <Button type="submit">Save allowed domains</Button>
     </div>
+  </form>
+</section>
+
+<section class="admin-card" aria-labelledby="preview-routes-heading">
+  <h2 id="preview-routes-heading">Branding &amp; Email Preview Routes</h2>
+  <p class="muted">
+    When enabled, exposes read-only <code>/preview/*</code> routes for iterating
+    on <code>branding.css</code>, light/dark favicons, and OTP email templates.
+    Keep disabled in production: <code>/preview/cache-status</code> discloses recently
+    cached client metadata URLs.
+  </p>
+  <p>
+    Status:
+    <strong data-testid="preview-routes-status">
+      {previewRoutesEnabled ? "Enabled" : "Disabled"}
+    </strong>
+    {#if previewRoutesEnabled}
+      — <a href="/preview">Open previews</a>
+    {/if}
+  </p>
+  <form method="post" action="/admin/clients/preview-routes" class="admin-form">
+    <input type="hidden" name="csrf" value={csrf} />
+    <input
+      type="hidden"
+      name="enabled"
+      value={previewRoutesEnabled ? "false" : "true"}
+    />
+    <Button type="submit">
+      {previewRoutesEnabled
+        ? "Disable preview routes"
+        : "Enable preview routes"}
+    </Button>
   </form>
 </section>
 
