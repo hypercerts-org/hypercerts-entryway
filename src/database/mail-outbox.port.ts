@@ -1,5 +1,12 @@
 export type MailPayload =
-  | { kind: "otp"; code: string }
+  | {
+      kind: "otp";
+      code: string;
+      subject?: string;
+      text?: string;
+      html?: string;
+      fromName?: string;
+    }
   | { kind: "proof"; token: string }
   | { kind: "admin"; subject: string; text: string };
 export type OutboxState =

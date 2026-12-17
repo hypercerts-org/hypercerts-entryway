@@ -63,6 +63,7 @@ export function mountEmailLogin({
   signupForm,
   authenticated,
   getAccountSecurity,
+  prepareOtpEmailBranding,
   forgetBrowserAccounts,
   getFreshDeviceAccount,
   consentForm,
@@ -105,6 +106,16 @@ export function mountEmailLogin({
     let reserved;
     let preparingMail = false;
     try {
+      const candidateEmail = accountEmailSchema.safeParse(
+        emailValue === undefined ? flow.email : emailValue,
+      );
+      const resolveBranding =
+        prepareOtpEmailBranding && candidateEmail.success
+          ? await prepareOtpEmailBranding({
+              clientId: flow.clientId,
+              email: candidateEmail.data,
+            })
+          : undefined;
       reserved = await db.transact(async () => {
         // getFlow authenticated this flow before yielding. Refresh its mutable
         // request counters and intent under the same lock as the shared budget.
@@ -154,7 +165,10 @@ export function mountEmailLogin({
         // Verification and outbox queue belong to this reservation. The returned
         // dispatcher performs SMTP only after the outer transaction commits.
         preparingMail = true;
-        const dispatch = await authentication.queueSignInCode(email);
+        const dispatch = await authentication.queueSignInCode(
+          email,
+          resolveBranding,
+        );
         preparingMail = false;
         return { dispatch };
       });

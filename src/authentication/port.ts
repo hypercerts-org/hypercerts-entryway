@@ -39,7 +39,16 @@ export type EmailSignInProof =
 export interface BrowserAuthentication {
   requireSession(request: BrowserRequest): Promise<BrowserPrincipal | null>;
   /** Queue within the caller's database transaction; dispatch only after commit. */
-  queueSignInCode(email: string): Promise<{ deliver(): Promise<void> }>;
+  queueSignInCode(
+    email: string,
+    resolveBranding?: (otp: string) => Promise<{
+      subject?: string;
+      text?: string;
+      html?: string;
+      fromName?: string;
+      isNewUser?: boolean;
+    }>,
+  ): Promise<{ deliver(): Promise<void> }>;
   sendSignInCode(email: string): Promise<void>;
   verifySignInCode(input: {
     email: string;

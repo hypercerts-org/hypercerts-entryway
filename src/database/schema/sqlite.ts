@@ -575,6 +575,8 @@ export const mail_outbox = table(
     code: text("code"),
     subject: text("subject"),
     text: text("text"),
+    html: text("html"),
+    from_name: text("from_name"),
     message_kind: text("message_kind").notNull(),
     proof_token: text("proof_token"),
     state: text("state").notNull(),

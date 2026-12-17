@@ -1,4 +1,4 @@
-import type { MailMessage } from "./types.js";
+import type { MailMessage, OtpEmailBranding } from "./types.js";
 
 const MAX_ADDRESS_LENGTH = 320;
 
@@ -32,18 +32,44 @@ export function createOtpMessage(
   code: string,
   purpose: string,
   token?: string,
+  branding?: OtpEmailBranding,
 ): MailMessage {
   const recipient = validateMailAddress(recipientValue);
   if (!/^\d{8}$/.test(code))
     throw Object.assign(new Error("The verification code is invalid"), {
       code: "MailInputInvalid",
     });
-  const action =
-    purposeLabels[purpose] ?? "continue with your Entryway account";
-  const subject = "Your Entryway verification code";
+  if (branding?.subject && branding?.html) {
+    return {
+      recipient,
+      purpose,
+      subject: branding.subject,
+      text:
+        branding.text ??
+        `Your verification code is ${code}. This code expires in 10 minutes. If you did not request it, ignore this message.`,
+      html: branding.html,
+      ...(branding.fromName ? { fromName: branding.fromName } : {}),
+    };
+  }
+  const isWelcome = purpose === "sign-in" && branding?.isNewUser === true;
+  const action = isWelcome
+    ? "create your Entryway account"
+    : (purposeLabels[purpose] ?? "continue with your Entryway account");
+  const subject =
+    branding?.subject ??
+    (isWelcome
+      ? "Welcome to Entryway — your verification code"
+      : "Your Entryway verification code");
   const text = `Use ${code} to ${action}.${token ? ` Your confirmation token is ${token}.` : ""} This code expires in 10 minutes. If you did not request it, ignore this message.`;
-  const html = `<!doctype html><html lang="en"><meta charset="utf-8"><title>${subject}</title><p>Use this code to ${action}.</p><p><strong style="font:700 28px ui-monospace,monospace;letter-spacing:.12em">${code}</strong></p>${token ? `<p>Your confirmation token is <strong>${token}</strong>.</p>` : ""}<p>This code expires in 10 minutes. If you did not request it, ignore this message.</p>`;
-  return { recipient, purpose, subject, text, html };
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><meta name="supported-color-schemes" content="light dark"><title>${subject}</title><style>:root{color-scheme:light dark}body{margin:0;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:#f7f7f7;color:#1a130f}.card{max-width:480px;margin:0 auto;padding:24px;background:#ffffff;border:1px solid #dedede;border-radius:12px}.code{font:700 28px ui-monospace,monospace;letter-spacing:.12em;margin:16px 0}@media (prefers-color-scheme: dark){body{background:#121212;color:#f2f2f4}.card{background:#1c1c1e;border-color:#323238}}</style></head><body><div class="card"><p>Use this code to ${action}.</p><p class="code"><strong>${code}</strong></p>${token ? `<p>Your confirmation token is <strong>${token}</strong>.</p>` : ""}<p>This code expires in 10 minutes. If you did not request it, ignore this message.</p></div></body></html>`;
+  return {
+    recipient,
+    purpose,
+    subject,
+    text,
+    html,
+    ...(branding?.fromName ? { fromName: branding.fromName } : {}),
+  };
 }
 
 export function proofCode(token: string): string {

@@ -894,10 +894,21 @@ export function mountAdminPages(options: {
         operations.listTrustedClients(),
         operations.getRuntimeSettings(),
       ]);
+      const allowedDomainsEntry = settings.find(
+        (entry) => entry.key === "emailTemplateAllowedDomains",
+      );
+      const emailTemplateAllowedDomains = Array.isArray(
+        allowedDomainsEntry?.value,
+      )
+        ? allowedDomainsEntry.value.filter(
+            (item): item is string => typeof item === "string",
+          )
+        : [];
       const content = renderClientsSettingsPage({
         csrf: session.csrf,
         clients,
         settings,
+        emailTemplateAllowedDomains,
       }).body;
       await renderShell(req, res, session, {
         title: "Clients & Settings · Admin",
@@ -935,6 +946,39 @@ export function mountAdminPages(options: {
         const clientId = stringField(body, "clientId");
         await operations.removeTrustedClient({ clientId });
         return `Removed whitelisted OAuth client ${clientId}.`;
+      },
+    ),
+  );
+
+  app.post(
+    "/admin/clients/email-domains",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      () => "/admin/clients",
+      async (_req, _res, session, body) => {
+        const raw = stringField(body, "domains");
+        const domains = raw
+          ? raw
+              .split(/[\s,]+/)
+              .map((item) => item.trim().toLowerCase())
+              .filter(Boolean)
+          : [];
+        for (const host of domains) {
+          if (!/^[a-z0-9.-]+$/.test(host) || host.startsWith("."))
+            throw new HttpError(
+              400,
+              "InvalidRequest",
+              `Invalid hostname: ${host}`,
+            );
+        }
+        await operations.updateRuntimeSettings(
+          { settings: { emailTemplateAllowedDomains: domains } },
+          session.did,
+        );
+        return domains.length
+          ? `Updated allowed email template domains (${domains.length}).`
+          : "Cleared allowed email template domain restriction.";
       },
     ),
   );
