@@ -238,6 +238,10 @@
           <strong>Advance the verifier policy.</strong>
           Entryway refuses health samples and outbound checks for this host until
           the stored policy matches this node's; sampling resumes on its own afterwards.
+          With several nodes, advance only after every node has restarted and reports
+          the same <code>fingerprint.verifier.digest</code> on
+          <code>/_ready</code>; an earlier advance makes the nodes that have not
+          restarted refuse this host.
           {#if policyAction === "advance"}
             <form method="post" action={`${hostPath}/policy`}>
               <input type="hidden" name="csrf" value={csrf} />
