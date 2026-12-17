@@ -453,7 +453,9 @@ export async function referenceHosts({
       body?.subject?.did ??
       param.get("did") ??
       param.get("repo");
-    const handler = hostHandlers[method];
+    const handler = Object.hasOwn(hostHandlers, method)
+      ? hostHandlers[method]
+      : undefined;
     if (!handler) throw new Error(`Unexpected request ${id}/${method}`);
     const reply = await handler({
       id,

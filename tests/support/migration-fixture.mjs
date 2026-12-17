@@ -711,7 +711,9 @@ export async function fixture(
     if (authorization?.startsWith("Bearer "))
       await verifyBearer(authorization, pds);
     const body = typeof init.body === "string" ? JSON.parse(init.body) : null;
-    const handler = hostHandlers[method];
+    const handler = Object.hasOwn(hostHandlers, method)
+      ? hostHandlers[method]
+      : undefined;
     if (!handler) throw new Error(`Unexpected request ${method}`);
     const reply = await handler({
       pds,
