@@ -29,6 +29,7 @@ The following table maps each admin area to its web page and XRPC endpoints unde
 | Policy and credentials | `/admin/pds/<hostId>` | `getPdsPolicy`, `transitionPdsPolicy`, `revokePdsCallback` |
 | Lifecycle, drain, and retirement | `/admin/pds/<hostId>` | `transitionPdsLifecycle`, `getPdsDrain`, `startPdsDrain`, `cancelPdsDrain`, `getPdsRetirement`, `releasePdsRetention` |
 | Administrators | `/admin/admins` | `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle` |
+| Clients and settings | `/admin/clients` | `listTrustedClients`, `addTrustedClient`, `removeTrustedClient`, `getRuntimeSettings`, `updateRuntimeSettings`, `setResendWebhook` |
 
 ## Stage a PDS configuration
 
@@ -689,7 +690,7 @@ To retire an old registry encryption key without disrupting health, lifecycle, o
 
 1. Add the new 32-byte base64 key to the keyring file (or `PDS_REGISTRY_KEYRING` variable) on every Entryway node, keep the old key in `keys`, set `activeKeyId` to the new key ID, and restart the nodes one at a time. **While nodes differ, do not stage hosts or successor revisions and do not run `rewrapKeyring`.** A credential written by a restarted node is encrypted under the new key, and a node that does not hold that key yet then takes itself out of service (see [If a node is left behind](#if-a-node-is-left-behind)). Continue only when every node reports the new `fingerprint.keyring.activeKeyId`, both key IDs in `keyIds`, and the same `keyChecks` value for each key (see [Compare what each node loaded](deployment.md#compare-what-each-node-loaded)). Equal key IDs with different `keyChecks` mean two nodes hold different keys under one name, for example two keyrings generated separately: give every node the same keyring file before you go on.
 
-2. Run `rewrapKeyring` once against any node from `/admin/authority` or via XRPC (it re-encrypts the shared authority rows across every host and revision):
+2. Run `rewrapKeyring` once against any node from `/admin/authority` or via XRPC (it re-encrypts the shared authority rows across every host and revision, and the Resend webhook signing secret if one is stored):
 
    ```sh
    curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \

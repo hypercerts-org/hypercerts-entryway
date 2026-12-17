@@ -168,4 +168,7 @@ export function mountAdminXrpcRoutes(options: {
   procedure("updateRuntimeSettings", (body, principal) =>
     operations.updateRuntimeSettings(body, principal.did),
   );
+  procedure("setResendWebhook", (body, principal) =>
+    operations.setResendWebhook(body, principal.did),
+  );
 }

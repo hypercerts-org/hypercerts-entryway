@@ -1,6 +1,7 @@
 import { isValidDid } from "@atproto/syntax";
 import type { AdminStore } from "../../database/admin-store.port.js";
 import type { RuntimeSettingsStore } from "../../database/runtime-settings.port.js";
+import type { ResendWebhookSettingsStore } from "../../database/resend-webhook-settings.port.js";
 import type {
   PdsHost,
   PdsHostRevision,
@@ -14,6 +15,7 @@ import { HttpError } from "../../http/http-error.mjs";
 import { createRegistryErrorMapper } from "../../http/registry-errors.js";
 import { equalSecret } from "../../secret-equality.js";
 import type { VerifierPolicyAction } from "./types.js";
+import { isResendWebhookSecret } from "../../mail/resend-webhook-secret.js";
 
 const RELEASE_COUNTS = [
   "retainedSources",
@@ -189,6 +191,7 @@ export interface AdminOperationsDependencies {
   };
   adminStore: AdminStore;
   runtimeSettingsStore?: RuntimeSettingsStore;
+  resendWebhook?: ResendWebhookSettingsStore;
   resolveHandle: (raw: unknown) => Promise<{ handle: string; did: string }>;
   trust: () => {
     issuer: string;
@@ -290,6 +293,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     config,
     adminStore,
     runtimeSettingsStore,
+    resendWebhook,
     resolveHandle,
     trust,
     keyring,
@@ -375,6 +379,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         body.activeKeyId.length > 256
       )
         throw invalid("Provide a valid activeKeyId");
+      // The registry also re-wraps the Resend webhook signing secret.
       return registry.rewrapAll(body.activeKeyId);
     },
 
@@ -1027,8 +1032,52 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     },
 
     async getRuntimeSettings() {
-      if (!runtimeSettingsStore) return { settings: [] };
-      return { settings: await runtimeSettingsStore.listSettings() };
+      const resendWebhookStatus = resendWebhook
+        ? await resendWebhook.status()
+        : { enabled: false, configured: false };
+      if (!runtimeSettingsStore)
+        return { settings: [], resendWebhook: resendWebhookStatus };
+      return {
+        settings: await runtimeSettingsStore.listSettings(),
+        resendWebhook: resendWebhookStatus,
+      };
+    },
+
+    /** Never echoes the secret, in the result or in an error. */
+    async setResendWebhook(body: unknown, actorDid: string | null) {
+      if (!resendWebhook)
+        throw new HttpError(
+          409,
+          "OperationConflict",
+          "Resend webhook settings are unavailable",
+        );
+      if (
+        !isObjectRecord(body) ||
+        !Object.keys(body).every(
+          (key) => key === "enabled" || key === "secret",
+        ) ||
+        typeof body.enabled !== "boolean" ||
+        (body.secret !== undefined && typeof body.secret !== "string")
+      )
+        throw invalid("Provide enabled and, optionally, a signing secret");
+      const secret = body.secret === "" ? undefined : body.secret;
+      if (secret !== undefined && !isResendWebhookSecret(secret))
+        throw invalid("The signing secret must look like whsec_<base64>");
+      if (secret !== undefined && !keyring)
+        throw new HttpError(
+          503,
+          "InvalidRequest",
+          "Registry keyring is not configured",
+        );
+      if (secret === undefined && !(await resendWebhook.status()).configured) {
+        if (body.enabled)
+          throw invalid("Provide the signing secret before enabling");
+        return { enabled: false, configured: false };
+      }
+      return resendWebhook.save(
+        { enabled: body.enabled, ...(secret === undefined ? {} : { secret }) },
+        actorDid,
+      );
     },
 
     async updateRuntimeSettings(body: unknown, actorDid: string | null) {

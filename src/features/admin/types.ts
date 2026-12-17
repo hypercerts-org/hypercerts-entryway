@@ -178,6 +178,11 @@ export interface AdminTrustedClientEntry {
   createdAt: number;
 }
 
+export interface AdminResendWebhookStatus {
+  enabled: boolean;
+  configured: boolean;
+}
+
 export interface AdminRuntimeSettingEntry {
   key: string;
   value: unknown;
