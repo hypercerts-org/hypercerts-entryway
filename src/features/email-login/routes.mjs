@@ -1,7 +1,11 @@
 import { InvalidRequestError } from "@atproto/oauth-provider/errors";
 import { accountEmailSchema } from "../../accounts/input-schema.js";
-import { ChangedFlowIntentError } from "../../http/browser-flow.mjs";
+import {
+  ChangedFlowIntentError,
+  StaleDeviceSessionError,
+} from "../../http/browser-flow.mjs";
 import { isSafeHandleLoginUrl } from "../../oauth/client-metadata.js";
+import { requestFailureEvent } from "../../logging/request-event.js";
 import {
   flowLoginHints as loginHints,
   matchesFlowHints,
@@ -90,6 +94,11 @@ export function mountEmailLogin({
     loadBrowser,
     checkCsrf,
     pageForFlow,
+    peekBrowser,
+    peekFlow,
+    pingPar,
+    cleanExit,
+    retireFlow,
     guarded,
     form,
   } = flows;
@@ -228,6 +237,71 @@ export function mountEmailLogin({
       page(res, "Sign in", loginForm(flow, browser), 200, {
         layout: "standalone",
       });
+    }),
+  );
+  // Logs only an event name, a stable code and the operation ID.
+  const logFailure = (res, event, error) => {
+    const { code, operationId } = requestFailureEvent(
+      500,
+      error,
+      res.locals?.operationId,
+    );
+    console.error(JSON.stringify({ event, code, operationId }));
+  };
+  // Heartbeat for an open code page. It reports whether the sign-in can still
+  // finish and renews only the provider request's inactivity window. It never
+  // renews or rotates the device session and sets no cookie, and it changes no
+  // flow, code budget, mail or sign-in session. The provider's own cleanup of a
+  // broken cookie pair or a dead request is the only other write.
+  app.get("/auth/ping", async (req, res) => {
+    let status = 200;
+    let result;
+    try {
+      const browser = await peekBrowser(req);
+      const flow = browser && (await peekFlow(req.query?.flow, browser));
+      result = flow
+        ? await pingPar(flow, browser)
+        : { ok: false, reason: "flow_expired" };
+    } catch (error) {
+      // A session another request just rotated is expected; anything else is
+      // a failure an operator should be able to see.
+      if (!(error instanceof StaleDeviceSessionError))
+        logFailure(res, "par.ping-failed", error);
+      status = 503;
+      result = { ok: false, reason: "transient" };
+    }
+    res
+      .set({
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      })
+      .status(status)
+      .type("json")
+      .send(JSON.stringify(result));
+  });
+  // The way out of a sign-in the user cannot finish. Like the other flow forms
+  // it needs the browser's CSRF token, but it works for an expired flow and a
+  // dead request too, which is when it is offered.
+  app.post(
+    "/auth/abort",
+    form,
+    guarded(async (req, res) => {
+      const browser = await loadBrowser(req, res);
+      checkCsrf(req, browser);
+      const flow = await peekFlow(req.body?.flow, browser);
+      if (flow)
+        try {
+          await retireFlow(flow);
+        } catch (error) {
+          // The request may still be usable, so the client is not told the
+          // sign-in ended. The user sees a generic failure and can retry.
+          logFailure(res, "par.retire-failed", error);
+          throw Object.assign(
+            new Error("The sign-in could not be ended. Try again."),
+            { status: 500 },
+          );
+        }
+      return cleanExit(res, flow);
     }),
   );
   app.post(

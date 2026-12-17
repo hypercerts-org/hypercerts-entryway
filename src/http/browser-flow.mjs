@@ -24,6 +24,14 @@ class ExpiredFlowError extends Error {
   }
 }
 
+// The device cookie names a session the store no longer holds. Another request
+// may have just rotated it, so this does not mean the browser is gone.
+export class StaleDeviceSessionError extends Error {
+  constructor() {
+    super("The device session changed");
+  }
+}
+
 export class ChangedFlowIntentError extends Error {
   constructor(flow, browser) {
     super(
@@ -150,6 +158,22 @@ export function createBrowserFlow({
       },
       resolveBrand(flow?.clientId, brandClients),
     );
+  // The browser a request came from, without renewing, rotating or issuing its
+  // device session as loadBrowser does, which a background heartbeat must not.
+  // (The provider's cookie parsing still deletes a device whose cookie pair is
+  // broken.) Null when the request carries no valid device cookie. A cookie
+  // whose session the store no longer matches is ambiguous, so it throws
+  // StaleDeviceSessionError and the caller answers transiently rather than
+  // ending the sign-in.
+  const peekBrowser = async (req) => {
+    const cookies = await provider.deviceManager.getCookies(req);
+    if (!cookies) return null;
+    const { deviceId, sessionId } = cookies.value;
+    const device = await stores.readDevice(deviceId);
+    if (!device) return null;
+    if (device.sessionId !== sessionId) throw new StaleDeviceSessionError();
+    return { deviceId };
+  };
   const loadBrowser = async (req, res, rotate = false) => {
     const device = await provider.deviceManager.load(req, res, rotate);
     let browser = await db.get("browser", device.deviceId);
@@ -336,6 +360,22 @@ export function createBrowserFlow({
       410,
     );
   };
+  // Gives up the sign-in: the flow is deleted and its pushed request removed so
+  // the client's request_uri cannot be reopened. A request that is already gone
+  // or no longer this flow's is refused with InvalidRequestError and needs no
+  // removal; any other failure propagates, because the client must not be told
+  // the sign-in ended while its request stays usable.
+  const retireFlow = async (flow) => {
+    if (flow.requestUri)
+      try {
+        await runRequest(flow, () =>
+          provider.requestManager.delete(flow.requestUri),
+        );
+      } catch (error) {
+        if (!(error instanceof InvalidRequestError)) throw error;
+      }
+    await db.delete("auth-flows", flow.id);
+  };
   const getFlow = async (req, res) => {
     const browser = await loadBrowser(req, res);
     checkCsrf(req, browser);
@@ -393,9 +433,11 @@ export function createBrowserFlow({
     getFlow,
     refreshFlow,
     readFlow,
+    peekBrowser,
     peekFlow,
     pingPar,
     cleanExit,
+    retireFlow,
     request,
     runRequest,
     readCurrentIntent,
