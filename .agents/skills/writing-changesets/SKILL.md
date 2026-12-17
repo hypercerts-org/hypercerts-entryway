@@ -38,9 +38,10 @@ separate evidence report.
 
 Validate with `./scripts/changesets.sh status`; authoring via
 `./scripts/changesets.sh add` is optional. Both run in managed rootless AiaB tooling.
-Do not run npm on the host. Read [RELEASING.md](../../../RELEASING.md) for version
-preparation. Writing a note does not authorize applying versions, tagging,
-publishing or deployment. Never hand-edit `CHANGELOG.md` to bypass a Changeset.
+Do not run npm on the host. Read [RELEASING.md](../../../RELEASING.md) for the
+Release workflow. Writing a note does not authorize running it, merging its
+version pull request, creating a GitHub Release or deployment. Never hand-edit
+`CHANGELOG.md` to bypass a Changeset.
 
 When explicitly asked for a no-version-bump Changeset, use empty frontmatter
 (two `---` lines with no packages between them) and state in the prose that no
