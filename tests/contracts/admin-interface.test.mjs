@@ -742,6 +742,54 @@ test("admin interface manages trusted OAuth clients and runtime settings via UI 
   assert.ok(updatedHtml.includes(clientA));
   assert.match(updatedHtml, /previewRoutesEnabled/);
 
+  // The default signup handle mode accepts only the three known modes, through
+  // both the XRPC procedure and the Admin form.
+  const settingsRequest = (settings) =>
+    fetch(
+      `${origin}/xrpc/org.hypercerts.entryway.admin.updateRuntimeSettings`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: cookieHeader(jar),
+          "x-admin-csrf": csrf,
+        },
+        body: JSON.stringify({ settings }),
+      },
+    );
+  assert.equal(
+    (await settingsRequest({ defaultHandleMode: "Random" })).status,
+    400,
+  );
+  assert.equal((await settingsRequest({ defaultHandleMode: 3 })).status, 400);
+  assert.equal(
+    (await settingsRequest({ defaultHandleMode: "picker" })).status,
+    200,
+  );
+  const handleModeForm = (mode) =>
+    fetch(`${origin}/admin/clients/handle-mode`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: cookieHeader(jar),
+      },
+      body: new URLSearchParams({ csrf, mode }),
+      redirect: "manual",
+    });
+  const rejectedMode = await handleModeForm("everyone");
+  assert.equal(rejectedMode.status, 303);
+  assert.match(rejectedMode.headers.get("location"), /[?&]error=/);
+  const acceptedMode = await handleModeForm("random");
+  assert.equal(acceptedMode.status, 303);
+  assert.match(acceptedMode.headers.get("location"), /[?&]notice=/);
+  const modeHtml = await (
+    await fetch(`${origin}/admin/clients`, {
+      headers: { cookie: cookieHeader(jar) },
+    })
+  ).text();
+  assert.match(modeHtml, /default-handle-mode-status[^>]*>\s*random\s*</);
+  assert.match(modeHtml, /<option value="random"[^>]*selected/);
+
   const removeUiRes = await fetch(`${origin}/admin/clients/remove`, {
     method: "POST",
     headers: {

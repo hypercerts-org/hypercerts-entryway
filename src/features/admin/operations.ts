@@ -6,6 +6,7 @@ import type {
   PdsHostRevision,
   PdsRegistryStore,
 } from "../../database/pds-registry.port.js";
+import { isHandleMode } from "../../accounts/handle-mode.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { createRegistryErrorMapper } from "../../http/registry-errors.js";
 import { equalSecret } from "../../secret-equality.js";
@@ -250,6 +251,11 @@ export interface AdminOperationsDependencies {
     ) => Promise<unknown>;
   };
 }
+
+// Value rules for runtime settings that features read. Keys without a rule are stored as given.
+const RUNTIME_SETTING_RULES: Record<string, (value: unknown) => boolean> = {
+  defaultHandleMode: isHandleMode,
+};
 
 export function createAdminOperations(deps: AdminOperationsDependencies) {
   const {
@@ -986,6 +992,10 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         Object.keys(body).length !== 1
       )
         throw invalid("Provide a settings object");
+      for (const [key, value] of Object.entries(body.settings)) {
+        const rule = RUNTIME_SETTING_RULES[key];
+        if (rule && !rule(value)) throw invalid(`Invalid value for ${key}`);
+      }
       return runtimeSettingsStore.updateSettings(body.settings, actorDid);
     },
   };

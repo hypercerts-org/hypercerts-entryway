@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Button, Input } from "@hypercerts-org/ui-svelte";
+  import { Button, Input, Select } from "@hypercerts-org/ui-svelte";
+  import type { HandleMode } from "../../accounts/handle-mode.js";
   import type {
     AdminRuntimeSettingEntry,
     AdminTrustedClientEntry,
@@ -11,6 +12,8 @@
     settings: AdminRuntimeSettingEntry[];
     emailTemplateAllowedDomains?: string[];
     previewRoutesEnabled?: boolean;
+    handleModes: readonly HandleMode[];
+    defaultHandleMode: HandleMode;
   }
 
   let {
@@ -19,7 +22,16 @@
     settings,
     emailTemplateAllowedDomains = [],
     previewRoutesEnabled = false,
+    handleModes,
+    defaultHandleMode,
   }: Props = $props();
+
+  const handleModeLabels: Record<HandleMode, string> = {
+    picker: "Picker: the user types a handle",
+    random: "Random: Entryway assigns a handle",
+    "picker-with-random":
+      "Picker with random: the user types a handle or generates one",
+  };
 
   function formatTime(ms: number): string {
     return `${new Date(ms).toISOString().replace("T", " ").slice(0, 19)} UTC`;
@@ -101,6 +113,36 @@
     />
     <div class="admin-form-actions">
       <Button type="submit">Save allowed domains</Button>
+    </div>
+  </form>
+</section>
+
+<section class="admin-card" aria-labelledby="handle-mode-heading">
+  <h2 id="handle-mode-heading">Default Signup Handle Mode</h2>
+  <p class="muted">
+    How new users get a handle when neither the authorize URL (<code>
+      epds_handle_mode
+    </code>) nor the client metadata names a mode. The default is
+    <code>picker-with-random</code>.
+  </p>
+  <p>
+    Current default:
+    <strong data-testid="default-handle-mode-status">
+      {defaultHandleMode}
+    </strong>
+  </p>
+  <form method="post" action="/admin/clients/handle-mode" class="admin-form">
+    <input type="hidden" name="csrf" value={csrf} />
+    <label for="default-handle-mode">Default handle mode</label>
+    <Select id="default-handle-mode" name="mode">
+      {#each handleModes as mode (mode)}
+        <option value={mode} selected={mode === defaultHandleMode}>
+          {handleModeLabels[mode]}
+        </option>
+      {/each}
+    </Select>
+    <div class="admin-form-actions">
+      <Button type="submit">Save default handle mode</Button>
     </div>
   </form>
 </section>
