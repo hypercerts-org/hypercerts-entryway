@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createRandomHandleProvisioner } from "../../../dist/src/features/account-registration/auto-provision.mjs";
 import { createSignupForm } from "../../../dist/src/features/account-registration/page.mjs";
+import { handlePickerScript } from "../../../dist/src/features/account-registration/handle-picker-script.mjs";
 
 const email = "owner@example.test";
 const identity = { userId: "user-1", email, emailVerified: true };
@@ -411,13 +412,21 @@ function signupFixture({ adminMode, overrides = {}, ...options } = {}) {
 }
 
 // The form markup without the script element, whose text names the same ids.
-const markup = (html) => html.replace(/<script[\s\S]*<\/script>/, "");
+// The page appends that element after the form.
+const markup = ({ body, policy }) => {
+  const script = handlePickerScript(policy.scriptNonce);
+  assert.ok(body.endsWith(script));
+  return body.slice(0, -script.length);
+};
 const handleInput = (html) => /<input[^>]*id="handle"[^>]*>/.exec(html)?.[0];
 
 test("picker mode offers no random handle, and checks availability while typing", async () => {
   const { body, policy } = await signupFixture()({ handleMode: "picker" });
 
-  assert.doesNotMatch(markup(body), /random-handle|generate-handle/);
+  assert.doesNotMatch(
+    markup({ body, policy }),
+    /random-handle|generate-handle/,
+  );
   assert.match(
     handleInput(body),
     /data-check-url="\/auth\/check-handle\?flow=flow-1"/,
@@ -559,7 +568,7 @@ test("the Admin default applies to a flow that stores no mode", async () => {
   const random = await signupFixture({ adminMode: "random" })({});
   assert.match(handleInput(random.body), /readonly/);
   const picker = await signupFixture({ adminMode: "picker" })({});
-  assert.doesNotMatch(markup(picker.body), /random-handle/);
+  assert.doesNotMatch(markup(picker), /random-handle/);
 });
 
 test("a generated handle prefills the field, and a chosen server stays chosen", async () => {

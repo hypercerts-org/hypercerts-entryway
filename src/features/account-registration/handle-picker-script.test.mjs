@@ -72,10 +72,11 @@ function page({ withRandomButton = true, answers = [] } = {}) {
     AbortController,
     crypto: webcrypto,
   };
-  const source = handlePickerScript("nonce").replace(
-    /^<script[^>]*>|<\/script>$/g,
-    "",
-  );
+  const element = handlePickerScript("nonce");
+  const open = '<script nonce="nonce">';
+  const close = "</script>";
+  assert.ok(element.startsWith(open) && element.endsWith(close));
+  const source = element.slice(open.length, -close.length);
   vm.runInNewContext(source, sandbox);
   return {
     input,
