@@ -1680,7 +1680,7 @@ test("an authorization flow's code pages carry one nonced heartbeat and the poli
   }
 });
 
-test("a standalone sign-in's code page and an authorization flow's email form get no script", async (t) => {
+test("a standalone sign-in's code page and an authorization flow's email form get no heartbeat", async (t) => {
   const f = await fixture(t, { realForms: true });
   const standalone = await f.flow("standalone-code", {
     email: "owner@example.test",
@@ -1697,5 +1697,7 @@ test("a standalone sign-in's code page and an authorization flow's email form ge
   });
   const refused = await f.request(unsent, "owner@example.test");
   assert.equal(refused.status, 429);
-  assert.doesNotMatch(refused.body, /<script/);
+  // The email form carries only the typo guard script.
+  assert.doesNotMatch(refused.body, /data-par-heartbeat|data-ping-url/);
+  assert.equal(refused.options?.connectSelf, undefined);
 });

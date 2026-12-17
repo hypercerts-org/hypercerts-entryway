@@ -635,9 +635,11 @@ test("a client without a usable epds_handle_login_url gets no option and a refus
       page.body,
       /Sign in with Atmosphere|atmosphere-handoff|atmosphere-login/,
     );
+    // The page still runs the email typo guard script; only the hand-off
+    // origin and its mode toggle are absent.
     assert.doesNotMatch(
       page.headers["Content-Security-Policy"],
-      /script-src|login\.partner/,
+      /login\.partner/,
     );
 
     const res = await f.post({ handle: "alice.bsky.social" });

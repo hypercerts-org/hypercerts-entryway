@@ -357,3 +357,28 @@ test("a page's own script nonce and connect access reach the policy only when th
   // The flow's own form-action policy survives the merge.
   assert.match(widened, /form-action 'self' https:\/\/client\.example\.test;/);
 });
+
+test("a page with script passes its nonce into the page policy, and others allow none", () => {
+  const send = (options) => {
+    const res = {
+      headers: {},
+      set(headers) {
+        Object.assign(this.headers, headers);
+        return this;
+      },
+      status() {
+        return this;
+      },
+      type() {
+        return this;
+      },
+      send() {
+        return this;
+      },
+    };
+    pageForFlow(res, "Title", "<p>Body</p>", authorization(), 200, options);
+    return res.headers["Content-Security-Policy"];
+  };
+  assert.match(send({ scriptNonce: "abc123" }), /script-src 'nonce-abc123'/);
+  assert.doesNotMatch(send(), /script-src/);
+});

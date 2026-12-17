@@ -941,3 +941,46 @@ main[data-layout="account"] .account-main > :not(header) {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/*
+ * Email typo suggestion banner (login email form). Trusted client branding.css
+ * can theme it with --email-typo-bg, --email-typo-border and
+ * --email-typo-foreground; each falls back to the page palette, so light and
+ * dark schemes follow the surrounding page unless a client overrides them.
+ */
+.email-typo {
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--email-typo-border, var(--border));
+  border-radius: 8px;
+  background: var(--email-typo-bg, var(--panel-bg));
+  color: var(--email-typo-foreground, var(--text));
+  font-size: 14px;
+  line-height: 1.5;
+}
+.email-typo[hidden] {
+  display: none;
+}
+.email-typo p {
+  margin: 0 0 8px;
+}
+.email-typo-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.email-typo-actions button {
+  min-height: 36px;
+  padding: 4px 12px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+.email-typo-actions button:focus-visible {
+  outline: 2px solid var(--focus-border, var(--focus));
+  outline-offset: 2px;
+}
