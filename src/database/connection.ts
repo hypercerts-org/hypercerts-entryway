@@ -42,6 +42,11 @@ type Orm = BetterSQLite3Database | NodePgDatabase;
 type Context = {
   execute: Execute;
   transaction: boolean;
+  /** The session can no longer be trusted (its ROLLBACK failed); the client
+   * is discarded on release instead of returning to the pool. */
+  discard: boolean;
+  /** True once the driver has reported this session lost. */
+  lost: () => boolean;
   active: boolean;
   savepoint: number;
 } & (
@@ -50,7 +55,20 @@ type Context = {
 );
 export type DatabaseConfiguration =
   | { backend: "sqlite"; path: string }
-  | { backend: "postgresql"; url: string; poolMax?: number };
+  | {
+      backend: "postgresql";
+      url: string;
+      poolMax?: number;
+      /** Total wait for the authority lock: the node's queue plus the
+       * PostgreSQL advisory lock. */
+      lockWaitMs?: number;
+      /** Bound on one statement inside an authority transaction or snapshot,
+       * row-lock waits included; not applied to the authority-lock wait. */
+      statementTimeoutMs?: number;
+      /** The server ends a transaction or snapshot idle this long between
+       * statements, releasing the authority lock it holds. */
+      transactionIdleMs?: number;
+    };
 
 /** Owns every physical connection. Async SQLite transactions hold the connection
  * gate until commit/rollback; provider operations and reads use that same gate.
@@ -59,8 +77,9 @@ export type DatabaseConfiguration =
 const sqliteStartup = new Map<string, Promise<void>>();
 /** True when an error in the `cause` chain (Drizzle wraps pg errors) shows the
  * backend session has ended. Classify by the non-localized SQLSTATE first:
- * class 08 (connection exception) or 57P01/57P02/57P03 (admin/crash shutdown,
- * cannot connect now). `severity` is localized by lc_messages, so FATAL/PANIC
+ * class 08 (connection exception), 57P01/57P02/57P03 (admin/crash shutdown,
+ * cannot connect now) or 25P03 (idle-in-transaction timeout). `severity` is
+ * localized by lc_messages, so FATAL/PANIC
  * is only a fallback for servers using English messages. */
 const isFatalPostgresError = (error: unknown): boolean => {
   const seen = new Set<Error>();
@@ -73,12 +92,24 @@ const isFatalPostgresError = (error: unknown): boolean => {
     };
     if (
       typeof code === "string" &&
-      (code.startsWith("08") || ["57P01", "57P02", "57P03"].includes(code))
+      (code.startsWith("08") ||
+        ["57P01", "57P02", "57P03", "25P03"].includes(code))
     )
       return true;
     if (severity === "FATAL" || severity === "PANIC") return true;
   }
   return false;
+};
+/** The SQLSTATE of the first error in the `cause` chain that carries one. */
+const sqlState = (error: unknown): string | undefined => {
+  const seen = new Set<Error>();
+  for (let current = error; current instanceof Error; current = current.cause) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    const { code } = current as { code?: unknown };
+    if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return code;
+  }
+  return undefined;
 };
 export async function openDatabase(configuration: DatabaseConfiguration) {
   if (configuration.backend !== "sqlite" || configuration.path === ":memory:")
@@ -102,6 +133,9 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
   const backend = configuration.backend;
   const context = new AsyncLocalStorage<Context>();
   const txScope = new AsyncLocalStorage<{ queue: Promise<void> }>();
+  // Set for the work of a `snapshot` only, so a snapshot inside a transaction
+  // refuses writes without affecting that transaction's other work.
+  const readOnlyScope = new AsyncLocalStorage<true>();
   const operationFence = new AsyncLocalStorage<OperationClaim>();
   let queue = Promise.resolve();
   let closing = false;
@@ -142,6 +176,8 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
         execute: makeSqliteExecutor(orm),
         orm,
         transaction: false,
+        discard: false,
+        lost: () => false,
         active: true,
         savepoint: 0,
       };
@@ -208,6 +244,11 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
     const pool = new pg.Pool({
       connectionString: configuration.url,
       max: configuration.poolMax ?? 10,
+      // Lets this process notice a server or network path that went away
+      // without closing the socket. A dead holder's lock is released by the
+      // server-side transaction timeouts, not by this.
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10_000,
       types: {
         getTypeParser: (oid: number, format?: "text" | "binary") =>
           oid === 20
@@ -284,6 +325,8 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
         backend: "postgresql",
         orm,
         transaction: false,
+        discard: false,
+        lost: () => brokenClients.has(client),
         active: true,
         savepoint: 0,
         execute: async (query) => {
@@ -315,23 +358,152 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
         throw error;
       } finally {
         current.active = false;
-        client.release(brokenClients.has(client) || fatal);
+        client.release(brokenClients.has(client) || fatal || current.discard);
       }
     };
     closeDriver = () => pool.end();
   }
   const connected = async <T>(
     operation: (current: Context) => Promise<T>,
+    // Work the authority gate admitted before close() runs to completion,
+    // like work that had already taken a connection.
+    admitted = false,
   ): Promise<T> => {
     const current = context.getStore();
     if (current) {
       if (!current.active) throw new Error("ExpiredDatabaseTransaction");
       return operation(current);
     }
-    if (closing) throw new Error("DatabaseClosed");
+    if (closing && !admitted) throw new Error("DatabaseClosed");
     return runConnection(operation);
   };
-  const transact = <T>(operation: () => Promise<T>): Promise<T> =>
+  const lockWaitMs =
+    configuration.backend === "postgresql"
+      ? (configuration.lockWaitMs ?? 15_000)
+      : 0;
+  const statementTimeoutMs =
+    configuration.backend === "postgresql"
+      ? (configuration.statementTimeoutMs ?? 30_000)
+      : 0;
+  const transactionIdleMs =
+    configuration.backend === "postgresql"
+      ? (configuration.transactionIdleMs ?? 30_000)
+      : 0;
+  const authorityBusy = () =>
+    new DomainError(
+      "AuthorityBusy",
+      503,
+      "The account authority is busy; retry shortly",
+    );
+  /** Why a top-level transaction or snapshot failed, in stable terms where
+   * the database ended it. Anything else is reported unchanged. */
+  const transactionFailure = (current: Context, error: unknown): unknown => {
+    if (backend !== "postgresql" || error instanceof DomainError) return error;
+    const state = sqlState(error);
+    let failure: DomainError | undefined;
+    if (state === "57014")
+      failure = new DomainError(
+        "DatabaseStatementTimeout",
+        500,
+        "A database statement was cancelled or exceeded its time limit",
+      );
+    else if (state === "25P03" || current.lost())
+      failure = new DomainError(
+        "DatabaseTransactionAborted",
+        500,
+        "The database ended the transaction",
+      );
+    if (!failure) return error;
+    failure.cause = error;
+    return failure;
+  };
+  // Top-level PostgreSQL authority transactions of this handle wait their turn
+  // here, in memory and without a pool client, so at most one client of the
+  // handle waits on the advisory lock. Transactions of one schema serialize at
+  // the database anyway, so this costs no throughput. The queue belongs to the
+  // handle: two handles in one process still contend only at the database.
+  const gate = {
+    held: false,
+    waiters: [] as { grant: () => void }[],
+    // Resolved once the gate has no holder and no waiter; close() waits for it.
+    idle: [] as (() => void)[],
+  };
+  const queueAtGate = (deadline: number) =>
+    new Promise<void>((resolve, reject) => {
+      const waiter = {
+        grant: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+      };
+      const timer = setTimeout(
+        () => {
+          const index = gate.waiters.indexOf(waiter);
+          if (index >= 0) gate.waiters.splice(index, 1);
+          reject(authorityBusy());
+        },
+        Math.max(0, deadline - performance.now()),
+      );
+      gate.waiters.push(waiter);
+    });
+  const releaseGate = () => {
+    const next = gate.waiters.shift();
+    if (next) {
+      next.grant();
+      return;
+    }
+    gate.held = false;
+    for (const resolve of gate.idle.splice(0)) resolve();
+  };
+  // `SET LOCAL` lasts for the whole transaction, so the limits change around
+  // the lock: while waiting, only the remaining budget applies; once the lock
+  // is held, the leftover budget must not cut short a later row-lock wait,
+  // which the statement limit bounds instead.
+  const acquireAuthorityLock = async (current: Context, deadline: number) => {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining < 1) throw authorityBusy();
+    await current.execute(
+      sql`SELECT set_config('lock_timeout', ${String(remaining)}, true), set_config('statement_timeout', '0', true), set_config('idle_in_transaction_session_timeout', ${String(transactionIdleMs)}, true)`,
+      "all",
+    );
+    try {
+      await current.execute(
+        sql`SELECT pg_advisory_xact_lock(727014682, hashtext(coalesce(current_schema(), '')))`,
+        "all",
+      );
+    } catch (error) {
+      if (sqlState(error) === "55P03") throw authorityBusy();
+      throw error;
+    }
+    await current.execute(
+      sql`SELECT set_config('lock_timeout', '0', true), set_config('statement_timeout', ${String(statementTimeoutMs)}, true)`,
+      "all",
+    );
+  };
+  const transact = <T>(operation: () => Promise<T>): Promise<T> => {
+    if (readOnlyScope.getStore())
+      return Promise.reject(new Error("ReadOnlyTransaction"));
+    const outer = context.getStore();
+    if (backend !== "postgresql" || outer?.transaction)
+      return runTransaction(operation);
+    if (closing && !outer) return Promise.reject(new Error("DatabaseClosed"));
+    const deadline = performance.now() + lockWaitMs;
+    const gated = () =>
+      runTransaction(operation, deadline).finally(releaseGate);
+    // A free gate is taken in this turn, so the transaction asks the pool for
+    // its client in the same turn as before the gate existed.
+    if (!gate.held) {
+      gate.held = true;
+      return gated();
+    }
+    return queueAtGate(deadline).then(gated);
+  };
+  /** `deadline` is set for a top-level PostgreSQL transaction the authority
+   * gate admitted; such a transaction runs even if close() began meanwhile. */
+  const runTransaction = <T>(
+    operation: () => Promise<T>,
+    deadline?: number,
+  ): Promise<T> =>
     connected(async (current) => {
       const parentScope = txScope.getStore();
       const runSavepoint = async () => {
@@ -356,9 +528,9 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
           // schemas run concurrently without global lock contention. No
           // HTTP/SMTP is allowed inside this database transaction.
           if (!nested && backend === "postgresql")
-            await current.execute(
-              sql`SELECT pg_advisory_xact_lock(727014682, hashtext(coalesce(current_schema(), '')))`,
-              "all",
+            await acquireAuthorityLock(
+              current,
+              deadline ?? performance.now() + lockWaitMs,
             );
           await checkOperationFence();
           const result = await txScope.run(scope, operation);
@@ -371,16 +543,18 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
           return result;
         } catch (error) {
           await scope.queue;
-          await current.execute(
-            sql.raw(nested ? `ROLLBACK TO SAVEPOINT ${savepoint}` : "ROLLBACK"),
-            "run",
-          );
-          if (nested)
+          if (nested) {
+            await current.execute(
+              sql.raw(`ROLLBACK TO SAVEPOINT ${savepoint}`),
+              "run",
+            );
             await current.execute(
               sql.raw(`RELEASE SAVEPOINT ${savepoint}`),
               "run",
             );
-          throw error;
+            throw error;
+          }
+          throw await rollBack(current, transactionFailure(current, error));
         } finally {
           current.transaction = nested;
         }
@@ -397,13 +571,61 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
       } finally {
         release();
       }
+    }, deadline !== undefined);
+  /** Rolls back a failed top-level transaction and returns why it failed. A
+   * session the server already ended cannot roll back, and its transaction is
+   * gone with it: report the failure, not the rollback, and never reuse the
+   * session. */
+  const rollBack = async (current: Context, failure: unknown) => {
+    try {
+      await current.execute(sql.raw("ROLLBACK"), "run");
+    } catch {
+      current.discard = true;
+    }
+    return failure;
+  };
+  /** Runs reads in one consistent read-only view without the authority lock:
+   * REPEATABLE READ READ ONLY on PostgreSQL, a deferred transaction on SQLite.
+   * Inside a transaction or snapshot it runs inline, in that view. Writes and
+   * authority transactions inside it are refused in both cases. */
+  const snapshot = <T>(operation: () => Promise<T>): Promise<T> => {
+    const readOnly = () => readOnlyScope.run(true, operation);
+    if (context.getStore()?.transaction) return connected(readOnly);
+    return connected(async (current) => {
+      await current.execute(
+        sql.raw(
+          backend === "sqlite"
+            ? "BEGIN DEFERRED"
+            : "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+        ),
+        "run",
+      );
+      current.transaction = true;
+      try {
+        if (backend === "postgresql")
+          await current.execute(
+            sql`SELECT set_config('statement_timeout', ${String(statementTimeoutMs)}, true), set_config('idle_in_transaction_session_timeout', ${String(transactionIdleMs)}, true)`,
+            "all",
+          );
+        const result = await readOnly();
+        await current.execute(sql.raw("COMMIT"), "run");
+        return result;
+      } catch (error) {
+        throw await rollBack(current, transactionFailure(current, error));
+      } finally {
+        current.transaction = false;
+      }
     });
+  };
   const mutation = <T>(
     operation: (current: Context) => Promise<T>,
-  ): Promise<T> =>
-    operationFence.getStore()
+  ): Promise<T> => {
+    if (readOnlyScope.getStore())
+      return Promise.reject(new Error("ReadOnlyTransaction"));
+    return operationFence.getStore()
       ? transact(() => connected(operation))
       : connected(operation);
+  };
   const databaseTime = async (): Promise<number> => {
     const result = await connected((current) =>
       current.execute(
@@ -449,6 +671,7 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
     backend,
     tables,
     transact,
+    snapshot,
     databaseTime,
     assertOperationFence,
     withOperationFence(claim, operation) {
@@ -1246,6 +1469,10 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
       closing = true;
       await (closePromise ??= (async () => {
         await Promise.all([probeFlight, bootstrapProbeFlight]);
+        // Authority transactions queued at the gate before close() still run;
+        // the pool must stay open for them. New ones are refused at entry.
+        if (gate.held)
+          await new Promise<void>((resolve) => gate.idle.push(resolve));
         await closeDriver();
       })());
     },

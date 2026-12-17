@@ -383,6 +383,8 @@ export async function createApp({
     const status = Number(error.status ?? error.statusCode ?? 500);
     const failure = requestFailureEvent(status, error, res.locals.operationId);
     console.error(JSON.stringify(failure));
+    // Authority-lock contention clears within seconds; tell clients to retry.
+    if (failure.code === "AuthorityBusy") res.set("Retry-After", "1");
     res.status(status >= 400 && status < 600 ? status : 500).json({
       error: failure.code,
       message:

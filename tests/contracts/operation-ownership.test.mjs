@@ -518,6 +518,48 @@ test("coordinator renews an admitted operation while external work is paused and
   assert.equal((await db.read("operation_admissions")).length, 0);
 });
 
+test("a lease renewal refused as AuthorityBusy is retried at the next heartbeat and does not lose the operation", async (t) => {
+  const { db } = await fixture(t),
+    store = createOperationOwnershipStore(db);
+  const { DomainError } = await import("../../dist/src/accounts/errors.js");
+  let attempts = 0;
+  const renewed = Promise.withResolvers();
+  const deadline = setTimeout(
+    () => renewed.reject(Error("Renewal was not retried")),
+    10000,
+  );
+  t.after(() => clearTimeout(deadline));
+  const owner = createOperationOwnership({
+    store: {
+      ...store,
+      async renew(claim, leaseMs) {
+        if (++attempts === 1)
+          throw new DomainError("AuthorityBusy", 503, "busy");
+        const expires = await store.renew(claim, leaseMs);
+        renewed.resolve(expires);
+        return expires;
+      },
+    },
+    leaseMs: 30000,
+    heartbeatMs: 20,
+  });
+  await owner.run(
+    "did:plc:renew-busy",
+    { kind: "status", request: { status: "active" } },
+    async () => {
+      await owner.checkpoint("external-pending", { status: "active" });
+      await owner.external(async () => {
+        await renewed.promise;
+        clearTimeout(deadline);
+        await store.assertActive(owner.currentClaim);
+      });
+      await owner.checkpoint("complete", null);
+    },
+  );
+  assert.ok(attempts >= 2);
+  assert.equal((await db.read("operation_admissions")).length, 0);
+});
+
 test("classifyCutoverReceipt handles JSON key order and whitespace in acknowledged results", () => {
   const digest = "a".repeat(64);
   const base = {

@@ -85,6 +85,9 @@ The following table lists the database, SMTP, OAuth trust, health-sampler, and l
 | `DEPLOYMENT_MODE` | no | no | `single-node` | Default `single-node`; `multi-node` requires PostgreSQL. A declaration: it rejects the combination with SQLite and is reported in `/_ready` and the start log, but Entryway does not detect other nodes. Set the same value on every node. See [Run multiple nodes](#run-multiple-nodes). |
 | `DATABASE_URL` | with PostgreSQL | yes | `postgresql://entryway:…@db:5432/entryway` | Refused with SQLite. |
 | `DATABASE_POOL_MAX` | no | no | `10` | Default `10`; integer `2`–`100`. PostgreSQL connections pooled per process; refused with SQLite. See [Connection budget](database.md#connection-budget). |
+| `DATABASE_LOCK_WAIT_MS` | no | no | `15000` | Default `15000`; integer `100`–`120000`. Longest wait for the authority lock before an authority transaction fails with `AuthorityBusy`; refused with SQLite. See [Authority-lock limits](database.md#authority-lock-limits). |
+| `DATABASE_STATEMENT_TIMEOUT_MS` | no | no | `30000` | Default `30000`; integer `1000`–`600000`. Longest statement inside an authority transaction or read snapshot; refused with SQLite. |
+| `DATABASE_TRANSACTION_IDLE_MS` | no | no | `30000` | Default `30000`; integer `1000`–`600000`. PostgreSQL ends a transaction idle this long, releasing the authority lock; refused with SQLite. |
 | `STATE_DIRECTORY` | no | no | `/data` | Default `/data`. Only SQLite writes here. |
 | `PORT` | no | no | `3000` | Default `3000`. |
 | `MAIL_SMTP_MODE` | yes | no | `tls` | `tls` for Resend. Omitting all `MAIL_SMTP_*` variables falls back to `mail-capture:2525`. |
