@@ -620,7 +620,7 @@ test("a verifier policy change is flagged on the fleet and host pages and resolv
   );
 });
 
-test("policy steps record a first policy, resolve a pending successor first, and stop at the advance for a retired host", async (t) => {
+test("policy steps record a first policy, resolve a pending successor first, and skip a retired host", async (t) => {
   const { xrpc, policyAction, stage, associate, page, submit, retarget } =
     await createPolicyHarness(t);
 
@@ -667,8 +667,8 @@ test("policy steps record a first policy, resolve a pending successor first, and
   });
   assert.equal(await policyAction("pds-a"), "advance");
 
-  // A retired host is never asked to check or reauthorize. Lifecycle commands
-  // run only once registry serving is active.
+  // A retired host is never asked to act on its policy. Lifecycle commands run
+  // only once registry serving is active.
   await xrpc("activateAuthority", {
     expectedGeneration: 1,
     commandKey: "activate",
@@ -684,24 +684,11 @@ test("policy steps record a first policy, resolve a pending successor first, and
     commandKey: "retire-pds-b",
   });
   retarget("https://pds-b.example", ["192.0.2.98"]);
-  assert.equal(await policyAction("pds-b"), "advance");
-  detail = await page("/admin/pds/pds-b");
-  card = sectionByTestId(detail, "policy-change-card");
-  assert.doesNotMatch(
-    card,
-    /action="\/admin\/pds\/pds-b\/(check|reauthorize)"/,
-  );
-  assert.doesNotMatch(detail, /data-testid="health-policy-refused"/);
-  await submit("/admin/pds/pds-b/policy", {
-    csrf: extractHiddenInput(detail, "csrf"),
-    ...formFields(card, "/admin/pds/pds-b/policy", [
-      "revision",
-      "expectedGeneration",
-      "fingerprint",
-    ]),
-  });
-  assert.equal((await xrpc("getPdsPolicy?hostId=pds-b")).authorized, false);
   assert.equal(await policyAction("pds-b"), null);
+  detail = await page("/admin/pds/pds-b");
+  assert.equal(sectionByTestId(detail, "policy-change-card"), null);
+  assert.doesNotMatch(detail, /data-testid="health-policy-refused"/);
+  assert.doesNotMatch(await page("/admin"), /pds-policy-badge-pds-b/);
 });
 
 test("full PDS onboarding, activation, successor staging, lifecycle, and keyring rewrap via structured UI and XRPC", async (t) => {

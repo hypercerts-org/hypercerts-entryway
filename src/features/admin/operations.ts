@@ -144,8 +144,9 @@ function verifierPolicyAction(
     return changed || policy.current.revision !== policy.intended.revision
       ? "advance"
       : null;
-  // Reauthorization refuses a retired host; only its policy can still move.
-  if (host.lifecycle === "retired") return changed ? "advance" : null;
+  // Placement, authenticated calls, departures and health sampling all refuse
+  // a retired host before they read its policy, so no step unblocks anything.
+  if (host.lifecycle === "retired") return null;
   if (!changed && policy.authorized !== false) return null;
   // The transition, the serving check and reauthorization all refuse while a
   // successor is staged.

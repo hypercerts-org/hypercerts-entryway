@@ -166,7 +166,7 @@ The fleet overview at `/admin` lists every host whose policy needs attention and
 The card adjusts the steps in two cases:
 
 - **Pending successor.** The transition, the check and the reauthorization all refuse while a successor revision is staged, so the card first offers **Withdraw successor revision N**. Without a policy change, checking and promoting the successor also resolves it.
-- **Retired host.** A retired host is not reauthorized; the card offers only the advance.
+- **Retired host.** Entryway never places accounts on, calls, departs from or samples a retired host, so its policy needs no steps and the card does not appear.
 
 `listPdsHosts` and `getPdsHost` report the same next step as `policyAction`: `resolve-successor`, `advance`, `check`, `reauthorize` or `null`.
 

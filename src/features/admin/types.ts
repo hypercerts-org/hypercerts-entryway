@@ -54,8 +54,8 @@ export interface AdminDrainStatusView {
  * The next operator step after this node's verifier policy for a host diverges
  * from the stored one: advance the stored policy, run an outbound check under
  * it, then reauthorize the serving revision. A pending successor must be
- * withdrawn (or, without a policy change, promoted) first. An unassociated or
- * retired host needs only the advance; onboarding follows as usual.
+ * withdrawn (or, without a policy change, promoted) first. An unassociated host
+ * needs only the advance; onboarding follows as usual. A retired host needs none.
  */
 export type VerifierPolicyAction =
   "resolve-successor" | "advance" | "check" | "reauthorize";

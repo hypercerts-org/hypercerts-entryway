@@ -230,7 +230,7 @@
     data-testid="policy-change-card"
   >
     <h3 id="policy-change-heading">Verifier policy changed</h3>
-    {#if host.association === "associated" && host.lifecycle !== "retired"}
+    {#if host.association === "associated"}
       <p>
         This host is not authorized under this node's verifier policy, for
         example after a change to <code>PDS_REGISTRY_TARGETS</code> or a release that
@@ -349,14 +349,9 @@
       </ol>
     {:else}
       <p>
-        {#if host.association === "associated"}
-          This retired host's stored verifier policy differs from this node's.
-          Advance it to match; a retired host needs no check or reauthorization.
-        {:else}
-          The stored verifier policy does not cover staged revision
-          {policy.intended.revision} under this node's policy. Advancing it discards
-          earlier checks; then run the outbound check and continue onboarding below.
-        {/if}
+        The stored verifier policy does not cover staged revision
+        {policy.intended.revision} under this node's policy. Advancing it discards
+        earlier checks; then run the outbound check and continue onboarding below.
       </p>
       <form method="post" action={`${hostPath}/policy`}>
         <input type="hidden" name="csrf" value={csrf} />
