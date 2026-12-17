@@ -5,6 +5,7 @@ import { HttpError } from "./http/http-error.mjs";
 import { mountChangePasswordRoute } from "./features/account-settings/change-password-route.js";
 import { mountOperationRecoveryRoutes } from "./features/account-settings/operation-recovery-routes.js";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import express from "express";
 import { createAccounts } from "./compose-accounts.mjs";
 import { createAccountAccess } from "./accounts/account-access.mjs";
@@ -134,6 +135,22 @@ export async function createApp({
     next();
   });
   const runtimeSettingsStore = createRuntimeSettingsStore(db);
+  const faviconLight = readFileSync(
+    new URL(import.meta.resolve("#entryway-favicon")),
+    "utf8",
+  );
+  const faviconDark = readFileSync(
+    new URL(import.meta.resolve("#entryway-favicon-dark")),
+    "utf8",
+  );
+  const sendFavicon = (svg) => (_req, res) =>
+    res
+      .set("Cache-Control", "public, max-age=86400")
+      .type("image/svg+xml")
+      .send(svg);
+  app.get("/favicon.ico", sendFavicon(faviconLight));
+  app.get("/favicon.svg", sendFavicon(faviconLight));
+  app.get("/favicon-dark.svg", sendFavicon(faviconDark));
   const oauth = await createOAuth({
     app,
     db,

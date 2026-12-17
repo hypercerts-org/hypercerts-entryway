@@ -62,6 +62,8 @@ test("page renderer escapes titles and preserves security policy without externa
   assert.match(rendered.html, /--accent:#3757c8/);
   assert.doesNotMatch(rendered.html, /<script>/);
   assert.doesNotMatch(rendered.html, /<link|<img|@import|url\(/);
+  assert.match(rendered.html, /color-scheme:light dark/);
+  assert.match(rendered.html, /@media\(prefers-color-scheme:dark\)/);
   assert.match(rendered.contentSecurityPolicy, /default-src 'none'/);
   assert.match(
     rendered.contentSecurityPolicy,
@@ -71,6 +73,67 @@ test("page renderer escapes titles and preserves security policy without externa
     rendered.contentSecurityPolicy,
     /script-src 'nonce-nonce-value'/,
   );
+});
+
+test("page renderer injects trusted custom CSS, light/dark favicons, theme-color, and CSP hashes", () => {
+  const customCss = ":root { --page-bg: #101010; }";
+  const rendered = renderExperiencePage({
+    title: "Sign in",
+    body: "<p>Hello</p>",
+    policy: {
+      layout: "oauth",
+      customCss,
+      brandColor: "#ff6600",
+      favicons: {
+        light: "https://partner.example/favicon.svg",
+        dark: "https://partner.example/favicon-dark.svg",
+        origin: "https://partner.example",
+      },
+      themeColors: {
+        light: "#fafafa",
+        dark: "#101010",
+      },
+    },
+  });
+  assert.match(
+    rendered.html,
+    /<style>:root \{ --page-bg: #101010; \}<\/style>/,
+  );
+  assert.match(rendered.html, /--accent:#ff6600/);
+  assert.match(
+    rendered.html,
+    /<link rel="icon" href="https:\/\/partner\.example\/favicon\.svg" media="\(prefers-color-scheme: light\)">/,
+  );
+  assert.match(
+    rendered.html,
+    /<link rel="icon" href="https:\/\/partner\.example\/favicon-dark\.svg" media="\(prefers-color-scheme: dark\)">/,
+  );
+  assert.match(
+    rendered.html,
+    /<meta name="theme-color" content="#fafafa" media="\(prefers-color-scheme: light\)">/,
+  );
+  assert.match(
+    rendered.html,
+    /<meta name="theme-color" content="#101010" media="\(prefers-color-scheme: dark\)">/,
+  );
+  assert.match(
+    rendered.contentSecurityPolicy,
+    /style-src 'unsafe-inline' 'sha256-/,
+  );
+  assert.match(
+    rendered.contentSecurityPolicy,
+    /img-src 'self' https:\/\/partner\.example/,
+  );
+
+  const darkForced = renderExperiencePage({
+    title: "Sign in",
+    body: "<p>Hello</p>",
+    policy: { layout: "oauth", colorScheme: "dark" },
+  });
+  assert.match(darkForced.html, /data-color-scheme="dark"/);
+  assert.match(darkForced.html, /color-scheme:dark/);
+  assert.match(darkForced.html, /href="\/favicon\.svg"/);
+  assert.match(darkForced.html, /href="\/favicon-dark\.svg"/);
 });
 
 test("SMTP acceptance marks delivery and clears the stored code", async (t) => {

@@ -79,3 +79,5 @@ await copyFile(
   "src/ui/assets/certified-text-monochrome.svg",
   "dist/ssr/certified-text-monochrome.svg",
 );
+await copyFile("src/ui/assets/favicon.svg", "dist/ssr/favicon.svg");
+await copyFile("src/ui/assets/favicon-dark.svg", "dist/ssr/favicon-dark.svg");
