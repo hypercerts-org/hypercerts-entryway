@@ -4,6 +4,8 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import Database from "better-sqlite3";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
@@ -100,6 +102,7 @@ async function fixture(t, { activate = true } = {}) {
   return {
     db,
     peer,
+    path: join(directory, "authority.sqlite"),
     seeded,
     nodeFor,
     drains: nodeFor(db),
@@ -2103,6 +2106,62 @@ test("a cancel sent again after a new run started answers the run it names and l
   assert.equal(ended.id, second.id);
   assert.equal(ended.state, "cancelled");
   assert.equal(ended.version, second.version + 1);
+});
+
+test("the drain status reads take no authority lock: they answer from committed state while another connection holds it with an uncommitted item write", async (t) => {
+  const { db, peer, path, drains, peerDrains, place } = await fixture(t);
+  const alice = await place("source", "alice");
+  const run = await drains.start("source", start());
+  // PostgreSQL: another node holds the advisory lock. SQLite: another
+  // connection holds the write lock that BEGIN IMMEDIATE would wait for.
+  // Each has admitted Alice's item without committing.
+  let release;
+  if (db.backend === "postgresql") {
+    const entered = Promise.withResolvers(),
+      released = Promise.withResolvers();
+    const holding = peer.transact(async () => {
+      await peerDrains.recordAdmitted(run.id, alice, "transfer-uncommitted");
+      entered.resolve();
+      await released.promise;
+      throw Error("roll back the uncommitted admission");
+    });
+    await entered.promise;
+    release = async () => {
+      released.resolve();
+      await assert.rejects(holding, /roll back the uncommitted admission/);
+    };
+  } else {
+    const writer = new Database(path);
+    writer.exec("BEGIN IMMEDIATE");
+    writer
+      .prepare(
+        "UPDATE pds_host_drain_items SET state = 'admitted', transfer_id = 'transfer-uncommitted' WHERE drain_id = ? AND did = ?",
+      )
+      .run(run.id, alice);
+    release = async () => {
+      writer.exec("ROLLBACK");
+      writer.close();
+    };
+  }
+  const blocked = Symbol("blocked");
+  const answered = (promise) =>
+    Promise.race([promise, sleep(2000, blocked, { ref: false })]);
+  try {
+    const status = await answered(drains.read("source"));
+    assert.notEqual(status, blocked, "read waited for the authority lock");
+    assert.equal(status.id, run.id);
+    assert.equal(status.counts.pending, 1);
+    assert.equal(status.counts.admitted, 0);
+    const cancelled = await answered(drains.cancelledWithAdmitted("source"));
+    assert.notEqual(
+      cancelled,
+      blocked,
+      "cancelledWithAdmitted waited for the authority lock",
+    );
+    assert.deepEqual(cancelled, []);
+  } finally {
+    await release();
+  }
 });
 
 test("cancelledWithAdmitted answers the cancelled runs of the host that still hold an admitted item, oldest first: no active run, no run without one, no other host's run", async (t) => {

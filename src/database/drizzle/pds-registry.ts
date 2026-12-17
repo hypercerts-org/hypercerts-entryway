@@ -1,5 +1,6 @@
 import { and, asc, eq, isNull } from "drizzle-orm";
 import { equalSecret } from "../../secret-equality.js";
+import { createResendWebhookSettings } from "./resend-webhook-settings.js";
 import {
   assertNoAssociatedPdsAlias,
   assertNoUnfinishedModeWork,
@@ -678,6 +679,11 @@ export function createPdsRegistry(
         else if (outcome === "already-current") counts.alreadyCurrent++;
         else counts.conflicts++;
       }
+      // The Resend webhook signing secret is sealed under the same keyring.
+      const webhook = await createResendWebhookSettings(db, keys).rewrap();
+      counts.rewrapped += webhook.rewrapped;
+      counts.alreadyCurrent += webhook.alreadyCurrent;
+      counts.conflicts += webhook.conflicts;
       for (const row of await db.read("pds_host_credential_requests")) {
         if (row.key_id === keys.activeKeyId) continue;
         // The inbound token is not stored, so the original request digest

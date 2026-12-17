@@ -150,6 +150,9 @@ export async function mountClient({
   // public is an untrusted public client (no client authentication): it also
   // opts in and must still show consent, as stock PDS forces for such clients.
   const skipsConsentOnSignup = new Set(["secondary", "untrusted", "public"]);
+  // Only this client declares an Atmosphere hand-off page, so the sign-in
+  // pages of the other clients stay free of the handle option.
+  const handoffClients = new Set(["public"]);
   const publicClients = new Set(["public"]);
   for (const id of Object.keys(metadataPaths)) {
     const jwk = await db.transact(async () => {
@@ -320,9 +323,18 @@ export async function mountClient({
           ...(skipsConsentOnSignup.has(id)
             ? { epds_skip_consent_on_signup: true }
             : {}),
+          ...(handoffClients.has(id)
+            ? { epds_handle_login_url: `${origin}/client/atmosphere-handoff` }
+            : {}),
         }),
     );
   }
+  // The hand-off target the sign-in page sends the browser to with the user's
+  // handle, the issuer and the pushed request's state. A real client would
+  // resolve the handle and start an authorization at the user's own PDS.
+  router.get("/client/atmosphere-handoff", (_req, res) =>
+    res.type("text").send("Atmosphere hand-off received"),
+  );
   router.get(
     ["/", "/client"],
     route(async (req, res) => {

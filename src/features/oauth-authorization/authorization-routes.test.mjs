@@ -58,6 +58,8 @@ async function fixture(
     approvedScopes,
     revokedBeforeCompletion = false,
     realAdmission = false,
+    // What the client's metadata document declares.
+    clientMetadata,
   } = {},
 ) {
   const db = await openTestDatabase();
@@ -204,6 +206,9 @@ async function fixture(
     config,
     provider,
     stores,
+    ...(clientMetadata
+      ? { clientMetadataResolver: { resolve: async () => clientMetadata } }
+      : {}),
     // Same client redirect as compose-authentication, so an authorization
     // error reaches the client instead of an error page.
     redirectAuthorizationError: (res, error) =>
@@ -249,8 +254,14 @@ async function fixture(
       return operation();
     },
     flows,
-    loginForm: (flow, browser) =>
-      `<form method="post" action="/auth/email">${flows.fields(flow, browser)}<label>Email address</label><input type="email"></form>`,
+    loginPage: (res, title, pageFlow, browser, { before = "", status } = {}) =>
+      flows.pageForFlow(
+        res,
+        title,
+        `${before}<form method="post" action="/auth/email">${flows.fields(pageFlow, browser)}<label>Email address</label><input type="email"></form>`,
+        pageFlow,
+        status,
+      ),
     consentForm: (consentFlow, _browser, account) =>
       `<form method="post" action="/auth/consent"><input name="did" value="${account.did}"><input name="account-hint" value="${consentFlow.accountHint ?? ""}"></form>`,
     resumeFlow: async (_req, res, flow, browser) =>
@@ -565,6 +576,44 @@ test("restart gives a spent per-flow code budget a fresh count", async (t) => {
   assert.equal(restartedFlow.otpRequestCount, undefined);
   assert.equal(restartedFlow.lastOtpSentAt, undefined);
   assert.equal(restartedFlow.accountHint, selectedDid);
+});
+
+test("a client's valid epds_handle_login_url is stored on its flow and survives replacement", async (t) => {
+  const handleLoginUrl = "https://client.example.test/atmosphere?mode=signin";
+  const f = await fixture(t, {
+    realAdmission: true,
+    clientMetadata: { epds_handle_login_url: handleLoginUrl },
+  });
+  await f.startAuthorization();
+  const record = await f.stores.readRequest("request-id");
+  const original = await f.db.get("auth-flows", record.entryFlowId);
+  assert.equal(original.handleLoginUrl, handleLoginUrl);
+  assert.equal(original.parameters.state, "original-state");
+
+  const replacement = await f.db.transact(() =>
+    f.flows.replaceFlow(original, f.browser),
+  );
+  const restarted = await f.db.transact(() =>
+    f.flows.replaceFlow(replacement, f.browser, {}, true),
+  );
+
+  assert.equal(replacement.handleLoginUrl, handleLoginUrl);
+  assert.equal(restarted.handleLoginUrl, handleLoginUrl);
+});
+
+test("an unsafe or missing epds_handle_login_url leaves the flow without a hand-off", async (t) => {
+  for (const clientMetadata of [
+    { epds_handle_login_url: "javascript:alert(1)" },
+    { epds_handle_login_url: "https://user:pass@client.example.test/h" },
+    { client_name: "No hand-off" },
+    undefined,
+  ]) {
+    const f = await fixture(t, { realAdmission: true, clientMetadata });
+    await f.startAuthorization();
+    const record = await f.stores.readRequest("request-id");
+    const stored = await f.db.get("auth-flows", record.entryFlowId);
+    assert.equal(stored.handleLoginUrl, undefined);
+  }
 });
 
 test("initial authorization uses the stock authorization context", async (t) => {

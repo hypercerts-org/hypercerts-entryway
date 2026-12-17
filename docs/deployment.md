@@ -85,6 +85,9 @@ The following table lists the database, SMTP, OAuth trust, health-sampler, and l
 | `DEPLOYMENT_MODE` | no | no | `single-node` | Default `single-node`; `multi-node` requires PostgreSQL. A declaration: it rejects the combination with SQLite and is reported in `/_ready` and the start log, but Entryway does not detect other nodes. Set the same value on every node. See [Run multiple nodes](#run-multiple-nodes). |
 | `DATABASE_URL` | with PostgreSQL | yes | `postgresql://entryway:…@db:5432/entryway` | Refused with SQLite. |
 | `DATABASE_POOL_MAX` | no | no | `10` | Default `10`; integer `2`–`100`. PostgreSQL connections pooled per process; refused with SQLite. See [Connection budget](database.md#connection-budget). |
+| `DATABASE_LOCK_WAIT_MS` | no | no | `15000` | Default `15000`; integer `100`–`120000`. Longest wait for the authority lock before an authority transaction fails with `AuthorityBusy`; refused with SQLite. See [Authority-lock limits](database.md#authority-lock-limits). |
+| `DATABASE_STATEMENT_TIMEOUT_MS` | no | no | `30000` | Default `30000`; integer `1000`–`600000`. Longest statement inside an authority transaction or read snapshot; refused with SQLite. |
+| `DATABASE_TRANSACTION_IDLE_MS` | no | no | `30000` | Default `30000`; integer `1000`–`600000`. PostgreSQL ends a transaction idle this long, releasing the authority lock; refused with SQLite. |
 | `STATE_DIRECTORY` | no | no | `/data` | Default `/data`. Only SQLite writes here. |
 | `PORT` | no | no | `3000` | Default `3000`. |
 | `MAIL_SMTP_MODE` | yes | no | `tls` | `tls` for Resend. Omitting all `MAIL_SMTP_*` variables falls back to `mail-capture:2525`. |
@@ -515,7 +518,7 @@ Keep `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=20` or higher: it is in seconds, `SHUT
 
 - **A node restarted in place (the same container) behind the shipped ingress fails no request while another node is ready.** It answers `/_readyz` with 503 `draining` as soon as its database probe returns (at most `DATABASE_PROBE_TIMEOUT_MS`) and keeps serving for `SHUTDOWN_WITHDRAWAL_MS`, so the ingress withdraws it before it closes. See [What clients see](#what-clients-see) for the other faults.
 - **Flows continue on another node.** Sign-in codes, pending authorizations, refresh tokens and browser sessions live in the database, so a flow started on one node continues on another or on its replacement.
-- **Pending authorizations still expire.** An authorization expires five minutes after it is opened.
+- **Pending authorizations still expire.** An authorization expires five minutes after its last activity. An open email-code page renews it every 60 seconds while visible, up to the 15-minute sign-in limit; once it has expired the page offers "Start over", which returns the user to the client with `error=access_denied`.
 - **A killed node can fail a request.** A node stopped by `SIGKILL` or a crash can fail the request it was serving.
 
 ## Upgrade several nodes
@@ -650,6 +653,27 @@ Use these endpoints, admin pages, and structured logs to monitor a running deplo
   ```
 
 - **Health incidents.** Incident notices mail contacts in `PDS_HEALTH_CONTACTS`; unresolved notices appear on `/admin/pds/<hostId>`.
+
+### Log Resend email events (optional)
+
+If you send Entryway mail through Resend, you can have Resend report delivery events (delayed, bounced, complained) to Entryway, which writes them to the service logs. This is for operators diagnosing mail that does not arrive. Entryway works the same without it, and with any other SMTP provider. No environment variable is involved: you configure it in the Admin interface, and until you enable it `POST /webhooks/resend` answers `404` like any unknown path.
+
+1. In the Resend dashboard, add a webhook for `https://entryway.example.org/webhooks/resend` (your issuer URL) and subscribe it to `email.sent`, `email.delivered`, `email.delivery_delayed`, `email.opened`, `email.bounced`, `email.failed`, `email.complained`, `email.suppressed` and `email.scheduled`. Entryway acknowledges `email.clicked`, `email.received` and any other event type without logging it. `email.opened` arrives only if you turn on open tracking for the sending domain in Resend.
+2. Copy the webhook's signing secret (`whsec_…`) from the Resend dashboard.
+3. Open **Clients & Settings** (`/admin/clients`), find **Resend Email Event Logs**, paste the secret, tick **Log Resend delivery events** and save. From a script, call `setResendWebhook` instead:
+
+   ```sh
+   curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+     --data '{"enabled":true,"secret":"whsec_…"}' \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.setResendWebhook
+   ```
+
+   The response, the page and `getRuntimeSettings` show only `{"enabled":…,"configured":…}`. The secret is stored encrypted under the registry keyring, never shown again, and re-encrypted by `rewrapKeyring` during a [keyring rotation](pds-registry.md#rotate-the-registry-keyring). To replace it, save a new secret; to stop logging, save with `enabled` off (the stored secret is kept, and you can switch back on without pasting it again).
+4. Send a sign-in code through your production SMTP configuration and look for `mail.provider-event` lines with `eventType` `sent` and `delivered` in the logs. Resend does not document whether SMTP-submitted mail emits webhooks, so confirm this before relying on the logs.
+
+Each logged event is one JSON line: `event` (`mail.provider-event`), `provider` (`resend`), `eventId`, `eventType` (`sent`, `delivered`, `delayed`, `opened`, `bounced`, `failed`, `complained`, `suppressed` or `scheduled`), `occurredAt`, `messageId` and `recipientDomain` (the lower-cased domain of the recipient, for example `hotmail.com`, which is enough to see that one provider is deferring your mail; it is left out when the recipient cannot be parsed or its domain is not a plain host name of letters, digits, dots and hyphens, such as an internationalized domain name or one containing `_`, and the event is still logged). `delayed`, `complained` and `suppressed` log at `warn` (stderr); the rest log at `info` (stdout). The recipient address and the subject are never logged, because a subject can carry a sign-in code; to find the recipient of one message, look up its `messageId` in the Resend dashboard. Nothing is stored in the database. A request with a missing or invalid signature, or a timestamp more than five minutes from the server's clock, is refused with `401` and logs `mail.provider-event.rejected` with a `reason`.
+
+Resend webhooks cover your whole Resend account, so Entryway logs only events whose `from` mailbox equals the address in `MAIL_FROM`; others are acknowledged without logging. Entryway environments that share a Resend account must use distinct `MAIL_FROM` addresses, or their events cannot be told apart. Resend retries and may deliver one message's events out of order: deduplicate by `eventId` and order each `messageId` by `occurredAt`. An `opened` event only means the tracking pixel was fetched. The route accepts at most 300 requests per minute from one client address. That limit applies before the check of the setting, so a flood of requests to `/webhooks/resend` gets `429` even while the receiver is disabled; within the limit, a disabled receiver answers `404`.
 
 ## Verify a new deployment
 

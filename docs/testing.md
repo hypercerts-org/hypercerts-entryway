@@ -48,6 +48,7 @@ The following table lists the main harness environment variables:
 | `ACCEPTANCE_REPORT_DIR` | Override the directory where phase logs and reports are written |
 | `TEST_IMAGES=test` | Skip building the browser image during `./tests/local.sh up` |
 | `DATABASE_DOMAIN=<domain>` | Run a single database contract domain from `tests/support/database-domains.mjs` |
+| `DATABASE_CONTRACT_TEST_TIMEOUT_MS=<ms>` | Fail a database contract that runs longer than this (default `180000`); see [PostgreSQL contract databases](#postgresql-contract-databases) |
 | `BROWSER_GROUP=account\|oauth` | Run only the account-lifecycle or OAuth subset of the default browser suite |
 | `PLAYWRIGHT_WORKERS=<n>` | Override default browser worker count (defaults to `1`) |
 | `SANDBOX_SNAPSHOT=1` | Restore local-only Golden Base Snapshot if present (`tests/support/sandbox-snapshot.mjs`; refused in CI) |
@@ -355,6 +356,48 @@ python3 scripts/ci-ownership.py cleanup "$CI_OWNERSHIP_MANIFEST"
 
 Local runs default to rootless Docker; GitHub-hosted CI sets `ENTRYWAY_DOCKER_CONTEXT=default`. Both paths validate the daemon endpoint, unset `DOCKER_HOST`, and refuse mismatched cleanup contexts. The summary filter (`scripts/ci-summary.py`) prints declared test names, counts, and fixed failure codes without leaking assertion values or private reports.
 
+### PostgreSQL contract databases
+
+This section is for contributors who run or write database contracts. The settings here apply to the test harness only; nothing in them changes how Entryway runs.
+
+Each PostgreSQL contract gets its own database, so contracts never see each other's rows and PostgreSQL advisory locks (which are per database) never serialize unrelated tests. `tests/support/run-database-contracts.mjs` prepares them:
+
+1. The runner creates a database named `contract_template_<id>` and migrates it once with the production `openDatabase`.
+2. It exports the name as `CONTRACT_DATABASE_TEMPLATE` to the test processes.
+3. The fixture in `tests/support/database-fixture.mjs` clones the template with `CREATE DATABASE ... TEMPLATE ...` for every test database, naming each clone `contract_template_<id>_<suffix>`. `openDatabase` still verifies the schema identity and the migration history of each clone, and finds nothing to migrate.
+4. Each test file drops its clones with `DROP DATABASE ... WITH (FORCE)` when it finishes. When the run ends, the runner drops any clone of its run still present, for example after a crashed test process or an unacknowledged `CREATE DATABASE`, and then the template.
+
+All handles opened with the same fixture `path` share one database, so the race contracts still use separate backend connections against one database.
+
+The server role needs `CREATEDB`, which the `authority_owner` role of the disposable servers has. A clone is about 10 MB and lives until the end of its test file. A large domain such as `registry` therefore holds hundreds of clones at once, so allow several gigabytes of memory for a tmpfs data directory.
+
+#### Contracts that need a fresh database
+
+A contract that exercises fresh initialization, an upgrade, or a missing schema must not start from a migrated clone. Pass `{ fresh: true }` to `testDatabaseConfiguration(path, { fresh: true })` or `openTestDatabase(path, { fresh: true })`. The fixture then creates an empty private schema and `openDatabase` migrates it. `tests/contracts/schema-migrations.test.mjs` does this for every database it opens.
+
+Without `CONTRACT_DATABASE_TEMPLATE`, for example when you run `node --test` on one file with `CONTRACT_DATABASE_URL` set, every test database is a fresh private schema.
+
+#### Time limits
+
+A stuck contract fails with a message instead of holding the run until the CI job times out.
+
+| Limit | Default | What happens at the limit |
+| --- | --- | --- |
+| Test (`DATABASE_CONTRACT_TEST_TIMEOUT_MS`) | 180000 ms | Node's test runner fails the test. The value must be a positive integer. The same limit bounds the runner's template setup, which then drops the template and exits 1. |
+| Worker command (`ownershipProcess`) | 10000 ms | The test fails and the worker process is killed. |
+| Worker event (`event(name)`) | 30000 ms | The test fails and the worker process is killed. |
+| Administrative connection | 30000 ms to connect, 60000 ms per statement | The fixture or runner call fails. |
+
+A worker failure names the last command sent, the last event received, and the last output of the worker.
+
+#### Disposable PostgreSQL servers
+
+The servers behind the contracts trade durability for speed. They keep data in a tmpfs, set `fsync=off`, `synchronous_commit=off` and `full_page_writes=off`, and allow 300 connections. `tests/support/local-postgres.sh` defines the image and these settings for both local entry points:
+
+- **`npm run test:pg`** starts one server on a private Unix socket with a loopback TCP bridge and removes it when the run ends.
+- **`./tests/local.sh database-contracts` and `database-dialects`** start `<project>-contract-postgres-<pid>` on the sandbox network, reachable as `contract-postgres-<pid>`, for the PostgreSQL pass, remove it when the pass ends, and fail the step if it is still present. They forward `DATABASE_CONTRACT_CONCURRENCY` and `DATABASE_CONTRACT_TEST_TIMEOUT_MS` to the test container. The sandbox's durable `entryway-postgres` serves only the standalone PostgreSQL profile (`database-profile`) and sandboxes that start with `DATABASE_BACKEND=postgresql`.
+- **CI `database-pg`** uses a tmpfs service container. A service container cannot take server options, so it keeps default durability and 100 connections. The runner clones the template there as well.
+
 ### Development: native incoming checks
 
 When modifying incoming migration or transfer helpers, run the focused native suite:
@@ -370,7 +413,7 @@ npm run test:ci-lifecycle
 
 `test:incoming-helpers` runs all 11 helper test files listed in `package.json` (covering Mailpit polling, incoming I/O, journey helpers, departure facts, registry hooks/HTTP/admin, and project access, and the rolling-restart verdict), which contract discovery under `tests/support/discover-contracts.mjs` skips. `test:transfer-helpers` runs offline managed-return, incoming guard/isolation, outward preflight, and departure-facts lifecycle tests under `tests/support/`. `test:incoming-reconciliation` runs fresh-process reconciliation outside the `--test-isolation=none` unit runner.
 
-PostgreSQL cases skipped natively unless `CONTRACT_DATABASE_BACKEND=postgresql` is set require a managed sandbox (`./tests/local.sh database-dialects`, then running incoming contracts inside the `test` container with `CONTRACT_DATABASE_BACKEND=postgresql` and the sandbox's `CONTRACT_DATABASE_URL`). The SQLite child-worker restart fixture does not cover PostgreSQL restarts.
+PostgreSQL cases skipped natively unless `CONTRACT_DATABASE_BACKEND=postgresql` is set require a managed sandbox. Start the sandbox's `entryway-postgres` with `DATABASE_BACKEND=postgresql ./tests/local.sh up`, then run incoming contracts inside the `test` container with `CONTRACT_DATABASE_BACKEND=postgresql` and `CONTRACT_DATABASE_URL=postgresql://authority_owner@entryway-postgres/account_authority`. The SQLite child-worker restart fixture does not cover PostgreSQL restarts.
 
 ## Bumping the reference PDS
 

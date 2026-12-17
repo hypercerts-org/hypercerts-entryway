@@ -198,7 +198,7 @@ Other interruption points are verified outside `incoming-public-failures`:
   - **Why public clients cannot trigger it:** Reproducing lease loss requires pausing an Entryway process mid-request, after which a successor hits the open dispatch receipt and needs operator approval with administrator credentials. Concurrent requests to two nodes contend for the lease (`OperationPending`) instead of losing it.
   - **Contract coverage:**
     - `tests/contracts/incoming-activation.test.mjs` ("a stale owner cannot finish activation"): an expired-lease owner receives `OperationLeaseLost` while its successor resumes; the account stays `provisioning` with the activation receipt open, and a fresh request receives `OperationRecoveryRequired`.
-    - `tests/contracts/incoming-arrival-storage.test.mjs` ("persisted arrival ownership"): each listed arrival storage write refuses a stale or expired owner and changes nothing (`claimArrival` is excluded from that list).
+    - `tests/contracts/incoming-arrival-storage-journal.test.mjs` ("persisted arrival ownership"): each listed arrival storage write refuses a stale or expired owner and changes nothing (`claimArrival` is excluded from that list).
     - `tests/contracts/operation-ownership.test.mjs`: fences a paused PostgreSQL worker after another process takes over.
     - `tests/contracts/incoming-arrival-reconciliation.test.mjs` (cut `lease-takeover`): a new worker takes over the lease of a killed worker; the old claim receives `OperationLeaseLost`, and the arrival ends pending (created, paused, and bound, not activated).
   - **Coverage gap:** Neither live runs nor these contract tests verify that the current owner completes the move while a stale owner is refused.

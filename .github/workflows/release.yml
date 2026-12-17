@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Only release runs share a group, so closing an unrelated pull request cannot
+# replace a pending run for a merged version pull request.
+concurrency:
+  group: >-
+    ${{
+      (github.event_name == 'workflow_dispatch' ||
+       github.event.pull_request.head.ref == 'changeset-release/main')
+      && 'release-main' || format('release-skip-{0}', github.run_id)
+    }}
+
+jobs:
+  # Verify without the release-bot token; the release job runs only on success.
+  verify:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.merged == true &&
+       github.event.pull_request.head.ref == 'changeset-release/main' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Validate dispatch branch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          WORKFLOW_REF: ${{ github.ref }}
+        run: |
+          if [ "$WORKFLOW_REF" != 'refs/heads/main' ]; then
+            echo "::error::Release workflow can only be dispatched from main."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.0
+          package-manager-cache: false
+      - name: Install dependencies
+        run: |
+          npm ci --ignore-scripts
+          npm rebuild better-sqlite3 esbuild
+          npm ci --ignore-scripts --prefix scripts/lint
+      - name: release:check
+        run: npm run release:check
+      - name: format:check
+        run: npm run format:check
+      - name: lint
+        run: npm run lint
+      - name: check
+        run: npm run check
+      - name: typecheck
+        run: npm run typecheck
+      - name: check:architecture
+        run: npm run check:architecture
+      - name: schema:check
+        run: npm run schema:check
+      - name: build
+        run: npm run build
+      - name: test:unit
+        run: npm run test:unit
+
+  release:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Generate release bot token
+        id: generate-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
+      - name: Check out release target
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.sha }}
+          token: ${{ steps.generate-token.outputs.token }}
+          persist-credentials: true
+          fetch-depth: 0
+      # This job holds the release-bot token, so it restores no Actions cache
+      # that a job running unreviewed code could have written.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.0
+          package-manager-cache: false
+      - name: Install release tooling
+        run: npm ci --ignore-scripts
+      - name: Create release pull request or tag release
+        id: changesets
+        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        with:
+          publish-script: npm run release
+          version-script: npm run version-packages
+          pr-title: "prepare for release"
+          commit-message: "chore: release"
+          create-github-releases: "false"
+          push-git-tags: "false"
+          github-token: ${{ steps.generate-token.outputs.token }}
+      - name: Validate release tag
+        if: steps.changesets.outputs.published == 'true'
+        run: npm run release:check -- --require-tag
+      # Changesets tags only the runner's checkout. Publish the validated tag,
+      # refusing one that does not resolve to the checked-out release commit; a
+      # plain push never moves an existing tag.
+      - name: Push validated release tag
+        if: steps.changesets.outputs.published == 'true'
+        run: |
+          set -euo pipefail
+          tag="v$(node -p "require('./package.json').version")"
+          test "$(git rev-list -n 1 "refs/tags/$tag")" = "$(git rev-parse HEAD)"
+          git push origin "refs/tags/$tag"
+      - name: Rename release pull request with version
+        if: steps.changesets.outputs.pr-number != ''
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          PR_NUMBER: ${{ steps.changesets.outputs.pr-number }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version=$(gh api \
+            "repos/$REPOSITORY/contents/package.json?ref=changeset-release/main" \
+            -H 'Accept: application/vnd.github.raw' \
+            | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")
+          gh pr edit "$PR_NUMBER" --repo "$REPOSITORY" --title "prepare for release v$version"

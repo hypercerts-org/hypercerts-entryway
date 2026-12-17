@@ -52,7 +52,7 @@ export function mountAuthorizationRoutes({
   runAuthorization,
   admitAuthorization,
   flows,
-  loginForm,
+  loginPage,
   consentForm,
   startEmailCode,
   resumeFlow,
@@ -96,12 +96,9 @@ export function mountAuthorizationRoutes({
   // someone who can type the email gets another code, and it spends the
   // email's shared budget. The note names the address masked, never in full.
   const askForEmail = (res, browser, flow, email) =>
-    pageForFlow(
-      res,
-      "Sign in to authorize",
-      `<p role="status">We recently sent codes to <strong>${escapeHtml(maskEmail(email))}</strong>. Enter your email to get another.</p>${loginForm(flow, browser)}`,
-      flow,
-    );
+    loginPage(res, "Sign in to authorize", flow, browser, {
+      before: `<p role="status">We recently sent codes to <strong>${escapeHtml(maskEmail(email))}</strong>. Enter your email to get another.</p>`,
+    });
   // Binds a new flow to the chosen account and sends its code to the account's
   // email. The page masks the address: this browser never typed it. Without an
   // email there is nothing to send, so the user is asked for one. An automatic
@@ -126,12 +123,7 @@ export function mountAuthorizationRoutes({
       });
     });
     if (!email)
-      return pageForFlow(
-        res,
-        "Sign in to authorize",
-        loginForm(selectedFlow, browser),
-        selectedFlow,
-      );
+      return loginPage(res, "Sign in to authorize", selectedFlow, browser);
     const refusal = await startEmailCode(res, selectedFlow, browser, email, {
       maskEmail: true,
       ...(automatic ? { automatic: { did } } : {}),
@@ -275,12 +267,9 @@ export function mountAuthorizationRoutes({
       .map(({ account }) => rememberedLoginForm(flow, browser, account))
       .join("");
     const choices = freshChoices + reauthenticationChoices;
-    return pageForFlow(
-      res,
-      "Sign in to authorize",
-      `${choices}${choices ? "<p>Or use another account:</p>" : ""}${loginForm(flow, browser)}`,
-      flow,
-    );
+    return loginPage(res, "Sign in to authorize", flow, browser, {
+      before: `${choices}${choices ? "<p>Or use another account:</p>" : ""}`,
+    });
   };
   app.get(
     "/oauth/authorize",
@@ -315,6 +304,9 @@ export function mountAuthorizationRoutes({
           // Fetch client branding metadata before opening the SQLite/PG
           // transaction so HTTP I/O never runs under the authority lock.
           const branding = await flows.resolveFlowBranding?.(result.client.id);
+          const handleLoginUrl = await flows.resolveHandleLoginUrl?.(
+            result.client.id,
+          );
           const flow = await db.transact(async () => {
             const created = await newFlow(browser, {
               requestUri: result.requestUri,
@@ -324,6 +316,7 @@ export function mountAuthorizationRoutes({
               clientId: result.client.id,
               clientName: result.client.metadata.client_name,
               branding,
+              ...(handleLoginUrl ? { handleLoginUrl } : {}),
               parameters: result.parameters,
             });
             await flows.bindFlow(created);
@@ -453,12 +446,7 @@ export function mountAuthorizationRoutes({
           true,
         );
       });
-      return pageForFlow(
-        res,
-        "Sign in to authorize",
-        loginForm(flow, browser),
-        flow,
-      );
+      return loginPage(res, "Sign in to authorize", flow, browser);
     }),
   );
   app.post(

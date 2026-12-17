@@ -129,11 +129,12 @@ export function renderExperiencePage({
   const script = policy.scriptNonce
     ? `script-src 'nonce-${escapeHtml(policy.scriptNonce)}'; `
     : "";
+  const connect = policy.connectSelf ? "connect-src 'self'; " : "";
   const imgSrc =
     policy.favicons?.origin || policy.layout
       ? `img-src 'self'${policy.favicons?.origin ? ` ${escapeHtml(policy.favicons.origin)}` : ""}; `
       : "";
-  const contentSecurityPolicy = `default-src 'none'; style-src 'unsafe-inline'${customCssHash}; ${imgSrc}form-action 'self'${formOrigin}; ${script}frame-ancestors 'none'; base-uri 'none'`;
+  const contentSecurityPolicy = `default-src 'none'; style-src 'unsafe-inline'${customCssHash}; ${imgSrc}form-action 'self'${formOrigin}; ${script}${connect}frame-ancestors 'none'; base-uri 'none'`;
   const schemeAttr = policy.colorScheme
     ? ` data-color-scheme="${escapeHtml(policy.colorScheme)}"`
     : "";

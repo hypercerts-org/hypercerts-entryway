@@ -9,7 +9,11 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setImmediate as nextTurn } from "node:timers/promises";
+import {
+  setImmediate as nextTurn,
+  setTimeout as sleep,
+} from "node:timers/promises";
+import pg from "pg";
 import {
   openTestDatabase,
   testDatabaseConfiguration,
@@ -124,6 +128,52 @@ test("DATABASE_POOL_MAX defaults to 10, accepts 2 to 100 and is refused with SQL
       value,
     );
   refused({ DATABASE_BACKEND: "sqlite", DATABASE_POOL_MAX: "5" }, "5");
+});
+
+test("authority-lock limits default to a 15 s lock wait and 30 s statement and idle limits, are bounded, and are refused with SQLite", () => {
+  const postgresql = (extra) =>
+    loadDatabaseConfiguration({
+      DATABASE_BACKEND: "postgresql",
+      DATABASE_URL: "postgresql://host/db",
+      ...extra,
+    });
+  const { lockWaitMs, statementTimeoutMs, transactionIdleMs } = postgresql({});
+  assert.deepEqual(
+    [lockWaitMs, statementTimeoutMs, transactionIdleMs],
+    [15_000, 30_000, 30_000],
+  );
+  const bounds = {
+    DATABASE_LOCK_WAIT_MS: ["lockWaitMs", 100, 120_000],
+    DATABASE_STATEMENT_TIMEOUT_MS: ["statementTimeoutMs", 1_000, 600_000],
+    DATABASE_TRANSACTION_IDLE_MS: ["transactionIdleMs", 1_000, 600_000],
+  };
+  for (const [name, [field, min, max]] of Object.entries(bounds)) {
+    assert.equal(postgresql({ [name]: String(min) })[field], min);
+    assert.equal(postgresql({ [name]: String(max) })[field], max);
+    for (const value of [String(min - 1), String(max + 1), "2.5", "ten", ""])
+      assert.throws(
+        () => postgresql({ [name]: value }),
+        (error) => error.code === "InvalidDatabaseConfiguration",
+        `${name}=${value}`,
+      );
+    assert.throws(
+      () =>
+        loadDatabaseConfiguration({
+          DATABASE_BACKEND: "sqlite",
+          [name]: "5000",
+        }),
+      (error) => error.code === "InvalidDatabaseConfiguration",
+    );
+  }
+  // The statement limit may be shorter than the lock wait: it never applies
+  // to the authority-lock wait itself.
+  assert.equal(
+    postgresql({
+      DATABASE_LOCK_WAIT_MS: "120000",
+      DATABASE_STATEMENT_TIMEOUT_MS: "1000",
+    }).lockWaitMs,
+    120_000,
+  );
 });
 
 const postgresOnly = {
@@ -462,6 +512,7 @@ test("simultaneous fresh startup serializes schema initialization and preserves 
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const configuration = await testDatabaseConfiguration(
     join(directory, "authority.sqlite"),
+    { fresh: true },
   );
   const databases = await Promise.all([
     openDatabase(configuration),
@@ -1144,4 +1195,382 @@ test("countBy counts the selected rows per value as numbers, has no entry for a 
       ["y", 2],
     ]);
   });
+});
+
+// Two handles on one schema stand for two nodes; each is told apart in
+// pg_stat_activity by its application name.
+async function lockNode(t, base, name, options = {}) {
+  const url = new URL(base.url);
+  url.searchParams.set("application_name", name);
+  const db = await openDatabase({ ...base, ...options, url: String(url) });
+  t.after(() => db.close());
+  return db;
+}
+/** Holds `db`'s authority lock until `release` is called. */
+async function holdAuthorityLock(db) {
+  const entered = deferred(),
+    released = deferred();
+  const holding = db.transact(async () => {
+    entered.resolve();
+    await released.promise;
+  });
+  await entered.promise;
+  return async () => {
+    released.resolve();
+    await holding;
+  };
+}
+const advisoryWaiters = async (db, name) =>
+  (
+    await query(
+      db,
+      "SELECT count(*)::int AS waiting FROM pg_stat_activity WHERE application_name=? AND wait_event='advisory'",
+      [name],
+      "get",
+    )
+  ).waiting;
+async function eventually(check, message) {
+  for (const deadline = Date.now() + 5000; Date.now() < deadline;) {
+    if (await check()) return;
+    await sleep(10);
+  }
+  assert.fail(message);
+}
+test(
+  "a PostgreSQL node queues its own authority transactions in memory: one pool client waits on the lock and reads stay served",
+  postgresOnly,
+  async (t) => {
+    const base = await testDatabaseConfiguration();
+    const waiterName = `entryway-queue-${randomUUID()}`;
+    const holder = await lockNode(t, base, `entryway-holder-${randomUUID()}`);
+    const waiter = await lockNode(t, base, waiterName, { poolMax: 2 });
+    await holder.set("contract", "served", { value: 1 });
+    const release = await holdAuthorityLock(holder);
+    const order = [];
+    let queued = [];
+    try {
+      queued = Array.from({ length: 5 }, (_, index) =>
+        waiter.transact(async () => {
+          order.push(index);
+        }),
+      );
+      await eventually(
+        async () => (await advisoryWaiters(holder, waiterName)) === 1,
+        "one client of the waiting node must wait on the lock",
+      );
+      // More authority transactions than pool clients, and a read still
+      // finds a free client.
+      assert.deepEqual(await waiter.get("contract", "served"), { value: 1 });
+      assert.equal(await advisoryWaiters(holder, waiterName), 1);
+    } finally {
+      await release();
+    }
+    await Promise.all(queued);
+    assert.deepEqual(order, [0, 1, 2, 3, 4]);
+  },
+);
+
+test(
+  "a PostgreSQL authority transaction that cannot get the lock within its budget fails as AuthorityBusy, and so does one queued behind it",
+  postgresOnly,
+  async (t) => {
+    const base = await testDatabaseConfiguration();
+    const holder = await lockNode(t, base, `entryway-holder-${randomUUID()}`);
+    const waiter = await lockNode(t, base, `entryway-busy-${randomUUID()}`, {
+      lockWaitMs: 300,
+    });
+    const release = await holdAuthorityLock(holder);
+    let settled, elapsed;
+    try {
+      const started = performance.now();
+      settled = await Promise.allSettled([
+        waiter.transact(async () => "at the lock"),
+        waiter.transact(async () => "in the queue"),
+      ]);
+      elapsed = performance.now() - started;
+    } finally {
+      await release();
+    }
+    for (const result of settled) {
+      assert.equal(result.status, "rejected");
+      assert.equal(result.reason.code, "AuthorityBusy");
+      assert.equal(result.reason.status, 503);
+    }
+    assert.ok(elapsed >= 250 && elapsed < 3000, `waited ${elapsed} ms`);
+    // The node is usable once the lock is free.
+    assert.equal(await waiter.transact(async () => "after"), "after");
+  },
+);
+
+test(
+  "a PostgreSQL authority wait longer than the statement limit still gets the lock",
+  postgresOnly,
+  async (t) => {
+    const base = await testDatabaseConfiguration();
+    const waiterName = `entryway-long-wait-${randomUUID()}`;
+    const holder = await lockNode(t, base, `entryway-holder-${randomUUID()}`);
+    const waiter = await lockNode(t, base, waiterName, {
+      lockWaitMs: 5000,
+      statementTimeoutMs: 400,
+    });
+    const release = await holdAuthorityLock(holder);
+    let attempt;
+    try {
+      attempt = waiter.transact(() =>
+        waiter.set("contract", "after-wait", { committed: true }),
+      );
+      await eventually(
+        async () => (await advisoryWaiters(holder, waiterName)) === 1,
+        "the waiter must wait on the lock",
+      );
+      await sleep(1000);
+    } finally {
+      await release();
+    }
+    await attempt;
+    assert.deepEqual(await waiter.get("contract", "after-wait"), {
+      committed: true,
+    });
+  },
+);
+
+/** A plain session outside the authority lock holding the row lock of
+ * key_value_state ('contract', key) until `release` is called. */
+async function holdRowLock(t, base, key) {
+  const client = new pg.Client({ connectionString: base.url });
+  await client.connect();
+  t.after(() => client.end());
+  await client.query("BEGIN");
+  const { rowCount } = await client.query(
+    "SELECT 1 FROM key_value_state WHERE namespace = 'contract' AND key = $1 FOR UPDATE",
+    [key],
+  );
+  assert.equal(rowCount, 1);
+  return () => client.query("COMMIT");
+}
+
+test(
+  "the authority-lock budget left over once the lock is held does not cut short a later row-lock wait",
+  postgresOnly,
+  async (t) => {
+    const base = await testDatabaseConfiguration();
+    const waiterName = `entryway-row-wait-${randomUUID()}`;
+    const holder = await lockNode(t, base, `entryway-holder-${randomUUID()}`);
+    const waiter = await lockNode(t, base, waiterName, {
+      lockWaitMs: 3000,
+      statementTimeoutMs: 10_000,
+    });
+    await holder.set("contract", "row", { version: 0 });
+    const releaseRow = await holdRowLock(t, base, "row");
+    const releaseLock = await holdAuthorityLock(holder);
+    let attempt;
+    try {
+      attempt = waiter.transact(() =>
+        waiter.set("contract", "row", { version: 1 }),
+      );
+      await eventually(
+        async () => (await advisoryWaiters(holder, waiterName)) === 1,
+        "the waiter must wait on the lock",
+      );
+      // Free the authority lock with about a second of the budget left; the
+      // waiter then waits for the row longer than that.
+      await sleep(2000);
+    } finally {
+      await releaseLock();
+    }
+    await sleep(1600);
+    await releaseRow();
+    await attempt;
+    assert.deepEqual(await waiter.get("contract", "row"), { version: 1 });
+  },
+);
+
+test(
+  "a row-lock wait past the statement limit inside an authority transaction fails as DatabaseStatementTimeout, not AuthorityBusy",
+  postgresOnly,
+  async (t) => {
+    const base = await testDatabaseConfiguration();
+    const waiter = await lockNode(
+      t,
+      base,
+      `entryway-row-limit-${randomUUID()}`,
+      {
+        statementTimeoutMs: 300,
+      },
+    );
+    await waiter.set("contract", "row", { version: 0 });
+    const releaseRow = await holdRowLock(t, base, "row");
+    try {
+      await assert.rejects(
+        waiter.transact(() => waiter.set("contract", "row", { version: 1 })),
+        (error) => {
+          assert.equal(error.code, "DatabaseStatementTimeout");
+          return true;
+        },
+      );
+    } finally {
+      await releaseRow();
+    }
+    assert.deepEqual(await waiter.get("contract", "row"), { version: 0 });
+  },
+);
+
+test(
+  "the server ends an authority transaction that stalls between statements, which frees the lock; the stalled caller fails as DatabaseTransactionAborted",
+  postgresOnly,
+  async (t) => {
+    const base = await testDatabaseConfiguration();
+    const stalled = await lockNode(
+      t,
+      base,
+      `entryway-stalled-${randomUUID()}`,
+      {
+        transactionIdleMs: 400,
+      },
+    );
+    const waiter = await lockNode(t, base, `entryway-next-${randomUUID()}`);
+    const entered = deferred(),
+      resume = deferred();
+    const stalling = stalled.transact(async () => {
+      entered.resolve();
+      await resume.promise;
+      await stalled.set("contract", "stalled", { written: true });
+    });
+    const failed = assert.rejects(stalling, (error) => {
+      assert.equal(error.code, "DatabaseTransactionAborted");
+      return true;
+    });
+    await entered.promise;
+    const started = performance.now();
+    // Resolves only once the server has ended the stalled holder: the holder
+    // itself waits for this transaction before it resumes.
+    await waiter.transact(async () => {});
+    const waited = performance.now() - started;
+    assert.ok(waited >= 300 && waited < 5000, `waited ${waited} ms`);
+    resume.resolve();
+    await failed;
+    // Nothing was written, and the node continues on a fresh connection.
+    assert.equal(await stalled.get("contract", "stalled"), null);
+    assert.equal(await stalled.transact(async () => "next"), "next");
+  },
+);
+
+test("a snapshot refuses writes and authority transactions; inside a transaction it reads that transaction's view and still refuses writes", async (t) => {
+  const { first: db } = await fixture(t);
+  await db.set("contract", "existing", { value: 1 });
+  const table = db.tables.key_value_state;
+  const existing = sql`${table.namespace} = 'contract' AND ${table.key} = 'existing'`;
+  const refusals = () => [
+    db.transact(async () => {}),
+    db.set("contract", "snapshot", { written: true }),
+    db.insert("key_value_state", {
+      namespace: "contract",
+      key: "snapshot-insert",
+      value: serialize({ written: true }),
+    }),
+    db.update("key_value_state", { value: serialize({ value: 2 }) }, existing),
+    db.remove("key_value_state", existing),
+    db.execute(sql`DELETE FROM key_value_state`, "run"),
+  ];
+  await db.snapshot(async () => {
+    await Promise.all(
+      refusals().map((refused) =>
+        assert.rejects(refused, /ReadOnlyTransaction/),
+      ),
+    );
+    assert.deepEqual(await db.get("contract", "existing"), { value: 1 });
+  });
+  assert.equal(await db.get("contract", "snapshot"), null);
+  assert.equal(await db.get("contract", "snapshot-insert"), null);
+  assert.deepEqual(await db.get("contract", "existing"), { value: 1 });
+  await db.transact(async () => {
+    await db.set("contract", "own", { uncommitted: true });
+    assert.deepEqual(
+      await db.snapshot(async () => {
+        await assert.rejects(
+          db.set("contract", "inline", { written: true }),
+          /ReadOnlyTransaction/,
+        );
+        return db.get("contract", "own");
+      }),
+      { uncommitted: true },
+    );
+    // The guard covers the snapshot's work only, not the transaction's.
+    await db.set("contract", "after-snapshot", { written: true });
+  });
+  assert.equal(await db.get("contract", "inline"), null);
+  assert.deepEqual(await db.get("contract", "after-snapshot"), {
+    written: true,
+  });
+});
+
+test(
+  "closing a PostgreSQL handle runs the authority transactions already queued at its gate and refuses new ones",
+  postgresOnly,
+  async (t) => {
+    const base = await testDatabaseConfiguration();
+    const db = await openDatabase(base);
+    t.after(() => db.close());
+    const observer = await lockNode(t, base, `entryway-close-${randomUUID()}`);
+    const entered = deferred(),
+      released = deferred();
+    const holding = db.transact(async () => {
+      entered.resolve();
+      await released.promise;
+      await db.set("contract", "holder", { committed: true });
+    });
+    await entered.promise;
+    const queued = db.transact(() =>
+      db.set("contract", "queued", { committed: true }),
+    );
+    const closing = db.close();
+    await assert.rejects(
+      db.transact(async () => {}),
+      /DatabaseClosed/,
+    );
+    released.resolve();
+    await holding;
+    await queued;
+    await closing;
+    assert.deepEqual(await observer.get("contract", "holder"), {
+      committed: true,
+    });
+    assert.deepEqual(await observer.get("contract", "queued"), {
+      committed: true,
+    });
+  },
+);
+
+test("a snapshot keeps one view while another connection commits a write, and does not block that writer", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "entryway-snapshot-"));
+  const configuration = await testDatabaseConfiguration(
+    join(directory, "authority.sqlite"),
+  );
+  const reader = await openDatabase(configuration);
+  const writer = await openDatabase(configuration);
+  t.after(async () => {
+    await writer.close();
+    await reader.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  await writer.set("contract", "counter", { value: 1 });
+  const opened = deferred(),
+    resume = deferred();
+  const reading = reader.snapshot(async () => {
+    const before = await reader.get("contract", "counter");
+    opened.resolve();
+    await resume.promise;
+    return [before, await reader.get("contract", "counter")];
+  });
+  await opened.promise;
+  try {
+    // An authority write commits while the snapshot is open.
+    await writer.transact(() =>
+      writer.set("contract", "counter", { value: 2 }),
+    );
+  } finally {
+    resume.resolve();
+  }
+  assert.deepEqual(await reading, [{ value: 1 }, { value: 1 }]);
+  assert.deepEqual(await reader.get("contract", "counter"), { value: 2 });
 });

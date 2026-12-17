@@ -284,8 +284,18 @@ export function loadDatabaseConfiguration(env) {
     (backend === "sqlite" && mode === "multi-node")
   )
     invalid();
+  const postgresOnly = [
+    "DATABASE_POOL_MAX",
+    "DATABASE_LOCK_WAIT_MS",
+    "DATABASE_STATEMENT_TIMEOUT_MS",
+    "DATABASE_TRANSACTION_IDLE_MS",
+  ];
   if (backend === "sqlite") {
-    if (env.DATABASE_URL || env.DATABASE_POOL_MAX !== undefined) invalid();
+    if (
+      env.DATABASE_URL ||
+      postgresOnly.some((name) => env[name] !== undefined)
+    )
+      invalid();
     return {
       backend,
       mode,
@@ -300,10 +310,30 @@ export function loadDatabaseConfiguration(env) {
   } catch {
     invalid();
   }
-  const poolMax =
-    env.DATABASE_POOL_MAX === undefined ? 10 : Number(env.DATABASE_POOL_MAX);
-  if (!Number.isSafeInteger(poolMax) || poolMax < 2 || poolMax > 100) invalid();
-  return { backend, mode, url: env.DATABASE_URL, poolMax };
+  const bounded = (name, fallback, min, max) => {
+    const value = env[name] === undefined ? fallback : Number(env[name]);
+    if (!Number.isSafeInteger(value) || value < min || value > max) invalid();
+    return value;
+  };
+  return {
+    backend,
+    mode,
+    url: env.DATABASE_URL,
+    poolMax: bounded("DATABASE_POOL_MAX", 10, 2, 100),
+    lockWaitMs: bounded("DATABASE_LOCK_WAIT_MS", 15_000, 100, 120_000),
+    statementTimeoutMs: bounded(
+      "DATABASE_STATEMENT_TIMEOUT_MS",
+      30_000,
+      1_000,
+      600_000,
+    ),
+    transactionIdleMs: bounded(
+      "DATABASE_TRANSACTION_IDLE_MS",
+      30_000,
+      1_000,
+      600_000,
+    ),
+  };
 }
 
 /** SMTP credentials and addresses are never included in configuration errors. */
