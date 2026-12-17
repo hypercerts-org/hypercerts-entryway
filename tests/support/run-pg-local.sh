@@ -71,7 +71,9 @@ node --input-type=module - "$sockdir/.s.PGSQL.5432" "$portfile" <<'JS' &
 import { createServer, connect } from "node:net";
 import { writeFileSync } from "node:fs";
 const [socketPath, portFile] = process.argv.slice(2);
-const server = createServer((client) => {
+// Without noDelay a reply split over several writes waits for the client's
+// delayed ACK (about 40 ms on Linux); pg itself disables Nagle on its socket.
+const server = createServer({ noDelay: true }, (client) => {
   const upstream = connect(socketPath);
   client.on("error", () => upstream.destroy());
   upstream.on("error", () => client.destroy());
