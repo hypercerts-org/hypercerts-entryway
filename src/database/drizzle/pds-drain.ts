@@ -447,12 +447,12 @@ export function createPdsDrainStore(
       });
     },
     async read(hostId) {
-      return db.transact(async () => {
+      return db.snapshot(async () => {
         const run = await currentRun(hostId);
         if (!run) return null;
-        // The lowest DIDs that carry an error code. Item writers hold the
-        // same authority transaction, so this read and the count in
-        // `summarize` see the same items.
+        // The lowest DIDs that carry an error code. This read and the count
+        // in `summarize` share one snapshot, so they see the same items
+        // without taking the authority lock or blocking item writers.
         const errored = await db.read("pds_host_drain_items", {
           where: and(
             eq(items.drain_id, run.id),
@@ -469,7 +469,7 @@ export function createPdsDrainStore(
       });
     },
     async cancelledWithAdmitted(hostId) {
-      return db.transact(async () => {
+      return db.snapshot(async () => {
         const cancelled = await db.read("pds_host_drains", {
           where: and(eq(drains.host_id, hostId), eq(drains.state, "cancelled")),
           orderBy: [asc(drains.created_at), asc(drains.id)],

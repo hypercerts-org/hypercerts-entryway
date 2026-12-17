@@ -15,6 +15,9 @@ The following table lists the environment variables that select Entryway's datab
 | `DATABASE_URL` | PostgreSQL connection URL | Required for `postgresql`; forbidden for `sqlite` |
 | `STATE_DIRECTORY` | Directory path (default `/data`) | Stores the SQLite authority database file |
 | `DATABASE_POOL_MAX` | Integer `2`–`100` (default `10`) | Pooled PostgreSQL connections per Entryway process; forbidden for `sqlite` |
+| `DATABASE_LOCK_WAIT_MS` | Integer `100`–`120000` (default `15000`) | Longest wait for the authority lock, in the node's queue and at PostgreSQL together; forbidden for `sqlite`. See [Authority-lock limits](#authority-lock-limits) |
+| `DATABASE_STATEMENT_TIMEOUT_MS` | Integer `1000`–`600000` (default `30000`) | Longest single statement, row-lock waits included, inside an authority transaction or read snapshot; forbidden for `sqlite` |
+| `DATABASE_TRANSACTION_IDLE_MS` | Integer `1000`–`600000` (default `30000`) | PostgreSQL ends an authority transaction or read snapshot idle this long between statements; forbidden for `sqlite` |
 
 Single-node deployments accept either SQLite or PostgreSQL. Multi-node deployments require PostgreSQL; combining `sqlite` with `multi-node` fails before startup with `InvalidDatabaseConfiguration`. Configuration errors never print the supplied `DATABASE_URL`.
 
@@ -83,18 +86,29 @@ Better Auth's public Drizzle adapter runs inside the same physical transaction c
 
 - **SQLite.** Uses one application connection guarded by a gate covering every reader, mutation, and provider adapter call. An async authority transaction holds that gate through commit or rollback, and nested operations reuse its connection with savepoints. Concurrent startup inside one process is gated before opening the file. Entryway never passes an async callback to `better-sqlite3`'s synchronous transaction API.
 - **PostgreSQL.** Pins one client per transaction and acquires an advisory transaction lock for multi-statement authority mutations. Shared authority transactions — including Better Auth adapter calls inside them — explicitly set `READ COMMITTED`, overriding any non-default session isolation level. A waiting transaction therefore reads the preceding holder's commit in subsequent statements instead of retaining a stale `REPEATABLE READ` snapshot. Authority writes serialize while independent connections continue reading committed state.
+- **Read snapshots.** Status reads that must be consistent across several queries, such as a host drain's run, counts and errors, use a read-only snapshot instead of an authority transaction: `REPEATABLE READ READ ONLY` on PostgreSQL and a deferred transaction on SQLite. A snapshot takes no authority lock. On PostgreSQL it neither waits for writers nor makes them wait; on SQLite it takes no write lock, but shares the process's one connection, so writes in the same process wait for it to finish. Writes and authority transactions inside a snapshot fail with `ReadOnlyTransaction`, also when the snapshot runs inside a transaction.
 - **Graceful close.** Closing the database rejects new work and drains admitted transactions before closing the driver or connection pool.
+
+### Authority-lock limits
+
+On PostgreSQL, a node's authority transactions first wait their turn in memory, without a pooled connection. Only one connection per node waits on the advisory lock, so reads on that node keep a free connection however many authority transactions are queued. Three limits stop one stalled or slow transaction from holding up every node:
+
+- **Lock wait.** A transaction that has not acquired the lock within `DATABASE_LOCK_WAIT_MS` fails with `AuthorityBusy` (HTTP 503 with `Retry-After: 1`). The limit covers the wait in the node's queue and at PostgreSQL together; it can be exceeded by one database round trip. Background workers retry on their next pass, and a running operation's lease renewal retries at its next heartbeat while the lease is still valid. Closing a node still runs the transactions already queued on it.
+- **Idle holder.** PostgreSQL ends a transaction that holds the lock but sends no statement for `DATABASE_TRANSACTION_IDLE_MS`, for example because its process froze or its node died, and the lock passes to the next waiter. The caller of the ended transaction fails with `DatabaseTransactionAborted`, and its connection is discarded.
+- **Statement.** Once the lock is held, each statement, including a wait for a row lock, is limited to `DATABASE_STATEMENT_TIMEOUT_MS` and fails with `DatabaseStatementTimeout`. This limit does not apply to the wait for the authority lock itself, so it may be shorter than `DATABASE_LOCK_WAIT_MS`.
+
+Entryway sets these limits inside each transaction, so startup migrations and plain reads keep the server's defaults. An authority transaction never waits on HTTP or SMTP, so the idle and statement limits only cut off transactions that are stuck; measure your slowest transactions before lowering them. SQLite runs one node in one process and has none of these limits.
 
 ### Several nodes on one database
 
 Every PostgreSQL authority transaction takes the same advisory lock for its schema, on every node. Several nodes therefore add availability, not write throughput:
 
-- **Writes are serialized across the deployment.** Authority writes from all nodes queue on one lock. A transaction waiting for it keeps its pooled connection until it commits or rolls back, so when every pooled connection of a node is waiting, reads on that node wait too.
+- **Writes are serialized across the deployment.** Authority writes from all nodes queue on one lock. Each node sends one of its waiting transactions to the lock at a time and keeps the rest queued in memory, so reads on a node do not wait for free connections while its writes wait for the lock. A wait longer than `DATABASE_LOCK_WAIT_MS` fails with `AuthorityBusy`; see [Authority-lock limits](#authority-lock-limits).
 - **Every node runs every background worker.** Health sweep, health notices and health sampling run every `PDS_HEALTH_INTERVAL_MS`; reconciliation, host drain and mail run every 30 seconds. Nodes coordinate through claims in the database, so a host is probed, a mail row delivered and a drain move admitted once, not once per node; a PostgreSQL contract runs each worker in three processes on one schema to check this.
 - **Idle work still takes the lock.** Each worker pass opens short authority transactions even when it finds nothing to do, and health sampling does so for every registered host. Lock traffic at idle therefore grows with the number of nodes and, for sampling, with the number of hosts, and other writes wait behind it.
 - **A starting node holds the lock while it checks migrations**, also on an already-migrated schema, so writes on the other nodes wait until its check ends.
 
-The settings that change this cost are `PDS_HEALTH_INTERVAL_MS` (how often the health workers run), `DATABASE_POOL_MAX` (how many connections a node can hold while waiting) and `OPERATION_LEASE_MS` (how soon another node takes over a crashed owner's operation). Background workers cannot be turned off on some nodes. The measurement command in [Testing](testing.md#measure-several-nodes-on-one-database) reports lock transactions per worker round, lock waits, write latency with and without worker load, connections per node and startup time for one to three nodes; its numbers hold only for the machine and database settings it reports with them.
+The settings that change this cost are `PDS_HEALTH_INTERVAL_MS` (how often the health workers run), `DATABASE_LOCK_WAIT_MS` (how long a write waits for the lock before it fails) and `OPERATION_LEASE_MS` (how soon another node takes over a crashed owner's operation). Background workers cannot be turned off on some nodes. The measurement command in [Testing](testing.md#measure-several-nodes-on-one-database) reports lock transactions per worker round, lock waits, write latency with and without worker load, connections per node and startup time for one to three nodes; its numbers hold only for the machine and database settings it reports with them.
 
 ### Token rotation and challenge invariants
 
