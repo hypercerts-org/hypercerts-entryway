@@ -7,7 +7,9 @@ import {
   inArray,
   isNull,
   ne,
+  notExists,
   notInArray,
+  sql,
 } from "drizzle-orm";
 import type { DatabaseExecutor, NewRow, StoredRow } from "../executor.js";
 import type { PdsLifecycleStore } from "../pds-lifecycle.port.js";
@@ -288,39 +290,36 @@ export function createPdsDrainStore(
     });
     return last;
   }
-  /** Live, unheld accounts on the run's host that have no item for the run:
-   * `deleted`, `departed`, and departure-held rows are left out. Reading every
-   * item and filtering in memory needs no dialect-specific SQL. */
+  /** Live, unheld accounts on the run's host that have no item for the run,
+   * in `sequence` order: `deleted` and `departed` rows are left out, and so
+   * is an account whose current hosting generation carries a departure hold
+   * recorded for this host. One query with the same text on both dialects;
+   * its two `not exists` probes use the primary keys of the items and of the
+   * holds. `addMissingItems` and `complete` both ask it, so what blocks a
+   * completion is what the next top-up adds. */
   async function untrackedAccounts(
     run: StoredRow<"pds_host_drains">,
   ): Promise<StoredRow<"accounts">[]> {
-    const known = new Set(
-      (
-        await db.read("pds_host_drain_items", {
-          where: eq(items.drain_id, run.id),
-        })
-      ).map((item) => item.did),
-    );
-    const live = await db.read("accounts", {
+    return db.read("accounts", {
       where: and(
         eq(accounts.pds_id, run.host_id),
         notInArray(accounts.status, goneStatuses),
+        notExists(
+          sql`(select 1 from ${items} where ${and(
+            eq(items.drain_id, run.id),
+            eq(items.did, accounts.did),
+          )})`,
+        ),
+        notExists(
+          sql`(select 1 from ${holds} where ${and(
+            eq(holds.source_host_id, run.host_id),
+            eq(holds.did, accounts.did),
+            eq(holds.hosting_generation, accounts.hosting_generation),
+          )})`,
+        ),
       ),
       orderBy: [asc(accounts.sequence)],
     });
-    if (live.length === 0) return [];
-    const heldKeys = new Set(
-      (
-        await db.read("account_departure_holds", {
-          where: eq(holds.source_host_id, run.host_id),
-        })
-      ).map((hold) => `${hold.did}\0${hold.hosting_generation}`),
-    );
-    return live.filter(
-      (account) =>
-        !known.has(account.did) &&
-        !heldKeys.has(`${account.did}\0${account.hosting_generation}`),
-    );
   }
   /** Pending item for every live account on the host that has none, written
    * in statements of at most `itemInsertChunkSize` rows, in the order
