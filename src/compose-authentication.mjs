@@ -67,6 +67,7 @@ export async function createAuthentication({
   const { startEmailCode, resumeFlow } = mountEmailLogin({
     app,
     db,
+    issuer: config.issuer,
     authentication,
     mail,
     flows,
