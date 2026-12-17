@@ -93,19 +93,22 @@ export function mountEmailLogin({
     guarded,
     form,
   } = flows;
-  const { loginForm, otpForm } = forms;
+  const { loginForm, loginPage, otpForm } = forms;
   const refusalPage = (res, flow, browser, reason, email) => {
     const [title, message] = REFUSALS[reason];
-    return pageForFlow(
-      res,
-      title,
-      flow.email
-        ? otpForm(flow, browser, message, email)
-        : // Nothing was sent yet, so there is no code to resend.
-          `<p role="alert">${escapeHtml(message)}</p>${loginForm(flow, browser)}`,
-      flow,
-      429,
-    );
+    // Nothing was sent yet without flow.email, so there is no code to resend.
+    return flow.email
+      ? pageForFlow(
+          res,
+          title,
+          otpForm(flow, browser, message, email),
+          flow,
+          429,
+        )
+      : loginPage(res, title, flow, browser, {
+          before: `<p role="alert">${escapeHtml(message)}</p>`,
+          status: 429,
+        });
   };
   // Sends a sign-in code and renders the code page. A send the user did not
   // type the address for spends the account's own small budget, never the
@@ -427,14 +430,11 @@ export function mountEmailLogin({
   };
   // The shared refusal for a verified email that matches no offered account.
   const accountNotLinkedPage = (res, flow, browser) =>
-    pageForFlow(
-      res,
-      "Account not linked",
-      '<p role="alert">Your verified email is not linked to the requested account. Use the email associated with that account.</p>' +
-        loginForm(flow, browser),
-      flow,
-      403,
-    );
+    loginPage(res, "Account not linked", flow, browser, {
+      before:
+        '<p role="alert">Your verified email is not linked to the requested account. Use the email associated with that account.</p>',
+      status: 403,
+    });
   app.post(
     "/auth/another-account",
     form,
@@ -661,7 +661,7 @@ export function mountEmailLogin({
     }
     if (flow.email)
       return pageForFlow(res, "Check your email", otpForm(flow, browser), flow);
-    return pageForFlow(res, "Sign in", loginForm(flow, browser), flow);
+    return loginPage(res, "Sign in", flow, browser);
   };
   return { startEmailCode: sendCode, resumeFlow };
 }

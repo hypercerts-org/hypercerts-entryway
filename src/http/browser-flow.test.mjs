@@ -12,7 +12,7 @@ const { pageForFlow } = createBrowserFlow({
 });
 
 // The page's form-action directive and the whole header.
-function policyFor(flow) {
+function policyFor(flow, body = "<p>Body</p>", options) {
   const res = {
     headers: {},
     set(headers) {
@@ -25,13 +25,18 @@ function policyFor(flow) {
     type() {
       return this;
     },
-    send() {
+    send(html) {
+      this.html = html;
       return this;
     },
   };
-  pageForFlow(res, "Title", "<p>Body</p>", flow);
+  pageForFlow(res, "Title", body, flow, 200, options);
   const header = res.headers["Content-Security-Policy"];
-  return { header, formAction: /form-action ([^;]*);/.exec(header)[1] };
+  return {
+    header,
+    html: res.html,
+    formAction: /form-action ([^;]*);/.exec(header)[1],
+  };
 }
 const authorization = (redirectUri) => ({
   requestUri: "request",
@@ -69,3 +74,48 @@ for (const [name, redirectUri, source] of [
     assert.doesNotMatch(header, /sandbox|\*/);
   });
 }
+
+const withOptions = (flow, options) => policyFor(flow, "<p>Body</p>", options);
+
+test("a page that names a form origin allows it next to the client's and carries its own nonce", () => {
+  // The same-origin POST is answered with a cross-origin 303; Chromium checks
+  // form-action on that redirect.
+  const { header, formAction } = withOptions(
+    authorization("https://client.example.test/cb"),
+    {
+      scriptNonce: "page-nonce",
+      formOrigins: ["https://login.partner.example.org:8443"],
+    },
+  );
+
+  assert.equal(
+    formAction,
+    "'self' https://client.example.test https://login.partner.example.org:8443",
+  );
+  assert.match(header, /script-src 'nonce-page-nonce'/);
+});
+
+test("a form origin equal to the redirect origin is listed once", () => {
+  const { formAction } = withOptions(
+    authorization("https://client.example.test/cb"),
+    { formOrigins: ["https://client.example.test"] },
+  );
+
+  assert.equal(formAction, "'self' https://client.example.test");
+});
+
+test("a form origin that is not a strict source never widens the policy", () => {
+  const { header, formAction } = withOptions(
+    authorization("https://client.example.test/cb"),
+    { formOrigins: ["https://*.com", "https://a.example;sandbox"] },
+  );
+
+  assert.equal(formAction, "'self' https://client.example.test");
+  assert.doesNotMatch(header, /sandbox|\*/);
+});
+
+test("a page given no options keeps the client's policy and no script", () => {
+  const { header } = policyFor(authorization("https://client.example.test/cb"));
+
+  assert.doesNotMatch(header, /script-src/);
+});

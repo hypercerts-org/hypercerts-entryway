@@ -254,8 +254,14 @@ async function fixture(
       return operation();
     },
     flows,
-    loginForm: (flow, browser) =>
-      `<form method="post" action="/auth/email">${flows.fields(flow, browser)}<label>Email address</label><input type="email"></form>`,
+    loginPage: (res, title, pageFlow, browser, { before = "", status } = {}) =>
+      flows.pageForFlow(
+        res,
+        title,
+        `${before}<form method="post" action="/auth/email">${flows.fields(pageFlow, browser)}<label>Email address</label><input type="email"></form>`,
+        pageFlow,
+        status,
+      ),
     consentForm: (consentFlow, _browser, account) =>
       `<form method="post" action="/auth/consent"><input name="did" value="${account.did}"><input name="account-hint" value="${consentFlow.accountHint ?? ""}"></form>`,
     resumeFlow: async (_req, res, flow, browser) =>

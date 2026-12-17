@@ -404,6 +404,35 @@ main[data-layout="settings"]:has(> .account-header-action) > h1 {
   margin-top: 10px;
 }
 
+/* Atmosphere hand-off: an "or" divider and a secondary toggle under the email
+   form. Only page-level custom properties are used, so a trusted client's
+   branding applies. */
+.auth-divider[hidden],
+.atmosphere-toggle[hidden],
+form[hidden] {
+  display: none;
+}
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 20px 0;
+  color: var(--muted-foreground, var(--muted));
+  font-size: 14px;
+}
+.auth-divider::before,
+.auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+.atmosphere-toggle {
+  width: 100%;
+  justify-content: center;
+  min-height: 44px;
+}
+
 /* Account console: persistent desktop navigation and a native mobile menu. */
 .account-shell {
   display: grid;

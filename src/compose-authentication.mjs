@@ -118,7 +118,7 @@ export async function createAuthentication({
     runAuthorization: stores.runAuthorization,
     admitAuthorization: stores.admitAuthorization,
     flows,
-    loginForm: forms.loginForm,
+    loginPage: forms.loginPage,
     consentForm,
     startEmailCode,
     resumeFlow,

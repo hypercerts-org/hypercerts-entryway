@@ -56,10 +56,17 @@ async function fixture(t, { realForms = false } = {}) {
     authentication,
     mail: { async supersedeOtp() {} },
     forms: realForms
-      ? createLoginForms({ fields: () => "" })
+      ? createLoginForms(flows)
       : {
           otpForm: (_flow, _browser, message) => message,
           loginForm: () => "",
+          loginPage: (
+            res,
+            title,
+            flow,
+            _browser,
+            { before = "", status } = {},
+          ) => flows.pageForFlow(res, title, before, flow, status),
         },
   });
   const originalGet = db.get;
@@ -1121,7 +1128,7 @@ test("an unbound DID login_hint cannot turn verified email into a different sign
   assert.equal(await f.db.get("fixture-device-accounts", "browser"), null);
 
   // The page offers a way out: the same flow, so the request and restriction stay.
-  assert.match(response.body, /<form method="post" action="\/auth\/email">/);
+  assert.match(response.body, /<form method="post" action="\/auth\/email"/);
   assert.match(response.body, new RegExp(`name="flow" value="${f.flow.id}"`));
   const retried = await f.request("/auth/email", {
     email: "other@example.test",
