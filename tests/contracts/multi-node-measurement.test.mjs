@@ -62,6 +62,8 @@ async function lockSampler(configuration) {
       `SELECT
          (SELECT count(*)::int FROM pg_locks
            WHERE locktype = 'advisory' AND NOT granted AND objsubid = 2
+             AND database = (SELECT oid FROM pg_database
+                              WHERE datname = current_database())
              AND classid = 727014682
              AND objid = (hashtext(coalesce(current_schema(), ''))::bigint
                           & 4294967295)::oid) AS waiting,

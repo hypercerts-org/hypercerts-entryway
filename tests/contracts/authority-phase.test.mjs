@@ -10,8 +10,10 @@ import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 test("concurrent first startups share one bootstrap phase", async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "entryway-phase-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
+  // A fresh database: a clone of the migrated template would skip the race.
   const config = await testDatabaseConfiguration(
     join(directory, "authority.sqlite"),
+    { fresh: true },
   );
   const [first, second] = await Promise.all([
     openDatabase(config),

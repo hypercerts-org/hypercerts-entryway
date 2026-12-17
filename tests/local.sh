@@ -1493,22 +1493,45 @@ JS
     ;;
   database-contracts|database-dialects)
     require_state
-    compose up -d --wait entryway-postgres
     # The suites share no state: SQLite uses in-memory databases in its own
-    # container, PostgreSQL gives each test a private schema, and each writes
-    # distinct report files. Output goes to per-backend logs so the two runs
-    # cannot interleave; summaries print after both finish.
+    # container, PostgreSQL gives each test a private database cloned from one
+    # migrated template, and each writes distinct report files. Output goes to
+    # per-backend logs so the two runs cannot interleave; summaries print after
+    # both finish.
     printf "Database domain=%s backends=sqlite,postgresql\n" "${DATABASE_DOMAIN:-all}"
     pids=()
-    concurrency_env=()
+    runner_env=()
     if [[ -n "${DATABASE_CONTRACT_CONCURRENCY:-}" ]]; then
-      concurrency_env=(-e "DATABASE_CONTRACT_CONCURRENCY=$DATABASE_CONTRACT_CONCURRENCY")
+      runner_env=(-e "DATABASE_CONTRACT_CONCURRENCY=$DATABASE_CONTRACT_CONCURRENCY")
+    fi
+    if [[ -n "${DATABASE_CONTRACT_TEST_TIMEOUT_MS:-}" ]]; then
+      runner_env+=(-e "DATABASE_CONTRACT_TEST_TIMEOUT_MS=$DATABASE_CONTRACT_TEST_TIMEOUT_MS")
     fi
     read -r -a backends <<< "${DATABASE_BACKENDS:-sqlite postgresql}"
+    # The PostgreSQL contracts need a correct database, not the sandbox's
+    # durable one (`database-profile` still uses that). They run against the
+    # disposable tmpfs server that `npm run test:pg` starts, joined to the
+    # sandbox network so the test container can reach it. The name carries this
+    # invocation's process ID, so overlapping passes never share or remove
+    # each other's server.
+    contract_postgres="$project-contract-postgres-$$"
+    # The test container reaches it by a short network alias: a long project
+    # name makes the container name exceed the 63-character DNS label limit.
+    contract_postgres_host="contract-postgres-$$"
+    if [[ " ${backends[*]} " == *' postgresql '* ]]; then
+      source "$root/tests/support/local-postgres.sh"
+      sandbox_network=$(docker --context "$DOCKER_CONTEXT" network ls --quiet --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.network=atmosinabox)
+      [[ -n "$sandbox_network" && "$sandbox_network" != *$'\n'* ]] || { echo "Expected one sandbox network for project $project" >&2; exit 1; }
+      exit_on_signals
+      trap 'result=$?; local_postgres_stop "$contract_postgres"; printf "phase=%s status=finished exit=%s\n" "$command" "$result"; exit "$result"' EXIT
+      local_postgres_stop "$contract_postgres"
+      local_postgres_start "$contract_postgres" '*' --network "$sandbox_network" --network-alias "$contract_postgres_host"
+      local_postgres_wait "$contract_postgres"
+    fi
     for backend in "${backends[@]}"; do
       (
         result=0
-        compose run --rm --no-deps "${concurrency_env[@]}" -e "DATABASE_DOMAIN=${DATABASE_DOMAIN:-}" -e "CONTRACT_DATABASE_BACKEND=$backend" -e CONTRACT_DATABASE_URL=postgresql://authority_owner@entryway-postgres/account_authority test node tests/support/run-database-contracts.mjs > "$artifacts/database-${DATABASE_DOMAIN:-all}-$backend.log" 2>&1 || result=$?
+        compose run --rm --no-deps "${runner_env[@]}" -e "DATABASE_DOMAIN=${DATABASE_DOMAIN:-}" -e "CONTRACT_DATABASE_BACKEND=$backend" -e "CONTRACT_DATABASE_URL=postgresql://authority_owner@$contract_postgres_host/account_authority" test node tests/support/run-database-contracts.mjs > "$artifacts/database-${DATABASE_DOMAIN:-all}-$backend.log" 2>&1 || result=$?
         printf '%s\n' "$result" > "$artifacts/database-${DATABASE_DOMAIN:-all}-$backend.exit"
         exit "$result"
       ) &
@@ -1523,6 +1546,10 @@ JS
       echo "Database domain=${DATABASE_DOMAIN:-all} backend=$backend exit=$result"
       (( result == 0 )) || failed=$result
     done
+    if [[ -n "${sandbox_network:-}" ]]; then
+      local_postgres_stop "$contract_postgres"
+      local_postgres_assert_removed "$contract_postgres" || failed=1
+    fi
     (( failed == 0 )) || exit "$failed"
     if [[ "$command" == database-contracts ]]; then
       echo 'Database standalone PostgreSQL profile: running'

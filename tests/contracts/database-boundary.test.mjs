@@ -512,6 +512,7 @@ test("simultaneous fresh startup serializes schema initialization and preserves 
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const configuration = await testDatabaseConfiguration(
     join(directory, "authority.sqlite"),
+    { fresh: true },
   );
   const databases = await Promise.all([
     openDatabase(configuration),
