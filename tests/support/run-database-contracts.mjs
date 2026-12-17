@@ -97,9 +97,8 @@ if (admin) {
     await admin.end();
   }
 }
-const exit = interrupted
-  ? 128 + (interrupted === "SIGINT" ? 2 : 15)
-  : (status ?? 1) || (cleanupFailed ? 1 : 0);
+let exit = (status ?? 1) || Number(cleanupFailed);
+if (interrupted) exit = interrupted === "SIGINT" ? 130 : 143;
 writeFileSync(
   `${directory}/${reportName}.json`,
   JSON.stringify(

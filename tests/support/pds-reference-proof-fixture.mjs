@@ -669,7 +669,7 @@ export async function observationNaming(db, did, operationId) {
  * Entryway's. The holder publishes the update, so nothing reaches a host or
  * the directory.
  */
-export async function signedFor(f, did, request, { refused = false } = {}) {
+export async function signedFor(f, did, request, { refused } = {}) {
   const before = new Set(
     (await f.db.read("authority_operations")).map((row) => row.id),
   );
@@ -687,7 +687,7 @@ export async function signedFor(f, did, request, { refused = false } = {}) {
   const account = await f.accounts.get(did);
   assert.ok(account);
   let signedOperation;
-  if (refused === "invalid-token" || refused === true) {
+  if (refused === "invalid-token") {
     await assert.rejects(
       plcOps.signPlcOperation(account, { token: "wrong-token", ...request }),
       /InvalidToken|Code is invalid/,

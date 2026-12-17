@@ -16,7 +16,7 @@ export async function ownershipProcess(t, configuration) {
   // A stuck worker is reported with what it was last asked and last said, so
   // a failed run names the stall instead of hanging until an outer deadline.
   const stalled = (what) =>
-    Error(
+    new Error(
       `${what}; last command: ${lastCommand ?? "none"}; last event: ${lastEvent ?? "none"}; worker output: ${output ? JSON.stringify(output.slice(-500)) : "none"}`,
     );
   child.stdout.on("data", (chunk) => {
@@ -42,7 +42,8 @@ export async function ownershipProcess(t, configuration) {
   });
   child.on("exit", (code) => {
     // Nothing can satisfy a pending event wait once the worker is gone.
-    for (const wait of [...eventWaits])
+    // Deleting the visited entry of a Set during for…of is safe.
+    for (const wait of eventWaits)
       wait.fail(`Worker exited ${code} before its event`);
     for (const request of requests.values()) {
       clearTimeout(request.timer);

@@ -27,8 +27,9 @@ local_postgres_start() {
 # local_postgres_stop <container>
 # A graceful stop lets postgres unlink its own socket and lock files.
 local_postgres_stop() {
-  docker --context "$DOCKER_CONTEXT" stop --time 5 "$1" >/dev/null 2>&1 || true
-  docker --context "$DOCKER_CONTEXT" rm --force --volumes "$1" >/dev/null 2>&1 || true
+  local container=$1
+  docker --context "$DOCKER_CONTEXT" stop --time 5 "$container" >/dev/null 2>&1 || true
+  docker --context "$DOCKER_CONTEXT" rm --force --volumes "$container" >/dev/null 2>&1 || true
 }
 
 # local_postgres_wait <container>
@@ -36,11 +37,11 @@ local_postgres_stop() {
 # first runs a temporary socket-only server to initialize the database, so a
 # socket probe can succeed just before that server shuts down.
 local_postgres_wait() {
-  local attempt
+  local container=$1 attempt
   for attempt in $(seq 1 150); do
-    docker --context "$DOCKER_CONTEXT" exec "$1" pg_isready -h 127.0.0.1 -U authority_owner -d account_authority >/dev/null 2>&1 && return 0
+    docker --context "$DOCKER_CONTEXT" exec "$container" pg_isready -h 127.0.0.1 -U authority_owner -d account_authority >/dev/null 2>&1 && return 0
     sleep 0.2
   done
-  echo "PostgreSQL container $1 did not become ready" >&2
+  echo "PostgreSQL container $container did not become ready" >&2
   return 1
 }

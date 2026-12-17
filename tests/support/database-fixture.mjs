@@ -59,7 +59,7 @@ export async function testDatabaseConfiguration(
   }
   return { backend, url: (await location).url };
 }
-export async function openTestDatabase(path = ":memory:", options) {
+export async function openTestDatabase(path = ":memory:", options = {}) {
   return openDatabase(await testDatabaseConfiguration(path, options));
 }
 after(async () => {
