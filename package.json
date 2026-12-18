@@ -5,7 +5,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=26"
+    "node": ">=26.15.1"
   },
   "scripts": {
     "build": "node node_modules/typescript/bin/tsc -p tsconfig.json && node scripts/copy-database-schema.mjs && node scripts/build-svelte.mjs",
