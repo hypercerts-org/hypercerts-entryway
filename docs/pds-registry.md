@@ -361,7 +361,7 @@ An already-populated Bluesky reference PDS can join Entryway in place without mo
 
 ### Documented limits
 
-- **Pre-existing PLC `rotationKeys` are preserved.** Entryway does not overwrite existing DID rotation keys during import. Entryway-signed PLC operations (`updateHandle`, `signPlcOperation`) fail closed for imported DIDs until the user or operator adds Entryway's hot PLC rotation key using an existing rotation or recovery key. `updateHandle` currently reports this as a generic `500 RequestFailed`; the PLC log is left unchanged.
+- **Pre-existing PLC `rotationKeys` are preserved.** Entryway does not overwrite existing DID rotation keys during import. Entryway-signed PLC operations (`updateHandle`, `signPlcOperation`) fail closed for imported DIDs until the user or operator adds Entryway's hot PLC rotation key using an existing rotation or recovery key. `updateHandle` refuses with `409 AuthorityNotDelegated` and leaves the PLC log unchanged.
 - **Takedown and deleting accounts are excluded.** Accounts with `takedownRef` or `deleteAfter` set on the PDS are skipped during export.
 - **Pre-existing PDS refresh sessions expire.** Existing PDS JWT refresh sessions are not exported and stop refreshing at cutover; users sign in again via Email OTP or imported passwords.
 - **Independent departures create departure holds.** Because imported accounts have no Entryway genesis custody baseline, a later independent departure records an `account_departure_holds` hold for operator reconciliation rather than automatic settlement.

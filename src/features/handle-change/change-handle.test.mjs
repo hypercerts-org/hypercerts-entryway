@@ -2,6 +2,7 @@ import { query } from "../../../tests/support/database-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fixture, alice } from "../../../tests/support/account-fixture.mjs";
+import { PlcError } from "../../../dist/src/plc/errors.js";
 
 test("handle callback failure is journaled and reconciliation completes without a second PLC mutation", async (t) => {
   let fail = true,
@@ -217,4 +218,25 @@ test("repeating an existing valid handle with no pending change remains a no-op"
   );
   assert.equal(calls.length, before);
   assert.equal(await db.get("operations", `handle:${account.did}`), null);
+});
+
+test("a DID without Entryway's PLC rotation key refuses the handle change with a stable 409", async (t) => {
+  const f = await fixture(t);
+  const account = await f.accounts.create(alice);
+  let plcWrites = 0;
+  f.accounts.plcClient.sendOperation = async () => {
+    plcWrites++;
+  };
+  f.accounts.plcSigner.signHandleUpdate = async () => {
+    throw new PlcError(
+      "AuthorityNotDelegated",
+      "Entryway signing authority is absent",
+    );
+  };
+  await assert.rejects(
+    f.accounts.updateHandle(account.did, "renamed.entryway.atmosbox.test"),
+    { status: 409, error: "AuthorityNotDelegated" },
+  );
+  assert.equal(plcWrites, 0);
+  assert.equal((await f.accounts.get(account.did)).handle, alice.handle);
 });

@@ -39,7 +39,8 @@ onboarding automation:
   (usable in `createSession`, visible in `listAppPasswords`, and revocable via
   `revokeAppPassword`). Pre-existing PDS refresh sessions expire at cutover,
   existing DID PLC `rotationKeys` are preserved unchanged (Entryway-signed PLC
-  operations fail closed until delegated), and independent departures of imported
+  operations fail closed until delegated; `updateHandle` answers HTTP 409
+  `AuthorityNotDelegated` instead of a generic 500), and independent departures of imported
   accounts create `account_departure_holds` for operator reconciliation; ePDS
   deployment conversion remains separate.
 

@@ -1033,10 +1033,10 @@ async function verifyAlice({ browser, config, hostsMeta, seed }) {
   );
   assert.equal(
     badHandleUpdate.status,
-    500,
+    409,
     `updateHandle: ${JSON.stringify(badHandleUpdate.body)}`,
   );
-  assert.equal(badHandleUpdate.body?.error, "RequestFailed");
+  assert.equal(badHandleUpdate.body?.error, "AuthorityNotDelegated");
 
   const badPlcSign = await xrpcCall(
     config.issuer,

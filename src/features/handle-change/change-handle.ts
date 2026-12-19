@@ -1,6 +1,7 @@
 import { noExternalResult } from "../../accounts/operation-ownership.js";
 import { cidForCbor } from "@atproto/common";
 import { HttpError } from "../../http/http-error.mjs";
+import { PlcError } from "../../plc/errors.js";
 import type { CustodyInventoryTransactor } from "../../database/custody.port.js";
 
 import type { AuthorityDatabase } from "../../database/connection.js";
@@ -110,7 +111,7 @@ export function createHandleChange({
     // Reuse exact signed bytes on resume rather than authorizing a different CID.
     if (!op.plcOp) {
       await observeCustody?.(did);
-      op.plcOp = await plcSigner.signHandleUpdate(
+      const signing = plcSigner.signHandleUpdate(
         await plcClient.getLastOp(did),
         handle,
         async (signed, facts, cid) => {
@@ -148,6 +149,7 @@ export function createHandleChange({
           });
         },
       );
+      op.plcOp = await refuseUndelegated(signing);
       op.plcOpCid = (await cidForCbor(op.plcOp)).toString();
     }
     await journal(op);
@@ -180,6 +182,23 @@ export function createHandleChange({
       },
     );
   };
+  // A DID whose PLC rotation keys omit Entryway's key (for example one joined
+  // from an existing PDS) is a definitive refusal, not a server failure.
+  async function refuseUndelegated(
+    signing: Promise<Operation>,
+  ): Promise<Operation> {
+    try {
+      return await signing;
+    } catch (error: unknown) {
+      if (error instanceof PlcError && error.code === "AuthorityNotDelegated")
+        throw new HttpError(
+          409,
+          "AuthorityNotDelegated",
+          "This entryway cannot sign identity changes for this account until its PLC rotation key is added",
+        );
+      throw error;
+    }
+  }
   const commitLocalHandle = async (row: AccountRow, op: HandleOperation) => {
     const { did, handle } = op;
     let refreshPending = false;
