@@ -102,7 +102,7 @@ export SANDBOX_CHECKOUT="$sandbox"
 mkdir -p "$artifacts"
 # Phase identity comes from the controller, never from a command or request body.
 case "$command" in
-  fresh|departure-facts|_departure-facts-run|departure-facts-release|departure-facts-spare|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|snapshot-capture|snapshot-restore|managed-create-barrier|_incoming-late-cutover-run|_public-return-roundtrip-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-skew|resilience-profiles|database-profile|browser|incoming-late-cutover|public-return-roundtrip|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|rolling-restart-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|_incoming-staged-drain-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change|incoming-staged-drain) ;;
+  fresh|departure-facts|_departure-facts-run|departure-facts-release|departure-facts-spare|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|snapshot-capture|snapshot-restore|managed-create-barrier|_incoming-late-cutover-run|_public-return-roundtrip-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-skew|resilience-profiles|database-profile|browser|incoming-late-cutover|public-return-roundtrip|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|rolling-restart-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|_incoming-staged-drain-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|registry-existing-pds|incoming-mode-change|incoming-staged-drain) ;;
   *) echo 'code=UNKNOWN_PHASE'; exit 2 ;;
 esac
 printf 'phase=%s status=started\n' "$command"
@@ -635,7 +635,7 @@ JS
     (( $# > 0 )) || { echo 'fresh-group needs at least one step' >&2; exit 2; }
     for step in "$@"; do
       case "$step" in
-        _departure-facts-run|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|_managed-return-restart-run|registry-bootstrap|registry-operator|browser|contracts|incoming-late-cutover|public-return-roundtrip|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|rolling-restart-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|registry-stock-check|registry-skew|registry-enroll|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change|incoming-staged-drain) ;;
+        _departure-facts-run|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|_managed-return-restart-run|registry-bootstrap|registry-operator|browser|contracts|incoming-late-cutover|public-return-roundtrip|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|rolling-restart-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|registry-stock-check|registry-skew|registry-enroll|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|registry-existing-pds|incoming-mode-change|incoming-staged-drain) ;;
         *) echo "Unknown fresh-group step: $step" >&2; exit 2 ;;
       esac
     done
@@ -675,6 +675,11 @@ JS
         (( $# == 1 )) || { echo 'two-node journey runs alone in its own group' >&2; exit 2; }
         export DATABASE_BACKEND=postgresql DEPLOYMENT_MODE=multi-node ENTRYWAY_PROFILE_NODE_COUNT=2
         export DATABASE_URL=postgresql://authority_owner@entryway-postgres/account_authority
+      fi
+      if [[ "$step" == registry-existing-pds ]]; then
+        (( $# == 1 )) || { echo 'registry-existing-pds runs in its own fresh group' >&2; exit 2; }
+        unset ENTRYWAY_LATE_CUTOVER ENTRYWAY_TRANSFER_HISTORY DATABASE_URL ENTRYWAY_PROFILE_NODE_COUNT
+        export DATABASE_BACKEND=sqlite DEPLOYMENT_MODE=single-node
       fi
       if [[ "$step" == registry-drain || "$step" == registry-drain-cancel ]]; then
         # Retirement and cancellation are final: alone, in a project this run creates.
@@ -1485,6 +1490,233 @@ JS
     credential_probe outbound pds2
     rotation_phase after-keyring
     ;;
+  registry-existing-pds)
+    require_state
+    prepare_incoming_access
+    existing_pds_tmp=$(mktemp -d "$sandbox/.registry-existing-pds.XXXXXX")
+    chmod 700 "$existing_pds_tmp"
+    mkdir -m 700 "$existing_pds_tmp/exports" "$existing_pds_tmp/pds3-db" "$existing_pds_tmp/pds2-db"
+    cleanup_existing_pds() {
+      rm -rf -- "$existing_pds_tmp"
+    }
+    trap 'result=$?; cleanup_existing_pds || (( result )) || result=1; printf "phase=%s status=finished exit=%s\n" "$command" "$result"; exit "$result"' EXIT
+    exit_on_signals
+    existing_gateway=$(node --input-type=module -e 'import {readFileSync} from "node:fs"; const access=JSON.parse(readFileSync(process.argv[1], "utf8")); console.log(access.network.httpsGatewayAddress)' "$sandbox/access.json")
+    pds_image=$(node -p 'require(process.argv[1]).image' "$pds_release_record")
+    pds_image_config=$(docker --context "$DOCKER_CONTEXT" image inspect "$pds_image" --format '{{json .Config}}')
+    node --input-type=module - "$sandbox" "$existing_pds_tmp" "$existing_gateway" "$pds_image_config" <<'JS'
+import { randomBytes } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const [sandboxDir, tmpDir, gatewayIp, imageConfigJson] = process.argv.slice(2);
+const pds3EnvText = readFileSync(join(sandboxDir, "state/pds3.env"), "utf8");
+const match = /^PDS_ADMIN_PASSWORD=(?:'([^']*)'|"([^"]*)"|([^\s#]+))/m.exec(pds3EnvText);
+const pds3AdminPassword = match?.[1] ?? match?.[2] ?? match?.[3];
+if (!pds3AdminPassword) throw new Error("Missing PDS_ADMIN_PASSWORD in state/pds3.env");
+
+const imageConfig = JSON.parse(imageConfigJson);
+const entrypoint = Array.isArray(imageConfig.Entrypoint) ? imageConfig.Entrypoint : [];
+const cmd = Array.isArray(imageConfig.Cmd) ? imageConfig.Cmd : [];
+
+const pds2RotationKeyHex = randomBytes(32).toString("hex");
+const pds2JwtSecret = randomBytes(32).toString("hex");
+const pds2AdminPassword = randomBytes(24).toString("hex");
+const pds3InboundToken = randomBytes(32).toString("base64url");
+const pds2InboundToken = randomBytes(32).toString("base64url");
+
+const pds2EnvLines = [
+  "PDS_PORT=3000",
+  "PDS_DATA_DIRECTORY=/data",
+  "PDS_ACTOR_STORE_DIRECTORY=/data/actors",
+  "PDS_BLOBSTORE_DISK_LOCATION=/data/blobs",
+  "PDS_BLOBSTORE_DISK_TMP_LOCATION=/data/blob-tmp",
+  "PDS_DEV_MODE=true",
+  "PDS_DISABLE_SSRF_PROTECTION=true",
+  "PDS_RATE_LIMITS_ENABLED=false",
+  "PDS_INVITE_REQUIRED=false",
+  "PDS_CRAWLERS=",
+  "PDS_HOSTNAME=cluster2.atmosbox.test",
+  "PDS_SERVICE_DID=did:web:cluster2.atmosbox.test",
+  "PDS_DID_PLC_URL=https://plc.atmosbox.test",
+  "PDS_SERVICE_HANDLE_DOMAINS=.cluster2.atmosbox.test",
+  `PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX=${pds2RotationKeyHex}`,
+  `PDS_JWT_SECRET=${pds2JwtSecret}`,
+  `PDS_ADMIN_PASSWORD=${pds2AdminPassword}`,
+  "PDS_EMAIL_SMTP_URL=smtp://mail-capture:2525",
+  "PDS_EMAIL_FROM_ADDRESS=pds@atmosbox.test",
+];
+
+writeFileSync(join(tmpDir, "pds2-standalone.env"), `${pds2EnvLines.join("\n")}\n`, { mode: 0o600 });
+writeFileSync(join(tmpDir, "pds3-entryway.env"), "", { mode: 0o600 });
+writeFileSync(join(tmpDir, "pds2-entryway.env"), "", { mode: 0o600 });
+writeFileSync(
+  join(tmpDir, "registry-targets.json"),
+  JSON.stringify({
+    "https://pds3.atmosbox.test": [gatewayIp],
+    "https://cluster2.atmosbox.test": [gatewayIp],
+  }),
+  { mode: 0o600 },
+);
+writeFileSync(
+  join(tmpDir, "hosts-meta.json"),
+  JSON.stringify({
+    pds3: {
+      hostId: "pds3",
+      serviceDid: "did:web:pds3.atmosbox.test",
+      url: "https://pds3.atmosbox.test",
+      handleDomain: ".pds3.atmosbox.test",
+      adminPassword: pds3AdminPassword,
+      inboundToken: pds3InboundToken,
+    },
+    pds2: {
+      hostId: "pds2",
+      serviceDid: "did:web:cluster2.atmosbox.test",
+      url: "https://cluster2.atmosbox.test",
+      handleDomain: ".cluster2.atmosbox.test",
+      adminPassword: pds2AdminPassword,
+      inboundToken: pds2InboundToken,
+    },
+  }),
+  { mode: 0o600 },
+);
+
+const overrideLines = [
+  "services:",
+  "  entryway:",
+  "    environment:",
+  "      STATE_DIRECTORY: /data/existing-pds",
+  '      ENTRYWAY_TEST_CLIENT: "${EXISTING_PDS_TEST_CLIENT:-0}"',
+  "      PDS_REGISTRY_TARGETS_FILE: /run/existing-pds/registry-targets.json",
+  "      MAIL_SMTP_HOST: mail-capture",
+  '      MAIL_SMTP_PORT: "2525"',
+  "    volumes:",
+  `      - ${JSON.stringify(`${tmpDir}/registry-targets.json:/run/existing-pds/registry-targets.json:ro`)}`,
+  "  pds3:",
+  "    env_file:",
+  `      - ${JSON.stringify(join(sandboxDir, "state/pds3.env"))}`,
+  `      - ${JSON.stringify(join(tmpDir, "pds3-entryway.env"))}`,
+  "  pds2:",
+  `    entrypoint: ${JSON.stringify(entrypoint)}`,
+  `    command: ${JSON.stringify(cmd)}`,
+  "    env_file:",
+  `      - ${JSON.stringify(join(sandboxDir, "state/apps/hypercerts-entryway/pds2.env"))}`,
+  `      - ${JSON.stringify(join(tmpDir, "pds2-standalone.env"))}`,
+  `      - ${JSON.stringify(join(tmpDir, "pds2-entryway.env"))}`,
+];
+writeFileSync(join(tmpDir, "override.yaml"), `${overrideLines.join("\n")}\n`, { mode: 0o600 });
+JS
+    existing_compose() {
+      docker --context "$DOCKER_CONTEXT" compose --project-name "$project" \
+        -f "$sandbox/compose.yaml" \
+        -f "$root/tests/atmosphere/stacks/incoming-source-mail.yaml" \
+        -f "$existing_pds_tmp/override.yaml" \
+        "$@"
+    }
+    run_existing_browser() {
+      local phase=$1
+      existing_compose run --rm --no-deps \
+        --volume "$existing_pds_tmp:/run/existing-pds" \
+        -e EXISTING_PDS_STATE_DIR=/run/existing-pds \
+        -e "EXISTING_PDS_PHASE=$phase" \
+        browser node tests/atmosphere/registry-existing-pds.mjs
+    }
+    run_existing_import() {
+      local host_id=$1 out_file=$2
+      shift 2
+      existing_compose run --rm --no-deps \
+        --volume "$existing_pds_tmp:/run/existing-pds:ro" \
+        test sh -c 'export ADMIN_PASSWORD; ADMIN_PASSWORD=$(node -e "process.stdout.write(JSON.parse(require(\"node:fs\").readFileSync(\"/config/config.json\",\"utf8\")).adminPassword)"); exec node scripts/import-pds-accounts.mjs "$@"' \
+        _ \
+        --entryway-url https://entryway.atmosbox.test \
+        --host-id "$host_id" \
+        --revision 1 \
+        --file "/run/existing-pds/exports/${host_id}-export.json" \
+        --admin-password-env ADMIN_PASSWORD \
+        "$@" > "$out_file"
+      chmod 600 "$out_file"
+    }
+
+    compose stop source-fixture pds3 pds2 entryway
+    existing_compose run --rm --no-deps --entrypoint sh pds3 -c 'rm -rf /data/* /data/.[!.]* 2>/dev/null || true; mkdir -p /data/actors /data/blobs'
+    existing_compose run --rm --no-deps --entrypoint sh pds2 -c 'rm -rf /data/* /data/.[!.]* 2>/dev/null || true; mkdir -p /data/actors /data/blobs'
+    existing_compose run --rm --no-deps --entrypoint sh entryway -c 'rm -rf /data/existing-pds'
+
+    existing_compose up -d --no-deps --force-recreate --wait pds3 pds2
+    verify_pds_release_running
+    run_existing_browser seed-pds
+
+    existing_compose stop pds3 pds2
+    for svc in pds3 pds2; do
+      docker --context "$DOCKER_CONTEXT" cp "${project}-${svc}-1:/data/account.sqlite" "$existing_pds_tmp/${svc}-db/account.sqlite"
+      docker --context "$DOCKER_CONTEXT" cp "${project}-${svc}-1:/data/account.sqlite-wal" "$existing_pds_tmp/${svc}-db/account.sqlite-wal" 2>/dev/null || true
+      docker --context "$DOCKER_CONTEXT" cp "${project}-${svc}-1:/data/account.sqlite-shm" "$existing_pds_tmp/${svc}-db/account.sqlite-shm" 2>/dev/null || true
+      chmod 600 "$existing_pds_tmp/${svc}-db"/account.sqlite*
+    done
+    existing_compose run --rm --no-deps \
+      --volume "$existing_pds_tmp:/run/existing-pds" \
+      test node scripts/export-pds-accounts.mjs \
+      --sqlite /run/existing-pds/pds3-db/account.sqlite \
+      --service-did did:web:pds3.atmosbox.test \
+      --public-url https://pds3.atmosbox.test \
+      --out /run/existing-pds/exports/pds3-export.json \
+      --include-passwords \
+      --include-app-passwords > "$existing_pds_tmp/exports/pds3-export-stdout.json"
+    existing_compose run --rm --no-deps \
+      --volume "$existing_pds_tmp:/run/existing-pds" \
+      test node scripts/export-pds-accounts.mjs \
+      --sqlite /run/existing-pds/pds2-db/account.sqlite \
+      --service-did did:web:cluster2.atmosbox.test \
+      --public-url https://cluster2.atmosbox.test \
+      --out /run/existing-pds/exports/pds2-export.json \
+      --include-passwords \
+      --include-app-passwords > "$existing_pds_tmp/exports/pds2-export-stdout.json"
+    chmod 600 "$existing_pds_tmp/exports/pds3-export-stdout.json" "$existing_pds_tmp/exports/pds2-export-stdout.json"
+
+    EXISTING_PDS_TEST_CLIENT=0 existing_compose up -d --no-deps --force-recreate --wait entryway
+    assert_entryway_ready
+    run_existing_browser read-trust
+
+    node --input-type=module - "$existing_pds_tmp" <<'JS'
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const [tmpDir] = process.argv.slice(2);
+const trust = JSON.parse(readFileSync(join(tmpDir, "trust.json"), "utf8"));
+const meta = JSON.parse(readFileSync(join(tmpDir, "hosts-meta.json"), "utf8"));
+for (const host of ["pds3", "pds2"]) {
+  const lines = [
+    "PDS_ENTRYWAY_URL=https://entryway.atmosbox.test",
+    "PDS_ENTRYWAY_DID=did:web:entryway.atmosbox.test",
+    `PDS_ENTRYWAY_JWT_VERIFY_KEY_K256_PUBLIC_KEY_HEX=${trust.jwtPublicKeyHex}`,
+    `PDS_ENTRYWAY_PLC_ROTATION_KEY=${trust.plcRotationKeyDid}`,
+    `PDS_ENTRYWAY_ADMIN_TOKEN=${meta[host].inboundToken}`,
+  ];
+  writeFileSync(join(tmpDir, `${host}-entryway.env`), `${lines.join("\n")}\n`, { mode: 0o600 });
+}
+JS
+
+    existing_compose up -d --no-deps --force-recreate --wait pds3 pds2
+    run_existing_browser onboard-stage
+
+    run_existing_import pds3 "$existing_pds_tmp/exports/pds3-dry-run.json" --dry-run
+    run_existing_browser assert-dry-run
+
+    run_existing_import pds3 "$existing_pds_tmp/exports/pds3-import.json"
+    run_existing_browser assert-pds3-import
+
+    run_existing_browser activate
+
+    EXISTING_PDS_TEST_CLIENT=1 existing_compose up -d --no-deps --force-recreate --wait entryway
+    assert_entryway_ready
+    run_existing_browser onboard-pds2
+
+    run_existing_import pds2 "$existing_pds_tmp/exports/pds2-import.json" --trust-unconfirmed-emails
+    # Restart Entryway so the synthetic OAuth test client loads pds2 into pdsOrigins.
+    EXISTING_PDS_TEST_CLIENT=1 existing_compose up -d --no-deps --force-recreate --wait entryway
+    assert_entryway_ready
+    run_existing_browser verify
+    ;;
   contracts)
     require_state
     compose run --rm --no-deps test node tests/support/smtp-tls-relay.mjs
@@ -1870,7 +2102,7 @@ JS
     aiab_cmd status
     ;;
   *)
-    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|snapshot-capture|snapshot-restore|transfer-history|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|managed-create-barrier -- <browser driver command...>|registry-enroll|registry-skew|browser|incoming-late-cutover|public-return-roundtrip|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|incoming-mode-change|incoming-staged-drain|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|rolling-restart-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-empty|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
+    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|snapshot-capture|snapshot-restore|transfer-history|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|managed-create-barrier -- <browser driver command...>|registry-enroll|registry-skew|browser|incoming-late-cutover|public-return-roundtrip|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|registry-existing-pds|incoming-mode-change|incoming-staged-drain|incoming-public-mechanisms|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|rolling-restart-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-empty|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
     echo 'all requires a fresh project fixture; down retains state and volumes. No implicit reset.'
     ;;
 esac
