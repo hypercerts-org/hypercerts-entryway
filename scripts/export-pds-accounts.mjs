@@ -21,6 +21,8 @@ const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ACCOUNT_INFO_CHUNK_SIZE = 100;
 const LIST_REPOS_LIMIT = 1000;
 const HTTP_TIMEOUT_MS = 15_000;
+const MAX_APP_PASSWORD_NAME_LENGTH = 64;
+const ATPROTO_SCRYPT_HASH_RE = /^[0-9a-f]{32}:[0-9a-f]{128}$/;
 const isoDatetimeSchema = z.iso.datetime({ offset: true });
 
 const SQLITE_EXPORT_QUERY = `
@@ -28,6 +30,19 @@ const SQLITE_EXPORT_QUERY = `
   FROM account a
   INNER JOIN actor act ON act.did = a.did
   ORDER BY a.did ASC
+`;
+
+const SQLITE_EXPORT_WITH_PASSWORDS_QUERY = `
+  SELECT a.did, act.handle, a.email, a.emailConfirmedAt, a.passwordScrypt, act.createdAt, act.deactivatedAt, act.takedownRef, act.deleteAfter
+  FROM account a
+  INNER JOIN actor act ON act.did = a.did
+  ORDER BY a.did ASC
+`;
+
+const SQLITE_APP_PASSWORD_QUERY = `
+  SELECT did, name, passwordScrypt, createdAt, privileged
+  FROM app_password
+  ORDER BY did ASC, createdAt ASC, name ASC
 `;
 
 function byKey([left], [right]) {
@@ -105,6 +120,43 @@ export function isValidIsoDatetime(value) {
     isoDatetimeSchema.safeParse(value).success &&
     Number.isFinite(Date.parse(value))
   );
+}
+
+export function isValidAtprotoScryptHash(value) {
+  return typeof value === "string" && ATPROTO_SCRYPT_HASH_RE.test(value);
+}
+
+export function expectedAppPasswordSalt(did) {
+  return createHash("sha256")
+    .update(did, "utf8")
+    .digest()
+    .subarray(0, 16)
+    .toString("hex");
+}
+
+export function hasControlChars(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function normalizeAppPasswordName(rawName, seenNames, did) {
+  if (typeof rawName !== "string" || hasControlChars(rawName)) {
+    throw new Error(`Invalid app password name for account ${did}`);
+  }
+  const trimmed = rawName.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_APP_PASSWORD_NAME_LENGTH) {
+    throw new Error(`Invalid app password name for account ${did}`);
+  }
+  if (seenNames.has(trimmed)) {
+    throw new Error(`Duplicate app password name for account ${did}`);
+  }
+  seenNames.add(trimmed);
+  return trimmed;
 }
 
 function isValidWebDid(did) {
@@ -263,17 +315,92 @@ function compareDidAscending(left, right) {
   return left.did > right.did ? 1 : 0;
 }
 
+function normalizeSqlitePrivileged(value) {
+  if (value === 0 || value === false) return false;
+  if (value === 1 || value === true) return true;
+  return null;
+}
+
+function indexAppPasswordsByDid(rows) {
+  const byDid = new Map();
+  for (const row of rows) {
+    let list = byDid.get(row.did);
+    if (!list) {
+      list = [];
+      byDid.set(row.did, list);
+    }
+    list.push(row);
+  }
+  return byDid;
+}
+
+function validateAppPasswordRow(appRow, did, expectedSalt, seenNames) {
+  const name = normalizeAppPasswordName(appRow.name, seenNames, did);
+  if (!isValidIsoDatetime(appRow.createdAt)) {
+    throw new Error(`Invalid app_password createdAt for account ${did}`);
+  }
+  const privileged = normalizeSqlitePrivileged(appRow.privileged);
+  if (privileged === null) {
+    throw new Error(`Invalid app_password privileged flag for account ${did}`);
+  }
+  if (
+    !isValidAtprotoScryptHash(appRow.passwordScrypt) ||
+    !appRow.passwordScrypt.startsWith(`${expectedSalt}:`)
+  ) {
+    throw new Error(`Invalid app_password passwordScrypt for account ${did}`);
+  }
+  return {
+    name,
+    passwordScrypt: appRow.passwordScrypt,
+    createdAt: appRow.createdAt,
+    privileged,
+  };
+}
+
+function attachSqliteCredentials(
+  record,
+  row,
+  { includePasswords, includeAppPasswords, appPasswordsByDid },
+) {
+  if (includePasswords) {
+    if (!isValidAtprotoScryptHash(row.passwordScrypt)) {
+      throw new Error(`Invalid passwordScrypt hash for account ${record.did}`);
+    }
+    record.passwordScrypt = row.passwordScrypt;
+  }
+  if (!includeAppPasswords) {
+    return;
+  }
+  const appRows = appPasswordsByDid.get(record.did);
+  if (!appRows || appRows.length === 0) {
+    return;
+  }
+  const expectedSalt = expectedAppPasswordSalt(record.did);
+  const seenNames = new Set();
+  record.appPasswords = appRows.map((appRow) =>
+    validateAppPasswordRow(appRow, record.did, expectedSalt, seenNames),
+  );
+}
+
 function finalizeExport({
   serviceDid,
   publicUrl,
   candidateRows,
   initialSummary,
+  includePasswords = false,
+  includeAppPasswords = false,
+  appPasswordsByDid = new Map(),
 }) {
   const summary = { ...initialSummary };
   const accounts = [];
   for (const row of candidateRows) {
     const record = evaluateCandidateRow(row, summary);
     if (!record) continue;
+    attachSqliteCredentials(record, row, {
+      includePasswords,
+      includeAppPasswords,
+      appPasswordsByDid,
+    });
     accounts.push(record);
     if (record.status === "deactivated") summary.deactivated += 1;
     else summary.active += 1;
@@ -297,6 +424,8 @@ export function exportAccountsFromSqlite({
   sqlitePath,
   serviceDid,
   publicUrl,
+  includePasswords = false,
+  includeAppPasswords = false,
 }) {
   if (!isValidImportDid(serviceDid)) {
     throw new Error("--service-did must be a valid did:plc or did:web DID");
@@ -309,8 +438,15 @@ export function exportAccountsFromSqlite({
 
   const db = new Database(sqlitePath, { readonly: true, fileMustExist: true });
   let rows;
+  let appPasswordRows = [];
   try {
-    rows = db.prepare(SQLITE_EXPORT_QUERY).all();
+    const accountQuery = includePasswords
+      ? SQLITE_EXPORT_WITH_PASSWORDS_QUERY
+      : SQLITE_EXPORT_QUERY;
+    rows = db.prepare(accountQuery).all();
+    if (includeAppPasswords) {
+      appPasswordRows = db.prepare(SQLITE_APP_PASSWORD_QUERY).all();
+    }
   } finally {
     db.close();
   }
@@ -320,6 +456,9 @@ export function exportAccountsFromSqlite({
     publicUrl: normalizedPublicUrl,
     candidateRows: rows,
     initialSummary: createEmptySummary(),
+    includePasswords,
+    includeAppPasswords,
+    appPasswordsByDid: indexAppPasswordsByDid(appPasswordRows),
   });
 }
 
@@ -574,6 +713,11 @@ const VALUE_FLAGS = new Set([
   "--out",
 ]);
 
+const BOOLEAN_FLAGS = new Set([
+  "--include-passwords",
+  "--include-app-passwords",
+]);
+
 function readFlagValue(argv, index, rawArg) {
   const eqIdx = rawArg.indexOf("=");
   if (eqIdx !== -1) {
@@ -590,8 +734,12 @@ function readFlagValue(argv, index, rawArg) {
   return { flag: rawArg, value, nextIndex: index + 1 };
 }
 
-function storeExportFlag(argv, index, flags) {
+function storeExportFlag(argv, index, flags, booleans) {
   const arg = argv[index];
+  if (BOOLEAN_FLAGS.has(arg)) {
+    booleans.add(arg);
+    return index;
+  }
   const eqIdx = arg.indexOf("=");
   const flagName = eqIdx !== -1 ? arg.slice(0, eqIdx) : arg;
   if (!VALUE_FLAGS.has(flagName)) {
@@ -610,6 +758,7 @@ function storeExportFlag(argv, index, flags) {
 
 export function parseExportArgs(argv) {
   const flags = new Map();
+  const booleans = new Set();
   let help = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -617,19 +766,26 @@ export function parseExportArgs(argv) {
       help = true;
       continue;
     }
-    i = storeExportFlag(argv, i, flags);
+    i = storeExportFlag(argv, i, flags, booleans);
   }
   if (help) {
     return { help: true };
   }
-  return validateExportOptions(flags);
+  return validateExportOptions(flags, booleans);
 }
 
-function validateExportOptions(flags) {
+function validateExportOptions(flags, booleans) {
   const sqlitePath = flags.get("--sqlite");
   const pdsUrl = flags.get("--pds-url");
   if ((sqlitePath && pdsUrl) || (!sqlitePath && !pdsUrl)) {
     throw new Error("Specify exactly one of --sqlite or --pds-url");
+  }
+  const includePasswords = booleans.has("--include-passwords");
+  const includeAppPasswords = booleans.has("--include-app-passwords");
+  if ((includePasswords || includeAppPasswords) && pdsUrl) {
+    throw new Error(
+      "--include-passwords and --include-app-passwords require --sqlite mode",
+    );
   }
   const outPath = flags.get("--out");
   if (!outPath) {
@@ -662,6 +818,8 @@ function validateExportOptions(flags) {
     serviceDid,
     publicUrl,
     outPath,
+    includePasswords,
+    includeAppPasswords,
   };
 }
 
@@ -669,7 +827,7 @@ function printExportUsage() {
   process.stdout.write(
     [
       "Usage:",
-      "  node scripts/export-pds-accounts.mjs --sqlite <path> --service-did <did> --public-url <url> --out <path>",
+      "  node scripts/export-pds-accounts.mjs --sqlite <path> --service-did <did> --public-url <url> --out <path> [--include-passwords] [--include-app-passwords]",
       "  node scripts/export-pds-accounts.mjs --pds-url <url> [--admin-password-env PDS_ADMIN_PASSWORD] [--service-did <did>] [--public-url <url>] --out <path>",
       "",
     ].join("\n"),
@@ -689,6 +847,8 @@ async function runCli(argv) {
       sqlitePath: options.sqlitePath,
       serviceDid: options.serviceDid,
       publicUrl: options.publicUrl,
+      includePasswords: options.includePasswords,
+      includeAppPasswords: options.includeAppPasswords,
     });
   } else {
     const adminPassword = new Map(Object.entries(process.env)).get(
@@ -708,6 +868,11 @@ async function runCli(argv) {
   }
 
   const out = writeExportFileAtomic(options.outPath, result);
+  if (options.includePasswords || options.includeAppPasswords) {
+    process.stderr.write(
+      "WARNING: The exported file (mode 0600) contains password hashes. Keep it confidential and securely delete it after import.\n",
+    );
+  }
   const safeSummary = {
     out,
     serviceDid: result.serviceDid,

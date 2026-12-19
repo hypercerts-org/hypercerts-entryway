@@ -1,6 +1,18 @@
-import { createHmac, randomBytes, randomInt } from "node:crypto";
 import {
+  createHmac,
+  randomBytes,
+  randomInt,
+  timingSafeEqual,
+} from "node:crypto";
+import {
+  ATPROTO_APP_SCRYPT_FORMAT,
+  ATPROTO_SCRYPT_FORMAT,
+  deriveAtprotoScryptKey,
+  expectedAtprotoAppSalt,
+  formatAtprotoAppPassword,
   hashPassword,
+  isValidAtprotoScryptHash,
+  verifyAtprotoScryptPassword,
   verifyPassword as checkPassword,
 } from "../authentication/password-crypto.mjs";
 import { importJWK, jwtVerify, SignJWT } from "jose";
@@ -53,6 +65,13 @@ export async function createLegacy({ db, config, accounts }) {
     .update("legacy-app-password/v1")
     .digest();
   const dummyPasswordHash = await hashPassword(randomBytes(32).toString("hex"));
+  const dummyAtprotoSalt = randomBytes(16).toString("hex");
+  const dummyAtprotoHash = `${dummyAtprotoSalt}:${(
+    await deriveAtprotoScryptKey(
+      randomBytes(32).toString("hex"),
+      dummyAtprotoSalt,
+    )
+  ).toString("hex")}`;
   const get = async (namespace, key) =>
     await db.get(`legacy:${namespace}`, key);
   const set = async (namespace, key, value) =>
@@ -188,11 +207,41 @@ export async function createLegacy({ db, config, accounts }) {
         );
       await set("auth-limits", key, { ...limit, attempts: limit.attempts + 1 });
     });
-  const passwordMatches = async (did, password, credential) => {
+  const atprotoPasswordMatches = async (did, password, credential) => {
     const validInput =
       typeof password === "string" &&
       password.length > 0 &&
-      password.length <= 256;
+      password.length <= 512;
+    const valid = await verifyAtprotoScryptPassword(
+      validInput ? password : "invalid-password",
+      isValidAtprotoScryptHash(credential.hash)
+        ? credential.hash
+        : dummyAtprotoHash,
+    );
+    const current = await get("passwords", did);
+    if (!(validInput && valid && current?.revision === credential.revision))
+      return false;
+    const upgradedHash = await hashPassword(password);
+    return await transaction(async () => {
+      const latest = await get("passwords", did);
+      if (!latest || latest.revision !== credential.revision) return false;
+      if (latest.format === ATPROTO_SCRYPT_FORMAT) {
+        await set("passwords", did, {
+          hash: upgradedHash,
+          revision: credential.revision,
+          updatedAt: latest.updatedAt,
+          upgradedAt: new Date(),
+        });
+      }
+      return true;
+    });
+  };
+  const betterAuthPasswordMatches = async (did, password, credential) => {
+    const maxLength = credential?.upgradedAt !== undefined ? 512 : 256;
+    const validInput =
+      typeof password === "string" &&
+      password.length > 0 &&
+      password.length <= maxLength;
     const valid = await checkPassword({
       hash: credential?.hash ?? dummyPasswordHash,
       password: validInput ? password : "invalid-password",
@@ -203,6 +252,52 @@ export async function createLegacy({ db, config, accounts }) {
       credential &&
       (await get("passwords", did))?.revision === credential.revision,
     );
+  };
+  const passwordMatches = async (did, password, credential) =>
+    credential?.format === ATPROTO_SCRYPT_FORMAT
+      ? atprotoPasswordMatches(did, password, credential)
+      : betterAuthPasswordMatches(did, password, credential);
+  const atprotoAppEntryMatches = (value, expectedSaltBytes, derivedKey) => {
+    if (!isValidAtprotoScryptHash(value?.hash)) return false;
+    const actualSalt = Buffer.from(value.hash.slice(0, 32), "utf8");
+    const expectedKey = Buffer.from(value.hash.slice(33), "hex");
+    const saltMatches =
+      actualSalt.length === expectedSaltBytes.length &&
+      timingSafeEqual(actualSalt, expectedSaltBytes);
+    const keyMatches =
+      expectedKey.length === derivedKey.length &&
+      timingSafeEqual(expectedKey, derivedKey);
+    return saltMatches && keyMatches;
+  };
+  const matchAtprotoAppPassword = async (
+    did,
+    formattedAtprotoApp,
+    importedApps,
+  ) => {
+    const expectedSalt = expectedAtprotoAppSalt(did);
+    const expectedSaltBytes = Buffer.from(expectedSalt, "utf8");
+    const derivedKey = await deriveAtprotoScryptKey(
+      formattedAtprotoApp,
+      expectedSalt,
+    );
+    let matched = null;
+    for (const { value } of importedApps) {
+      if (
+        atprotoAppEntryMatches(value, expectedSaltBytes, derivedKey) &&
+        !matched
+      )
+        matched = value;
+    }
+    return matched;
+  };
+  const findImportedAppPassword = async (did, password) => {
+    const formattedAtprotoApp = formatAtprotoAppPassword(password);
+    if (!formattedAtprotoApp) return null;
+    const importedApps = (await appsFor(did)).filter(
+      ({ value }) => value?.format === ATPROTO_APP_SCRYPT_FORMAT,
+    );
+    if (importedApps.length === 0) return null;
+    return matchAtprotoAppPassword(did, formattedAtprotoApp, importedApps);
   };
   const verifyPassword = async (did, password) => {
     await countAttempt(did);
@@ -235,10 +330,15 @@ export async function createLegacy({ db, config, accounts }) {
     const credential = did ? await get("passwords", did) : null;
     const mainPassword = await passwordMatches(did, password, credential);
     const appPassword = canonicalAppPassword(password);
-    const app =
+    const hmacApp =
       did && appPassword
         ? await get("apps", appDigest(did, appPassword))
         : null;
+    const app =
+      hmacApp ??
+      (!mainPassword && did
+        ? await findImportedAppPassword(did, password)
+        : null);
     if (!mainPassword && !app) throw denied();
     const account = await accountFor(did, options);
     return {

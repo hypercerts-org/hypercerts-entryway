@@ -15,8 +15,13 @@ import type {
 import {
   PdsImportError,
   type PdsImportAccountInput,
+  type PdsImportAppPasswordInput,
   type PdsImportStore,
 } from "../../database/pds-import.port.js";
+import {
+  hasExpectedAtprotoAppSalt,
+  isValidAtprotoScryptHash,
+} from "../../authentication/password-crypto.mjs";
 import type {
   ImportAccountVerifyItem,
   ReadImportAccountInfosResult,
@@ -47,6 +52,8 @@ const HOST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const UUID_PATTERN = /^[0-9a-f-]{36}$/;
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
 const MAX_IMPORT_BATCH_SIZE = 50;
+const MAX_IMPORT_APP_PASSWORDS = 50;
+const MAX_APP_PASSWORD_NAME_LENGTH = 64;
 
 const EMPTY_STOCK_ATTEST_KEYS = [
   "hostId",
@@ -87,6 +94,13 @@ const IMPORT_ACCOUNT_KEYS = [
   "emailConfirmedAt",
   "status",
   "createdAt",
+] as const;
+
+const IMPORT_APP_PASSWORD_KEYS = [
+  "name",
+  "passwordScrypt",
+  "createdAt",
+  "privileged",
 ] as const;
 
 export interface PdsImportDiagnosticItem {
@@ -367,13 +381,81 @@ function parseStartPdsImportRequest(body: unknown) {
   };
 }
 
+function hasControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseOptionalPasswordScrypt(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !isValidAtprotoScryptHash(value)) {
+    throw invalid("Provide valid account records for import batch");
+  }
+  return value;
+}
+
+function parseImportAppPasswordItem(
+  did: string,
+  app: unknown,
+  seenNames: Set<string>,
+): PdsImportAppPasswordInput {
+  if (
+    !hasExactKeys(app, IMPORT_APP_PASSWORD_KEYS) ||
+    typeof app.name !== "string" ||
+    typeof app.createdAt !== "string" ||
+    typeof app.privileged !== "boolean" ||
+    typeof app.passwordScrypt !== "string" ||
+    !isValidAtprotoScryptHash(app.passwordScrypt) ||
+    !hasExpectedAtprotoAppSalt(did, app.passwordScrypt)
+  ) {
+    throw invalid("Provide valid account records for import batch");
+  }
+  const trimmedName = app.name.trim();
+  if (
+    trimmedName.length < 1 ||
+    app.name.length > MAX_APP_PASSWORD_NAME_LENGTH ||
+    hasControlChar(app.name) ||
+    seenNames.has(trimmedName)
+  ) {
+    throw invalid("Provide valid account records for import batch");
+  }
+  seenNames.add(trimmedName);
+  return {
+    name: trimmedName,
+    passwordScrypt: app.passwordScrypt,
+    createdAt: app.createdAt,
+    privileged: app.privileged,
+  };
+}
+
+function parseOptionalAppPasswords(
+  did: string,
+  value: unknown,
+): PdsImportAppPasswordInput[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > MAX_IMPORT_APP_PASSWORDS) {
+    throw invalid("Provide valid account records for import batch");
+  }
+  const seenNames = new Set<string>();
+  return value.map((app) => parseImportAppPasswordItem(did, app, seenNames));
+}
+
 function parseImportAccountItem(
   item: unknown,
   seenDids: Set<string>,
   seenHandles: Set<string>,
 ): PdsImportAccountInput {
   if (
-    !hasExactKeys(item, IMPORT_ACCOUNT_KEYS) ||
+    !isObjectRecord(item) ||
+    !hasOnlyAllowedKeys(item, IMPORT_ACCOUNT_KEYS, [
+      "passwordScrypt",
+      "appPasswords",
+    ]) ||
     typeof item.did !== "string" ||
     typeof item.handle !== "string" ||
     typeof item.email !== "string" ||
@@ -397,6 +479,8 @@ function parseImportAccountItem(
   }
   seenDids.add(item.did);
   seenHandles.add(normalizedHandle);
+  const passwordScrypt = parseOptionalPasswordScrypt(item.passwordScrypt);
+  const appPasswords = parseOptionalAppPasswords(item.did, item.appPasswords);
   return {
     did: item.did,
     handle: item.handle,
@@ -404,6 +488,8 @@ function parseImportAccountItem(
     emailConfirmedAt: item.emailConfirmedAt,
     status: item.status,
     createdAt: item.createdAt,
+    ...(passwordScrypt !== undefined ? { passwordScrypt } : {}),
+    ...(appPasswords !== undefined ? { appPasswords } : {}),
   };
 }
 
@@ -1065,7 +1151,15 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         serviceDid: hostRevision.serviceDid,
         publicUrl: hostRevision.publicUrl,
         internalUrl: hostRevision.internalUrl,
-        accounts,
+        accounts: accounts.map(
+          ({ did, handle, email, emailConfirmedAt, status }) => ({
+            did,
+            handle,
+            email,
+            emailConfirmedAt,
+            status,
+          }),
+        ),
       });
       if (!verification.ok) {
         const mismatches = verification.mismatches.map(({ did, code }) => ({

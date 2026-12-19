@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { computeManifestDigest } from "./export-pds-accounts.mjs";
+import {
+  computeManifestDigest,
+  expectedAppPasswordSalt,
+} from "./export-pds-accounts.mjs";
 import {
   buildCommandKey,
   buildCompleteCommandKey,
   chunkImportAccounts,
   parseImportArgs,
   parseRetryAfterMs,
+  projectImportAccount,
   runImport,
 } from "./import-pds-accounts.mjs";
 
@@ -39,6 +44,33 @@ function makeAccounts(count) {
     emailConfirmedAt: idx % 2 === 0 ? CONFIRMED_AT : null,
     status: idx === 3 ? "deactivated" : "active",
     createdAt: CREATED_AT,
+  }));
+}
+
+function makeScryptHash(seed, saltOverride) {
+  const salt =
+    saltOverride ??
+    createHash("sha256")
+      .update(seed, "utf8")
+      .digest()
+      .subarray(0, 16)
+      .toString("hex");
+  const digestA = createHash("sha256")
+    .update(`${seed}:a`, "utf8")
+    .digest("hex");
+  const digestB = createHash("sha256")
+    .update(`${seed}:b`, "utf8")
+    .digest("hex");
+  return `${salt}:${digestA}${digestB}`;
+}
+
+function makeAppPasswords(did, count) {
+  const salt = expectedAppPasswordSalt(did);
+  return Array.from({ length: count }, (_, idx) => ({
+    name: `app-${String(idx).padStart(2, "0")}`,
+    passwordScrypt: makeScryptHash(`${did}:app:${idx}`, salt),
+    createdAt: CREATED_AT,
+    privileged: idx % 2 === 1,
   }));
 }
 
@@ -194,6 +226,36 @@ test("chunkImportAccounts splits by batchSize and 56kb byte limit and rejects ov
       batchSize: 50,
     }),
   );
+
+  const accountsWith50Apps = makeAccounts(10).map((acc, idx) => ({
+    ...acc,
+    passwordScrypt: makeScryptHash(`main-50-${idx}`),
+    appPasswords: makeAppPasswords(acc.did, 50),
+  }));
+  const appChunks = chunkImportAccounts({
+    hostId: "host-1",
+    importId: "11111111-1111-4111-8111-111111111111",
+    dryRun: false,
+    accounts: accountsWith50Apps,
+    batchSize: 50,
+  });
+  assert.ok(appChunks.length > 1);
+  assert.equal(
+    appChunks.reduce((sum, chunk) => sum + chunk.length, 0),
+    10,
+  );
+  for (const chunk of appChunks) {
+    const bytes = Buffer.byteLength(
+      JSON.stringify({
+        hostId: "host-1",
+        importId: "11111111-1111-4111-8111-111111111111",
+        dryRun: false,
+        accounts: chunk,
+      }),
+      "utf8",
+    );
+    assert.ok(bytes <= 56 * 1024);
+  }
 });
 
 test("CLI refuses manifest digest mismatch and zero-account manifests before any HTTP calls", async () => {
@@ -249,25 +311,211 @@ test("CLI refuses manifest digest mismatch and zero-account manifests before any
     assert.notEqual(emptyRes.status, 0);
     assert.match(emptyRes.stderr, /0 accounts/);
     assert.equal(requestsSeen, 0);
+
+    const legacyBadSecret = "DO-NOT-SEND-IN-PHASE-3";
+    const badPasswordAccounts = accounts.map((acc) => ({
+      ...acc,
+      passwordScrypt: legacyBadSecret,
+    }));
+    const { filePath: badPwFile } = writeManifestFile(
+      dir,
+      "bad-password.json",
+      badPasswordAccounts,
+      computeManifestDigest(accounts),
+    );
+    const badPwRes = await runNodeCli(
+      [
+        IMPORT_SCRIPT,
+        "--entryway-url",
+        server.url,
+        "--host-id",
+        "host-1",
+        "--revision",
+        "1",
+        "--file",
+        badPwFile,
+      ],
+      { ...process.env, ADMIN_PASSWORD: "admin-secret-password" },
+    );
+    assert.notEqual(badPwRes.status, 0);
+    assert.match(badPwRes.stderr, /Invalid passwordScrypt hash/);
+    assert.equal(badPwRes.stderr.includes(legacyBadSecret), false);
+    assert.equal(requestsSeen, 0);
+
+    const wrongSaltHash = makeScryptHash(
+      "wrong-salt-app",
+      expectedAppPasswordSalt(accounts[1].did),
+    );
+    const wrongSaltAccounts = [
+      {
+        ...accounts[0],
+        appPasswords: [
+          {
+            name: "cli",
+            passwordScrypt: wrongSaltHash,
+            createdAt: CREATED_AT,
+            privileged: false,
+          },
+        ],
+      },
+      accounts[1],
+    ];
+    const { filePath: wrongSaltFile } = writeManifestFile(
+      dir,
+      "wrong-salt-app.json",
+      wrongSaltAccounts,
+      computeManifestDigest(accounts),
+    );
+    const wrongSaltRes = await runNodeCli(
+      [
+        IMPORT_SCRIPT,
+        "--entryway-url",
+        server.url,
+        "--host-id",
+        "host-1",
+        "--revision",
+        "1",
+        "--file",
+        wrongSaltFile,
+      ],
+      { ...process.env, ADMIN_PASSWORD: "admin-secret-password" },
+    );
+    assert.notEqual(wrongSaltRes.status, 0);
+    assert.match(wrongSaltRes.stderr, /Invalid appPasswords passwordScrypt/);
+    assert.equal(wrongSaltRes.stderr.includes(wrongSaltHash), false);
+    assert.equal(requestsSeen, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     await server.close();
   }
 });
 
-test("CLI executes chunked live import, projects 6 canonical fields, forwards trustUnconfirmedEmails, and prints safe stdout", async () => {
+test("projectImportAccount validates optional credentials, enforces bounds, and strips extra fields", () => {
+  const [base, other] = makeAccounts(2);
+  const validMainHash = makeScryptHash("valid-main");
+  const validApps = makeAppPasswords(base.did, 2).map((app) => ({
+    ...app,
+    name: `  ${app.name}  `,
+    extraAppField: "strip-me",
+  }));
+
+  const projected = projectImportAccount({
+    ...base,
+    passwordScrypt: validMainHash,
+    appPasswords: validApps,
+    extraField: "ignored",
+  });
+  assert.equal(projected.passwordScrypt, validMainHash);
+  assert.equal("extraField" in projected, false);
+  assert.deepEqual(
+    projected.appPasswords,
+    validApps.map(({ extraAppField: _ignored, name, ...rest }) => ({
+      name: name.trim(),
+      ...rest,
+    })),
+  );
+
+  assert.throws(
+    () =>
+      projectImportAccount({
+        ...base,
+        passwordScrypt: "DO-NOT-SEND-IN-PHASE-3",
+      }),
+    (err) =>
+      err instanceof Error &&
+      /Invalid passwordScrypt hash/.test(err.message) &&
+      !err.message.includes("DO-NOT-SEND-IN-PHASE-3"),
+  );
+
+  assert.throws(
+    () =>
+      projectImportAccount({
+        ...base,
+        appPasswords: makeAppPasswords(base.did, 51),
+      }),
+    /Invalid appPasswords list/,
+  );
+
+  const validApp = makeAppPasswords(base.did, 1)[0];
+  assert.throws(
+    () =>
+      projectImportAccount({
+        ...base,
+        appPasswords: [validApp, { ...validApp, name: `  ${validApp.name}  ` }],
+      }),
+    /Duplicate app password name/,
+  );
+  assert.throws(
+    () =>
+      projectImportAccount({
+        ...base,
+        appPasswords: [{ ...validApp, name: "bad\nname" }],
+      }),
+    /Invalid app password name/,
+  );
+  assert.throws(
+    () =>
+      projectImportAccount({
+        ...base,
+        appPasswords: [{ ...validApp, name: "a".repeat(65) }],
+      }),
+    /Invalid app password name/,
+  );
+  assert.throws(
+    () =>
+      projectImportAccount({
+        ...base,
+        appPasswords: [{ ...validApp, privileged: 1 }],
+      }),
+    /privileged/,
+  );
+  assert.throws(
+    () =>
+      projectImportAccount({
+        ...base,
+        appPasswords: [{ ...validApp, createdAt: "not-a-date" }],
+      }),
+    /createdAt/,
+  );
+
+  const wrongSaltHash = makeScryptHash(
+    "other-did",
+    expectedAppPasswordSalt(other.did),
+  );
+  assert.throws(
+    () =>
+      projectImportAccount({
+        ...base,
+        appPasswords: [{ ...validApp, passwordScrypt: wrongSaltHash }],
+      }),
+    (err) =>
+      err instanceof Error &&
+      /Invalid appPasswords passwordScrypt/.test(err.message) &&
+      !err.message.includes(wrongSaltHash),
+  );
+});
+
+test("CLI executes chunked live import, strips unknown fields, forwards optional credentials and trustUnconfirmedEmails, and prints safe stdout", async () => {
   const dir = mkdtempSync(join(tmpdir(), "import-live-test-"));
   const accounts = makeAccounts(5);
-  const withExtraFields = accounts.map((acc) => ({
+  const withCredentialsAndExtras = accounts.map((acc, idx) => ({
     ...acc,
-    passwordScrypt: "DO-NOT-SEND-IN-PHASE-3",
+    passwordScrypt: makeScryptHash(`main-${idx}`),
+    ...(idx % 2 === 0
+      ? {
+          appPasswords: makeAppPasswords(acc.did, 2).map((app) => ({
+            ...app,
+            extraAppField: "ignored",
+          })),
+        }
+      : {}),
     extraField: "ignored",
   }));
   const expectedDigest = computeManifestDigest(accounts);
   const { filePath } = writeManifestFile(
     dir,
     "export.json",
-    withExtraFields,
+    withCredentialsAndExtras,
     expectedDigest,
   );
 
@@ -361,6 +609,16 @@ test("CLI executes chunked live import, projects 6 canonical fields, forwards tr
     assert.equal(result.stdout.includes("@example.test"), false);
     assert.equal(result.stdout.includes(".example.test"), false);
     assert.equal(result.stdout.includes("super-secret-admin-pw"), false);
+    assert.equal(
+      result.stdout.includes(withCredentialsAndExtras[0].passwordScrypt),
+      false,
+    );
+    assert.equal(
+      result.stdout.includes(
+        withCredentialsAndExtras[0].appPasswords[0].passwordScrypt,
+      ),
+      false,
+    );
 
     assert.equal(calls.length, 5);
     assert.equal(
@@ -381,16 +639,21 @@ test("CLI executes chunked live import, projects 6 canonical fields, forwards tr
       sentBatches.map((b) => b.length),
       [2, 2, 1],
     );
-    for (const batch of sentBatches) {
-      for (const item of batch) {
-        assert.deepEqual(Object.keys(item).sort(), [
-          "createdAt",
-          "did",
-          "email",
-          "emailConfirmedAt",
-          "handle",
-          "status",
-        ]);
+    const forwardedByDid = new Map(
+      sentBatches.flat().map((item) => [item.did, item]),
+    );
+    for (const [idx, source] of withCredentialsAndExtras.entries()) {
+      const forwarded = forwardedByDid.get(source.did);
+      assert.ok(forwarded);
+      assert.equal("extraField" in forwarded, false);
+      assert.equal(forwarded.passwordScrypt, source.passwordScrypt);
+      if (idx % 2 === 0) {
+        assert.deepEqual(
+          forwarded.appPasswords,
+          makeAppPasswords(source.did, 2),
+        );
+      } else {
+        assert.equal("appPasswords" in forwarded, false);
       }
     }
     assert.deepEqual(calls[4].body, {

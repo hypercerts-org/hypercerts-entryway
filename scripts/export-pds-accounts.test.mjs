@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
@@ -9,6 +10,7 @@ import Database from "better-sqlite3";
 import {
   canonicalJson,
   computeManifestDigest,
+  expectedAppPasswordSalt,
   exportAccountsFromPdsHttp,
   exportAccountsFromSqlite,
   isValidImportDid,
@@ -517,6 +519,441 @@ test("parseExportArgs and writeExportFileAtomic enforce required flags and mode 
     const outPath = join(dir, "out.json");
     writeExportFileAtomic(outPath, { ok: true });
     assert.equal(statSync(outPath).mode & 0o777, 0o600);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeScryptHash(seed, saltOverride) {
+  const salt =
+    saltOverride ??
+    createHash("sha256")
+      .update(seed, "utf8")
+      .digest()
+      .subarray(0, 16)
+      .toString("hex");
+  const digestA = createHash("sha256")
+    .update(`${seed}:a`, "utf8")
+    .digest("hex");
+  const digestB = createHash("sha256")
+    .update(`${seed}:b`, "utf8")
+    .digest("hex");
+  return `${salt}:${digestA}${digestB}`;
+}
+
+function createStockPdsSqliteWithAppPasswords(dbPath, rows, appRows) {
+  createStockPdsSqlite(dbPath, rows);
+  const db = new Database(dbPath);
+  db.exec(`
+    CREATE TABLE app_password (
+      did TEXT NOT NULL,
+      name TEXT NOT NULL,
+      passwordScrypt TEXT NOT NULL,
+      createdAt TEXT NOT NULL,
+      privileged INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (did, name)
+    );
+  `);
+  const insertApp = db.prepare(
+    "INSERT INTO app_password (did, name, passwordScrypt, createdAt, privileged) VALUES (?, ?, ?, ?, ?)",
+  );
+  for (const app of appRows) {
+    insertApp.run(
+      app.did,
+      app.name,
+      app.passwordScrypt,
+      app.createdAt,
+      app.privileged,
+    );
+  }
+  db.close();
+}
+
+test("SQLite export supports --include-passwords and --include-app-passwords with 0/1 privileged mapping, 0600, stderr warning, identical manifestDigest, and zero stdout leakage", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "export-credentials-test-"));
+  try {
+    const sqlitePath = join(dir, "account.sqlite");
+    const aliceMainHash = makeScryptHash("alice-main");
+    const bobMainHash = makeScryptHash("bob-main");
+    const aliceAppSalt = expectedAppPasswordSalt(DID_ALICE);
+    const aliceCliHash = makeScryptHash("alice-cli", aliceAppSalt);
+    const aliceBotHash = makeScryptHash("alice-bot", aliceAppSalt);
+
+    createStockPdsSqliteWithAppPasswords(
+      sqlitePath,
+      [
+        {
+          did: DID_ALICE,
+          handle: "alice.example.test",
+          email: "alice@example.test",
+          emailConfirmedAt: CONFIRMED_AT,
+          passwordScrypt: aliceMainHash,
+        },
+        {
+          did: DID_BOB_1,
+          handle: "bob.example.test",
+          email: "bob@example.test",
+          emailConfirmedAt: null,
+          passwordScrypt: bobMainHash,
+        },
+      ],
+      [
+        {
+          did: DID_ALICE,
+          name: "  cli-app  ",
+          passwordScrypt: aliceCliHash,
+          createdAt: "2026-01-16T00:00:00.000Z",
+          privileged: 1,
+        },
+        {
+          did: DID_ALICE,
+          name: "bot-app",
+          passwordScrypt: aliceBotHash,
+          createdAt: "2026-01-15T13:00:00.000Z",
+          privileged: 0,
+        },
+      ],
+    );
+
+    const metadataOut = join(dir, "meta.json");
+    const metaRes = await runNodeCli([
+      EXPORT_SCRIPT,
+      "--sqlite",
+      sqlitePath,
+      "--service-did",
+      DID_WEB_VALID,
+      "--public-url",
+      "https://pds.example.test",
+      "--out",
+      metadataOut,
+    ]);
+    assert.equal(metaRes.status, 0, metaRes.stderr);
+    assert.equal(metaRes.stderr, "");
+    const metaExport = JSON.parse(readFileSync(metadataOut, "utf8"));
+
+    const passwordsOut = join(dir, "passwords.json");
+    const pwRes = await runNodeCli([
+      EXPORT_SCRIPT,
+      "--sqlite",
+      sqlitePath,
+      "--service-did",
+      DID_WEB_VALID,
+      "--public-url",
+      "https://pds.example.test",
+      "--out",
+      passwordsOut,
+      "--include-passwords",
+    ]);
+    assert.equal(pwRes.status, 0, pwRes.stderr);
+    assert.match(pwRes.stderr, /0600/);
+    assert.match(pwRes.stderr, /password hashes/i);
+    assert.match(pwRes.stderr, /delete/i);
+    assert.equal(statSync(passwordsOut).mode & 0o777, 0o600);
+    assert.equal(pwRes.stdout.includes(aliceMainHash), false);
+    assert.equal(pwRes.stdout.includes(bobMainHash), false);
+    assert.equal(pwRes.stdout.includes("@example.test"), false);
+    const pwExport = JSON.parse(readFileSync(passwordsOut, "utf8"));
+    assert.equal(pwExport.manifestDigest, metaExport.manifestDigest);
+    assert.equal(pwExport.accounts[0].passwordScrypt, aliceMainHash);
+    assert.equal(pwExport.accounts[0].appPasswords, undefined);
+    assert.equal(pwExport.accounts[1].passwordScrypt, bobMainHash);
+
+    const appsOut = join(dir, "apps.json");
+    const appRes = await runNodeCli([
+      EXPORT_SCRIPT,
+      "--sqlite",
+      sqlitePath,
+      "--service-did",
+      DID_WEB_VALID,
+      "--public-url",
+      "https://pds.example.test",
+      "--out",
+      appsOut,
+      "--include-app-passwords",
+    ]);
+    assert.equal(appRes.status, 0, appRes.stderr);
+    assert.match(appRes.stderr, /0600/);
+    assert.equal(statSync(appsOut).mode & 0o777, 0o600);
+    assert.equal(appRes.stdout.includes(aliceCliHash), false);
+    assert.equal(appRes.stdout.includes(aliceBotHash), false);
+    assert.equal(appRes.stdout.includes("@example.test"), false);
+    const appsExport = JSON.parse(readFileSync(appsOut, "utf8"));
+    assert.equal(appsExport.manifestDigest, metaExport.manifestDigest);
+    assert.equal(appsExport.accounts[0].passwordScrypt, undefined);
+    assert.deepEqual(appsExport.accounts[0].appPasswords, [
+      {
+        name: "bot-app",
+        passwordScrypt: aliceBotHash,
+        createdAt: "2026-01-15T13:00:00.000Z",
+        privileged: false,
+      },
+      {
+        name: "cli-app",
+        passwordScrypt: aliceCliHash,
+        createdAt: "2026-01-16T00:00:00.000Z",
+        privileged: true,
+      },
+    ]);
+    assert.equal(appsExport.accounts[1].appPasswords, undefined);
+
+    const bothOut = join(dir, "both.json");
+    const bothRes = await runNodeCli([
+      EXPORT_SCRIPT,
+      "--sqlite",
+      sqlitePath,
+      "--service-did",
+      DID_WEB_VALID,
+      "--public-url",
+      "https://pds.example.test",
+      "--out",
+      bothOut,
+      "--include-passwords",
+      "--include-app-passwords",
+    ]);
+    assert.equal(bothRes.status, 0, bothRes.stderr);
+    assert.match(bothRes.stderr, /0600/);
+    assert.equal(statSync(bothOut).mode & 0o777, 0o600);
+    assert.equal(bothRes.stdout.includes(aliceMainHash), false);
+    assert.equal(bothRes.stdout.includes(aliceCliHash), false);
+    const bothExport = JSON.parse(readFileSync(bothOut, "utf8"));
+    assert.equal(bothExport.manifestDigest, metaExport.manifestDigest);
+    assert.equal(bothExport.accounts[0].passwordScrypt, aliceMainHash);
+    assert.equal(bothExport.accounts[0].appPasswords.length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseExportArgs and CLI refuse --include-passwords and --include-app-passwords with --pds-url", async () => {
+  assert.throws(
+    () =>
+      parseExportArgs([
+        "--pds-url",
+        "https://pds.example.test",
+        "--out",
+        "a.json",
+        "--include-passwords",
+      ]),
+    /--sqlite mode/,
+  );
+  assert.throws(
+    () =>
+      parseExportArgs([
+        "--pds-url",
+        "https://pds.example.test",
+        "--out",
+        "a.json",
+        "--include-app-passwords",
+      ]),
+    /--sqlite mode/,
+  );
+
+  const parsed = parseExportArgs([
+    "--sqlite",
+    "a.db",
+    "--service-did",
+    DID_WEB_VALID,
+    "--public-url",
+    "https://pds.example.test",
+    "--out",
+    "a.json",
+    "--include-passwords",
+    "--include-app-passwords",
+  ]);
+  assert.equal(parsed.includePasswords, true);
+  assert.equal(parsed.includeAppPasswords, true);
+
+  const cliRes = await runNodeCli(
+    [
+      EXPORT_SCRIPT,
+      "--pds-url",
+      "https://pds.example.test",
+      "--out",
+      "a.json",
+      "--include-passwords",
+    ],
+    { ...process.env, PDS_ADMIN_PASSWORD: "secret" },
+  );
+  assert.notEqual(cliRes.status, 0);
+  assert.match(cliRes.stderr, /--sqlite mode/);
+});
+
+test("SQLite credential export rejects malformed hashes, wrong-salt app passwords, and invalid metadata without leaking hashes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "export-bad-creds-test-"));
+  try {
+    const malformedMainPath = join(dir, "bad-main.sqlite");
+    const secretBadMain = "MALFORMED-MAIN-SECRET-HASH";
+    createStockPdsSqlite(malformedMainPath, [
+      {
+        did: DID_ALICE,
+        handle: "alice.example.test",
+        email: "alice@example.test",
+        emailConfirmedAt: CONFIRMED_AT,
+        passwordScrypt: secretBadMain,
+      },
+    ]);
+    const badMainRes = await runNodeCli([
+      EXPORT_SCRIPT,
+      "--sqlite",
+      malformedMainPath,
+      "--service-did",
+      DID_WEB_VALID,
+      "--public-url",
+      "https://pds.example.test",
+      "--out",
+      join(dir, "out1.json"),
+      "--include-passwords",
+    ]);
+    assert.notEqual(badMainRes.status, 0);
+    assert.equal(badMainRes.stderr.includes(secretBadMain), false);
+    assert.equal(badMainRes.stderr.includes("alice@example.test"), false);
+    assert.equal(badMainRes.stdout, "");
+
+    const wrongSaltPath = join(dir, "wrong-salt.sqlite");
+    const wrongSaltHash = makeScryptHash(
+      "alice-app",
+      expectedAppPasswordSalt(DID_BOB_1),
+    );
+    createStockPdsSqliteWithAppPasswords(
+      wrongSaltPath,
+      [
+        {
+          did: DID_ALICE,
+          handle: "alice.example.test",
+          email: "alice@example.test",
+          emailConfirmedAt: CONFIRMED_AT,
+          passwordScrypt: makeScryptHash("alice-main"),
+        },
+      ],
+      [
+        {
+          did: DID_ALICE,
+          name: "cli",
+          passwordScrypt: wrongSaltHash,
+          createdAt: CREATED_AT,
+          privileged: 0,
+        },
+      ],
+    );
+    const wrongSaltRes = await runNodeCli([
+      EXPORT_SCRIPT,
+      "--sqlite",
+      wrongSaltPath,
+      "--service-did",
+      DID_WEB_VALID,
+      "--public-url",
+      "https://pds.example.test",
+      "--out",
+      join(dir, "out2.json"),
+      "--include-app-passwords",
+    ]);
+    assert.notEqual(wrongSaltRes.status, 0);
+    assert.equal(wrongSaltRes.stderr.includes(wrongSaltHash), false);
+    assert.equal(wrongSaltRes.stderr.includes("alice@example.test"), false);
+
+    const dupNamePath = join(dir, "dup-name.sqlite");
+    const aliceSalt = expectedAppPasswordSalt(DID_ALICE);
+    createStockPdsSqliteWithAppPasswords(
+      dupNamePath,
+      [
+        {
+          did: DID_ALICE,
+          handle: "alice.example.test",
+          email: "alice@example.test",
+          emailConfirmedAt: CONFIRMED_AT,
+        },
+      ],
+      [
+        {
+          did: DID_ALICE,
+          name: "cli",
+          passwordScrypt: makeScryptHash("one", aliceSalt),
+          createdAt: CREATED_AT,
+          privileged: 0,
+        },
+        {
+          did: DID_ALICE,
+          name: " cli ",
+          passwordScrypt: makeScryptHash("two", aliceSalt),
+          createdAt: "2026-01-15T12:01:00.000Z",
+          privileged: 1,
+        },
+      ],
+    );
+    assert.throws(
+      () =>
+        exportAccountsFromSqlite({
+          sqlitePath: dupNamePath,
+          serviceDid: DID_WEB_VALID,
+          publicUrl: "https://pds.example.test",
+          includeAppPasswords: true,
+        }),
+      /Duplicate app password name/,
+    );
+
+    const ctrlNamePath = join(dir, "ctrl-name.sqlite");
+    createStockPdsSqliteWithAppPasswords(
+      ctrlNamePath,
+      [
+        {
+          did: DID_ALICE,
+          handle: "alice.example.test",
+          email: "alice@example.test",
+          emailConfirmedAt: CONFIRMED_AT,
+        },
+      ],
+      [
+        {
+          did: DID_ALICE,
+          name: "bad\x7fname",
+          passwordScrypt: makeScryptHash("one", aliceSalt),
+          createdAt: CREATED_AT,
+          privileged: 0,
+        },
+      ],
+    );
+    assert.throws(
+      () =>
+        exportAccountsFromSqlite({
+          sqlitePath: ctrlNamePath,
+          serviceDid: DID_WEB_VALID,
+          publicUrl: "https://pds.example.test",
+          includeAppPasswords: true,
+        }),
+      /Invalid app password name/,
+    );
+
+    const badPrivPath = join(dir, "bad-priv.sqlite");
+    createStockPdsSqliteWithAppPasswords(
+      badPrivPath,
+      [
+        {
+          did: DID_ALICE,
+          handle: "alice.example.test",
+          email: "alice@example.test",
+          emailConfirmedAt: CONFIRMED_AT,
+        },
+      ],
+      [
+        {
+          did: DID_ALICE,
+          name: "cli",
+          passwordScrypt: makeScryptHash("one", aliceSalt),
+          createdAt: CREATED_AT,
+          privileged: 2,
+        },
+      ],
+    );
+    assert.throws(
+      () =>
+        exportAccountsFromSqlite({
+          sqlitePath: badPrivPath,
+          serviceDid: DID_WEB_VALID,
+          publicUrl: "https://pds.example.test",
+          includeAppPasswords: true,
+        }),
+      /privileged/,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

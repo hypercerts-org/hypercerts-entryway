@@ -3,6 +3,13 @@ export type PdsImportAccountStatus = "active" | "deactivated";
 export type PdsImportItemResultOutcome =
   "imported" | "already-imported" | "conflict" | "invalid";
 
+export interface PdsImportAppPasswordInput {
+  name: string;
+  passwordScrypt: string;
+  createdAt: string;
+  privileged: boolean;
+}
+
 export interface PdsImportAccountInput {
   did: string;
   handle: string;
@@ -10,6 +17,8 @@ export interface PdsImportAccountInput {
   emailConfirmedAt: string | null;
   status: PdsImportAccountStatus;
   createdAt: string;
+  passwordScrypt?: string | undefined;
+  appPasswords?: readonly PdsImportAppPasswordInput[] | undefined;
 }
 
 export interface PdsImportSession {
