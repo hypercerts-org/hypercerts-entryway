@@ -8,6 +8,8 @@ import { eq } from "drizzle-orm";
 import { openTestDatabase } from "../support/database-fixture.mjs";
 import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
+import { createPdsOutboundCheckStore } from "../../dist/src/database/drizzle/pds-registry-checks.js";
+import { createPdsEnrollment } from "../../dist/src/database/drizzle/pds-registry-enrollment.js";
 import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.js";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
@@ -1881,4 +1883,209 @@ test("retirement status reads blocked before the release, mapped after it, unmap
     (await get(f.serving, statusPath("nowhere"), f.admin)).status,
     404,
   );
+});
+
+test("legacy attest accepts emptyStock, rejects mixed keys, and supports existing-stock with trustUnconfirmedEmails false and true", async (t) => {
+  const db = await openTestDatabase();
+  t.after(() => db.close());
+  const publicKey = createECDH("secp256k1");
+  publicKey.generateKeys();
+  const config = {
+    issuer: "https://entryway.example",
+    serviceDid: "did:web:entryway.example",
+    jwtPublicHex: publicKey.getPublicKey("hex", "compressed"),
+    plcRotationKeyDid: (await Secp256k1Keypair.create()).did(),
+    adminPassword: "global-fixture",
+  };
+  const keyring = parsePdsRegistryKeyring({
+    activeKeyId: "test",
+    keys: { test: randomBytes(32).toString("base64") },
+  });
+  const trust = () => pdsPublicTrust(config);
+  const registry = createPdsRegistry(db, keyring, trust);
+  const checks = createPdsOutboundCheckStore(db, trust, () => "policy");
+  const enrollment = createPdsEnrollment(db, registry, checks);
+  const { admin } = await createProtocolRouting({
+    config,
+    db,
+    accounts: { get: async () => null },
+  });
+  const app = express();
+  app.use(express.json());
+  mountPdsRegistryRoutes({
+    app,
+    config,
+    registry,
+    keyring,
+    checks,
+    outboundCheck: async () => passingRegistryObservation,
+    enrollment,
+    keyStatus: () => pdsRegistryKeyStatus(db, keyring),
+    admin,
+  });
+  // eslint-disable-next-line no-unused-vars -- Express requires four error-handler arguments.
+  app.use((error, _req, res, _next) =>
+    res
+      .status(error.status ?? 500)
+      .json({ error: error.error ?? "Internal", message: error.message }),
+  );
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const basic = (password) =>
+    `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`;
+  const call = async (path, body, password = config.adminPassword) => {
+    const response = await fetch(`${origin}${path}`, {
+      method: body === undefined ? "GET" : "POST",
+      headers: {
+        ...(password ? { authorization: basic(password) } : {}),
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const text = await response.text();
+    return { status: response.status, body: text ? JSON.parse(text) : null };
+  };
+  const stageAndCheck = async (hostId, order) => {
+    const staged = await call("/admin/pds-registry/hosts", {
+      host: {
+        hostId,
+        serviceDid: `did:web:${hostId}.example`,
+        publicUrl: `https://${hostId}.example`,
+        internalUrl: `https://${hostId}.internal.example`,
+        order,
+      },
+      credentials: {
+        outboundPassword: randomBytes(24).toString("base64url"),
+        inboundToken: randomBytes(32).toString("base64url"),
+      },
+      expectedRevision: 0,
+      idempotencyKey: `stage-${hostId}`,
+    });
+    assert.equal(staged.status, 200);
+    const checked = await call(`/admin/pds-registry/hosts/${hostId}/check`, {
+      expectedRevision: 1,
+    });
+    assert.equal(checked.status, 200);
+    return checked.body.outbound.last.receiptId;
+  };
+
+  const legacyReceipt = await stageAndCheck("host-legacy", 1);
+  const untrustedReceipt = await stageAndCheck("host-untrusted", 2);
+  const trustedReceipt = await stageAndCheck("host-trusted", 3);
+
+  const legacyBody = {
+    revision: 1,
+    receiptId: legacyReceipt,
+    idempotencyKey: "attest-legacy-1",
+    emptyStock: true,
+    manifestApplied: true,
+    callbackCredentialApplied: true,
+    restartedBeforeCheck: true,
+  };
+  assert.equal(
+    (await call("/admin/pds-registry/hosts/host-legacy/attest", legacyBody, ""))
+      .status,
+    401,
+  );
+  for (const badBody of [
+    { ...legacyBody, onboardingMode: "existing-stock" },
+    { ...legacyBody, exportDigest: "a".repeat(64) },
+    { ...legacyBody, trustUnconfirmedEmails: false },
+    { ...legacyBody, emptyStock: false },
+    { ...legacyBody, hostId: "host-legacy" },
+    { ...legacyBody, extra: true },
+  ]) {
+    const refused = await call(
+      "/admin/pds-registry/hosts/host-legacy/attest",
+      badBody,
+    );
+    assert.deepEqual(
+      [refused.status, refused.body.error],
+      [400, "InvalidRequest"],
+      JSON.stringify(badBody),
+    );
+  }
+  const legacyOk = await call(
+    "/admin/pds-registry/hosts/host-legacy/attest",
+    legacyBody,
+  );
+  assert.equal(legacyOk.status, 200);
+  assert.equal(legacyOk.body.onboardingMode, "empty-stock");
+
+  const existingBase = {
+    revision: 1,
+    receiptId: untrustedReceipt,
+    idempotencyKey: "attest-existing-untrusted",
+    onboardingMode: "existing-stock",
+    exportDigest: "a".repeat(64),
+    expectedAccountCount: 3,
+    manifestApplied: true,
+    callbackCredentialApplied: true,
+    restartedBeforeCheck: true,
+  };
+  for (const badBody of [
+    { ...existingBase, emptyStock: true },
+    { ...existingBase, exportDigest: "bad-digest" },
+    { ...existingBase, expectedAccountCount: 0 },
+    { ...existingBase, expectedAccountCount: 1.5 },
+    { ...existingBase, trustUnconfirmedEmails: "true" },
+    { ...existingBase, onboardingMode: "unknown" },
+    { ...existingBase, hostId: "host-untrusted" },
+    { ...existingBase, extra: true },
+  ]) {
+    const refused = await call(
+      "/admin/pds-registry/hosts/host-untrusted/attest",
+      badBody,
+    );
+    assert.deepEqual(
+      [refused.status, refused.body.error],
+      [400, "InvalidRequest"],
+      JSON.stringify(badBody),
+    );
+  }
+
+  const untrustedOk = await call(
+    "/admin/pds-registry/hosts/host-untrusted/attest",
+    { ...existingBase, trustUnconfirmedEmails: false },
+  );
+  assert.equal(untrustedOk.status, 200);
+  assert.equal(untrustedOk.body.onboardingMode, "existing-stock");
+  assert.equal(untrustedOk.body.trustUnconfirmedEmails, false);
+  assert.equal(untrustedOk.body.exportDigest, "a".repeat(64));
+  assert.equal(untrustedOk.body.expectedAccountCount, 3);
+  const untrustedShown = await call("/admin/pds-registry/hosts/host-untrusted");
+  assert.equal(untrustedShown.status, 200);
+  assert.equal(
+    untrustedShown.body.attestation.onboardingMode,
+    "existing-stock",
+  );
+  assert.equal(untrustedShown.body.attestation.trustUnconfirmedEmails, false);
+  assert.equal(untrustedShown.body.attestation.expectedAccountCount, 3);
+
+  const trustedOk = await call(
+    "/admin/pds-registry/hosts/host-trusted/attest",
+    {
+      revision: 1,
+      receiptId: trustedReceipt,
+      idempotencyKey: "attest-existing-trusted",
+      onboardingMode: "existing-stock",
+      emptyStock: false,
+      exportDigest: "b".repeat(64),
+      expectedAccountCount: 7,
+      trustUnconfirmedEmails: true,
+      manifestApplied: true,
+      callbackCredentialApplied: true,
+      restartedBeforeCheck: true,
+    },
+  );
+  assert.equal(trustedOk.status, 200);
+  assert.equal(trustedOk.body.onboardingMode, "existing-stock");
+  assert.equal(trustedOk.body.trustUnconfirmedEmails, true);
+  assert.equal(trustedOk.body.exportDigest, "b".repeat(64));
+  assert.equal(trustedOk.body.expectedAccountCount, 7);
+  const trustedShown = await call("/admin/pds-registry/hosts/host-trusted");
+  assert.equal(trustedShown.status, 200);
+  assert.equal(trustedShown.body.attestation.trustUnconfirmedEmails, true);
 });

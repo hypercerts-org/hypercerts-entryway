@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createECDH, randomBytes } from "node:crypto";
+import {
+  createECDH,
+  createHash,
+  generateKeyPairSync,
+  randomBytes,
+} from "node:crypto";
+import http from "node:http";
+import https from "node:https";
+import { Readable } from "node:stream";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import express from "express";
 import { openTestDatabase } from "../support/database-fixture.mjs";
@@ -19,6 +27,12 @@ import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.j
 import { createPdsRetention } from "../../dist/src/database/drizzle/pds-retention.js";
 import { readRetirementBlockers } from "../../dist/src/database/drizzle/pds-retirement-blockers.js";
 import { pdsRegistryKeyStatus } from "../../dist/src/database/pds-registry-bootstrap.js";
+import { createLifecycle } from "../../dist/src/http/lifecycle.js";
+import { createRegistryBootstrap } from "../../dist/src/compose-registry-bootstrap.mjs";
+import { createApp } from "../../dist/src/app.mjs";
+import { createMailFeature } from "../../dist/src/mail/create-mail.js";
+import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
+import { canonicalJson } from "../../dist/src/plc/canonical.js";
 import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
 import { mountAdminFeature } from "../../dist/src/features/admin/index.js";
 import { snapshotPdsRegistryVerifier } from "../../dist/src/pds/registry-targets.mjs";
@@ -1265,4 +1279,1259 @@ test("admin interface validates and applies the sign-in code policy", async (t) 
   const updated = await (await read("/admin/clients")).text();
   assert.match(updated, /data-testid="otp-policy-status"[^>]*>\s*6\s+digits/);
   assert.match(updated, /<option value="numeric" selected/);
+});
+
+const IMPORT_BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
+
+function importDid(seed) {
+  let value = seed;
+  let suffix = "";
+  for (let i = 0; i < 24; i += 1) {
+    suffix = IMPORT_BASE32[value & 31] + suffix;
+    value = Math.floor(value / 32);
+  }
+  return `did:plc:${suffix}`;
+}
+
+function makeImportAccount(seed, overrides = {}) {
+  return {
+    did: importDid(seed),
+    handle: `import-${seed}.example.test`,
+    email: `import-${seed}@example.test`,
+    emailConfirmedAt: "2026-01-02T00:00:00.000Z",
+    status: "active",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function manifestDigestFor(accounts) {
+  return createHash("sha256")
+    .update(canonicalJson(accounts), "utf8")
+    .digest("hex");
+}
+
+function requestHost(
+  server,
+  { method = "GET", path, headers = {}, body } = {},
+) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: server.address().port,
+        path,
+        method,
+        headers: {
+          host: "entryway.example.test",
+          ...headers,
+        },
+      },
+      (res) => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          text += chunk;
+        });
+        res.on("end", () =>
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            text,
+            json: () => (text ? JSON.parse(text) : null),
+          }),
+        );
+      },
+    );
+    req.on("error", reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
+
+function mergeSetCookies(jar, headers) {
+  const values = headers["set-cookie"];
+  if (!Array.isArray(values)) return;
+  for (const raw of values) {
+    const first = raw.split(";")[0];
+    const idx = first.indexOf("=");
+    if (idx > 0) {
+      const k = first.slice(0, idx).trim();
+      const v = first.slice(idx + 1).trim();
+      if (v) jar[k] = v;
+      else delete jar[k];
+    }
+  }
+}
+
+test("attestPdsHost and POST /admin/pds/:hostId/attest support emptyStock, existing-stock (trustUnconfirmedEmails false/true), and reject mixed keys", async (t) => {
+  const { origin, config, loginAs } = await createAdminHarness(t);
+  const basic = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+  const xrpcPost = async (name, body) => {
+    const res = await fetch(
+      `${origin}/xrpc/org.hypercerts.entryway.admin.${name}`,
+      {
+        method: "POST",
+        headers: {
+          authorization: basic,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      },
+    );
+    return { status: res.status, body: await res.json() };
+  };
+  const stageAndCheck = async (hostId, order) => {
+    const staged = await xrpcPost("stagePdsHost", {
+      host: {
+        hostId,
+        serviceDid: `did:web:${hostId}.example`,
+        publicUrl: `https://${hostId}.example`,
+        internalUrl: `https://${hostId}.internal.example`,
+        order,
+      },
+      credentials: {
+        outboundPassword: randomBytes(24).toString("base64url"),
+        inboundToken: randomBytes(32).toString("base64url"),
+      },
+      expectedRevision: 0,
+      idempotencyKey: `stage-${hostId}`,
+    });
+    assert.equal(staged.status, 200);
+    const checked = await xrpcPost("checkPdsHost", {
+      hostId,
+      expectedRevision: 1,
+    });
+    assert.equal(checked.status, 200);
+    return checked.body.outbound.last.receiptId;
+  };
+
+  const legacyReceipt = await stageAndCheck("stock-empty", 1);
+  const untrustedReceipt = await stageAndCheck("stock-untrusted", 2);
+  const trustedReceipt = await stageAndCheck("stock-trusted", 3);
+  const formUntrustedReceipt = await stageAndCheck("form-untrusted", 4);
+  const formTrustedReceipt = await stageAndCheck("form-trusted", 5);
+
+  const legacyBase = {
+    hostId: "stock-empty",
+    revision: 1,
+    receiptId: legacyReceipt,
+    idempotencyKey: "attest-empty",
+    emptyStock: true,
+    manifestApplied: true,
+    callbackCredentialApplied: true,
+    restartedBeforeCheck: true,
+  };
+  const existingBase = {
+    hostId: "stock-untrusted",
+    revision: 1,
+    receiptId: untrustedReceipt,
+    idempotencyKey: "attest-existing-untrusted",
+    onboardingMode: "existing-stock",
+    exportDigest: "a".repeat(64),
+    expectedAccountCount: 4,
+    manifestApplied: true,
+    callbackCredentialApplied: true,
+    restartedBeforeCheck: true,
+  };
+
+  for (const invalidBody of [
+    { ...legacyBase, onboardingMode: "existing-stock" },
+    { ...legacyBase, exportDigest: "a".repeat(64) },
+    { ...legacyBase, trustUnconfirmedEmails: false },
+    { ...legacyBase, emptyStock: false },
+    { ...existingBase, emptyStock: true },
+    { ...existingBase, onboardingMode: "custom" },
+    { ...existingBase, exportDigest: "not-sha256" },
+    { ...existingBase, expectedAccountCount: 0 },
+    { ...existingBase, trustUnconfirmedEmails: "true" },
+    { ...existingBase, extra: true },
+  ]) {
+    const res = await xrpcPost("attestPdsHost", invalidBody);
+    assert.deepEqual(
+      [res.status, res.body.error],
+      [400, "InvalidRequest"],
+      JSON.stringify(invalidBody),
+    );
+  }
+
+  const legacyOk = await xrpcPost("attestPdsHost", legacyBase);
+  assert.equal(legacyOk.status, 200);
+  assert.equal(legacyOk.body.onboardingMode, "empty-stock");
+
+  const legacyExplicit = await xrpcPost("attestPdsHost", {
+    ...legacyBase,
+    onboardingMode: "empty-stock",
+  });
+  assert.equal(legacyExplicit.status, 200);
+  assert.equal(legacyExplicit.body.onboardingMode, "empty-stock");
+
+  const existingUntrusted = await xrpcPost("attestPdsHost", {
+    ...existingBase,
+    trustUnconfirmedEmails: false,
+  });
+  assert.equal(existingUntrusted.status, 200);
+  assert.equal(existingUntrusted.body.onboardingMode, "existing-stock");
+  assert.equal(existingUntrusted.body.trustUnconfirmedEmails, false);
+  assert.equal(existingUntrusted.body.expectedAccountCount, 4);
+
+  const existingTrusted = await xrpcPost("attestPdsHost", {
+    hostId: "stock-trusted",
+    revision: 1,
+    receiptId: trustedReceipt,
+    idempotencyKey: "attest-existing-trusted",
+    onboardingMode: "existing-stock",
+    emptyStock: false,
+    exportDigest: "b".repeat(64),
+    expectedAccountCount: 9,
+    trustUnconfirmedEmails: true,
+    manifestApplied: true,
+    callbackCredentialApplied: true,
+    restartedBeforeCheck: true,
+  });
+  assert.equal(existingTrusted.status, 200);
+  assert.equal(existingTrusted.body.onboardingMode, "existing-stock");
+  assert.equal(existingTrusted.body.trustUnconfirmedEmails, true);
+  assert.equal(existingTrusted.body.expectedAccountCount, 9);
+
+  // SSR detail page & HTML form POST /admin/pds/:hostId/attest
+  const { jar } = await loginAs("alice.example.test");
+  const detailHtml = await (
+    await fetch(`${origin}/admin/pds/form-untrusted`, {
+      headers: { cookie: cookieHeader(jar) },
+    })
+  ).text();
+  assert.match(detailHtml, /data-testid="existing-stock-attest-section"/);
+  assert.match(detailHtml, /data-testid="trust-unconfirmed-warning"/);
+  assert.match(detailHtml, /name="emptyStock"/);
+  const csrf = extractHiddenInput(detailHtml, "csrf");
+
+  const postAttestForm = (hostId, fields) =>
+    fetch(`${origin}/admin/pds/${hostId}/attest`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: cookieHeader(jar),
+      },
+      body: new URLSearchParams({ csrf, ...fields }),
+      redirect: "manual",
+    });
+
+  const invalidModeForm = await postAttestForm("form-untrusted", {
+    revision: "1",
+    receiptId: formUntrustedReceipt,
+    onboardingMode: "invalid-mode",
+    manifestApplied: "true",
+    callbackCredentialApplied: "true",
+    restartedBeforeCheck: "true",
+  });
+  assert.equal(invalidModeForm.status, 303);
+  assert.match(invalidModeForm.headers.get("location"), /[?&]error=/);
+
+  const untrustedForm = await postAttestForm("form-untrusted", {
+    revision: "1",
+    receiptId: formUntrustedReceipt,
+    onboardingMode: "existing-stock",
+    exportDigest: "c".repeat(64),
+    expectedAccountCount: "5",
+    manifestApplied: "true",
+    callbackCredentialApplied: "true",
+    restartedBeforeCheck: "true",
+  });
+  assert.equal(untrustedForm.status, 303);
+  assert.match(untrustedForm.headers.get("location"), /[?&]notice=Attestation/);
+
+  const trustedForm = await postAttestForm("form-trusted", {
+    revision: "1",
+    receiptId: formTrustedReceipt,
+    onboardingMode: "existing-stock",
+    exportDigest: "d".repeat(64),
+    expectedAccountCount: "6",
+    trustUnconfirmedEmails: "true",
+    manifestApplied: "true",
+    callbackCredentialApplied: "true",
+    restartedBeforeCheck: "true",
+  });
+  assert.equal(trustedForm.status, 303);
+  assert.match(trustedForm.headers.get("location"), /[?&]notice=Attestation/);
+
+  const readHost = async (hostId) => {
+    const res = await fetch(
+      `${origin}/xrpc/org.hypercerts.entryway.admin.getPdsHost?hostId=${hostId}`,
+      { headers: { authorization: basic } },
+    );
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  const untrustedHost = await readHost("form-untrusted");
+  assert.equal(untrustedHost.attestation.onboardingMode, "existing-stock");
+  assert.equal(untrustedHost.attestation.trustUnconfirmedEmails, false);
+  assert.equal(untrustedHost.attestation.expectedAccountCount, 5);
+  const trustedHost = await readHost("form-trusted");
+  assert.equal(trustedHost.attestation.onboardingMode, "existing-stock");
+  assert.equal(trustedHost.attestation.trustUnconfirmedEmails, true);
+  assert.equal(trustedHost.attestation.expectedAccountCount, 6);
+});
+
+test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bootstrap and registry-serving modes", async (t) => {
+  const db = await openTestDatabase();
+  const rotation = await Secp256k1Keypair.create({ exportable: true });
+  const offline = await Secp256k1Keypair.create();
+  const jwtJwk = {
+    ...generateKeyPairSync("ec", { namedCurve: "secp256k1" }).privateKey.export(
+      {
+        format: "jwk",
+      },
+    ),
+    alg: "ES256K",
+  };
+  const config = {
+    issuer: "https://entryway.example.test",
+    serviceDid: "did:web:entryway.example.test",
+    clientUrl: "https://client.example.test",
+    handleDomains: [".example.test"],
+    plcUrl: "https://plc.example.test",
+    jwtJwk,
+    jwtPublicHex: `04${Buffer.from(jwtJwk.x, "base64url").toString("hex")}${Buffer.from(jwtJwk.y, "base64url").toString("hex")}`,
+    plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
+    plcRotationKeyDid: rotation.did(),
+    plcRecoveryKeyDid: offline.did(),
+    dpopSecret: randomBytes(32).toString("hex"),
+    betterAuthSecret: randomBytes(32).toString("hex"),
+    adminPassword: randomBytes(32).toString("base64url"),
+    adminSeedDid: SEED_DID,
+    database: { mode: "single-node" },
+    mail: {
+      host: "mail.invalid",
+      port: 25,
+      sender: "noreply@entryway.example.test",
+    },
+    pdsHealth: { intervalMs: 30000, timeoutMs: 3000 },
+  };
+  const keyring = parsePdsRegistryKeyring({
+    activeKeyId: "test",
+    keys: { test: randomBytes(32).toString("base64") },
+  });
+  const hosts = ["pds-a", "pds-b"];
+  const verifierTargets = new Map(
+    hosts.flatMap((id) => [
+      [`https://${id}.example`, ["127.0.0.1"]],
+      [`https://${id}.internal.example`, ["127.0.0.1"]],
+    ]),
+  );
+  const verifier = {
+    targets: verifierTargets,
+    ca: Buffer.from(
+      "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n",
+    ),
+  };
+  const pendingOAuth = new Map();
+  const adminOAuthAdapter = {
+    clientMetadata: {
+      client_id: `${config.issuer}/admin/oauth/client-metadata.json`,
+      client_name: "Entryway Admin",
+      client_uri: `${config.issuer}/admin`,
+      redirect_uris: [`${config.issuer}/admin/oauth/callback`],
+      scope: "atproto",
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      application_type: "web",
+      token_endpoint_auth_method: "none",
+      dpop_bound_access_tokens: true,
+    },
+    async authorize(input, opts) {
+      const code = randomBytes(12).toString("base64url");
+      pendingOAuth.set(code, {
+        did: SEED_DID,
+        state: opts?.state ?? null,
+        input,
+      });
+      const url = new URL("https://pds.auth.example/oauth/authorize");
+      url.searchParams.set("code", code);
+      url.searchParams.set("state", opts?.state ?? "");
+      return url;
+    },
+    async callback(params) {
+      const saved = pendingOAuth.get(params.get("code"));
+      if (!saved) throw new Error("InvalidCode");
+      pendingOAuth.delete(params.get("code"));
+      return {
+        session: { did: saved.did, signOut: async () => {} },
+        state: saved.state,
+      };
+    },
+  };
+  const adminHandleResolver = {
+    resolve: async (handle) =>
+      handle === "alice.example.test" ? SEED_DID : undefined,
+  };
+
+  // Mock HTTPS PDS responses for outbound checks and live getAccountInfos verification.
+  const infosByInternalHost = new Map();
+  let verifyCalls = 0;
+  t.mock.method(https, "request", (url, _options, onResponse) => {
+    const parsed = typeof url === "string" ? new URL(url) : url;
+    const req = {
+      write() {},
+      destroy() {},
+      on() {
+        return this;
+      },
+      end() {
+        const hostId = parsed.hostname.split(".")[0];
+        let payload;
+        if (parsed.pathname.endsWith("describeServer")) {
+          payload = { did: `did:web:${hostId}.example` };
+        } else if (parsed.pathname.endsWith("oauth-protected-resource")) {
+          payload = {
+            resource: `https://${hostId}.example`,
+            authorization_servers: [config.issuer],
+          };
+        } else if (parsed.pathname.endsWith("getAccountInfos")) {
+          const dids = parsed.searchParams.getAll("dids");
+          if (dids.length > 0) verifyCalls += 1;
+          const map = infosByInternalHost.get(parsed.hostname) ?? new Map();
+          payload = {
+            infos: dids.map((did) => map.get(did)).filter(Boolean),
+          };
+        } else {
+          payload = {};
+        }
+        const stream = Readable.from([Buffer.from(JSON.stringify(payload))]);
+        stream.statusCode = 200;
+        stream.headers = { "content-type": "application/json" };
+        onResponse(stream);
+      },
+    };
+    return req;
+  });
+
+  const lifecycle = createLifecycle({
+    probe: db.probe,
+    configuration: { probeTimeoutMs: 100, shutdownTimeoutMs: 1000 },
+  });
+  lifecycle.initialize();
+  const runtime = createRegistryBootstrap({
+    config,
+    db,
+    lifecycle,
+    registryKeyring: keyring,
+    registryTargets: verifier,
+    healthContacts: {},
+    workerId: "admin-import-test",
+    adminOAuthAdapter,
+    adminHandleResolver,
+  });
+  await runtime.seedAdmin();
+
+  const servers = [];
+  const listenServer = async (app) => {
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise((resolve) => server.once("listening", resolve));
+    servers.push(server);
+    return server;
+  };
+  t.after(async () => {
+    for (const server of servers) {
+      await new Promise((resolve) => server.close(resolve));
+    }
+    await db.close();
+  });
+
+  const bootstrapServer = await listenServer(runtime.app);
+  const basic = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+
+  const loginOnServer = async (server) => {
+    const jar = {};
+    const loginPage = await requestHost(server, { path: "/admin/login" });
+    assert.equal(loginPage.status, 200);
+    mergeSetCookies(jar, loginPage.headers);
+    const csrf = extractHiddenInput(loginPage.text, "csrf");
+    const postLogin = await requestHost(server, {
+      method: "POST",
+      path: "/admin/login",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: cookieHeader(jar),
+      },
+      body: new URLSearchParams({
+        csrf,
+        handle: "alice.example.test",
+      }).toString(),
+    });
+    assert.equal(postLogin.status, 303);
+    mergeSetCookies(jar, postLogin.headers);
+    const authUrl = new URL(postLogin.headers.location);
+    const cb = await requestHost(server, {
+      path: `/admin/oauth/callback?code=${encodeURIComponent(authUrl.searchParams.get("code"))}&state=${encodeURIComponent(authUrl.searchParams.get("state"))}`,
+      headers: { cookie: cookieHeader(jar) },
+    });
+    assert.equal(cb.status, 303);
+    mergeSetCookies(jar, cb.headers);
+    const home = await requestHost(server, {
+      path: "/admin",
+      headers: { cookie: cookieHeader(jar) },
+    });
+    assert.equal(home.status, 200);
+    return { jar, csrf: extractHiddenInput(home.text, "csrf") };
+  };
+
+  const xrpcCall = (
+    server,
+    method,
+    name,
+    { auth, cookie, csrf, query, body } = {},
+  ) => {
+    const qs = query ? `?${new URLSearchParams(query).toString()}` : "";
+    const headers = {
+      ...(auth ? { authorization: auth } : {}),
+      ...(cookie ? { cookie } : {}),
+      ...(csrf ? { "x-admin-csrf": csrf } : {}),
+      ...(body !== undefined ? { "content-type": "application/json" } : {}),
+    };
+    return requestHost(server, {
+      method,
+      path: `/xrpc/org.hypercerts.entryway.admin.${name}${qs}`,
+      headers,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+  };
+
+  const verifyAuthAndCsrf = async (server, browserSession, hostId) => {
+    const fakeId = "00000000-0000-4000-8000-000000000001";
+    const dummyAccount = makeImportAccount(999);
+    // 401 when unauthenticated on all 5 endpoints
+    assert.equal(
+      (await xrpcCall(server, "GET", "getPdsImport", { query: { hostId } }))
+        .status,
+      401,
+    );
+    for (const [name, payload] of [
+      [
+        "startPdsImport",
+        {
+          hostId,
+          revision: 1,
+          exportDigest: "a".repeat(64),
+          expectedAccountCount: 1,
+          commandKey: "unauth",
+        },
+      ],
+      [
+        "importPdsAccountBatch",
+        { hostId, importId: fakeId, dryRun: true, accounts: [dummyAccount] },
+      ],
+      [
+        "completePdsImport",
+        { hostId, importId: fakeId, commandKey: "unauth-complete" },
+      ],
+      [
+        "cancelPdsImport",
+        { hostId, importId: fakeId, commandKey: "unauth-cancel" },
+      ],
+    ]) {
+      assert.equal(
+        (await xrpcCall(server, "POST", name, { body: payload })).status,
+        401,
+        `${name} unauthenticated`,
+      );
+      // 403 when browser session lacks x-admin-csrf
+      assert.equal(
+        (
+          await xrpcCall(server, "POST", name, {
+            cookie: cookieHeader(browserSession.jar),
+            body: payload,
+          })
+        ).status,
+        403,
+        `${name} missing csrf`,
+      );
+    }
+  };
+
+  const enrollExistingStock = async (
+    server,
+    hostId,
+    order,
+    digest,
+    count,
+    trustUnconfirmed,
+  ) => {
+    const staged = await xrpcCall(server, "POST", "stagePdsHost", {
+      auth: basic,
+      body: {
+        host: {
+          hostId,
+          serviceDid: `did:web:${hostId}.example`,
+          publicUrl: `https://${hostId}.example`,
+          internalUrl: `https://${hostId}.internal.example`,
+          order,
+        },
+        credentials: {
+          outboundPassword: randomBytes(24).toString("base64url"),
+          inboundToken: randomBytes(32).toString("base64url"),
+        },
+        expectedRevision: 0,
+        idempotencyKey: `stage-${hostId}`,
+      },
+    });
+    assert.equal(staged.status, 200);
+    const checked = await xrpcCall(server, "POST", "checkPdsHost", {
+      auth: basic,
+      body: { hostId, expectedRevision: 1 },
+    });
+    assert.equal(checked.status, 200);
+    const attested = await xrpcCall(server, "POST", "attestPdsHost", {
+      auth: basic,
+      body: {
+        hostId,
+        revision: 1,
+        receiptId: checked.json().outbound.last.receiptId,
+        idempotencyKey: `attest-${hostId}`,
+        onboardingMode: "existing-stock",
+        exportDigest: digest,
+        expectedAccountCount: count,
+        trustUnconfirmedEmails: trustUnconfirmed,
+        manifestApplied: true,
+        callbackCredentialApplied: true,
+        restartedBeforeCheck: true,
+      },
+    });
+    assert.equal(attested.status, 200);
+    const associated = await xrpcCall(server, "POST", "associatePdsHost", {
+      auth: basic,
+      body: {
+        hostId,
+        revision: 1,
+        attestationId: attested.json().attestationId,
+        idempotencyKey: `associate-${hostId}`,
+      },
+    });
+    assert.equal(associated.status, 200);
+  };
+
+  // --- Bootstrap Mode ---
+  const bootstrapSession = await loginOnServer(bootstrapServer);
+  const aConfirmed = makeImportAccount(1, {
+    handle: "alice-import.example.test",
+    email: "alice-import@example.test",
+  });
+  const aUnconfirmed = makeImportAccount(2, {
+    handle: "bob-import.example.test",
+    email: "bob-import@example.test",
+    emailConfirmedAt: null,
+  });
+  const aAccounts = [aConfirmed, aUnconfirmed];
+  const aDigest = manifestDigestFor(aAccounts);
+
+  await enrollExistingStock(bootstrapServer, "pds-a", 1, aDigest, 2, false);
+  await verifyAuthAndCsrf(bootstrapServer, bootstrapSession, "pds-a");
+
+  // PdsDetail SSR shows import card before session starts
+  const aDetailBefore = await requestHost(bootstrapServer, {
+    path: "/admin/pds/pds-a",
+    headers: { cookie: cookieHeader(bootstrapSession.jar) },
+  });
+  assert.equal(aDetailBefore.status, 200);
+  const aCardBefore = sectionByTestId(aDetailBefore.text, "pds-import-card");
+  assert.ok(aCardBefore);
+  assert.match(aCardBefore, /pending/);
+  assert.match(aCardBefore, /Not started/);
+  assert.match(aCardBefore, /Not trusted/);
+  assert.match(aCardBefore, /scripts\/import-pds-accounts\.mjs/);
+
+  // activateAuthority is refused with 409 AuthorityPhaseImportPending while import is pending
+  const earlyActivate = await xrpcCall(
+    bootstrapServer,
+    "POST",
+    "activateAuthority",
+    {
+      auth: basic,
+      body: { expectedGeneration: 1, commandKey: "activate-early" },
+    },
+  );
+  assert.deepEqual(
+    [earlyActivate.status, earlyActivate.json().error],
+    [409, "AuthorityPhaseImportPending"],
+  );
+
+  // getPdsImport (cookie session without CSRF works for GET query)
+  const aInitialStatus = await xrpcCall(
+    bootstrapServer,
+    "GET",
+    "getPdsImport",
+    {
+      cookie: cookieHeader(bootstrapSession.jar),
+      query: { hostId: "pds-a" },
+    },
+  );
+  assert.equal(aInitialStatus.status, 200);
+  assert.equal(aInitialStatus.json().session, null);
+
+  // startPdsImport -> cancelPdsImport at 0 -> startPdsImport again
+  const aStartCancelled = await xrpcCall(
+    bootstrapServer,
+    "POST",
+    "startPdsImport",
+    {
+      cookie: cookieHeader(bootstrapSession.jar),
+      csrf: bootstrapSession.csrf,
+      body: {
+        hostId: "pds-a",
+        revision: 1,
+        exportDigest: aDigest,
+        expectedAccountCount: 2,
+        trustUnconfirmedEmails: false,
+        commandKey: "start-a-1",
+      },
+    },
+  );
+  assert.equal(aStartCancelled.status, 200);
+  assert.equal(aStartCancelled.json().state, "open");
+
+  const aCancelled = await xrpcCall(
+    bootstrapServer,
+    "POST",
+    "cancelPdsImport",
+    {
+      auth: basic,
+      body: {
+        hostId: "pds-a",
+        importId: aStartCancelled.json().id,
+        commandKey: "cancel-a-0",
+      },
+    },
+  );
+  assert.equal(aCancelled.status, 200);
+  assert.equal(aCancelled.json().state, "cancelled");
+
+  const aSessionRes = await xrpcCall(
+    bootstrapServer,
+    "POST",
+    "startPdsImport",
+    {
+      auth: basic,
+      body: {
+        hostId: "pds-a",
+        revision: 1,
+        exportDigest: aDigest,
+        expectedAccountCount: 2,
+        trustUnconfirmedEmails: false,
+        commandKey: "start-a-2",
+      },
+    },
+  );
+  assert.equal(aSessionRes.status, 200);
+  const aImportId = aSessionRes.json().id;
+
+  // Batch size cap (> 50) & duplicate DID/handle rejected upfront before verifyPdsImportBatch
+  const callsBeforeValidation = verifyCalls;
+  const overCap = Array.from({ length: 51 }, (_, idx) =>
+    makeImportAccount(100 + idx),
+  );
+  assert.deepEqual(
+    [
+      (
+        await xrpcCall(bootstrapServer, "POST", "importPdsAccountBatch", {
+          auth: basic,
+          body: {
+            hostId: "pds-a",
+            importId: aImportId,
+            dryRun: true,
+            accounts: overCap,
+          },
+        })
+      ).status,
+      verifyCalls,
+    ],
+    [400, callsBeforeValidation],
+  );
+  assert.deepEqual(
+    [
+      (
+        await xrpcCall(bootstrapServer, "POST", "importPdsAccountBatch", {
+          auth: basic,
+          body: {
+            hostId: "pds-a",
+            importId: aImportId,
+            dryRun: true,
+            accounts: [aConfirmed, { ...aUnconfirmed, did: aConfirmed.did }],
+          },
+        })
+      ).status,
+      verifyCalls,
+    ],
+    [400, callsBeforeValidation],
+  );
+  assert.deepEqual(
+    [
+      (
+        await xrpcCall(bootstrapServer, "POST", "importPdsAccountBatch", {
+          auth: basic,
+          body: {
+            hostId: "pds-a",
+            importId: aImportId,
+            dryRun: true,
+            accounts: [
+              aConfirmed,
+              { ...aUnconfirmed, handle: aConfirmed.handle.toUpperCase() },
+            ],
+          },
+        })
+      ).status,
+      verifyCalls,
+    ],
+    [400, callsBeforeValidation],
+  );
+
+  // Live verification failure: dryRun: true -> 200 { verified: false, mismatches }, dryRun: false -> 409 PdsImportVerificationFailed (no emails)
+  infosByInternalHost.set(
+    "pds-a.internal.example",
+    new Map([
+      [
+        aConfirmed.did,
+        {
+          did: aConfirmed.did,
+          handle: aConfirmed.handle,
+          email: "wrong-live-email@example.test",
+          emailConfirmedAt: aConfirmed.emailConfirmedAt,
+          deactivatedAt: null,
+        },
+      ],
+    ]),
+  );
+  const dryMismatch = await xrpcCall(
+    bootstrapServer,
+    "POST",
+    "importPdsAccountBatch",
+    {
+      auth: basic,
+      body: {
+        hostId: "pds-a",
+        importId: aImportId,
+        dryRun: true,
+        accounts: aAccounts,
+      },
+    },
+  );
+  assert.equal(dryMismatch.status, 200);
+  assert.deepEqual(dryMismatch.json(), {
+    dryRun: true,
+    verified: false,
+    mismatches: [
+      { did: aConfirmed.did, code: "PdsEmailMismatch" },
+      { did: aUnconfirmed.did, code: "PdsAccountNotFound" },
+    ],
+    importedCount: 0,
+    results: [],
+  });
+  assert.equal(
+    dryMismatch.text.includes("wrong-live-email@example.test"),
+    false,
+  );
+  assert.equal(dryMismatch.text.includes(aConfirmed.email), false);
+
+  const liveMismatch = await xrpcCall(
+    bootstrapServer,
+    "POST",
+    "importPdsAccountBatch",
+    {
+      auth: basic,
+      body: {
+        hostId: "pds-a",
+        importId: aImportId,
+        dryRun: false,
+        accounts: aAccounts,
+      },
+    },
+  );
+  assert.equal(liveMismatch.status, 409);
+  assert.equal(liveMismatch.json().error, "PdsImportVerificationFailed");
+  assert.deepEqual(liveMismatch.json().mismatches, [
+    { did: aConfirmed.did, code: "PdsEmailMismatch" },
+    { did: aUnconfirmed.did, code: "PdsAccountNotFound" },
+  ]);
+  assert.equal(
+    liveMismatch.text.includes("wrong-live-email@example.test"),
+    false,
+  );
+  assert.equal(liveMismatch.text.includes(aConfirmed.email), false);
+
+  // Live PDS matches -> dryRun passes, live commit binds confirmed and leaves unconfirmed unbound
+  infosByInternalHost.set(
+    "pds-a.internal.example",
+    new Map(
+      aAccounts.map((acc) => [
+        acc.did,
+        {
+          did: acc.did,
+          handle: acc.handle,
+          email: acc.email,
+          emailConfirmedAt: acc.emailConfirmedAt,
+          deactivatedAt: null,
+        },
+      ]),
+    ),
+  );
+  const dryOk = await xrpcCall(
+    bootstrapServer,
+    "POST",
+    "importPdsAccountBatch",
+    {
+      auth: basic,
+      body: {
+        hostId: "pds-a",
+        importId: aImportId,
+        dryRun: true,
+        accounts: aAccounts,
+      },
+    },
+  );
+  assert.equal(dryOk.status, 200);
+  assert.equal(dryOk.json().verified, true);
+  assert.equal(dryOk.json().importedCount, 0);
+
+  const liveOk = await xrpcCall(
+    bootstrapServer,
+    "POST",
+    "importPdsAccountBatch",
+    {
+      auth: basic,
+      body: {
+        hostId: "pds-a",
+        importId: aImportId,
+        dryRun: false,
+        accounts: aAccounts,
+      },
+    },
+  );
+  assert.equal(liveOk.status, 200);
+  assert.equal(liveOk.json().verified, true);
+  assert.equal(liveOk.json().importedCount, 2);
+  assert.deepEqual(liveOk.json().results, [
+    {
+      did: aConfirmed.did,
+      outcome: "imported",
+      emailConfirmed: true,
+      browserBound: true,
+      errorCode: null,
+    },
+    {
+      did: aUnconfirmed.did,
+      outcome: "imported",
+      emailConfirmed: false,
+      browserBound: false,
+      errorCode: null,
+    },
+  ]);
+
+  // cancelPdsImport refused at >0 imported accounts
+  const cancelRefused = await xrpcCall(
+    bootstrapServer,
+    "POST",
+    "cancelPdsImport",
+    {
+      auth: basic,
+      body: {
+        hostId: "pds-a",
+        importId: aImportId,
+        commandKey: "cancel-a-gt0",
+      },
+    },
+  );
+  assert.deepEqual(
+    [cancelRefused.status, cancelRefused.json().error],
+    [409, "PdsImportCancelRefused"],
+  );
+
+  // completePdsImport succeeds and unlocks activateAuthority
+  const aCompleted = await xrpcCall(
+    bootstrapServer,
+    "POST",
+    "completePdsImport",
+    {
+      auth: basic,
+      body: { hostId: "pds-a", importId: aImportId, commandKey: "complete-a" },
+    },
+  );
+  assert.equal(aCompleted.status, 200);
+  assert.equal(aCompleted.json().state, "completed");
+
+  const aFinalStatus = await xrpcCall(bootstrapServer, "GET", "getPdsImport", {
+    auth: basic,
+    query: { hostId: "pds-a" },
+  });
+  assert.equal(aFinalStatus.status, 200);
+  assert.deepEqual(aFinalStatus.json().counts, {
+    imported: 2,
+    confirmed: 1,
+    unconfirmed: 1,
+    bound: 1,
+    unbound: 1,
+    conflict: 0,
+    invalid: 0,
+  });
+
+  const activated = await xrpcCall(
+    bootstrapServer,
+    "POST",
+    "activateAuthority",
+    {
+      auth: basic,
+      body: { expectedGeneration: 1, commandKey: "activate-ready" },
+    },
+  );
+  assert.deepEqual(
+    [activated.status, activated.json()],
+    [200, { phase: "registry-serving", generation: 2 }],
+  );
+
+  // --- Registry-Serving Mode ---
+  const { app: servingExpress } = await createApp({
+    config,
+    db,
+    mail: createMailFeature({
+      outbox: createMailOutbox(db),
+      transport: { send: async () => {} },
+    }),
+    lifecycle,
+    registryKeyring: keyring,
+    registryTargets: verifier,
+    registryRuntime: runtime,
+    adminOAuthAdapter,
+    adminHandleResolver,
+  });
+  const servingServer = await listenServer(servingExpress);
+  const servingSession = await loginOnServer(servingServer);
+
+  const bConfirmed = makeImportAccount(3, {
+    handle: "carol-import.example.test",
+    email: "carol-import@example.test",
+  });
+  const bUnconfirmed = makeImportAccount(4, {
+    handle: "dave-import.example.test",
+    email: "dave-import@example.test",
+    emailConfirmedAt: null,
+  });
+  const bAccounts = [bConfirmed, bUnconfirmed];
+  const bDigest = manifestDigestFor(bAccounts);
+
+  await enrollExistingStock(servingServer, "pds-b", 2, bDigest, 2, true);
+  await verifyAuthAndCsrf(servingServer, servingSession, "pds-b");
+
+  // PdsDetail SSR in registry-serving mode disables Enable placement while importState === "pending"
+  const bDetailPending = await requestHost(servingServer, {
+    path: "/admin/pds/pds-b",
+    headers: { cookie: cookieHeader(servingSession.jar) },
+  });
+  assert.equal(bDetailPending.status, 200);
+  const bCardPending = sectionByTestId(bDetailPending.text, "pds-import-card");
+  assert.ok(bCardPending);
+  assert.match(bCardPending, /Trusted/);
+  assert.match(
+    bDetailPending.text,
+    /data-testid="enable-placement-blocked-reason"/,
+  );
+  assert.match(
+    bDetailPending.text,
+    /<button[^>]*\bdisabled\b[^>]*>\s*Enable placement\s*<\/button>/,
+  );
+
+  // startPdsImport -> cancel at 0 -> start again
+  const bStart0 = await xrpcCall(servingServer, "POST", "startPdsImport", {
+    cookie: cookieHeader(servingSession.jar),
+    csrf: servingSession.csrf,
+    body: {
+      hostId: "pds-b",
+      revision: 1,
+      exportDigest: bDigest,
+      expectedAccountCount: 2,
+      trustUnconfirmedEmails: true,
+      commandKey: "start-b-1",
+    },
+  });
+  assert.equal(bStart0.status, 200);
+  assert.equal(
+    (
+      await xrpcCall(servingServer, "POST", "cancelPdsImport", {
+        auth: basic,
+        body: {
+          hostId: "pds-b",
+          importId: bStart0.json().id,
+          commandKey: "cancel-b-0",
+        },
+      })
+    ).status,
+    200,
+  );
+  const bSessionRes = await xrpcCall(servingServer, "POST", "startPdsImport", {
+    auth: basic,
+    body: {
+      hostId: "pds-b",
+      revision: 1,
+      exportDigest: bDigest,
+      expectedAccountCount: 2,
+      trustUnconfirmedEmails: true,
+      commandKey: "start-b-2",
+    },
+  });
+  assert.equal(bSessionRes.status, 200);
+  const bImportId = bSessionRes.json().id;
+
+  // 409 PdsImportBatchConflict when live verification passes but handle conflicts with pds-a
+  const conflictingAccount = makeImportAccount(5, {
+    handle: aConfirmed.handle,
+    email: "conflict-secret@example.test",
+  });
+  infosByInternalHost.set(
+    "pds-b.internal.example",
+    new Map([
+      [
+        conflictingAccount.did,
+        {
+          did: conflictingAccount.did,
+          handle: conflictingAccount.handle,
+          email: conflictingAccount.email,
+          emailConfirmedAt: conflictingAccount.emailConfirmedAt,
+          deactivatedAt: null,
+        },
+      ],
+    ]),
+  );
+  const batchConflict = await xrpcCall(
+    servingServer,
+    "POST",
+    "importPdsAccountBatch",
+    {
+      auth: basic,
+      body: {
+        hostId: "pds-b",
+        importId: bImportId,
+        dryRun: false,
+        accounts: [conflictingAccount],
+      },
+    },
+  );
+  assert.equal(batchConflict.status, 409);
+  assert.equal(batchConflict.json().error, "PdsImportBatchConflict");
+  assert.deepEqual(batchConflict.json().conflicts, [
+    { did: conflictingAccount.did, code: "HandleNotAvailable" },
+  ]);
+  assert.equal(
+    batchConflict.text.includes("conflict-secret@example.test"),
+    false,
+  );
+
+  // Live commit on pds-b with trustUnconfirmedEmails: true binds BOTH confirmed & unconfirmed accounts
+  infosByInternalHost.set(
+    "pds-b.internal.example",
+    new Map(
+      bAccounts.map((acc) => [
+        acc.did,
+        {
+          did: acc.did,
+          handle: acc.handle,
+          email: acc.email,
+          emailConfirmedAt: acc.emailConfirmedAt,
+          deactivatedAt: null,
+        },
+      ]),
+    ),
+  );
+  const bBatchOk = await xrpcCall(
+    servingServer,
+    "POST",
+    "importPdsAccountBatch",
+    {
+      auth: basic,
+      body: {
+        hostId: "pds-b",
+        importId: bImportId,
+        dryRun: false,
+        accounts: bAccounts,
+      },
+    },
+  );
+  assert.equal(bBatchOk.status, 200);
+  assert.equal(bBatchOk.json().importedCount, 2);
+  assert.deepEqual(bBatchOk.json().results, [
+    {
+      did: bConfirmed.did,
+      outcome: "imported",
+      emailConfirmed: true,
+      browserBound: true,
+      errorCode: null,
+    },
+    {
+      did: bUnconfirmed.did,
+      outcome: "imported",
+      emailConfirmed: false,
+      browserBound: true,
+      errorCode: null,
+    },
+  ]);
+
+  assert.deepEqual(
+    [
+      (
+        await xrpcCall(servingServer, "POST", "cancelPdsImport", {
+          auth: basic,
+          body: {
+            hostId: "pds-b",
+            importId: bImportId,
+            commandKey: "cancel-b-gt0",
+          },
+        })
+      ).status,
+    ],
+    [409],
+  );
+
+  const bComplete = await xrpcCall(servingServer, "POST", "completePdsImport", {
+    cookie: cookieHeader(servingSession.jar),
+    csrf: servingSession.csrf,
+    body: { hostId: "pds-b", importId: bImportId, commandKey: "complete-b" },
+  });
+  assert.equal(bComplete.status, 200);
+  assert.equal(bComplete.json().state, "completed");
+
+  const bStatus = await xrpcCall(servingServer, "GET", "getPdsImport", {
+    auth: basic,
+    query: { hostId: "pds-b" },
+  });
+  assert.equal(bStatus.status, 200);
+  assert.deepEqual(bStatus.json().counts, {
+    imported: 2,
+    confirmed: 1,
+    unconfirmed: 1,
+    bound: 2,
+    unbound: 0,
+    conflict: 0,
+    invalid: 0,
+  });
+
+  // PdsDetail SSR after completion shows counts and enables the Enable placement button
+  const bDetailComplete = await requestHost(servingServer, {
+    path: "/admin/pds/pds-b",
+    headers: { cookie: cookieHeader(servingSession.jar) },
+  });
+  assert.equal(bDetailComplete.status, 200);
+  const bCardComplete = sectionByTestId(
+    bDetailComplete.text,
+    "pds-import-card",
+  );
+  assert.ok(bCardComplete);
+  assert.match(bCardComplete, /2 \/ 2 imported/);
+  assert.match(
+    bCardComplete,
+    /Confirmed: 1 · Unconfirmed: 1 · Bound:\s*2 · Unbound: 0/,
+  );
+  assert.doesNotMatch(
+    bDetailComplete.text,
+    /data-testid="enable-placement-blocked-reason"/,
+  );
+  assert.doesNotMatch(
+    bDetailComplete.text,
+    /<button[^>]*\bdisabled\b[^>]*>\s*Enable placement\s*<\/button>/,
+  );
 });

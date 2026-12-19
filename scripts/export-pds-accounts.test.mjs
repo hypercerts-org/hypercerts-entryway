@@ -1,0 +1,523 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import Database from "better-sqlite3";
+import {
+  canonicalJson,
+  computeManifestDigest,
+  exportAccountsFromPdsHttp,
+  exportAccountsFromSqlite,
+  isValidImportDid,
+  normalizeEmail,
+  parseExportArgs,
+  writeExportFileAtomic,
+} from "./export-pds-accounts.mjs";
+
+const EXPORT_SCRIPT = resolve("scripts/export-pds-accounts.mjs");
+const DID_ALICE = "did:plc:abcdefghijklmnopqrstuvwx";
+const DID_BOB_1 = "did:plc:bcdefghijklmnopqrstuvwxy";
+const DID_BOB_2 = "did:plc:cdefghijklmnopqrstuvwxyz";
+const DID_CAROL = "did:plc:defghijklmnopqrstuvwxyza";
+const DID_DAVE = "did:plc:efghijklmnopqrstuvwxyzab";
+const DID_TAKEDOWN = "did:plc:fghijklmnopqrstuvwxyzabc";
+const DID_DELETING = "did:plc:ghijklmnopqrstuvwxyzabcd";
+const DID_INVALID_EMAIL = "did:plc:hijklmnopqrstuvwxyzabcde";
+const DID_INVALID_HANDLE = "did:plc:ijklmnopqrstuvwxyzabcdef";
+const DID_EMPTY_CONFIRMED = "did:plc:jklmnopqrstuvwxyzabcdefg";
+const DID_KEY_UNSUPPORTED =
+  "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+const DID_WEB_VALID = "did:web:pds.example.test";
+const CREATED_AT = "2026-01-15T12:00:00.000Z";
+const CONFIRMED_AT = "2026-01-15T12:05:00.000Z";
+const DEACTIVATED_AT = "2026-02-01T00:00:00.000Z";
+
+function createStockPdsSqlite(dbPath, rows) {
+  const db = new Database(dbPath);
+  db.exec(`
+    CREATE TABLE account (
+      did TEXT PRIMARY KEY,
+      email TEXT NOT NULL,
+      passwordScrypt TEXT NOT NULL,
+      emailConfirmedAt TEXT,
+      invitesDisabled INTEGER
+    );
+    CREATE TABLE actor (
+      did TEXT PRIMARY KEY,
+      handle TEXT,
+      createdAt TEXT NOT NULL,
+      takedownRef TEXT,
+      deactivatedAt TEXT,
+      deleteAfter TEXT
+    );
+  `);
+  const insertAccount = db.prepare(
+    "INSERT INTO account (did, email, passwordScrypt, emailConfirmedAt, invitesDisabled) VALUES (?, ?, ?, ?, 0)",
+  );
+  const insertActor = db.prepare(
+    "INSERT INTO actor (did, handle, createdAt, takedownRef, deactivatedAt, deleteAfter) VALUES (?, ?, ?, ?, ?, ?)",
+  );
+  for (const row of rows) {
+    insertAccount.run(
+      row.did,
+      row.email,
+      row.passwordScrypt ?? "SCRYPT-DO-NOT-EXPORT",
+      row.emailConfirmedAt ?? null,
+    );
+    insertActor.run(
+      row.did,
+      row.handle,
+      row.createdAt ?? CREATED_AT,
+      row.takedownRef ?? null,
+      row.deactivatedAt ?? null,
+      row.deleteAfter ?? null,
+    );
+  }
+  db.close();
+}
+
+async function startMockServer(handler) {
+  const server = http.createServer(handler);
+  await new Promise((resolveListen) =>
+    server.listen(0, "127.0.0.1", resolveListen),
+  );
+  const address = server.address();
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    close: () => new Promise((resolveClose) => server.close(resolveClose)),
+  };
+}
+
+function runNodeCli(args, env = process.env) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(process.execPath, args, {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("error", rejectPromise);
+    child.on("close", (status) => {
+      resolvePromise({ status, stdout, stderr });
+    });
+  });
+}
+
+test("canonicalJson and computeManifestDigest sort keys and ignore extra Plan 004 fields", () => {
+  assert.equal(
+    canonicalJson({ b: 1, a: { d: 2, c: null } }),
+    '{"a":{"c":null,"d":2},"b":1}',
+  );
+  assert.throws(() => canonicalJson(undefined), TypeError);
+  assert.throws(() => canonicalJson(1n), TypeError);
+
+  const baseAccounts = [
+    {
+      did: DID_ALICE,
+      handle: "alice.example.test",
+      email: "alice@example.test",
+      emailConfirmedAt: CONFIRMED_AT,
+      status: "active",
+      createdAt: CREATED_AT,
+    },
+  ];
+  const withCredentialFields = [
+    {
+      ...baseAccounts[0],
+      passwordScrypt: "00112233:44556677",
+      appPasswords: [{ name: "cli", passwordScrypt: "aa:bb" }],
+    },
+  ];
+  const digestA = computeManifestDigest(baseAccounts);
+  const digestB = computeManifestDigest(withCredentialFields);
+  assert.match(digestA, /^[0-9a-f]{64}$/);
+  assert.equal(digestA, digestB);
+});
+
+test("normalizeEmail and isValidImportDid match Entryway rules", () => {
+  assert.equal(normalizeEmail("  Alice@Example.Test "), "alice@example.test");
+  assert.throws(() => normalizeEmail("not-an-email"));
+  assert.throws(() => normalizeEmail(`${"a".repeat(250)}@b.test`));
+
+  assert.equal(isValidImportDid(DID_ALICE), true);
+  assert.equal(isValidImportDid(DID_WEB_VALID), true);
+  assert.equal(isValidImportDid("did:web:example.test:users:alice"), true);
+  assert.equal(isValidImportDid(DID_KEY_UNSUPPORTED), false);
+  assert.equal(isValidImportDid("did:plc:TOOSHORT"), false);
+  assert.equal(isValidImportDid("did:web:user:pass@example.test"), false);
+  assert.equal(isValidImportDid("did:web:example.test:.."), false);
+});
+
+test("SQLite export includes confirmed, unconfirmed, deactivated, shared-email and excludes secrets/takedowns/deleting/invalid", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "export-sqlite-test-"));
+  try {
+    const sqlitePath = join(dir, "account.sqlite");
+    const outPath = join(dir, "nested", "export.json");
+    createStockPdsSqlite(sqlitePath, [
+      {
+        did: DID_DAVE,
+        handle: "Dave.Example.Test",
+        email: "Dave-Unconfirmed@Example.Test",
+        emailConfirmedAt: null,
+      },
+      {
+        did: DID_ALICE,
+        handle: "alice.example.test",
+        email: "alice@example.test",
+        emailConfirmedAt: CONFIRMED_AT,
+      },
+      {
+        did: DID_BOB_2,
+        handle: "bob2.example.test",
+        email: "bob@example.test",
+        emailConfirmedAt: CONFIRMED_AT,
+      },
+      {
+        did: DID_BOB_1,
+        handle: "bob1.example.test",
+        email: "  BOB@Example.Test ",
+        emailConfirmedAt: CONFIRMED_AT,
+      },
+      {
+        did: DID_CAROL,
+        handle: "carol.example.test",
+        email: "carol@example.test",
+        emailConfirmedAt: CONFIRMED_AT,
+        deactivatedAt: DEACTIVATED_AT,
+      },
+      {
+        did: DID_TAKEDOWN,
+        handle: "takendown.example.test",
+        email: "takendown@example.test",
+        emailConfirmedAt: CONFIRMED_AT,
+        takedownRef: "td-123",
+      },
+      {
+        did: DID_DELETING,
+        handle: "deleting.example.test",
+        email: "deleting@example.test",
+        emailConfirmedAt: CONFIRMED_AT,
+        deleteAfter: "2026-12-31T00:00:00.000Z",
+      },
+      {
+        did: DID_INVALID_EMAIL,
+        handle: "badmail.example.test",
+        email: "not-an-email",
+        emailConfirmedAt: CONFIRMED_AT,
+      },
+      {
+        did: DID_INVALID_HANDLE,
+        handle: "handle.invalid",
+        email: "badhandle@example.test",
+        emailConfirmedAt: CONFIRMED_AT,
+      },
+      {
+        did: DID_EMPTY_CONFIRMED,
+        handle: "emptyconfirmed.example.test",
+        email: "emptyconfirmed@example.test",
+        emailConfirmedAt: "",
+      },
+      {
+        did: DID_KEY_UNSUPPORTED,
+        handle: "didkey.example.test",
+        email: "didkey@example.test",
+        emailConfirmedAt: CONFIRMED_AT,
+      },
+    ]);
+
+    const result = await runNodeCli([
+      EXPORT_SCRIPT,
+      "--sqlite",
+      sqlitePath,
+      "--service-did",
+      DID_WEB_VALID,
+      "--public-url",
+      "https://pds.example.test",
+      "--out",
+      outPath,
+    ]);
+
+    assert.equal(result.status, 0, result.stderr);
+    const stdoutSummary = JSON.parse(result.stdout);
+    assert.equal(stdoutSummary.serviceDid, DID_WEB_VALID);
+    assert.equal(stdoutSummary.publicUrl, "https://pds.example.test");
+    assert.deepEqual(stdoutSummary.summary, {
+      total: 5,
+      active: 4,
+      deactivated: 1,
+      confirmed: 4,
+      unconfirmed: 1,
+      skippedTakedown: 1,
+      skippedDeleting: 1,
+      skippedInvalid: 4,
+    });
+
+    assert.equal(result.stdout.includes("SCRYPT-DO-NOT-EXPORT"), false);
+    assert.equal(result.stdout.includes("@example.test"), false);
+    assert.equal(result.stdout.includes("alice.example.test"), false);
+
+    const fileMode = statSync(outPath).mode & 0o777;
+    assert.equal(fileMode, 0o600);
+
+    const rawFile = readFileSync(outPath, "utf8");
+    assert.equal(rawFile.includes("SCRYPT-DO-NOT-EXPORT"), false);
+    assert.equal(rawFile.includes("passwordScrypt"), false);
+
+    const exported = JSON.parse(rawFile);
+    assert.equal(exported.manifestDigest, stdoutSummary.manifestDigest);
+    assert.equal(
+      exported.manifestDigest,
+      computeManifestDigest(exported.accounts),
+    );
+    assert.deepEqual(
+      exported.accounts.map((a) => a.did),
+      [DID_ALICE, DID_BOB_1, DID_BOB_2, DID_CAROL, DID_DAVE],
+    );
+    assert.deepEqual(Object.keys(exported.accounts[0]).sort(), [
+      "createdAt",
+      "did",
+      "email",
+      "emailConfirmedAt",
+      "handle",
+      "status",
+    ]);
+    const dave = exported.accounts.find((a) => a.did === DID_DAVE);
+    assert.equal(dave.email, "dave-unconfirmed@example.test");
+    assert.equal(dave.handle, "dave.example.test");
+    assert.equal(dave.emailConfirmedAt, null);
+    assert.equal(dave.status, "active");
+
+    const carol = exported.accounts.find((a) => a.did === DID_CAROL);
+    assert.equal(carol.status, "deactivated");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SQLite export fails cleanly when database file does not exist", () => {
+  const dir = mkdtempSync(join(tmpdir(), "export-missing-db-"));
+  try {
+    assert.throws(() =>
+      exportAccountsFromSqlite({
+        sqlitePath: join(dir, "missing.sqlite"),
+        serviceDid: DID_WEB_VALID,
+        publicUrl: "https://pds.example.test",
+      }),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
+
+function makePlcDid(index) {
+  let n = index;
+  let suffix = "";
+  for (let i = 0; i < 24; i += 1) {
+    suffix = BASE32_ALPHABET[n % 32] + suffix;
+    n = Math.floor(n / 32);
+  }
+  return `did:plc:${suffix}`;
+}
+
+test("HTTP --pds-url export paginates listRepos, chunks getAccountInfos by 100, and handles concurrent deletions", async () => {
+  const totalAccounts = 105;
+  const generatedDids = Array.from({ length: totalAccounts }, (_, i) =>
+    makePlcDid(i),
+  );
+  const missingInfoDid = generatedDids[104];
+  const getAccountInfoBatchSizes = [];
+  const authHeaders = [];
+
+  const server = await startMockServer((req, res) => {
+    const reqUrl = new URL(req.url, "http://127.0.0.1");
+    if (reqUrl.pathname === "/xrpc/com.atproto.server.describeServer") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ did: DID_WEB_VALID }));
+      return;
+    }
+    if (reqUrl.pathname === "/xrpc/com.atproto.sync.listRepos") {
+      const cursor = reqUrl.searchParams.get("cursor");
+      if (!cursor) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            cursor: "page-2",
+            repos: [
+              ...generatedDids
+                .slice(0, 60)
+                .map((did) => ({ did, active: true })),
+              { did: DID_TAKEDOWN, active: false, status: "takendown" },
+              { did: DID_DELETING, active: false, status: "deleted" },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          repos: [
+            // Duplicate DID from page 1 should be deduplicated
+            { did: generatedDids[0], active: true },
+            ...generatedDids.slice(60).map((did) => ({ did, active: true })),
+          ],
+        }),
+      );
+      return;
+    }
+    if (reqUrl.pathname === "/xrpc/com.atproto.admin.getAccountInfos") {
+      authHeaders.push(req.headers.authorization);
+      const dids = reqUrl.searchParams.getAll("dids");
+      getAccountInfoBatchSizes.push(dids.length);
+      const infos = dids
+        .filter((did) => did !== missingInfoDid)
+        .map((did, idx) => ({
+          did,
+          handle: `user-${did.slice(-6)}.example.test`,
+          email: `user-${did.slice(-6)}@example.test`,
+          emailConfirmedAt: idx % 2 === 0 ? CONFIRMED_AT : null,
+          indexedAt: CREATED_AT,
+          deactivatedAt: idx === 0 ? DEACTIVATED_AT : null,
+        }));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ infos }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const dir = mkdtempSync(join(tmpdir(), "export-http-test-"));
+  try {
+    const outPath = join(dir, "http-export.json");
+    const result = await runNodeCli(
+      [
+        EXPORT_SCRIPT,
+        "--pds-url",
+        server.url,
+        "--admin-password-env",
+        "TEST_PDS_ADMIN_PW",
+        "--out",
+        outPath,
+      ],
+      { ...process.env, TEST_PDS_ADMIN_PW: "pds-secret-pw" },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    const stdoutSummary = JSON.parse(result.stdout);
+    assert.equal(stdoutSummary.serviceDid, DID_WEB_VALID);
+    assert.equal(stdoutSummary.publicUrl, server.url);
+    assert.deepEqual(getAccountInfoBatchSizes, [100, 5]);
+    assert.equal(
+      authHeaders[0],
+      `Basic ${Buffer.from("admin:pds-secret-pw").toString("base64")}`,
+    );
+    assert.equal(stdoutSummary.summary.total, 104);
+    assert.equal(stdoutSummary.summary.skippedTakedown, 1);
+    assert.equal(stdoutSummary.summary.skippedDeleting, 2);
+    assert.equal(statSync(outPath).mode & 0o777, 0o600);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    await server.close();
+  }
+});
+
+test("HTTP export terminates safely on repeating cursor and honors describeServer publicUrl fallback", async () => {
+  let listReposCalls = 0;
+  const exported = await exportAccountsFromPdsHttp({
+    pdsUrl: "https://pds-internal.example.test",
+    adminPassword: "pw",
+    fetchImpl: async (url) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === "/xrpc/com.atproto.server.describeServer") {
+        return new Response(
+          JSON.stringify({
+            did: DID_WEB_VALID,
+            publicUrl: "https://public.example.test",
+          }),
+          { status: 200 },
+        );
+      }
+      if (parsed.pathname === "/xrpc/com.atproto.sync.listRepos") {
+        listReposCalls += 1;
+        return new Response(
+          JSON.stringify({
+            cursor: "same-cursor",
+            repos: [{ did: DID_ALICE, active: true }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (parsed.pathname === "/xrpc/com.atproto.admin.getAccountInfos") {
+        return new Response(
+          JSON.stringify({
+            infos: [
+              {
+                did: DID_ALICE,
+                handle: "alice.example.test",
+                email: "alice@example.test",
+                createdAt: CREATED_AT,
+                takedownRef: "td-on-info",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+
+  assert.equal(listReposCalls, 2);
+  assert.equal(exported.publicUrl, "https://public.example.test");
+  assert.equal(exported.summary.total, 0);
+  assert.equal(exported.summary.skippedTakedown, 1);
+});
+
+test("parseExportArgs and writeExportFileAtomic enforce required flags and mode 0600", () => {
+  assert.throws(() => parseExportArgs(["--out", "a.json"]));
+  assert.throws(() =>
+    parseExportArgs([
+      "--sqlite",
+      "a.db",
+      "--pds-url",
+      "https://x",
+      "--out",
+      "a.json",
+    ]),
+  );
+  assert.throws(() => parseExportArgs(["--sqlite", "a.db", "--out", "a.json"]));
+  assert.throws(() =>
+    parseExportArgs([
+      "--sqlite",
+      "a.db",
+      "--service-did",
+      DID_WEB_VALID,
+      "--public-url",
+      "https://pds.test",
+      "--admin-password-env",
+      "BAD",
+      "--out",
+      "a.json",
+    ]),
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), "atomic-write-test-"));
+  try {
+    const outPath = join(dir, "out.json");
+    writeExportFileAtomic(outPath, { ok: true });
+    assert.equal(statSync(outPath).mode & 0o777, 0o600);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
