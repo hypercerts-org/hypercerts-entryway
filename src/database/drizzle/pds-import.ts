@@ -441,8 +441,7 @@ async function assertEligibleImportHost(
     limit: 1,
   });
   if (
-    !host ||
-    host.association !== "associated" ||
+    host?.association !== "associated" ||
     host.lifecycle === "retired" ||
     host.onboarding_mode !== "existing-stock" ||
     host.import_state !== "pending" ||
@@ -1018,7 +1017,7 @@ export function createPdsImportStore(db: DatabaseExecutor): PdsImportStore {
           ),
           limit: 1,
         });
-        if (!session || session.state !== "open") {
+        if (session?.state !== "open") {
           throw new PdsImportError("PdsImportConflict");
         }
         await assertEligibleImportHost(db, hostId, session.revision);
