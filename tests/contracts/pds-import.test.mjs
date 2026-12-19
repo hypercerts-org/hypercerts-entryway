@@ -1,0 +1,1111 @@
+import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { eq } from "drizzle-orm";
+import { openDatabase } from "../../dist/src/database/connection.js";
+import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
+import { createAuthorityPhase } from "../../dist/src/database/drizzle/authority-phase.js";
+import { createPdsHealthStore } from "../../dist/src/database/drizzle/pds-health.js";
+import { createPdsImportStore } from "../../dist/src/database/drizzle/pds-import.js";
+import { createPdsLifecycle } from "../../dist/src/database/drizzle/pds-lifecycle.js";
+import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
+import { createPdsOutboundCheckStore } from "../../dist/src/database/drizzle/pds-registry-checks.js";
+import { createPdsEnrollment } from "../../dist/src/database/drizzle/pds-registry-enrollment.js";
+import { assertNoPdsHostReferences } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
+import { PdsImportError } from "../../dist/src/database/pds-import.port.js";
+import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
+import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
+
+const BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
+const DIGEST_A = "a".repeat(64);
+const DIGEST_B = "b".repeat(64);
+const CREATED_AT = "2026-01-01T00:00:00.000Z";
+const CONFIRMED_AT = "2026-01-02T03:04:05.000Z";
+
+function plcDid(seed) {
+  let value = seed;
+  let suffix = "";
+  for (let i = 0; i < 24; i += 1) {
+    suffix = BASE32_ALPHABET[value & 31] + suffix;
+    value = Math.floor(value / 32);
+  }
+  return `did:plc:${suffix}`;
+}
+
+function makeAccount(seed, overrides = {}) {
+  return {
+    did: plcDid(seed),
+    handle: `user-${seed}.example.test`,
+    email: `user-${seed}@example.test`,
+    emailConfirmedAt: CONFIRMED_AT,
+    status: "active",
+    createdAt: CREATED_AT,
+    ...overrides,
+  };
+}
+
+async function openFixture(t) {
+  const directory = mkdtempSync(join(tmpdir(), "entryway-pds-import-"));
+  const config = await testDatabaseConfiguration(
+    join(directory, "authority.sqlite"),
+  );
+  const db = await openDatabase(config);
+  t.after(async () => {
+    await db.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const trust = {
+    issuer: "https://entryway.example",
+    serviceDid: "did:web:entryway.example",
+    jwtPublicKeyHex: "key",
+    plcRotationKeyDid: "did:key:fixture",
+  };
+  const keys = parsePdsRegistryKeyring({
+    activeKeyId: "key",
+    keys: { key: randomBytes(32).toString("base64") },
+  });
+  const registry = createPdsRegistry(db, keys, () => trust);
+  const checks = createPdsOutboundCheckStore(
+    db,
+    () => trust,
+    () => "policy",
+  );
+  const enrollment = createPdsEnrollment(db, registry, checks);
+  const health = createPdsHealthStore(db);
+  const lifecycle = createPdsLifecycle(
+    db,
+    registry,
+    health,
+    () => trust,
+    () => "policy",
+  );
+  const authorityPhase = createAuthorityPhase(db, lifecycle, async () => {});
+  const importStore = createPdsImportStore(db);
+  const accountStorage = createAccountStorage(db, async () => true);
+  return {
+    db,
+    registry,
+    checks,
+    enrollment,
+    authorityPhase,
+    importStore,
+    accountStorage,
+  };
+}
+
+async function stageAndPassCheck(fixture, hostId, order = 1) {
+  const outboundPassword = randomBytes(32).toString("base64url");
+  const inboundToken = randomBytes(32).toString("base64url");
+  await fixture.registry.stageHostWithCredentials(
+    {
+      host: {
+        hostId,
+        serviceDid: `did:web:${hostId}.example.test`,
+        publicUrl: `https://${hostId}.example.test/`,
+        internalUrl: `https://${hostId}-internal.example.test/`,
+        order,
+      },
+      credentials: { outboundPassword, inboundToken },
+    },
+    0,
+    `stage-${hostId}`,
+  );
+  const attempt = await fixture.checks.begin(hostId, 1);
+  const receipt = await fixture.checks.complete(hostId, 1, attempt.attemptId, {
+    publicDidOk: true,
+    internalDidOk: true,
+    publicMetadataOk: true,
+    internalMetadataOk: true,
+    adminAttempted: true,
+    adminOk: true,
+    reason: "ok",
+  });
+  return { receipt, outboundPassword, inboundToken };
+}
+
+async function enrollExistingStockHost(
+  fixture,
+  {
+    hostId = "host-a",
+    order = 1,
+    exportDigest = DIGEST_A,
+    expectedAccountCount,
+    trustUnconfirmedEmails,
+  },
+) {
+  const { receipt, outboundPassword, inboundToken } = await stageAndPassCheck(
+    fixture,
+    hostId,
+    order,
+  );
+  const attestInput = {
+    revision: 1,
+    receiptId: receipt.receiptId,
+    idempotencyKey: `attest-${hostId}`,
+    onboardingMode: "existing-stock",
+    exportDigest,
+    expectedAccountCount,
+    manifestApplied: true,
+    callbackCredentialApplied: true,
+    restartedBeforeCheck: true,
+    ...(trustUnconfirmedEmails === undefined ? {} : { trustUnconfirmedEmails }),
+  };
+  const attestation = await fixture.enrollment.attest(hostId, attestInput);
+  await fixture.enrollment.associate(hostId, {
+    revision: 1,
+    attestationId: attestation.attestationId,
+    idempotencyKey: `associate-${hostId}`,
+  });
+  return { outboundPassword, inboundToken };
+}
+
+function assertNoSensitiveLeak(error, sensitiveValues) {
+  const serialized = JSON.stringify({
+    message: error?.message,
+    code: error?.code,
+    conflicts: error?.conflicts,
+  });
+  for (const secret of sensitiveValues) {
+    assert.equal(
+      serialized.includes(secret),
+      false,
+      "error output must not leak raw emails, handles, or credentials",
+    );
+  }
+}
+
+async function readAuthorityTables(db) {
+  const [accounts, emailClaims, handleClaims, users, bindings, importItems] =
+    await Promise.all([
+      db.read("accounts"),
+      db.read("email_claims"),
+      db.read("handle_claims"),
+      db.read("user"),
+      db.read("account_bindings"),
+      db.read("pds_host_import_items"),
+    ]);
+  return {
+    accounts,
+    emailClaims,
+    handleClaims,
+    users,
+    bindings,
+    importItems,
+  };
+}
+
+test("1. happy path (trustUnconfirmedEmails: false): dryRun, single, shared-email, deactivated, unconfirmed, status, and complete", async (t) => {
+  const fixture = await openFixture(t);
+  const { db, importStore, accountStorage } = fixture;
+
+  await enrollExistingStockHost(fixture, {
+    hostId: "host-a",
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 5,
+  });
+
+  assert.deepEqual(await importStore.status("host-a"), {
+    session: null,
+    counts: {
+      imported: 0,
+      confirmed: 0,
+      unconfirmed: 0,
+      bound: 0,
+      unbound: 0,
+      conflict: 0,
+      invalid: 0,
+    },
+  });
+
+  const session = await importStore.start("host-a", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 5,
+    commandKey: "start-happy",
+  });
+  assert.equal(session.hostId, "host-a");
+  assert.equal(session.revision, 1);
+  assert.equal(session.expectedCount, 5);
+  assert.equal(session.importedCount, 0);
+  assert.equal(session.trustUnconfirmedEmails, false);
+  assert.equal(session.state, "open");
+  assert.equal(session.completedAt, null);
+
+  const single = makeAccount(1, {
+    handle: "Single.Example.Test",
+    email: "Single@Example.Test",
+  });
+  const sharedOne = makeAccount(2, {
+    handle: "shared-one.example.test",
+    email: "shared@example.test",
+  });
+  const sharedTwo = makeAccount(3, {
+    handle: "shared-two.example.test",
+    email: "SHARED@example.test",
+  });
+  const deactivated = makeAccount(4, {
+    handle: "deactivated.example.test",
+    email: "deactivated@example.test",
+    status: "deactivated",
+  });
+  const unconfirmed = makeAccount(5, {
+    handle: "unconfirmed.example.test",
+    email: "unconfirmed@example.test",
+    emailConfirmedAt: null,
+  });
+  const batch = [single, sharedOne, sharedTwo, deactivated, unconfirmed];
+
+  const dryRun = await importStore.importBatch("host-a", {
+    importId: session.id,
+    dryRun: true,
+    accounts: batch,
+  });
+  assert.equal(dryRun.dryRun, true);
+  assert.equal(dryRun.importedCount, 0);
+  assert.deepEqual(dryRun.results, [
+    {
+      did: single.did,
+      outcome: "imported",
+      emailConfirmed: true,
+      browserBound: true,
+      errorCode: null,
+    },
+    {
+      did: sharedOne.did,
+      outcome: "imported",
+      emailConfirmed: true,
+      browserBound: true,
+      errorCode: null,
+    },
+    {
+      did: sharedTwo.did,
+      outcome: "imported",
+      emailConfirmed: true,
+      browserBound: true,
+      errorCode: null,
+    },
+    {
+      did: deactivated.did,
+      outcome: "imported",
+      emailConfirmed: true,
+      browserBound: true,
+      errorCode: null,
+    },
+    {
+      did: unconfirmed.did,
+      outcome: "imported",
+      emailConfirmed: false,
+      browserBound: false,
+      errorCode: null,
+    },
+  ]);
+
+  const afterDryRun = await readAuthorityTables(db);
+  assert.equal(afterDryRun.accounts.length, 0);
+  assert.equal(afterDryRun.emailClaims.length, 0);
+  assert.equal(afterDryRun.handleClaims.length, 0);
+  assert.equal(afterDryRun.users.length, 0);
+  assert.equal(afterDryRun.bindings.length, 0);
+  assert.equal(afterDryRun.importItems.length, 0);
+  assert.equal((await importStore.status("host-a")).session?.importedCount, 0);
+
+  const live = await importStore.importBatch("host-a", {
+    importId: session.id,
+    dryRun: false,
+    accounts: batch,
+  });
+  assert.equal(live.dryRun, false);
+  assert.equal(live.importedCount, 5);
+  assert.deepEqual(live.results, dryRun.results);
+
+  const tables = await readAuthorityTables(db);
+  assert.equal(tables.accounts.length, 5);
+  assert.equal(tables.emailClaims.length, 5);
+  assert.equal(tables.handleClaims.length, 5);
+  // 3 distinct bound emails: single, shared, deactivated; unconfirmed creates NO user
+  assert.equal(tables.users.length, 3);
+  // 4 bound accounts; unconfirmed creates NO account_bindings row
+  assert.equal(tables.bindings.length, 4);
+  assert.equal(tables.importItems.length, 5);
+
+  const byDid = new Map(tables.accounts.map((row) => [row.did, row]));
+  const singleAccount = byDid.get(single.did);
+  assert.ok(singleAccount);
+  assert.equal(singleAccount.hosting_generation, 1);
+  assert.equal(singleAccount.status, "active");
+  assert.deepEqual(JSON.parse(singleAccount.data), {
+    did: single.did,
+    email: "single@example.test",
+    emailVerified: true,
+    handle: "single.example.test",
+    pdsId: "host-a",
+    pdsUrl: "https://host-a.example.test/",
+    pdsRevision: 1,
+    status: "active",
+    createdAt: CREATED_AT,
+    importedFromHost: true,
+  });
+
+  const deactivatedAccount = byDid.get(deactivated.did);
+  assert.ok(deactivatedAccount);
+  assert.equal(deactivatedAccount.status, "deactivated");
+  assert.equal(JSON.parse(deactivatedAccount.data).status, "deactivated");
+
+  const unconfirmedAccount = byDid.get(unconfirmed.did);
+  assert.ok(unconfirmedAccount);
+  assert.equal(JSON.parse(unconfirmedAccount.data).emailVerified, false);
+  assert.equal(
+    tables.users.some((u) => u.email.toLowerCase() === unconfirmed.email),
+    false,
+  );
+  assert.equal(
+    tables.bindings.some((b) => b.did === unconfirmed.did),
+    false,
+  );
+  const unconfirmedItem = tables.importItems.find(
+    (item) => item.did === unconfirmed.did,
+  );
+  assert.ok(unconfirmedItem);
+  assert.equal(unconfirmedItem.email_confirmed, false);
+  assert.equal(unconfirmedItem.browser_bound, false);
+  assert.equal(unconfirmedItem.outcome, "imported");
+
+  const sharedUsers = tables.users.filter(
+    (u) => u.email.toLowerCase() === "shared@example.test",
+  );
+  assert.equal(sharedUsers.length, 1);
+  const sharedUser = sharedUsers[0];
+  assert.equal(sharedUser.emailVerified, true);
+  const sharedBindings = tables.bindings.filter(
+    (b) => b.user_id === sharedUser.id,
+  );
+  assert.deepEqual(
+    sharedBindings.map((b) => b.did).sort(),
+    [sharedOne.did, sharedTwo.did].sort(),
+  );
+  const boundAccounts = await accountStorage.listBoundAccounts(sharedUser.id);
+  assert.deepEqual(
+    boundAccounts.map((a) => a.did).sort(),
+    [sharedOne.did, sharedTwo.did].sort(),
+  );
+
+  const midStatus = await importStore.status("host-a");
+  assert.equal(midStatus.session?.state, "open");
+  assert.equal(midStatus.session?.importedCount, 5);
+  assert.deepEqual(midStatus.counts, {
+    imported: 5,
+    confirmed: 4,
+    unconfirmed: 1,
+    bound: 4,
+    unbound: 1,
+    conflict: 0,
+    invalid: 0,
+  });
+
+  const completed = await importStore.complete("host-a", {
+    importId: session.id,
+    commandKey: "complete-happy",
+  });
+  assert.equal(completed.state, "completed");
+  assert.equal(typeof completed.completedAt, "number");
+  assert.deepEqual(
+    await importStore.complete("host-a", {
+      importId: session.id,
+      commandKey: "complete-happy",
+    }),
+    completed,
+  );
+  await assert.rejects(
+    importStore.complete("host-a", {
+      importId: session.id,
+      commandKey: "complete-different-key",
+    }),
+    (err) => err instanceof PdsImportError && err.code === "PdsImportConflict",
+  );
+
+  const [hostRow] = await db.read("pds_hosts", {
+    where: eq(db.tables.pds_hosts.id, "host-a"),
+  });
+  assert.equal(hostRow.import_state, "complete");
+  const finalStatus = await importStore.status("host-a");
+  assert.equal(finalStatus.session?.state, "completed");
+  assert.deepEqual(finalStatus.counts, midStatus.counts);
+});
+
+test("2. opt-in path (trustUnconfirmedEmails: true): unconfirmed account creates user and account_bindings while keeping accounts.data.emailVerified false", async (t) => {
+  const fixture = await openFixture(t);
+  const { db, importStore, accountStorage } = fixture;
+
+  await enrollExistingStockHost(fixture, {
+    hostId: "host-opt-in",
+    exportDigest: DIGEST_B,
+    expectedAccountCount: 1,
+    trustUnconfirmedEmails: true,
+  });
+
+  const session = await importStore.start("host-opt-in", {
+    revision: 1,
+    exportDigest: DIGEST_B,
+    expectedAccountCount: 1,
+    trustUnconfirmedEmails: true,
+    commandKey: "start-opt-in",
+  });
+  assert.equal(session.trustUnconfirmedEmails, true);
+
+  const unconfirmed = makeAccount(10, {
+    handle: "optin-unconfirmed.example.test",
+    email: "optin-unconfirmed@example.test",
+    emailConfirmedAt: null,
+  });
+  const batchResult = await importStore.importBatch("host-opt-in", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [unconfirmed],
+  });
+  assert.equal(batchResult.importedCount, 1);
+  assert.deepEqual(batchResult.results, [
+    {
+      did: unconfirmed.did,
+      outcome: "imported",
+      emailConfirmed: false,
+      browserBound: true,
+      errorCode: null,
+    },
+  ]);
+
+  const tables = await readAuthorityTables(db);
+  assert.equal(tables.accounts.length, 1);
+  assert.equal(JSON.parse(tables.accounts[0].data).emailVerified, false);
+  assert.equal(tables.users.length, 1);
+  assert.equal(tables.users[0].emailVerified, true);
+  assert.equal(tables.bindings.length, 1);
+  assert.equal(tables.bindings[0].did, unconfirmed.did);
+  assert.equal(tables.bindings[0].user_id, tables.users[0].id);
+  assert.equal(tables.importItems[0].email_confirmed, false);
+  assert.equal(tables.importItems[0].browser_bound, true);
+
+  const bound = await accountStorage.listBoundAccounts(tables.users[0].id);
+  assert.deepEqual(
+    bound.map((row) => row.did),
+    [unconfirmed.did],
+  );
+
+  const status = await importStore.status("host-opt-in");
+  assert.deepEqual(status.counts, {
+    imported: 1,
+    confirmed: 0,
+    unconfirmed: 1,
+    bound: 1,
+    unbound: 0,
+    conflict: 0,
+    invalid: 0,
+  });
+  await importStore.complete("host-opt-in", {
+    importId: session.id,
+    commandKey: "complete-opt-in",
+  });
+  const [hostRow] = await db.read("pds_hosts", {
+    where: eq(db.tables.pds_hosts.id, "host-opt-in"),
+  });
+  assert.equal(hostRow.import_state, "complete");
+});
+
+test("3. idempotency & payload mismatch: start replay/conflict, batch replay already-imported, and PdsImportPayloadMismatch", async (t) => {
+  const fixture = await openFixture(t);
+  const { db, importStore } = fixture;
+
+  await enrollExistingStockHost(fixture, {
+    hostId: "host-idem",
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+    trustUnconfirmedEmails: false,
+  });
+
+  const session = await importStore.start("host-idem", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+    trustUnconfirmedEmails: false,
+    commandKey: "start-key",
+  });
+  assert.deepEqual(
+    await importStore.start("host-idem", {
+      revision: 1,
+      exportDigest: DIGEST_A,
+      expectedAccountCount: 2,
+      commandKey: "start-key",
+    }),
+    session,
+  );
+  await assert.rejects(
+    importStore.start("host-idem", {
+      revision: 1,
+      exportDigest: DIGEST_B,
+      expectedAccountCount: 2,
+      commandKey: "start-key",
+    }),
+    (err) => err instanceof PdsImportError && err.code === "PdsImportConflict",
+  );
+  await assert.rejects(
+    importStore.start("host-idem", {
+      revision: 1,
+      exportDigest: DIGEST_A,
+      expectedAccountCount: 2,
+      commandKey: "second-open-key",
+    }),
+    (err) => err instanceof PdsImportError && err.code === "PdsImportConflict",
+  );
+
+  const account1 = makeAccount(20, {
+    handle: "idem-one.example.test",
+    email: "idem-one@example.test",
+  });
+  const firstRun = await importStore.importBatch("host-idem", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [account1],
+  });
+  assert.equal(firstRun.importedCount, 1);
+
+  // Re-submitting identical metadata (case/whitespace differences normalize identically)
+  const replay = await importStore.importBatch("host-idem", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [
+      {
+        ...account1,
+        handle: "  IDEM-ONE.Example.Test ",
+        email: " Idem-One@EXAMPLE.test ",
+      },
+    ],
+  });
+  assert.equal(replay.importedCount, 0);
+  assert.deepEqual(replay.results, [
+    {
+      did: account1.did,
+      outcome: "already-imported",
+      emailConfirmed: true,
+      browserBound: true,
+      errorCode: null,
+    },
+  ]);
+  assert.equal(
+    (await importStore.status("host-idem")).session?.importedCount,
+    1,
+  );
+
+  const mutations = [
+    { label: "handle", patch: { handle: "changed-handle.example.test" } },
+    { label: "email", patch: { email: "changed-email@example.test" } },
+    { label: "confirmation", patch: { emailConfirmedAt: null } },
+    { label: "status", patch: { status: "deactivated" } },
+  ];
+  for (const { label, patch } of mutations) {
+    const mutated = { ...account1, ...patch };
+    const dryMismatch = await importStore.importBatch("host-idem", {
+      importId: session.id,
+      dryRun: true,
+      accounts: [mutated],
+    });
+    assert.equal(
+      dryMismatch.results[0].errorCode,
+      "PdsImportPayloadMismatch",
+      `expected dryRun mismatch for ${label}`,
+    );
+    await assert.rejects(
+      importStore.importBatch("host-idem", {
+        importId: session.id,
+        dryRun: false,
+        accounts: [mutated],
+      }),
+      (err) => {
+        assert.ok(err instanceof PdsImportError);
+        assert.equal(err.code, "PdsImportBatchConflict");
+        assert.deepEqual(err.conflicts, [
+          { did: account1.did, code: "PdsImportPayloadMismatch" },
+        ]);
+        assertNoSensitiveLeak(err, [
+          account1.email,
+          mutated.email,
+          account1.handle,
+          mutated.handle,
+        ]);
+        return true;
+      },
+    );
+  }
+  assert.equal((await db.read("accounts")).length, 1);
+});
+
+test("4. fail-closed conflicts, atomic batch rollback, count overflow, digest mismatch, incomplete, and cancel rules", async (t) => {
+  const fixture = await openFixture(t);
+  const { db, importStore } = fixture;
+
+  const { outboundPassword, inboundToken } = await enrollExistingStockHost(
+    fixture,
+    {
+      hostId: "host-fail",
+      exportDigest: DIGEST_A,
+      expectedAccountCount: 2,
+      trustUnconfirmedEmails: false,
+    },
+  );
+
+  // Digest / expectedCount / trustUnconfirmedEmails mismatches on start
+  for (const badStart of [
+    {
+      revision: 1,
+      exportDigest: DIGEST_B,
+      expectedAccountCount: 2,
+      trustUnconfirmedEmails: false,
+      commandKey: "bad-digest",
+    },
+    {
+      revision: 1,
+      exportDigest: DIGEST_A,
+      expectedAccountCount: 3,
+      trustUnconfirmedEmails: false,
+      commandKey: "bad-count",
+    },
+    {
+      revision: 1,
+      exportDigest: DIGEST_A,
+      expectedAccountCount: 2,
+      trustUnconfirmedEmails: true,
+      commandKey: "bad-trust",
+    },
+  ]) {
+    await assert.rejects(
+      importStore.start("host-fail", badStart),
+      (err) =>
+        err instanceof PdsImportError && err.code === "PdsImportDigestMismatch",
+    );
+  }
+
+  // Cancel allowed at 0 importedCount, keeps import_state pending, and allows a fresh start
+  const cancelledSession = await importStore.start("host-fail", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+    commandKey: "start-to-cancel",
+  });
+  const cancelled = await importStore.cancel("host-fail", {
+    importId: cancelledSession.id,
+    commandKey: "cancel-1",
+  });
+  assert.equal(cancelled.state, "cancelled");
+  assert.deepEqual(
+    await importStore.cancel("host-fail", {
+      importId: cancelledSession.id,
+      commandKey: "cancel-1",
+    }),
+    cancelled,
+  );
+  await assert.rejects(
+    importStore.cancel("host-fail", {
+      importId: cancelledSession.id,
+      commandKey: "cancel-other-key",
+    }),
+    (err) => err instanceof PdsImportError && err.code === "PdsImportConflict",
+  );
+  const [hostAfterCancel] = await db.read("pds_hosts", {
+    where: eq(db.tables.pds_hosts.id, "host-fail"),
+  });
+  assert.equal(hostAfterCancel.import_state, "pending");
+
+  const session = await importStore.start("host-fail", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+    commandKey: "start-active",
+  });
+
+  // Intra-batch duplicate DID and duplicate normalized handle
+  const dupDidAccount = makeAccount(30);
+  await assert.rejects(
+    importStore.importBatch("host-fail", {
+      importId: session.id,
+      dryRun: false,
+      accounts: [
+        dupDidAccount,
+        { ...dupDidAccount, handle: "other-30.example.test" },
+      ],
+    }),
+    (err) =>
+      err instanceof PdsImportError && err.code === "InvalidPdsImportRequest",
+  );
+  await assert.rejects(
+    importStore.importBatch("host-fail", {
+      importId: session.id,
+      dryRun: false,
+      accounts: [
+        makeAccount(31, { handle: "Same.Handle.Example.Test" }),
+        makeAccount(32, { handle: "  same.handle.example.test " }),
+      ],
+    }),
+    (err) =>
+      err instanceof PdsImportError && err.code === "InvalidPdsImportRequest",
+  );
+
+  // Seed conflicting authority rows
+  const existingDid = plcDid(40);
+  const existingHandleDid = plcDid(41);
+  const backupDid = plcDid(42);
+  const pendingEmailDid = plcDid(43);
+  const departedDid = plcDid(44);
+  const arrivalDid = plcDid(45);
+  const reservationDid = plcDid(46);
+
+  const seedAccounts = [
+    {
+      did: existingDid,
+      email: "existing-did@example.test",
+      handle: "existing-did.example.test",
+      status: "active",
+    },
+    {
+      did: existingHandleDid,
+      email: "existing-handle@example.test",
+      handle: "taken-handle.example.test",
+      status: "active",
+    },
+    {
+      did: backupDid,
+      email: "owner-backup@example.test",
+      handle: "backup-owner.example.test",
+      status: "active",
+    },
+    {
+      did: pendingEmailDid,
+      email: "owner-pending@example.test",
+      handle: "pending-owner.example.test",
+      status: "active",
+    },
+    {
+      did: departedDid,
+      email: "departed-primary@example.test",
+      handle: "departed-owner.example.test",
+      status: "departed",
+    },
+  ];
+  for (const [index, seed] of seedAccounts.entries()) {
+    await db.insert("accounts", {
+      did: seed.did,
+      email: seed.email,
+      handle: seed.handle,
+      pds_id: "host-fail",
+      status: seed.status,
+      data: JSON.stringify({
+        did: seed.did,
+        email: seed.email,
+        emailVerified: true,
+        handle: seed.handle,
+        pdsId: "host-fail",
+        pdsUrl: "https://host-fail.example.test/",
+        pdsRevision: 1,
+        status: seed.status,
+        createdAt: CREATED_AT,
+      }),
+      sequence: 100 + index,
+      hosting_generation: 1,
+    });
+    await db.insert("email_claims", {
+      email: seed.email,
+      did: seed.did,
+      purpose: "primary",
+    });
+    await db.insert("handle_claims", {
+      handle: seed.handle,
+      did: seed.did,
+    });
+  }
+  await db.insert("backup_emails", {
+    email: "backup-reserved@example.test",
+    did: backupDid,
+    created_at: CREATED_AT,
+  });
+  await db.insert("email_claims", {
+    email: "pending-reserved@example.test",
+    did: pendingEmailDid,
+    purpose: "pending",
+  });
+  await db.insert("arrivals", {
+    operation_id: randomUUID(),
+    did: arrivalDid,
+    did_root: arrivalDid,
+    claim_operation_id: randomUUID(),
+    active: 1,
+    user_id: randomUUID(),
+    email: "arrival-email@example.test",
+    handle: "arrival-handle.example.test",
+    pds_id: "host-fail",
+    pds_revision: 1,
+    staged_incoming_migration: false,
+    endpoint: "https://host-fail.example.test/",
+    plc_endpoint: null,
+    source_plc_head: "bafyreihead",
+    source_endpoint: "https://source.example.test/",
+    canonical_handoff_cid: null,
+    source_predecessor: "bafyreipred",
+    source_facts: "{}",
+    approved_rotation_keys: "[]",
+    recovery_key: null,
+    version: 1,
+    generation: 1,
+    created_at: 1,
+    updated_at: 1,
+    cancelled_at: null,
+    provisioned_at: null,
+    deactivated_at: null,
+    bound_at: null,
+    activation_method: null,
+    activation_at: null,
+    activation_receipt_hash: null,
+    completed_at: null,
+  });
+  await db.insert("migration_reservations", {
+    workflow_id: randomUUID(),
+    did: reservationDid,
+    handle: "reserved-handle.example.test",
+    email: "reserved-email@example.test",
+    user_id: randomUUID(),
+    session_id: randomUUID(),
+    target_pds_id: "host-fail",
+    target_pds_url: "https://host-fail.example.test/",
+    target_pds_revision: 1,
+    state: "reserved",
+    created_at: CREATED_AT,
+  });
+
+  const conflictCases = [
+    {
+      name: "invalid account (handle.invalid)",
+      item: makeAccount(49, { handle: "handle.invalid" }),
+      expectedCode: "InvalidAccount",
+    },
+    {
+      name: "invalid account (bad DID method)",
+      item: makeAccount(48, { did: "did:example:not-plc-or-web" }),
+      expectedCode: "InvalidAccount",
+    },
+    {
+      name: "existing DID",
+      item: makeAccount(50, { did: existingDid }),
+      expectedCode: "IdentityConflict",
+    },
+    {
+      name: "existing handle claim",
+      item: makeAccount(51, { handle: "TAKEN-HANDLE.example.test" }),
+      expectedCode: "HandleNotAvailable",
+    },
+    {
+      name: "backup email",
+      item: makeAccount(52, { email: "Backup-Reserved@example.test" }),
+      expectedCode: "EmailNotAvailable",
+    },
+    {
+      name: "pending email claim",
+      item: makeAccount(53, { email: "Pending-Reserved@example.test" }),
+      expectedCode: "EmailNotAvailable",
+    },
+    {
+      name: "foreign departed primary email",
+      item: makeAccount(54, { email: "Departed-Primary@example.test" }),
+      expectedCode: "EmailNotAvailable",
+    },
+    {
+      name: "active arrival DID",
+      item: makeAccount(55, { did: arrivalDid }),
+      expectedCode: "IdentityConflict",
+    },
+    {
+      name: "active arrival email",
+      item: makeAccount(56, { email: "Arrival-Email@example.test" }),
+      expectedCode: "EmailNotAvailable",
+    },
+    {
+      name: "active arrival handle",
+      item: makeAccount(57, { handle: "Arrival-Handle.example.test" }),
+      expectedCode: "HandleNotAvailable",
+    },
+    {
+      name: "active migration reservation DID",
+      item: makeAccount(58, { did: reservationDid }),
+      expectedCode: "IdentityConflict",
+    },
+    {
+      name: "active migration reservation email",
+      item: makeAccount(59, { email: "Reserved-Email@example.test" }),
+      expectedCode: "EmailNotAvailable",
+    },
+    {
+      name: "active migration reservation handle",
+      item: makeAccount(60, { handle: "Reserved-Handle.example.test" }),
+      expectedCode: "HandleNotAvailable",
+    },
+  ];
+
+  // Mixed batch with one valid item + each conflict rolls back atomically
+  for (const [index, conflictCase] of conflictCases.entries()) {
+    const validItem = makeAccount(200 + index);
+    const baseline = await readAuthorityTables(db);
+    await assert.rejects(
+      importStore.importBatch("host-fail", {
+        importId: session.id,
+        dryRun: false,
+        accounts: [validItem, conflictCase.item],
+      }),
+      (err) => {
+        assert.ok(
+          err instanceof PdsImportError,
+          `${conflictCase.name} should throw PdsImportError`,
+        );
+        assert.equal(err.code, "PdsImportBatchConflict");
+        assert.deepEqual(err.conflicts, [
+          { did: conflictCase.item.did, code: conflictCase.expectedCode },
+        ]);
+        assertNoSensitiveLeak(err, [
+          validItem.email,
+          validItem.handle,
+          conflictCase.item.email,
+          conflictCase.item.handle,
+          outboundPassword,
+          inboundToken,
+        ]);
+        return true;
+      },
+    );
+    const after = await readAuthorityTables(db);
+    assert.equal(
+      after.accounts.length,
+      baseline.accounts.length,
+      `atomic rollback failed on ${conflictCase.name} (accounts)`,
+    );
+    assert.equal(
+      after.emailClaims.length,
+      baseline.emailClaims.length,
+      `atomic rollback failed on ${conflictCase.name} (email_claims)`,
+    );
+    assert.equal(
+      after.handleClaims.length,
+      baseline.handleClaims.length,
+      `atomic rollback failed on ${conflictCase.name} (handle_claims)`,
+    );
+    assert.equal(
+      after.users.length,
+      baseline.users.length,
+      `atomic rollback failed on ${conflictCase.name} (user)`,
+    );
+    assert.equal(
+      after.bindings.length,
+      baseline.bindings.length,
+      `atomic rollback failed on ${conflictCase.name} (account_bindings)`,
+    );
+    assert.equal(
+      after.importItems.length,
+      baseline.importItems.length,
+      `atomic rollback failed on ${conflictCase.name} (import_items)`,
+    );
+  }
+
+  // Count overflow rolls back atomically (expectedAccountCount = 2, submitting 3)
+  await assert.rejects(
+    importStore.importBatch("host-fail", {
+      importId: session.id,
+      dryRun: false,
+      accounts: [makeAccount(301), makeAccount(302), makeAccount(303)],
+    }),
+    (err) =>
+      err instanceof PdsImportError && err.code === "PdsImportCountExceeded",
+  );
+  assert.equal((await db.read("pds_host_import_items")).length, 0);
+
+  // Import 1 of 2 accounts -> premature complete refused, cancel refused at >0
+  const oneAccount = makeAccount(310);
+  await importStore.importBatch("host-fail", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [oneAccount],
+  });
+  await assert.rejects(
+    importStore.complete("host-fail", {
+      importId: session.id,
+      commandKey: "premature-complete",
+    }),
+    (err) =>
+      err instanceof PdsImportError && err.code === "PdsImportIncomplete",
+  );
+  await assert.rejects(
+    importStore.cancel("host-fail", {
+      importId: session.id,
+      commandKey: "refused-cancel",
+    }),
+    (err) =>
+      err instanceof PdsImportError && err.code === "PdsImportCancelRefused",
+  );
+  const statusAfterPartial = await importStore.status("host-fail");
+  assert.equal(statusAfterPartial.session?.state, "open");
+  assert.equal(statusAfterPartial.session?.importedCount, 1);
+});
+
+test("5. multi-host reference proof compatibility & lifecycle integration after Host A import", async (t) => {
+  const fixture = await openFixture(t);
+  const { db, enrollment, authorityPhase, importStore } = fixture;
+
+  await enrollExistingStockHost(fixture, {
+    hostId: "host-a",
+    order: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+    trustUnconfirmedEmails: false,
+  });
+  const session = await importStore.start("host-a", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+    commandKey: "start-host-a",
+  });
+  await importStore.importBatch("host-a", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [
+      makeAccount(401),
+      makeAccount(402, { emailConfirmedAt: null, status: "deactivated" }),
+    ],
+  });
+  await importStore.complete("host-a", {
+    importId: session.id,
+    commandKey: "complete-host-a",
+  });
+
+  const activated = await authorityPhase.activate(1, "activate-serving");
+  assert.deepEqual(activated, { phase: "registry-serving", generation: 2 });
+
+  const { receipt: hostBReceipt } = await stageAndPassCheck(
+    fixture,
+    "host-b",
+    2,
+  );
+  await db.transact(() => assertNoPdsHostReferences(db, "host-b"));
+
+  const hostBAttestation = await enrollment.attest("host-b", {
+    revision: 1,
+    receiptId: hostBReceipt.receiptId,
+    idempotencyKey: "attest-host-b",
+    emptyStock: true,
+    manifestApplied: true,
+    callbackCredentialApplied: true,
+    restartedBeforeCheck: true,
+  });
+  const hostBAssociation = await enrollment.associate("host-b", {
+    revision: 1,
+    attestationId: hostBAttestation.attestationId,
+    idempotencyKey: "associate-host-b",
+  });
+  assert.equal(hostBAssociation.association, "associated");
+  assert.equal(hostBAssociation.onboardingMode, "empty-stock");
+  assert.equal(hostBAssociation.importState, "none");
+});
