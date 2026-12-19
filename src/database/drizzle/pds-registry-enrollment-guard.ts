@@ -62,6 +62,8 @@ const productTables: TableName[] = [
   "custody_observations",
   "custody_history",
   "pds_placement_reservations",
+  "pds_host_imports",
+  "pds_host_import_items",
   "authority_operations",
   "operation_admissions",
   "external_operation_attempts",
@@ -197,6 +199,12 @@ export async function assertNoPdsAuthorityReferences(
     ).length
   )
     throw new Error("PdsEnrollmentReferencesExist");
+  for (const host of await db.read("pds_hosts")) {
+    if (host.import_state === "pending")
+      throw new Error("PdsEnrollmentReferencesExist");
+    if (!["none", "pending", "complete"].includes(host.import_state))
+      throw new Error("PdsEnrollmentReferencesUnmapped");
+  }
 }
 
 /** Must be called within the transaction that records attestation or association. */
@@ -368,6 +376,8 @@ const decodedProductTables = new Set<TableName>([
   "backup_emails",
   "key_value_state",
   "pds_placement_reservations",
+  "pds_host_imports",
+  "pds_host_import_items",
   "authority_operations",
   "operation_admissions",
   "external_operation_attempts",
@@ -376,6 +386,40 @@ const decodedProductTables = new Set<TableName>([
   "custody_observations",
   "migration_custody_inventory",
 ]);
+
+async function assertImportHostReferences(
+  db: DatabaseExecutor,
+  hostId: string,
+  refusing: ReadonlySet<ReferenceKind> | undefined,
+): Promise<void> {
+  const effectiveRefusing = refusing ?? allReferenceKinds;
+  const [host] = await db.read("pds_hosts", {
+    where: eq(db.tables.pds_hosts.id, hostId),
+  });
+  if (!host || !["none", "pending", "complete"].includes(host.import_state))
+    throw new Error("PdsEnrollmentReferencesUnmapped");
+  if (host.import_state === "pending" && effectiveRefusing.has("placement"))
+    throw new Error("PdsEnrollmentReferencesExist");
+  const allImports = await db.read("pds_host_imports");
+  const importsById = new Map<string, StoredRow<"pds_host_imports">>();
+  for (const row of allImports) {
+    if (!["open", "completed", "cancelled"].includes(row.state))
+      throw new Error("PdsEnrollmentReferencesUnmapped");
+    importsById.set(row.id, row);
+    if (row.host_id !== hostId) continue;
+    const kind: ReferenceKind = row.state === "open" ? "placement" : "history";
+    if (effectiveRefusing.has(kind))
+      throw new Error("PdsEnrollmentReferencesExist");
+  }
+  for (const item of await db.read("pds_host_import_items")) {
+    if (
+      !importsById.has(item.import_id) ||
+      !["imported", "conflict", "invalid"].includes(item.outcome) ||
+      !["active", "deactivated"].includes(item.account_status)
+    )
+      throw new Error("PdsEnrollmentReferencesUnmapped");
+  }
+}
 
 async function assertNoUndecodedProductRows(db: DatabaseExecutor) {
   for (const table of productTables) {
@@ -431,6 +475,7 @@ export async function assertNoPdsHostReferences(
     canonicalEndpoint,
     refusing,
   );
+  await assertImportHostReferences(db, hostId, refusing);
   await assertNoUndecodedProductRows(db);
 }
 
@@ -507,4 +552,17 @@ export async function assertNoUnfinishedModeWork(
   const work = await unfinishedModeWork(db, hostId);
   if (work.claimedArrivals || Object.values(work.reservations).some(Boolean))
     throw new Error("PdsModeChangeBlocked");
+  const [host] = await db.read("pds_hosts", {
+    where: eq(db.tables.pds_hosts.id, hostId),
+    limit: 1,
+  });
+  if (host?.import_state === "pending") throw new Error("PdsModeChangeBlocked");
+  const [openImport] = await db.read("pds_host_imports", {
+    where: and(
+      eq(db.tables.pds_host_imports.host_id, hostId),
+      eq(db.tables.pds_host_imports.state, "open"),
+    ),
+    limit: 1,
+  });
+  if (openImport) throw new Error("PdsModeChangeBlocked");
 }

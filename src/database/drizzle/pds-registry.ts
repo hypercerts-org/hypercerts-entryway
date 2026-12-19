@@ -23,6 +23,8 @@ import type {
   PdsHost,
   PdsHostConfiguration,
   PdsHostRevision,
+  PdsImportState,
+  PdsOnboardingMode,
   PdsRegistryStore,
   PdsCredentialRegistryStore,
 } from "../pds-registry.port.js";
@@ -31,6 +33,8 @@ function host(row: StoredRow<"pds_hosts">): PdsHost {
   if (
     !["unassociated", "associated"].includes(row.association) ||
     !["disabled", "enabled", "draining", "retired"].includes(row.lifecycle) ||
+    !["empty-stock", "existing-stock"].includes(row.onboarding_mode) ||
+    !["none", "pending", "complete"].includes(row.import_state) ||
     row.staged_revision === null
   )
     throw new Error("InvalidPdsHostState");
@@ -43,6 +47,8 @@ function host(row: StoredRow<"pds_hosts">): PdsHost {
     lifecycleVersion: row.lifecycle_version,
     activeRevision: row.active_revision,
     stagedRevision: row.staged_revision,
+    onboardingMode: row.onboarding_mode as PdsOnboardingMode,
+    importState: row.import_state as PdsImportState,
   };
 }
 function revision(row: StoredRow<"pds_host_revisions">): PdsHostRevision {
