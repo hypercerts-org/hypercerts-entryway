@@ -3159,3 +3159,386 @@ test("a draining host a signup tried to use and was refused retires once its acc
   await onboard(second, "later");
   await db.transact(() => assertNoPdsHostReferences(db, "later"));
 });
+
+async function onboardExistingStock(
+  node,
+  id,
+  { order = 1, exportDigest = "a".repeat(64), expectedAccountCount = 4 } = {},
+) {
+  const { registry, checks, enrollment } = node;
+  const credentials = {
+    outboundPassword: randomBytes(32).toString("base64url"),
+    inboundToken: randomBytes(32).toString("base64url"),
+  };
+  await registry.stageHostWithCredentials(
+    {
+      host: {
+        hostId: id,
+        serviceDid: `did:web:${id}.example`,
+        publicUrl: `https://${id}.example`,
+        internalUrl: `https://${id}.example`,
+        order,
+      },
+      credentials,
+    },
+    0,
+    `stage-${id}`,
+  );
+  const attempt = await checks.begin(id, 1);
+  const receipt = await checks.complete(id, 1, attempt.attemptId, {
+    ...okObservation,
+  });
+  const attestation = await enrollment.attest(id, {
+    revision: 1,
+    receiptId: receipt.receiptId,
+    idempotencyKey: `attest-${id}`,
+    onboardingMode: "existing-stock",
+    exportDigest,
+    expectedAccountCount,
+    manifestApplied: true,
+    callbackCredentialApplied: true,
+    restartedBeforeCheck: true,
+  });
+  await enrollment.associate(id, {
+    revision: 1,
+    attestationId: attestation.attestationId,
+    idempotencyKey: `associate-${id}`,
+  });
+  return credentials;
+}
+
+test("enable refuses an existing-stock host with PdsImportIncomplete while import_state is pending and succeeds once complete", async (t) => {
+  const { db, first } = await fixture(t);
+  await onboardExistingStock(first, "existing");
+  await sample(first, "existing", true);
+  await sample(first, "existing", true);
+
+  await assert.rejects(
+    first.lifecycle.transition("existing", "enable", 1, 0, "enable-pending"),
+    { message: "PdsImportIncomplete" },
+  );
+  assert.equal(
+    (await first.registry.readHost("existing")).lifecycle,
+    "disabled",
+  );
+  assert.equal((await db.read("pds_host_lifecycle_events")).length, 0);
+
+  await db.update(
+    "pds_hosts",
+    { import_state: "complete" },
+    eq(db.tables.pds_hosts.id, "existing"),
+  );
+  const enabled = await first.lifecycle.transition(
+    "existing",
+    "enable",
+    1,
+    0,
+    "enable-complete",
+  );
+  assert.equal(enabled.lifecycle, "enabled");
+  assert.equal(enabled.importState, "complete");
+});
+
+test("mode change to stagedIncomingMigration refuses while import_state is pending or an open import exists and succeeds once complete", async (t) => {
+  const { db, first } = await fixture(t);
+  await onboardExistingStock(first, "existing");
+  const now = await db.databaseTime();
+
+  const stageModeChange = (expectedRevision, key) =>
+    first.registry.stageHostWithCredentials(
+      {
+        host: {
+          hostId: "existing",
+          serviceDid: "did:web:existing.example",
+          publicUrl: "https://existing.example",
+          internalUrl: "https://existing.example",
+          order: 1,
+          stagedIncomingMigration: true,
+        },
+        credentials: {},
+      },
+      expectedRevision,
+      key,
+    );
+
+  // Blocked at stage while import_state === "pending".
+  await assert.rejects(stageModeChange(1, "mode-pending"), {
+    message: "PdsModeChangeBlocked",
+  });
+  assert.equal((await first.registry.readHost("existing")).revision, 1);
+
+  // Still blocked at stage if import_state is "complete" but an open import row exists.
+  await db.update(
+    "pds_hosts",
+    { import_state: "complete" },
+    eq(db.tables.pds_hosts.id, "existing"),
+  );
+  await db.insert("pds_host_imports", {
+    id: "open-import",
+    host_id: "existing",
+    revision: 1,
+    export_digest: "a".repeat(64),
+    expected_count: 4,
+    imported_count: 1,
+    trust_unconfirmed_emails: false,
+    state: "open",
+    command_key: "open-import",
+    request: "{}",
+    created_at: now,
+    updated_at: now,
+    completed_at: null,
+  });
+  await assert.rejects(stageModeChange(1, "mode-open-import"), {
+    message: "PdsModeChangeBlocked",
+  });
+
+  // Closing the import unblocks staging the mode change.
+  await db.update(
+    "pds_host_imports",
+    { state: "completed", completed_at: now },
+    eq(db.tables.pds_host_imports.id, "open-import"),
+  );
+  const staged = await stageModeChange(1, "mode-after-complete");
+  assert.equal(staged.revision, 2);
+  assert.equal(staged.stagedIncomingMigration, true);
+
+  // Also blocked at promote if a new open import or pending state appears after staging.
+  const attempt = await first.checks.begin("existing", 2);
+  const receipt = await first.checks.complete(
+    "existing",
+    2,
+    attempt.attemptId,
+    okObservation,
+  );
+  await db.insert("pds_host_imports", {
+    id: "open-before-promote",
+    host_id: "existing",
+    revision: 1,
+    export_digest: "b".repeat(64),
+    expected_count: 2,
+    imported_count: 0,
+    trust_unconfirmed_emails: false,
+    state: "open",
+    command_key: "open-before-promote",
+    request: "{}",
+    created_at: now,
+    updated_at: now,
+    completed_at: null,
+  });
+  await assert.rejects(
+    first.enrollment.promote("existing", {
+      revision: 2,
+      receiptId: receipt.receiptId,
+      idempotencyKey: "promote-blocked",
+      configurationApplied: true,
+      restartedBeforeCheck: true,
+      modeDeclared: true,
+    }),
+    { message: "PdsModeChangeBlocked" },
+  );
+
+  await db.update(
+    "pds_host_imports",
+    { state: "cancelled", completed_at: now },
+    eq(db.tables.pds_host_imports.id, "open-before-promote"),
+  );
+  const promoted = await first.enrollment.promote("existing", {
+    revision: 2,
+    receiptId: receipt.receiptId,
+    idempotencyKey: "promote-ok",
+    configurationApplied: true,
+    restartedBeforeCheck: true,
+    modeDeclared: true,
+  });
+  assert.deepEqual(promoted.changes, ["mode"]);
+  assert.equal((await first.registry.readHost("existing")).activeRevision, 2);
+});
+
+test("bootstrap and serving reference-proof guards gate pending/open imports, allow completed/cancelled retirement, and fail closed on unmapped import rows", async (t) => {
+  const { createAuthorityPhase } =
+    await import("../../dist/src/database/drizzle/authority-phase.js");
+  const { assertNoPdsAuthorityReferences, assertNoPdsHostReferences } =
+    await import("../../dist/src/database/drizzle/pds-registry-enrollment-guard.js");
+  const { db, first } = await fixture(t);
+
+  // Bootstrap guard: pending import_state blocks assertNoPdsAuthorityReferences.
+  await onboardExistingStock(first, "existing");
+  await assert.rejects(
+    db.transact(() => assertNoPdsAuthorityReferences(db)),
+    { message: "PdsEnrollmentReferencesExist" },
+  );
+
+  // Mark existing host complete so authority phase can activate into serving.
+  await db.update(
+    "pds_hosts",
+    { import_state: "complete" },
+    eq(db.tables.pds_hosts.id, "existing"),
+  );
+  await db.transact(() => assertNoPdsAuthorityReferences(db));
+
+  // Bootstrap guard refuses unmapped pds_hosts.import_state values.
+  const proxyDb = (overrides) =>
+    new Proxy(db, {
+      get(target, prop) {
+        if (prop === "read") {
+          return async (table, options) => {
+            if (Object.hasOwn(overrides, table)) {
+              const rows = await target.read(table, options);
+              return overrides[table](rows);
+            }
+            return target.read(table, options);
+          };
+        }
+        return target[prop];
+      },
+    });
+  await assert.rejects(
+    assertNoPdsAuthorityReferences(
+      proxyDb({
+        pds_hosts: (rows) =>
+          rows.map((row) => ({ ...row, import_state: "corrupted" })),
+      }),
+    ),
+    { message: "PdsEnrollmentReferencesUnmapped" },
+  );
+
+  const now = await db.databaseTime();
+  // Bootstrap guard blocks if pds_host_imports or pds_host_import_items has any row.
+  await db.insert("pds_host_imports", {
+    id: "boot-import",
+    host_id: "existing",
+    revision: 1,
+    export_digest: "c".repeat(64),
+    expected_count: 1,
+    imported_count: 1,
+    trust_unconfirmed_emails: false,
+    state: "completed",
+    command_key: "boot-import",
+    request: "{}",
+    created_at: now,
+    updated_at: now,
+    completed_at: now,
+  });
+  await assert.rejects(
+    db.transact(() => assertNoPdsAuthorityReferences(db)),
+    { message: "PdsEnrollmentReferencesExist" },
+  );
+
+  await createAuthorityPhase(db, first.lifecycle, async () => {}).activate(
+    1,
+    "activate-serving",
+  );
+
+  // Add an import item under the completed import; host has 0 accounts.
+  await db.insert("pds_host_import_items", {
+    import_id: "boot-import",
+    did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+    handle: "alice.example.test",
+    email: "alice@example.test",
+    email_confirmed: true,
+    browser_bound: false,
+    account_status: "active",
+    outcome: "imported",
+    error_code: null,
+    payload_digest: "d".repeat(64),
+    created_at: now,
+  });
+
+  // Unmapped / orphan / invalid import rows fail closed with PdsEnrollmentReferencesUnmapped.
+  await assert.rejects(
+    assertNoPdsHostReferences(
+      proxyDb({
+        pds_hosts: (rows) =>
+          rows.map((row) => ({ ...row, import_state: "corrupted" })),
+      }),
+      "existing",
+    ),
+    { message: "PdsEnrollmentReferencesUnmapped" },
+  );
+  await assert.rejects(
+    assertNoPdsHostReferences(
+      proxyDb({
+        pds_host_imports: (rows) =>
+          rows.map((row) => ({ ...row, state: "bogus" })),
+      }),
+      "existing",
+    ),
+    { message: "PdsEnrollmentReferencesUnmapped" },
+  );
+  const placementOnly = new Set(["placement"]);
+  await assert.rejects(
+    assertNoPdsHostReferences(
+      proxyDb({
+        pds_host_import_items: (rows) =>
+          rows.map((row) => ({ ...row, import_id: "missing-import" })),
+      }),
+      "existing",
+      placementOnly,
+    ),
+    { message: "PdsEnrollmentReferencesUnmapped" },
+  );
+  await assert.rejects(
+    assertNoPdsHostReferences(
+      proxyDb({
+        pds_host_import_items: (rows) =>
+          rows.map((row) => ({ ...row, outcome: "unknown" })),
+      }),
+      "existing",
+      placementOnly,
+    ),
+    { message: "PdsEnrollmentReferencesUnmapped" },
+  );
+  await assert.rejects(
+    assertNoPdsHostReferences(
+      proxyDb({
+        pds_host_import_items: (rows) =>
+          rows.map((row) => ({ ...row, account_status: "unknown" })),
+      }),
+      "existing",
+      placementOnly,
+    ),
+    { message: "PdsEnrollmentReferencesUnmapped" },
+  );
+
+  // Full reference check sees completed import as history (refuses fresh reuse of same host ID).
+  await assert.rejects(
+    db.transact(() => assertNoPdsHostReferences(db, "existing")),
+    { message: "PdsEnrollmentReferencesExist" },
+  );
+
+  // Open import or pending import_state blocks retirement as placement reference.
+  await db.insert("pds_host_imports", {
+    id: "open-serving-import",
+    host_id: "existing",
+    revision: 1,
+    export_digest: "e".repeat(64),
+    expected_count: 2,
+    imported_count: 0,
+    trust_unconfirmed_emails: false,
+    state: "open",
+    command_key: "open-serving-import",
+    request: "{}",
+    created_at: now,
+    updated_at: now,
+    completed_at: null,
+  });
+  await assert.rejects(
+    first.lifecycle.transition("existing", "retire", 1, 0, "retire-open"),
+    { message: "PdsRetirementBlocked" },
+  );
+
+  // Cancelling the open import (leaving completed + cancelled history and 0 accounts) allows retirement.
+  await db.update(
+    "pds_host_imports",
+    { state: "cancelled", completed_at: now },
+    eq(db.tables.pds_host_imports.id, "open-serving-import"),
+  );
+  const retired = await first.lifecycle.transition(
+    "existing",
+    "retire",
+    1,
+    0,
+    "retire-after-cancel",
+  );
+  assert.equal(retired.lifecycle, "retired");
+});

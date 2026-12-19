@@ -153,6 +153,24 @@ async function readDrain(
   return running.length ? "active" : "none";
 }
 
+async function readImportState(
+  db: DatabaseExecutor,
+  hostId: string,
+): Promise<"none" | "pending" | "open"> {
+  const imports = db.tables.pds_host_imports;
+  const [openImport] = await db.read("pds_host_imports", {
+    where: and(eq(imports.host_id, hostId), eq(imports.state, "open")),
+    limit: 1,
+  });
+  if (openImport) return "open";
+  const [host] = await db.read("pds_hosts", {
+    where: eq(db.tables.pds_hosts.id, hostId),
+    limit: 1,
+  });
+  if (host?.import_state === "pending") return "pending";
+  return "none";
+}
+
 /** Distinct DIDs with a persisted departure hold naming this host. */
 async function readDepartureHolds(
   db: DatabaseExecutor,
@@ -311,6 +329,7 @@ export async function readRetirementState(
           outboundMoves: moves.open,
           uncertainAttempts: await countUncertainAttempts(db, revisions),
           drain: await readDrain(db, hostId),
+          import: await readImportState(db, hostId),
         },
         retention: {
           retainedSources: counts.retainedSources,
@@ -343,6 +362,7 @@ export function hasOpenWork(report: PdsRetirementBlockers): boolean {
   const { operations } = report;
   return (
     operations.drain !== "none" ||
+    operations.import !== "none" ||
     [
       ...Object.values(report.placements),
       report.departureHolds,

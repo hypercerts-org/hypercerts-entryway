@@ -58,6 +58,14 @@ export function createAuthorityPhase(
           throw new Error("AuthorityPhaseConflict");
         if (!(await lifecycle.hasTrustedAssociation()))
           throw new Error("AuthorityPhaseEnrollmentRequired");
+        const [pendingImport] = await db.read("pds_hosts", {
+          where: and(
+            eq(db.tables.pds_hosts.association, "associated"),
+            eq(db.tables.pds_hosts.import_state, "pending"),
+          ),
+          limit: 1,
+        });
+        if (pendingImport) throw new Error("AuthorityPhaseImportPending");
         await validateServing();
         const changed = await db.update(
           "authority_phase",

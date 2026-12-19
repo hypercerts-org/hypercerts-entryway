@@ -633,3 +633,374 @@ test("competing alias staging and association serialize across connections", asy
   for (const result of failed)
     assert.match(result.reason.message, /PdsEnrollment(Alias)?Conflict/);
 });
+
+async function setupEnrollmentFixture(t, hostIds = ["first"]) {
+  const { randomBytes } = await import("node:crypto");
+  const { parsePdsRegistryKeyring } =
+    await import("../../dist/src/database/pds-registry-crypto.js");
+  const { createPdsOutboundCheckStore } =
+    await import("../../dist/src/database/drizzle/pds-registry-checks.js");
+  const { createPdsEnrollment } =
+    await import("../../dist/src/database/drizzle/pds-registry-enrollment.js");
+  const db = await fixture(t);
+  const keys = parsePdsRegistryKeyring({
+    activeKeyId: "key",
+    keys: { key: randomBytes(32).toString("base64") },
+  });
+  const trust = {
+    issuer: "https://entryway.example",
+    serviceDid: "did:web:entryway.example",
+    jwtPublicKeyHex: "key",
+    plcRotationKeyDid: "did:key:fixture",
+  };
+  const registry = createPdsRegistry(db, keys, () => trust);
+  const checks = createPdsOutboundCheckStore(
+    db,
+    () => trust,
+    () => "policy",
+  );
+  const enrollment = createPdsEnrollment(db, registry, checks);
+  const receipts = {};
+  for (const [index, hostId] of hostIds.entries()) {
+    await registry.stageHostWithCredentials(
+      {
+        host: {
+          ...host(
+            hostId,
+            `did:web:${hostId}.example`,
+            `https://${hostId}.example`,
+          ),
+          order: index + 1,
+        },
+        credentials: {
+          outboundPassword: randomBytes(32).toString("base64url"),
+          inboundToken: randomBytes(32).toString("base64url"),
+        },
+      },
+      0,
+      `stage-${hostId}`,
+    );
+    const attempt = await checks.begin(hostId, 1);
+    receipts[hostId] = await checks.complete(hostId, 1, attempt.attemptId, {
+      publicDidOk: true,
+      internalDidOk: true,
+      publicMetadataOk: true,
+      internalMetadataOk: true,
+      adminAttempted: true,
+      adminOk: true,
+      reason: "ok",
+    });
+  }
+  return { db, registry, checks, enrollment, receipts };
+}
+
+test("existing-stock attestation defaults trustUnconfirmedEmails to false, supports true, and associates with importState pending", async (t) => {
+  const digestA = "a".repeat(64);
+  const digestB = "b".repeat(64);
+
+  {
+    const { registry, enrollment, receipts } = await setupEnrollmentFixture(t, [
+      "default-trust",
+    ]);
+    const attestDefault = await enrollment.attest("default-trust", {
+      revision: 1,
+      receiptId: receipts["default-trust"].receiptId,
+      idempotencyKey: "attest-default",
+      onboardingMode: "existing-stock",
+      exportDigest: digestA,
+      expectedAccountCount: 5,
+      manifestApplied: true,
+      callbackCredentialApplied: true,
+      restartedBeforeCheck: true,
+    });
+    assert.deepEqual(attestDefault, {
+      attestationId: attestDefault.attestationId,
+      hostId: "default-trust",
+      revision: 1,
+      receiptId: receipts["default-trust"].receiptId,
+      expiresAt: receipts["default-trust"].expiresAt,
+      association: "unassociated",
+      inbound: "unproven",
+      onboardingMode: "existing-stock",
+      exportDigest: digestA,
+      expectedAccountCount: 5,
+      trustUnconfirmedEmails: false,
+    });
+
+    const statusDefault = await enrollment.status("default-trust");
+    assert.equal(statusDefault.onboardingMode, "existing-stock");
+    assert.equal(statusDefault.confirmed, "existing-stock-configuration");
+    assert.equal(statusDefault.exportDigest, digestA);
+    assert.equal(statusDefault.expectedAccountCount, 5);
+    assert.equal(statusDefault.trustUnconfirmedEmails, false);
+    assert.equal(statusDefault.usable, true);
+
+    const associatedDefault = await enrollment.associate("default-trust", {
+      revision: 1,
+      attestationId: attestDefault.attestationId,
+      idempotencyKey: "associate-default",
+    });
+    assert.deepEqual(associatedDefault, {
+      hostId: "default-trust",
+      revision: 1,
+      attestationId: attestDefault.attestationId,
+      association: "associated",
+      lifecycle: "disabled",
+      inbound: "unproven",
+      onboardingMode: "existing-stock",
+      importState: "pending",
+    });
+    const storedDefault = await registry.readHost("default-trust");
+    assert.equal(storedDefault.onboardingMode, "existing-stock");
+    assert.equal(storedDefault.importState, "pending");
+    assert.equal((await enrollment.status("default-trust")).usable, false);
+  }
+
+  {
+    const { registry, enrollment, receipts } = await setupEnrollmentFixture(t, [
+      "explicit-trust",
+    ]);
+    const attestTrusted = await enrollment.attest("explicit-trust", {
+      revision: 1,
+      receiptId: receipts["explicit-trust"].receiptId,
+      idempotencyKey: "attest-trusted",
+      onboardingMode: "existing-stock",
+      emptyStock: false,
+      exportDigest: digestB,
+      expectedAccountCount: 12,
+      trustUnconfirmedEmails: true,
+      manifestApplied: true,
+      callbackCredentialApplied: true,
+      restartedBeforeCheck: true,
+    });
+    assert.equal(attestTrusted.onboardingMode, "existing-stock");
+    assert.equal(attestTrusted.trustUnconfirmedEmails, true);
+    assert.equal(attestTrusted.expectedAccountCount, 12);
+    const statusTrusted = await enrollment.status("explicit-trust");
+    assert.equal(statusTrusted.onboardingMode, "existing-stock");
+    assert.equal(statusTrusted.confirmed, "existing-stock-configuration");
+    assert.equal(statusTrusted.trustUnconfirmedEmails, true);
+    const associatedTrusted = await enrollment.associate("explicit-trust", {
+      revision: 1,
+      attestationId: attestTrusted.attestationId,
+      idempotencyKey: "associate-trusted",
+    });
+    assert.equal(associatedTrusted.onboardingMode, "existing-stock");
+    assert.equal(associatedTrusted.importState, "pending");
+    const storedTrusted = await registry.readHost("explicit-trust");
+    assert.equal(storedTrusted.onboardingMode, "existing-stock");
+    assert.equal(storedTrusted.importState, "pending");
+  }
+});
+
+test("legacy emptyStock attestation preserves canonical request, status, and association defaults", async (t) => {
+  const { eq } = await import("drizzle-orm");
+  const { db, registry, enrollment, receipts } = await setupEnrollmentFixture(
+    t,
+    ["empty", "legacy-row"],
+  );
+
+  const attested = await enrollment.attest("empty", {
+    revision: 1,
+    receiptId: receipts.empty.receiptId,
+    idempotencyKey: "attest-empty",
+    emptyStock: true,
+    manifestApplied: true,
+    callbackCredentialApplied: true,
+    restartedBeforeCheck: true,
+  });
+  assert.equal(attested.onboardingMode, "empty-stock");
+  const [event] = await db.read("pds_host_enrollment_events", {
+    where: eq(db.tables.pds_host_enrollment_events.id, attested.attestationId),
+  });
+  assert.equal(
+    event.request,
+    JSON.stringify([1, receipts.empty.receiptId, true, true, true, true]),
+  );
+
+  const status = await enrollment.status("empty");
+  assert.equal(status.onboardingMode, "empty-stock");
+  assert.equal(status.confirmed, "empty-stock-configuration");
+  assert.equal("exportDigest" in status, false);
+  assert.equal("expectedAccountCount" in status, false);
+  assert.equal("trustUnconfirmedEmails" in status, false);
+
+  const associated = await enrollment.associate("empty", {
+    revision: 1,
+    attestationId: attested.attestationId,
+    idempotencyKey: "associate-empty",
+  });
+  assert.deepEqual(associated, {
+    hostId: "empty",
+    revision: 1,
+    attestationId: attested.attestationId,
+    association: "associated",
+    lifecycle: "disabled",
+    inbound: "unproven",
+    onboardingMode: "empty-stock",
+    importState: "none",
+  });
+  const stored = await registry.readHost("empty");
+  assert.equal(stored.onboardingMode, "empty-stock");
+  assert.equal(stored.importState, "none");
+
+  // Simulate a pre-Phase-1 stored attestation JSON row without onboardingMode.
+  const legacyAttest = await enrollment.attest("legacy-row", {
+    revision: 1,
+    receiptId: receipts["legacy-row"].receiptId,
+    idempotencyKey: "attest-legacy",
+    emptyStock: true,
+    manifestApplied: true,
+    callbackCredentialApplied: true,
+    restartedBeforeCheck: true,
+  });
+  const [legacyRow] = await db.read("pds_host_enrollment_events", {
+    where: eq(
+      db.tables.pds_host_enrollment_events.id,
+      legacyAttest.attestationId,
+    ),
+  });
+  const stripped = JSON.parse(legacyRow.result);
+  delete stripped.onboardingMode;
+  await db.update(
+    "pds_host_enrollment_events",
+    { result: JSON.stringify(stripped) },
+    eq(db.tables.pds_host_enrollment_events.id, legacyAttest.attestationId),
+  );
+  const legacyStatus = await enrollment.status("legacy-row");
+  assert.equal(legacyStatus.onboardingMode, "empty-stock");
+  assert.equal(legacyStatus.confirmed, "empty-stock-configuration");
+  const legacyAssociated = await enrollment.associate("legacy-row", {
+    revision: 1,
+    attestationId: legacyAttest.attestationId,
+    idempotencyKey: "associate-legacy",
+  });
+  assert.equal(legacyAssociated.onboardingMode, "empty-stock");
+  assert.equal(legacyAssociated.importState, "none");
+});
+
+test("attestation rejects invalid modes, malformed existing-stock fields, and contradictory replays before replay", async (t) => {
+  const { db, registry, enrollment, receipts } = await setupEnrollmentFixture(
+    t,
+    ["first"],
+  );
+  const validExisting = {
+    revision: 1,
+    receiptId: receipts.first.receiptId,
+    idempotencyKey: "attest-existing",
+    onboardingMode: "existing-stock",
+    exportDigest: "0123456789abcdef".repeat(4),
+    expectedAccountCount: 5,
+    manifestApplied: true,
+    callbackCredentialApplied: true,
+    restartedBeforeCheck: true,
+  };
+
+  const invalidPayloads = [
+    { ...validExisting, emptyStock: true },
+    { ...validExisting, onboardingMode: "unknown-mode" },
+    { ...validExisting, onboardingMode: 42 },
+    { ...validExisting, exportDigest: "a".repeat(63) },
+    { ...validExisting, exportDigest: "g".repeat(64) },
+    { ...validExisting, exportDigest: "A".repeat(64) },
+    { ...validExisting, exportDigest: 123 },
+    { ...validExisting, exportDigest: undefined },
+    { ...validExisting, expectedAccountCount: 0 },
+    { ...validExisting, expectedAccountCount: -2 },
+    { ...validExisting, expectedAccountCount: 1.5 },
+    { ...validExisting, expectedAccountCount: Number.NaN },
+    { ...validExisting, expectedAccountCount: "5" },
+    { ...validExisting, expectedAccountCount: undefined },
+    { ...validExisting, trustUnconfirmedEmails: "true" },
+    { ...validExisting, trustUnconfirmedEmails: 1 },
+    { ...validExisting, trustUnconfirmedEmails: null },
+    {
+      revision: 1,
+      receiptId: receipts.first.receiptId,
+      idempotencyKey: "bad-empty-mode",
+      onboardingMode: "empty-stock",
+      emptyStock: false,
+      manifestApplied: true,
+      callbackCredentialApplied: true,
+      restartedBeforeCheck: true,
+    },
+    {
+      revision: 1,
+      receiptId: receipts.first.receiptId,
+      idempotencyKey: "empty-with-digest",
+      emptyStock: true,
+      exportDigest: "a".repeat(64),
+      manifestApplied: true,
+      callbackCredentialApplied: true,
+      restartedBeforeCheck: true,
+    },
+    {
+      revision: 1,
+      receiptId: receipts.first.receiptId,
+      idempotencyKey: "empty-with-count",
+      emptyStock: true,
+      expectedAccountCount: 1,
+      manifestApplied: true,
+      callbackCredentialApplied: true,
+      restartedBeforeCheck: true,
+    },
+    {
+      revision: 1,
+      receiptId: receipts.first.receiptId,
+      idempotencyKey: "empty-with-trust",
+      emptyStock: true,
+      trustUnconfirmedEmails: false,
+      manifestApplied: true,
+      callbackCredentialApplied: true,
+      restartedBeforeCheck: true,
+    },
+  ];
+  for (const payload of invalidPayloads) {
+    await assert.rejects(
+      enrollment.attest("first", payload),
+      /PdsEnrollmentConflict/,
+    );
+  }
+  assert.deepEqual(await db.read("pds_host_enrollment_events"), []);
+  assert.equal((await registry.readHost("first")).association, "unassociated");
+
+  // Record valid existing-stock attestation, then test idempotent replay and conflicts.
+  const attested = await enrollment.attest("first", validExisting);
+  assert.deepEqual(await enrollment.attest("first", validExisting), attested);
+  // Omitted trustUnconfirmedEmails canonicalizes identically to false.
+  assert.deepEqual(
+    await enrollment.attest("first", {
+      ...validExisting,
+      trustUnconfirmedEmails: false,
+    }),
+    attested,
+  );
+  assert.equal((await db.read("pds_host_enrollment_events")).length, 1);
+
+  const conflictReplays = [
+    { ...validExisting, exportDigest: "f".repeat(64) },
+    { ...validExisting, expectedAccountCount: 6 },
+    { ...validExisting, trustUnconfirmedEmails: true },
+    {
+      revision: 1,
+      receiptId: receipts.first.receiptId,
+      idempotencyKey: validExisting.idempotencyKey,
+      emptyStock: true,
+      manifestApplied: true,
+      callbackCredentialApplied: true,
+      restartedBeforeCheck: true,
+    },
+    // Pre-replay validation rejects malformed payloads even on an existing idempotencyKey.
+    { ...validExisting, emptyStock: true },
+    { ...validExisting, expectedAccountCount: 0 },
+    { ...validExisting, exportDigest: "bad" },
+    { ...validExisting, trustUnconfirmedEmails: "yes" },
+  ];
+  for (const payload of conflictReplays) {
+    await assert.rejects(
+      enrollment.attest("first", payload),
+      /PdsEnrollmentConflict/,
+    );
+  }
+  assert.equal((await db.read("pds_host_enrollment_events")).length, 1);
+});

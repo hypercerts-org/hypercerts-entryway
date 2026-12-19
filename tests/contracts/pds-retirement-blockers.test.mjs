@@ -64,6 +64,7 @@ const nothing = {
     outboundMoves: 0,
     uncertainAttempts: 0,
     drain: "none",
+    import: "none",
   },
   retention: { retainedSources: 0, reservedKeys: 0, released: null },
   samples: {
@@ -826,4 +827,79 @@ test("same-host return clears source retainedSources once re-placed on source_ho
   assert.deepEqual(targetReport.samples.placements, [otherHostDid]);
   assert.equal(targetReport.retention.retainedSources, 0);
   assert.deepEqual(await snapshot(), before);
+});
+
+test("pending or open imports block retirement, while completed or cancelled imports with no remaining accounts do not", async (t) => {
+  const { db, report } = await fixture(t);
+  const now = await db.databaseTime();
+
+  await db.update(
+    "pds_hosts",
+    { onboarding_mode: "existing-stock", import_state: "pending" },
+    eq(db.tables.pds_hosts.id, "source"),
+  );
+  const whilePending = await report("source");
+  assert.equal(whilePending.operations.import, "pending");
+  assert.equal(blocksRetirement(whilePending), true);
+  assert.deepEqual(await report("target"), nothing);
+
+  await db.insert("pds_host_imports", {
+    id: "import-1",
+    host_id: "source",
+    revision: 1,
+    export_digest: "a".repeat(64),
+    expected_count: 5,
+    imported_count: 2,
+    trust_unconfirmed_emails: false,
+    state: "open",
+    command_key: "import-open",
+    request: "{}",
+    created_at: now,
+    updated_at: now,
+    completed_at: null,
+  });
+  const whileOpen = await report("source");
+  assert.equal(whileOpen.operations.import, "open");
+  assert.equal(blocksRetirement(whileOpen), true);
+  assert.deepEqual(await report("target"), nothing);
+
+  // An open import row takes precedence even if host.import_state was marked complete.
+  await db.update(
+    "pds_hosts",
+    { import_state: "complete" },
+    eq(db.tables.pds_hosts.id, "source"),
+  );
+  const openOverComplete = await report("source");
+  assert.equal(openOverComplete.operations.import, "open");
+  assert.equal(blocksRetirement(openOverComplete), true);
+
+  await db.update(
+    "pds_host_imports",
+    { state: "completed", completed_at: now },
+    eq(db.tables.pds_host_imports.id, "import-1"),
+  );
+  const afterCompleted = await report("source");
+  assert.equal(afterCompleted.operations.import, "none");
+  assert.equal(blocksRetirement(afterCompleted), false);
+  assert.deepEqual(afterCompleted, nothing);
+
+  await db.insert("pds_host_imports", {
+    id: "import-2",
+    host_id: "source",
+    revision: 1,
+    export_digest: "b".repeat(64),
+    expected_count: 3,
+    imported_count: 0,
+    trust_unconfirmed_emails: false,
+    state: "cancelled",
+    command_key: "import-cancelled",
+    request: "{}",
+    created_at: now,
+    updated_at: now,
+    completed_at: now,
+  });
+  const afterCancelled = await report("source");
+  assert.equal(afterCancelled.operations.import, "none");
+  assert.equal(blocksRetirement(afterCancelled), false);
+  assert.deepEqual(afterCancelled, nothing);
 });

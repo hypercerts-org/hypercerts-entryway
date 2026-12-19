@@ -126,7 +126,10 @@ export function createPdsLifecycle(
         limit: 1,
       });
       if (running) throw new Error("PdsDrainConflict");
-      if (!idle || !(await eligible(host, true)))
+      if (!idle) throw new Error("PdsLifecycleIneligible");
+      if (host.import_state === "pending")
+        throw new Error("PdsImportIncomplete");
+      if (!(await eligible(host, true)))
         throw new Error("PdsLifecycleIneligible");
       return "enabled";
     }
