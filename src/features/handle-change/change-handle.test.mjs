@@ -239,4 +239,13 @@ test("a DID without Entryway's PLC rotation key refuses the handle change with a
   );
   assert.equal(plcWrites, 0);
   assert.equal((await f.accounts.get(account.did)).handle, alice.handle);
+  // The refusal is retryable and does not strand the requested handle.
+  await assert.rejects(
+    f.accounts.updateHandle(account.did, "renamed.entryway.atmosbox.test"),
+    { status: 409, error: "AuthorityNotDelegated" },
+  );
+  assert.equal(
+    await f.accounts.storage.getHandleClaim("renamed.entryway.atmosbox.test"),
+    null,
+  );
 });

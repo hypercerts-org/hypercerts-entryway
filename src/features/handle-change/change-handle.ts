@@ -257,7 +257,19 @@ export function createHandleChange({
                 phase: "plc-pending",
                 at: new Date(),
               };
-        const signed = await prepareSignedIntent(row, op);
+        let signed;
+        try {
+          signed = await prepareSignedIntent(row, op);
+        } catch (error: unknown) {
+          // Nothing was signed or journaled, so the refusal must not strand
+          // the requested handle.
+          if (
+            error instanceof HttpError &&
+            error.error === "AuthorityNotDelegated"
+          )
+            await storage.releaseHandle(handle, did);
+          throw error;
+        }
         await publishSignedIntent(signed);
         await commitLocalHandle(row, op);
         await completePdsUpdate(row, op);
