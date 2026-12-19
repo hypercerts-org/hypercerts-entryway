@@ -1,0 +1,735 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fchmodSync,
+  mkdirSync,
+  openSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { isValidDid, isValidHandle } from "@atproto/syntax";
+import Database from "better-sqlite3";
+import { z } from "zod";
+
+const PLC_SUFFIX_RE = /^[a-z2-7]{24}$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const ACCOUNT_INFO_CHUNK_SIZE = 100;
+const LIST_REPOS_LIMIT = 1000;
+const HTTP_TIMEOUT_MS = 15_000;
+const isoDatetimeSchema = z.iso.datetime({ offset: true });
+
+const SQLITE_EXPORT_QUERY = `
+  SELECT a.did, act.handle, a.email, a.emailConfirmedAt, act.createdAt, act.deactivatedAt, act.takedownRef, act.deleteAfter
+  FROM account a
+  INNER JOIN actor act ON act.did = a.did
+  ORDER BY a.did ASC
+`;
+
+function byKey([left], [right]) {
+  if (left < right) return -1;
+  return left > right ? 1 : 0;
+}
+
+function unsupportedCanonicalValue(value) {
+  throw new TypeError(
+    `Canonical JSON values must be JSON-compatible, not ${typeof value}`,
+  );
+}
+
+/** Key-sorted JSON matching src/plc/canonical.ts. */
+export function canonicalJson(value) {
+  if (Array.isArray(value)) {
+    return `[${Array.from(value, (item, index) =>
+      index in value
+        ? canonicalJson(item)
+        : unsupportedCanonicalValue(undefined),
+    ).join(",")}]`;
+  }
+  if (typeof value === "object" && value !== null) {
+    return `{${Object.entries(value)
+      .sort(byKey)
+      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`)
+      .join(",")}}`;
+  }
+  const text = typeof value === "bigint" ? undefined : JSON.stringify(value);
+  return text ?? unsupportedCanonicalValue(value);
+}
+
+export function sha256Hex(value) {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+export function projectCanonicalAccount(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    throw new TypeError("Account item must be a plain object");
+  }
+  return {
+    did: item.did,
+    handle: item.handle,
+    email: item.email,
+    emailConfirmedAt: item.emailConfirmedAt,
+    status: item.status,
+    createdAt: item.createdAt,
+  };
+}
+
+/** Computes sha256(canonicalJson(accounts)) over the 6 canonical identity fields. */
+export function computeManifestDigest(accounts) {
+  if (!Array.isArray(accounts)) {
+    throw new TypeError("accounts must be an array");
+  }
+  const canonicalAccounts = accounts.map(projectCanonicalAccount);
+  return sha256Hex(canonicalJson(canonicalAccounts));
+}
+
+/** Matches src/accounts/rules.ts normalizeEmail exactly. */
+export function normalizeEmail(email) {
+  if (typeof email !== "string") {
+    throw new Error("Provide a valid email address");
+  }
+  const normalized = email.trim().toLowerCase();
+  if (normalized.length > 254 || !EMAIL_RE.test(normalized)) {
+    throw new Error("Provide a valid email address");
+  }
+  return normalized;
+}
+
+export function isValidIsoDatetime(value) {
+  return (
+    typeof value === "string" &&
+    isoDatetimeSchema.safeParse(value).success &&
+    Number.isFinite(Date.parse(value))
+  );
+}
+
+function isValidWebDid(did) {
+  try {
+    const [authority, ...path] = did.slice(8).split(":");
+    if (!authority || path.some((part) => !part)) {
+      return false;
+    }
+    const decodedAuthority = decodeURIComponent(authority);
+    const url = new URL(`https://${decodedAuthority}/`);
+    if (
+      url.username ||
+      url.password ||
+      url.pathname !== "/" ||
+      url.search ||
+      url.hash
+    ) {
+      return false;
+    }
+    const decodedPath = path.map((part) => decodeURIComponent(part));
+    return !decodedPath.some(
+      (part) => part.includes("/") || part === "." || part === "..",
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Matches src/database/drizzle/pds-import.ts isValidImportDid exactly. */
+export function isValidImportDid(did) {
+  if (typeof did !== "string" || !isValidDid(did)) {
+    return false;
+  }
+  if (did.startsWith("did:plc:")) {
+    return PLC_SUFFIX_RE.test(did.slice(8));
+  }
+  if (did.startsWith("did:web:")) {
+    return isValidWebDid(did);
+  }
+  return false;
+}
+
+export function validateHttpUrl(rawUrl, flagName) {
+  if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
+    throw new Error(`${flagName} must be a non-empty HTTP(S) URL`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`${flagName} is not a valid URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`${flagName} must use http: or https:`);
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error(
+      `${flagName} must not contain credentials, query parameters, or fragments`,
+    );
+  }
+  return parsed;
+}
+
+function tryNormalizeEmail(email) {
+  try {
+    return normalizeEmail(email);
+  } catch {
+    return null;
+  }
+}
+
+function normalizeHandle(rawHandle) {
+  if (typeof rawHandle !== "string") {
+    return null;
+  }
+  const normalized = rawHandle.trim().toLowerCase();
+  if (
+    normalized.length === 0 ||
+    normalized === "handle.invalid" ||
+    !isValidHandle(normalized)
+  ) {
+    return null;
+  }
+  return normalized;
+}
+
+function normalizeConfirmationTimestamp(value) {
+  if (value === null || value === undefined) {
+    return { valid: true, value: null };
+  }
+  if (!isValidIsoDatetime(value)) {
+    return { valid: false, value: null };
+  }
+  return { valid: true, value };
+}
+
+function normalizeAccountStatus(deactivatedAt) {
+  if (deactivatedAt === null || deactivatedAt === undefined) {
+    return { valid: true, status: "active" };
+  }
+  if (!isValidIsoDatetime(deactivatedAt)) {
+    return { valid: false, status: "active" };
+  }
+  return { valid: true, status: "deactivated" };
+}
+
+function createEmptySummary() {
+  return {
+    total: 0,
+    active: 0,
+    deactivated: 0,
+    confirmed: 0,
+    unconfirmed: 0,
+    skippedTakedown: 0,
+    skippedDeleting: 0,
+    skippedInvalid: 0,
+  };
+}
+
+function evaluateCandidateRow(row, summary) {
+  if (row.takedownRef != null) {
+    summary.skippedTakedown += 1;
+    return null;
+  }
+  if (row.deleteAfter != null) {
+    summary.skippedDeleting += 1;
+    return null;
+  }
+  const handle = normalizeHandle(row.handle);
+  const email = tryNormalizeEmail(row.email);
+  const confirmed = normalizeConfirmationTimestamp(row.emailConfirmedAt);
+  const statusResult = normalizeAccountStatus(row.deactivatedAt);
+  if (
+    !isValidImportDid(row.did) ||
+    !handle ||
+    !email ||
+    !confirmed.valid ||
+    !statusResult.valid ||
+    !isValidIsoDatetime(row.createdAt)
+  ) {
+    summary.skippedInvalid += 1;
+    return null;
+  }
+  return {
+    did: row.did,
+    handle,
+    email,
+    emailConfirmedAt: confirmed.value,
+    status: statusResult.status,
+    createdAt: row.createdAt,
+  };
+}
+
+function compareDidAscending(left, right) {
+  if (left.did < right.did) return -1;
+  return left.did > right.did ? 1 : 0;
+}
+
+function finalizeExport({
+  serviceDid,
+  publicUrl,
+  candidateRows,
+  initialSummary,
+}) {
+  const summary = { ...initialSummary };
+  const accounts = [];
+  for (const row of candidateRows) {
+    const record = evaluateCandidateRow(row, summary);
+    if (!record) continue;
+    accounts.push(record);
+    if (record.status === "deactivated") summary.deactivated += 1;
+    else summary.active += 1;
+    if (record.emailConfirmedAt !== null) summary.confirmed += 1;
+    else summary.unconfirmed += 1;
+  }
+  accounts.sort(compareDidAscending);
+  summary.total = accounts.length;
+  const manifestDigest = computeManifestDigest(accounts);
+  return {
+    serviceDid,
+    publicUrl,
+    exportedAt: new Date().toISOString(),
+    manifestDigest,
+    summary,
+    accounts,
+  };
+}
+
+export function exportAccountsFromSqlite({
+  sqlitePath,
+  serviceDid,
+  publicUrl,
+}) {
+  if (!isValidImportDid(serviceDid)) {
+    throw new Error("--service-did must be a valid did:plc or did:web DID");
+  }
+  const parsedPublicUrl = validateHttpUrl(publicUrl, "--public-url");
+  const normalizedPublicUrl =
+    parsedPublicUrl.pathname === "/"
+      ? parsedPublicUrl.origin
+      : parsedPublicUrl.toString();
+
+  const db = new Database(sqlitePath, { readonly: true, fileMustExist: true });
+  let rows;
+  try {
+    rows = db.prepare(SQLITE_EXPORT_QUERY).all();
+  } finally {
+    db.close();
+  }
+
+  return finalizeExport({
+    serviceDid,
+    publicUrl: normalizedPublicUrl,
+    candidateRows: rows,
+    initialSummary: createEmptySummary(),
+  });
+}
+
+async function fetchJson(fetchImpl, url, headers = {}) {
+  const response = await fetchImpl(url, {
+    method: "GET",
+    headers,
+    redirect: "error",
+    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+  });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(
+      `PDS request failed (${response.status}) for ${url.pathname}`,
+    );
+  }
+  return response.json();
+}
+
+function buildUrlWithPath(baseUrl, pathnameAndQuery) {
+  const baseWithSlash = baseUrl.toString().endsWith("/")
+    ? baseUrl.toString()
+    : `${baseUrl.toString()}/`;
+  const relative = pathnameAndQuery.startsWith("/")
+    ? pathnameAndQuery.slice(1)
+    : pathnameAndQuery;
+  return new URL(relative, baseWithSlash);
+}
+
+function recordRepoPage(repos, seenDids, activeDids, summary) {
+  for (const repo of repos) {
+    if (!repo || typeof repo.did !== "string" || seenDids.has(repo.did)) {
+      continue;
+    }
+    seenDids.add(repo.did);
+    if (repo.status === "takendown") {
+      summary.skippedTakedown += 1;
+    } else if (repo.status === "deleted") {
+      summary.skippedDeleting += 1;
+    } else {
+      activeDids.push(repo.did);
+    }
+  }
+}
+
+async function fetchAllRepoDids(fetchImpl, baseUrl, summary) {
+  const seenDids = new Set();
+  const seenCursors = new Set();
+  const activeDids = [];
+  let cursor;
+
+  while (true) {
+    const query = new URLSearchParams({ limit: String(LIST_REPOS_LIMIT) });
+    if (cursor) {
+      seenCursors.add(cursor);
+      query.set("cursor", cursor);
+    }
+    const url = buildUrlWithPath(
+      baseUrl,
+      `xrpc/com.atproto.sync.listRepos?${query.toString()}`,
+    );
+    const data = await fetchJson(fetchImpl, url);
+    const repos = Array.isArray(data?.repos) ? data.repos : [];
+    recordRepoPage(repos, seenDids, activeDids, summary);
+    const nextCursor =
+      typeof data?.cursor === "string" && data.cursor.length > 0
+        ? data.cursor
+        : undefined;
+    if (!nextCursor || repos.length === 0 || seenCursors.has(nextCursor)) {
+      break;
+    }
+    cursor = nextCursor;
+  }
+
+  return activeDids;
+}
+
+function indexAccountInfosByDid(infos) {
+  const byDid = new Map();
+  if (!Array.isArray(infos)) {
+    return byDid;
+  }
+  for (const info of infos) {
+    if (info && typeof info.did === "string") {
+      byDid.set(info.did, info);
+    }
+  }
+  return byDid;
+}
+
+function mapChunkToCandidateRows(chunk, byDid, summary) {
+  const rows = [];
+  for (const did of chunk) {
+    const info = byDid.get(did);
+    if (!info) {
+      summary.skippedDeleting += 1;
+      continue;
+    }
+    rows.push({
+      did: info.did,
+      handle: info.handle,
+      email: info.email,
+      emailConfirmedAt: info.emailConfirmedAt ?? null,
+      createdAt: info.indexedAt ?? info.createdAt,
+      deactivatedAt: info.deactivatedAt ?? null,
+      takedownRef: info.takedownRef ?? null,
+      deleteAfter: info.deleteAfter ?? null,
+    });
+  }
+  return rows;
+}
+
+async function fetchAccountInfosChunk({
+  fetchImpl,
+  baseUrl,
+  authorization,
+  chunk,
+  summary,
+}) {
+  const query = new URLSearchParams();
+  for (const did of chunk) {
+    query.append("dids", did);
+  }
+  const url = buildUrlWithPath(
+    baseUrl,
+    `xrpc/com.atproto.admin.getAccountInfos?${query.toString()}`,
+  );
+  const data = await fetchJson(fetchImpl, url, { authorization });
+  const byDid = indexAccountInfosByDid(data?.infos);
+  return mapChunkToCandidateRows(chunk, byDid, summary);
+}
+
+async function fetchAccountInfosChunked({
+  fetchImpl,
+  baseUrl,
+  authorization,
+  dids,
+  summary,
+}) {
+  const candidateRows = [];
+  for (let i = 0; i < dids.length; i += ACCOUNT_INFO_CHUNK_SIZE) {
+    const chunk = dids.slice(i, i + ACCOUNT_INFO_CHUNK_SIZE);
+    const rows = await fetchAccountInfosChunk({
+      fetchImpl,
+      baseUrl,
+      authorization,
+      chunk,
+      summary,
+    });
+    candidateRows.push(...rows);
+  }
+  return candidateRows;
+}
+
+export async function exportAccountsFromPdsHttp({
+  pdsUrl,
+  adminPassword,
+  serviceDid,
+  publicUrl,
+  fetchImpl = fetch,
+}) {
+  const parsedPdsUrl = validateHttpUrl(pdsUrl, "--pds-url");
+  if (typeof adminPassword !== "string" || adminPassword.length === 0) {
+    throw new Error("PDS admin password must be non-empty");
+  }
+  const authorization = `Basic ${Buffer.from(`admin:${adminPassword}`).toString("base64")}`;
+
+  let describeServerData;
+  if (!serviceDid) {
+    const describeUrl = buildUrlWithPath(
+      parsedPdsUrl,
+      "xrpc/com.atproto.server.describeServer",
+    );
+    describeServerData = await fetchJson(fetchImpl, describeUrl);
+  }
+
+  const resolvedServiceDid = serviceDid ?? describeServerData?.did;
+  if (!isValidImportDid(resolvedServiceDid)) {
+    throw new Error(
+      "Resolved PDS serviceDid is not a valid did:plc or did:web",
+    );
+  }
+
+  const rawPublicUrl =
+    publicUrl ?? describeServerData?.publicUrl ?? parsedPdsUrl.origin;
+  const parsedPublicUrl = validateHttpUrl(rawPublicUrl, "--public-url");
+  const resolvedPublicUrl =
+    parsedPublicUrl.pathname === "/"
+      ? parsedPublicUrl.origin
+      : parsedPublicUrl.toString();
+
+  const summary = createEmptySummary();
+  const repoDids = await fetchAllRepoDids(fetchImpl, parsedPdsUrl, summary);
+  const candidateRows = await fetchAccountInfosChunked({
+    fetchImpl,
+    baseUrl: parsedPdsUrl,
+    authorization,
+    dids: repoDids,
+    summary,
+  });
+
+  return finalizeExport({
+    serviceDid: resolvedServiceDid,
+    publicUrl: resolvedPublicUrl,
+    candidateRows,
+    initialSummary: summary,
+  });
+}
+
+export function writeExportFileAtomic(outPath, exportPayload) {
+  const resolvedOut = resolve(outPath);
+  const dir = dirname(resolvedOut);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = join(dir, `.${basename(resolvedOut)}.tmp-${randomUUID()}`);
+  const serialized = `${JSON.stringify(exportPayload, null, 2)}\n`;
+  const fd = openSync(
+    tmpPath,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
+    0o600,
+  );
+  let closed = false;
+  try {
+    fchmodSync(fd, 0o600);
+    writeFileSync(fd, serialized, "utf8");
+    closeSync(fd);
+    closed = true;
+    renameSync(tmpPath, resolvedOut);
+  } catch (error) {
+    if (!closed) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore cleanup close error.
+      }
+    }
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup unlink error.
+    }
+    throw error;
+  }
+  return resolvedOut;
+}
+
+const VALUE_FLAGS = new Set([
+  "--sqlite",
+  "--pds-url",
+  "--admin-password-env",
+  "--service-did",
+  "--public-url",
+  "--out",
+]);
+
+function readFlagValue(argv, index, rawArg) {
+  const eqIdx = rawArg.indexOf("=");
+  if (eqIdx !== -1) {
+    return {
+      flag: rawArg.slice(0, eqIdx),
+      value: rawArg.slice(eqIdx + 1),
+      nextIndex: index,
+    };
+  }
+  const value = argv[index + 1];
+  if (value === undefined || value.startsWith("--")) {
+    throw new Error(`Missing value for ${rawArg}`);
+  }
+  return { flag: rawArg, value, nextIndex: index + 1 };
+}
+
+function storeExportFlag(argv, index, flags) {
+  const arg = argv[index];
+  const eqIdx = arg.indexOf("=");
+  const flagName = eqIdx !== -1 ? arg.slice(0, eqIdx) : arg;
+  if (!VALUE_FLAGS.has(flagName)) {
+    throw new Error(`Unknown flag: ${flagName}`);
+  }
+  const { flag, value, nextIndex } = readFlagValue(argv, index, arg);
+  if (value.length === 0) {
+    throw new Error(`Empty value for ${flag}`);
+  }
+  if (flags.has(flag)) {
+    throw new Error(`Duplicate flag: ${flag}`);
+  }
+  flags.set(flag, value);
+  return nextIndex;
+}
+
+export function parseExportArgs(argv) {
+  const flags = new Map();
+  let help = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") {
+      help = true;
+      continue;
+    }
+    i = storeExportFlag(argv, i, flags);
+  }
+  if (help) {
+    return { help: true };
+  }
+  return validateExportOptions(flags);
+}
+
+function validateExportOptions(flags) {
+  const sqlitePath = flags.get("--sqlite");
+  const pdsUrl = flags.get("--pds-url");
+  if ((sqlitePath && pdsUrl) || (!sqlitePath && !pdsUrl)) {
+    throw new Error("Specify exactly one of --sqlite or --pds-url");
+  }
+  const outPath = flags.get("--out");
+  if (!outPath) {
+    throw new Error("--out is required");
+  }
+  const serviceDid = flags.get("--service-did");
+  const publicUrl = flags.get("--public-url");
+  if (sqlitePath) {
+    if (!serviceDid || !publicUrl) {
+      throw new Error(
+        "--sqlite mode requires both --service-did and --public-url",
+      );
+    }
+    if (flags.has("--admin-password-env")) {
+      throw new Error("--admin-password-env is only valid with --pds-url");
+    }
+  }
+  const adminPasswordEnv =
+    flags.get("--admin-password-env") ?? "PDS_ADMIN_PASSWORD";
+  if (!ENV_VAR_RE.test(adminPasswordEnv)) {
+    throw new Error(
+      "--admin-password-env must be a valid environment variable name",
+    );
+  }
+  return {
+    help: false,
+    sqlitePath,
+    pdsUrl,
+    adminPasswordEnv,
+    serviceDid,
+    publicUrl,
+    outPath,
+  };
+}
+
+function printExportUsage() {
+  process.stdout.write(
+    [
+      "Usage:",
+      "  node scripts/export-pds-accounts.mjs --sqlite <path> --service-did <did> --public-url <url> --out <path>",
+      "  node scripts/export-pds-accounts.mjs --pds-url <url> [--admin-password-env PDS_ADMIN_PASSWORD] [--service-did <did>] [--public-url <url>] --out <path>",
+      "",
+    ].join("\n"),
+  );
+}
+
+async function runCli(argv) {
+  const options = parseExportArgs(argv);
+  if (options.help) {
+    printExportUsage();
+    return;
+  }
+
+  let result;
+  if (options.sqlitePath) {
+    result = exportAccountsFromSqlite({
+      sqlitePath: options.sqlitePath,
+      serviceDid: options.serviceDid,
+      publicUrl: options.publicUrl,
+    });
+  } else {
+    const adminPassword = new Map(Object.entries(process.env)).get(
+      options.adminPasswordEnv,
+    );
+    if (!adminPassword) {
+      throw new Error(
+        `Missing PDS admin password in environment variable ${options.adminPasswordEnv}`,
+      );
+    }
+    result = await exportAccountsFromPdsHttp({
+      pdsUrl: options.pdsUrl,
+      adminPassword,
+      serviceDid: options.serviceDid,
+      publicUrl: options.publicUrl,
+    });
+  }
+
+  const out = writeExportFileAtomic(options.outPath, result);
+  const safeSummary = {
+    out,
+    serviceDid: result.serviceDid,
+    publicUrl: result.publicUrl,
+    manifestDigest: result.manifestDigest,
+    summary: result.summary,
+  };
+  process.stdout.write(`${JSON.stringify(safeSummary, null, 2)}\n`);
+}
+
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+
+if (isMainModule) {
+  try {
+    await runCli(process.argv.slice(2));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Export failed";
+    process.stderr.write(
+      `${JSON.stringify({ error: "ExportFailed", message })}\n`,
+    );
+    process.exitCode = 1;
+  }
+}

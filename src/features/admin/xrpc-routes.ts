@@ -2,12 +2,52 @@ import express from "express";
 import type { Express, Request, Response, NextFunction } from "express";
 import { rateLimit } from "express-rate-limit";
 import { HttpError } from "../../http/http-error.mjs";
+import { requestFailureEvent } from "../../logging/request-event.js";
 import type { AdminPrincipal } from "./auth.js";
 import { mapAdminHttpError, type createAdminOperations } from "./operations.js";
 
 const NSID_PREFIX = "/xrpc/org.hypercerts.entryway.admin.";
 
 type AdminOperations = ReturnType<typeof createAdminOperations>;
+
+function safeDiagnostics(
+  value: unknown,
+): Array<{ did: string; code: string }> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.flatMap((item) =>
+    item &&
+    typeof item === "object" &&
+    "did" in item &&
+    "code" in item &&
+    typeof item.did === "string" &&
+    typeof item.code === "string"
+      ? [{ did: item.did, code: item.code }]
+      : [],
+  );
+}
+
+function sendImportConflictError(res: Response, mapped: unknown): boolean {
+  if (!(mapped instanceof HttpError) || mapped.status !== 409) return false;
+  const extras = mapped as HttpError & {
+    mismatches?: unknown;
+    conflicts?: unknown;
+  };
+  const mismatches = safeDiagnostics(extras.mismatches);
+  const conflicts = safeDiagnostics(extras.conflicts);
+  if (mismatches === undefined && conflicts === undefined) return false;
+  const operationId =
+    typeof res.locals.operationId === "string" ? res.locals.operationId : "";
+  const failure = requestFailureEvent(mapped.status, mapped, operationId);
+  console.error(JSON.stringify(failure));
+  res.set("Cache-Control", "no-store");
+  res.status(mapped.status).json({
+    error: mapped.error,
+    message: mapped.message,
+    ...(mismatches !== undefined ? { mismatches } : {}),
+    ...(conflicts !== undefined ? { conflicts } : {}),
+  });
+  return true;
+}
 
 export function mountAdminXrpcRoutes(options: {
   app: Express;
@@ -63,7 +103,10 @@ export function mountAdminXrpcRoutes(options: {
           res.set("Cache-Control", "no-store");
           res.json((await handler(req, principal)) ?? {});
         } catch (error) {
-          next(mapAdminHttpError(error));
+          const mapped = mapAdminHttpError(error);
+          if (!sendImportConflictError(res, mapped)) {
+            next(mapped);
+          }
         }
       },
     );
@@ -99,7 +142,10 @@ export function mountAdminXrpcRoutes(options: {
           res.set("Cache-Control", "no-store");
           res.json((await handler(payload, principal)) ?? {});
         } catch (error) {
-          next(mapAdminHttpError(error));
+          const mapped = mapAdminHttpError(error);
+          if (!sendImportConflictError(res, mapped)) {
+            next(mapped);
+          }
         }
       },
     );
@@ -119,10 +165,17 @@ export function mountAdminXrpcRoutes(options: {
   procedure("promotePdsHost", (body) => operations.promotePdsHost(body));
   procedure("withdrawPdsHost", (body) => operations.withdrawPdsHost(body));
 
-  // Verification, policy & enrollment
+  // Verification, policy, enrollment & account import
   procedure("checkPdsHost", (body) => operations.checkPdsHost(body));
   procedure("attestPdsHost", (body) => operations.attestPdsHost(body));
   procedure("associatePdsHost", (body) => operations.associatePdsHost(body));
+  query("getPdsImport", (req) => operations.getPdsImport(req.query.hostId));
+  procedure("startPdsImport", (body) => operations.startPdsImport(body));
+  procedure("importPdsAccountBatch", (body) =>
+    operations.importPdsAccountBatch(body),
+  );
+  procedure("completePdsImport", (body) => operations.completePdsImport(body));
+  procedure("cancelPdsImport", (body) => operations.cancelPdsImport(body));
   query("getPdsPolicy", (req) => operations.getPdsPolicy(req.query.hostId));
   procedure("transitionPdsPolicy", (body) =>
     operations.transitionPdsPolicy(body),

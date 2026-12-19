@@ -11,6 +11,9 @@
     AdminPolicySide,
     AdminPublicTrustView,
     AdminRetentionStatusView,
+    PdsImportState,
+    PdsImportStatus,
+    PdsOnboardingMode,
     VerifierPolicyAction,
   } from "./types.js";
 
@@ -29,6 +32,10 @@
     revision?: number;
     receiptId?: string;
     attestedAt?: number;
+    onboardingMode?: PdsOnboardingMode;
+    exportDigest?: string;
+    expectedAccountCount?: number;
+    trustUnconfirmedEmails?: boolean;
   }
 
   interface Props {
@@ -45,6 +52,8 @@
       lifecycleVersion: number;
       activeRevision: number | null;
       stagedRevision: number;
+      onboardingMode?: PdsOnboardingMode;
+      importState?: PdsImportState;
     };
     staged: AdminHostRevisionView | null;
     active: AdminHostRevisionView | null;
@@ -65,6 +74,7 @@
     drain: AdminDrainStatusView | null;
     retention: AdminRetentionStatusView | null;
     drainTargets: AdminHostListItem[];
+    importStatus?: PdsImportStatus | null;
   }
 
   let {
@@ -86,6 +96,7 @@
     drain,
     retention,
     drainTargets,
+    importStatus = null,
   }: Props = $props();
 
   const currentRevision = $derived(active ?? staged);
@@ -783,6 +794,78 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY_K256_PUBLIC_KEY_DID=${trust.plcRotationKeyDid}`}</
       />
       <Button type="submit">Record attestation</Button>
     </form>
+
+    <details class="admin-details" data-testid="existing-stock-attest-section">
+      <summary>Attest existing stock PDS (with pre-existing accounts)</summary>
+      <form method="post" action={`${hostPath}/attest`} class="admin-form">
+        <input type="hidden" name="csrf" value={csrf} />
+        <input type="hidden" name="revision" value={host.stagedRevision} />
+        <input type="hidden" name="receiptId" value={lastCheck.receiptId} />
+        <input type="hidden" name="onboardingMode" value="existing-stock" />
+        <label for="attest-export-digest">Export digest (SHA-256 hex)</label>
+        <Input
+          id="attest-export-digest"
+          name="exportDigest"
+          type="text"
+          required
+        />
+        <label for="attest-expected-count">Expected account count</label>
+        <Input
+          id="attest-expected-count"
+          name="expectedAccountCount"
+          type="number"
+          min="1"
+          required
+        />
+        <div class="admin-checkbox-row">
+          <Checkbox
+            label="Trust unconfirmed PDS emails for Email OTP sign-in (opt-in)"
+            name="trustUnconfirmedEmails"
+            value="true"
+            style="min-height: 0; padding: 0;"
+          />
+        </div>
+        <div
+          class="admin-banner admin-banner-warn"
+          role="note"
+          data-testid="trust-unconfirmed-warning"
+        >
+          <div>
+            <strong>Warning: unconfirmed email binding</strong>
+            <p>
+              Checking this option binds unconfirmed PDS emails to Better Auth
+              so those accounts can sign in immediately via Email OTP. Leave
+              unchecked unless you trust the source PDS's unconfirmed email
+              records.
+            </p>
+          </div>
+        </div>
+        <Checkbox
+          label="Entryway public trust settings were applied on the PDS"
+          name="manifestApplied"
+          value="true"
+          required
+          style="min-height: 0; padding: 0;"
+        />
+        <Checkbox
+          label="The host's unique inbound callback credential was applied"
+          name="callbackCredentialApplied"
+          value="true"
+          required
+          style="min-height: 0; padding: 0;"
+        />
+        <Checkbox
+          label="The PDS was restarted before running the outbound check"
+          name="restartedBeforeCheck"
+          value="true"
+          required
+          style="min-height: 0; padding: 0;"
+        />
+        <div class="admin-form-actions">
+          <Button type="submit">Record existing-stock attestation</Button>
+        </div>
+      </form>
+    </details>
   {/if}
 
   {#if host.association === "unassociated" && attestation?.attestationId}
@@ -810,6 +893,73 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY_K256_PUBLIC_KEY_DID=${trust.plcRotationKeyDid}`}</
   {/if}
 </section>
 
+<!-- 4b. Account Import (Existing-Stock PDS) -->
+{#if host.association === "associated" && host.onboardingMode === "existing-stock"}
+  {@const session = importStatus?.session ?? null}
+  {@const counts = importStatus?.counts ?? null}
+  <section
+    class="admin-card"
+    aria-labelledby="import-heading"
+    data-testid="pds-import-card"
+  >
+    <h3 id="import-heading">Account Import</h3>
+    <dl class="identity">
+      <dt>Import state</dt>
+      <dd>
+        <span
+          class={`admin-badge admin-badge-${
+            host.importState === "complete" ? "ok" : "warn"
+          }`}
+        >
+          {host.importState ?? "pending"}
+        </span>
+      </dd>
+      <dt>Session state</dt>
+      <dd>{session ? session.state : "Not started"}</dd>
+      {#if session}
+        <dt>Progress</dt>
+        <dd>{session.importedCount} / {session.expectedCount} imported</dd>
+        <dt>Unconfirmed email policy</dt>
+        <dd>
+          {session.trustUnconfirmedEmails
+            ? "Trusted (bind unconfirmed emails for Email OTP)"
+            : "Not trusted (unconfirmed accounts stay unbound)"}
+        </dd>
+        <dt>Export digest</dt>
+        <dd><code>{session.exportDigest}</code></dd>
+      {:else if attestation?.onboardingMode === "existing-stock"}
+        {#if attestation.expectedAccountCount !== undefined}
+          <dt>Expected accounts</dt>
+          <dd>{attestation.expectedAccountCount}</dd>
+        {/if}
+        {#if attestation.trustUnconfirmedEmails !== undefined}
+          <dt>Unconfirmed email policy</dt>
+          <dd>
+            {attestation.trustUnconfirmedEmails
+              ? "Trusted (bind unconfirmed emails for Email OTP)"
+              : "Not trusted (unconfirmed accounts stay unbound)"}
+          </dd>
+        {/if}
+        {#if attestation.exportDigest}
+          <dt>Export digest</dt>
+          <dd><code>{attestation.exportDigest}</code></dd>
+        {/if}
+      {/if}
+      {#if counts}
+        <dt>Account counts</dt>
+        <dd>
+          Confirmed: {counts.confirmed} · Unconfirmed: {counts.unconfirmed} · Bound:
+          {counts.bound} · Unbound: {counts.unbound}{#if counts.conflict > 0 || counts.invalid > 0}
+            · Conflicts: {counts.conflict} · Invalid: {counts.invalid}{/if}
+        </dd>
+      {/if}
+    </dl>
+    <p class="muted">Import exported accounts using the operator CLI:</p>
+    <pre
+      class="admin-code-block">{`node scripts/import-pds-accounts.mjs --entryway-url <ENTRYWAY_URL> --host-id ${host.hostId} --revision ${host.activeRevision ?? host.stagedRevision} --file <export.json>`}</pre>
+  </section>
+{/if}
+
 <!-- 5. Lifecycle & Drain (Serving Mode) -->
 {#if host.association === "associated" && phase === "registry-serving"}
   <section class="admin-card" aria-labelledby="lifecycle-heading">
@@ -818,6 +968,12 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY_K256_PUBLIC_KEY_DID=${trust.plcRotationKeyDid}`}</
       Current lifecycle: <strong>{host.lifecycle}</strong> (version
       {host.lifecycleVersion}).
     </p>
+    {#if host.lifecycle === "disabled" && host.importState === "pending"}
+      <p class="muted" data-testid="enable-placement-blocked-reason">
+        Placement cannot be enabled while existing-stock account import is
+        pending. Complete or cancel the import first.
+      </p>
+    {/if}
     {#if host.activeRevision !== null && lifecycleActions(host.lifecycle).length > 0}
       <div class="admin-inline-actions">
         {#each lifecycleActions(host.lifecycle) as action (action.command)}
@@ -830,7 +986,12 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY_K256_PUBLIC_KEY_DID=${trust.plcRotationKeyDid}`}</
               name="expectedLifecycleVersion"
               value={host.lifecycleVersion}
             />
-            <button type="submit" class={action.style ?? ""}>
+            <button
+              type="submit"
+              class={action.style ?? ""}
+              disabled={action.command === "enable" &&
+                host.importState === "pending"}
+            >
               {action.label}
             </button>
           </form>

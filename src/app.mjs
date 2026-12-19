@@ -377,6 +377,8 @@ export async function createApp({
     keyStatus: () => pdsRegistryKeyStatus(db, registryKeyring),
     checks: registryRuntime.checks,
     retention,
+    pdsImport: registryRuntime.pdsImport,
+    verifyPdsImportBatch: registryRuntime.verifyPdsImportBatch,
     outboundCheck: (revision, password) =>
       checkPdsOutbound(revision, config.issuer, password, registryTargets),
     ...(adminOAuthAdapter ? { oauthAdapter: adminOAuthAdapter } : {}),
