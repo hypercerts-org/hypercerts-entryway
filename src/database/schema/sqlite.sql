@@ -710,7 +710,8 @@ CREATE TABLE `pds_hosts` (
 	`onboarding_mode` text DEFAULT 'empty-stock' NOT NULL,
 	`import_state` text DEFAULT 'none' NOT NULL,
 	CONSTRAINT "pds_host_onboarding_mode" CHECK("onboarding_mode" IN ('empty-stock', 'existing-stock')),
-	CONSTRAINT "pds_host_import_state" CHECK("import_state" IN ('none', 'pending', 'complete'))
+	CONSTRAINT "pds_host_import_state" CHECK("import_state" IN ('none', 'pending', 'complete')),
+	CONSTRAINT "pds_host_import_requires_existing_stock" CHECK("onboarding_mode" = 'existing-stock' OR "import_state" = 'none')
 );
 --> statement-breakpoint
 CREATE TABLE `pds_placement_reservations` (

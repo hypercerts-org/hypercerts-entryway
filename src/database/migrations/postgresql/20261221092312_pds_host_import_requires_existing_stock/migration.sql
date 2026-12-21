@@ -1,0 +1,1 @@
+ALTER TABLE "pds_hosts" ADD CONSTRAINT "pds_host_import_requires_existing_stock" CHECK ("onboarding_mode" = 'existing-stock' OR "import_state" = 'none');
