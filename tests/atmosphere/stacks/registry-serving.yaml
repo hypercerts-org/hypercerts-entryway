@@ -1,5 +1,5 @@
 x-browser-client: &browser-client
-  BROWSER_CLIENT_METADATA_URL: https://browser.atmosbox.internal/oauth-client-metadata.json
+  PRIVATE_NETWORK_CLIENT_METADATA_URL: https://browser.atmosbox.internal/oauth-client-metadata.json
 services:
   bootstrap-a:
     dns: ["${REGISTRY_TEST_DNS:?}"]

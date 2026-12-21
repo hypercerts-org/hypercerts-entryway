@@ -375,7 +375,7 @@ export function fingerprintRuntime(
         assert.deepEqual(config.Cmd, ["node", "dist/src/main.mjs"]);
         // Entryway's own image must not be the recorded PDS image.
         assert.throws(() => recordedImage(role, row));
-        assert.equal(env.BROWSER_CLIENT_METADATA_URL, clientMetadata);
+        assert.equal(env.PRIVATE_NETWORK_CLIENT_METADATA_URL, clientMetadata);
         assert.equal(env.OAUTH_TRUSTED_CLIENTS, trustedClients.join(","));
       } else if (role === "pds-moover") {
         assert.deepEqual(config.Cmd, ["node", "build"]);

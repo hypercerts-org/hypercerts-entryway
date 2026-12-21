@@ -2,7 +2,7 @@
 services:
   entryway:
     environment:
-      BROWSER_CLIENT_METADATA_URL: https://moover.atmosbox.internal/oauth-client-metadata.json
+      PRIVATE_NETWORK_CLIENT_METADATA_URL: https://moover.atmosbox.internal/oauth-client-metadata.json
   pds-moover:
     image: ${SANDBOX_PROJECT:?use a dedicated TECH-690 project}-fork-ui:local
     build: !reset null

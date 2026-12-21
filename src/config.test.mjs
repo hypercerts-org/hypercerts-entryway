@@ -521,3 +521,30 @@ test("historical PLC rotation and recovery keys parse from env and validate JSON
     }
   }
 });
+
+test("an unusable private-network client metadata URL fails configuration load", () => {
+  const load = (PRIVATE_NETWORK_CLIENT_METADATA_URL) =>
+    loadServiceConfiguration(
+      { ...serviceVariables, PRIVATE_NETWORK_CLIENT_METADATA_URL },
+      {},
+    );
+  for (const value of [
+    "http://a.example/oauth-client-metadata.json",
+    "https://a.example/.well-known/oauth-client-metadata",
+    "https://a.example/oauth-client-metadata.json?url=secret",
+    "https://a.example/oauth-client-metadata.json#secret",
+    "https://user:secret@a.example/oauth-client-metadata.json",
+    "not-a-url-secret",
+  ])
+    assert.throws(
+      () => load(value),
+      (error) =>
+        error.code === "InvalidServiceConfiguration" &&
+        error.message.includes("PRIVATE_NETWORK_CLIENT_METADATA_URL") &&
+        !error.message.includes("secret"),
+      value,
+    );
+  const url = "https://a.example/oauth-client-metadata.json";
+  assert.equal(load(url).privateNetworkClientMetadataUrl, url);
+  assert.equal(load("").privateNetworkClientMetadataUrl, undefined);
+});

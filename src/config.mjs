@@ -17,9 +17,6 @@ export async function loadConfig() {
     throw error;
   }
   const config = loadServiceConfiguration(process.env, file);
-  if (process.env.BROWSER_CLIENT_METADATA_URL) {
-    config.browserClientMetadataUrl = process.env.BROWSER_CLIENT_METADATA_URL;
-  }
   // Only a public reference enters runtime configuration. This says nothing
   // about independent private custody, backup or operational recoverability.
   publicRotationKey(config.plcRecoveryKeyDid);
@@ -86,6 +83,12 @@ export function loadServiceConfiguration(env, file) {
     config.inviteCodeRequired = parseInviteCodeRequired(
       env.INVITE_CODE_REQUIRED,
     );
+  if (env.PRIVATE_NETWORK_CLIENT_METADATA_URL)
+    config.privateNetworkClientMetadataUrl =
+      env.PRIVATE_NETWORK_CLIENT_METADATA_URL;
+  assertValidPrivateNetworkClientMetadataUrl(
+    config.privateNetworkClientMetadataUrl,
+  );
   assertValidAdministratorPassword(config.adminPassword);
   const adminSeedDid = normalizeAdminSeedDid(config.adminSeedDid);
   if (adminSeedDid !== undefined) config.adminSeedDid = adminSeedDid;
@@ -127,6 +130,23 @@ function parseInviteCodeRequired(raw) {
       "INVITE_CODE_REQUIRED must be exactly true or false",
     );
   return raw === "true";
+}
+
+// Checked at load, so a bootstrap node refuses the value before activation.
+function assertValidPrivateNetworkClientMetadataUrl(value) {
+  if (!value) return;
+  const url = URL.parse(value);
+  if (
+    url?.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    url.pathname !== "/oauth-client-metadata.json"
+  )
+    throw invalidServiceConfiguration(
+      "PRIVATE_NETWORK_CLIENT_METADATA_URL must be an https URL with path /oauth-client-metadata.json and no credentials, query or fragment",
+    );
 }
 
 function assertValidAdministratorPassword(adminPassword) {
