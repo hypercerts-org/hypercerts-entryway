@@ -593,6 +593,8 @@
           </div>
         </div>
         <small class="muted">
+          The inbound callback token is 32 random bytes in base64url: 43
+          characters, no padding.
           {#if host.association === "associated"}
             Leave credential fields blank to keep the active revision's stored
             secrets unchanged.
@@ -714,7 +716,7 @@
       <pre class="admin-code-block">{`PDS_ENTRYWAY_URL=${trust.issuer}
 PDS_ENTRYWAY_DID=${trust.serviceDid}
 PDS_ENTRYWAY_JWT_VERIFY_KEY_K256_PUBLIC_KEY_HEX=${trust.jwtPublicKeyHex}
-PDS_ENTRYWAY_PLC_ROTATION_KEY_K256_PUBLIC_KEY_DID=${trust.plcRotationKeyDid}`}</pre>
+PDS_ENTRYWAY_PLC_ROTATION_KEY=${trust.plcRotationKeyDid}`}</pre>
     </details>
   {/if}
 
@@ -762,7 +764,15 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY_K256_PUBLIC_KEY_DID=${trust.plcRotationKeyDid}`}</
     <p class="muted">No outbound check has been run yet.</p>
   {/if}
 
-  {#if host.association === "unassociated" && checkMatchesStaged && lastCheck}
+  {#if host.association === "unassociated" && staged?.stagedIncomingMigration}
+    <hr class="admin-divider" />
+    <p data-testid="staged-mode-blocks-association">
+      This revision has staged incoming migration turned on, so the host cannot
+      be attested or associated. Turn it off under Edit staged configuration and
+      run the outbound check again. To use staged incoming migration, turn it on
+      in a successor revision after the host is associated.
+    </p>
+  {:else if host.association === "unassociated" && checkMatchesStaged && lastCheck}
     <hr class="admin-divider" />
     <h4>Attest empty-stock PDS configuration</h4>
     <form method="post" action={`${hostPath}/attest`} class="admin-form">
