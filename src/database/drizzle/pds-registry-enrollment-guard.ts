@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
-import { isValidDid } from "@atproto/syntax";
+import { isValidManagedDid } from "../../accounts/identity-validation.js";
 import type { DatabaseExecutor, StoredRow, TableName } from "../executor.js";
 import { assertCompletedSignupReferences } from "./pds-signup-reference-proof.js";
 import {
@@ -70,40 +70,15 @@ const productTables: TableName[] = [
 ];
 
 function canonicalDid(did: string): string {
-  if (!isValidDid(did)) throw new Error("PdsEnrollmentIdentityInvalid");
-  if (did.startsWith("did:plc:")) {
-    const value = did.slice(8);
-    if (!/^[a-z2-7]{24}$/.test(value))
-      throw new Error("PdsEnrollmentIdentityInvalid");
-    return did;
-  }
-  if (!did.startsWith("did:web:"))
-    throw new Error("PdsEnrollmentIdentityInvalid");
-  try {
-    const [authority, ...path] = did.slice(8).split(":");
-    if (!authority || path.some((part) => !part))
-      throw new Error("PdsEnrollmentIdentityInvalid");
-    const decodedAuthority = decodeURIComponent(authority);
-    const url = new URL(`https://${decodedAuthority}/`);
-    if (
-      url.username ||
-      url.password ||
-      url.pathname !== "/" ||
-      url.search ||
-      url.hash
-    )
-      throw new Error("PdsEnrollmentIdentityInvalid");
-    const decodedPath = path.map((part) => decodeURIComponent(part));
-    if (
-      decodedPath.some(
-        (part) => part.includes("/") || part === "." || part === "..",
-      )
-    )
-      throw new Error("PdsEnrollmentIdentityInvalid");
-    return JSON.stringify(["did:web", url.host, ...decodedPath]);
-  } catch {
-    throw new Error("PdsEnrollmentIdentityInvalid");
-  }
+  if (!isValidManagedDid(did)) throw new Error("PdsEnrollmentIdentityInvalid");
+  if (did.startsWith("did:plc:")) return did;
+  const [authority = "", ...path] = did.slice(8).split(":");
+  const url = new URL(`https://${decodeURIComponent(authority)}/`);
+  return JSON.stringify([
+    "did:web",
+    url.host,
+    ...path.map((part) => decodeURIComponent(part)),
+  ]);
 }
 function canonicalEndpoint(value: string): string {
   try {

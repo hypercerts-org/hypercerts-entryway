@@ -1,23 +1,18 @@
 import { z } from "zod";
-import { DomainError } from "../accounts/errors.js";
+import { isValidIsoDatetime } from "../accounts/identity-validation.js";
 import { normalizeEmail } from "../accounts/rules.js";
 import type { createPdsPlacement } from "../database/drizzle/pds-placement.js";
+import { PdsImportError } from "../database/pds-import.port.js";
 import { registryXrpc } from "./client.mjs";
-import { authorizeRegistryTarget } from "./registry-policy.mjs";
+import {
+  invalidAdminResponse,
+  rejectAdminCredentials,
+  resolvePinnedAdminTarget,
+} from "./pinned-admin-read.js";
 import type { snapshotPdsRegistryVerifier } from "./registry-targets.mjs";
 import { registryPdsFetch } from "./registry-transport.mjs";
 
 const getAccountInfosMethod = "com.atproto.admin.getAccountInfos";
-const isoDatetimeSchema = z.iso.datetime({ offset: true });
-const credentialFields = new Set([
-  "password",
-  "adminpassword",
-  "privatekey",
-  "privatekeys",
-  "accessjwt",
-  "refreshjwt",
-  "signingsecret",
-]);
 
 const accountInfoItemSchema = z.object({
   did: z.string().min(1),
@@ -50,7 +45,14 @@ export interface ReadImportAccountInfosInput {
   serviceDid: string;
   publicUrl: string;
   internalUrl: string;
+  /** Reads the host's current onboarding state; consulted before any admin call. */
+  readHostEligibility: () => Promise<ImportHostEligibility | null>;
   accounts: readonly ImportAccountVerifyItem[];
+}
+
+export interface ImportHostEligibility {
+  onboardingMode: string;
+  importState: string;
 }
 
 export type ImportAccountMismatchCode =
@@ -70,38 +72,12 @@ export interface ReadImportAccountInfosResult {
   mismatches: ImportAccountInfoMismatch[];
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-const invalidResponse = (): DomainError =>
-  new DomainError(
-    "AccountUnavailable",
-    502,
-    `The source PDS returned an invalid ${getAccountInfosMethod} response`,
-  );
+const invalidResponse = () => invalidAdminResponse(getAccountInfosMethod);
 
 const invalidRequest = (): Error & { code: "InvalidPdsImportRequest" } =>
   Object.assign(new Error("InvalidPdsImportRequest"), {
     code: "InvalidPdsImportRequest" as const,
   });
-
-/** Admin observations must not carry credentials, including in nested records. */
-function rejectAdminCredentials(value: unknown): void {
-  const remaining: unknown[] = [value];
-  while (remaining.length > 0) {
-    const current = remaining.pop();
-    if (Array.isArray(current)) {
-      remaining.push(...current);
-    } else if (isRecord(current)) {
-      for (const [field, child] of Object.entries(current)) {
-        if (credentialFields.has(field.toLowerCase())) {
-          throw invalidResponse();
-        }
-        remaining.push(child);
-      }
-    }
-  }
-}
 
 function validateBatchAccounts(
   accounts: readonly ImportAccountVerifyItem[],
@@ -122,63 +98,8 @@ function validateBatchAccounts(
   }
 }
 
-async function resolvePinnedCredentials(
-  input: ReadImportAccountInfosInput,
-): Promise<{
-  internalUrl: string;
-  authorization: string;
-}> {
-  const authorized: unknown = await authorizeRegistryTarget(
-    input.placement,
-    input.registryVerifier,
-    {
-      id: input.hostId,
-      revision: input.revision,
-      url: input.publicUrl,
-      internalUrl: input.internalUrl,
-      did: input.serviceDid,
-    },
-  );
-  if (
-    !isRecord(authorized) ||
-    authorized.url !== input.publicUrl ||
-    authorized.internalUrl !== input.internalUrl ||
-    authorized.did !== input.serviceDid
-  ) {
-    throw Object.assign(new Error("PdsVerifierPolicyConflict"), {
-      code: "PdsVerifierPolicyConflict",
-    });
-  }
-
-  const credentials = await input.placement.resolveMigration(
-    input.hostId,
-    input.revision,
-  );
-  if (
-    credentials?.url !== authorized.url ||
-    credentials.internalUrl !== authorized.internalUrl ||
-    credentials.did !== authorized.did ||
-    typeof credentials.adminPassword !== "string" ||
-    !credentials.adminPassword
-  ) {
-    throw new DomainError(
-      "AccountUnavailable",
-      502,
-      "The source data server credentials are unavailable",
-    );
-  }
-
-  const basicCredentials = Buffer.from(
-    `admin:${credentials.adminPassword}`,
-  ).toString("base64");
-  return {
-    internalUrl: authorized.internalUrl,
-    authorization: `Basic ${basicCredentials}`,
-  };
-}
-
 function parseInfosResponse(raw: unknown): Map<string, AccountInfoItem> {
-  rejectAdminCredentials(raw);
+  rejectAdminCredentials(raw, getAccountInfosMethod);
   const parsed = accountInfosResponseSchema.safeParse(raw);
   if (!parsed.success) {
     throw invalidResponse();
@@ -191,14 +112,6 @@ function parseInfosResponse(raw: unknown): Map<string, AccountInfoItem> {
     byDid.set(info.did, info);
   }
   return byDid;
-}
-
-function isValidIsoDatetime(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    isoDatetimeSchema.safeParse(value).success &&
-    Number.isFinite(Date.parse(value))
-  );
 }
 
 function tryNormalizeEmail(value: unknown): string | null {
@@ -269,7 +182,22 @@ export async function readImportAccountInfos(
   input: ReadImportAccountInfosInput,
 ): Promise<ReadImportAccountInfosResult> {
   validateBatchAccounts(input.accounts);
-  const { internalUrl, authorization } = await resolvePinnedCredentials(input);
+  const host = await input.readHostEligibility();
+  if (
+    host?.onboardingMode !== "existing-stock" ||
+    host.importState !== "pending"
+  ) {
+    throw new PdsImportError("PdsImportConflict");
+  }
+  const { internalUrl, authorization } = await resolvePinnedAdminTarget({
+    placement: input.placement,
+    registryVerifier: input.registryVerifier,
+    hostId: input.hostId,
+    revision: input.revision,
+    serviceDid: input.serviceDid,
+    publicUrl: input.publicUrl,
+    internalUrl: input.internalUrl,
+  });
 
   const searchParams = new URLSearchParams();
   for (const account of input.accounts) {

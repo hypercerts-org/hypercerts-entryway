@@ -1,3 +1,11 @@
+import type { AccountTransactor } from "./accounts.port.js";
+
+/** Account authority operations the import store delegates to. */
+export type PdsImportAccountWriter = Pick<
+  AccountTransactor,
+  "insertAccount" | "ensureVerifiedEmailUser" | "bindVerifiedIdentity"
+>;
+
 export type PdsImportSessionState = "open" | "completed" | "cancelled";
 export type PdsImportAccountStatus = "active" | "deactivated";
 export type PdsImportItemResultOutcome =
@@ -26,12 +34,22 @@ export interface PdsImportSession {
   completedAt: number | null;
 }
 
+export type PdsImportItemErrorCode =
+  | "IdentityConflict"
+  | "HandleNotAvailable"
+  | "EmailNotAvailable"
+  | "PdsImportPayloadMismatch"
+  | "InvalidAccount";
+
 export interface PdsImportItemOutcome {
-  did: string;
+  /** Position of the item within the submitted batch. */
+  index: number;
+  /** Null when the submitted item has no syntactically valid DID. */
+  did: string | null;
   outcome: PdsImportItemResultOutcome;
   emailConfirmed: boolean;
   browserBound: boolean;
-  errorCode: string | null;
+  errorCode: PdsImportItemErrorCode | null;
 }
 
 export interface PdsImportCounts {
@@ -40,8 +58,6 @@ export interface PdsImportCounts {
   unconfirmed: number;
   bound: number;
   unbound: number;
-  conflict: number;
-  invalid: number;
 }
 
 export interface PdsImportStatus {
@@ -75,8 +91,9 @@ export interface PdsImportCommandInput {
 }
 
 export interface PdsImportConflictItem {
-  did: string;
-  code: string;
+  index: number;
+  did: string | null;
+  code: PdsImportItemErrorCode;
 }
 
 export type PdsImportErrorCode =
