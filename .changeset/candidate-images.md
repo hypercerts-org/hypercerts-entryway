@@ -1,0 +1,5 @@
+---
+"hypercerts-entryway": minor
+---
+
+Publish container images once per commit. A push to the `staging` branch, a `vX.Y.Z` release tag or a manual run of the `Candidate images` workflow now builds `ghcr.io/hypercerts-org/hypercerts-entryway/entryway` and `ghcr.io/hypercerts-org/hypercerts-entryway/ingress` (`linux/amd64`), or reuses the images already built for that commit. A tag adds `:v<version>`; every image also carries `:sha-<commit>`, and the ingress image `:tree-<hash>`. Deploy by digest, which the workflow records in its run summary and in the `candidate` artifact together with the schema triple. The images hold no secrets, each carries a build provenance attestation, and the Entryway image reports its source commit as `fingerprint.application.revision`. Publishing an image does not deploy it. The `staging` branch only points at `main` commits and moves by fast-forward; see [Releasing](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/RELEASING.md#candidate-images).

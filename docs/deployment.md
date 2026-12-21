@@ -26,7 +26,7 @@ Prerequisites depend on whether you are running a local Docker verification cont
 
 ## Generate secrets
 
-No pre-built image is published. Build the image from a checkout, then generate one consistent set of secrets:
+Each release tag publishes `ghcr.io/hypercerts-org/hypercerts-entryway/entryway:v<version>` (see [Releasing](../RELEASING.md#candidate-images)); the packages must be public (an organization administrator sets this) before anonymous pulls work; you can also build the image from a checkout. Generate one consistent set of secrets:
 
 ```sh
 umask 077
