@@ -364,7 +364,7 @@ function inspect(sandbox, project, variant = "main") {
     import {loadConfig} from './dist/src/config.mjs';
     const c = await loadConfig();
     assert.equal(c.issuer, ${JSON.stringify(access.entrywayUrl)});
-    assert.equal(c.browserClientMetadataUrl, ${JSON.stringify(clientMetadata)});
+    assert.equal(c.privateNetworkClientMetadataUrl, ${JSON.stringify(clientMetadata)});
     assert.deepEqual(c.trustedClientIds, ${JSON.stringify(trustedClients)});
   `,
   );

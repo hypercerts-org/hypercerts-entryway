@@ -395,7 +395,7 @@ test("the overlay replaces exactly the reviewed Entryway and fork values", () =>
   assert.deepEqual(Object.keys(parsed), ["services"]);
   assert.deepEqual(parsed.services.entryway, {
     environment: {
-      BROWSER_CLIENT_METADATA_URL:
+      PRIVATE_NETWORK_CLIENT_METADATA_URL:
         "https://moover.atmosbox.internal/oauth-client-metadata.json",
     },
   });
@@ -413,7 +413,7 @@ test("the overlay replaces exactly the reviewed Entryway and fork values", () =>
   });
   // Every overlaid key replaces an existing base key or adds a PUBLIC_ one.
   const baseEnv = base.services.entryway.environment;
-  assert.ok("BROWSER_CLIENT_METADATA_URL" in baseEnv);
+  assert.ok("PRIVATE_NETWORK_CLIENT_METADATA_URL" in baseEnv);
   assert.ok(
     !("PUBLIC_HANDLE_RESOLVER_URL" in base.services["pds-moover"].environment),
   );

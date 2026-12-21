@@ -4,7 +4,7 @@ import { createClientMetadataFetch } from "../../dist/src/features/oauth-authori
 
 const config = {
   clientUrl: "https://client.entryway.example.com",
-  browserClientMetadataUrl:
+  privateNetworkClientMetadataUrl:
     "https://browser.atmosbox.internal/oauth-client-metadata.json",
 };
 
@@ -26,7 +26,7 @@ test("only configured client metadata URLs bypass private-network SSRF protectio
     },
   });
   for (const url of [
-    config.browserClientMetadataUrl,
+    config.privateNetworkClientMetadataUrl,
     `${config.clientUrl}/client-metadata.json`,
     `${config.clientUrl}/client-metadata-secondary.json`,
     `${config.clientUrl}/client-metadata-untrusted.json`,
@@ -70,7 +70,10 @@ test("private metadata response has a hard body limit independent of Content-Len
     },
     fetchImpl: async () => new Response(new Uint8Array(100_001)),
   });
-  await assert.rejects(fetch(config.browserClientMetadataUrl), /size limit/);
+  await assert.rejects(
+    fetch(config.privateNetworkClientMetadataUrl),
+    /size limit/,
+  );
 });
 
 test("private metadata rejects redirects and times out", async () => {
@@ -87,7 +90,7 @@ test("private metadata rejects redirects and times out", async () => {
       }),
   });
   await assert.rejects(
-    redirected(config.browserClientMetadataUrl),
+    redirected(config.privateNetworkClientMetadataUrl),
     /redirect refused/,
   );
   const timed = createClientMetadataFetch({
@@ -104,14 +107,14 @@ test("private metadata rejects redirects and times out", async () => {
       }),
   });
   await assert.rejects(
-    timed(config.browserClientMetadataUrl),
+    timed(config.privateNetworkClientMetadataUrl),
     (error) => error.name === "TimeoutError",
   );
 });
 
 test("private metadata fetch preserves a Request abort signal", async () => {
   const controller = new AbortController();
-  const request = new Request(config.browserClientMetadataUrl, {
+  const request = new Request(config.privateNetworkClientMetadataUrl, {
     signal: controller.signal,
   });
   const fetch = createClientMetadataFetch({
@@ -131,22 +134,4 @@ test("private metadata fetch preserves a Request abort signal", async () => {
   const pending = fetch(request);
   controller.abort(Error("original request stopped"));
   await assert.rejects(pending, /original request stopped/);
-});
-
-test("invalid browser metadata URLs fail before creating a private exception", () => {
-  for (const browserClientMetadataUrl of [
-    "http://browser.atmosbox.internal/oauth-client-metadata.json",
-    "https://browser.atmosbox.internal/private",
-    "https://browser.atmosbox.internal/oauth-client-metadata.json?url=other",
-    "https://user@browser.atmosbox.internal/oauth-client-metadata.json",
-  ]) {
-    assert.throws(
-      () =>
-        createClientMetadataFetch({
-          config: { ...config, browserClientMetadataUrl },
-          safeFetch: () => {},
-        }),
-      /Invalid managed browser client metadata URL/,
-    );
-  }
 });

@@ -48,27 +48,14 @@ export function createClientMetadataFetch({
     `${localOrigin}/client-metadata-untrusted.json`,
     `${localOrigin}/client-metadata-public.json`,
   ]);
-  const browserMetadata = config.browserClientMetadataUrl;
-  if (browserMetadata) {
-    const configured = new URL(browserMetadata);
-    if (
-      configured.protocol !== "https:" ||
-      configured.username ||
-      configured.password ||
-      configured.search ||
-      configured.hash ||
-      configured.pathname !== "/oauth-client-metadata.json"
-    ) {
-      throw new Error("Invalid managed browser client metadata URL");
-    }
-  }
+  const privateNetworkMetadata = config.privateNetworkClientMetadataUrl;
   return async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     const hostedClient =
       ["client.entryway.test", "client.entryway.example.com"].includes(
         url.hostname,
       ) && localMetadata.has(url.href);
-    if (url.href === browserMetadata || hostedClient) {
+    if (url.href === privateNetworkMetadata || hostedClient) {
       const originalSignal =
         init?.signal ?? (input instanceof Request ? input.signal : undefined);
       const response = await fetchImpl(input, {

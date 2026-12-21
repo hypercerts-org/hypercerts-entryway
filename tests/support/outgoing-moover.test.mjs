@@ -169,7 +169,7 @@ function runtimeFixture() {
   );
   entryway.Cmd = ["node", "dist/src/main.mjs"];
   entryway.Env = [
-    `BROWSER_CLIENT_METADATA_URL=${clientMetadata}`,
+    `PRIVATE_NETWORK_CLIENT_METADATA_URL=${clientMetadata}`,
     `OAUTH_TRUSTED_CLIENTS=${trustedClients.join(",")}`,
   ];
   [first, second].forEach((config, index) => {
@@ -278,7 +278,7 @@ test("runtime fingerprint refuses metadata trust, role, image, launcher and isol
     },
     "metadata url changed": (_, r) => {
       r[0].Config.Env[0] =
-        "BROWSER_CLIENT_METADATA_URL=https://browser.atmosbox.internal/oauth-client-metadata.json";
+        "PRIVATE_NETWORK_CLIENT_METADATA_URL=https://browser.atmosbox.internal/oauth-client-metadata.json";
     },
     "trusted clients widened": (_, r) => {
       r[0].Config.Env[1] += `,${clientMetadata}`;
