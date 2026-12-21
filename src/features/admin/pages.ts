@@ -170,6 +170,7 @@ export function mountAdminPages(options: {
   ) =>
     page(res, title, body, status, {
       layout: "standalone",
+      theme: "hypercerts",
       ...(formOrigin ? { formOrigin } : {}),
     });
 

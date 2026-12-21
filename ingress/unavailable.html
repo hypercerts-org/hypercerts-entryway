@@ -69,6 +69,21 @@
   --hc-fill-solid-hover: color-mix(in oklab, var(--accent) 90%, transparent);
   --hc-focus-ring: var(--focus-border, var(--focus));
   --hc-line-hairline: var(--border);
+  /* The page variables flip for a dark scheme; the Certified theme's own dark
+     values do not, so every remaining component token follows the page too. */
+  --hc-text-body: var(--text);
+  --hc-text-accent: var(--accent);
+  --hc-surface-page: var(--page);
+  --hc-surface-alt: var(--panel-bg);
+  --hc-surface-warm: var(--panel-bg);
+  --hc-surface-tint: var(--panel-bg);
+  --hc-line-faint: var(--border);
+  --hc-line-strong: color-mix(in oklab, var(--text) 25%, transparent);
+  --hc-fill-subtle: color-mix(in oklab, var(--text) 5%, transparent);
+  --hc-fill-disabled: var(--hc-fill-subtle);
+  --hc-status-danger-text: var(--alert-text);
+  --hc-status-danger-surface: var(--alert-bg);
+  --hc-status-danger-line: var(--alert-border);
 }
 @media (prefers-color-scheme: dark) {
   [data-hc-theme="certified"]:not([data-color-scheme="light"])
@@ -187,7 +202,7 @@ main[data-layout]:not([data-layout="oauth"])
 }
 .otp-cell {
   height: 56px;
-  background: white;
+  background: var(--input-bg);
   border: 1px solid var(--border);
   border-radius: 7px;
 }
@@ -819,8 +834,12 @@ main[data-layout="account"] .account-main > :not(header) {
   margin-top: 0;
 }
 .admin-card-accent {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--page) 55%, white);
+  border-color: color-mix(
+    in oklab,
+    var(--hc-status-warning-text) 45%,
+    transparent
+  );
+  background: var(--hc-status-warning-surface);
 }
 .admin-empty {
   text-align: center;
@@ -879,19 +898,31 @@ main[data-layout="account"] .account-main > :not(header) {
   color: var(--text);
 }
 .admin-badge-ok {
-  background: #e9f7ef;
-  border-color: #a6d8b8;
-  color: #155724;
+  background: var(--hc-status-success-surface);
+  border-color: color-mix(
+    in oklab,
+    var(--hc-status-success-text) 35%,
+    transparent
+  );
+  color: var(--hc-status-success-text);
 }
 .admin-badge-warn {
-  background: #fff8e6;
-  border-color: #ebd08c;
-  color: #7c5200;
+  background: var(--hc-status-warning-surface);
+  border-color: color-mix(
+    in oklab,
+    var(--hc-status-warning-text) 35%,
+    transparent
+  );
+  color: var(--hc-status-warning-text);
 }
 .admin-badge-error {
-  background: #fff1f0;
-  border-color: #e4a3a3;
-  color: #8a1f1f;
+  background: var(--hc-status-danger-surface);
+  border-color: color-mix(
+    in oklab,
+    var(--hc-status-danger-text) 35%,
+    transparent
+  );
+  color: var(--hc-status-danger-text);
 }
 .admin-badge-neutral,
 .admin-badge-muted {
@@ -912,11 +943,15 @@ main[data-layout="account"] .account-main > :not(header) {
   margin: 4px 0 0;
 }
 .admin-banner-warn {
-  background: #fff8e6;
-  border-color: #ebd08c;
+  background: var(--hc-status-warning-surface);
+  border-color: color-mix(
+    in oklab,
+    var(--hc-status-warning-text) 35%,
+    transparent
+  );
 }
 .admin-banner-info {
-  background: color-mix(in srgb, var(--page) 70%, white);
+  background: var(--hc-surface-alt);
   margin-bottom: 16px;
 }
 .admin-banner-actions {
@@ -927,17 +962,15 @@ main[data-layout="account"] .account-main > :not(header) {
 .admin-flash {
   padding: 12px 16px;
   border-radius: 8px;
-  border-left: 4px solid var(--accent);
+  border: 1px solid currentColor;
 }
 .admin-flash-success {
-  background: #e9f7ef;
-  border-left-color: #1f7a3e;
-  color: #155724;
+  background: var(--hc-status-success-surface);
+  color: var(--hc-status-success-text);
 }
 .admin-flash-error {
-  background: #fff1f0;
-  border-left-color: #a52828;
-  color: #681b1b;
+  background: var(--hc-status-danger-surface);
+  color: var(--hc-status-danger-text);
 }
 .admin-form {
   display: grid;
@@ -1004,6 +1037,166 @@ main[data-layout="account"] .account-main > :not(header) {
   .admin-field-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/*
+ * Hypercerts identity: admin and signed-in account screens. Light values come
+ * from the package theme. The brand has no dark mode, so the dark values below
+ * are Entryway's.
+ */
+@font-face {
+  font-family: "Instrument Serif";
+  src: url("/hypercerts/instrument-serif.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Hanken Grotesk";
+  src: url("/hypercerts/hanken-grotesk.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@media (prefers-color-scheme: dark) {
+  [data-hc-theme="hypercerts"] {
+    color-scheme: dark;
+    --hc-text-ink: #f5f0e6;
+    --hc-text-body: #d0c9bc;
+    --hc-text-muted: #a9a193;
+    --hc-text-accent: #ee8b68;
+    --hc-text-on-fill: #171410;
+    --hc-surface-page: #1d1a16;
+    --hc-surface-panel: #1d1a16;
+    --hc-surface-warm: #141210;
+    --hc-surface-alt: #27231e;
+    --hc-surface-tint: #27231e;
+    --hc-line-faint: #2b2721;
+    --hc-line-hairline: #3c372f;
+    --hc-line-strong: #a9a193;
+    --hc-fill-solid: #f5f0e6;
+    --hc-fill-solid-hover: color-mix(in oklab, #f5f0e6 88%, transparent);
+    --hc-fill-subtle: #2b2721;
+    --hc-fill-disabled: #2b2721;
+    --hc-status-danger-text: #f59a7c;
+    --hc-status-danger-surface: #33201a;
+    --hc-status-danger-line: #a4553d;
+    --hc-status-success-text: #93cfa9;
+    --hc-status-success-surface: #1a2a20;
+    --hc-status-warning-text: #e5bb66;
+    --hc-status-warning-surface: #2f2615;
+    --hc-focus-ring: #ee8b68;
+    --hc-selection-bg: #f5f0e6;
+    --hc-selection-fg: #171410;
+  }
+}
+/* The page variables the shared markup reads, taken from the theme. */
+[data-hc-theme="hypercerts"] {
+  --page: var(--hc-surface-warm);
+  --page-bg: var(--hc-surface-warm);
+  --surface: var(--hc-surface-panel);
+  --card-bg: var(--hc-surface-panel);
+  --text: var(--hc-text-ink);
+  --muted: var(--hc-text-muted);
+  --muted-foreground: var(--hc-text-muted);
+  --border: var(--hc-line-hairline);
+  --card-border: var(--hc-line-hairline);
+  --input-border: var(--hc-line-hairline);
+  --input-bg: var(--hc-surface-panel);
+  --panel-bg: var(--hc-surface-alt);
+  --accent: var(--hc-fill-solid);
+  --accent-text: var(--hc-text-on-fill);
+  --focus: var(--hc-focus-ring);
+  --focus-border: var(--hc-focus-ring);
+  --alert-bg: var(--hc-status-danger-surface);
+  --alert-border: var(--hc-status-danger-line);
+  --alert-text: var(--hc-status-danger-text);
+}
+/* Same layer as the base page styles, so component classes still win. */
+@layer entryway-legacy {
+  [data-hc-theme="hypercerts"] body {
+    font-family: var(--hc-font-body);
+    color: var(--hc-text-body);
+  }
+  [data-hc-theme="hypercerts"] :is(h1, h2, h3) {
+    font-family: var(--hc-font-display);
+    font-weight: 400;
+    color: var(--hc-text-ink);
+    text-wrap: balance;
+  }
+  [data-hc-theme="hypercerts"] h2 {
+    font-size: 1.75rem;
+    line-height: 1.2;
+  }
+  [data-hc-theme="hypercerts"] h3 {
+    font-size: 1.4rem;
+    line-height: 1.25;
+  }
+  [data-hc-theme="hypercerts"] :is(label, strong, dd) {
+    color: var(--hc-text-ink);
+  }
+  [data-hc-theme="hypercerts"] :is(button, a.button, input, select) {
+    border-radius: var(--hc-radius-control);
+  }
+  [data-hc-theme="hypercerts"] main {
+    box-shadow: none;
+  }
+  [data-hc-theme="hypercerts"] [role="alert"] {
+    border: 1px solid var(--alert-border);
+    border-radius: var(--hc-radius-control);
+  }
+  [data-hc-theme="hypercerts"] ::selection {
+    background: var(--hc-selection-bg);
+    color: var(--hc-selection-fg);
+  }
+}
+.hc-lockup {
+  display: block;
+  width: 136px;
+  height: 24px;
+  background: url("/hypercerts/logo.svg") left center / contain no-repeat;
+}
+.hc-mark {
+  display: inline-block;
+  width: 24px;
+  height: 24px;
+  vertical-align: middle;
+  background: url("/hypercerts/favicon.svg") center / contain no-repeat;
+}
+@media (prefers-color-scheme: dark) {
+  .hc-lockup {
+    background-image: url("/hypercerts/logo-inverted.svg");
+  }
+  .hc-mark {
+    background-image: url("/hypercerts/favicon-dark.svg");
+  }
+}
+main[data-layout="standalone"] > .hc-lockup {
+  margin: 0 auto 24px;
+}
+main[data-layout="settings"] > .hc-lockup {
+  margin: 0 0 24px;
+}
+.account-sidebar > .hc-lockup {
+  flex: none;
+  margin-bottom: 16px;
+}
+[data-hc-theme="hypercerts"] main[data-layout="account"] .account-sidebar {
+  background: var(--hc-surface-warm);
+}
+[data-hc-theme="hypercerts"]
+  :is(.account-sidebar, .account-mobile-header)
+  nav
+  a[aria-current="page"] {
+  background: var(--hc-surface-panel);
+  box-shadow: inset 0 0 0 1px var(--hc-line-hairline);
+}
+[data-hc-theme="hypercerts"]
+  main[data-layout="account"]
+  .account-mobile-header
+  h1 {
+  font: 400 1.6rem/1.2 var(--hc-font-display);
+}
+[data-hc-theme="hypercerts"] .mobile-menu-panel {
+  box-shadow: none;
 }
 
 /*

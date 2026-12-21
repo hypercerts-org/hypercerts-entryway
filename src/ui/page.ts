@@ -60,7 +60,9 @@ function getPackagedAssets() {
   });
 }
 
-function renderFaviconLinks(policy: PagePolicy): string {
+const HYPERCERTS_THEME_COLORS = { light: "#f9f6ef", dark: "#141210" };
+
+function renderFaviconLinks(policy: PagePolicy, hypercerts: boolean): string {
   if (policy.favicons?.light) {
     const light = escapeHtml(policy.favicons.light);
     if (policy.favicons.dark) {
@@ -70,14 +72,22 @@ function renderFaviconLinks(policy: PagePolicy): string {
     return `<link rel="icon" href="${light}">`;
   }
   if (policy.layout) {
-    return `<link rel="icon" type="image/svg+xml" href="/favicon.svg" media="(prefers-color-scheme: light)"><link rel="icon" type="image/svg+xml" href="/favicon-dark.svg" media="(prefers-color-scheme: dark)">`;
+    const path = hypercerts ? "/hypercerts/favicon" : "/favicon";
+    return `<link rel="icon" type="image/svg+xml" href="${path}.svg" media="(prefers-color-scheme: light)"><link rel="icon" type="image/svg+xml" href="${path}-dark.svg" media="(prefers-color-scheme: dark)">`;
   }
   return "";
 }
 
-function renderThemeColorMeta(brand: BrandTokens, policy: PagePolicy): string {
-  const light = escapeHtml(policy.themeColors?.light ?? brand.page);
-  const dark = escapeHtml(policy.themeColors?.dark ?? DARK_DEFAULTS.page);
+function renderThemeColorMeta(
+  brand: BrandTokens,
+  policy: PagePolicy,
+  hypercerts: boolean,
+): string {
+  const defaults = hypercerts
+    ? HYPERCERTS_THEME_COLORS
+    : { light: brand.page, dark: DARK_DEFAULTS.page };
+  const light = escapeHtml(policy.themeColors?.light ?? defaults.light);
+  const dark = escapeHtml(policy.themeColors?.dark ?? defaults.dark);
   if (policy.colorScheme === "light")
     return `<meta name="theme-color" content="${light}">`;
   if (policy.colorScheme === "dark")
@@ -91,6 +101,10 @@ export function renderExperiencePage({
   brand = DEFAULT_BRAND,
   policy = {},
 }: PageInput): { html: string; contentSecurityPolicy: string } {
+  const hypercerts =
+    policy.theme === "hypercerts" ||
+    policy.layout === "settings" ||
+    policy.layout === "account";
   const accent = policy.brandColor ?? brand.accent;
   const focus = policy.brandColor ?? brand.focus;
   const colorSchemeRule =
@@ -119,6 +133,18 @@ export function renderExperiencePage({
     policy.layout === "oauth"
       ? `<div class="auth-brandmark" aria-hidden="true">${assets?.brandmark}</div>`
       : "";
+  const service =
+    brand.id === "entryway"
+      ? "Entryway account service"
+      : `${escapeHtml(brand.name)} · Entryway`;
+  const identity = hypercerts
+    ? '<span class="hc-lockup" role="img" aria-label="Hypercerts"></span>'
+    : `<small>${service}</small>`;
+  // The account layout's shell carries its own lockup and heading.
+  const heading =
+    policy.layout === "account"
+      ? ""
+      : `${identity}<h1>${escapeHtml(title)}</h1>`;
   const attribution =
     policy.layout === "oauth" || policy.layout === "standalone"
       ? `<footer class="auth-attribution">Powered by <span role="img" aria-label="Certified">${assets?.wordmark}</span></footer>`
@@ -134,14 +160,15 @@ export function renderExperiencePage({
     policy.favicons?.origin || policy.layout
       ? `img-src 'self'${policy.favicons?.origin ? ` ${escapeHtml(policy.favicons.origin)}` : ""}; `
       : "";
-  const contentSecurityPolicy = `default-src 'none'; style-src 'unsafe-inline'${customCssHash}; ${imgSrc}form-action 'self'${formOrigin}; ${script}${connect}frame-ancestors 'none'; base-uri 'none'`;
+  const fontSrc = hypercerts ? "font-src 'self'; " : "";
+  const contentSecurityPolicy = `default-src 'none'; style-src 'unsafe-inline'${customCssHash}; ${imgSrc}${fontSrc}form-action 'self'${formOrigin}; ${script}${connect}frame-ancestors 'none'; base-uri 'none'`;
   const schemeAttr = policy.colorScheme
     ? ` data-color-scheme="${escapeHtml(policy.colorScheme)}"`
     : "";
-  const favicons = renderFaviconLinks(policy);
-  const themeColorMeta = renderThemeColorMeta(brand, policy);
+  const favicons = renderFaviconLinks(policy, hypercerts);
+  const themeColorMeta = renderThemeColorMeta(brand, policy, hypercerts);
   return {
-    html: `<!doctype html><html lang="en" data-hc-theme="certified" data-brand="${escapeHtml(brand.id)}"${schemeAttr}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${themeColorMeta}${favicons}<title>${escapeHtml(title)} · ${escapeHtml(brand.name)}</title><style>${style}${componentStyle}</style>${customStyleTag}</head><body><main data-layout="${policy.layout ?? "legacy"}">${brandmark}${policy.layout === "account" ? "" : `<small>${brand.id === "entryway" ? "Entryway account service" : `${escapeHtml(brand.name)} · Entryway`}</small><h1>${escapeHtml(title)}</h1>`}${body}</main>${attribution}</body></html>`,
+    html: `<!doctype html><html lang="en" data-hc-theme="${hypercerts ? "hypercerts" : "certified"}" data-brand="${escapeHtml(brand.id)}"${schemeAttr}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${themeColorMeta}${favicons}<title>${escapeHtml(title)} · ${escapeHtml(brand.name)}</title><style>${style}${componentStyle}</style>${customStyleTag}</head><body><main data-layout="${policy.layout ?? "legacy"}">${brandmark}${heading}${body}</main>${attribution}</body></html>`,
     contentSecurityPolicy,
   };
 }

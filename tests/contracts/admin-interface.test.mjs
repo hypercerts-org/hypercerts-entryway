@@ -2506,6 +2506,21 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   const servingServer = await listenServer(servingExpress);
   const servingSession = await loginOnServer(servingServer);
 
+  // Every Hypercerts font, logo and icon an admin page asks for is served.
+  const brandedPage = await requestHost(servingServer, {
+    path: "/admin/login",
+  });
+  const assets = new Set(brandedPage.text.match(/\/hypercerts\/[\w.-]+/g));
+  assert.equal(assets.size, 6);
+  for (const path of assets) {
+    const asset = await requestHost(servingServer, { path });
+    assert.equal(asset.status, 200, path);
+    assert.match(
+      asset.headers["content-type"],
+      path.endsWith(".woff2") ? /^font\/woff2/ : /^image\/svg\+xml/,
+    );
+  }
+
   const bConfirmed = makeImportAccount(3, {
     handle: "carol-import.example.test",
     email: "carol-import@example.test",

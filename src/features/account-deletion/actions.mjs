@@ -36,7 +36,7 @@ export function createDeletionActions({ security, console }) {
           passwordEnabled: state.passwordEnabled,
         }).body,
         200,
-        { layout: "standalone" },
+        { layout: "standalone", theme: "hypercerts" },
       );
     },
     "delete-confirm": async ({ req, res, account, value, token }) => {

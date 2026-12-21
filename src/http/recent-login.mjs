@@ -52,7 +52,7 @@ export function createRecentLoginPages(renderRecentLogin) {
         ...props,
       }).body,
       status,
-      { layout: "standalone" },
+      { layout: "standalone", theme: "hypercerts" },
     );
   const startPage = (res, ctx, { returnTo, notMade = false }) =>
     render(res, ctx, "Confirm it's you", notMade ? 403 : 200, {
