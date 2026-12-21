@@ -23,6 +23,8 @@ export interface PdsHostRevision extends PdsHostConfiguration {
 
 export type PdsOnboardingMode = "empty-stock" | "existing-stock";
 export type PdsImportState = "none" | "pending" | "complete";
+/** An open import row outranks a pending host state; `none` is neither. */
+export type PdsImportWork = "none" | "pending" | "open";
 
 export interface PdsHost {
   hostId: string;
@@ -87,7 +89,7 @@ export interface PdsRetirementBlockers {
     /** Dispatched or recovery-approved attempts aimed at any URL of the host. */
     uncertainAttempts: number;
     drain: "none" | "active";
-    import: "none" | "pending" | "open";
+    import: PdsImportWork;
   };
   retention: {
     retainedSources: number;

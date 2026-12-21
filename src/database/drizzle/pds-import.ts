@@ -1,19 +1,29 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isValidDid, isValidHandle } from "@atproto/syntax";
-import { and, desc, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
-import { z } from "zod";
+import { and, desc, eq, ne, or, sql } from "drizzle-orm";
+import { DomainError } from "../../accounts/errors.js";
+import {
+  isValidIsoDatetime,
+  isValidManagedDid,
+} from "../../accounts/identity-validation.js";
 import { assertAccountShape, normalizeEmail } from "../../accounts/rules.js";
 import type { AccountRow } from "../../accounts/types.js";
 import { canonicalJson } from "../../plc/canonical.js";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import {
+  assertNoActiveArrival,
+  hasForeignDepartedPrimary,
+} from "./account-storage.js";
+import {
   PdsImportError,
   type PdsImportAccountInput,
+  type PdsImportAccountWriter,
   type PdsImportAccountStatus,
   type PdsImportBatchInput,
   type PdsImportBatchResult,
   type PdsImportCommandInput,
   type PdsImportCounts,
+  type PdsImportItemErrorCode,
   type PdsImportItemOutcome,
   type PdsImportSession,
   type PdsImportSessionState,
@@ -23,10 +33,8 @@ import {
 } from "../pds-import.port.js";
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-const PLC_SUFFIX_RE = /^[a-z2-7]{24}$/;
 const MAX_IDENTIFIER_LENGTH = 128;
 const MAX_BATCH_SIZE = 100;
-const isoDatetimeSchema = z.iso.datetime({ offset: true });
 
 interface StoredImportRequest {
   revision: number;
@@ -76,7 +84,6 @@ interface ImportWriteContext {
   sessionId: string;
   hostRevision: StoredRow<"pds_host_revisions">;
   now: number;
-  userIdByEmail: Map<string, string>;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -104,14 +111,6 @@ function assertIdentifier(value: unknown): string {
 
 function isSafePositiveInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
-}
-
-function isValidIsoDatetime(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    isoDatetimeSchema.safeParse(value).success &&
-    Number.isFinite(Date.parse(value))
-  );
 }
 
 function parseStoredImportRequest(raw: string): StoredImportRequest {
@@ -200,8 +199,6 @@ function emptyCounts(): PdsImportCounts {
     unconfirmed: 0,
     bound: 0,
     unbound: 0,
-    conflict: 0,
-    invalid: 0,
   };
 }
 
@@ -216,10 +213,6 @@ function aggregateImportCounts(
       else counts.unconfirmed += 1;
       if (row.browser_bound) counts.bound += 1;
       else counts.unbound += 1;
-    } else if (row.outcome === "conflict") {
-      counts.conflict += 1;
-    } else if (row.outcome === "invalid") {
-      counts.invalid += 1;
     }
   }
   return counts;
@@ -313,50 +306,11 @@ function validateBatchInput(hostId: string, input: PdsImportBatchInput): void {
   }
 }
 
-function isValidWebDid(did: string): boolean {
-  try {
-    const [authority, ...path] = did.slice(8).split(":");
-    if (!authority || path.some((part) => !part)) {
-      return false;
-    }
-    const decodedAuthority = decodeURIComponent(authority);
-    const url = new URL(`https://${decodedAuthority}/`);
-    if (
-      url.username ||
-      url.password ||
-      url.pathname !== "/" ||
-      url.search ||
-      url.hash
-    ) {
-      return false;
-    }
-    const decodedPath = path.map((part) => decodeURIComponent(part));
-    return !decodedPath.some(
-      (part) => part.includes("/") || part === "." || part === "..",
-    );
-  } catch {
-    return false;
-  }
-}
-
-function isValidImportDid(did: string): boolean {
-  if (!isValidDid(did)) {
-    return false;
-  }
-  if (did.startsWith("did:plc:")) {
-    return PLC_SUFFIX_RE.test(did.slice(8));
-  }
-  if (did.startsWith("did:web:")) {
-    return isValidWebDid(did);
-  }
-  return false;
-}
-
 function validateImportItem(item: unknown): ValidatedImportItem | null {
   if (
     !isPlainObject(item) ||
     typeof item.did !== "string" ||
-    !isValidImportDid(item.did) ||
+    !isValidManagedDid(item.did) ||
     typeof item.handle !== "string" ||
     typeof item.email !== "string" ||
     (item.status !== "active" && item.status !== "deactivated") ||
@@ -523,34 +477,38 @@ async function findLatestSession(
   return cancelledRow ?? null;
 }
 
+function asItemConflictCode(
+  code: string,
+): Extract<
+  PdsImportItemErrorCode,
+  "IdentityConflict" | "EmailNotAvailable" | "HandleNotAvailable"
+> | null {
+  return code === "IdentityConflict" ||
+    code === "EmailNotAvailable" ||
+    code === "HandleNotAvailable"
+    ? code
+    : null;
+}
+
 async function checkArrivalConflict(
   db: DatabaseExecutor,
   entry: ValidatedImportItem,
-): Promise<string | null> {
-  const arrivals = db.tables.arrivals;
-  const rows = await db.read("arrivals", {
-    where: and(
-      eq(arrivals.active, 1),
-      isNotNull(arrivals.did_root),
-      or(
-        eq(arrivals.did, entry.did),
-        eq(sql`lower(${arrivals.handle})`, entry.handle),
-        eq(sql`lower(${arrivals.email})`, entry.email),
-      ),
-    ),
-  });
-  if (rows.length === 0) return null;
-  if (rows.some((row) => row.did === entry.did)) return "IdentityConflict";
-  if (rows.some((row) => row.email.trim().toLowerCase() === entry.email)) {
-    return "EmailNotAvailable";
+): Promise<PdsImportItemErrorCode | null> {
+  try {
+    await assertNoActiveArrival(db, entry.email, entry.did, entry.handle);
+    return null;
+  } catch (error) {
+    const code =
+      error instanceof DomainError ? asItemConflictCode(error.code) : null;
+    if (code === null) throw error;
+    return code;
   }
-  return "HandleNotAvailable";
 }
 
 async function checkReservationConflict(
   db: DatabaseExecutor,
   entry: ValidatedImportItem,
-): Promise<string | null> {
+): Promise<PdsImportItemErrorCode | null> {
   const reservations = db.tables.migration_reservations;
   const rows = await db.read("migration_reservations", {
     where: and(
@@ -573,7 +531,7 @@ async function checkReservationConflict(
 async function checkHandleConflict(
   db: DatabaseExecutor,
   entry: ValidatedImportItem,
-): Promise<string | null> {
+): Promise<PdsImportItemErrorCode | null> {
   const t = db.tables;
   const [handleClaims, handleAccounts] = await Promise.all([
     db.read("handle_claims", {
@@ -597,7 +555,7 @@ async function checkHandleConflict(
 async function checkEmailConflict(
   db: DatabaseExecutor,
   entry: ValidatedImportItem,
-): Promise<string | null> {
+): Promise<PdsImportItemErrorCode | null> {
   const t = db.tables;
   const [backupEmails, emailClaims] = await Promise.all([
     db.read("backup_emails", {
@@ -612,30 +570,15 @@ async function checkEmailConflict(
   if (emailClaims.some((claim) => claim.purpose !== "primary")) {
     return "EmailNotAvailable";
   }
-  const foreignPrimaryDids = [
-    ...new Set(
-      emailClaims
-        .filter(
-          (claim) => claim.did !== entry.did && claim.purpose === "primary",
-        )
-        .map((claim) => claim.did),
-    ),
-  ];
-  if (foreignPrimaryDids.length === 0) return null;
-  const departed = await db.read("accounts", {
-    where: and(
-      inArray(t.accounts.did, foreignPrimaryDids),
-      eq(t.accounts.status, "departed"),
-    ),
-    limit: 1,
-  });
-  return departed.length > 0 ? "EmailNotAvailable" : null;
+  return (await hasForeignDepartedPrimary(db, emailClaims, entry.did))
+    ? "EmailNotAvailable"
+    : null;
 }
 
 async function checkItemAuthorityConflicts(
   db: DatabaseExecutor,
   entry: ValidatedImportItem,
-): Promise<string | null> {
+): Promise<PdsImportItemErrorCode | null> {
   const [existingAccount] = await db.read("accounts", {
     where: eq(db.tables.accounts.did, entry.did),
     limit: 1,
@@ -649,23 +592,38 @@ async function checkItemAuthorityConflicts(
   );
 }
 
+function itemOutcome(
+  index: number,
+  did: string | null,
+  outcome: PdsImportItemOutcome["outcome"],
+  emailConfirmed: boolean,
+  browserBound: boolean,
+  errorCode: PdsImportItemErrorCode | null,
+): PdsImportItemOutcome {
+  return { index, did, outcome, emailConfirmed, browserBound, errorCode };
+}
+
 async function evaluateSingleItem(
   db: DatabaseExecutor,
   session: StoredRow<"pds_host_imports">,
   item: unknown,
+  index: number,
 ): Promise<{ outcome: PdsImportItemOutcome; write: QueuedImportWrite | null }> {
-  const didLabel =
-    isPlainObject(item) && typeof item.did === "string" ? item.did : "";
   const validated = validateImportItem(item);
   if (!validated) {
+    // Echo a submitted DID only when it is syntactically a DID.
+    const rawDid = isPlainObject(item) ? item.did : undefined;
+    const did =
+      typeof rawDid === "string" && isValidDid(rawDid) ? rawDid : null;
     return {
-      outcome: {
-        did: didLabel,
-        outcome: "invalid",
-        emailConfirmed: false,
-        browserBound: false,
-        errorCode: "InvalidAccount",
-      },
+      outcome: itemOutcome(
+        index,
+        did,
+        "invalid",
+        false,
+        false,
+        "InvalidAccount",
+      ),
       write: null,
     };
   }
@@ -685,53 +643,53 @@ async function evaluateSingleItem(
       existingItem.payload_digest === validated.payloadDigest
     ) {
       return {
-        outcome: {
-          did: validated.did,
-          outcome: "already-imported",
-          emailConfirmed: existingItem.email_confirmed,
-          browserBound: existingItem.browser_bound,
-          errorCode: null,
-        },
+        outcome: itemOutcome(
+          index,
+          validated.did,
+          "already-imported",
+          existingItem.email_confirmed,
+          existingItem.browser_bound,
+          null,
+        ),
         write: null,
       };
     }
     return {
-      outcome: {
-        did: validated.did,
-        outcome: "conflict",
+      outcome: itemOutcome(
+        index,
+        validated.did,
+        "conflict",
         emailConfirmed,
-        browserBound: shouldBind,
-        errorCode: "PdsImportPayloadMismatch",
-      },
+        shouldBind,
+        "PdsImportPayloadMismatch",
+      ),
       write: null,
     };
   }
   const conflictCode = await checkItemAuthorityConflicts(db, validated);
   if (conflictCode !== null) {
     return {
-      outcome: {
-        did: validated.did,
-        outcome: "conflict",
+      outcome: itemOutcome(
+        index,
+        validated.did,
+        "conflict",
         emailConfirmed,
-        browserBound: shouldBind,
-        errorCode: conflictCode,
-      },
+        shouldBind,
+        conflictCode,
+      ),
       write: null,
     };
   }
   return {
-    outcome: {
-      did: validated.did,
-      outcome: "imported",
-      emailConfirmed,
-      browserBound: shouldBind,
-      errorCode: null,
-    },
-    write: {
-      ...validated,
+    outcome: itemOutcome(
+      index,
+      validated.did,
+      "imported",
       emailConfirmed,
       shouldBind,
-    },
+      null,
+    ),
+    write: { ...validated, emailConfirmed, shouldBind },
   };
 }
 
@@ -742,8 +700,8 @@ async function evaluateBatchItems(
 ): Promise<{ results: PdsImportItemOutcome[]; toWrite: QueuedImportWrite[] }> {
   const results: PdsImportItemOutcome[] = [];
   const toWrite: QueuedImportWrite[] = [];
-  for (const item of accounts) {
-    const evaluated = await evaluateSingleItem(db, session, item);
+  for (const [index, item] of accounts.entries()) {
+    const evaluated = await evaluateSingleItem(db, session, item, index);
     results.push(evaluated.outcome);
     if (evaluated.write !== null) {
       toWrite.push(evaluated.write);
@@ -752,52 +710,20 @@ async function evaluateBatchItems(
   return { results, toWrite };
 }
 
-async function ensureBoundUser(
-  db: DatabaseExecutor,
-  email: string,
-  userIdByEmail: Map<string, string>,
-): Promise<string> {
-  const cached = userIdByEmail.get(email);
-  if (cached !== undefined) {
-    return cached;
+function assertWithinExpectedCount(
+  session: StoredRow<"pds_host_imports">,
+  pendingWrites: number,
+): void {
+  if (session.imported_count + pendingWrites > session.expected_count) {
+    throw new PdsImportError("PdsImportCountExceeded");
   }
-  const userTable = db.tables.user;
-  const [existing] = await db.read("user", {
-    where: eq(sql`lower(${userTable.email})`, email),
-    limit: 1,
-  });
-  let userId: string;
-  if (!existing) {
-    userId = randomUUID();
-    const now = new Date();
-    await db.insert("user", {
-      id: userId,
-      name: email,
-      email,
-      emailVerified: true,
-      image: null,
-      createdAt: now,
-      updatedAt: now,
-    });
-  } else {
-    userId = existing.id;
-    if (!existing.emailVerified) {
-      await db.update(
-        "user",
-        { emailVerified: true, updatedAt: new Date() },
-        eq(userTable.id, existing.id),
-      );
-    }
-  }
-  userIdByEmail.set(email, userId);
-  return userId;
 }
 
 async function writeImportedItem(
   db: DatabaseExecutor,
+  accounts: PdsImportAccountWriter,
   context: ImportWriteContext,
   entry: QueuedImportWrite,
-  sequence: number,
 ): Promise<void> {
   const row: AccountRow = {
     did: entry.did,
@@ -812,34 +738,14 @@ async function writeImportedItem(
     importedFromHost: true,
   };
   assertAccountShape(row);
-  await db.insert("accounts", {
-    did: row.did,
-    email: row.email,
-    handle: row.handle,
-    pds_id: row.pdsId,
-    status: row.status,
-    data: JSON.stringify(row),
-    sequence,
-    hosting_generation: 1,
-  });
-  await db.insert("email_claims", {
-    email: entry.email,
-    did: entry.did,
-    purpose: "primary",
-  });
-  await db.insert("handle_claims", {
-    handle: entry.handle,
-    did: entry.did,
-  });
+  // Account, claim, user and binding authority stay owned by account storage.
+  await accounts.insertAccount(row);
   if (entry.shouldBind) {
-    const userId = await ensureBoundUser(
-      db,
-      entry.email,
-      context.userIdByEmail,
-    );
-    await db.insert("account_bindings", {
+    const userId = await accounts.ensureVerifiedEmailUser(entry.email);
+    await accounts.bindVerifiedIdentity({
       did: entry.did,
-      user_id: userId,
+      email: entry.email,
+      userId,
     });
   }
   await db.insert("pds_host_import_items", {
@@ -859,6 +765,7 @@ async function writeImportedItem(
 
 async function commitBatchWrites(
   db: DatabaseExecutor,
+  accounts: PdsImportAccountWriter,
   hostId: string,
   session: StoredRow<"pds_host_imports">,
   hostRevision: StoredRow<"pds_host_revisions">,
@@ -872,32 +779,25 @@ async function commitBatchWrites(
     throw new PdsImportError(
       "PdsImportBatchConflict",
       failures.map((failure) => ({
+        index: failure.index,
         did: failure.did,
         code: failure.errorCode ?? "InvalidAccount",
       })),
     );
   }
-  if (session.imported_count + toWrite.length > session.expected_count) {
-    throw new PdsImportError("PdsImportCountExceeded");
-  }
+  assertWithinExpectedCount(session, toWrite.length);
   if (toWrite.length === 0) {
     return { dryRun: false, importedCount: 0, results };
   }
-  const [previous] = await db.read("accounts", {
-    orderBy: [desc(db.tables.accounts.sequence)],
-    limit: 1,
-  });
-  let nextSequence = (previous?.sequence ?? 0) + 1;
   const now = await db.databaseTime();
   const context: ImportWriteContext = {
     hostId,
     sessionId: session.id,
     hostRevision,
     now,
-    userIdByEmail: new Map<string, string>(),
   };
   for (const entry of toWrite) {
-    await writeImportedItem(db, context, entry, nextSequence++);
+    await writeImportedItem(db, accounts, context, entry);
   }
   const imports = db.tables.pds_host_imports;
   const updated = await db.update(
@@ -918,7 +818,10 @@ async function commitBatchWrites(
   };
 }
 
-export function createPdsImportStore(db: DatabaseExecutor): PdsImportStore {
+export function createPdsImportStore(
+  db: DatabaseExecutor,
+  accounts: PdsImportAccountWriter,
+): PdsImportStore {
   const t = db.tables;
 
   return {
@@ -1037,10 +940,12 @@ export function createPdsImportStore(db: DatabaseExecutor): PdsImportStore {
           input.accounts,
         );
         if (input.dryRun) {
+          assertWithinExpectedCount(session, toWrite.length);
           return { dryRun: true, importedCount: 0, results };
         }
         return commitBatchWrites(
           db,
+          accounts,
           hostId,
           session,
           hostRevision,

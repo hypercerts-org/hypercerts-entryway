@@ -647,6 +647,10 @@ export const pds_hosts = table(
       "pds_host_import_state",
       sql`${t.import_state} IN ('none', 'pending', 'complete')`,
     ),
+    check(
+      "pds_host_import_requires_existing_stock",
+      sql`${t.onboarding_mode} = 'existing-stock' OR ${t.import_state} = 'none'`,
+    ),
   ],
 );
 export const pds_host_revisions = table(

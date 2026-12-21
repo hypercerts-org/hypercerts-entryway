@@ -83,8 +83,8 @@ async function openFixture(t) {
     () => "policy",
   );
   const authorityPhase = createAuthorityPhase(db, lifecycle, async () => {});
-  const importStore = createPdsImportStore(db);
   const accountStorage = createAccountStorage(db, async () => true);
+  const importStore = createPdsImportStore(db, accountStorage);
   return {
     db,
     registry,
@@ -215,8 +215,6 @@ test("1. happy path (trustUnconfirmedEmails: false): dryRun, single, shared-emai
       unconfirmed: 0,
       bound: 0,
       unbound: 0,
-      conflict: 0,
-      invalid: 0,
     },
   });
 
@@ -267,6 +265,7 @@ test("1. happy path (trustUnconfirmedEmails: false): dryRun, single, shared-emai
   assert.equal(dryRun.importedCount, 0);
   assert.deepEqual(dryRun.results, [
     {
+      index: 0,
       did: single.did,
       outcome: "imported",
       emailConfirmed: true,
@@ -274,6 +273,7 @@ test("1. happy path (trustUnconfirmedEmails: false): dryRun, single, shared-emai
       errorCode: null,
     },
     {
+      index: 1,
       did: sharedOne.did,
       outcome: "imported",
       emailConfirmed: true,
@@ -281,6 +281,7 @@ test("1. happy path (trustUnconfirmedEmails: false): dryRun, single, shared-emai
       errorCode: null,
     },
     {
+      index: 2,
       did: sharedTwo.did,
       outcome: "imported",
       emailConfirmed: true,
@@ -288,6 +289,7 @@ test("1. happy path (trustUnconfirmedEmails: false): dryRun, single, shared-emai
       errorCode: null,
     },
     {
+      index: 3,
       did: deactivated.did,
       outcome: "imported",
       emailConfirmed: true,
@@ -295,6 +297,7 @@ test("1. happy path (trustUnconfirmedEmails: false): dryRun, single, shared-emai
       errorCode: null,
     },
     {
+      index: 4,
       did: unconfirmed.did,
       outcome: "imported",
       emailConfirmed: false,
@@ -401,8 +404,6 @@ test("1. happy path (trustUnconfirmedEmails: false): dryRun, single, shared-emai
     unconfirmed: 1,
     bound: 4,
     unbound: 1,
-    conflict: 0,
-    invalid: 0,
   });
 
   const completed = await importStore.complete("host-a", {
@@ -468,6 +469,7 @@ test("2. opt-in path (trustUnconfirmedEmails: true): unconfirmed account creates
   assert.equal(batchResult.importedCount, 1);
   assert.deepEqual(batchResult.results, [
     {
+      index: 0,
       did: unconfirmed.did,
       outcome: "imported",
       emailConfirmed: false,
@@ -500,8 +502,6 @@ test("2. opt-in path (trustUnconfirmedEmails: true): unconfirmed account creates
     unconfirmed: 1,
     bound: 1,
     unbound: 0,
-    conflict: 0,
-    invalid: 0,
   });
   await importStore.complete("host-opt-in", {
     importId: session.id,
@@ -585,6 +585,7 @@ test("3. idempotency & payload mismatch: start replay/conflict, batch replay alr
   assert.equal(replay.importedCount, 0);
   assert.deepEqual(replay.results, [
     {
+      index: 0,
       did: account1.did,
       outcome: "already-imported",
       emailConfirmed: true,
@@ -625,7 +626,7 @@ test("3. idempotency & payload mismatch: start replay/conflict, batch replay alr
         assert.ok(err instanceof PdsImportError);
         assert.equal(err.code, "PdsImportBatchConflict");
         assert.deepEqual(err.conflicts, [
-          { did: account1.did, code: "PdsImportPayloadMismatch" },
+          { index: 0, did: account1.did, code: "PdsImportPayloadMismatch" },
         ]);
         assertNoSensitiveLeak(err, [
           account1.email,
@@ -965,7 +966,11 @@ test("4. fail-closed conflicts, atomic batch rollback, count overflow, digest mi
         );
         assert.equal(err.code, "PdsImportBatchConflict");
         assert.deepEqual(err.conflicts, [
-          { did: conflictCase.item.did, code: conflictCase.expectedCode },
+          {
+            index: 1,
+            did: conflictCase.item.did,
+            code: conflictCase.expectedCode,
+          },
         ]);
         assertNoSensitiveLeak(err, [
           validItem.email,
@@ -1108,4 +1113,140 @@ test("5. multi-host reference proof compatibility & lifecycle integration after 
   assert.equal(hostBAssociation.association, "associated");
   assert.equal(hostBAssociation.onboardingMode, "empty-stock");
   assert.equal(hostBAssociation.importState, "none");
+});
+
+test("6. shared verified email: imported DID reuses the existing user and listBoundAccounts returns both DIDs", async (t) => {
+  const fixture = await openFixture(t);
+  const { db, importStore, accountStorage } = fixture;
+  const sharedEmail = "shared-owner@example.test";
+  await enrollExistingStockHost(fixture, {
+    hostId: "host-shared",
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 1,
+  });
+  const existing = {
+    did: plcDid(500),
+    email: sharedEmail,
+    emailVerified: true,
+    handle: "existing-owner.example.test",
+    pdsId: "host-shared",
+    pdsUrl: "https://host-shared.example.test/",
+    pdsRevision: 1,
+    status: "active",
+    createdAt: CREATED_AT,
+  };
+  await accountStorage.insertAccount(existing);
+  const userId = await accountStorage.ensureVerifiedEmailUser(sharedEmail);
+  await accountStorage.bindVerifiedIdentity({
+    did: existing.did,
+    email: sharedEmail,
+    userId,
+  });
+
+  const session = await importStore.start("host-shared", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 1,
+    commandKey: "start-shared",
+  });
+  const imported = makeAccount(501, { email: sharedEmail });
+  const result = await importStore.importBatch("host-shared", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [imported],
+  });
+  assert.equal(result.results[0].outcome, "imported");
+  assert.equal(result.results[0].browserBound, true);
+
+  const tables = await readAuthorityTables(db);
+  assert.equal(tables.users.length, 1);
+  assert.deepEqual(
+    tables.bindings.map((binding) => binding.user_id),
+    [userId, userId],
+  );
+  const bound = await accountStorage.listBoundAccounts(userId);
+  assert.deepEqual(
+    bound.map((row) => row.did).sort(),
+    [existing.did, imported.did].sort(),
+  );
+});
+
+test("7. dry run enforces the expected account count like a real run", async (t) => {
+  const fixture = await openFixture(t);
+  const { db, importStore } = fixture;
+  await enrollExistingStockHost(fixture, {
+    hostId: "host-dry-count",
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 1,
+  });
+  const session = await importStore.start("host-dry-count", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 1,
+    commandKey: "start-dry-count",
+  });
+  await assert.rejects(
+    importStore.importBatch("host-dry-count", {
+      importId: session.id,
+      dryRun: true,
+      accounts: [makeAccount(510), makeAccount(511)],
+    }),
+    (err) =>
+      err instanceof PdsImportError && err.code === "PdsImportCountExceeded",
+  );
+  assert.equal((await readAuthorityTables(db)).accounts.length, 0);
+});
+
+test("8. invalid items report their batch index and never echo non-DID input", async (t) => {
+  const fixture = await openFixture(t);
+  const { importStore } = fixture;
+  await enrollExistingStockHost(fixture, {
+    hostId: "host-invalid-echo",
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 3,
+  });
+  const session = await importStore.start("host-invalid-echo", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 3,
+    commandKey: "start-invalid-echo",
+  });
+  const secretLooking = "hunter2 <script>alert(1)</script>";
+  const dry = await importStore.importBatch("host-invalid-echo", {
+    importId: session.id,
+    dryRun: true,
+    accounts: [
+      makeAccount(520),
+      makeAccount(521, { did: secretLooking }),
+      { handle: 5 },
+    ],
+  });
+  assert.deepEqual(
+    dry.results.map(({ index, did, outcome, errorCode }) => ({
+      index,
+      did,
+      outcome,
+      errorCode,
+    })),
+    [
+      { index: 0, did: plcDid(520), outcome: "imported", errorCode: null },
+      { index: 1, did: null, outcome: "invalid", errorCode: "InvalidAccount" },
+      { index: 2, did: null, outcome: "invalid", errorCode: "InvalidAccount" },
+    ],
+  );
+  await assert.rejects(
+    importStore.importBatch("host-invalid-echo", {
+      importId: session.id,
+      dryRun: false,
+      accounts: [makeAccount(522), makeAccount(523, { did: secretLooking })],
+    }),
+    (err) => {
+      assert.equal(err.code, "PdsImportBatchConflict");
+      assert.deepEqual(err.conflicts, [
+        { index: 1, did: null, code: "InvalidAccount" },
+      ]);
+      assertNoSensitiveLeak(err, [secretLooking]);
+      return true;
+    },
+  );
 });
