@@ -949,8 +949,7 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY_K256_PUBLIC_KEY_DID=${trust.plcRotationKeyDid}`}</
         <dt>Account counts</dt>
         <dd>
           Confirmed: {counts.confirmed} · Unconfirmed: {counts.unconfirmed} · Bound:
-          {counts.bound} · Unbound: {counts.unbound}{#if counts.conflict > 0 || counts.invalid > 0}
-            · Conflicts: {counts.conflict} · Invalid: {counts.invalid}{/if}
+          {counts.bound} · Unbound: {counts.unbound}
         </dd>
       {/if}
     </dl>

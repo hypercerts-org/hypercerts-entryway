@@ -22,7 +22,11 @@ import { createPdsLifecycle } from "./database/drizzle/pds-lifecycle.js";
 import { createAuthorityPhase } from "./database/drizzle/authority-phase.js";
 import { snapshotPdsRegistryVerifier } from "./pds/registry-targets.mjs";
 import { createPdsEnrollment } from "./database/drizzle/pds-registry-enrollment.js";
-import { createPdsImportStore } from "./database/drizzle/pds-import.js";
+import {
+  createPdsImportStore,
+  importHostAdmitsAccount,
+} from "./database/drizzle/pds-import.js";
+import { createAccountStorage } from "./database/drizzle/account-storage.js";
 import { createPdsRegistry } from "./database/drizzle/pds-registry.js";
 import { readRetirementBlockers } from "./database/drizzle/pds-retirement-blockers.js";
 import { createPdsOutboundCheckStore } from "./database/drizzle/pds-registry-checks.js";
@@ -236,7 +240,10 @@ export function createRegistryBootstrap({
   });
   const adminStore = createAdminStore(db);
   const runtimeSettingsStore = createRuntimeSettingsStore(db);
-  const pdsImport = createPdsImportStore(db);
+  const pdsImport = createPdsImportStore(
+    db,
+    createAccountStorage(db, importHostAdmitsAccount(db)),
+  );
   const verifyPdsImportBatch = ({
     hostId,
     revision,
@@ -248,6 +255,7 @@ export function createRegistryBootstrap({
     readImportAccountInfos({
       placement,
       registryVerifier: registryTargets,
+      readHostEligibility: () => registry.readHost(hostId),
       hostId,
       revision,
       serviceDid,

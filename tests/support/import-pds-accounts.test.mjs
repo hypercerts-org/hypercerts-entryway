@@ -301,7 +301,8 @@ test("CLI executes chunked live import, projects 6 canonical fields, forwards tr
           verified: true,
           mismatches: [],
           importedCount: body.accounts.length,
-          results: body.accounts.map((item) => ({
+          results: body.accounts.map((item, index) => ({
+            index,
             did: item.did,
             outcome: "imported",
             emailConfirmed: item.emailConfirmedAt !== null,
@@ -438,7 +439,8 @@ test("dry-run skips completePdsImport on success and exits non-zero on verificat
             verified: true,
             mismatches: [],
             importedCount: 0,
-            results: accounts.map((a) => ({
+            results: accounts.map((a, index) => ({
+              index,
               did: a.did,
               outcome: "imported",
               emailConfirmed: a.emailConfirmedAt !== null,
