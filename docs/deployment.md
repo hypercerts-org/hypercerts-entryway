@@ -122,7 +122,7 @@ Set `PDS_REGISTRY_TARGETS` and `PDS_REGISTRY_CA` together (either both or neithe
 
 ### Never set in a deployment
 
-Never set `ENTRYWAY_TEST_CLIENT`, `SOURCE_FIXTURE_URL`, or `SOURCE_FIXTURE_TOKEN_FILE` in a deployment.
+Never set `ENTRYWAY_TEST_CLIENT`, `SOURCE_FIXTURE_URL`, or `SOURCE_FIXTURE_TOKEN_FILE` in a deployment. Never set `ENTRYWAY_REVISION` as a service variable either: the image build bakes it in (`--build-arg ENTRYWAY_REVISION=<40-hex commit>`), and a runtime variable would make a node report a commit it was not built from.
 
 ## PostgreSQL
 
@@ -626,7 +626,7 @@ Use these endpoints, admin pages, and structured logs to monitor a running deplo
   The `fingerprint` object reports what this process loaded at start; it never changes while the process runs. Its parts:
 
   - `digest`: one SHA-256 over every part below.
-  - `application`: `version`, and `revision` when `RAILWAY_GIT_COMMIT_SHA` is a 40-character commit.
+  - `application`: `version`, and `revision`, when a 40-character commit is available: the source commit baked into an image built with `--build-arg ENTRYWAY_REVISION=<40-hex commit>`, or else `RAILWAY_GIT_COMMIT_SHA` on Railway git deployments. The baked value wins when both are valid.
   - `schema`: `backend`, `identity`, `migrations` and `head` of the database schema this release expects.
   - `authority`: the application this process mounted, `bootstrap` or `registry-serving`.
   - `keyring`: `activeKeyId`, the sorted `keyIds` it loaded, and `keyChecks`, one 12-character check value per loaded registry key. The check value is a one-way keyed function of the key bytes, so two nodes that hold the same key ID with different key bytes differ; equal `keyIds` alone do not show equal keys.

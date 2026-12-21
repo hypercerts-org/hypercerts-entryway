@@ -77,7 +77,8 @@ function deepFreeze<T>(value: T): T {
 const ascending = (a: string, b: string): number =>
   Number(a > b) - Number(a < b);
 
-/** The package version and, on Railway, the deployed commit. */
+/** The package version and the source commit: baked into the published
+ * image as ENTRYWAY_REVISION, or set by Railway on git deployments. */
 export function readApplicationIdentity(
   env: Record<string, string | undefined>,
 ): ApplicationIdentity {
@@ -86,10 +87,14 @@ export function readApplicationIdentity(
   const { version } = JSON.parse(
     readFileSync(new URL("../../../package.json", import.meta.url), "utf8"),
   ) as { version: string };
-  const revision = env.RAILWAY_GIT_COMMIT_SHA;
-  return typeof revision === "string" && /^[0-9a-f]{40}$/.test(revision)
-    ? { version, revision }
-    : { version };
+  // The baked value describes the image's own content, so it comes first; a
+  // git-source Railway build leaves it empty and Railway's value applies.
+  const isCommit = (value: string | undefined): value is string =>
+    typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
+  const revision = [env.ENTRYWAY_REVISION, env.RAILWAY_GIT_COMMIT_SHA].find(
+    isCommit,
+  );
+  return revision ? { version, revision } : { version };
 }
 
 /** The generator's format: 64 hex characters, and not a trivially repeated value. */

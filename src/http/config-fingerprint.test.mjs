@@ -399,6 +399,56 @@ test("the revision is an allow-listed 40-character commit and nothing else is co
     assert.ok(!text.includes(leaked));
 });
 
+test("the baked image revision wins; Railway's commit is the fallback", () => {
+  const baked = "0123456789abcdef0123456789abcdef01234567";
+  const railway = "fedcba9876543210fedcba9876543210fedcba98";
+  assert.equal(
+    readApplicationIdentity({ ENTRYWAY_REVISION: baked }).revision,
+    baked,
+  );
+  assert.equal(
+    readApplicationIdentity({
+      ENTRYWAY_REVISION: baked,
+      RAILWAY_GIT_COMMIT_SHA: railway,
+    }).revision,
+    baked,
+  );
+  for (const bad of ["", baked.toUpperCase(), baked.slice(1), `${baked}\n`]) {
+    assert.equal(
+      readApplicationIdentity({
+        ENTRYWAY_REVISION: bad,
+        RAILWAY_GIT_COMMIT_SHA: railway,
+      }).revision,
+      railway,
+      JSON.stringify(bad),
+    );
+    assert.ok(
+      !("revision" in readApplicationIdentity({ ENTRYWAY_REVISION: bad })),
+      JSON.stringify(bad),
+    );
+    assert.ok(
+      !(
+        "revision" in
+        readApplicationIdentity({
+          ENTRYWAY_REVISION: bad,
+          RAILWAY_GIT_COMMIT_SHA: bad,
+        })
+      ),
+      JSON.stringify(bad),
+    );
+  }
+  assert.ok(!("revision" in readApplicationIdentity({})));
+  const text = JSON.stringify(
+    readApplicationIdentity({
+      ENTRYWAY_REVISION: baked,
+      DATABASE_URL: "postgres://fixture-user:fixture-pass@db.example.test/x",
+      ADMIN_PASSWORD: "fixture-admin-password",
+    }),
+  );
+  for (const leaked of ["fixture-user", "fixture-admin"])
+    assert.ok(!text.includes(leaked));
+});
+
 test("the version is the package version", () => {
   assert.equal(
     readApplicationIdentity({}).version,
