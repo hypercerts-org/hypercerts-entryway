@@ -680,6 +680,9 @@ JS
         (( $# == 1 )) || { echo 'registry-existing-pds runs in its own fresh group' >&2; exit 2; }
         unset ENTRYWAY_LATE_CUTOVER ENTRYWAY_TRANSFER_HISTORY DATABASE_URL ENTRYWAY_PROFILE_NODE_COUNT
         export DATABASE_BACKEND=sqlite DEPLOYMENT_MODE=single-node
+        # The step retires nothing itself but enables and places on real hosts
+        # for good: only the project this run creates, named by its token.
+        drain_group=1
       fi
       if [[ "$step" == registry-drain || "$step" == registry-drain-cancel ]]; then
         # Retirement and cancellation are final: alone, in a project this run creates.
@@ -1492,6 +1495,7 @@ JS
     ;;
   registry-existing-pds)
     require_state
+    require_fresh_project
     prepare_incoming_access
     existing_pds_tmp=$(mktemp -d "$sandbox/.registry-existing-pds.XXXXXX")
     chmod 700 "$existing_pds_tmp"
@@ -1702,8 +1706,17 @@ JS
     run_existing_import pds3 "$existing_pds_tmp/exports/pds3-dry-run.json" --dry-run
     run_existing_browser assert-dry-run
 
-    run_existing_import pds3 "$existing_pds_tmp/exports/pds3-import.json"
+    run_existing_import pds3 "$existing_pds_tmp/exports/pds3-import.json" --batch-size 2
     run_existing_browser assert-pds3-import
+    # A second run of the finished import must not import again: the start
+    # replays the completed session and the batch step is refused.
+    if run_existing_import pds3 "$existing_pds_tmp/exports/pds3-rerun.json" --batch-size 2 2> "$existing_pds_tmp/exports/pds3-rerun.err"; then
+      echo 'Re-running a completed pds3 import must fail' >&2
+      exit 1
+    fi
+    grep -q PdsImportConflict "$existing_pds_tmp/exports/pds3-rerun.err" \
+      || { echo 'Expected PdsImportConflict from the completed pds3 import re-run' >&2; exit 1; }
+    run_existing_browser assert-pds3-replay
 
     run_existing_browser activate
 

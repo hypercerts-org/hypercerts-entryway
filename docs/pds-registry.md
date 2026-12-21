@@ -297,7 +297,7 @@ An already-populated Bluesky reference PDS can join Entryway in place without mo
 
 ### Step-by-step runbook
 
-1. **Export accounts from the stock PDS.** Stop the stock PDS cleanly so SQLite WAL state checkpoints completely, copy `account.sqlite` to a `0700` directory, and run `scripts/export-pds-accounts.mjs` in `--sqlite` mode (or use `--pds-url` over HTTP when password hashes are not needed):
+1. **Export accounts from the stock PDS.** Stop the stock PDS cleanly so SQLite WAL state checkpoints completely, copy `account.sqlite` together with any `account.sqlite-wal` and `account.sqlite-shm` beside it (confirm they are absent after a clean stop) to a `0700` directory, and run `scripts/export-pds-accounts.mjs` in `--sqlite` mode (or use `--pds-url` over HTTP when password hashes are not needed; HTTP export reads the PDS admin API, so it needs the PDS admin password in the environment variable named by `--admin-password-env`, `PDS_ADMIN_PASSWORD` by default):
 
    ```sh
    node scripts/export-pds-accounts.mjs \

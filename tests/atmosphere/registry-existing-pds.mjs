@@ -558,6 +558,11 @@ async function runAssertPds3Import() {
   assert.equal(imported.dryRun, false);
   assert.equal(imported.verified, true);
   assert.equal(imported.importedCount, 4);
+  assert.equal(
+    imported.batches,
+    2,
+    "--batch-size 2 sends 4 accounts in 2 batches",
+  );
   assert.equal(imported.state, "completed");
 
   const statusRes = await adminXrpc(config.issuer, auth, "getPdsImport", {
@@ -583,6 +588,23 @@ async function runAssertPds3Import() {
   assert.equal(hostRes.status, 200);
   assert.equal(hostRes.body.host.importState, "complete");
   console.log("assert-pds3-import: pds3 complete (bound=3, unbound=1)");
+}
+
+async function runAssertPds3Replay() {
+  const config = await readJson(SERVICE_CONFIG_PATH);
+  const auth = adminAuthHeader(config.adminPassword);
+  const imported = await readJson(join(STATE_DIR, "exports/pds3-import.json"));
+  const statusRes = await adminXrpc(config.issuer, auth, "getPdsImport", {
+    method: "GET",
+    params: { hostId: "pds3" },
+  });
+  assert.equal(statusRes.status, 200);
+  assert.equal(statusRes.body.session?.id, imported.importId);
+  assert.equal(statusRes.body.session?.state, "completed");
+  assert.equal(statusRes.body.counts.imported, 4);
+  console.log(
+    "assert-pds3-replay: re-run refused; session unchanged and completed",
+  );
 }
 
 async function runActivate() {
@@ -1405,6 +1427,35 @@ async function verifyEve({ browser, config, hostsMeta, seed }) {
   );
 }
 
+async function verifyNewSignupPlacement({ browser, config }) {
+  const suffix = randomBytes(6).toString("hex");
+  const email = `newcomer-${suffix}@example.test`;
+  const handle = `newcomer-${suffix}.pds3.atmosbox.test`;
+  const context = await browser.newContext({ ignoreHTTPSErrors: false });
+  try {
+    const page = await context.newPage();
+    await page.goto(new URL("/login", config.issuer).href);
+    await enterOtp(page, email);
+    await page.getByRole("button", { name: "Verify code" }).click();
+    await page.getByRole("heading", { name: "Create your account" }).waitFor();
+    await page.getByLabel("Handle", { exact: true }).fill(handle);
+    await page.getByLabel("Personal data server").selectOption("pds3");
+    await page.getByRole("button", { name: "Create account" }).click();
+    await page.getByRole("heading", { name: "Home" }).waitFor();
+    const did = await page.getByTestId("account-did").textContent();
+    assert.match(did, /^did:plc:/);
+    const placed = withAuthorityDb(
+      (db) =>
+        db.prepare("SELECT pds_id FROM accounts WHERE did = ?").get(did)
+          ?.pds_id,
+    );
+    assert.equal(placed, "pds3", "new account is placed on the chosen host");
+  } finally {
+    await context.close();
+  }
+  console.log("verify: new signup after enabling hosts placed on pds3");
+}
+
 async function runVerify() {
   const config = await readJson(SERVICE_CONFIG_PATH);
   const hostsMeta = await readJson(join(STATE_DIR, "hosts-meta.json"));
@@ -1421,6 +1472,7 @@ async function runVerify() {
     await verifyCarol({ browser, config, hostsMeta, seed });
     await verifyDave({ browser, config, hostsMeta, seed });
     await verifyEve({ browser, config, hostsMeta, seed });
+    await verifyNewSignupPlacement({ browser, config });
   } finally {
     await browser.close();
   }
@@ -1433,6 +1485,7 @@ const PHASES = {
   "onboard-stage": runOnboardStage,
   "assert-dry-run": runAssertDryRun,
   "assert-pds3-import": runAssertPds3Import,
+  "assert-pds3-replay": runAssertPds3Replay,
   activate: runActivate,
   "onboard-pds2": runOnboardPds2,
   verify: runVerify,
