@@ -43,6 +43,15 @@ onboarding automation:
   `AuthorityNotDelegated` instead of a generic 500), and independent departures of imported
   accounts create `account_departure_holds` for operator reconciliation; ePDS
   deployment conversion remains separate.
+- **Successor revisions wait for the import.** `stage-successor` and
+  `promote`, including a credential-only rotation, are refused with HTTP 409
+  `PdsModeChangeBlocked` while the host's import is `open` or `pending`, so a
+  promotion cannot strand an import that is pinned to the active revision.
+  Rotate credentials after the import completes; cancelling an import before
+  any item commits does not lift the refusal, because the host stays `pending`.
+  Failed source-PDS admin reads during import verification no longer carry the
+  upstream message: a 5xx reply returns `UpstreamUnavailable` (503) and any
+  other failure returns `AccountUnavailable` (502).
 
 This release adds `pds_host_imports`, `pds_host_import_items`, and new columns
 on `pds_hosts`, which advances `schema_identity`. Because older nodes return
