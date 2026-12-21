@@ -28,8 +28,14 @@ import {
   ATPROTO_APP_SCRYPT_FORMAT,
   ATPROTO_SCRYPT_FORMAT,
   expectedAtprotoAppSalt,
+  matchAtprotoAppPassword,
+  verifyAtprotoScryptPassword,
   verifyPassword,
 } from "../../dist/src/authentication/password-crypto.mjs";
+import {
+  listImportedLegacyApps,
+  listLegacyApps,
+} from "../../dist/src/database/drizzle/legacy-authority.js";
 import {
   createLegacy,
   LEGACY_SCOPES,
@@ -1078,4 +1084,140 @@ test("imported atproto-scrypt-v1 and atproto-app-scrypt-v1 reject wrong password
     status: 429,
     error: "RateLimitExceeded",
   });
+});
+
+test("every failed sign-in runs the same credential derivations for unknown, native and imported accounts", async (t) => {
+  const f = await fixture(t);
+  await f.db.set("legacy:passwords", f.alice.did, {
+    hash: await makeAtprotoScryptHash("imported-main-password"),
+    format: ATPROTO_SCRYPT_FORMAT,
+    revision: "rev-constant-work",
+    updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+  });
+  await f.db.set("legacy:apps", `atproto-app:${f.alice.did}:constant-work`, {
+    id: "imported-constant-work",
+    did: f.alice.did,
+    name: "constant-work",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    privileged: false,
+    format: ATPROTO_APP_SCRYPT_FORMAT,
+    hash: await makeAtprotoScryptHash(
+      "abcd-ef23-gh45-jk67",
+      expectedAtprotoAppSalt(f.alice.did),
+    ),
+  });
+  await f.legacy.setPassword(f.bob.did, PASSWORD);
+
+  const accounts = [
+    { label: "unknown identifier", identifier: "nobody-here@example.com" },
+    { label: "native Better Auth account", identifier: f.bob.did },
+    { label: "imported account", identifier: f.alice.did },
+  ];
+  const inputs = [
+    {
+      label: "ordinary password",
+      password: "definitely-not-the-password",
+      app: 0,
+    },
+    { label: "app-password-shaped", password: "zz22-3344-5566-77aa", app: 1 },
+  ];
+  for (const account of accounts) {
+    for (const input of inputs) {
+      const calls = { betterAuth: 0, atprotoMain: 0, atprotoApp: 0 };
+      const legacy = await createLegacy({
+        db: f.db,
+        config: f.config,
+        accounts: f.accounts,
+        checks: {
+          betterAuthPassword(...args) {
+            calls.betterAuth += 1;
+            return verifyPassword(...args);
+          },
+          atprotoPassword(...args) {
+            calls.atprotoMain += 1;
+            return verifyAtprotoScryptPassword(...args);
+          },
+          atprotoAppPassword(...args) {
+            calls.atprotoApp += 1;
+            return matchAtprotoAppPassword(...args);
+          },
+        },
+      });
+      await assert.rejects(
+        legacy.authenticate(account.identifier, input.password),
+        { status: 401, error: "AuthenticationRequired" },
+        `${account.label} with ${input.label}`,
+      );
+      assert.deepEqual(
+        calls,
+        { betterAuth: 1, atprotoMain: 1, atprotoApp: input.app },
+        `${account.label} with ${input.label}`,
+      );
+    }
+  }
+});
+
+test("app-password listings read imported rows by exact DID prefix and merge them with native rows", async (t) => {
+  const f = await fixture(t);
+  const imported = (did, label) => ({
+    key: `atproto-app:${did}:${label}`,
+    value: {
+      id: `id-${label}`,
+      did,
+      name: label,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      privileged: false,
+      format: ATPROTO_APP_SCRYPT_FORMAT,
+      hash: "unused",
+    },
+  });
+  // One DID is a prefix of another; wildcard characters and case differ only by a character.
+  const dids = [
+    "did:web:a.example",
+    "did:web:a.example:b",
+    "did:web:A.example",
+    "did:web:a_example",
+    "did:web:aXexample",
+  ];
+  for (const did of dids) {
+    const { key, value } = imported(did, `app-${dids.indexOf(did)}`);
+    await f.db.set("legacy:apps", key, value);
+  }
+  await f.db.set("legacy:apps", "0nativedigest", {
+    id: "native-id",
+    did: "did:web:a.example",
+    name: "native-app",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    privileged: true,
+  });
+  await f.db.set("legacy:apps", "fnativeother", {
+    id: "native-other",
+    did: "did:web:a.example:b",
+    name: "native-other",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    privileged: false,
+  });
+
+  const names = (rows) => rows.map(({ value }) => value.name);
+  assert.deepEqual(
+    names(await listImportedLegacyApps(f.db, "did:web:a.example")),
+    ["app-0"],
+  );
+  assert.deepEqual(
+    names(await listImportedLegacyApps(f.db, "did:web:a.example:b")),
+    ["app-1"],
+  );
+  assert.deepEqual(
+    names(await listImportedLegacyApps(f.db, "did:web:a_example")),
+    ["app-3"],
+  );
+  assert.deepEqual(names(await listLegacyApps(f.db, "did:web:a.example")), [
+    "native-app",
+    "app-0",
+  ]);
+  assert.deepEqual(names(await listLegacyApps(f.db, "did:web:a.example:b")), [
+    "app-1",
+    "native-other",
+  ]);
+  assert.deepEqual(await listLegacyApps(f.db, "did:web:unknown.example"), []);
 });

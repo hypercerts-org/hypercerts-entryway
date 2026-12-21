@@ -1,5 +1,9 @@
 import { isValidDid } from "@atproto/syntax";
 import type { AdminStore } from "../../database/admin-store.port.js";
+import {
+  MAX_APP_PASSWORDS,
+  normalizeImportedAppPassword,
+} from "../../accounts/app-password-rules.js";
 import { isOtpCharset, isOtpLength } from "../../accounts/otp-policy.js";
 import type { RuntimeSettingsStore } from "../../database/runtime-settings.port.js";
 import type { ResendWebhookSettingsStore } from "../../database/resend-webhook-settings.port.js";
@@ -18,10 +22,7 @@ import {
   type PdsImportAppPasswordInput,
   type PdsImportStore,
 } from "../../database/pds-import.port.js";
-import {
-  hasExpectedAtprotoAppSalt,
-  isValidAtprotoScryptHash,
-} from "../../authentication/password-crypto.mjs";
+import { isValidAtprotoScryptHash } from "../../authentication/password-crypto.mjs";
 import type {
   ImportAccountVerifyItem,
   ReadImportAccountInfosResult,
@@ -52,8 +53,6 @@ const HOST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const UUID_PATTERN = /^[0-9a-f-]{36}$/;
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
 const MAX_IMPORT_BATCH_SIZE = 50;
-const MAX_IMPORT_APP_PASSWORDS = 50;
-const MAX_APP_PASSWORD_NAME_LENGTH = 64;
 
 const EMPTY_STOCK_ATTEST_KEYS = [
   "hostId",
@@ -381,16 +380,6 @@ function parseStartPdsImportRequest(body: unknown) {
   };
 }
 
-function hasControlChar(value: string): boolean {
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (code < 0x20 || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function parseOptionalPasswordScrypt(value: unknown): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "string" || !isValidAtprotoScryptHash(value)) {
@@ -404,33 +393,20 @@ function parseImportAppPasswordItem(
   app: unknown,
   seenNames: Set<string>,
 ): PdsImportAppPasswordInput {
-  if (
-    !hasExactKeys(app, IMPORT_APP_PASSWORD_KEYS) ||
-    typeof app.name !== "string" ||
-    typeof app.createdAt !== "string" ||
-    typeof app.privileged !== "boolean" ||
-    typeof app.passwordScrypt !== "string" ||
-    !isValidAtprotoScryptHash(app.passwordScrypt) ||
-    !hasExpectedAtprotoAppSalt(did, app.passwordScrypt)
-  ) {
+  // The store validates `createdAt` as a timestamp and reports a bad one per
+  // item; here it only has to be text.
+  const parsed = hasExactKeys(app, IMPORT_APP_PASSWORD_KEYS)
+    ? normalizeImportedAppPassword(
+        did,
+        app,
+        seenNames,
+        (value): value is string => typeof value === "string",
+      )
+    : null;
+  if (!parsed) {
     throw invalid("Provide valid account records for import batch");
   }
-  const trimmedName = app.name.trim();
-  if (
-    trimmedName.length < 1 ||
-    app.name.length > MAX_APP_PASSWORD_NAME_LENGTH ||
-    hasControlChar(app.name) ||
-    seenNames.has(trimmedName)
-  ) {
-    throw invalid("Provide valid account records for import batch");
-  }
-  seenNames.add(trimmedName);
-  return {
-    name: trimmedName,
-    passwordScrypt: app.passwordScrypt,
-    createdAt: app.createdAt,
-    privileged: app.privileged,
-  };
+  return parsed;
 }
 
 function parseOptionalAppPasswords(
@@ -438,7 +414,7 @@ function parseOptionalAppPasswords(
   value: unknown,
 ): PdsImportAppPasswordInput[] | undefined {
   if (value === undefined) return undefined;
-  if (!Array.isArray(value) || value.length > MAX_IMPORT_APP_PASSWORDS) {
+  if (!Array.isArray(value) || value.length > MAX_APP_PASSWORDS) {
     throw invalid("Provide valid account records for import batch");
   }
   const seenNames = new Set<string>();

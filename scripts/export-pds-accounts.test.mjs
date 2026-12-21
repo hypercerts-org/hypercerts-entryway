@@ -958,3 +958,70 @@ test("SQLite credential export rejects malformed hashes, wrong-salt app password
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("SQLite credential export refuses accounts Entryway cannot import, with messages that say what to change", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "export-limits-test-"));
+  try {
+    const salt = expectedAppPasswordSalt(DID_ALICE);
+    const account = {
+      did: DID_ALICE,
+      handle: "alice.example.test",
+      email: "alice@example.test",
+      emailConfirmedAt: CONFIRMED_AT,
+    };
+    const appRows = (count) =>
+      Array.from({ length: count }, (_, index) => ({
+        did: DID_ALICE,
+        name: `app-${index}`,
+        passwordScrypt: makeScryptHash(`secret-${index}`, salt),
+        createdAt: CREATED_AT,
+        privileged: 0,
+      }));
+    const exportFrom = (name, appPasswords) => {
+      const sqlitePath = join(dir, name);
+      createStockPdsSqliteWithAppPasswords(sqlitePath, [account], appPasswords);
+      return () =>
+        exportAccountsFromSqlite({
+          sqlitePath,
+          serviceDid: DID_WEB_VALID,
+          publicUrl: "https://pds.example.test",
+          includeAppPasswords: true,
+        });
+    };
+
+    const atLimit = exportFrom("fifty.sqlite", appRows(50))();
+    assert.equal(atLimit.accounts[0].appPasswords.length, 50);
+
+    const tooMany = exportFrom("fifty-one.sqlite", appRows(51));
+    assert.throws(tooMany, (error) => {
+      assert.match(error.message, /has 51 app passwords/);
+      assert.match(error.message, /at most 50/);
+      assert.match(error.message, /Revoke .* then export again/);
+      assert.equal(error.message.includes(salt), false);
+      return true;
+    });
+
+    const tooLong = exportFrom("long-name.sqlite", [
+      { ...appRows(1)[0], name: "n".repeat(65) },
+    ]);
+    assert.throws(tooLong, (error) => {
+      assert.match(error.message, /Invalid app password name/);
+      assert.match(error.message, /1 to 64 characters/);
+      assert.match(error.message, /Rename or revoke .* then export again/);
+      assert.equal(error.message.includes("n".repeat(65)), false);
+      return true;
+    });
+
+    const collision = exportFrom("collision.sqlite", [
+      { ...appRows(2)[0], name: "cli" },
+      { ...appRows(2)[1], name: "  cli" },
+    ]);
+    assert.throws(collision, (error) => {
+      assert.match(error.message, /Duplicate app password name/);
+      assert.match(error.message, /Rename or revoke one .* then export again/);
+      return true;
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -21,7 +21,9 @@ const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ACCOUNT_INFO_CHUNK_SIZE = 100;
 const LIST_REPOS_LIMIT = 1000;
 const HTTP_TIMEOUT_MS = 15_000;
+// Entryway's stored-name and per-account limits (src/accounts/app-password-rules.ts).
 const MAX_APP_PASSWORD_NAME_LENGTH = 64;
+const MAX_APP_PASSWORDS = 50;
 const ATPROTO_SCRYPT_HASH_RE = /^[0-9a-f]{32}:[0-9a-f]{128}$/;
 const isoDatetimeSchema = z.iso.datetime({ offset: true });
 
@@ -145,15 +147,22 @@ export function hasControlChars(value) {
 }
 
 export function normalizeAppPasswordName(rawName, seenNames, did) {
+  // Names are left out of messages: they are the account holder's own text.
+  const invalidName = () =>
+    new Error(
+      `Invalid app password name for account ${did}: Entryway stores names of 1 to ${MAX_APP_PASSWORD_NAME_LENGTH} characters, without control characters, after trimming surrounding spaces. Rename or revoke that app password in the PDS, then export again.`,
+    );
   if (typeof rawName !== "string" || hasControlChars(rawName)) {
-    throw new Error(`Invalid app password name for account ${did}`);
+    throw invalidName();
   }
   const trimmed = rawName.trim();
   if (trimmed.length === 0 || trimmed.length > MAX_APP_PASSWORD_NAME_LENGTH) {
-    throw new Error(`Invalid app password name for account ${did}`);
+    throw invalidName();
   }
   if (seenNames.has(trimmed)) {
-    throw new Error(`Duplicate app password name for account ${did}`);
+    throw new Error(
+      `Duplicate app password name for account ${did}: two of its app passwords have the same name once surrounding spaces are trimmed, and Entryway keeps one per name. Rename or revoke one in the PDS, then export again.`,
+    );
   }
   seenNames.add(trimmed);
   return trimmed;
@@ -374,6 +383,11 @@ function attachSqliteCredentials(
   const appRows = appPasswordsByDid.get(record.did);
   if (!appRows || appRows.length === 0) {
     return;
+  }
+  if (appRows.length > MAX_APP_PASSWORDS) {
+    throw new Error(
+      `Account ${record.did} has ${appRows.length} app passwords: Entryway stores at most ${MAX_APP_PASSWORDS} per account. Revoke unused app passwords in the PDS, then export again.`,
+    );
   }
   const expectedSalt = expectedAppPasswordSalt(record.did);
   const seenNames = new Set();

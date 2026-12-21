@@ -2,17 +2,21 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { isValidDid, isValidHandle } from "@atproto/syntax";
 import { and, desc, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
+import {
+  MAX_APP_PASSWORDS,
+  normalizeImportedAppPassword,
+} from "../../accounts/app-password-rules.js";
 import { assertAccountShape, normalizeEmail } from "../../accounts/rules.js";
 import type { AccountRow } from "../../accounts/types.js";
 import {
   ATPROTO_APP_SCRYPT_FORMAT,
   ATPROTO_SCRYPT_FORMAT,
-  hasExpectedAtprotoAppSalt,
   isValidAtprotoScryptHash,
 } from "../../authentication/password-crypto.mjs";
 import { canonicalJson } from "../../plc/canonical.js";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import { serialize } from "../serialization.js";
+import { importedLegacyAppKey } from "./legacy-authority.js";
 import {
   PdsImportError,
   type PdsImportAccountInput,
@@ -34,8 +38,6 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const PLC_SUFFIX_RE = /^[a-z2-7]{24}$/;
 const MAX_IDENTIFIER_LENGTH = 128;
 const MAX_BATCH_SIZE = 100;
-const MAX_APP_PASSWORDS = 50;
-const MAX_APP_PASSWORD_NAME_LENGTH = 64;
 const isoDatetimeSchema = z.iso.datetime({ offset: true });
 
 interface StoredImportRequest {
@@ -364,16 +366,6 @@ function isValidImportDid(did: string): boolean {
   return false;
 }
 
-function hasControlChar(value: string): boolean {
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (code < 0x20 || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function validateOptionalPasswordScrypt(
   value: unknown,
 ): { valid: true; value: string | undefined } | { valid: false } {
@@ -384,40 +376,6 @@ function validateOptionalPasswordScrypt(
     return { valid: false };
   }
   return { valid: true, value };
-}
-
-function validateSingleAppPassword(
-  did: string,
-  app: unknown,
-  seenNames: Set<string>,
-): PdsImportAppPasswordInput | null {
-  if (
-    !isPlainObject(app) ||
-    typeof app.name !== "string" ||
-    !isValidIsoDatetime(app.createdAt) ||
-    typeof app.privileged !== "boolean" ||
-    typeof app.passwordScrypt !== "string" ||
-    !isValidAtprotoScryptHash(app.passwordScrypt) ||
-    !hasExpectedAtprotoAppSalt(did, app.passwordScrypt)
-  ) {
-    return null;
-  }
-  const trimmedName = app.name.trim();
-  if (
-    trimmedName.length < 1 ||
-    app.name.length > MAX_APP_PASSWORD_NAME_LENGTH ||
-    hasControlChar(app.name) ||
-    seenNames.has(trimmedName)
-  ) {
-    return null;
-  }
-  seenNames.add(trimmedName);
-  return {
-    name: trimmedName,
-    passwordScrypt: app.passwordScrypt,
-    createdAt: app.createdAt,
-    privileged: app.privileged,
-  };
 }
 
 function validateOptionalAppPasswords(
@@ -435,7 +393,9 @@ function validateOptionalAppPasswords(
   const seenNames = new Set<string>();
   const normalized: PdsImportAppPasswordInput[] = [];
   for (const app of value) {
-    const parsed = validateSingleAppPassword(did, app, seenNames);
+    const parsed = isPlainObject(app)
+      ? normalizeImportedAppPassword(did, app, seenNames, isValidIsoDatetime)
+      : null;
     if (!parsed) {
       return { valid: false };
     }
@@ -496,6 +456,10 @@ function validateImportItem(item: unknown): ValidatedImportItem | null {
         emailConfirmedAt: item.emailConfirmedAt,
         status: item.status,
         createdAt: item.createdAt,
+        // Credential presence and count, never credential bytes: a replay that
+        // adds or drops credentials must not look like the original import.
+        hasPassword: passwordScrypt.value !== undefined,
+        appPasswordCount: appPasswords.value?.length ?? 0,
       }),
     )
     .digest("hex");
@@ -908,7 +872,7 @@ async function writeImportedCredentials(
 ): Promise<void> {
   const appEntries = (entry.appPasswords ?? []).map((app) => ({
     namespace: "legacy:apps",
-    key: `atproto-app:${entry.did}:${createHash("sha256").update(app.name, "utf8").digest("hex")}`,
+    key: importedLegacyAppKey(entry.did, app.name),
     value: serialize({
       id: randomBytes(32).toString("base64url"),
       did: entry.did,

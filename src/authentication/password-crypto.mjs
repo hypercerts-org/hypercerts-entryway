@@ -1,7 +1,7 @@
 // Pinned provider hashing implementation remains behind browser authentication.
 export { hashPassword, verifyPassword } from "better-auth/crypto";
 
-import { createHash, scrypt, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 
 const scryptAsync = promisify(scrypt);
@@ -105,6 +105,42 @@ export function hasExpectedAtprotoAppSalt(did, storedHash) {
 }
 
 /**
+ * Finds which DID-bound `${saltHex32}:${hashHex128}` scrypt hash an input app password matches.
+ *
+ * Every app password of one account shares the DID's salt, so one derivation
+ * serves all of them. That derivation runs for any app-password-shaped input
+ * whatever the DID (even none or an unknown one, which uses a throwaway salt)
+ * and however many hashes are stored, so the work never reveals account state.
+ * Input that is not app-password-shaped derives nothing.
+ *
+ * @param {unknown} did
+ * @param {unknown} inputPassword
+ * @param {readonly unknown[]} storedHashes
+ * @returns {Promise<number>} Index of the first matching hash, or -1.
+ */
+export async function matchAtprotoAppPassword(
+  did,
+  inputPassword,
+  storedHashes,
+) {
+  const formatted = formatAtprotoAppPassword(inputPassword);
+  if (!formatted) return -1;
+  const known = typeof did === "string" && did.length > 0;
+  const derived = await deriveAtprotoScryptKey(
+    formatted,
+    known ? expectedAtprotoAppSalt(did) : randomBytes(16).toString("hex"),
+  );
+  if (!known) return -1;
+  return storedHashes.findIndex((storedHash) => {
+    if (!hasExpectedAtprotoAppSalt(did, storedHash)) return false;
+    const expected = Buffer.from(storedHash.slice(33), "hex");
+    return (
+      expected.length === derived.length && timingSafeEqual(expected, derived)
+    );
+  });
+}
+
+/**
  * Verifies an input app password against a DID-bound `${saltHex32}:${hashHex128}` scrypt hash.
  *
  * @param {unknown} did
@@ -113,9 +149,7 @@ export function hasExpectedAtprotoAppSalt(did, storedHash) {
  * @returns {Promise<boolean>}
  */
 export async function verifyAtprotoAppPassword(did, inputPassword, storedHash) {
-  const formatted = formatAtprotoAppPassword(inputPassword);
-  if (!formatted || !hasExpectedAtprotoAppSalt(did, storedHash)) {
-    return false;
-  }
-  return verifyAtprotoScryptPassword(formatted, storedHash);
+  return (
+    (await matchAtprotoAppPassword(did, inputPassword, [storedHash])) === 0
+  );
 }

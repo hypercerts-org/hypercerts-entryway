@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { createHash, randomBytes, scrypt } from "node:crypto";
+import crypto, { createHash, randomBytes, scrypt } from "node:crypto";
+import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import {
@@ -12,6 +13,7 @@ import {
   hashPassword,
   hasExpectedAtprotoAppSalt,
   isValidAtprotoScryptHash,
+  matchAtprotoAppPassword,
   verifyAtprotoAppPassword,
   verifyAtprotoScryptPassword,
   verifyPassword,
@@ -203,6 +205,92 @@ test("expectedAtprotoAppSalt, hasExpectedAtprotoAppSalt, and verifyAtprotoAppPas
     await verifyAtprotoAppPassword(did, canonicalAppPw, "malformed"),
     false,
   );
+});
+
+test("matchAtprotoAppPassword picks the matching hash among several, and rejects hashes bound to another DID", async () => {
+  const did = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
+  const otherDid = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+  const salt = expectedAtprotoAppSalt(did);
+  const first = await makeRawScryptHash("abcd-ef23-gh45-jk67", salt);
+  const second = await makeRawScryptHash("7654-32ab-cdef-ghij", salt);
+  const foreign = await makeRawScryptHash(
+    "7654-32ab-cdef-ghij",
+    expectedAtprotoAppSalt(otherDid),
+  );
+  const stored = ["malformed", foreign, first, second];
+
+  assert.equal(
+    await matchAtprotoAppPassword(did, "ABCD-EF23-GH45-JK67", stored),
+    2,
+  );
+  assert.equal(
+    await matchAtprotoAppPassword(did, "765432abcdefghij", stored),
+    3,
+  );
+  assert.equal(
+    await matchAtprotoAppPassword(did, "7654-32ab-cdef-ghik", stored),
+    -1,
+  );
+  assert.equal(
+    await matchAtprotoAppPassword(did, "an ordinary password", stored),
+    -1,
+  );
+  assert.equal(
+    await matchAtprotoAppPassword(did, "abcd-ef23-gh45-jk67", []),
+    -1,
+  );
+  // A hash bound to another DID never matches, even with the right password.
+  assert.equal(
+    await matchAtprotoAppPassword(did, "7654-32ab-cdef-ghij", [foreign]),
+    -1,
+  );
+  // No DID (an unknown account) never matches.
+  assert.equal(
+    await matchAtprotoAppPassword(undefined, "abcd-ef23-gh45-jk67", stored),
+    -1,
+  );
+});
+
+test("matchAtprotoAppPassword derives exactly once for any app-password-shaped input, whatever the DID or stored hashes", async () => {
+  const did = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
+  const salt = expectedAtprotoAppSalt(did);
+  const stored = [
+    await makeRawScryptHash("abcd-ef23-gh45-jk67", salt),
+    await makeRawScryptHash("7654-32ab-cdef-ghij", salt),
+    "malformed",
+  ];
+  // Load a private copy of the module whose scrypt is counted.
+  let derivations = 0;
+  const original = crypto.scrypt;
+  crypto.scrypt = (...args) => {
+    derivations += 1;
+    return original(...args);
+  };
+  syncBuiltinESMExports();
+  let counted;
+  try {
+    counted = await import("./password-crypto.mjs?counted-derivations");
+  } finally {
+    crypto.scrypt = original;
+    syncBuiltinESMExports();
+  }
+  const derivationsFor = async (...args) => {
+    derivations = 0;
+    await counted.matchAtprotoAppPassword(...args);
+    return derivations;
+  };
+
+  const shaped = "abcd-ef23-gh45-jk67";
+  assert.equal(await derivationsFor(did, shaped, stored), 1);
+  assert.equal(await derivationsFor(did, "7654-32ab-cdef-ghik", stored), 1);
+  assert.equal(await derivationsFor(did, shaped, []), 1);
+  assert.equal(await derivationsFor(undefined, shaped, []), 1);
+  assert.equal(
+    await derivationsFor("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", shaped, stored),
+    1,
+  );
+  assert.equal(await derivationsFor(did, "an ordinary password", stored), 0);
+  assert.equal(await derivationsFor(did, undefined, stored), 0);
 });
 
 test("better-auth hashPassword and verifyPassword re-exports remain functional", async () => {

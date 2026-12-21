@@ -1269,6 +1269,9 @@ test("6. atomic passwordScrypt + appPasswords persistence, secret-free import it
         emailConfirmedAt: CONFIRMED_AT,
         status: "active",
         createdAt: CREATED_AT,
+        // Credential presence and count only; no hash or name feeds the digest.
+        hasPassword: true,
+        appPasswordCount: 2,
       }),
     )
     .digest("hex");
@@ -1774,4 +1777,98 @@ test("8. assertNoPdsHostReferences allows imported legacy:* state and admin/oper
     idempotencyKey: "associate-host-b-cred",
   });
   assert.equal(hostBAssociation.association, "associated");
+});
+
+test("9. a replay that adds, drops, or resizes credentials is a payload mismatch and writes nothing", async (t) => {
+  const fixture = await openFixture(t);
+  const { db, importStore } = fixture;
+  await enrollExistingStockHost(fixture, {
+    hostId: "host-replay-cred",
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+  });
+  const session = await importStore.start("host-replay-cred", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+    commandKey: "start-replay-cred",
+  });
+  const appFor = (did, name) => ({
+    name,
+    passwordScrypt: makeWireScryptHash(appSaltForDid(did)),
+    createdAt: CREATED_AT,
+    privileged: false,
+  });
+  const expectMismatch = async (account) => {
+    const dryRun = await importStore.importBatch("host-replay-cred", {
+      importId: session.id,
+      dryRun: true,
+      accounts: [account],
+    });
+    assert.equal(dryRun.results[0].outcome, "conflict");
+    assert.equal(dryRun.results[0].errorCode, "PdsImportPayloadMismatch");
+    await assert.rejects(
+      importStore.importBatch("host-replay-cred", {
+        importId: session.id,
+        dryRun: false,
+        accounts: [account],
+      }),
+      (err) =>
+        err instanceof PdsImportError &&
+        err.code === "PdsImportBatchConflict" &&
+        err.conflicts?.length === 1 &&
+        err.conflicts[0].code === "PdsImportPayloadMismatch",
+    );
+  };
+
+  const bare = makeAccount(900);
+  await importStore.importBatch("host-replay-cred", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [bare],
+  });
+  await expectMismatch({ ...bare, passwordScrypt: makeWireScryptHash() });
+  await expectMismatch({
+    ...bare,
+    appPasswords: [appFor(bare.did, "added-later")],
+  });
+  assert.equal(await db.get("legacy:passwords", bare.did), null);
+  assert.deepEqual(
+    (await db.list("legacy:apps")).filter(
+      ({ value }) => value.did === bare.did,
+    ),
+    [],
+  );
+
+  const credentialed = makeAccount(901, {
+    passwordScrypt: makeWireScryptHash(),
+    appPasswords: [appFor(plcDid(901), "first")],
+  });
+  await importStore.importBatch("host-replay-cred", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [credentialed],
+  });
+  const { passwordScrypt: _dropped, ...withoutPassword } = credentialed;
+  await expectMismatch(withoutPassword);
+  await expectMismatch({ ...credentialed, appPasswords: [] });
+  await expectMismatch({
+    ...credentialed,
+    appPasswords: [
+      ...credentialed.appPasswords,
+      appFor(credentialed.did, "second"),
+    ],
+  });
+  const replay = await importStore.importBatch("host-replay-cred", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [credentialed],
+  });
+  assert.equal(replay.results[0].outcome, "already-imported");
+  assert.equal(
+    (await db.list("legacy:apps")).filter(
+      ({ value }) => value.did === credentialed.did,
+    ).length,
+    1,
+  );
 });
