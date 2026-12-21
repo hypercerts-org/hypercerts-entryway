@@ -1,6 +1,6 @@
 # PDS registry operations
 
-Entryway manages Personal Data Server (PDS) hosts exclusively through its database-backed registry. This guide covers staging, verifier policies, empty-stock association, authority activation, host health monitoring, incident notifications, successor revisions, draining and retirement, and registry keyring rotation.
+Entryway manages Personal Data Server (PDS) hosts exclusively through its database-backed registry. This guide covers staging, verifier policies, empty-stock and existing-stock association and account import, authority activation, host health monitoring, incident notifications, successor revisions, draining and retirement, and registry keyring rotation.
 
 For database backend configuration and schema details, see [Database configuration](database.md). For container setup, environment variables, and Railway deployment, see [Deploying Entryway](deployment.md).
 
@@ -26,6 +26,7 @@ The following table maps each admin area to its web page and XRPC endpoints unde
 | Authority and keyring | `/admin/authority` | `getAuthorityPhase`, `activateAuthority`, `getPublicTrust`, `getKeyringStatus`, `rewrapKeyring` |
 | PDS fleet and staging | `/admin`, `/admin/pds/new` | `listPdsHosts`, `getPdsHost`, `stagePdsHost` |
 | Onboarding and updates | `/admin/pds/<hostId>` | `checkPdsHost`, `attestPdsHost`, `associatePdsHost`, `promotePdsHost`, `withdrawPdsHost`, `reauthorizePdsHost` |
+| Existing-stock account import | `/admin/pds/<hostId>` | `getPdsImport`, `startPdsImport`, `importPdsAccountBatch`, `completePdsImport`, `cancelPdsImport` |
 | Policy and credentials | `/admin/pds/<hostId>` | `getPdsPolicy`, `transitionPdsPolicy`, `revokePdsCallback` |
 | Lifecycle, drain, and retirement | `/admin/pds/<hostId>` | `transitionPdsLifecycle`, `getPdsDrain`, `startPdsDrain`, `cancelPdsDrain`, `getPdsRetirement`, `releasePdsRetention` |
 | Administrators | `/admin/admins` | `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle` |
@@ -282,9 +283,93 @@ The association transaction verifies the current passing receipt for the exact h
 - Exact retries return their original result; use a new `idempotencyKey` for any new request.
 - Association does not enable account serving or placement.
 
+## Onboard an existing stock PDS
+
+An already-populated Bluesky reference PDS can join Entryway in place without moving repositories or blobs to another host. Existing-stock onboarding reuses staging, target allowlisting, and outbound verification, adds an operator export manifest and chunked live-verified import, and blocks authority activation and host placement until the import completes.
+
+### Prerequisites and trust model
+
+- **Pinned stock PDS contract.** The joining PDS runs the unmodified reference PDS build and switches to Entryway delegation (`PDS_ENTRYWAY_*`) at cutover.
+- **Schema cutover on multi-node PostgreSQL.** Existing-stock import uses `pds_host_imports`, `pds_host_import_items`, and new columns on `pds_hosts`, which advances `schema_identity`. Multi-node deployments must perform a [coordinated cutover](deployment.md#upgrade-several-nodes) before onboarding an existing host.
+- **Confirmed emails bind automatically.** Accounts with a non-null `emailConfirmedAt` on the PDS receive an `account_bindings` row on import for browser Email OTP login, preserving shared-email multi-DID accounts in the account chooser without merging accounts.
+- **Unconfirmed emails stay unbound by default.** Accounts with `emailConfirmedAt: null` are imported into `accounts` and `email_claims` without an `account_bindings` row when `trustUnconfirmedEmails` is `false` (the default). Email OTP sign-in denies those addresses (`409` "Account requires repair") so an unverified address cannot hijack an account. Users with an imported main password can sign in via `com.atproto.server.createSession`, call `com.atproto.server.updateEmail` without an old-email token, and complete `com.atproto.server.confirmEmail` to bind browser login. Like any email change, this revokes the account's sessions and app passwords, so the user signs in again afterwards. Operators who have verified email ownership out of band may explicitly opt in with `trustUnconfirmedEmails: true` on `attestPdsHost` (and `--trust-unconfirmed-emails` on `scripts/import-pds-accounts.mjs`) to bind unconfirmed accounts immediately on import.
+- **Opt-in password and app-password migration.** Exporting from a stopped PDS SQLite snapshot with `--include-passwords` imports `atproto-scrypt-v1` main password hashes (transparently rehashed to Better Auth scrypt on first `createSession`); `--include-app-passwords` imports `atproto-app-scrypt-v1` base32 app passwords (`com.atproto.appPass` / `com.atproto.appPassPrivileged` scope, visible in `listAppPasswords` and revocable via `revokeAppPassword`). HTTP export (`--pds-url`) omits passwords and app passwords. The export refuses an account with more than 50 app passwords, or with an app-password name Entryway cannot store (longer than 64 characters, containing control characters, or identical to another name after trimming); remove the app password on the stock PDS and export again.
+
+### Step-by-step runbook
+
+1. **Export accounts from the stock PDS.** Stop the stock PDS cleanly so SQLite WAL state checkpoints completely, copy `account.sqlite` together with any `account.sqlite-wal` and `account.sqlite-shm` beside it (confirm they are absent after a clean stop) to a `0700` directory, and run `scripts/export-pds-accounts.mjs` in `--sqlite` mode (or use `--pds-url` over HTTP when password hashes are not needed; `--pds-url` also requires `--public-url`, the PDS's public origin rather than its internal address, and the PDS admin password in the environment variable named by `--admin-password-env`, `PDS_ADMIN_PASSWORD` by default. The admin API does not expose `takedownRef` or `deleteAfter`, so prefer `--sqlite` when the takedown and pending-deletion exclusions must be exact):
+
+   ```sh
+   node scripts/export-pds-accounts.mjs \
+     --sqlite /secure/account.sqlite \
+     --service-did did:web:pds.example.org \
+     --public-url https://pds.example.org \
+     --out /secure/export.json \
+     --include-passwords \
+     --include-app-passwords
+   ```
+
+   Record `manifestDigest` and `summary.total` from stdout. The exporter writes `/secure/export.json` atomically with mode `0600` and skips takedown (`skippedTakedown`), deleting (`skippedDeleting`), and invalid (`skippedInvalid`) records.
+
+2. **Stage the PDS, apply Entryway trust settings, and run the outbound check.** Stage the host with `stagePdsHost` (and add its origins to `PDS_REGISTRY_TARGETS`), export Entryway's public trust settings via `getPublicTrust`, configure `PDS_ENTRYWAY_URL`, `PDS_ENTRYWAY_DID`, `PDS_ENTRYWAY_JWT_VERIFY_KEY_K256_PUBLIC_KEY_HEX`, and `PDS_ENTRYWAY_PLC_ROTATION_KEY` on the PDS, restart the PDS, and run `checkPdsHost` to obtain `receiptId`.
+
+3. **Attest with `onboardingMode: "existing-stock"`.** Submit the attestation via `/admin/pds/<hostId>` or `attestPdsHost`, matching `exportDigest` (`manifestDigest`), `expectedAccountCount` (`summary.total`), and your chosen `trustUnconfirmedEmails` policy (`false` by default):
+
+   ```json
+   {
+     "hostId": "pds-existing",
+     "revision": 1,
+     "receiptId": "<check-receipt-id>",
+     "idempotencyKey": "<unique-key>",
+     "onboardingMode": "existing-stock",
+     "exportDigest": "<manifest-digest>",
+     "expectedAccountCount": 4,
+     "manifestApplied": true,
+     "callbackCredentialApplied": true,
+     "restartedBeforeCheck": true,
+     "emptyStock": false,
+     "trustUnconfirmedEmails": false
+   }
+   ```
+
+4. **Associate the host.** Call `associatePdsHost`. Entryway saves the association with `onboardingMode: "existing-stock"`, `importState: "pending"`, and `lifecycle: "disabled"`. If the authority is still in `bootstrap`, `activateAuthority` fails closed with HTTP `409` (`AuthorityPhaseImportPending`) until every associated host's `importState` is `"complete"` (or `"none"`).
+
+5. **Dry-run and run the live account import.** Execute `scripts/import-pds-accounts.mjs` first with `--dry-run`, then live without `--dry-run` (include `--trust-unconfirmed-emails` if and only if the attestation set `trustUnconfirmedEmails: true`):
+
+   ```sh
+   node scripts/import-pds-accounts.mjs \
+     --entryway-url https://entryway.example.org \
+     --host-id pds-existing \
+     --revision 1 \
+     --file /secure/export.json \
+     --admin-password-env ADMIN_PASSWORD \
+     --dry-run
+
+   node scripts/import-pds-accounts.mjs \
+     --entryway-url https://entryway.example.org \
+     --host-id pds-existing \
+     --revision 1 \
+     --file /secure/export.json \
+     --admin-password-env ADMIN_PASSWORD
+   ```
+
+   The script calls `startPdsImport`, streams batches of up to 50 accounts (56 KiB payload limit) to `importPdsAccountBatch`—where Entryway verifies every batch live against the PDS via `com.atproto.admin.getAccountInfos` and commits DID, email/handle claims, bindings, and legacy credentials atomically—and finishes with `completePdsImport` (omitted on `--dry-run`). Inspect session state and item counts anytime via `getPdsImport`, or abort an open session with `cancelPdsImport`; cancelling does not release the host, so run the import again to completion before enabling placement or activating the authority. Re-running an import that already completed sends no batches and reports `alreadyCompleted: true`.
+
+6. **Securely delete password-bearing exports.** Once the import completes, securely delete `/secure/export.json` and any copied `account.sqlite` snapshot so exported password hashes do not linger on disk.
+
+7. **Activate authority (if in `bootstrap`) and enable placement.** Confirm `getPdsImport` shows `session.state: "completed"` and `getPdsHost` shows `importState: "complete"`. If the registry is in `bootstrap`, run `activateAuthority` and restart all Entryway nodes into `registry-serving` as described below. Once `getPdsHost` reports fresh healthy samples (`health.state: "healthy"`, `health.fresh: true`), enable placement with `transitionPdsLifecycle` (`command: "enable"`).
+
+### Documented limits
+
+- **Pre-existing PLC `rotationKeys` are preserved.** Entryway does not overwrite existing DID rotation keys during import. Entryway-signed PLC operations (`updateHandle`, `signPlcOperation`) fail closed for imported DIDs until the user or operator adds Entryway's hot PLC rotation key using an existing rotation or recovery key. `updateHandle` refuses with `409 AuthorityNotDelegated` and leaves the PLC log unchanged.
+- **Takedown and deleting accounts are excluded.** Accounts with `takedownRef` or `deleteAfter` set on the PDS are skipped during export.
+- **Pre-existing PDS refresh sessions expire.** Existing PDS JWT refresh sessions are not exported and stop refreshing at cutover; users sign in again via Email OTP or imported passwords.
+- **Independent departures create departure holds.** Because imported accounts have no Entryway genesis custody baseline, a later independent departure records an `account_departure_holds` hold for operator reconciliation rather than automatic settlement.
+- **Existing ePDS conversion is separate.** Converting an existing ePDS deployment (its existing user database and custom settings) remains tracked separately (TECH-697).
+
 ## Activate a fresh registry authority
 
-Before activating a fresh, empty registry authority, stage, check, attest, and associate at least one empty stock PDS host.
+Before activating a fresh, empty registry authority, stage, check, attest, and associate at least one stock PDS host (and complete any pending `existing-stock` account imports so every associated host reports `importState: "complete"` or `"none"`).
 
 1. Activate the authority from `/admin/authority` or write `{"expectedGeneration":1,"commandKey":"<unique-key>"}` to a `0600` file, then call `activateAuthority` and confirm the phase transition:
 
@@ -399,7 +484,7 @@ To update an already associated host — rotating its outbound PDS admin passwor
 
 4. **Review in-flight work.** Run `show --host pds-new` and inspect:
    - `candidate`: lists the candidate revision and which dimensions change (`outbound`, `inbound`, `mode`).
-   - `unfinished`: counts claimed incoming migrations and reservations whose destination is this host.
+   - `unfinished`: counts claimed incoming migrations and reservations whose destination is this host, and reports the host's existing-stock account import as `import`: `open` while an import session is open, `pending` while no session is open but the host's import has not completed, and `none` once it completes.
    - Managed moves whose **source** is this host: these are not included in `unfinished`, yet promoting the host strands them too.
 
 5. **Promote the candidate.** Write a `0600` request file referencing the candidate's latest passing, unexpired `receiptId`:
@@ -439,7 +524,7 @@ To update an already associated host — rotating its outbound PDS admin passwor
 
 A mode change is any successor whose `stagedIncomingMigration` differs from the serving revision. Entryway provides no drain specifically for a restart, upgrade, or mode change.
 
-- Both `stage-successor` and `promote` fail with `PdsModeChangeBlocked` (HTTP 409) while any unfinished work targets the host: a claimed incoming migration, a reserved or dispatched incoming-arrival reservation, an external import, a managed move whose destination is this host, a signup, or a standalone signing-key reservation whose operation is incomplete.
+- Both `stage-successor` and `promote` fail with `PdsModeChangeBlocked` (HTTP 409) while any unfinished work targets the host: a claimed incoming migration, a reserved or dispatched incoming-arrival reservation, an external import, a managed move whose destination is this host, a signup, a standalone signing-key reservation whose operation is incomplete, or an unfinished existing-stock account import on this host (`import` is `open` or `pending`).
 - Managed moves whose source is this host are not counted in this block and are stranded as pinned work upon promotion.
 - **Unfinished import blocks every successor.** An existing-stock host whose import has not completed (`unfinished.import` is `open` or `pending`) refuses `stage-successor` and `promote` with `PdsModeChangeBlocked` for any change, including a credential-only one. The import session and the accounts it committed are pinned to the serving revision, so a promotion would leave the session unable to take another batch, complete or cancel. Complete the import first; cancelling an import before any account commits closes the session but leaves the host's import pending, so successors stay refused until a later import completes.
 - Once unfinished work finishes, the mode change succeeds. Any unclaimed incoming offer prepared under the old revision fails with `ArrivalDestinationChanged`; the user prepares the arrival again once the host is healthy under the new revision.
@@ -456,7 +541,7 @@ Promotion never updates revision pins on in-progress work; started work remains 
 ### Rotate the outbound PDS admin password
 
 1. Have the PDS operator generate a new administrator password and deliver it through a protected channel.
-2. Wait until `show` reports nothing in `unfinished` and no managed moves out of the host are active.
+2. Wait until `show` reports nothing in `unfinished` (`import` must be `none`) and no managed moves out of the host are active. On an existing-stock host this means finishing its account import first: a credential-only successor is refused while the import is `open` or `pending`.
 3. Stage a successor with the new `outboundPassword`, have the PDS operator update the password and restart the PDS, run `check`, and then run `promote`.
 
 Administrator calls for existing accounts fail during the window between the PDS restart and promotion. Any external import still running fails with `OperationRecoveryRequired` once the password changes unless its client configuration matches.

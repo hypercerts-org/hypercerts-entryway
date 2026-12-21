@@ -902,7 +902,7 @@ test("transient PLC and PDS outages surface as pending in reconcile without muta
       {
         id: `departure:${f.did}`,
         status: "pending",
-        error: "UpstreamUnavailable",
+        error: "AccountUnavailable",
       },
     ]);
     assert.deepEqual(await f.snapshot(), before);

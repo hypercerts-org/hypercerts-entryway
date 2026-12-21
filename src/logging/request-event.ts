@@ -19,6 +19,7 @@ const safeCodes = new Set([
   "AuthRequired",
   "AuthenticationRequired",
   "AuthorityBusy",
+  "AuthorityNotDelegated",
   "AuthorityNotManaged",
   "AuthorityPhaseImportPending",
   "BlobIntegrityError",
