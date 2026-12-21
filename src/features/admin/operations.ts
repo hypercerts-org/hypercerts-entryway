@@ -160,7 +160,7 @@ const baseMapAdminHttpError = createRegistryErrorMapper({
       [
         409,
         "AuthorityPhaseImportPending",
-        "Complete or cancel pending PDS account imports before activating registry serving",
+        "Complete pending PDS account imports before activating registry serving",
       ],
     ],
     [

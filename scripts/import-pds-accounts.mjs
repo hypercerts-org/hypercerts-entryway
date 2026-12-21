@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import {
+  MANIFEST_FORMAT_VERSION,
   computeManifestDigest,
   projectCanonicalAccount,
   sha256Hex,
@@ -119,6 +120,11 @@ export function validateManifestPayload(rawJson) {
   ) {
     throw new Error(
       "Export file must contain an accounts array and 64-char hex manifestDigest",
+    );
+  }
+  if (parsed.manifestVersion !== MANIFEST_FORMAT_VERSION) {
+    throw new Error(
+      `Unsupported export manifestVersion ${JSON.stringify(parsed.manifestVersion)}; this importer supports version ${MANIFEST_FORMAT_VERSION}`,
     );
   }
   const accounts = parsed.accounts.map((item) => {
@@ -554,6 +560,23 @@ export async function runImport({
     fetchImpl,
     sleepImpl,
   });
+
+  if (session.state === "completed" && !dryRun) {
+    return {
+      hostId,
+      revision,
+      importId: session.id,
+      dryRun: false,
+      batches: 0,
+      importedCount:
+        typeof session.importedCount === "number"
+          ? session.importedCount
+          : accounts.length,
+      verified: true,
+      state: "completed",
+      alreadyCompleted: true,
+    };
+  }
 
   const chunks = chunkImportAccounts({
     hostId,
