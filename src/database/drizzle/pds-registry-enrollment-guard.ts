@@ -538,6 +538,22 @@ async function readImportWork(
 }
 
 /**
+ * Refuses any successor revision (staging or promotion, whatever it changes)
+ * while the host's import has not completed. An import session and its
+ * committed accounts are pinned to the serving revision, so moving that
+ * revision forward would leave the session unable to take another batch,
+ * complete or cancel. Reads only; callers share the staging or promotion
+ * transaction.
+ */
+export async function assertNoUnfinishedImport(
+  db: DatabaseExecutor,
+  hostId: string,
+): Promise<void> {
+  if ((await readImportWork(db, hostId)) !== "none")
+    throw new Error("PdsModeChangeBlocked");
+}
+
+/**
  * Refuses a mode change while any work counted by unfinishedModeWork remains.
  * It refuses from that one result, so the operator report cannot drift from
  * the guard.

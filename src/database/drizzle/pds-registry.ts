@@ -3,6 +3,7 @@ import { equalSecret } from "../../secret-equality.js";
 import { createResendWebhookSettings } from "./resend-webhook-settings.js";
 import {
   assertNoAssociatedPdsAlias,
+  assertNoUnfinishedImport,
   assertNoUnfinishedModeWork,
   sameHostInboundDigest,
 } from "./pds-registry-enrollment-guard.js";
@@ -605,6 +606,7 @@ export function createPdsRegistry(
           // Early refusal; promotion checks again under its own transaction.
           if (changes.includes("mode"))
             await assertNoUnfinishedModeWork(db, active.hostId);
+          else await assertNoUnfinishedImport(db, active.hostId);
           return async (result) => {
             await assertSuppliedUnique(result.hostId);
             await record(result, {

@@ -5,6 +5,7 @@ import type { createPdsPlacement } from "../database/drizzle/pds-placement.js";
 import { PdsImportError } from "../database/pds-import.port.js";
 import { registryXrpc } from "./client.mjs";
 import {
+  adminReadFailure,
   invalidAdminResponse,
   rejectAdminCredentials,
   resolvePinnedAdminTarget,
@@ -204,14 +205,19 @@ export async function readImportAccountInfos(
     searchParams.append("dids", account.did);
   }
 
-  const raw = await registryXrpc(
-    internalUrl,
-    `${getAccountInfosMethod}?${searchParams.toString()}`,
-    undefined,
-    authorization,
-    input.registryVerifier,
-    input.registryTransport ?? registryPdsFetch,
-  );
+  let raw: unknown;
+  try {
+    raw = await registryXrpc(
+      internalUrl,
+      `${getAccountInfosMethod}?${searchParams.toString()}`,
+      undefined,
+      authorization,
+      input.registryVerifier,
+      input.registryTransport ?? registryPdsFetch,
+    );
+  } catch (error: unknown) {
+    throw adminReadFailure(error, getAccountInfosMethod);
+  }
 
   const byDid = parseInfosResponse(raw);
   const mismatches: ImportAccountInfoMismatch[] = [];

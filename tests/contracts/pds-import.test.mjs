@@ -2014,3 +2014,155 @@ test("12. invalid items report their batch index and never echo non-DID input", 
     },
   );
 });
+
+function stageCredentialOnlySuccessor(fixture, hostId, expectedRevision, key) {
+  return fixture.registry.stageHostWithCredentials(
+    {
+      host: {
+        hostId,
+        serviceDid: `did:web:${hostId}.example.test`,
+        publicUrl: `https://${hostId}.example.test/`,
+        internalUrl: `https://${hostId}-internal.example.test/`,
+        order: 1,
+      },
+      credentials: { outboundPassword: randomBytes(32).toString("base64url") },
+    },
+    expectedRevision,
+    key,
+  );
+}
+
+async function passCandidateCheck(fixture, hostId, revision) {
+  const attempt = await fixture.checks.begin(hostId, revision);
+  return fixture.checks.complete(hostId, revision, attempt.attemptId, {
+    publicDidOk: true,
+    internalDidOk: true,
+    publicMetadataOk: true,
+    internalMetadataOk: true,
+    adminAttempted: true,
+    adminOk: true,
+    reason: "ok",
+  });
+}
+
+const isModeChangeBlocked = (error) =>
+  error?.message === "PdsModeChangeBlocked";
+
+test("9. an unfinished import refuses a credential-only successor, stays completable, and releases it once complete", async (t) => {
+  const fixture = await openFixture(t);
+  const { db, importStore, registry, enrollment } = fixture;
+  await enrollExistingStockHost(fixture, {
+    hostId: "host-gate",
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+  });
+  // Association always sets the pending marker, so a candidate staged while the
+  // marker was clear is forced here to prove promotion re-checks the import in
+  // its own transaction.
+  await db.update(
+    "pds_hosts",
+    { import_state: "complete" },
+    eq(db.tables.pds_hosts.id, "host-gate"),
+  );
+  await stageCredentialOnlySuccessor(fixture, "host-gate", 1, "stage-forced");
+  await db.update(
+    "pds_hosts",
+    { import_state: "pending" },
+    eq(db.tables.pds_hosts.id, "host-gate"),
+  );
+  const forced = await passCandidateCheck(fixture, "host-gate", 2);
+  const promotion = {
+    revision: 2,
+    receiptId: forced.receiptId,
+    idempotencyKey: "promote-gate",
+    configurationApplied: true,
+    restartedBeforeCheck: true,
+  };
+
+  const session = await importStore.start("host-gate", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+    commandKey: "start-gate",
+  });
+  await importStore.importBatch("host-gate", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [makeAccount(700)],
+  });
+
+  // A batch has committed: neither promoting the staged candidate nor staging
+  // another may move the serving revision the session is pinned to.
+  await assert.rejects(
+    enrollment.promote("host-gate", promotion),
+    isModeChangeBlocked,
+  );
+  await assert.rejects(
+    stageCredentialOnlySuccessor(fixture, "host-gate", 2, "stage-open"),
+    isModeChangeBlocked,
+  );
+  assert.equal((await registry.readHost("host-gate")).activeRevision, 1);
+
+  // The committed import can still finish under the unchanged revision.
+  await importStore.importBatch("host-gate", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [makeAccount(701)],
+  });
+  await importStore.complete("host-gate", {
+    importId: session.id,
+    commandKey: "complete-gate",
+  });
+
+  // With the import complete the staged successor promotes.
+  await enrollment.promote("host-gate", promotion);
+  assert.equal((await registry.readHost("host-gate")).activeRevision, 2);
+});
+
+test("10. cancelling an import before any commit leaves the host pending, so successors stay refused", async (t) => {
+  const fixture = await openFixture(t);
+  const { importStore, registry } = fixture;
+  await enrollExistingStockHost(fixture, {
+    hostId: "host-cancel-gate",
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 1,
+  });
+  const session = await importStore.start("host-cancel-gate", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 1,
+    commandKey: "start-cancel-gate",
+  });
+  await importStore.cancel("host-cancel-gate", {
+    importId: session.id,
+    commandKey: "cancel-cancel-gate",
+  });
+  await assert.rejects(
+    stageCredentialOnlySuccessor(fixture, "host-cancel-gate", 1, "stage"),
+    isModeChangeBlocked,
+  );
+  // The import can still be restarted and finished under the same revision.
+  const restarted = await importStore.start("host-cancel-gate", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 1,
+    commandKey: "restart-cancel-gate",
+  });
+  await importStore.importBatch("host-cancel-gate", {
+    importId: restarted.id,
+    dryRun: false,
+    accounts: [makeAccount(710)],
+  });
+  await importStore.complete("host-cancel-gate", {
+    importId: restarted.id,
+    commandKey: "complete-cancel-gate",
+  });
+  const staged = await stageCredentialOnlySuccessor(
+    fixture,
+    "host-cancel-gate",
+    1,
+    "stage-after",
+  );
+  assert.equal(staged.revision, 2);
+  assert.equal((await registry.readHost("host-cancel-gate")).activeRevision, 1);
+});
