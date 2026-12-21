@@ -98,24 +98,20 @@ function pdsSelectionFor(savedRegistration, requestedPdsId) {
 }
 
 export function mountAccountRegistrationXrpc({
-  app,
   accounts,
   oauth,
   legacy,
   protocolOperations,
   migration,
   route,
+  entrywayRoute,
   authenticatedRoute,
   migrationPrincipal,
   admin,
 }) {
-  app.post("/signup/request-code", async (req, res, next) => {
-    try {
-      await protocolOperations.rateLimit(`signup-ip:${req.ip}`, 30);
-      res.json(await protocolOperations.requestSignup(req.body));
-    } catch (e) {
-      next(e);
-    }
+  entrywayRoute("post", "signup.requestCode", async (req) => {
+    await protocolOperations.rateLimit(`signup-ip:${req.ip}`, 30);
+    return await protocolOperations.requestSignup(req.body);
   });
   route("post", "server.createAccount", async (req) => {
     await protocolOperations.rateLimit(`create-ip:${req.ip}`, 30);

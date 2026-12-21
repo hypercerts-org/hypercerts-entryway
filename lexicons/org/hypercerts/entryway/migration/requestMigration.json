@@ -1,0 +1,44 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.migration.requestMigration",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Email a one-time proof to the account's address that authorizes moving the account to another configured PDS. The caller is a verified browser session (with its CSRF token) or an Entryway-issued account credential; a PDS service token is refused. Present the proof as token, with pdsId, to com.atproto.server.createAccount.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["pdsId"],
+          "properties": {
+            "pdsId": {
+              "type": "string",
+              "description": "Identifier of the destination PDS; it must be configured and differ from the account's current PDS."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidPds"
+        },
+        {
+          "name": "AccountNotFound"
+        },
+        {
+          "name": "AccountSelectionRequired"
+        },
+        {
+          "name": "ReauthenticationRequired"
+        }
+      ]
+    }
+  }
+}

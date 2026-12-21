@@ -1,0 +1,42 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.registerScopeReference",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Store an inline AT Protocol scope and return a ref: reference to it, which com.atproto.temp.dereferenceScope resolves. Authenticated with the administrator password (HTTP Basic) only.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["scope"],
+          "properties": {
+            "scope": {
+              "type": "string",
+              "maxLength": 8192,
+              "description": "Space-separated scope that includes atproto; it must not itself start with ref:."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["ref"],
+          "properties": {
+            "ref": {
+              "type": "string",
+              "description": "ref: followed by the scope's CID."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidScope"
+        }
+      ]
+    }
+  }
+}

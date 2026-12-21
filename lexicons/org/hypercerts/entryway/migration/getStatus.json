@@ -1,0 +1,81 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.migration.getStatus",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Read the account's managed migration. A procedure rather than a query because a browser session sends its CSRF token in the body.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "did": {
+              "type": "string",
+              "format": "did",
+              "description": "Account to read; defaults to the caller's."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "id",
+            "did",
+            "phase",
+            "sourcePdsId",
+            "targetPdsId",
+            "updatedAt"
+          ],
+          "nullable": ["lastError"],
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "Transfer id."
+            },
+            "did": {
+              "type": "string",
+              "format": "did"
+            },
+            "phase": {
+              "type": "string",
+              "description": "Journal phase of the migration; complete when finished."
+            },
+            "sourcePdsId": {
+              "type": "string"
+            },
+            "targetPdsId": {
+              "type": "string"
+            },
+            "lastError": {
+              "type": "string",
+              "description": "Code of the last failure, or null once it succeeded."
+            },
+            "updatedAt": {
+              "type": "string",
+              "format": "datetime"
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "NotFound",
+          "description": "The account has no managed migration."
+        },
+        {
+          "name": "AccountNotFound"
+        },
+        {
+          "name": "AccountSelectionRequired"
+        },
+        {
+          "name": "ReauthenticationRequired"
+        }
+      ]
+    }
+  }
+}

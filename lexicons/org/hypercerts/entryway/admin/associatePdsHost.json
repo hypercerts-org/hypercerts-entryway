@@ -1,0 +1,105 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.associatePdsHost",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Associate the host with this Entryway by consuming a usable attestation. The host starts disabled.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["hostId", "revision", "attestationId", "idempotencyKey"],
+          "properties": {
+            "hostId": {
+              "type": "string",
+              "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "attestationId": {
+              "type": "string",
+              "description": "Id returned by attestPdsHost.",
+              "minLength": 36,
+              "maxLength": 36
+            },
+            "idempotencyKey": {
+              "type": "string",
+              "description": "Caller-chosen idempotency key, 1 to 128 characters.",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "hostId",
+            "revision",
+            "attestationId",
+            "association",
+            "lifecycle",
+            "inbound",
+            "onboardingMode",
+            "importState"
+          ],
+          "properties": {
+            "hostId": {
+              "type": "string",
+              "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "attestationId": {
+              "type": "string",
+              "description": "Lowercase UUID.",
+              "minLength": 36,
+              "maxLength": 36
+            },
+            "association": {
+              "type": "string",
+              "knownValues": ["associated"]
+            },
+            "lifecycle": {
+              "type": "string",
+              "knownValues": ["disabled"]
+            },
+            "inbound": {
+              "type": "string",
+              "knownValues": ["unproven"]
+            },
+            "onboardingMode": {
+              "type": "string",
+              "knownValues": ["empty-stock", "existing-stock"]
+            },
+            "importState": {
+              "type": "string",
+              "knownValues": ["none", "pending", "complete"]
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "OperationConflict",
+          "description": "The request conflicts with the host's or the registry's current state."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

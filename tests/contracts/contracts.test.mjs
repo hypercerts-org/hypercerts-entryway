@@ -579,14 +579,17 @@ integration(
   "stock PDS dereferences a scope CID and enforces its collection permissions",
   async () => {
     const scope = "atproto repo:org.hypercerts.spike.note?action=create";
-    const registration = await fetch(`${config.issuer}/admin/scope-reference`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`,
+    const registration = await fetch(
+      `${config.issuer}/xrpc/org.hypercerts.entryway.admin.registerScopeReference`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`,
+        },
+        body: JSON.stringify({ scope }),
       },
-      body: JSON.stringify({ scope }),
-    });
+    );
     assert.equal(registration.status, 200);
     const { ref } = await registration.json();
     const token = await access({ scope: ref });

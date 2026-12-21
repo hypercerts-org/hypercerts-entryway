@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { after } from "node:test";
 import {
   createECDH,
   createHash,
@@ -37,6 +37,21 @@ import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
 import { mountAdminFeature } from "../../dist/src/features/admin/index.js";
 import { snapshotPdsRegistryVerifier } from "../../dist/src/pds/registry-targets.mjs";
 import { passingRegistryObservation } from "../support/registry-fixture.mjs";
+import {
+  installLexiconConformance,
+  loadLexicons,
+} from "../support/lexicons.mjs";
+
+// Every admin XRPC call this file makes must also conform to its lexicon.
+const conformance = installLexiconConformance(
+  express,
+  loadLexicons(),
+  "org.hypercerts.entryway.admin.",
+);
+after(() => {
+  conformance.restore();
+  assert.deepEqual(conformance.violations, []);
+});
 
 const SEED_DID = "did:plc:seedadmin123456789012345";
 const SECOND_DID = "did:plc:secondadmin1234567890123";
@@ -2553,5 +2568,180 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   assert.doesNotMatch(
     bDetailComplete.text,
     /<button[^>]*\bdisabled\b[^>]*>\s*Enable placement\s*<\/button>/,
+  );
+});
+
+test("administrator XRPC methods that need a host lifecycle, roster or keyring answer as their lexicons declare", async (t) => {
+  // The file-level conformance hook checks every request and answer below.
+  const { xrpc, stage, associate, retarget, health } =
+    await createPolicyHarness(t);
+  const host = async (hostId) =>
+    (await xrpc("listPdsHosts")).hosts.find((entry) => entry.hostId === hostId);
+
+  assert.equal((await xrpc("getKeyringStatus")).ready, true);
+  assert.equal(
+    (await xrpc("rewrapKeyring", { activeKeyId: "key-1" })).conflicts,
+    0,
+  );
+
+  const added = await xrpc("addAdmin", { did: SECOND_DID });
+  assert.equal(added.resolvedHandle, null);
+  assert.equal(
+    (await xrpc("resolveHandle?handle=bob.example.test")).did,
+    SECOND_DID,
+  );
+  assert.equal((await xrpc("listAdmins")).admins.length, 2);
+  assert.equal((await xrpc("removeAdmin", { did: SECOND_DID })).remaining, 1);
+
+  await stage("pds-a");
+  await associate("pds-a");
+  await stage("pds-b");
+  await associate("pds-b");
+  await xrpc("activateAuthority", {
+    expectedGeneration: 1,
+    commandKey: "activate",
+  });
+
+  // A successor that declares a mode change: check, promote.
+  const successor = (hostId, expectedRevision, extra) =>
+    xrpc("stagePdsHost", {
+      host: {
+        hostId,
+        serviceDid: `did:web:${hostId}.example`,
+        publicUrl: `https://${hostId}.example`,
+        internalUrl: `https://${hostId}.internal.example`,
+        order: 10,
+        ...extra,
+      },
+      credentials: {},
+      expectedRevision,
+      idempotencyKey: `successor-${hostId}-${expectedRevision}`,
+    });
+  await successor("pds-a", 1, { stagedIncomingMigration: true });
+  const successorCheck = await xrpc("checkPdsHost", {
+    hostId: "pds-a",
+    expectedRevision: 2,
+  });
+  const promoted = await xrpc("promotePdsHost", {
+    hostId: "pds-a",
+    revision: 2,
+    receiptId: successorCheck.outbound.last.receiptId,
+    idempotencyKey: "promote-pds-a",
+    configurationApplied: true,
+    restartedBeforeCheck: true,
+    modeDeclared: true,
+  });
+  assert.equal(promoted.previousRevision, 1);
+  assert.equal((await host("pds-a")).activeRevision, 2);
+
+  // A further successor is withdrawn.
+  await successor("pds-a", 2, { stagedIncomingMigration: false });
+  assert.equal(
+    (
+      await xrpc("withdrawPdsHost", {
+        hostId: "pds-a",
+        revision: 3,
+        commandKey: "withdraw-pds-a",
+      })
+    ).stagedRevision,
+    2,
+  );
+
+  // A changed verifier policy is advanced, checked and reauthorized.
+  retarget("https://pds-a.example", ["192.0.2.99"]);
+  const policy = await xrpc("getPdsPolicy?hostId=pds-a");
+  const advanced = await xrpc("transitionPdsPolicy", {
+    hostId: "pds-a",
+    revision: 2,
+    expectedGeneration: policy.current.generation,
+    fingerprint: policy.intended.fingerprint,
+  });
+  const policyCheck = await xrpc("checkPdsHost", {
+    hostId: "pds-a",
+    expectedRevision: 2,
+  });
+  await xrpc("reauthorizePdsHost", {
+    hostId: "pds-a",
+    revision: 2,
+    policyGeneration: advanced.policy.generation,
+    receiptId: policyCheck.outbound.last.receiptId,
+    idempotencyKey: "reauthorize-pds-a",
+  });
+
+  // Enable both hosts, drain pds-a toward pds-b, cancel the run, then retire
+  // pds-a and release its retention.
+  for (const hostId of ["pds-a", "pds-b"]) {
+    const entry = await host(hostId);
+    // Enabling needs fresh healthy samples of the serving revision.
+    const { intended } = await xrpc(`getPdsPolicy?hostId=${hostId}`);
+    for (let sample = 0; sample < 2; sample += 1)
+      await health.complete(
+        await health.claim(
+          hostId,
+          entry.activeRevision,
+          30_000,
+          0,
+          intended.fingerprint,
+        ),
+        { publicOk: true, internalOk: true },
+      );
+    await xrpc("transitionPdsLifecycle", {
+      hostId,
+      command: "enable",
+      revision: entry.activeRevision,
+      expectedLifecycleVersion: entry.lifecycleVersion,
+      commandKey: `enable-${hostId}`,
+    });
+  }
+  const entry = await host("pds-a");
+  const drain = await xrpc("startPdsDrain", {
+    hostId: "pds-a",
+    revision: entry.activeRevision,
+    expectedLifecycleVersion: entry.lifecycleVersion,
+    targetHostId: "pds-b",
+    commandKey: "drain-pds-a",
+  });
+  assert.equal((await xrpc("getPdsDrain?hostId=pds-a")).drain.id, drain.id);
+  assert.equal(
+    (
+      await xrpc("cancelPdsDrain", {
+        hostId: "pds-a",
+        drainId: drain.id,
+        expectedVersion: drain.version,
+      })
+    ).state,
+    "cancelled",
+  );
+  const retirement = await xrpc("getPdsRetirement?hostId=pds-a");
+  assert.equal(retirement.report.deletedAccounts, 0);
+  const draining = await host("pds-a");
+  const release = await xrpc("releasePdsRetention", {
+    hostId: "pds-a",
+    expectedLifecycleVersion: draining.lifecycleVersion,
+    expectedObligations: {
+      retainedSources: 0,
+      reservedKeys: 0,
+      deletedAccounts: 0,
+    },
+    acknowledgements: {
+      returnNoLongerPossible: true,
+      operatorOwnsPdsDataAndBackups: true,
+      spacesDataNotCarried: true,
+    },
+    commandKey: "release-pds-a",
+  });
+  assert.equal(release.releasedBy, "operator");
+  const retiring = await host("pds-a");
+  await xrpc("transitionPdsLifecycle", {
+    hostId: "pds-a",
+    command: "retire",
+    revision: retiring.activeRevision,
+    expectedLifecycleVersion: retiring.lifecycleVersion,
+    commandKey: "retire-pds-a",
+  });
+
+  assert.equal(
+    (await xrpc("revokePdsCallback", { hostId: "pds-b", revision: 1 })).revoked,
+    true,
   );
 });

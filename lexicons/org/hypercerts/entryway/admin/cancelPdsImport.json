@@ -1,0 +1,56 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.cancelPdsImport",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Cancel an import session that has imported no accounts.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["hostId", "importId", "commandKey"],
+          "properties": {
+            "hostId": {
+              "type": "string",
+              "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "importId": {
+              "type": "string",
+              "description": "Lowercase UUID.",
+              "minLength": 36,
+              "maxLength": 36
+            },
+            "commandKey": {
+              "type": "string",
+              "description": "Caller-chosen idempotency key, 1 to 128 characters.",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.hypercerts.entryway.admin.defs#importSession"
+        }
+      },
+      "errors": [
+        {
+          "name": "PdsImportConflict"
+        },
+        {
+          "name": "PdsImportCancelRefused"
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

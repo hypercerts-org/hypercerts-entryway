@@ -1,0 +1,53 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.addAdmin",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Add an administrator by DID or by AT Protocol handle. Exactly one of did and handle.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "did": {
+              "type": "string",
+              "format": "did"
+            },
+            "handle": {
+              "type": "string",
+              "description": "Resolved to a DID before the administrator is added."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["admin", "resolvedHandle"],
+          "nullable": ["resolvedHandle"],
+          "properties": {
+            "admin": {
+              "type": "ref",
+              "ref": "org.hypercerts.entryway.admin.defs#adminEntry"
+            },
+            "resolvedHandle": {
+              "type": "string",
+              "description": "The handle that was resolved, or null when a DID was given."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "AdminAlreadyExists"
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

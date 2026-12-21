@@ -156,7 +156,7 @@ async function signupViaEntryway(ctx, label, { recoveryKey } = {}) {
 
   const codeReq = await xrpcRequest(
     ctx.access.entrywayUrl,
-    "/signup/request-code",
+    "/xrpc/org.hypercerts.entryway.signup.requestCode",
     {
       body: { email },
     },

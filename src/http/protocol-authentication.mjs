@@ -318,8 +318,8 @@ export async function createProtocolRouting({
     triggerOpportunisticDeparture(account, method);
     return account;
   };
-  const route = (verb, name, fn) =>
-    app[verb](`/xrpc/com.atproto.${name}`, async (req, res, next) => {
+  const mountXrpc = (nsid, verb, fn) =>
+    app[verb](`/xrpc/${nsid}`, async (req, res, next) => {
       try {
         if (
           req.body !== undefined &&
@@ -337,6 +337,10 @@ export async function createProtocolRouting({
         next(e);
       }
     });
+  const route = (verb, name, fn) => mountXrpc(`com.atproto.${name}`, verb, fn);
+  // Methods Entryway defines itself; their lexicons are in `lexicons/`.
+  const entrywayRoute = (verb, name, fn) =>
+    mountXrpc(`org.hypercerts.entryway.${name}`, verb, fn);
   const authenticatedRoute = (verb, name, fn) =>
     route(verb, name, async (req) => {
       const account = await authenticate(req, `com.atproto.${name}`);
@@ -408,5 +412,12 @@ export async function createProtocolRouting({
       );
     return { did, kind: "admin", authenticatedAt: new Date() };
   };
-  return { authenticate, route, authenticatedRoute, migrationPrincipal, admin };
+  return {
+    authenticate,
+    route,
+    entrywayRoute,
+    authenticatedRoute,
+    migrationPrincipal,
+    admin,
+  };
 }

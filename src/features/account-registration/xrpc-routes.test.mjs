@@ -29,7 +29,6 @@ test("createAccount rejects JSON email coercion before signup, invite or provisi
       return value;
     };
   mountAccountRegistrationXrpc({
-    app,
     config: {},
     accounts: {
       placement,
@@ -55,6 +54,7 @@ test("createAccount rejects JSON email coercion before signup, invite or provisi
         Promise.resolve(handler(req)).then((result) => res.json(result), next);
       });
     },
+    entrywayRoute() {},
     authenticatedRoute() {},
   });
   // eslint-disable-next-line no-unused-vars -- Express requires four-argument error middleware.

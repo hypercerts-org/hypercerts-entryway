@@ -1,0 +1,35 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.signup.requestCode",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Email a one-time signup code to an address. The answer is the same whether or not the address already has an account. Present the code as verificationCode to com.atproto.server.createAccount.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["email"],
+          "properties": {
+            "email": {
+              "type": "string",
+              "description": "Address to send the code to."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidEmail"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.resolveHandle",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Resolve an AT Protocol handle to a DID, as the administrator sign-in does.",
+      "parameters": {
+        "type": "params",
+        "required": ["handle"],
+        "properties": {
+          "handle": {
+            "type": "string",
+            "description": "Handle to resolve."
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["handle", "did"],
+          "properties": {
+            "handle": {
+              "type": "string"
+            },
+            "did": {
+              "type": "string",
+              "format": "did"
+            }
+          }
+        }
+      }
+    }
+  }
+}

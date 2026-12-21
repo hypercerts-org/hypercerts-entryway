@@ -1,0 +1,87 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.releasePdsRetention",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Record the operator's release of a host's retention obligations. Nothing is removed from any PDS; the operator owns the retained data and backups.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "hostId",
+            "expectedLifecycleVersion",
+            "expectedObligations",
+            "acknowledgements",
+            "commandKey"
+          ],
+          "properties": {
+            "hostId": {
+              "type": "string",
+              "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "expectedLifecycleVersion": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "expectedObligations": {
+              "type": "ref",
+              "ref": "org.hypercerts.entryway.admin.defs#retentionCounts"
+            },
+            "acknowledgements": {
+              "type": "object",
+              "required": [
+                "returnNoLongerPossible",
+                "operatorOwnsPdsDataAndBackups",
+                "spacesDataNotCarried"
+              ],
+              "properties": {
+                "returnNoLongerPossible": {
+                  "type": "boolean",
+                  "const": true
+                },
+                "operatorOwnsPdsDataAndBackups": {
+                  "type": "boolean",
+                  "const": true
+                },
+                "spacesDataNotCarried": {
+                  "type": "boolean",
+                  "const": true
+                }
+              }
+            },
+            "commandKey": {
+              "type": "string",
+              "description": "Caller-chosen idempotency key, 1 to 128 characters.",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.hypercerts.entryway.admin.defs#retentionRelease"
+        }
+      },
+      "errors": [
+        {
+          "name": "PdsRetentionConflict"
+        },
+        {
+          "name": "OperationConflict",
+          "description": "The request conflicts with the host's or the registry's current state."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.reconcile",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Run one reconciliation pass over deletions, managed migrations and departures now, or, with did, observe that account's departure. Authenticated with the administrator password (HTTP Basic) only; not served in the bootstrap phase.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "did": {
+              "type": "string",
+              "format": "did",
+              "description": "A did:plc identifier. Omit to run the whole pass."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "results": {
+              "type": "array",
+              "description": "Present for the whole pass: one item per operation that needed work.",
+              "items": {
+                "type": "object",
+                "required": ["status"],
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "description": "Operation status, for example complete or pending."
+                  },
+                  "did": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "error": {
+                    "type": "string",
+                    "description": "Failure code of a pending operation."
+                  }
+                }
+              }
+            },
+            "observation": {
+              "type": "unknown",
+              "description": "Present when did was given: the departure observation for that account."
+            }
+          }
+        }
+      }
+    }
+  }
+}

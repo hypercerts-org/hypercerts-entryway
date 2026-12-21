@@ -1,0 +1,170 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.attestPdsHost",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Record the operator's attestation that the host runs the staged manifest and callback credential, after a passing check. An empty-stock attestation (the default) requires emptyStock true and no export fields; an existing-stock attestation requires exportDigest and expectedAccountCount.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "hostId",
+            "revision",
+            "receiptId",
+            "idempotencyKey",
+            "manifestApplied",
+            "callbackCredentialApplied",
+            "restartedBeforeCheck"
+          ],
+          "properties": {
+            "hostId": {
+              "type": "string",
+              "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "receiptId": {
+              "type": "string",
+              "description": "Id of the passing outbound check receipt.",
+              "minLength": 36,
+              "maxLength": 36
+            },
+            "idempotencyKey": {
+              "type": "string",
+              "description": "Caller-chosen idempotency key, 1 to 128 characters.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "manifestApplied": {
+              "type": "boolean",
+              "description": "Operator confirms the manifest is applied.",
+              "const": true
+            },
+            "callbackCredentialApplied": {
+              "type": "boolean",
+              "description": "Operator confirms the callback credential is applied.",
+              "const": true
+            },
+            "restartedBeforeCheck": {
+              "type": "boolean",
+              "description": "Operator confirms the PDS restarted before the check.",
+              "const": true
+            },
+            "onboardingMode": {
+              "type": "string",
+              "description": "Defaults to empty-stock.",
+              "knownValues": ["empty-stock", "existing-stock"]
+            },
+            "emptyStock": {
+              "type": "boolean",
+              "description": "Must be true for empty-stock; omit or false for existing-stock."
+            },
+            "exportDigest": {
+              "type": "string",
+              "description": "Digest of the PDS account export. Existing-stock only.",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "expectedAccountCount": {
+              "type": "integer",
+              "description": "Accounts the export holds. Existing-stock only.",
+              "minimum": 1
+            },
+            "trustUnconfirmedEmails": {
+              "type": "boolean",
+              "description": "Whether unconfirmed emails are trusted on import. Existing-stock only."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "attestationId",
+            "hostId",
+            "revision",
+            "receiptId",
+            "expiresAt",
+            "association",
+            "inbound",
+            "onboardingMode"
+          ],
+          "properties": {
+            "attestationId": {
+              "type": "string",
+              "description": "Lowercase UUID.",
+              "minLength": 36,
+              "maxLength": 36
+            },
+            "hostId": {
+              "type": "string",
+              "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "receiptId": {
+              "type": "string",
+              "description": "Lowercase UUID.",
+              "minLength": 36,
+              "maxLength": 36
+            },
+            "expiresAt": {
+              "type": "integer",
+              "description": "Unix epoch milliseconds.",
+              "minimum": 0
+            },
+            "association": {
+              "type": "string",
+              "knownValues": ["unassociated"]
+            },
+            "inbound": {
+              "type": "string",
+              "knownValues": ["unproven"]
+            },
+            "onboardingMode": {
+              "type": "string",
+              "knownValues": ["empty-stock", "existing-stock"]
+            },
+            "exportDigest": {
+              "type": "string",
+              "description": "Existing-stock only.",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "expectedAccountCount": {
+              "type": "integer",
+              "description": "Existing-stock only.",
+              "minimum": 1
+            },
+            "trustUnconfirmedEmails": {
+              "type": "boolean",
+              "description": "Existing-stock only."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "OperationConflict",
+          "description": "The request conflicts with the host's or the registry's current state."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

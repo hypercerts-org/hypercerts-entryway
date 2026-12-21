@@ -1,0 +1,39 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.getPdsRetirement",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Read what blocks retiring a host and whether the reference proof passes.",
+      "parameters": {
+        "type": "params",
+        "required": ["hostId"],
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.hypercerts.entryway.admin.defs#retirementStatus"
+        }
+      },
+      "errors": [
+        {
+          "name": "NotFound",
+          "description": "No such host."
+        },
+        {
+          "name": "OperationConflict",
+          "description": "The request conflicts with the host's or the registry's current state."
+        }
+      ]
+    }
+  }
+}

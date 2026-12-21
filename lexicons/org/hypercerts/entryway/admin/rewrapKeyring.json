@@ -1,0 +1,67 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.rewrapKeyring",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Re-wrap every stored host credential, and the Resend webhook signing secret, under the keyring's active key. Returns counts only.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["activeKeyId"],
+          "properties": {
+            "activeKeyId": {
+              "type": "string",
+              "description": "The key id this node must be using; refused otherwise.",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "rewrapped",
+            "alreadyCurrent",
+            "conflicts",
+            "retiredReplays"
+          ],
+          "properties": {
+            "rewrapped": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "alreadyCurrent": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "conflicts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "retiredReplays": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "PdsRegistryKeyringMismatch"
+        },
+        {
+          "name": "PdsRegistryKeyUnavailable"
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.setResendWebhook",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Enable or disable the Resend webhook and optionally replace its signing secret (whsec_ followed by base64). The secret is never echoed.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["enabled"],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "secret": {
+              "type": "string",
+              "description": "Signing secret; an empty string keeps the stored one."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.hypercerts.entryway.admin.defs#resendWebhookStatus"
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

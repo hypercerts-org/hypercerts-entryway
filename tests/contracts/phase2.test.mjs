@@ -80,7 +80,11 @@ async function signup(label, pdsId = "pds1", extra = {}) {
   const email = `api-${unique}-${label}@example.com`;
   const handle = `api-${randomBytes(6).toString("hex")}.entryway.atmosbox.test`;
   const since = Date.now();
-  await request(config.issuer, "/signup/request-code", { body: { email } });
+  await request(
+    config.issuer,
+    "/xrpc/org.hypercerts.entryway.signup.requestCode",
+    { body: { email } },
+  );
   const verificationCode = (
     await waitForMailpitCode({ recipient: email, since })
   ).code;
@@ -132,7 +136,11 @@ integration(
     const email = `api-${unique}-password-policy@example.com`;
     const handle = `api-${randomBytes(6).toString("hex")}.entryway.atmosbox.test`;
     const since = Date.now();
-    await request(config.issuer, "/signup/request-code", { body: { email } });
+    await request(
+      config.issuer,
+      "/xrpc/org.hypercerts.entryway.signup.requestCode",
+      { body: { email } },
+    );
     const verificationCode = (
       await waitForMailpitCode({ recipient: email, since })
     ).code;
@@ -679,10 +687,14 @@ integration(
       },
     );
     assert.equal(queue.activated, true);
-    const { ref } = await request(config.issuer, "/admin/scope-reference", {
-      body: { scope: "atproto repo:org.hypercerts.spike.note?action=create" },
-      auth: admin(),
-    });
+    const { ref } = await request(
+      config.issuer,
+      "/xrpc/org.hypercerts.entryway.admin.registerScopeReference",
+      {
+        body: { scope: "atproto repo:org.hypercerts.spike.note?action=create" },
+        auth: admin(),
+      },
+    );
     assert.ok(ref.startsWith("ref:b"));
     const expanded = await request(
       config.issuer,
@@ -771,10 +783,14 @@ integration(
       { origin: a.pds.url },
     );
     const since = Date.now();
-    await request(config.issuer, "/migration/request", {
-      body: { pdsId: "pds2" },
-      auth: bearer(a),
-    });
+    await request(
+      config.issuer,
+      "/xrpc/org.hypercerts.entryway.migration.requestMigration",
+      {
+        body: { pdsId: "pds2" },
+        auth: bearer(a),
+      },
+    );
     const token = (await waitForMailpitCode({ recipient: a.email, since }))
       .token;
     assert.ok(token);
@@ -803,10 +819,14 @@ integration(
       `/xrpc/com.atproto.repo.getRecord?repo=${a.did}&collection=org.hypercerts.spike.note&rkey=${record.uri.split("/").at(-1)}`,
     );
     assert.equal(copy.cid, record.cid);
-    const status = await request(config.issuer, "/migration/status", {
-      body: {},
-      auth: bearer(moved),
-    });
+    const status = await request(
+      config.issuer,
+      "/xrpc/org.hypercerts.entryway.migration.getStatus",
+      {
+        body: {},
+        auth: bearer(moved),
+      },
+    );
     assert.equal(status.phase, "complete");
     assert.equal(
       db.prepare("SELECT pds_id FROM accounts WHERE did=?").get(a.did).pds_id,

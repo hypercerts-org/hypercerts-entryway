@@ -1,0 +1,35 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.getPdsHost",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Read one host in full: revisions, successor, retirement, drain, checks, health, attestation, manifest, policy and import.",
+      "parameters": {
+        "type": "params",
+        "required": ["hostId"],
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.hypercerts.entryway.admin.defs#hostDetail"
+        }
+      },
+      "errors": [
+        {
+          "name": "NotFound",
+          "description": "No such host."
+        }
+      ]
+    }
+  }
+}

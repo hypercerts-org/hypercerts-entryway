@@ -112,13 +112,16 @@ async function move(page, email, did, host) {
   ).toBeVisible();
   await signIn(page, email, false);
   await verifyPlacement(page, did, host);
-  const status = await page.request.post(`${config.issuer}/migration/status`, {
-    headers: { origin: config.issuer },
-    data: {
-      did,
-      csrf: await page.locator('input[name="csrf"]').first().inputValue(),
+  const status = await page.request.post(
+    `${config.issuer}/xrpc/org.hypercerts.entryway.migration.getStatus`,
+    {
+      headers: { origin: config.issuer },
+      data: {
+        did,
+        csrf: await page.locator('input[name="csrf"]').first().inputValue(),
+      },
     },
-  });
+  );
   expect(
     status.ok(),
     `migration status HTTP ${status.status()} error=${(await status.json()).error}`,

@@ -1,0 +1,90 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.reauthorizePdsHost",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Reauthorize the serving revision under the stored verifier policy generation, after a passing check under it.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "hostId",
+            "revision",
+            "policyGeneration",
+            "receiptId",
+            "idempotencyKey"
+          ],
+          "properties": {
+            "hostId": {
+              "type": "string",
+              "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "policyGeneration": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "receiptId": {
+              "type": "string",
+              "description": "Id of the passing outbound check receipt.",
+              "minLength": 36,
+              "maxLength": 36
+            },
+            "idempotencyKey": {
+              "type": "string",
+              "description": "Caller-chosen idempotency key, 1 to 128 characters.",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["hostId", "revision", "policyGeneration", "receiptId"],
+          "properties": {
+            "hostId": {
+              "type": "string",
+              "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "policyGeneration": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "receiptId": {
+              "type": "string",
+              "description": "Lowercase UUID.",
+              "minLength": 36,
+              "maxLength": 36
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "OperationConflict",
+          "description": "The request conflicts with the host's or the registry's current state."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

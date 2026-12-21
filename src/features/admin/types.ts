@@ -34,13 +34,14 @@ export interface AdminHealthSummary {
   completedAt: number | null;
 }
 
+/** The most recent health incident of a host; see `defs#incident` in `lexicons/`. */
 export interface AdminIncidentSummary {
-  id?: string;
-  state?: string;
-  cause?: string;
-  openedAt?: number;
-  resolvedAt?: number | null;
-  open?: boolean;
+  id: string;
+  state: "open" | "closed";
+  cause: string;
+  openedAt: number;
+  closedAt: number | null;
+  notices: { phase: string; role: string; state: string }[];
 }
 
 export interface AdminDrainRunSummary {

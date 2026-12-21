@@ -1,0 +1,30 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.getRuntimeSettings",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Read the stored runtime settings and the Resend webhook status.",
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["settings", "resendWebhook"],
+          "properties": {
+            "settings": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#runtimeSetting"
+              }
+            },
+            "resendWebhook": {
+              "type": "ref",
+              "ref": "org.hypercerts.entryway.admin.defs#resendWebhookStatus"
+            }
+          }
+        }
+      }
+    }
+  }
+}

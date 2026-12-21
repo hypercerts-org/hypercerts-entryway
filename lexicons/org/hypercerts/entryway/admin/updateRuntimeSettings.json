@@ -1,0 +1,52 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.updateRuntimeSettings",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Store runtime settings. defaultHandleMode, otpLength and otpCharset are validated; other keys are stored as given.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["settings"],
+          "properties": {
+            "settings": {
+              "type": "unknown",
+              "description": "Setting key to JSON value."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["updated", "settings"],
+          "properties": {
+            "updated": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#runtimeSetting"
+              }
+            },
+            "settings": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#runtimeSetting"
+              }
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

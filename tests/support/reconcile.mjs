@@ -12,7 +12,7 @@ const config = JSON.parse(
 // Node's fetch can replace Host with the connection URL's host.
 const results = await new Promise((resolve, reject) => {
   const req = request(
-    "http://127.0.0.1:3000/admin/reconcile",
+    "http://127.0.0.1:3000/xrpc/org.hypercerts.entryway.admin.reconcile",
     {
       method: "POST",
       headers: {
@@ -34,7 +34,7 @@ const results = await new Promise((resolve, reject) => {
             throw new Error(
               `Reconciliation request failed (${response.statusCode})`,
             );
-          resolve(JSON.parse(body));
+          resolve(JSON.parse(body).results);
         } catch (error) {
           reject(error);
         }

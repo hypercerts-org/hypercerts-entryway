@@ -1,0 +1,17 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.getKeyringStatus",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Read the registry keyring's readiness: the active key and which keys stored credentials reference.",
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.hypercerts.entryway.admin.defs#keyringStatus"
+        }
+      }
+    }
+  }
+}
