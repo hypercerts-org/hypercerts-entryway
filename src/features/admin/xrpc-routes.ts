@@ -12,18 +12,26 @@ type AdminOperations = ReturnType<typeof createAdminOperations>;
 
 function safeDiagnostics(
   value: unknown,
-): Array<{ did: string; code: string }> | undefined {
+): Array<{ did: string | null; code: string; index?: number }> | undefined {
   if (!Array.isArray(value)) return undefined;
-  return value.flatMap((item) =>
-    item &&
-    typeof item === "object" &&
-    "did" in item &&
-    "code" in item &&
-    typeof item.did === "string" &&
-    typeof item.code === "string"
-      ? [{ did: item.did, code: item.code }]
-      : [],
-  );
+  return value.flatMap((item) => {
+    if (
+      !item ||
+      typeof item !== "object" ||
+      !("did" in item) ||
+      !("code" in item) ||
+      (typeof item.did !== "string" && item.did !== null) ||
+      typeof item.code !== "string"
+    )
+      return [];
+    const diagnostic: { did: string | null; code: string; index?: number } = {
+      did: item.did,
+      code: item.code,
+    };
+    if ("index" in item && Number.isSafeInteger(item.index))
+      diagnostic.index = item.index as number;
+    return [diagnostic];
+  });
 }
 
 function sendImportConflictError(res: Response, mapped: unknown): boolean {

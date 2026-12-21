@@ -385,6 +385,25 @@ function parseAttestedExistingStock(raw: string): AttestedExistingStock {
   };
 }
 
+/**
+ * Account-storage placement check for import writes: an imported account may
+ * only name the associated existing-stock host whose import is pending, at
+ * its active revision.
+ */
+export function importHostAdmitsAccount(
+  db: DatabaseExecutor,
+): (row: { pdsId: string; pdsRevision: number }) => Promise<boolean> {
+  return async (row) => {
+    try {
+      await assertEligibleImportHost(db, row.pdsId, row.pdsRevision);
+      return true;
+    } catch (error) {
+      if (error instanceof PdsImportError) return false;
+      throw error;
+    }
+  };
+}
+
 async function assertEligibleImportHost(
   db: DatabaseExecutor,
   hostId: string,

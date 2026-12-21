@@ -90,8 +90,11 @@ const IMPORT_ACCOUNT_KEYS = [
 ] as const;
 
 export interface PdsImportDiagnosticItem {
-  did: string;
+  /** Null when the submitted item has no syntactically valid DID. */
+  did: string | null;
   code: string;
+  /** Position within the submitted batch; absent for live-verification mismatches. */
+  index?: number | undefined;
 }
 
 class PdsImportConflictHttpError extends HttpError {
@@ -220,8 +223,9 @@ export function mapAdminHttpError(error: unknown): unknown {
       "One or more accounts in the batch conflict with existing authority records",
       {
         conflicts: (error.conflicts ?? []).map((item) => ({
-          did: String(item.did),
-          code: String(item.code),
+          did: item.did,
+          code: item.code,
+          index: item.index,
         })),
       },
     );
@@ -380,7 +384,8 @@ function parseImportAccountItem(
     (item.emailConfirmedAt !== null &&
       typeof item.emailConfirmedAt !== "string") ||
     (item.status !== "active" && item.status !== "deactivated") ||
-    typeof item.createdAt !== "string"
+    typeof item.createdAt !== "string" ||
+    !isValidDid(item.did)
   ) {
     throw invalid("Provide valid account records for import batch");
   }

@@ -206,16 +206,26 @@ function extractSafeIssueList(entries) {
   if (!Array.isArray(entries)) {
     return undefined;
   }
-  return entries.map((entry) => ({
-    did:
-      entry && typeof entry === "object" && typeof entry.did === "string"
-        ? entry.did
-        : "",
-    code:
-      entry && typeof entry === "object" && typeof entry.code === "string"
-        ? entry.code
-        : "UnknownError",
-  }));
+  return entries.map((entry) => {
+    const issue = {
+      did:
+        entry && typeof entry === "object" && typeof entry.did === "string"
+          ? entry.did
+          : null,
+      code:
+        entry && typeof entry === "object" && typeof entry.code === "string"
+          ? entry.code
+          : "UnknownError",
+    };
+    if (
+      entry &&
+      typeof entry === "object" &&
+      Number.isSafeInteger(entry.index)
+    ) {
+      issue.index = entry.index;
+    }
+    return issue;
+  });
 }
 
 function formatSafeHttpError(status, payload) {
