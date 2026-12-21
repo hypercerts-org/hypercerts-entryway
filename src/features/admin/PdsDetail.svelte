@@ -764,7 +764,15 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY=${trust.plcRotationKeyDid}`}</pre>
     <p class="muted">No outbound check has been run yet.</p>
   {/if}
 
-  {#if host.association === "unassociated" && checkMatchesStaged && lastCheck}
+  {#if host.association === "unassociated" && staged?.stagedIncomingMigration}
+    <hr class="admin-divider" />
+    <p data-testid="staged-mode-blocks-association">
+      This revision has staged incoming migration turned on, so the host cannot
+      be attested or associated. Turn it off under Edit staged configuration and
+      run the outbound check again. To use staged incoming migration, turn it on
+      in a successor revision after the host is associated.
+    </p>
+  {:else if host.association === "unassociated" && checkMatchesStaged && lastCheck}
     <hr class="admin-divider" />
     <h4>Attest empty-stock PDS configuration</h4>
     <form method="post" action={`${hostPath}/attest`} class="admin-form">

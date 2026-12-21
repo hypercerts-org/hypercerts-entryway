@@ -813,6 +813,42 @@ test("a refused PDS stage names the fault on the page, in the browser console an
   );
 });
 
+test("a new host staged for incoming migration is told why it cannot be attested", async (t) => {
+  const { origin, loginAs } = await createAdminHarness(t);
+  const { jar } = await loginAs("alice.example.test");
+  const headers = {
+    "content-type": "application/x-www-form-urlencoded",
+    cookie: cookieHeader(jar),
+  };
+  const post = (path, fields) =>
+    fetch(`${origin}${path}`, {
+      method: "POST",
+      headers,
+      body: new URLSearchParams(fields),
+      redirect: "manual",
+    });
+  const page = async (path) =>
+    (await fetch(`${origin}${path}`, { headers })).text();
+  const form = await page("/admin/pds/new");
+  const csrf = extractHiddenInput(form, "csrf");
+  await post("/admin/pds/stage", {
+    csrf,
+    expectedRevision: "0",
+    hostId: "pds-a",
+    serviceDid: "did:web:pds-a.example",
+    publicUrl: "https://pds-a.example",
+    internalUrl: "https://pds-a.internal.example",
+    order: "10",
+    stagedIncomingMigration: "true",
+    outboundPassword: "pds-a-outbound-super-secret",
+    inboundToken: extractHiddenInput(form, "inboundToken"),
+  });
+  await post("/admin/pds/pds-a/check", { csrf, expectedRevision: "1" });
+  const detail = await page("/admin/pds/pds-a");
+  assert.match(detail, /data-testid="staged-mode-blocks-association"/);
+  assert.doesNotMatch(detail, /Record attestation/);
+});
+
 test("a failed outbound check says what to fix", async (t) => {
   const { origin, loginAs } = await createAdminHarness(t, {
     outbound: {

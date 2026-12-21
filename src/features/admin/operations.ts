@@ -183,6 +183,30 @@ const baseMapAdminHttpError = createRegistryErrorMapper({
       ],
     ],
     [
+      "PdsEnrollmentConflict",
+      [
+        409,
+        "OperationConflict",
+        "The attestation or association was refused: the outbound check receipt has expired or no longer matches the staged revision (run the check again), or the revision has staged incoming migration turned on, which a new host cannot use",
+      ],
+    ],
+    [
+      "PdsEnrollmentReferencesExist",
+      [
+        409,
+        "OperationConflict",
+        "Accounts or other retained records already refer to this authority or host, so it cannot be enrolled as an empty PDS",
+      ],
+    ],
+    [
+      "PdsEnrollmentAliasConflict",
+      [
+        409,
+        "OperationConflict",
+        "Another PDS host already uses this service DID or one of these URLs",
+      ],
+    ],
+    [
       "AuthorityPhaseEnrollmentRequired",
       [
         409,
