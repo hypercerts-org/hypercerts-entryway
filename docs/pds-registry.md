@@ -541,7 +541,7 @@ Promotion never updates revision pins on in-progress work; started work remains 
 ### Rotate the outbound PDS admin password
 
 1. Have the PDS operator generate a new administrator password and deliver it through a protected channel.
-2. Wait until `show` reports nothing in `unfinished` and no managed moves out of the host are active.
+2. Wait until `show` reports nothing in `unfinished` (`import` must be `none`) and no managed moves out of the host are active. On an existing-stock host this means finishing its account import first: a credential-only successor is refused while the import is `open` or `pending`.
 3. Stage a successor with the new `outboundPassword`, have the PDS operator update the password and restart the PDS, run `check`, and then run `promote`.
 
 Administrator calls for existing accounts fail during the window between the PDS restart and promotion. Any external import still running fails with `OperationRecoveryRequired` once the password changes unless its client configuration matches.
