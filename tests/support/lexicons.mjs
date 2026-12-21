@@ -52,34 +52,41 @@ export function installLexiconConformance(express, lexicons, prefix) {
   const violations = [];
   const exercised = new Set();
   const original = express.response.json;
+  const assertSuccess = (nsid, definition, req, body) => {
+    exercised.add(nsid);
+    if (definition.type === "query")
+      lexicons.assertValidXrpcParams(nsid, { ...req.query });
+    else {
+      const { _csrf: _ignored, ...input } = req.body ?? {};
+      lexicons.assertValidXrpcInput(nsid, input);
+    }
+    lexicons.assertValidXrpcOutput(nsid, body);
+  };
+  const undeclaredError = (definition, status, body) =>
+    status >= 400 &&
+    typeof body?.error === "string" &&
+    !standardErrors.has(body.error) &&
+    !definition.errors?.some((error) => error.name === body.error)
+      ? `undeclared error ${body.error} (HTTP ${status})`
+      : null;
   express.response.json = function conformingJson(body) {
     const marker = "/xrpc/";
     const path = this.req.originalUrl.split("?")[0];
     if (path.startsWith(`${marker}${prefix}`)) {
       const nsid = path.slice(marker.length);
-      const record = (message) => violations.push(`${nsid}: ${message}`);
       const definition = lexicons.getDef(nsid);
       try {
+        let problem = null;
         if (definition?.type !== "query" && definition?.type !== "procedure")
-          record("no lexicon");
-        else if (this.statusCode === 200) {
-          exercised.add(nsid);
-          if (definition.type === "query")
-            lexicons.assertValidXrpcParams(nsid, { ...this.req.query });
-          else {
-            const { _csrf: _ignored, ...input } = this.req.body ?? {};
-            lexicons.assertValidXrpcInput(nsid, input);
-          }
-          lexicons.assertValidXrpcOutput(nsid, body);
-        } else if (
-          this.statusCode >= 400 &&
-          typeof body?.error === "string" &&
-          !standardErrors.has(body.error) &&
-          !definition.errors?.some((error) => error.name === body.error)
-        )
-          record(`undeclared error ${body.error} (HTTP ${this.statusCode})`);
+          problem = "no lexicon";
+        else if (this.statusCode === 200)
+          assertSuccess(nsid, definition, this.req, body);
+        else problem = undeclaredError(definition, this.statusCode, body);
+        if (problem) violations.push(`${nsid}: ${problem}`);
       } catch (error) {
-        record(error instanceof Error ? error.message : String(error));
+        violations.push(
+          `${nsid}: ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
     }
     return original.call(this, body);
