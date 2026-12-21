@@ -638,7 +638,12 @@
       {/if}
     </dl>
 
-    {#if unfinished && Object.values(unfinished).some((v) => Number(v) > 0)}
+    {#if unfinished && unfinished.import && unfinished.import !== "none"}
+      <div class="admin-flash admin-flash-error" role="status">
+        This host's import has not completed, so every promotion, including a
+        credential-only one, is refused until it does.
+      </div>
+    {:else if unfinished && Object.values(unfinished).some((v) => Number(v) > 0)}
       <div class="admin-flash admin-flash-error" role="status">
         Unfinished work is present on this host; review before promoting a mode
         change.
