@@ -9,7 +9,7 @@ import test from "node:test";
 import {
   computeManifestDigest,
   expectedAppPasswordSalt,
-} from "./export-pds-accounts.mjs";
+} from "../../scripts/export-pds-accounts.mjs";
 import {
   buildCommandKey,
   buildCompleteCommandKey,
@@ -18,7 +18,8 @@ import {
   parseRetryAfterMs,
   projectImportAccount,
   runImport,
-} from "./import-pds-accounts.mjs";
+  validateManifestPayload,
+} from "../../scripts/import-pds-accounts.mjs";
 
 const IMPORT_SCRIPT = resolve("scripts/import-pds-accounts.mjs");
 const CREATED_AT = "2026-01-15T12:00:00.000Z";
@@ -80,6 +81,7 @@ function writeManifestFile(dir, name, accounts, digestOverride) {
   writeFileSync(
     filePath,
     JSON.stringify({
+      manifestVersion: 1,
       serviceDid: "did:web:pds.example.test",
       publicUrl: "https://pds.example.test",
       manifestDigest,
@@ -547,7 +549,8 @@ test("CLI executes chunked live import, strips unknown fields, forwards optional
           verified: true,
           mismatches: [],
           importedCount: body.accounts.length,
-          results: body.accounts.map((item) => ({
+          results: body.accounts.map((item, index) => ({
+            index,
             did: item.did,
             outcome: "imported",
             emailConfirmed: item.emailConfirmedAt !== null,
@@ -699,7 +702,8 @@ test("dry-run skips completePdsImport on success and exits non-zero on verificat
             verified: true,
             mismatches: [],
             importedCount: 0,
-            results: accounts.map((a) => ({
+            results: accounts.map((a, index) => ({
+              index,
               did: a.did,
               outcome: "imported",
               emailConfirmed: a.emailConfirmedAt !== null,
@@ -964,4 +968,153 @@ test("parseImportArgs validates required flags, bounds, and boolean flags", () =
   assert.equal(parsed.trustUnconfirmedEmails, true);
   assert.equal(parsed.batchSize, 50);
   assert.equal(parsed.revision, 2);
+});
+
+test("validateManifestPayload rejects missing or unknown manifest versions", () => {
+  const accounts = makeAccounts(1);
+  const manifestDigest = computeManifestDigest(accounts);
+  const make = (extra) =>
+    JSON.stringify({ manifestDigest, accounts, ...extra });
+  assert.equal(
+    validateManifestPayload(make({ manifestVersion: 1 })).accounts.length,
+    1,
+  );
+  for (const extra of [{}, { manifestVersion: 2 }, { manifestVersion: "1" }]) {
+    assert.throws(
+      () => validateManifestPayload(make(extra)),
+      /Unsupported export manifestVersion/,
+    );
+  }
+});
+
+function startImportRoutes({ batchFailures = 0, startState = "open" } = {}) {
+  const calls = [];
+  let failuresLeft = batchFailures;
+  return {
+    calls,
+    handler: async (req, res) => {
+      const body = await readJsonBody(req);
+      const method = req.url.split(".").pop();
+      calls.push({ method, body });
+      if (method === "startPdsImport") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "33333333-3333-4333-8333-333333333333",
+            state: startState,
+            importedCount: 3,
+          }),
+        );
+      } else if (method === "importPdsAccountBatch") {
+        if (
+          calls.filter((c) => c.method === method).length === 2 &&
+          failuresLeft > 0
+        ) {
+          failuresLeft -= 1;
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Boom", message: "boom" }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            verified: true,
+            mismatches: [],
+            importedCount: body.accounts.length,
+            results: [],
+          }),
+        );
+      } else {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: body.importId,
+            state: "completed",
+            importedCount: 3,
+          }),
+        );
+      }
+    },
+  };
+}
+
+test("re-running after a partial import resumes the same session and completes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "import-resume-test-"));
+  const { filePath } = writeManifestFile(dir, "export.json", makeAccounts(3));
+  const routes = startImportRoutes({ batchFailures: 1 });
+  const server = await startMockEntryway(routes.handler);
+  const args = [
+    IMPORT_SCRIPT,
+    "--entryway-url",
+    server.url,
+    "--host-id",
+    "host-1",
+    "--revision",
+    "1",
+    "--file",
+    filePath,
+    "--batch-size",
+    "1",
+  ];
+  const env = { ...process.env, ADMIN_PASSWORD: "pw" };
+  try {
+    const first = await runNodeCli(args, env);
+    assert.notEqual(first.status, 0);
+    assert.equal(
+      routes.calls.some((c) => c.method === "completePdsImport"),
+      false,
+    );
+    const keys = routes.calls
+      .filter((c) => c.method === "startPdsImport")
+      .map((c) => c.body.commandKey);
+
+    const second = await runNodeCli(args, env);
+    assert.equal(second.status, 0, second.stderr);
+    const starts = routes.calls.filter((c) => c.method === "startPdsImport");
+    assert.equal(starts.length, 2);
+    assert.equal(starts[1].body.commandKey, keys[0]);
+    assert.equal(
+      routes.calls.filter((c) => c.method === "completePdsImport").length,
+      1,
+    );
+    assert.equal(JSON.parse(second.stdout).state, "completed");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    await server.close();
+  }
+});
+
+test("re-running after completion reports success without sending batches", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "import-rerun-test-"));
+  const { filePath } = writeManifestFile(dir, "export.json", makeAccounts(3));
+  const routes = startImportRoutes({ startState: "completed" });
+  const server = await startMockEntryway(routes.handler);
+  try {
+    const result = await runNodeCli(
+      [
+        IMPORT_SCRIPT,
+        "--entryway-url",
+        server.url,
+        "--host-id",
+        "host-1",
+        "--revision",
+        "1",
+        "--file",
+        filePath,
+      ],
+      { ...process.env, ADMIN_PASSWORD: "pw" },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(
+      routes.calls.map((c) => c.method),
+      ["startPdsImport"],
+    );
+    const summary = JSON.parse(result.stdout);
+    assert.equal(summary.state, "completed");
+    assert.equal(summary.alreadyCompleted, true);
+    assert.equal(summary.batches, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    await server.close();
+  }
 });

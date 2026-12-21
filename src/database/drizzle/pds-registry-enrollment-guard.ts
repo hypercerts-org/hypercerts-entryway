@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
-import { isValidDid } from "@atproto/syntax";
+import { isValidManagedDid } from "../../accounts/identity-validation.js";
 import type { DatabaseExecutor, StoredRow, TableName } from "../executor.js";
 import { assertCompletedSignupReferences } from "./pds-signup-reference-proof.js";
 import {
@@ -10,6 +10,7 @@ import { pdsModeWorkPurposes } from "../pds-registry.port.js";
 import type {
   PdsHostConfiguration,
   PdsHostRevision,
+  PdsImportWork,
   PdsModeWorkPurpose,
 } from "../pds-registry.port.js";
 
@@ -70,40 +71,15 @@ const productTables: TableName[] = [
 ];
 
 function canonicalDid(did: string): string {
-  if (!isValidDid(did)) throw new Error("PdsEnrollmentIdentityInvalid");
-  if (did.startsWith("did:plc:")) {
-    const value = did.slice(8);
-    if (!/^[a-z2-7]{24}$/.test(value))
-      throw new Error("PdsEnrollmentIdentityInvalid");
-    return did;
-  }
-  if (!did.startsWith("did:web:"))
-    throw new Error("PdsEnrollmentIdentityInvalid");
-  try {
-    const [authority, ...path] = did.slice(8).split(":");
-    if (!authority || path.some((part) => !part))
-      throw new Error("PdsEnrollmentIdentityInvalid");
-    const decodedAuthority = decodeURIComponent(authority);
-    const url = new URL(`https://${decodedAuthority}/`);
-    if (
-      url.username ||
-      url.password ||
-      url.pathname !== "/" ||
-      url.search ||
-      url.hash
-    )
-      throw new Error("PdsEnrollmentIdentityInvalid");
-    const decodedPath = path.map((part) => decodeURIComponent(part));
-    if (
-      decodedPath.some(
-        (part) => part.includes("/") || part === "." || part === "..",
-      )
-    )
-      throw new Error("PdsEnrollmentIdentityInvalid");
-    return JSON.stringify(["did:web", url.host, ...decodedPath]);
-  } catch {
-    throw new Error("PdsEnrollmentIdentityInvalid");
-  }
+  if (!isValidManagedDid(did)) throw new Error("PdsEnrollmentIdentityInvalid");
+  if (did.startsWith("did:plc:")) return did;
+  const [authority = "", ...path] = did.slice(8).split(":");
+  const url = new URL(`https://${decodeURIComponent(authority)}/`);
+  return JSON.stringify([
+    "did:web",
+    url.host,
+    ...path.map((part) => decodeURIComponent(part)),
+  ]);
 }
 function canonicalEndpoint(value: string): string {
   try {
@@ -400,24 +376,15 @@ async function assertImportHostReferences(
     throw new Error("PdsEnrollmentReferencesUnmapped");
   if (host.import_state === "pending" && effectiveRefusing.has("placement"))
     throw new Error("PdsEnrollmentReferencesExist");
-  const allImports = await db.read("pds_host_imports");
-  const importsById = new Map<string, StoredRow<"pds_host_imports">>();
-  for (const row of allImports) {
+  // Items need no scan: a foreign key ties each to an import row and CHECK
+  // constraints bound its outcome and account status.
+  for (const row of await db.read("pds_host_imports")) {
     if (!["open", "completed", "cancelled"].includes(row.state))
       throw new Error("PdsEnrollmentReferencesUnmapped");
-    importsById.set(row.id, row);
     if (row.host_id !== hostId) continue;
     const kind: ReferenceKind = row.state === "open" ? "placement" : "history";
     if (effectiveRefusing.has(kind))
       throw new Error("PdsEnrollmentReferencesExist");
-  }
-  for (const item of await db.read("pds_host_import_items")) {
-    if (
-      !importsById.has(item.import_id) ||
-      !["imported", "conflict", "invalid"].includes(item.outcome) ||
-      !["active", "deactivated"].includes(item.account_status)
-    )
-      throw new Error("PdsEnrollmentReferencesUnmapped");
   }
 }
 
@@ -488,6 +455,11 @@ export interface PdsUnfinishedModeWork {
    * managed moves into the host, signups and standalone signing keys.
    */
   reservations: Record<PdsModeWorkPurpose, number>;
+  /**
+   * An import that has not finished: `open` is an import row still taking
+   * accounts, `pending` a host whose import has not completed.
+   */
+  import: PdsImportWork;
 }
 
 /**
@@ -541,28 +513,44 @@ export async function unfinishedModeWork(
   for (const reservation of held)
     if (!finished.has(reservation.operation_id))
       counts[reservation.purpose as PdsModeWorkPurpose] += 1;
-  return { claimedArrivals, reservations: counts };
+  return {
+    claimedArrivals,
+    reservations: counts,
+    import: await readImportWork(db, hostId),
+  };
 }
 
-/** Refuses a mode change while any work counted by unfinishedModeWork remains. */
+async function readImportWork(
+  db: DatabaseExecutor,
+  hostId: string,
+): Promise<PdsImportWork> {
+  const imports = db.tables.pds_host_imports;
+  const [openImport] = await db.read("pds_host_imports", {
+    where: and(eq(imports.host_id, hostId), eq(imports.state, "open")),
+    limit: 1,
+  });
+  if (openImport) return "open";
+  const [host] = await db.read("pds_hosts", {
+    where: eq(db.tables.pds_hosts.id, hostId),
+    limit: 1,
+  });
+  return host?.import_state === "pending" ? "pending" : "none";
+}
+
+/**
+ * Refuses a mode change while any work counted by unfinishedModeWork remains.
+ * It refuses from that one result, so the operator report cannot drift from
+ * the guard.
+ */
 export async function assertNoUnfinishedModeWork(
   db: DatabaseExecutor,
   hostId: string,
 ): Promise<void> {
   const work = await unfinishedModeWork(db, hostId);
-  if (work.claimedArrivals || Object.values(work.reservations).some(Boolean))
+  if (
+    work.claimedArrivals ||
+    Object.values(work.reservations).some(Boolean) ||
+    work.import !== "none"
+  )
     throw new Error("PdsModeChangeBlocked");
-  const [host] = await db.read("pds_hosts", {
-    where: eq(db.tables.pds_hosts.id, hostId),
-    limit: 1,
-  });
-  if (host?.import_state === "pending") throw new Error("PdsModeChangeBlocked");
-  const [openImport] = await db.read("pds_host_imports", {
-    where: and(
-      eq(db.tables.pds_host_imports.host_id, hostId),
-      eq(db.tables.pds_host_imports.state, "open"),
-    ),
-    limit: 1,
-  });
-  if (openImport) throw new Error("PdsModeChangeBlocked");
 }

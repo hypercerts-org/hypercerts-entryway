@@ -10,6 +10,10 @@ const host = {
   serviceDid: "did:web:pds.example.test",
   publicUrl: "https://pds.example.test/",
   internalUrl: "https://pds-internal.example.test/",
+  readHostEligibility: async () => ({
+    onboardingMode: "existing-stock",
+    importState: "pending",
+  }),
 };
 
 const adminPassword = "super-secret-admin-password";
@@ -828,4 +832,46 @@ test("9. policy or credential mismatch rejects fail-closed with PdsVerifierPolic
   }
 
   assert.equal(calls.length, 0);
+});
+
+test("10. ineligible or missing hosts reject with PdsImportConflict before any admin call", async () => {
+  const ineligible = [
+    null,
+    { onboardingMode: "new", importState: "pending" },
+    { onboardingMode: "existing-stock", importState: "complete" },
+    { onboardingMode: "existing-stock", importState: "none" },
+  ];
+  for (const state of ineligible) {
+    const { transport, calls } = makeTransport(() => {
+      throw new Error("transport must not be called");
+    });
+    let resolved = 0;
+    const placement = makePlacement();
+    const resolveMigration = placement.resolveMigration;
+    placement.resolveMigration = async (...args) => {
+      resolved += 1;
+      return resolveMigration(...args);
+    };
+    await assert.rejects(
+      readImportAccountInfos({
+        placement,
+        registryVerifier,
+        registryTransport: transport,
+        ...host,
+        readHostEligibility: async () => state,
+        accounts: [
+          {
+            did: didFor("a"),
+            handle: "a.example.test",
+            email: "a@example.test",
+            emailConfirmedAt: null,
+            status: "active",
+          },
+        ],
+      }),
+      (error) => error.code === "PdsImportConflict",
+    );
+    assert.equal(calls.length, 0);
+    assert.equal(resolved, 0);
+  }
 });

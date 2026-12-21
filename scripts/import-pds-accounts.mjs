@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import {
+  MANIFEST_FORMAT_VERSION,
   computeManifestDigest,
   expectedAppPasswordSalt,
   isValidAtprotoScryptHash,
@@ -184,7 +185,18 @@ export function validateManifestPayload(rawJson) {
       "Export file must contain an accounts array and 64-char hex manifestDigest",
     );
   }
-  const accounts = parsed.accounts.map(projectImportAccount);
+  if (parsed.manifestVersion !== MANIFEST_FORMAT_VERSION) {
+    throw new Error(
+      `Unsupported export manifestVersion ${JSON.stringify(parsed.manifestVersion)}; this importer supports version ${MANIFEST_FORMAT_VERSION}`,
+    );
+  }
+  const accounts = parsed.accounts.map((item) => {
+    const projected = projectImportAccount(item);
+    if (!isValidProjectedAccount(projected)) {
+      throw new Error("Export file contains an invalid account record");
+    }
+    return projected;
+  });
   const computedDigest = computeManifestDigest(accounts);
   if (computedDigest !== parsed.manifestDigest) {
     throw new Error("Manifest digest mismatch");
@@ -257,16 +269,26 @@ function extractSafeIssueList(entries) {
   if (!Array.isArray(entries)) {
     return undefined;
   }
-  return entries.map((entry) => ({
-    did:
-      entry && typeof entry === "object" && typeof entry.did === "string"
-        ? entry.did
-        : "",
-    code:
-      entry && typeof entry === "object" && typeof entry.code === "string"
-        ? entry.code
-        : "UnknownError",
-  }));
+  return entries.map((entry) => {
+    const issue = {
+      did:
+        entry && typeof entry === "object" && typeof entry.did === "string"
+          ? entry.did
+          : null,
+      code:
+        entry && typeof entry === "object" && typeof entry.code === "string"
+          ? entry.code
+          : "UnknownError",
+    };
+    if (
+      entry &&
+      typeof entry === "object" &&
+      Number.isSafeInteger(entry.index)
+    ) {
+      issue.index = entry.index;
+    }
+    return issue;
+  });
 }
 
 function formatSafeHttpError(status, payload) {
@@ -611,6 +633,23 @@ export async function runImport({
     fetchImpl,
     sleepImpl,
   });
+
+  if (session.state === "completed" && !dryRun) {
+    return {
+      hostId,
+      revision,
+      importId: session.id,
+      dryRun: false,
+      batches: 0,
+      importedCount:
+        typeof session.importedCount === "number"
+          ? session.importedCount
+          : accounts.length,
+      verified: true,
+      state: "completed",
+      alreadyCompleted: true,
+    };
+  }
 
   const chunks = chunkImportAccounts({
     hostId,

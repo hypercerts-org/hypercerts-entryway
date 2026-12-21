@@ -2024,6 +2024,26 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   assert.equal(aSessionRes.status, 200);
   const aImportId = aSessionRes.json().id;
 
+  // A syntactically invalid DID is refused at the request boundary and is
+  // never echoed back or carried into live verification.
+  const malformedDid = "not-a-did@example.test";
+  const badDid = await xrpcCall(
+    bootstrapServer,
+    "POST",
+    "importPdsAccountBatch",
+    {
+      auth: basic,
+      body: {
+        hostId: "pds-a",
+        importId: aImportId,
+        dryRun: true,
+        accounts: [{ ...aAccounts[0], did: malformedDid }],
+      },
+    },
+  );
+  assert.equal(badDid.status, 400);
+  assert.equal(badDid.text.includes(malformedDid), false);
+
   // Batch size cap (> 50) & duplicate DID/handle rejected upfront before verifyPdsImportBatch
   const callsBeforeValidation = verifyCalls;
   const overCap = Array.from({ length: 51 }, (_, idx) =>
@@ -2210,6 +2230,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   assert.equal(liveOk.json().importedCount, 2);
   assert.deepEqual(liveOk.json().results, [
     {
+      index: 0,
       did: aConfirmed.did,
       outcome: "imported",
       emailConfirmed: true,
@@ -2217,6 +2238,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
       errorCode: null,
     },
     {
+      index: 1,
       did: aUnconfirmed.did,
       outcome: "imported",
       emailConfirmed: false,
@@ -2268,8 +2290,6 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     unconfirmed: 1,
     bound: 1,
     unbound: 1,
-    conflict: 0,
-    invalid: 0,
   });
 
   const activated = await xrpcCall(
@@ -2415,7 +2435,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   assert.equal(batchConflict.status, 409);
   assert.equal(batchConflict.json().error, "PdsImportBatchConflict");
   assert.deepEqual(batchConflict.json().conflicts, [
-    { did: conflictingAccount.did, code: "HandleNotAvailable" },
+    { did: conflictingAccount.did, code: "HandleNotAvailable", index: 0 },
   ]);
   assert.equal(
     batchConflict.text.includes("conflict-secret@example.test"),
@@ -2456,6 +2476,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   assert.equal(bBatchOk.json().importedCount, 2);
   assert.deepEqual(bBatchOk.json().results, [
     {
+      index: 0,
       did: bConfirmed.did,
       outcome: "imported",
       emailConfirmed: true,
@@ -2463,6 +2484,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
       errorCode: null,
     },
     {
+      index: 1,
       did: bUnconfirmed.did,
       outcome: "imported",
       emailConfirmed: false,
@@ -2506,8 +2528,6 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     unconfirmed: 1,
     bound: 2,
     unbound: 0,
-    conflict: 0,
-    invalid: 0,
   });
 
   // PdsDetail SSR after completion shows counts and enables the Enable placement button

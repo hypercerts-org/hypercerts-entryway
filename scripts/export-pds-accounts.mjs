@@ -15,6 +15,9 @@ import { isValidDid, isValidHandle } from "@atproto/syntax";
 import Database from "better-sqlite3";
 import { z } from "zod";
 
+/** Version of the export file format that the importer accepts. */
+export const MANIFEST_FORMAT_VERSION = 1;
+
 const PLC_SUFFIX_RE = /^[a-z2-7]{24}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -399,6 +402,7 @@ function attachSqliteCredentials(
 function finalizeExport({
   serviceDid,
   publicUrl,
+  source,
   candidateRows,
   initialSummary,
   includePasswords = false,
@@ -425,6 +429,8 @@ function finalizeExport({
   summary.total = accounts.length;
   const manifestDigest = computeManifestDigest(accounts);
   return {
+    manifestVersion: MANIFEST_FORMAT_VERSION,
+    source,
     serviceDid,
     publicUrl,
     exportedAt: new Date().toISOString(),
@@ -468,6 +474,7 @@ export function exportAccountsFromSqlite({
   return finalizeExport({
     serviceDid,
     publicUrl: normalizedPublicUrl,
+    source: "sqlite",
     candidateRows: rows,
     initialSummary: createEmptySummary(),
     includePasswords,
@@ -656,9 +663,8 @@ export async function exportAccountsFromPdsHttp({
     );
   }
 
-  const rawPublicUrl =
-    publicUrl ?? describeServerData?.publicUrl ?? parsedPdsUrl.origin;
-  const parsedPublicUrl = validateHttpUrl(rawPublicUrl, "--public-url");
+  // --pds-url is usually an internal address, so the public URL is never inferred.
+  const parsedPublicUrl = validateHttpUrl(publicUrl, "--public-url");
   const resolvedPublicUrl =
     parsedPublicUrl.pathname === "/"
       ? parsedPublicUrl.origin
@@ -677,6 +683,7 @@ export async function exportAccountsFromPdsHttp({
   return finalizeExport({
     serviceDid: resolvedServiceDid,
     publicUrl: resolvedPublicUrl,
+    source: "pds-http",
     candidateRows,
     initialSummary: summary,
   });
@@ -807,6 +814,11 @@ function validateExportOptions(flags, booleans) {
   }
   const serviceDid = flags.get("--service-did");
   const publicUrl = flags.get("--public-url");
+  if (pdsUrl && !publicUrl) {
+    throw new Error(
+      "--pds-url mode requires --public-url (the PDS's public origin, not the internal --pds-url address)",
+    );
+  }
   if (sqlitePath) {
     if (!serviceDid || !publicUrl) {
       throw new Error(
@@ -842,7 +854,12 @@ function printExportUsage() {
     [
       "Usage:",
       "  node scripts/export-pds-accounts.mjs --sqlite <path> --service-did <did> --public-url <url> --out <path> [--include-passwords] [--include-app-passwords]",
-      "  node scripts/export-pds-accounts.mjs --pds-url <url> [--admin-password-env PDS_ADMIN_PASSWORD] [--service-did <did>] [--public-url <url>] --out <path>",
+      "  node scripts/export-pds-accounts.mjs --pds-url <url> --public-url <url> [--admin-password-env PDS_ADMIN_PASSWORD] [--service-did <did>] --out <path>",
+      "",
+      "Prefer --sqlite: it applies the takedown and pending-deletion exclusions exactly.",
+      "--pds-url cannot see takedownRef/deleteAfter (the admin API does not expose them), so",
+      "takedown/deleting accounts are excluded only when listRepos reports them as such.",
+      "Review the export before importing.",
       "",
     ].join("\n"),
   );
@@ -881,6 +898,11 @@ async function runCli(argv) {
     });
   }
 
+  if (result.source === "pds-http") {
+    process.stderr.write(
+      "warning: HTTP export cannot see takedownRef/deleteAfter; exclusions are best-effort. Use --sqlite for exact exclusions.\n",
+    );
+  }
   const out = writeExportFileAtomic(options.outPath, result);
   if (options.includePasswords || options.includeAppPasswords) {
     process.stderr.write(
