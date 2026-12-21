@@ -1709,13 +1709,8 @@ JS
     run_existing_import pds3 "$existing_pds_tmp/exports/pds3-import.json" --batch-size 2
     run_existing_browser assert-pds3-import
     # A second run of the finished import must not import again: the start
-    # replays the completed session and the batch step is refused.
-    if run_existing_import pds3 "$existing_pds_tmp/exports/pds3-rerun.json" --batch-size 2 2> "$existing_pds_tmp/exports/pds3-rerun.err"; then
-      echo 'Re-running a completed pds3 import must fail' >&2
-      exit 1
-    fi
-    grep -q PdsImportConflict "$existing_pds_tmp/exports/pds3-rerun.err" \
-      || { echo 'Expected PdsImportConflict from the completed pds3 import re-run' >&2; exit 1; }
+    # replays the completed session and the importer sends no batches.
+    run_existing_import pds3 "$existing_pds_tmp/exports/pds3-rerun.json" --batch-size 2
     run_existing_browser assert-pds3-replay
 
     run_existing_browser activate

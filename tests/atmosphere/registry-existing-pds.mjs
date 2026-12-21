@@ -577,8 +577,6 @@ async function runAssertPds3Import() {
     unconfirmed: 1,
     bound: 3,
     unbound: 1,
-    conflict: 0,
-    invalid: 0,
   });
 
   const hostRes = await adminXrpc(config.issuer, auth, "getPdsHost", {
@@ -594,6 +592,12 @@ async function runAssertPds3Replay() {
   const config = await readJson(SERVICE_CONFIG_PATH);
   const auth = adminAuthHeader(config.adminPassword);
   const imported = await readJson(join(STATE_DIR, "exports/pds3-import.json"));
+  const rerun = await readJson(join(STATE_DIR, "exports/pds3-rerun.json"));
+  assert.equal(rerun.importId, imported.importId);
+  assert.equal(rerun.alreadyCompleted, true);
+  assert.equal(rerun.batches, 0);
+  assert.equal(rerun.importedCount, 4);
+  assert.equal(rerun.state, "completed");
   const statusRes = await adminXrpc(config.issuer, auth, "getPdsImport", {
     method: "GET",
     params: { hostId: "pds3" },
@@ -603,7 +607,7 @@ async function runAssertPds3Replay() {
   assert.equal(statusRes.body.session?.state, "completed");
   assert.equal(statusRes.body.counts.imported, 4);
   console.log(
-    "assert-pds3-replay: re-run refused; session unchanged and completed",
+    "assert-pds3-replay: re-run sent no batches; session unchanged and completed",
   );
 }
 
@@ -698,8 +702,6 @@ async function assertPds2Imported(issuer, auth) {
     unconfirmed: 1,
     bound: 2,
     unbound: 0,
-    conflict: 0,
-    invalid: 0,
   });
 
   const hostRes = await adminXrpc(issuer, auth, "getPdsHost", {
