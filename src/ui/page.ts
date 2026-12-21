@@ -133,15 +133,18 @@ export function renderExperiencePage({
     policy.layout === "oauth"
       ? `<div class="auth-brandmark" aria-hidden="true">${assets?.brandmark}</div>`
       : "";
+  const service =
+    brand.id === "entryway"
+      ? "Entryway account service"
+      : `${escapeHtml(brand.name)} · Entryway`;
+  const identity = hypercerts
+    ? '<span class="hc-lockup" role="img" aria-label="Hypercerts"></span>'
+    : `<small>${service}</small>`;
   // The account layout's shell carries its own lockup and heading.
   const heading =
     policy.layout === "account"
       ? ""
-      : `${
-          hypercerts
-            ? '<span class="hc-lockup" role="img" aria-label="Hypercerts"></span>'
-            : `<small>${brand.id === "entryway" ? "Entryway account service" : `${escapeHtml(brand.name)} · Entryway`}</small>`
-        }<h1>${escapeHtml(title)}</h1>`;
+      : `${identity}<h1>${escapeHtml(title)}</h1>`;
   const attribution =
     policy.layout === "oauth" || policy.layout === "standalone"
       ? `<footer class="auth-attribution">Powered by <span role="img" aria-label="Certified">${assets?.wordmark}</span></footer>`
