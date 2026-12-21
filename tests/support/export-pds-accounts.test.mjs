@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -113,6 +121,19 @@ function runNodeCli(args, env = process.env) {
       resolvePromise({ status, stdout, stderr });
     });
   });
+}
+
+/** Reads a file through one descriptor so mode and content describe the same file. */
+function readPrivateFile(path) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    return {
+      mode: fstatSync(fd).mode & 0o777,
+      text: readFileSync(fd, "utf8"),
+    };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 test("canonicalJson and computeManifestDigest sort keys and ignore extra Plan 004 fields", () => {
@@ -268,10 +289,9 @@ test("SQLite export includes confirmed, unconfirmed, deactivated, shared-email a
     assert.equal(result.stdout.includes("@example.test"), false);
     assert.equal(result.stdout.includes("alice.example.test"), false);
 
-    const fileMode = statSync(outPath).mode & 0o777;
+    const { mode: fileMode, text: rawFile } = readPrivateFile(outPath);
     assert.equal(fileMode, 0o600);
 
-    const rawFile = readFileSync(outPath, "utf8");
     assert.equal(rawFile.includes("SCRYPT-DO-NOT-EXPORT"), false);
     assert.equal(rawFile.includes("passwordScrypt"), false);
 
@@ -435,7 +455,7 @@ test("HTTP --pds-url export paginates listRepos, chunks getAccountInfos by 100, 
     assert.equal(stdoutSummary.summary.total, 104);
     assert.equal(stdoutSummary.summary.skippedTakedown, 1);
     assert.equal(stdoutSummary.summary.skippedDeleting, 2);
-    assert.equal(statSync(outPath).mode & 0o777, 0o600);
+    assert.equal(readPrivateFile(outPath).mode, 0o600);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     await server.close();
@@ -531,7 +551,7 @@ test("parseExportArgs and writeExportFileAtomic enforce required flags and mode 
   try {
     const outPath = join(dir, "out.json");
     writeExportFileAtomic(outPath, { ok: true });
-    assert.equal(statSync(outPath).mode & 0o777, 0o600);
+    assert.equal(readPrivateFile(outPath).mode, 0o600);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -661,11 +681,12 @@ test("SQLite export supports --include-passwords and --include-app-passwords wit
     assert.match(pwRes.stderr, /0600/);
     assert.match(pwRes.stderr, /password hashes/i);
     assert.match(pwRes.stderr, /delete/i);
-    assert.equal(statSync(passwordsOut).mode & 0o777, 0o600);
+    const passwordsFile = readPrivateFile(passwordsOut);
+    assert.equal(passwordsFile.mode, 0o600);
     assert.equal(pwRes.stdout.includes(aliceMainHash), false);
     assert.equal(pwRes.stdout.includes(bobMainHash), false);
     assert.equal(pwRes.stdout.includes("@example.test"), false);
-    const pwExport = JSON.parse(readFileSync(passwordsOut, "utf8"));
+    const pwExport = JSON.parse(passwordsFile.text);
     assert.equal(pwExport.manifestDigest, metaExport.manifestDigest);
     assert.equal(pwExport.accounts[0].passwordScrypt, aliceMainHash);
     assert.equal(pwExport.accounts[0].appPasswords, undefined);
@@ -686,11 +707,12 @@ test("SQLite export supports --include-passwords and --include-app-passwords wit
     ]);
     assert.equal(appRes.status, 0, appRes.stderr);
     assert.match(appRes.stderr, /0600/);
-    assert.equal(statSync(appsOut).mode & 0o777, 0o600);
+    const appsFile = readPrivateFile(appsOut);
+    assert.equal(appsFile.mode, 0o600);
     assert.equal(appRes.stdout.includes(aliceCliHash), false);
     assert.equal(appRes.stdout.includes(aliceBotHash), false);
     assert.equal(appRes.stdout.includes("@example.test"), false);
-    const appsExport = JSON.parse(readFileSync(appsOut, "utf8"));
+    const appsExport = JSON.parse(appsFile.text);
     assert.equal(appsExport.manifestDigest, metaExport.manifestDigest);
     assert.equal(appsExport.accounts[0].passwordScrypt, undefined);
     assert.deepEqual(appsExport.accounts[0].appPasswords, [
@@ -725,10 +747,11 @@ test("SQLite export supports --include-passwords and --include-app-passwords wit
     ]);
     assert.equal(bothRes.status, 0, bothRes.stderr);
     assert.match(bothRes.stderr, /0600/);
-    assert.equal(statSync(bothOut).mode & 0o777, 0o600);
+    const bothFile = readPrivateFile(bothOut);
+    assert.equal(bothFile.mode, 0o600);
     assert.equal(bothRes.stdout.includes(aliceMainHash), false);
     assert.equal(bothRes.stdout.includes(aliceCliHash), false);
-    const bothExport = JSON.parse(readFileSync(bothOut, "utf8"));
+    const bothExport = JSON.parse(bothFile.text);
     assert.equal(bothExport.manifestDigest, metaExport.manifestDigest);
     assert.equal(bothExport.accounts[0].passwordScrypt, aliceMainHash);
     assert.equal(bothExport.accounts[0].appPasswords.length, 2);
