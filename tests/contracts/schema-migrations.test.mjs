@@ -657,3 +657,318 @@ test("SQLite refuses pre-migrator and interrupted upgrades when foreign-key viol
     rawInterrupted.close();
   }
 });
+
+const previousReleaseIdentity = sha256("previous release schema");
+
+async function queryRaw(config, statement) {
+  if (config.backend === "sqlite") {
+    const db = new Database(config.path);
+    try {
+      return db.prepare(statement).all();
+    } finally {
+      db.close();
+    }
+  }
+  const client = new pg.Client({ connectionString: config.url });
+  await client.connect();
+  try {
+    return (await client.query(statement)).rows;
+  } finally {
+    await client.end();
+  }
+}
+
+// A database as a previous release left it: only the baseline migration is
+// applied and recorded, under an identity this release does not recognize.
+async function seedPreviousRelease(config) {
+  const { backend } = config;
+  const folder = `src/database/migrations/${backend}`;
+  const [baseline] = readMigrationFiles({ migrationsFolder: folder });
+  await runRawStatements(config, [
+    "CREATE TABLE schema_identity (version INTEGER PRIMARY KEY, identity TEXT NOT NULL)",
+    ...splitStatements(
+      readFileSync(`${folder}/${baseline.name}/migration.sql`, "utf8"),
+    ),
+    backend === "sqlite"
+      ? "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash text NOT NULL, created_at numeric, name text, applied_at TEXT)"
+      : "CREATE TABLE __drizzle_migrations (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint, name text, applied_at timestamp with time zone DEFAULT now())",
+    `INSERT INTO __drizzle_migrations (hash, created_at, name) VALUES ('${baseline.hash}', ${baseline.folderMillis}, '${baseline.name}')`,
+    "INSERT INTO authority_phase(id, phase, generation) VALUES (1, 'bootstrap', 1)",
+    `INSERT INTO schema_identity(version, identity) VALUES (1, '${previousReleaseIdentity}')`,
+  ]);
+}
+
+// Fails the identity update exactly like a stop between the migrator's commit
+// and the update would.
+const interruptIdentityUpdate = (config) =>
+  runRawStatements(
+    config,
+    config.backend === "sqlite"
+      ? [
+          "CREATE TRIGGER interrupt_identity BEFORE UPDATE ON schema_identity BEGIN SELECT RAISE(ABORT, 'interrupted before identity update'); END",
+        ]
+      : [
+          "CREATE FUNCTION interrupt_identity() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'interrupted before identity update'; END $$",
+          "CREATE TRIGGER interrupt_identity BEFORE UPDATE ON schema_identity FOR EACH ROW EXECUTE FUNCTION interrupt_identity()",
+        ],
+  );
+const restoreIdentityUpdate = (config) =>
+  runRawStatements(
+    config,
+    config.backend === "sqlite"
+      ? ["DROP TRIGGER interrupt_identity"]
+      : [
+          "DROP TRIGGER interrupt_identity ON schema_identity",
+          "DROP FUNCTION interrupt_identity()",
+        ],
+  );
+
+const currentHashFor = (backend) =>
+  sha256(readFileSync(`src/database/schema/${backend}.sql`, "utf8"));
+const orphanSession =
+  "INSERT INTO session(id, expiresAt, token, createdAt, updatedAt, userId) VALUES ('sess-orphan', 1900000000000, 'tok-orphan', 1700000000000, 1700000000000, 'usr-missing')";
+const triggerError = (e) =>
+  e.code !== "SchemaConflict" &&
+  String(e.cause?.message).includes("interrupted before identity update");
+const ledgerCount = async (config) =>
+  (await queryRaw(config, "SELECT id FROM __drizzle_migrations")).length;
+
+async function reachInterruptedState(config) {
+  await seedPreviousRelease(config);
+  await interruptIdentityUpdate(config);
+  await assert.rejects(() => openDatabase(config), triggerError);
+  await restoreIdentityUpdate(config);
+}
+
+test("restarting the new release completes a cutover interrupted after the migrations committed", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "entryway-cutover1-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = await freshDatabaseConfiguration(join(dir, "c.sqlite"));
+  const { backend } = config;
+  const count = readMigrationFiles({
+    migrationsFolder: `src/database/migrations/${backend}`,
+  }).length;
+  const currentHash = currentHashFor(backend);
+  await reachInterruptedState(config);
+  assert.equal(await ledgerCount(config), count);
+  assert.deepEqual(
+    await queryRaw(config, "SELECT identity FROM schema_identity"),
+    [{ identity: previousReleaseIdentity }],
+  );
+  assert.deepEqual(
+    await queryRaw(
+      config,
+      "SELECT version, from_identity, to_identity FROM schema_identity_cutover",
+    ),
+    [
+      {
+        version: 1,
+        from_identity: previousReleaseIdentity,
+        to_identity: currentHash,
+      },
+    ],
+  );
+  const db = await openDatabase(config);
+  await db.close();
+  assert.deepEqual(
+    await queryRaw(config, "SELECT identity FROM schema_identity"),
+    [{ identity: currentHash }],
+  );
+  assert.equal(await ledgerCount(config), count);
+  assert.deepEqual(
+    await queryRaw(config, "SELECT version FROM schema_identity_cutover"),
+    [],
+  );
+  const again = await openDatabase(config);
+  await again.close();
+});
+
+test("an identity that does not match a recorded cutover stays a SchemaConflict", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "entryway-cutover2-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const other = sha256("another identity");
+  const probe = await freshDatabaseConfiguration(join(dir, "probe.sqlite"));
+  const currentHash = currentHashFor(probe.backend);
+  const P = previousReleaseIdentity;
+  const ins = (f, to) =>
+    `INSERT INTO schema_identity_cutover(version, from_identity, to_identity) VALUES (1, '${f}', '${to}')`;
+  const setId = (id) =>
+    `UPDATE schema_identity SET identity = '${id}' WHERE version = 1`;
+  const extra = `INSERT INTO __drizzle_migrations (hash, created_at, name) VALUES ('${"e".repeat(64)}', 1, 'extra')`;
+  const cases = {
+    a: [setId("0".repeat(64))],
+    b: [setId(P), ins(other, currentHash)],
+    c: [setId(P), ins(P, other)],
+    d: [
+      setId(P),
+      ins(P, currentHash),
+      `UPDATE __drizzle_migrations SET hash = '${"f".repeat(64)}' WHERE id = 1`,
+    ],
+    e: [setId(P), ins(P, currentHash), extra],
+  };
+  for (const [name, statements] of Object.entries(cases)) {
+    const config = await freshDatabaseConfiguration(
+      join(dir, `${name}.sqlite`),
+    );
+    const db = await openDatabase(config);
+    await db.close();
+    await runRawStatements(config, statements);
+    const snapshot = async () => [
+      await queryRaw(config, "SELECT * FROM schema_identity"),
+      await queryRaw(config, "SELECT * FROM schema_identity_cutover"),
+    ];
+    const before = await snapshot();
+    await assert.rejects(
+      () => openDatabase(config),
+      { code: "SchemaConflict" },
+      name,
+    );
+    assert.deepEqual(await snapshot(), before, name);
+  }
+});
+
+test("an unfinished cutover recorded by an earlier attempt is overwritten and cleared", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "entryway-cutover3-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = await freshDatabaseConfiguration(join(dir, "stale.sqlite"));
+  const other = sha256("another identity");
+  await seedPreviousRelease(config);
+  await runRawStatements(config, [
+    "CREATE TABLE schema_identity_cutover (version INTEGER PRIMARY KEY, from_identity TEXT NOT NULL, to_identity TEXT NOT NULL)",
+    `INSERT INTO schema_identity_cutover(version, from_identity, to_identity) VALUES (1, '${previousReleaseIdentity}', '${other}')`,
+  ]);
+  const db = await openDatabase(config);
+  await db.close();
+  assert.deepEqual(
+    await queryRaw(config, "SELECT identity FROM schema_identity"),
+    [{ identity: currentHashFor(config.backend) }],
+  );
+  assert.deepEqual(
+    await queryRaw(config, "SELECT version FROM schema_identity_cutover"),
+    [],
+  );
+});
+
+test("a cutover interrupted from the PR #102 ledger is finished by restarting", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "entryway-cutover4-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = await freshDatabaseConfiguration(join(dir, "pr102.sqlite"));
+  const backend = config.backend;
+  const migrations = readMigrationFiles({
+    migrationsFolder: `src/database/migrations/${backend}`,
+  });
+  const pr102ExportedIdentity =
+    backend === "sqlite"
+      ? "95def1b10da9cba740ca7fe57ca8093c48ff9fead5ce161f826c3566273ec9b3"
+      : "7e98da4259e81f867dbe3178e463a29e12ead3e6dee139ae9471fc6f54852926";
+  const pr102Ddls = migrations
+    .slice(0, 3)
+    .flatMap((m) =>
+      splitStatements(
+        readFileSync(
+          `src/database/migrations/${backend}/${m.name}/migration.sql`,
+          "utf8",
+        ),
+      ),
+    );
+  const entries =
+    backend === "sqlite"
+      ? [
+          {
+            name: "20261209095345_baseline",
+            hash: "1fb66f2d39d0c8fe435014fa16417e86a0539fbc8fa4841e8ba8c934825a43c6",
+            createdAt: 1796810025000,
+          },
+          {
+            name: "20261209095348_admin_interface",
+            hash: "2caebf599c3bba949615bee9e384638c8dcae3c92900d7adffb0832fd1033d2d",
+            createdAt: 1796810028000,
+          },
+        ]
+      : [
+          {
+            name: "20261209095346_baseline",
+            hash: "c9f51408aa9eae2d6a41772af9df82a191e2dba46054c8292cba79be54a9b8ec",
+            createdAt: 1796810026000,
+          },
+          {
+            name: "20261209095349_admin_interface",
+            hash: "f50e2d7b5bdc8a54f4a23e65b6e674e87a73101cfc6654081ecca95e53403b98",
+            createdAt: 1796810029000,
+          },
+        ];
+  const ledgerDdl =
+    backend === "sqlite"
+      ? "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash text NOT NULL, created_at numeric, name text, applied_at TEXT)"
+      : "CREATE TABLE __drizzle_migrations (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint, name text, applied_at timestamp with time zone DEFAULT now())";
+  const ledgerInsert =
+    backend === "sqlite"
+      ? `INSERT INTO __drizzle_migrations ("hash", "created_at", "name", "applied_at") VALUES ('${entries[0].hash}', ${entries[0].createdAt}, '${entries[0].name}', '2026-12-09T10:28:57.000Z'), ('${entries[1].hash}', ${entries[1].createdAt}, '${entries[1].name}', '2026-12-09T10:28:57.000Z')`
+      : `INSERT INTO __drizzle_migrations ("hash", "created_at", "name") VALUES ('${entries[0].hash}', ${entries[0].createdAt}, '${entries[0].name}'), ('${entries[1].hash}', ${entries[1].createdAt}, '${entries[1].name}')`;
+  await runRawStatements(config, [
+    "CREATE TABLE schema_identity (version INTEGER PRIMARY KEY, identity TEXT NOT NULL)",
+    ...pr102Ddls,
+    "INSERT INTO authority_phase(id, phase, generation) VALUES (1, 'registry-serving', 2)",
+    `INSERT INTO schema_identity(version, identity) VALUES (1, '${pr102ExportedIdentity}')`,
+    ledgerDdl,
+    ledgerInsert,
+    "INSERT INTO admins(did, added_by_did, created_at) VALUES ('did:plc:pr102admin12345678901234', NULL, 1796810029000)",
+    "INSERT INTO pds_hosts(id, revision, configured_order, association, lifecycle, lifecycle_version, active_revision, staged_revision) VALUES ('pds-pr102', 1, 10, 'associated', 'enabled', 1, 1, 1)",
+    "INSERT INTO accounts(did, email, handle, pds_id, status, data, sequence, hosting_generation) VALUES ('did:plc:pr102user123456789012345', 'pr102@example.test', 'pr102.test', 'pds-pr102', 'active', '{}', 1, 3)",
+  ]);
+  await interruptIdentityUpdate(config);
+  await assert.rejects(() => openDatabase(config), triggerError);
+  await restoreIdentityUpdate(config);
+  const db = await openDatabase(config);
+  await db.close();
+  assert.deepEqual(
+    await queryRaw(config, "SELECT identity FROM schema_identity"),
+    [{ identity: currentHashFor(backend) }],
+  );
+  assert.deepEqual(
+    await queryRaw(config, "SELECT version FROM schema_identity_cutover"),
+    [],
+  );
+});
+
+test("a recorded cutover still refuses to finish while foreign-key violations exist", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "entryway-cutover5-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = await freshDatabaseConfiguration(join(dir, "fk.sqlite"));
+  if (config.backend !== "sqlite") {
+    t.skip("SQLite-only");
+    return;
+  }
+  await reachInterruptedState(config);
+  await runRawStatements(config, [
+    "PRAGMA foreign_keys = OFF",
+    orphanSession,
+    "PRAGMA foreign_keys = ON",
+  ]);
+  await assert.rejects(() => openDatabase(config), {
+    code: "SchemaConflict",
+    message: "Database foreign key check failed",
+  });
+  assert.deepEqual(
+    await queryRaw(config, "SELECT identity FROM schema_identity"),
+    [{ identity: previousReleaseIdentity }],
+  );
+  assert.equal(
+    (await queryRaw(config, "SELECT version FROM schema_identity_cutover"))
+      .length,
+    1,
+  );
+  await runRawStatements(config, [
+    "DELETE FROM session WHERE id = 'sess-orphan'",
+  ]);
+  const db = await openDatabase(config);
+  await db.close();
+  assert.deepEqual(
+    await queryRaw(config, "SELECT identity FROM schema_identity"),
+    [{ identity: currentHashFor("sqlite") }],
+  );
+  assert.deepEqual(
+    await queryRaw(config, "SELECT version FROM schema_identity_cutover"),
+    [],
+  );
+});

@@ -1046,18 +1046,52 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
       throw error;
     }
   };
+  // Bookkeeping for an upgrade in flight. Drizzle commits the migrations in its
+  // own transaction, so a stop before schema_identity is advanced would leave a
+  // complete ledger under a foreign-looking identity. The release records what
+  // it upgrades from before migrating; the complete-ledger branch of
+  // upgradeExistingSchema accepts a differing identity only for a matching record.
+  const recordCutoverIntent = async (
+    current: Context,
+    fromIdentity: string,
+  ) => {
+    await current.execute(
+      sql`INSERT INTO schema_identity_cutover(version, from_identity, to_identity) VALUES (1, ${fromIdentity}, ${identity}) ON CONFLICT (version) DO UPDATE SET from_identity = excluded.from_identity, to_identity = excluded.to_identity`,
+      "run",
+    );
+  };
+  const cutoverWasRecorded = async (
+    current: Context,
+    currentIdentity: string,
+  ): Promise<boolean> => {
+    const rows = (
+      await current.execute(
+        sql`SELECT from_identity, to_identity FROM schema_identity_cutover WHERE version = 1`,
+        "all",
+      )
+    ).rows as { from_identity: string; to_identity: string }[];
+    return (
+      rows.length === 1 &&
+      rows[0]?.from_identity === currentIdentity &&
+      rows[0]?.to_identity === identity
+    );
+  };
   const upgradeExistingSchema = async (
     current: Context,
     currentIdentity: string,
     pgSchema?: string,
   ) => {
+    const migrateRecordingIntent = async () => {
+      await recordCutoverIntent(current, currentIdentity);
+      await runDrizzleMigrate(current, pgSchema);
+    };
     const applied = await readAppliedDrizzleMigrations(current, pgSchema);
     const seedCount = preMigratorSeedCount(currentIdentity);
     if (!applied?.length) {
       if (seedCount === null) throw schemaConflict();
       await assertSqliteForeignKeysClean(current);
       await writeMigrationRecords(current, seedCount, false, pgSchema);
-      await runDrizzleMigrate(current, pgSchema);
+      await migrateRecordingIntent();
     } else if (
       currentIdentity === pr102ExportedIdentity &&
       localMigrations.length > 3 &&
@@ -1065,23 +1099,39 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
     ) {
       await assertSqliteForeignKeysClean(current);
       await writeMigrationRecords(current, 3, true, pgSchema);
-      await runDrizzleMigrate(current, pgSchema);
+      await migrateRecordingIntent();
     } else if (applied.length === localMigrations.length) {
       // Allow completing an interrupted baseline upgrade whose migrations
-      // committed before schema_identity was updated; still reject tampered IDs
-      // and SQLite foreign-key violations.
+      // committed before schema_identity was updated, or an upgrade whose
+      // recorded intent matches; still reject tampered IDs and SQLite
+      // foreign-key violations.
       assertAppliedMigrationsMatch(applied, "exact");
-      if (seedCount === null) throw schemaConflict();
+      if (
+        seedCount === null &&
+        !(await cutoverWasRecorded(current, currentIdentity))
+      )
+        throw schemaConflict();
       await assertSqliteForeignKeysClean(current);
     } else {
       assertAppliedMigrationsMatch(applied, "strict-prefix");
       await assertSqliteForeignKeysClean(current);
-      await runDrizzleMigrate(current, pgSchema);
+      await migrateRecordingIntent();
     }
-    await current.execute(
-      sql`UPDATE schema_identity SET identity = ${identity} WHERE version = 1 AND identity = ${currentIdentity}`,
-      "run",
-    );
+    await current.execute(sql`BEGIN`, "run");
+    try {
+      await current.execute(
+        sql`UPDATE schema_identity SET identity = ${identity} WHERE version = 1 AND identity = ${currentIdentity}`,
+        "run",
+      );
+      await current.execute(
+        sql`DELETE FROM schema_identity_cutover WHERE version = 1`,
+        "run",
+      );
+      await current.execute(sql`COMMIT`, "run");
+    } catch (error) {
+      await current.execute(sql`ROLLBACK`, "run").catch(() => {});
+      throw error;
+    }
   };
   const reconcileExistingDatabase = async (
     current: Context,
@@ -1134,6 +1184,10 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
       try {
         await current.execute(
           sql`CREATE TABLE IF NOT EXISTS schema_identity (version INTEGER PRIMARY KEY, identity TEXT NOT NULL)`,
+          "run",
+        );
+        await current.execute(
+          sql`CREATE TABLE IF NOT EXISTS schema_identity_cutover (version INTEGER PRIMARY KEY, from_identity TEXT NOT NULL, to_identity TEXT NOT NULL)`,
           "run",
         );
         const existing = (
