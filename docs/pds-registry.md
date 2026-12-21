@@ -441,6 +441,7 @@ A mode change is any successor whose `stagedIncomingMigration` differs from the 
 
 - Both `stage-successor` and `promote` fail with `PdsModeChangeBlocked` (HTTP 409) while any unfinished work targets the host: a claimed incoming migration, a reserved or dispatched incoming-arrival reservation, an external import, a managed move whose destination is this host, a signup, or a standalone signing-key reservation whose operation is incomplete.
 - Managed moves whose source is this host are not counted in this block and are stranded as pinned work upon promotion.
+- **Unfinished import blocks every successor.** An existing-stock host whose import has not completed (`unfinished.import` is `open` or `pending`) refuses `stage-successor` and `promote` with `PdsModeChangeBlocked` for any change, including a credential-only one. The import session and the accounts it committed are pinned to the serving revision, so a promotion would leave the session unable to take another batch, complete or cancel. Complete the import first; cancelling an import before any account commits closes the session but leaves the host's import pending, so successors stay refused until a later import completes.
 - Once unfinished work finishes, the mode change succeeds. Any unclaimed incoming offer prepared under the old revision fails with `ArrivalDestinationChanged`; the user prepares the arrival again once the host is healthy under the new revision.
 
 ### Saved work and revision pinning

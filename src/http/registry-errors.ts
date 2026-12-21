@@ -57,7 +57,7 @@ const mappedErrors: ReadonlyArray<readonly [string, RegistryErrorResponse]> = [
     [
       409,
       "PdsModeChangeBlocked",
-      "Unfinished work on this host blocks a mode change",
+      "Unfinished work on this host blocks this change",
     ],
   ],
   [
