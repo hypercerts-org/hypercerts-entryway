@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Verify a batch of accounts against the live PDS and import it, or only verify it when dryRun is true. A failed verification or conflicting batch answers 409 with a mismatches or conflicts array of importDiagnostic items beside error and message.",
+      "description": "Verify a batch of accounts against the live PDS and import it, or only verify it when dryRun is true. When dryRun is false, a failed verification or conflicting batch answers 409 with a mismatches or conflicts array of importDiagnostic items beside error and message. When dryRun is true, a failed verification answers 200 with verified false and the mismatches, so callers must inspect verified.",
       "input": {
         "encoding": "application/json",
         "schema": {

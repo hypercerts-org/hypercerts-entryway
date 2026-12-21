@@ -30,7 +30,17 @@
             }
           }
         }
-      }
+      },
+      "errors": [
+        {
+          "name": "InvalidHandle",
+          "description": "The handle is not a valid AT Protocol handle."
+        },
+        {
+          "name": "HandleNotFound",
+          "description": "No account was found for the handle."
+        }
+      ]
     }
   }
 }

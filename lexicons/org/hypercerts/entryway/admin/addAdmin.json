@@ -44,6 +44,14 @@
           "name": "AdminAlreadyExists"
         },
         {
+          "name": "InvalidHandle",
+          "description": "The handle is not a valid AT Protocol handle."
+        },
+        {
+          "name": "HandleNotFound",
+          "description": "No account was found for the handle."
+        },
+        {
           "name": "InvalidCsrf",
           "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
         }

@@ -283,19 +283,8 @@
         "notices": {
           "type": "array",
           "items": {
-            "type": "object",
-            "required": ["phase", "role", "state"],
-            "properties": {
-              "phase": {
-                "type": "string"
-              },
-              "role": {
-                "type": "string"
-              },
-              "state": {
-                "type": "string"
-              }
-            }
+            "type": "ref",
+            "ref": "#incidentNotice"
           },
           "description": "Operator notification state per phase and role."
         }
@@ -463,21 +452,8 @@
           "description": "Stored policy, or null before the first transition."
         },
         "intended": {
-          "type": "object",
-          "description": "Policy this node's configuration intends, or null.",
-          "required": ["revision", "fingerprint"],
-          "properties": {
-            "revision": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "fingerprint": {
-              "type": "string",
-              "description": "Lowercase hexadecimal SHA-256 digest.",
-              "minLength": 64,
-              "maxLength": 64
-            }
-          }
+          "type": "ref",
+          "ref": "#verifierPolicyStatusIntended"
         },
         "authorized": {
           "type": "boolean",
@@ -495,64 +471,8 @@
       "required": ["manifest", "fingerprint"],
       "properties": {
         "manifest": {
-          "type": "object",
-          "description": "The configuration the operator applies to the PDS host.",
-          "required": [
-            "version",
-            "hostId",
-            "revision",
-            "serviceDid",
-            "publicUrl",
-            "internalUrl",
-            "order",
-            "stagedIncomingMigration",
-            "outboundCredentialVersion",
-            "inboundCredentialVersion",
-            "trust"
-          ],
-          "properties": {
-            "version": {
-              "type": "integer"
-            },
-            "hostId": {
-              "type": "string",
-              "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
-              "minLength": 1,
-              "maxLength": 128
-            },
-            "revision": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "serviceDid": {
-              "type": "string",
-              "format": "did"
-            },
-            "publicUrl": {
-              "type": "string",
-              "format": "uri"
-            },
-            "internalUrl": {
-              "type": "string",
-              "format": "uri"
-            },
-            "order": {
-              "type": "integer"
-            },
-            "stagedIncomingMigration": {
-              "type": "boolean"
-            },
-            "outboundCredentialVersion": {
-              "type": "integer"
-            },
-            "inboundCredentialVersion": {
-              "type": "integer"
-            },
-            "trust": {
-              "type": "ref",
-              "ref": "#publicTrust"
-            }
-          }
+          "type": "ref",
+          "ref": "#manifestEnvelopeManifest"
         },
         "fingerprint": {
           "type": "string",
@@ -745,27 +665,8 @@
       ],
       "properties": {
         "placements": {
-          "type": "object",
-          "required": ["active", "deactivated", "provisioning", "other"],
-          "properties": {
-            "active": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "deactivated": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "provisioning": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "other": {
-              "type": "integer",
-              "description": "Rows whose status the report does not name.",
-              "minimum": 0
-            }
-          }
+          "type": "ref",
+          "ref": "#retirementBlockersPlacements"
         },
         "deletedAccounts": {
           "type": "integer",
@@ -777,129 +678,16 @@
           "minimum": 0
         },
         "operations": {
-          "type": "object",
-          "required": [
-            "claimedArrivals",
-            "reservations",
-            "outboundMoves",
-            "uncertainAttempts",
-            "drain",
-            "import"
-          ],
-          "properties": {
-            "claimedArrivals": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "reservations": {
-              "type": "ref",
-              "ref": "#modeWorkReservations"
-            },
-            "outboundMoves": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "uncertainAttempts": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "drain": {
-              "type": "string",
-              "knownValues": ["none", "active"]
-            },
-            "import": {
-              "type": "string",
-              "knownValues": ["none", "pending", "open"]
-            }
-          }
+          "type": "ref",
+          "ref": "#retirementBlockersOperations"
         },
         "retention": {
-          "type": "object",
-          "required": ["retainedSources", "reservedKeys", "released"],
-          "nullable": ["released"],
-          "properties": {
-            "retainedSources": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "reservedKeys": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "released": {
-              "type": "object",
-              "description": "The host's latest retention release, or null.",
-              "required": [
-                "releasedBy",
-                "releasedAt",
-                "obligations",
-                "current"
-              ],
-              "properties": {
-                "releasedBy": {
-                  "type": "string",
-                  "knownValues": ["operator"]
-                },
-                "releasedAt": {
-                  "type": "integer",
-                  "description": "Unix epoch milliseconds.",
-                  "minimum": 0
-                },
-                "obligations": {
-                  "type": "ref",
-                  "ref": "#retentionCounts"
-                },
-                "current": {
-                  "type": "boolean",
-                  "description": "The release's digest still matches the obligations that exist now."
-                }
-              }
-            }
-          }
+          "type": "ref",
+          "ref": "#retirementBlockersRetention"
         },
         "samples": {
-          "type": "object",
-          "description": "At most 20 DIDs each, ordered.",
-          "required": [
-            "placements",
-            "outboundMoves",
-            "retainedSources",
-            "departureHolds"
-          ],
-          "properties": {
-            "placements": {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "format": "did"
-              },
-              "maxLength": 20
-            },
-            "outboundMoves": {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "format": "did"
-              },
-              "maxLength": 20
-            },
-            "retainedSources": {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "format": "did"
-              },
-              "maxLength": 20
-            },
-            "departureHolds": {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "format": "did"
-              },
-              "maxLength": 20
-            }
-          }
+          "type": "ref",
+          "ref": "#retirementBlockersSamples"
         }
       }
     },
@@ -1000,37 +788,8 @@
           "minimum": 0
         },
         "counts": {
-          "type": "object",
-          "description": "Items per state, including states with none.",
-          "required": [
-            "pending",
-            "admitted",
-            "complete",
-            "cancelled",
-            "abandoned"
-          ],
-          "properties": {
-            "pending": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "admitted": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "complete": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "cancelled": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "abandoned": {
-              "type": "integer",
-              "minimum": 0
-            }
-          }
+          "type": "ref",
+          "ref": "#drainRunCounts"
         },
         "finishing": {
           "type": "integer",
@@ -1040,17 +799,8 @@
         "errors": {
           "type": "array",
           "items": {
-            "type": "object",
-            "required": ["did", "errorCode"],
-            "properties": {
-              "did": {
-                "type": "string",
-                "format": "did"
-              },
-              "errorCode": {
-                "type": "string"
-              }
-            }
+            "type": "ref",
+            "ref": "#drainError"
           },
           "maxLength": 50,
           "description": "At most 50 items that carry an error code, ordered by DID. Present when the run is read; absent from start and cancel answers."
@@ -1068,17 +818,8 @@
           "description": "The host's active run, else its latest; null when none."
         },
         "gate": {
-          "type": "object",
-          "description": "For an active run: whether moves can start right now. Null otherwise.",
-          "required": ["sourceReadable", "destinationEligible"],
-          "properties": {
-            "sourceReadable": {
-              "type": "boolean"
-            },
-            "destinationEligible": {
-              "type": "boolean"
-            }
-          }
+          "type": "ref",
+          "ref": "#drainStatusGate"
         }
       }
     },
@@ -1636,6 +1377,298 @@
           "type": "ref",
           "ref": "#importStatus",
           "description": "Account import status, or null where unavailable."
+        }
+      }
+    },
+    "incidentNotice": {
+      "type": "object",
+      "required": ["phase", "role", "state"],
+      "properties": {
+        "phase": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      }
+    },
+    "verifierPolicyStatusIntended": {
+      "type": "object",
+      "description": "Policy this node's configuration intends, or null.",
+      "required": ["revision", "fingerprint"],
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "fingerprint": {
+          "type": "string",
+          "description": "Lowercase hexadecimal SHA-256 digest.",
+          "minLength": 64,
+          "maxLength": 64
+        }
+      }
+    },
+    "manifestEnvelopeManifest": {
+      "type": "object",
+      "description": "The configuration the operator applies to the PDS host.",
+      "required": [
+        "version",
+        "hostId",
+        "revision",
+        "serviceDid",
+        "publicUrl",
+        "internalUrl",
+        "order",
+        "stagedIncomingMigration",
+        "outboundCredentialVersion",
+        "inboundCredentialVersion",
+        "trust"
+      ],
+      "properties": {
+        "version": {
+          "type": "integer"
+        },
+        "hostId": {
+          "type": "string",
+          "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "serviceDid": {
+          "type": "string",
+          "format": "did"
+        },
+        "publicUrl": {
+          "type": "string",
+          "format": "uri"
+        },
+        "internalUrl": {
+          "type": "string",
+          "format": "uri"
+        },
+        "order": {
+          "type": "integer"
+        },
+        "stagedIncomingMigration": {
+          "type": "boolean"
+        },
+        "outboundCredentialVersion": {
+          "type": "integer"
+        },
+        "inboundCredentialVersion": {
+          "type": "integer"
+        },
+        "trust": {
+          "type": "ref",
+          "ref": "#publicTrust"
+        }
+      }
+    },
+    "retirementBlockersPlacements": {
+      "type": "object",
+      "required": ["active", "deactivated", "provisioning", "other"],
+      "properties": {
+        "active": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "deactivated": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "provisioning": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "other": {
+          "type": "integer",
+          "description": "Rows whose status the report does not name.",
+          "minimum": 0
+        }
+      }
+    },
+    "retirementBlockersOperations": {
+      "type": "object",
+      "required": [
+        "claimedArrivals",
+        "reservations",
+        "outboundMoves",
+        "uncertainAttempts",
+        "drain",
+        "import"
+      ],
+      "properties": {
+        "claimedArrivals": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reservations": {
+          "type": "ref",
+          "ref": "#modeWorkReservations"
+        },
+        "outboundMoves": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "uncertainAttempts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "drain": {
+          "type": "string",
+          "knownValues": ["none", "active"]
+        },
+        "import": {
+          "type": "string",
+          "knownValues": ["none", "pending", "open"]
+        }
+      }
+    },
+    "retirementBlockersRetentionReleased": {
+      "type": "object",
+      "description": "The host's latest retention release, or null.",
+      "required": ["releasedBy", "releasedAt", "obligations", "current"],
+      "properties": {
+        "releasedBy": {
+          "type": "string",
+          "knownValues": ["operator"]
+        },
+        "releasedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "obligations": {
+          "type": "ref",
+          "ref": "#retentionCounts"
+        },
+        "current": {
+          "type": "boolean",
+          "description": "The release's digest still matches the obligations that exist now."
+        }
+      }
+    },
+    "retirementBlockersRetention": {
+      "type": "object",
+      "required": ["retainedSources", "reservedKeys", "released"],
+      "nullable": ["released"],
+      "properties": {
+        "retainedSources": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reservedKeys": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "released": {
+          "type": "ref",
+          "ref": "#retirementBlockersRetentionReleased"
+        }
+      }
+    },
+    "retirementBlockersSamples": {
+      "type": "object",
+      "description": "At most 20 DIDs each, ordered.",
+      "required": [
+        "placements",
+        "outboundMoves",
+        "retainedSources",
+        "departureHolds"
+      ],
+      "properties": {
+        "placements": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "did"
+          },
+          "maxLength": 20
+        },
+        "outboundMoves": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "did"
+          },
+          "maxLength": 20
+        },
+        "retainedSources": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "did"
+          },
+          "maxLength": 20
+        },
+        "departureHolds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "did"
+          },
+          "maxLength": 20
+        }
+      }
+    },
+    "drainRunCounts": {
+      "type": "object",
+      "description": "Items per state, including states with none.",
+      "required": ["pending", "admitted", "complete", "cancelled", "abandoned"],
+      "properties": {
+        "pending": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "admitted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "complete": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cancelled": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "abandoned": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "drainError": {
+      "type": "object",
+      "required": ["did", "errorCode"],
+      "properties": {
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "errorCode": {
+          "type": "string"
+        }
+      }
+    },
+    "drainStatusGate": {
+      "type": "object",
+      "description": "For an active run: whether moves can start right now. Null otherwise.",
+      "required": ["sourceReadable", "destinationEligible"],
+      "properties": {
+        "sourceReadable": {
+          "type": "boolean"
+        },
+        "destinationEligible": {
+          "type": "boolean"
         }
       }
     }

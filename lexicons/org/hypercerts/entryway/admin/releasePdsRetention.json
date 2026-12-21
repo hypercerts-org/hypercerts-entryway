@@ -32,26 +32,8 @@
               "ref": "org.hypercerts.entryway.admin.defs#retentionCounts"
             },
             "acknowledgements": {
-              "type": "object",
-              "required": [
-                "returnNoLongerPossible",
-                "operatorOwnsPdsDataAndBackups",
-                "spacesDataNotCarried"
-              ],
-              "properties": {
-                "returnNoLongerPossible": {
-                  "type": "boolean",
-                  "const": true
-                },
-                "operatorOwnsPdsDataAndBackups": {
-                  "type": "boolean",
-                  "const": true
-                },
-                "spacesDataNotCarried": {
-                  "type": "boolean",
-                  "const": true
-                }
-              }
+              "type": "ref",
+              "ref": "#acknowledgements"
             },
             "commandKey": {
               "type": "string",
@@ -82,6 +64,28 @@
           "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
         }
       ]
+    },
+    "acknowledgements": {
+      "type": "object",
+      "required": [
+        "returnNoLongerPossible",
+        "operatorOwnsPdsDataAndBackups",
+        "spacesDataNotCarried"
+      ],
+      "properties": {
+        "returnNoLongerPossible": {
+          "type": "boolean",
+          "const": true
+        },
+        "operatorOwnsPdsDataAndBackups": {
+          "type": "boolean",
+          "const": true
+        },
+        "spacesDataNotCarried": {
+          "type": "boolean",
+          "const": true
+        }
+      }
     }
   }
 }

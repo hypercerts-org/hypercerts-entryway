@@ -37,6 +37,10 @@
         },
         {
           "name": "ReauthenticationRequired"
+        },
+        {
+          "name": "PdsLifecycleIneligible",
+          "description": "The destination is enrolled but its lifecycle is not enabled."
         }
       ]
     }

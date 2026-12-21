@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Lexicons } from "@atproto/lexicon";
+import { Lexicons, parseLexiconDoc } from "@atproto/lexicon";
 
 export const lexiconsDirectory = fileURLToPath(
   new URL("../../lexicons", import.meta.url),
@@ -28,7 +28,7 @@ export function readLexiconDocuments(directory = lexiconsDirectory) {
 export function loadLexicons(directory = lexiconsDirectory) {
   const lexicons = new Lexicons();
   for (const { document } of readLexiconDocuments(directory))
-    lexicons.add(document);
+    lexicons.add(parseLexiconDoc(document));
   return lexicons;
 }
 

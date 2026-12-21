@@ -27,24 +27,8 @@
               "type": "array",
               "description": "Present for the whole pass: one item per operation that needed work.",
               "items": {
-                "type": "object",
-                "required": ["status"],
-                "properties": {
-                  "status": {
-                    "type": "string",
-                    "description": "Operation status, for example complete or pending."
-                  },
-                  "did": {
-                    "type": "string"
-                  },
-                  "id": {
-                    "type": "string"
-                  },
-                  "error": {
-                    "type": "string",
-                    "description": "Failure code of a pending operation."
-                  }
-                }
+                "type": "ref",
+                "ref": "#resultsItems"
               }
             },
             "observation": {
@@ -52,6 +36,26 @@
               "description": "Present when did was given: the departure observation for that account."
             }
           }
+        }
+      }
+    },
+    "resultsItems": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "Operation status, for example complete or pending."
+        },
+        "did": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string",
+          "description": "Failure code of a pending operation."
         }
       }
     }

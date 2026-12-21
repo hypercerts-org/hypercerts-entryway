@@ -61,6 +61,14 @@
           "name": "PdsRetirementBlocked"
         },
         {
+          "name": "PdsDrainConflict",
+          "description": "Enabling is refused while a drain run is active on the host."
+        },
+        {
+          "name": "PdsRetentionConflict",
+          "description": "Enabling is refused once the host's retention has been released."
+        },
+        {
           "name": "InvalidCsrf",
           "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
         }

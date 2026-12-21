@@ -17,62 +17,12 @@
           ],
           "properties": {
             "host": {
-              "type": "object",
-              "required": [
-                "hostId",
-                "serviceDid",
-                "publicUrl",
-                "internalUrl",
-                "order"
-              ],
-              "properties": {
-                "hostId": {
-                  "type": "string",
-                  "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
-                  "minLength": 1,
-                  "maxLength": 128
-                },
-                "serviceDid": {
-                  "type": "string",
-                  "format": "did"
-                },
-                "publicUrl": {
-                  "type": "string",
-                  "format": "uri",
-                  "maxLength": 2048
-                },
-                "internalUrl": {
-                  "type": "string",
-                  "format": "uri",
-                  "maxLength": 2048
-                },
-                "order": {
-                  "type": "integer",
-                  "description": "Placement order."
-                },
-                "stagedIncomingMigration": {
-                  "type": "boolean",
-                  "description": "Whether the revision accepts staged incoming migrations."
-                }
-              }
+              "type": "ref",
+              "ref": "#host"
             },
             "credentials": {
-              "type": "object",
-              "description": "Secrets; never returned and never logged.",
-              "properties": {
-                "outboundPassword": {
-                  "type": "string",
-                  "description": "Admin password Entryway presents to the PDS.",
-                  "minLength": 1,
-                  "maxLength": 2048
-                },
-                "inboundToken": {
-                  "type": "string",
-                  "description": "Callback token the PDS presents to Entryway.",
-                  "minLength": 1,
-                  "maxLength": 2048
-                }
-              }
+              "type": "ref",
+              "ref": "#credentials"
             },
             "expectedRevision": {
               "type": "integer",
@@ -116,6 +66,58 @@
           "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
         }
       ]
+    },
+    "host": {
+      "type": "object",
+      "required": ["hostId", "serviceDid", "publicUrl", "internalUrl", "order"],
+      "properties": {
+        "hostId": {
+          "type": "string",
+          "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "serviceDid": {
+          "type": "string",
+          "format": "did"
+        },
+        "publicUrl": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "internalUrl": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "order": {
+          "type": "integer",
+          "description": "Placement order."
+        },
+        "stagedIncomingMigration": {
+          "type": "boolean",
+          "description": "Whether the revision accepts staged incoming migrations."
+        }
+      }
+    },
+    "credentials": {
+      "type": "object",
+      "description": "Secrets; never returned and never logged.",
+      "properties": {
+        "outboundPassword": {
+          "type": "string",
+          "description": "Admin password Entryway presents to the PDS.",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "inboundToken": {
+          "type": "string",
+          "description": "Callback token the PDS presents to Entryway: the unpadded base64url encoding of 32 random bytes (43 characters). Omit it to carry the existing token forward on an associated host.",
+          "minLength": 43,
+          "maxLength": 43
+        }
+      }
     }
   }
 }

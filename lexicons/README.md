@@ -40,7 +40,7 @@ Conventions:
 
 The documents are hand-maintained; nothing generates TypeScript types from them, and `src/features/admin/types.ts` remains separate.
 
-- `tests/contracts/lexicons.test.mjs` loads every document with `@atproto/lexicon`, checks each path against its id, checks that the documents describe exactly the `org.hypercerts.entryway.*` routes the application mounts (name and query or procedure), and checks that every named error reaches clients under that name (`src/logging/request-event.ts` replaces any code it does not list with `RequestFailed`).
+- `tests/contracts/lexicons.test.mjs` parses every document with `@atproto/lexicon`'s strict `parseLexiconDoc` (the grammar its own tools apply, which `Lexicons.add` does not enforce; for example, no inline objects as properties or array items), checks each path against its id, checks that the documents describe exactly the `org.hypercerts.entryway.*` routes the application mounts (name and query or procedure), and checks that every named error reaches clients under that name (`src/logging/request-event.ts` replaces any code it does not list with `RequestFailed`).
 - `tests/contracts/admin-interface.test.mjs` checks the parameters, input and output of every successful administrator XRPC call, and the error name of every failed one, against these documents. It exercises 38 of the 40 `admin` methods; `reconcile` and `registerScopeReference` are called by the live contract suites.
 
 To add or change a method, edit its document, change the route, and make sure a test in that file calls it. A route with no document, or an answer that does not match its document, fails that file.

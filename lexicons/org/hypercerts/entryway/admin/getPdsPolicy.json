@@ -23,7 +23,13 @@
           "type": "ref",
           "ref": "org.hypercerts.entryway.admin.defs#verifierPolicyStatus"
         }
-      }
+      },
+      "errors": [
+        {
+          "name": "OperationConflict",
+          "description": "No host has this hostId."
+        }
+      ]
     }
   }
 }
