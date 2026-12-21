@@ -42,11 +42,19 @@ export const invalidAdminResponse = (method: string): DomainError =>
 /** The error a failed pinned admin read surfaces. The shared XRPC reader
  * copies an upstream failure's status, code and message into an `HttpError`
  * without the response validation a success reply gets, so an operator-run PDS
- * could place private text there. Every such failure becomes one stable
- * `AccountUnavailable` carrying no upstream text; transport failures that are
- * not `HttpError`s pass through unchanged. */
+ * could place private text there. The upstream status class alone picks one of
+ * two fixed errors that carry no upstream text: a 5xx is a source outage
+ * (`UpstreamUnavailable`, retryable) and any other status is an account
+ * problem (`AccountUnavailable`). Transport failures that are not
+ * `HttpError`s pass through unchanged. */
 export function adminReadFailure(error: unknown, method: string): unknown {
   if (!(error instanceof HttpError)) return error;
+  if (error.status >= 500)
+    return new DomainError(
+      "UpstreamUnavailable",
+      503,
+      `The source PDS is unavailable for ${method}`,
+    );
   return new DomainError(
     "AccountUnavailable",
     502,
