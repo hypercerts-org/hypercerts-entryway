@@ -34,6 +34,7 @@ import { pdsRegistryKeyStatus } from "./database/pds-registry-bootstrap.js";
 import { pdsPublicTrust } from "./features/pds-registry/trust.mjs";
 import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
 import { mountAdminFeature } from "./features/admin/index.js";
+import { mountBrandAssets } from "./ui/brand-assets.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
 import { createResendWebhookSettings } from "./database/drizzle/resend-webhook-settings.js";
@@ -147,6 +148,7 @@ export function createRegistryBootstrap({
       next(error);
     }
   });
+  mountBrandAssets(app);
   app.use("/admin/pds-registry", express.json({ limit: "64kb" }));
   app.use("/admin/pds-registry", (error, _req, _res, next) => {
     if (error.type === "entity.parse.failed")
