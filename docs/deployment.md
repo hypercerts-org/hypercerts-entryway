@@ -587,6 +587,7 @@ Entryway upgrades databases forward automatically, but fails closed with `Schema
 
 - **Symptom.** Deploy status shows `FAILED`, the previous deployment keeps serving, and logs contain `SchemaConflict` with `"Database schema does not match this application"`.
 - **Safe recovery (production).** Keep the compatible release running, or restore a database backup taken before the failed rollout. Never drop a production schema.
+- **Cutover interrupted after the migrations committed.** Restart the **same new** release; it completes the cutover by itself, so this case no longer ends in `SchemaConflict`. On SQLite only, if the foreign-key check still reports violations the restart is refused with "Database foreign key check failed": fix or remove the orphan rows reported by `PRAGMA foreign_key_check`, then restart. The previous release cannot start on the migrated database, so restoring the backup (losing later writes) remains the only way back. A database left interrupted by a build without this change has no recorded cutover and still needs the backup.
 - **Several nodes.** A node of an older release that is already running does not fail with `SchemaConflict`; it stays alive, answers `/_readyz` 503 and refuses requests until it is replaced. `SchemaConflict` appears only when a release starts.
 - **Reset (disposable environments only).** Drop and recreate the schema, then redeploy:
 
