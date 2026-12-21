@@ -1,6 +1,6 @@
 # Release Entryway
 
-Changesets tracks the single private `hypercerts-entryway` package. Each release is a versioned source tag `vX.Y.Z` and a GitHub Release. Releasing does not publish to npm, publish a container image, or deploy a service.
+Changesets tracks the single private `hypercerts-entryway` package. Each release is a versioned source tag `vX.Y.Z` and a GitHub Release. Candidate container images are published once per commit, from pushes to the `staging` branch, from release tags and from manual runs (see [Candidate images](#candidate-images)). Releasing does not publish to npm or deploy a service.
 
 ## Record a change
 
@@ -40,7 +40,7 @@ The `Release` workflow (`.github/workflows/release.yml`) uses the standard Hyper
 2. The workflow verifies the commit, then opens or updates a `prepare for release vX.Y.Z` pull request. That pull request updates `package.json`, both root versions in `package-lock.json`, and `CHANGELOG.md`, and removes the consumed notes.
 3. Review and merge the version pull request normally. Check that the lockfile diff changes only the root versions.
 4. The merge triggers the workflow again. It verifies the merged commit, checks that `package.json` and `package-lock.json` declare the same version, creates `vX.Y.Z`, confirms the tag resolves to the merged release commit, and pushes the tag.
-5. Use the [hypercerts-github-release skill](.agents/skills/hypercerts-github-release/SKILL.md) to create the GitHub Release from that validated tag with GitHub CLI generated notes. Review the generated notes for accurate operator impact before creating the release.
+5. Use the [hypercerts-github-release skill](.agents/skills/hypercerts-github-release/SKILL.md) to create the GitHub Release from that validated tag with GitHub CLI generated notes. Once the staging deployment workflow is live, do this only after the staging receipt for the tagged commit exists (see [Candidate images](#candidate-images)). Review the generated notes for accurate operator impact before creating the release.
 
 The workflow refuses a dispatch from any branch other than `main`. A run with no pending Changesets and an existing tag for the current version makes no changes.
 
@@ -56,6 +56,28 @@ git diff -- package.json package-lock.json CHANGELOG.md .changeset/
 ```
 
 Running `version` updates `package.json`, generates `CHANGELOG.md`, consumes the pending notes, and synchronizes the root version fields in `package-lock.json` with an offline, scripts-disabled npm lockfile update. Do not commit the preview; the Release workflow's pull request is the reviewed version change.
+
+## Candidate images
+
+The `staging` branch only ever points at a `main` commit and moves by fast-forward. A maintainer moves it with:
+
+```sh
+gh api -X PATCH repos/hypercerts-org/hypercerts-entryway/git/refs/heads/staging -f sha=<main commit> -F force=false
+```
+
+The `Candidate images` workflow (`.github/workflows/candidate.yml`) runs on each push to `staging`, on each `vX.Y.Z` tag the Release workflow pushes, and by hand. It builds or reuses both images (`entryway` and `ingress` under `ghcr.io/hypercerts-org/hypercerts-entryway/`) for that commit, records their digests and the schema triple in the run summary and the `candidate` artifact, and on a tag adds `:vX.Y.Z`. Each commit is built once; later runs reuse its images after verifying their build provenance. It refuses a commit that is not on `main`, a partial image set, and a release tag that already points at other images. It deploys nothing.
+
+To release:
+
+1. Merge the version pull request (commit M).
+2. Wait for the `vX.Y.Z` tag on M and its `Candidate images` run.
+3. Fast-forward `staging` to M. The run for that push reuses the images the tag run built.
+
+A `vX.Y.Z` image tag means the images of that source tag, not that they were approved. Deploying and promoting are done by workflows in the private infrastructure repository, not by this repository. Once the staging deployment workflow is live: staging deploys the images of the `staging` head, only a tagged commit that passed staging can be promoted to production by an approved person, and the release is promoted as a frozen artifact (the exact images staging tested, with no rebuild and no tag moved). From then on, create the GitHub Release only after the staging receipt for the tagged commit exists; it is then the record of what was promoted. Promote a release before fast-forwarding `staging` past it.
+
+If staging fails for a tagged commit, do not move the tag: add a withdrawal notice if a GitHub Release exists and release a corrective version.
+
+If a run refuses a candidate (a partial image set, or reused images that fail the provenance check), never push over the tags. Delete the package versions of that commit from the GitHub packages page (the `sha-<commit>` tags, and for an ingress image with a wrong `tree-<hash>` tag, that tag), then re-run the workflow for the same commit. A `vX.Y.Z` tag that points at the wrong images cannot be repaired: release a corrective version.
 
 ## Correct a release
 

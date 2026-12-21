@@ -1,6 +1,6 @@
 ---
 name: hypercerts-github-release
-description: Create and verify an Entryway GitHub Release with GitHub CLI generated notes after the reviewed Release workflow has created and validated its source tag. Use for source releases only, never image publishing or Railway deployment.
+description: Create and verify an Entryway GitHub Release with GitHub CLI generated notes after the reviewed Release workflow has created and validated its source tag. Use for source releases only, never Railway deployment.
 ---
 
 # Hypercerts GitHub Release
@@ -9,8 +9,9 @@ Read `AGENTS.md`, `RELEASING.md`, and `.github/workflows/release.yml` before act
 Use the `writing-changesets` skill if an operator-visible change needs a
 Changeset.
 
-A release is a source tag and GitHub Release only. It does not publish images,
-deploy services, or change a running Entryway.
+A release is a source tag and GitHub Release. The tag triggers the `Candidate images`
+workflow, which publishes images; neither deploys services or changes a running
+Entryway.
 
 ## Guardrails
 
@@ -59,7 +60,10 @@ deploy services, or change a running Entryway.
    node scripts/check-release-version.mjs --require-tag
    ```
 
-4. Confirm a GitHub Release does not already exist. Preview GitHub's generated
+4. Once the staging deployment workflow is live, create the GitHub Release only
+   after the infrastructure repository's staging receipt for the tagged commit
+   exists (the maintainer confirms it); the release is then the record of what is
+   promoted. Confirm a GitHub Release does not already exist. Preview GitHub's generated
    title and notes, then review them for accurate operator impact before the
    creation command:
 
@@ -87,5 +91,6 @@ deploy services, or change a running Entryway.
 ## Completion
 
 Report the source tag, target commit, GitHub Release URL, and successful Release
-workflow URL. State explicitly that no container publication or deployment was
-performed.
+workflow URL. State explicitly that no deployment was performed by this agent;
+the tag's candidate images are published by the `Candidate images` workflow, not
+by this procedure.

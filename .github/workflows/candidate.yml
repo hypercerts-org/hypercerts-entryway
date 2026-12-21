@@ -1,0 +1,406 @@
+name: Candidate images
+run-name: Candidate images for ${{ github.ref_name }}
+
+# One candidate per commit. A push to staging (a fast-forward pointer to a
+# main commit) or a manual run builds sha-<commit>; a release tag (pushed by
+# the Release workflow's app token) builds or reuses the same images and adds
+# the version tag. Nothing here deploys: the private infrastructure repository
+# promotes only a candidate whose commit carries a release tag.
+on:
+  push:
+    branches: [staging]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "Commit on main to build (default: the selected ref). Untagged, staging only."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# The group key is the source commit; the first step fails the run if the
+# commit it builds differs from this key.
+concurrency:
+  group: candidate-${{ inputs.revision || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # build provenance attestation
+      attestations: write
+    outputs:
+      candidate: ${{ steps.record.outputs.candidate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      # This job can publish packages, so it restores no Actions cache.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - name: Check the source revision
+        env:
+          REVISION_INPUT: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          # The checked-out commit; differs from GITHUB_SHA only for a manual
+          # run with a revision input.
+          source_revision="$(git rev-parse HEAD)"
+          [[ "$source_revision" =~ ^[0-9a-f]{40}$ ]]
+          # The concurrency group is keyed on this commit (for a tag push,
+          # GITHUB_SHA is the tagged commit, not the tag object); refuse a run
+          # whose commit differs, so two runs for one commit always serialize.
+          test "$source_revision" = "${REVISION_INPUT:-$GITHUB_SHA}"
+          # Nothing from the checkout runs before this: the commit must be on main.
+          git merge-base --is-ancestor "$source_revision" origin/main
+          version="$(node -p "require('./package.json').version")"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+            test "$GITHUB_REF" = "refs/tags/v$version"
+            node scripts/check-release-version.mjs --require-tag
+            release_tag="v$version"
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            # Push to staging: the branch must point at a main commit.
+            test "$GITHUB_REF" = refs/heads/staging
+            release_tag=""
+          else
+            [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/staging ]]
+            [[ -z "$REVISION_INPUT" || "$REVISION_INPUT" =~ ^[0-9a-f]{40}$ ]]
+            release_tag=""
+          fi
+          {
+            echo "SOURCE_REVISION=$source_revision"
+            echo "VERSION=$version"
+            echo "RELEASE_TAG=$release_tag"
+            echo "INGRESS_TREE=$(git rev-parse "HEAD:ingress")"
+            echo "CANDIDATE_ID=sha-$source_revision"
+          } >> "$GITHUB_ENV"
+      - name: Log in to GitHub Container Registry
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver: docker-container
+          # No Actions cache of any kind in this job, including the Buildx binary.
+          cache-binary: false
+      - name: Write the shared shell functions
+        run: |
+          cat > "$RUNNER_TEMP/candidate-lib.sh" <<'LIB'
+          set -euo pipefail
+          shopt -s inherit_errexit
+
+          SOURCE_URL="https://github.com/$GITHUB_REPOSITORY"
+          SIGNER_WORKFLOW="$GITHUB_REPOSITORY/.github/workflows/candidate.yml"
+
+          # Prints the digest when the tag exists and nothing when the registry
+          # says the manifest is absent, in its own wording for a missing tag
+          # (one line: "ERROR: <ref>: not found"). Any other failure (auth,
+          # network, rate limit, a longer message) is an error and never read
+          # as "absent".
+          existing() {
+            local out err
+            err="$(mktemp)"
+            if out="$(docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>"$err")"; then
+              rm -f "$err"
+              printf '%s' "$out"
+              return 0
+            fi
+            if [ "$(wc -l <"$err")" -le 1 ] && grep -qxE 'ERROR: [^[:space:]]+: (not found|manifest unknown|name unknown)' "$err"; then
+              rm -f "$err"
+              return 0
+            fi
+            cat "$err" >&2
+            rm -f "$err"
+            return 1
+          }
+
+          # compare/<base>...<head> prints "ahead" or "identical" when head
+          # contains base.
+          is_ancestor() {
+            local status
+            status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$1...$2" --jq .status)"
+            [ "$status" = ahead ] || [ "$status" = identical ]
+          }
+
+          # Verifies the attestation of an image and prints one "ref<TAB>commit"
+          # row per attestation. Every row must come from candidate.yml of this
+          # repository for an allowed ref, with an attested commit on main.
+          # The sourceRepository* certificate fields are the non-deprecated
+          # ones; the githubWorkflow* names are the fallback. Anything missing
+          # fails the check.
+          attested_rows() {
+            local image="$1" result rows ref commit
+            if ! result="$(gh attestation verify "oci://$image" --repo "$GITHUB_REPOSITORY" --signer-workflow "$SIGNER_WORKFLOW" --format json)"; then
+              echo "$image has no valid build provenance from $SIGNER_WORKFLOW" >&2
+              return 1
+            fi
+            rows="$(jq -r '.[].verificationResult.signature.certificate | [(.sourceRepositoryRef // .githubWorkflowRef // ""), (.sourceRepositoryDigest // .githubWorkflowSHA // "")] | @tsv' <<<"$result")" || return 1
+            [ -n "$rows" ] || { echo "$image: attestation lists no workflow ref and commit" >&2; return 1; }
+            while IFS=$'\t' read -r ref commit; do
+              [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "$image: unexpected attested commit" >&2; return 1; }
+              case "$ref" in
+                refs/heads/main | refs/heads/staging | refs/tags/v*) ;;
+                *) echo "$image was attested for ref $ref" >&2; return 1 ;;
+              esac
+              is_ancestor "$commit" main || { echo "$image was attested for $commit, which is not on main" >&2; return 1; }
+            done <<<"$rows"
+            printf '%s\n' "$rows"
+          }
+
+          # Entryway image: the attested commit A is the source revision S, or
+          # (a manual run on main or staging) a descendant of S.
+          verify_entryway_provenance() {
+            local rows ref commit
+            rows="$(attested_rows "$1")" || return 1
+            while IFS=$'\t' read -r ref commit; do
+              [ "$commit" = "$SOURCE_REVISION" ] && continue
+              case "$ref" in
+                refs/heads/main | refs/heads/staging) ;;
+                *) echo "$1 was attested for $commit, not $SOURCE_REVISION" >&2; return 1 ;;
+              esac
+              is_ancestor "$SOURCE_REVISION" "$commit" || { echo "$SOURCE_REVISION is not an ancestor of attested $commit" >&2; return 1; }
+            done <<<"$rows"
+          }
+
+          # Ingress image: reused across commits, so the attested commit only
+          # has to be on main (done in attested_rows). It is bound to the
+          # current ingress/ tree by the label its build wrote.
+          verify_ingress_provenance() {
+            attested_rows "$1" >/dev/null || return 1
+            docker pull --quiet "$1" >/dev/null || return 1
+            docker image inspect --format '{{json .Config}}' "$1" |
+              jq -e --arg t "$INGRESS_TREE" '(.Labels // {})["io.hypercerts.ingress-tree"] == $t' >/dev/null ||
+              { echo "$1 was not built from ingress tree $INGRESS_TREE" >&2; return 1; }
+          }
+
+          # The Entryway image carries the source revision in its config and a label.
+          check_entryway_bake() {
+            local config
+            docker pull --quiet "$1" >/dev/null || return 1
+            config="$(docker image inspect --format '{{json .Config}}' "$1")"
+            jq -e --arg s "$SOURCE_REVISION" '(.Env // []) | index("ENTRYWAY_REVISION=" + $s) != null' <<<"$config" >/dev/null &&
+              jq -e --arg s "$SOURCE_REVISION" '(.Labels // {})["org.opencontainers.image.revision"] == $s' <<<"$config" >/dev/null ||
+              { echo "$1 does not carry $SOURCE_REVISION as ENTRYWAY_REVISION and revision label" >&2; return 1; }
+          }
+
+          # build_image <name> <dockerfile> <extra docker build args...>; tags are
+          # in the arguments. Prints the pushed digest.
+          build_image() {
+            local name="$1" dockerfile="$2" metadata digest
+            shift 2
+            metadata="$(mktemp)"
+            docker buildx build \
+              --platform linux/amd64 \
+              --provenance=true \
+              --push \
+              --label "org.opencontainers.image.source=$SOURCE_URL" \
+              --label "org.opencontainers.image.revision=$SOURCE_REVISION" \
+              --label "org.opencontainers.image.version=$VERSION" \
+              --label "org.opencontainers.image.created=$(date --utc +%Y-%m-%dT%H:%M:%SZ)" \
+              --metadata-file "$metadata" \
+              --file "$dockerfile" \
+              "$@" >&2
+            digest="$(jq -er '."containerimage.descriptor".digest' "$metadata")"
+            rm -f "$metadata"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unexpected digest for $name: $digest" >&2; return 1; }
+            printf '%s' "$digest"
+          }
+
+          # add_tag <repository> <tag> <digest>: points a new tag at an existing
+          # digest and reads it back. The tag must not exist yet.
+          add_tag() {
+            local current
+            docker buildx imagetools create --tag "$1:$2" "$1@$3"
+            current="$(existing "$1:$2")"
+            [ "$current" = "$3" ] || { echo "$1:$2 reads back as ${current:-nothing}, not $3" >&2; return 1; }
+          }
+          LIB
+      - name: Resolve existing images
+        id: resolve
+        env:
+          IMAGE_PREFIX: ghcr.io/${{ github.repository }}
+          GH_TOKEN: ${{ github.token }} # gh attestation verify and gh api compare
+        run: |
+          source "$RUNNER_TEMP/candidate-lib.sh"
+          entryway_digest="$(existing "$IMAGE_PREFIX/entryway:$CANDIDATE_ID")"
+          ingress_digest="$(existing "$IMAGE_PREFIX/ingress:$CANDIDATE_ID")"
+          tree_digest=""
+          if [ -n "$entryway_digest" ] && [ -n "$ingress_digest" ]; then
+            echo "reusing candidate $CANDIDATE_ID"
+            mode=reuse
+            verify_entryway_provenance "$IMAGE_PREFIX/entryway@$entryway_digest" ||
+              { echo "reused image was not built by candidate.yml for this commit" >&2; exit 1; }
+            verify_ingress_provenance "$IMAGE_PREFIX/ingress@$ingress_digest" ||
+              { echo "reused image was not built by candidate.yml for this commit" >&2; exit 1; }
+          elif [ -n "$entryway_digest" ] || [ -n "$ingress_digest" ]; then
+            echo "candidate $CANDIDATE_ID has a partial image set; refusing to rebuild it" >&2
+            exit 1
+          else
+            mode=build
+            # An unchanged ingress/ tree keeps one digest across releases, so the
+            # infrastructure repository sees "ingress unchanged" and leaves the
+            # only public hop alone. tree- tags are mutable: verify before any
+            # build, and before re-tagging.
+            tree_digest="$(existing "$IMAGE_PREFIX/ingress:tree-$INGRESS_TREE")"
+            if [ -n "$tree_digest" ]; then
+              verify_ingress_provenance "$IMAGE_PREFIX/ingress@$tree_digest" ||
+                { echo "ingress tree image failed provenance" >&2; exit 1; }
+            fi
+          fi
+          {
+            echo "IMAGE_PREFIX=$IMAGE_PREFIX"
+            echo "ENTRYWAY_DIGEST=$entryway_digest"
+            echo "INGRESS_DIGEST=$ingress_digest"
+            echo "TREE_DIGEST=$tree_digest"
+          } >> "$GITHUB_ENV"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      - name: Build the Entryway image
+        id: entryway
+        if: steps.resolve.outputs.mode == 'build'
+        run: |
+          source "$RUNNER_TEMP/candidate-lib.sh"
+          digest="$(build_image entryway Dockerfile \
+            --build-arg "ENTRYWAY_REVISION=$SOURCE_REVISION" \
+            --tag "$IMAGE_PREFIX/entryway:$CANDIDATE_ID" .)"
+          echo "ENTRYWAY_DIGEST=$digest" >> "$GITHUB_ENV"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest the new Entryway image
+        if: steps.entryway.outputs.digest != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}/entryway
+          subject-digest: ${{ steps.entryway.outputs.digest }}
+          push-to-registry: true
+      - name: Build or re-tag the ingress image
+        id: ingress
+        if: steps.resolve.outputs.mode == 'build'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source "$RUNNER_TEMP/candidate-lib.sh"
+          if [ -n "$TREE_DIGEST" ]; then
+            add_tag "$IMAGE_PREFIX/ingress" "$CANDIDATE_ID" "$TREE_DIGEST"
+            echo "INGRESS_DIGEST=$TREE_DIGEST" >> "$GITHUB_ENV"
+          else
+            digest="$(build_image ingress ingress/Dockerfile \
+              --label "io.hypercerts.ingress-tree=$INGRESS_TREE" \
+              --tag "$IMAGE_PREFIX/ingress:tree-$INGRESS_TREE" \
+              --tag "$IMAGE_PREFIX/ingress:$CANDIDATE_ID" .)"
+            echo "INGRESS_DIGEST=$digest" >> "$GITHUB_ENV"
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Attest the new ingress image
+        if: steps.ingress.outputs.digest != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}/ingress
+          subject-digest: ${{ steps.ingress.outputs.digest }}
+          push-to-registry: true
+      - name: Check the images and read the schema triple
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source "$RUNNER_TEMP/candidate-lib.sh"
+          ENTRYWAY_IMAGE="$IMAGE_PREFIX/entryway@$ENTRYWAY_DIGEST"
+          INGRESS_IMAGE="$IMAGE_PREFIX/ingress@$INGRESS_DIGEST"
+          check_entryway_bake "$ENTRYWAY_IMAGE"
+          triple="$(docker run --rm --entrypoint sh "$ENTRYWAY_IMAGE" -c 'cd dist/src/database/migrations/postgresql && sha256sum ../../schema/postgresql.sql && ls */migration.sql | sort | tail -n 1 | cut -d/ -f1 && ls */migration.sql | wc -l')"
+          [ "$(wc -l <<<"$triple")" -eq 3 ]
+          identity="$(sed -n 1p <<<"$triple" | cut -d' ' -f1)"
+          head="$(sed -n 2p <<<"$triple")"
+          migrations="$(sed -n 3p <<<"$triple" | tr -d ' ')"
+          [[ "$identity" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$head" =~ ^[0-9A-Za-z_.-]+$ ]]
+          [[ "$migrations" =~ ^[0-9]+$ ]]
+          image_version="$(docker run --rm --entrypoint node "$ENTRYWAY_IMAGE" -p "require('/app/package.json').version")"
+          test "$image_version" = "$VERSION"
+          # The baked commit, as the running service reports it. This also holds
+          # on the reuse path, so an image built without the argument is refused.
+          baked="$(docker run --rm --entrypoint node "$ENTRYWAY_IMAGE" -e "import('/app/dist/src/http/config-fingerprint.js').then(m=>console.log(m.readApplicationIdentity(process.env).revision ?? ''))")"
+          test "$baked" = "$SOURCE_REVISION"
+          {
+            echo "ENTRYWAY_IMAGE=$ENTRYWAY_IMAGE"
+            echo "INGRESS_IMAGE=$INGRESS_IMAGE"
+            echo "SCHEMA_IDENTITY=$identity"
+            echo "SCHEMA_HEAD=$head"
+            echo "SCHEMA_MIGRATIONS=$migrations"
+          } >> "$GITHUB_ENV"
+      # Last: a release tag is never moved, so it is added only to images that
+      # passed the provenance, schema, version and baked-revision checks.
+      - name: Add the release tag
+        if: env.RELEASE_TAG != ''
+        run: |
+          source "$RUNNER_TEMP/candidate-lib.sh"
+          for pair in "entryway $ENTRYWAY_DIGEST" "ingress $INGRESS_DIGEST"; do
+            name="${pair% *}" digest="${pair#* }"
+            current="$(existing "$IMAGE_PREFIX/$name:$RELEASE_TAG")"
+            if [ -z "$current" ]; then
+              add_tag "$IMAGE_PREFIX/$name" "$RELEASE_TAG" "$digest"
+            elif [ "$current" != "$digest" ]; then
+              echo "$IMAGE_PREFIX/$name:$RELEASE_TAG already points at $current, not $digest; never moving a release tag" >&2
+              exit 1
+            fi
+          done
+      - name: Record the candidate
+        id: record
+        run: |
+          set -euo pipefail
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          jq -n \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg revision "$SOURCE_REVISION" \
+            --arg candidate "$CANDIDATE_ID" \
+            --arg tag "$RELEASE_TAG" \
+            --arg version "$VERSION" \
+            --arg entryway "$ENTRYWAY_IMAGE" \
+            --arg ingress "$INGRESS_IMAGE" \
+            --arg identity "$SCHEMA_IDENTITY" \
+            --arg head "$SCHEMA_HEAD" \
+            --argjson migrations "$SCHEMA_MIGRATIONS" \
+            --arg tree "$INGRESS_TREE" \
+            --arg run "$run_url" \
+            '{
+              schema: "1",
+              service: "entryway",
+              source_repository: $repository,
+              source_revision: $revision,
+              candidate_id: $candidate,
+              release_tag: (if $tag == "" then null else $tag end),
+              version: $version,
+              images: {entryway: $entryway, ingress: $ingress},
+              entryway_schema: {identity: $identity, head: $head, migrations: $migrations},
+              ingress_tree: $tree,
+              run_url: $run
+            }' > "$RUNNER_TEMP/candidate.json"
+          echo "candidate=$(jq -c . "$RUNNER_TEMP/candidate.json")" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Candidate $CANDIDATE_ID"
+            echo
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| source revision | \`$SOURCE_REVISION\` |"
+            echo "| version | \`$VERSION\` |"
+            echo "| release tag | \`${RELEASE_TAG:-none}\` |"
+            echo "| entryway image | \`$ENTRYWAY_IMAGE\` |"
+            echo "| ingress image | \`$INGRESS_IMAGE\` |"
+            echo "| schema identity | \`$SCHEMA_IDENTITY\` |"
+            echo "| schema head | \`$SCHEMA_HEAD\` |"
+            echo "| migrations | $SCHEMA_MIGRATIONS |"
+            echo "| ingress tree | \`$INGRESS_TREE\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate.json
+          retention-days: 90
