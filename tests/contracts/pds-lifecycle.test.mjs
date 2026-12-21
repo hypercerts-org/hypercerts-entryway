@@ -357,6 +357,90 @@ test("a withdrawn candidate leaves the host enrollable and serving", async (t) =
   );
   assert.equal(drained.lifecycle, "draining");
 });
+/** Rewrite saved results the way an older release stored them: without the
+ * onboarding fields it did not know. */
+async function saveAsLegacyResults(db, table, fields) {
+  for (const row of await db.read(table)) {
+    const result = JSON.parse(row.result);
+    for (const field of fields) delete result[field];
+    await db.update(
+      table,
+      { result: JSON.stringify(result) },
+      eq(db.tables[table].id, row.id),
+    );
+  }
+}
+test("results saved before onboarding modes replay as an empty-stock host", async (t) => {
+  const { db, first } = await fixture(t);
+  await onboard(first, "host");
+  await sample(first, "host", true);
+  await sample(first, "host", true);
+  const [attestEvent] = await db.read("pds_host_enrollment_events", {
+    where: eq(db.tables.pds_host_enrollment_events.kind, "attest"),
+  });
+  const attestInput = {
+    revision: 1,
+    receiptId: attestEvent.receipt_id,
+    idempotencyKey: "attest-host",
+    emptyStock: true,
+    manifestApplied: true,
+    callbackCredentialApplied: true,
+    restartedBeforeCheck: true,
+  };
+  const associateInput = {
+    revision: 1,
+    attestationId: attestEvent.id,
+    idempotencyKey: "associate-host",
+  };
+  const enabled = await first.lifecycle.transition(
+    "host",
+    "enable",
+    1,
+    0,
+    "enable",
+  );
+  await db.update(
+    "pds_hosts",
+    { revision: 2, staged_revision: 2 },
+    eq(db.tables.pds_hosts.id, "host"),
+  );
+  const withdrawn = await first.enrollment.withdraw("host", {
+    revision: 2,
+    commandKey: "withdraw",
+  });
+  await saveAsLegacyResults(db, "pds_host_enrollment_events", [
+    "onboardingMode",
+    "importState",
+  ]);
+  await saveAsLegacyResults(db, "pds_host_lifecycle_events", [
+    "onboardingMode",
+    "importState",
+  ]);
+
+  const attested = await first.enrollment.attest("host", attestInput);
+  assert.equal(attested.onboardingMode, "empty-stock");
+  assert.equal(attested.attestationId, attestEvent.id);
+  const associated = await first.enrollment.associate("host", associateInput);
+  assert.equal(associated.onboardingMode, "empty-stock");
+  assert.equal(associated.importState, "none");
+  const replayedEnable = await first.lifecycle.transition(
+    "host",
+    "enable",
+    1,
+    0,
+    "enable",
+  );
+  assert.deepEqual(replayedEnable, enabled);
+  assert.equal(replayedEnable.onboardingMode, "empty-stock");
+  assert.equal(replayedEnable.importState, "none");
+  const replayedWithdraw = await first.enrollment.withdraw("host", {
+    revision: 2,
+    commandKey: "withdraw",
+  });
+  assert.deepEqual(replayedWithdraw, withdrawn);
+  assert.equal(replayedWithdraw.onboardingMode, "empty-stock");
+  assert.equal(replayedWithdraw.importState, "none");
+});
 test("lifecycle commands refuse malformed requests and commands the state does not allow", async (t) => {
   const { first } = await fixture(t);
   await onboard(first, "host");
@@ -3465,41 +3549,6 @@ test("bootstrap and serving reference-proof guards gate pending/open imports, al
     ),
     { message: "PdsEnrollmentReferencesUnmapped" },
   );
-  const placementOnly = new Set(["placement"]);
-  await assert.rejects(
-    assertNoPdsHostReferences(
-      proxyDb({
-        pds_host_import_items: (rows) =>
-          rows.map((row) => ({ ...row, import_id: "missing-import" })),
-      }),
-      "existing",
-      placementOnly,
-    ),
-    { message: "PdsEnrollmentReferencesUnmapped" },
-  );
-  await assert.rejects(
-    assertNoPdsHostReferences(
-      proxyDb({
-        pds_host_import_items: (rows) =>
-          rows.map((row) => ({ ...row, outcome: "unknown" })),
-      }),
-      "existing",
-      placementOnly,
-    ),
-    { message: "PdsEnrollmentReferencesUnmapped" },
-  );
-  await assert.rejects(
-    assertNoPdsHostReferences(
-      proxyDb({
-        pds_host_import_items: (rows) =>
-          rows.map((row) => ({ ...row, account_status: "unknown" })),
-      }),
-      "existing",
-      placementOnly,
-    ),
-    { message: "PdsEnrollmentReferencesUnmapped" },
-  );
-
   // Full reference check sees completed import as history (refuses fresh reuse of same host ID).
   await assert.rejects(
     db.transact(() => assertNoPdsHostReferences(db, "existing")),
@@ -3541,4 +3590,171 @@ test("bootstrap and serving reference-proof guards gate pending/open imports, al
     "retire-after-cancel",
   );
   assert.equal(retired.lifecycle, "retired");
+});
+
+test("successor reports an unfinished import and the mode-change guard refuses from the same result", async (t) => {
+  const { assertNoUnfinishedModeWork, unfinishedModeWork } =
+    await import("../../dist/src/database/drizzle/pds-registry-enrollment-guard.js");
+  const { db, first } = await fixture(t);
+  await onboardExistingStock(first, "existing");
+  const now = await db.databaseTime();
+  const guarded = () =>
+    db.transact(() => assertNoUnfinishedModeWork(db, "existing"));
+  const reported = async () => {
+    const { unfinished } = await first.enrollment.successor("existing");
+    assert.deepEqual(unfinished, await unfinishedModeWork(db, "existing"));
+    return unfinished.import;
+  };
+
+  assert.equal(await reported(), "pending");
+  await assert.rejects(guarded(), { message: "PdsModeChangeBlocked" });
+
+  await db.update(
+    "pds_hosts",
+    { import_state: "complete" },
+    eq(db.tables.pds_hosts.id, "existing"),
+  );
+  assert.equal(await reported(), "none");
+  await guarded();
+
+  await db.insert("pds_host_imports", {
+    id: "open-import",
+    host_id: "existing",
+    revision: 1,
+    export_digest: "a".repeat(64),
+    expected_count: 4,
+    imported_count: 1,
+    trust_unconfirmed_emails: false,
+    state: "open",
+    command_key: "open-import",
+    request: "{}",
+    created_at: now,
+    updated_at: now,
+    completed_at: null,
+  });
+  assert.equal(await reported(), "open");
+  await assert.rejects(guarded(), { message: "PdsModeChangeBlocked" });
+
+  await db.update(
+    "pds_host_imports",
+    { state: "completed", completed_at: now },
+    eq(db.tables.pds_host_imports.id, "open-import"),
+  );
+  assert.equal(await reported(), "none");
+  await guarded();
+});
+
+test("a serving host with a completed import and items does not stop another host from attesting and associating", async (t) => {
+  const { createAuthorityPhase } =
+    await import("../../dist/src/database/drizzle/authority-phase.js");
+  const { db, first } = await fixture(t);
+  await onboardExistingStock(first, "imported");
+  await db.update(
+    "pds_hosts",
+    { import_state: "complete" },
+    eq(db.tables.pds_hosts.id, "imported"),
+  );
+  const now = await db.databaseTime();
+  await db.insert("pds_host_imports", {
+    id: "done-import",
+    host_id: "imported",
+    revision: 1,
+    export_digest: "c".repeat(64),
+    expected_count: 1,
+    imported_count: 1,
+    trust_unconfirmed_emails: false,
+    state: "completed",
+    command_key: "done-import",
+    request: "{}",
+    created_at: now,
+    updated_at: now,
+    completed_at: now,
+  });
+  await db.insert("pds_host_import_items", {
+    import_id: "done-import",
+    did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+    handle: "alice.example.test",
+    email: "alice@example.test",
+    email_confirmed: true,
+    browser_bound: false,
+    account_status: "active",
+    outcome: "imported",
+    error_code: null,
+    payload_digest: "d".repeat(64),
+    created_at: now,
+  });
+  await createAuthorityPhase(db, first.lifecycle, async () => {}).activate(
+    1,
+    "activate-serving",
+  );
+
+  await onboard(first, "empty", 2);
+  await onboardExistingStock(first, "existing", { order: 3 });
+  assert.equal(
+    (await first.registry.readHost("empty")).association,
+    "associated",
+  );
+  const existing = await first.registry.readHost("existing");
+  assert.equal(existing.association, "associated");
+  assert.equal(existing.importState, "pending");
+});
+
+test("the database refuses an import state on a host that is not existing-stock, and import items outside their bounds", async (t) => {
+  const { db, first } = await fixture(t);
+  await onboard(first, "empty");
+  await assert.rejects(
+    db.update(
+      "pds_hosts",
+      { import_state: "pending" },
+      eq(db.tables.pds_hosts.id, "empty"),
+    ),
+  );
+  await assert.rejects(
+    db.update(
+      "pds_hosts",
+      { import_state: "complete" },
+      eq(db.tables.pds_hosts.id, "empty"),
+    ),
+  );
+  const host = await first.registry.readHost("empty");
+  assert.equal(host.importState, "none");
+  const now = await db.databaseTime();
+  const item = {
+    import_id: "no-such-import",
+    did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+    handle: "alice.example.test",
+    email: "alice@example.test",
+    email_confirmed: true,
+    browser_bound: false,
+    account_status: "active",
+    outcome: "imported",
+    error_code: null,
+    payload_digest: "d".repeat(64),
+    created_at: now,
+  };
+  await assert.rejects(db.insert("pds_host_import_items", item));
+  await db.insert("pds_host_imports", {
+    id: "import",
+    host_id: "empty",
+    revision: 1,
+    export_digest: "c".repeat(64),
+    expected_count: 1,
+    imported_count: 0,
+    trust_unconfirmed_emails: false,
+    state: "open",
+    command_key: "import",
+    request: "{}",
+    created_at: now,
+    updated_at: now,
+    completed_at: null,
+  });
+  for (const bad of [{ outcome: "unknown" }, { account_status: "unknown" }])
+    await assert.rejects(
+      db.insert("pds_host_import_items", {
+        ...item,
+        import_id: "import",
+        ...bad,
+      }),
+    );
+  await db.insert("pds_host_import_items", { ...item, import_id: "import" });
 });

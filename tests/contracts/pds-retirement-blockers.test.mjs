@@ -301,6 +301,7 @@ test("open work on a host is its unfinished mode work, however that counts it, a
       registration: 2,
       "unbound-key": 1,
     },
+    import: "none",
   });
   assert.deepEqual((await report("source")).operations, {
     ...nothing.operations,
