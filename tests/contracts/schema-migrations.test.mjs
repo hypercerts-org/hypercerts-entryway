@@ -749,9 +749,7 @@ test("restarting the new release completes a cutover interrupted after the migra
     migrationsFolder: `src/database/migrations/${backend}`,
   }).length;
   const currentHash = currentHashFor(backend);
-  await seedPreviousRelease(config);
-  await interruptIdentityUpdate(config);
-  await assert.rejects(() => openDatabase(config), triggerError);
+  await reachInterruptedState(config);
   assert.equal(await ledgerCount(config), count);
   assert.deepEqual(
     await queryRaw(config, "SELECT identity FROM schema_identity"),
@@ -770,7 +768,6 @@ test("restarting the new release completes a cutover interrupted after the migra
       },
     ],
   );
-  await restoreIdentityUpdate(config);
   const db = await openDatabase(config);
   await db.close();
   assert.deepEqual(
@@ -927,6 +924,10 @@ test("a cutover interrupted from the PR #102 ledger is finished by restarting", 
   assert.deepEqual(
     await queryRaw(config, "SELECT identity FROM schema_identity"),
     [{ identity: currentHashFor(backend) }],
+  );
+  assert.deepEqual(
+    await queryRaw(config, "SELECT version FROM schema_identity_cutover"),
+    [],
   );
 });
 
