@@ -1432,7 +1432,9 @@ async function verifyEve({ browser, config, hostsMeta, seed }) {
 async function verifyNewSignupPlacement({ browser, config }) {
   const suffix = randomBytes(6).toString("hex");
   const email = `newcomer-${suffix}@example.test`;
-  const handle = `newcomer-${suffix}.pds3.atmosbox.test`;
+  // The handle field takes the label only: the server appends Entryway's
+  // configured handle domain, and hosted labels are limited to 18 characters.
+  const handle = `newcomer-${suffix.slice(0, 4)}`;
   const context = await browser.newContext({ ignoreHTTPSErrors: false });
   try {
     const page = await context.newPage();
