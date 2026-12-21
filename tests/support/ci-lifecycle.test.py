@@ -665,8 +665,12 @@ esac
         native_jobs = workflow.split("  build-images:", 1)[0]
         for script in ["test:unit", "test:incoming-helpers", "test:transfer-helpers",
                        "test:incoming-reconciliation",
-                       "test:registry-transport"]:
+                       "test:registry-transport", "test:pds-cli"]:
             self.assertEqual(native_jobs.count(f"run: npm run {script}\n"), 1)
+        self.assertEqual(package["scripts"]["test:pds-cli"].split(),
+                         ["node", "--test",
+                          "tests/support/export-pds-accounts.test.mjs",
+                          "tests/support/import-pds-accounts.test.mjs"])
         transport = ["tests/atmosphere/existing-registry-routing.test.mjs",
                      "tests/atmosphere/incoming-registry-stock.test.mjs",
                      "tests/atmosphere/unbound-registry-key.test.mjs"]

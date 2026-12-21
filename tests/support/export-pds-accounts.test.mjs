@@ -12,10 +12,11 @@ import {
   exportAccountsFromPdsHttp,
   exportAccountsFromSqlite,
   isValidImportDid,
+  MANIFEST_FORMAT_VERSION,
   normalizeEmail,
   parseExportArgs,
   writeExportFileAtomic,
-} from "./export-pds-accounts.mjs";
+} from "../../scripts/export-pds-accounts.mjs";
 
 const EXPORT_SCRIPT = resolve("scripts/export-pds-accounts.mjs");
 const DID_ALICE = "did:plc:abcdefghijklmnopqrstuvwx";
@@ -408,6 +409,8 @@ test("HTTP --pds-url export paginates listRepos, chunks getAccountInfos by 100, 
         server.url,
         "--admin-password-env",
         "TEST_PDS_ADMIN_PW",
+        "--public-url",
+        "https://pds.example.test",
         "--out",
         outPath,
       ],
@@ -416,7 +419,12 @@ test("HTTP --pds-url export paginates listRepos, chunks getAccountInfos by 100, 
     assert.equal(result.status, 0, result.stderr);
     const stdoutSummary = JSON.parse(result.stdout);
     assert.equal(stdoutSummary.serviceDid, DID_WEB_VALID);
-    assert.equal(stdoutSummary.publicUrl, server.url);
+    assert.equal(stdoutSummary.publicUrl, "https://pds.example.test");
+    assert.match(result.stderr, /best-effort/);
+    assert.equal(
+      JSON.parse(readFileSync(outPath, "utf8")).manifestVersion,
+      MANIFEST_FORMAT_VERSION,
+    );
     assert.deepEqual(getAccountInfoBatchSizes, [100, 5]);
     assert.equal(
       authHeaders[0],
@@ -432,11 +440,12 @@ test("HTTP --pds-url export paginates listRepos, chunks getAccountInfos by 100, 
   }
 });
 
-test("HTTP export terminates safely on repeating cursor and honors describeServer publicUrl fallback", async () => {
+test("HTTP export terminates safely on repeating cursor and requires an explicit public URL", async () => {
   let listReposCalls = 0;
   const exported = await exportAccountsFromPdsHttp({
     pdsUrl: "https://pds-internal.example.test",
     adminPassword: "pw",
+    publicUrl: "https://public.example.test",
     fetchImpl: async (url) => {
       const parsed = new URL(url);
       if (parsed.pathname === "/xrpc/com.atproto.server.describeServer") {
@@ -497,6 +506,10 @@ test("parseExportArgs and writeExportFileAtomic enforce required flags and mode 
     ]),
   );
   assert.throws(() => parseExportArgs(["--sqlite", "a.db", "--out", "a.json"]));
+  assert.throws(
+    () => parseExportArgs(["--pds-url", "https://x", "--out", "a.json"]),
+    /requires --public-url/,
+  );
   assert.throws(() =>
     parseExportArgs([
       "--sqlite",

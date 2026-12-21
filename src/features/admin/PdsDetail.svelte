@@ -971,7 +971,8 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY_K256_PUBLIC_KEY_DID=${trust.plcRotationKeyDid}`}</
     {#if host.lifecycle === "disabled" && host.importState === "pending"}
       <p class="muted" data-testid="enable-placement-blocked-reason">
         Placement cannot be enabled while existing-stock account import is
-        pending. Complete or cancel the import first.
+        pending. Complete the import first; cancelling it does not release the
+        host.
       </p>
     {/if}
     {#if host.activeRevision !== null && lifecycleActions(host.lifecycle).length > 0}

@@ -87,6 +87,8 @@ jobs:
         run: npm run test:incoming-helpers
       - name: test:registry-transport
         run: npm run test:registry-transport
+      - name: test:pds-cli
+        run: npm run test:pds-cli
       - name: test:ci-lifecycle
         run: npm run test:ci-lifecycle
 
