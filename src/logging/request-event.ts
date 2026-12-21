@@ -81,6 +81,7 @@ const safeCodes = new Set([
   "TokenRequired",
   "UnexpectedPlcHead",
   "UpstreamError",
+  "UpstreamUnavailable",
 ]);
 
 export function requestFailureEvent(

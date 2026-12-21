@@ -81,6 +81,67 @@ export function translateConstraint(
   throw error;
 }
 
+export async function assertNoActiveArrival(
+  db: DatabaseExecutor,
+  email: string,
+  did?: string,
+  handle?: string,
+): Promise<void> {
+  const t = db.tables;
+  const arrivals = await db.read("arrivals", {
+    where: and(
+      eq(t.arrivals.active, 1),
+      isNotNull(t.arrivals.did_root),
+      or(
+        eq(sql`lower(${t.arrivals.email})`, normalizeEmail(email)),
+        did ? eq(t.arrivals.did, did) : undefined,
+        handle
+          ? eq(sql`lower(${t.arrivals.handle})`, handle.trim().toLowerCase())
+          : undefined,
+      ),
+    ),
+  });
+  if (arrivals.some((arrival) => arrival.did === did))
+    throw new DomainError(
+      "IdentityConflict",
+      409,
+      "Identity has a pending arrival",
+    );
+  if (arrivals.some((arrival) => arrival.email === normalizeEmail(email)))
+    throw new DomainError(
+      "EmailNotAvailable",
+      409,
+      "Email address is reserved",
+    );
+  if (arrivals.length > 0)
+    throw new DomainError("HandleNotAvailable", 409, "Handle is reserved");
+}
+
+// Primary sharing cannot extend a departed reservation to a new DID.
+export async function hasForeignDepartedPrimary(
+  db: DatabaseExecutor,
+  claims: readonly { did: string; purpose: string }[],
+  did: string,
+): Promise<boolean> {
+  const t = db.tables;
+  const foreignPrimaryDids = [
+    ...new Set(
+      claims
+        .filter((claim) => claim.did !== did && claim.purpose === "primary")
+        .map((claim) => claim.did),
+    ),
+  ];
+  if (!foreignPrimaryDids.length) return false;
+  const rows = await db.read("accounts", {
+    where: and(
+      inArray(t.accounts.did, foreignPrimaryDids),
+      eq(t.accounts.status, "departed"),
+    ),
+    limit: 1,
+  });
+  return rows.length > 0;
+}
+
 export function createAccountStorage(
   db: DatabaseExecutor,
   registryPds: (
@@ -213,39 +274,6 @@ export function createAccountStorage(
       return null;
     return { userId: user.id, email: user.email, authenticatedAt };
   };
-  const assertNoActiveArrival = async (
-    email: string,
-    did?: string,
-    handle?: string,
-  ) => {
-    const arrivals = await db.read("arrivals", {
-      where: and(
-        eq(t.arrivals.active, 1),
-        isNotNull(t.arrivals.did_root),
-        or(
-          eq(sql`lower(${t.arrivals.email})`, normalizeEmail(email)),
-          did ? eq(t.arrivals.did, did) : undefined,
-          handle
-            ? eq(sql`lower(${t.arrivals.handle})`, handle.trim().toLowerCase())
-            : undefined,
-        ),
-      ),
-    });
-    if (arrivals.some((arrival) => arrival.did === did))
-      throw new DomainError(
-        "IdentityConflict",
-        409,
-        "Identity has a pending arrival",
-      );
-    if (arrivals.some((arrival) => arrival.email === normalizeEmail(email)))
-      throw new DomainError(
-        "EmailNotAvailable",
-        409,
-        "Email address is reserved",
-      );
-    if (arrivals.length > 0)
-      throw new DomainError("HandleNotAvailable", 409, "Handle is reserved");
-  };
   const isForeignOwner = (ownerDid: string | undefined, expectedDid: string) =>
     Boolean(ownerDid && ownerDid !== expectedDid);
   const assertReturningEmailFree = async (did: string, email: string) => {
@@ -337,28 +365,6 @@ export function createAccountStorage(
       );
     return { stored, previous };
   };
-  // Primary sharing cannot extend a departed reservation to a new DID.
-  const hasForeignDepartedPrimary = async (
-    claims: readonly { did: string; purpose: string }[],
-    did: string,
-  ) => {
-    const foreignPrimaryDids = [
-      ...new Set(
-        claims
-          .filter((claim) => claim.did !== did && claim.purpose === "primary")
-          .map((claim) => claim.did),
-      ),
-    ];
-    if (!foreignPrimaryDids.length) return false;
-    const rows = await db.read("accounts", {
-      where: and(
-        inArray(t.accounts.did, foreignPrimaryDids),
-        eq(t.accounts.status, "departed"),
-      ),
-      limit: 1,
-    });
-    return rows.length > 0;
-  };
   const reserveEmail = async (
     email: string,
     did: string,
@@ -367,7 +373,7 @@ export function createAccountStorage(
   ) =>
     db.transact(async () => {
       email = normalizeEmail(email);
-      await assertNoActiveArrival(email, did);
+      await assertNoActiveArrival(db, email, did);
       assertNotDeparted((await accountByDid(did))?.status);
       const [claims, reservations] = await Promise.all([
         db.read("email_claims", {
@@ -399,7 +405,7 @@ export function createAccountStorage(
         conflictsWithOtherClaim ||
         conflictingReservation ||
         (own && own.purpose !== purpose) ||
-        (!own && (await hasForeignDepartedPrimary(claims, did)))
+        (!own && (await hasForeignDepartedPrimary(db, claims, did)))
       )
         throw new DomainError(
           "EmailNotAvailable",
@@ -484,7 +490,7 @@ export function createAccountStorage(
     try {
       await db.transact(async () => {
         await assertPds(row);
-        await assertNoActiveArrival(row.email, row.did, row.handle);
+        await assertNoActiveArrival(db, row.email, row.did, row.handle);
         const previous = (
           await db.read("accounts", {
             orderBy: [desc(t.accounts.sequence)],
@@ -519,7 +525,7 @@ export function createAccountStorage(
         const previous = parseAccount(stored);
         if (previous) assertNotDeparted(previous.status);
         await assertPds(row, previous);
-        await assertNoActiveArrival(row.email, row.did, row.handle);
+        await assertNoActiveArrival(db, row.email, row.did, row.handle);
         if (!stored || !previous)
           throw new DomainError("AccountNotFound", 404, "Account not found");
         if (previous.email !== row.email) {
@@ -543,7 +549,7 @@ export function createAccountStorage(
             (!claims.some(
               ({ did, purpose }) => did === row.did && purpose === "primary",
             ) &&
-              (await hasForeignDepartedPrimary(claims, row.did))) ||
+              (await hasForeignDepartedPrimary(db, claims, row.did))) ||
             claims.some(
               (claim) =>
                 claim.did !== row.did &&
@@ -728,7 +734,7 @@ export function createAccountStorage(
           "Recent verified owner session required",
         );
       const email = normalizeEmail(owner.email);
-      await assertNoActiveArrival(email, input.did, input.handle);
+      await assertNoActiveArrival(db, email, input.did, input.handle);
       const [emailClaims, emailReservations] = await Promise.all([
         db.read("email_claims", {
           where: eq(sql`lower(${t.email_claims.email})`, email),
@@ -737,7 +743,7 @@ export function createAccountStorage(
       ]);
       const sharedEmailConflict =
         emailClaims.some((claim) => claim.purpose !== "primary") ||
-        (await hasForeignDepartedPrimary(emailClaims, input.did)) ||
+        (await hasForeignDepartedPrimary(db, emailClaims, input.did)) ||
         emailReservations.some(
           (reservation) =>
             reservation.state !== "complete" &&
@@ -1045,7 +1051,7 @@ export function createAccountStorage(
           }) as AccountRow;
           assertAccountShape(row);
           await assertPds(row);
-          await assertNoActiveArrival(email, input.did, handle);
+          await assertNoActiveArrival(db, email, input.did, handle);
           await assertReturningEmailFree(input.did, email);
           await assertReturningHandleFree(input.did, handle);
           const changed = await db.update(
