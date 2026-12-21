@@ -19,6 +19,7 @@ import {
 } from "../../accounts/handle-mode.js";
 import { resolveOtpPolicy } from "../../accounts/otp-policy.js";
 import type { AdminSession } from "../../database/admin-store.port.js";
+import type { PdsCheckReason } from "../../database/pds-registry-checks.port.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { requestFailureEvent } from "../../logging/request-event.js";
 import { page } from "../../ui/html.mjs";
@@ -30,6 +31,19 @@ import type { AdminFlashMessage } from "./types.js";
 /** Copies the error banner into the browser console. Static: it reads the
  * escaped banner text, so nothing from the request is put into the script. */
 const LOG_ERROR_BANNER = `const banner=document.querySelector(".admin-flash-error");if(banner)console.error("Admin request failed:",banner.textContent.trim())`;
+
+/** What the operator has to fix for each failed outbound check. */
+const OUTBOUND_CHECK_HELP: Partial<Record<PdsCheckReason, string>> = {
+  "target-not-allowed":
+    "the public and internal URLs must both be HTTPS origins listed in PDS_REGISTRY_TARGETS on every node. A private-network address without TLS, such as *.railway.internal, cannot be used; set the internal URL to the public URL",
+  "network-error":
+    "Entryway could not complete an HTTPS request to the PDS at its allowlisted address",
+  "did-mismatch": "the PDS does not report the staged service DID",
+  "metadata-mismatch":
+    "the PDS does not name this Entryway as its authorization server for the public URL; check its PDS_ENTRYWAY_* variables",
+  "admin-rejected":
+    "the PDS refused the outbound password; it must equal PDS_ADMIN_PASSWORD",
+};
 
 type AdminAuth = ReturnType<typeof createAdminAuth>;
 type AdminOperations = ReturnType<typeof createAdminOperations>;
@@ -559,15 +573,20 @@ export function mountAdminPages(options: {
         hostId,
         expectedRevision: intField(body, "expectedRevision"),
       });
-      const last = result.outbound?.last as { reason?: string } | null;
+      const last = result.outbound?.last as { reason?: PdsCheckReason } | null;
       if (last?.reason === "ok") {
         return `Outbound check passed for ${hostId}.`;
       }
+      const reason = last?.reason ?? "unknown error";
+      console.error(
+        JSON.stringify({ event: "pds.outbound_check_failed", reason }),
+      );
+      const help = last?.reason && OUTBOUND_CHECK_HELP[last.reason];
       redirectWithFlash(
         res,
         hostRedirect(req),
         "error",
-        `Outbound check failed: ${last?.reason ?? "unknown error"}`,
+        `Outbound check failed: ${reason}${help ? ` (${help})` : ""}`,
       );
     }),
   );

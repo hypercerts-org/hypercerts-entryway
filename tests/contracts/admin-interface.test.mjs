@@ -86,7 +86,10 @@ function extractHiddenInput(html, name) {
   return match?.[1] ?? match?.[2] ?? "";
 }
 
-async function createAdminHarness(t, { seedDid = SEED_DID } = {}) {
+async function createAdminHarness(
+  t,
+  { seedDid = SEED_DID, outbound = passingRegistryObservation } = {},
+) {
   const db = await openTestDatabase();
   t.after(() => db.close());
 
@@ -215,7 +218,7 @@ async function createAdminHarness(t, { seedDid = SEED_DID } = {}) {
     keyStatus: () => pdsRegistryKeyStatus(db, keyring),
     registry,
     checks,
-    outboundCheck: async () => passingRegistryObservation,
+    outboundCheck: async () => outbound,
     enrollment,
     health,
     incidents: { status: async () => null },
@@ -807,6 +810,50 @@ test("a refused PDS stage names the fault on the page, in the browser console an
   assert.doesNotMatch(
     clean.headers.get("content-security-policy"),
     /script-src/,
+  );
+});
+
+test("a failed outbound check says what to fix", async (t) => {
+  const { origin, loginAs } = await createAdminHarness(t, {
+    outbound: {
+      ...passingRegistryObservation,
+      reason: "target-not-allowed",
+    },
+  });
+  const { jar } = await loginAs("alice.example.test");
+  const headers = {
+    "content-type": "application/x-www-form-urlencoded",
+    cookie: cookieHeader(jar),
+  };
+  const post = (path, fields) =>
+    fetch(`${origin}${path}`, {
+      method: "POST",
+      headers,
+      body: new URLSearchParams(fields),
+      redirect: "manual",
+    });
+  const form = await (
+    await fetch(`${origin}/admin/pds/new`, { headers })
+  ).text();
+  const csrf = extractHiddenInput(form, "csrf");
+  await post("/admin/pds/stage", {
+    csrf,
+    expectedRevision: "0",
+    hostId: "pds-a",
+    serviceDid: "did:web:pds-a.example",
+    publicUrl: "https://pds-a.example",
+    internalUrl: "https://pds-a.internal.example",
+    order: "10",
+    outboundPassword: "pds-a-outbound-super-secret",
+    inboundToken: extractHiddenInput(form, "inboundToken"),
+  });
+  const checked = await post("/admin/pds/pds-a/check", {
+    csrf,
+    expectedRevision: "1",
+  });
+  assert.match(
+    new URL(checked.headers.get("location"), origin).searchParams.get("error"),
+    /target-not-allowed .*PDS_REGISTRY_TARGETS.*internal URL to the public URL/,
   );
 });
 
