@@ -876,7 +876,7 @@ test("10. ineligible or missing hosts reject with PdsImportConflict before any a
   }
 });
 
-test("11. non-success admin statuses fail closed as AccountUnavailable without upstream text", async () => {
+test("11. non-success admin statuses fail closed as UpstreamUnavailable (5xx) or AccountUnavailable without upstream text", async () => {
   const did = didFor("a");
   const privateMessage = "private@example.test";
   const privateCode = "PrivateUpstreamCode";
@@ -888,15 +888,36 @@ test("11. non-success admin statuses fail closed as AccountUnavailable without u
     status: "active",
   };
   const replies = [
-    () =>
-      jsonResponse({ error: "UpstreamError", message: privateMessage }, 500),
-    () => jsonResponse({ error: privateCode, message: privateMessage }, 400),
-    () => jsonResponse({ error: "AuthRequired", message: privateMessage }, 401),
-    () => jsonResponse({ message: privateMessage }, 404),
-    () => new Response(`${privateMessage} not json`, { status: 503 }),
-    () => jsonResponse({ infos: [] }, 500),
+    [
+      () =>
+        jsonResponse({ error: "UpstreamError", message: privateMessage }, 500),
+      "UpstreamUnavailable",
+      503,
+    ],
+    [
+      () => jsonResponse({ error: privateCode, message: privateMessage }, 400),
+      "AccountUnavailable",
+      502,
+    ],
+    [
+      () =>
+        jsonResponse({ error: "AuthRequired", message: privateMessage }, 401),
+      "AccountUnavailable",
+      502,
+    ],
+    [
+      () => jsonResponse({ message: privateMessage }, 404),
+      "AccountUnavailable",
+      502,
+    ],
+    [
+      () => new Response(`${privateMessage} not json`, { status: 503 }),
+      "UpstreamUnavailable",
+      503,
+    ],
+    [() => jsonResponse({ infos: [] }, 500), "UpstreamUnavailable", 503],
   ];
-  for (const reply of replies) {
+  for (const [reply, code, status] of replies) {
     const { transport } = makeTransport(reply);
     await assert.rejects(
       readImportAccountInfos({
@@ -908,8 +929,8 @@ test("11. non-success admin statuses fail closed as AccountUnavailable without u
       }),
       (error) => {
         assert.ok(error instanceof DomainError);
-        assert.equal(error.code, "AccountUnavailable");
-        assert.equal(error.status, 502);
+        assert.equal(error.code, code);
+        assert.equal(error.status, status);
         const surfaced = JSON.stringify({
           message: error.message,
           code: error.code,
