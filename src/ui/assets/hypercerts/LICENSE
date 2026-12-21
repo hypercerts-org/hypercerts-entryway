@@ -1,0 +1,27 @@
+The code in this repository is licensed under either of
+
+- the MIT License, in `LICENSE-MIT`, or
+- the Apache License, Version 2.0, in `LICENSE-APACHE`,
+
+at your option.
+
+Copyright (c) 2026 Hypercerts Foundation
+
+---
+
+## The licenses cover the code, not the fonts or the marks
+
+Two things in this repository are licensed separately and are NOT granted by
+the above.
+
+**Fonts** (`assets/fonts/`). Instrument Serif and Hanken Grotesk are licensed
+under the SIL Open Font License 1.1, whose text sits next to them as
+`OFL-InstrumentSerif.txt` and `OFL-HankenGrotesk.txt`. They may be used,
+modified and redistributed under that license; keep its text with every copy.
+See `assets/fonts/README.md`.
+
+**Marks** (`assets/logo/`, `assets/ornament/`). The Hypercerts and Certified
+logos, wordmarks and guilloche ornament identify the Hypercerts Foundation.
+The MIT and Apache-2.0 grants cover the code that renders them; they are not
+permission to use the marks to identify something else. A white-label uses
+its own.

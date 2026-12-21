@@ -143,6 +143,26 @@ test("page renderer injects trusted custom CSS, light/dark favicons, theme-color
   assert.match(darkForced.html, /href="\/favicon-dark\.svg"/);
 });
 
+test("signed-in screens take the Hypercerts theme and may load its fonts; sign-in stays Certified", () => {
+  const render = (policy) =>
+    renderExperiencePage({ title: "Screen", body: "", policy });
+  for (const policy of [
+    { layout: "account" },
+    { layout: "settings" },
+    { layout: "standalone", theme: "hypercerts" },
+  ]) {
+    const page = render(policy);
+    assert.match(page.html, /<html [^>]*data-hc-theme="hypercerts"/);
+    assert.match(page.contentSecurityPolicy, /font-src 'self'/);
+    assert.match(page.html, /href="\/hypercerts\/favicon-dark\.svg"/);
+  }
+  for (const layout of ["oauth", "standalone"]) {
+    const page = render({ layout });
+    assert.match(page.html, /<html [^>]*data-hc-theme="certified"/);
+    assert.doesNotMatch(page.contentSecurityPolicy, /font-src/);
+  }
+});
+
 const otpInputs = (html) =>
   [...html.matchAll(/<input(?=[^>]*data-otp-length)[^>]*>/g)].map(
     (match) => match[0],

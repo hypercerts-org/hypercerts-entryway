@@ -1,4 +1,4 @@
-import { copyFile, readFile, readdir } from "node:fs/promises";
+import { copyFile, cp, readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { build } from "vite";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
@@ -81,3 +81,6 @@ await copyFile(
 );
 await copyFile("src/ui/assets/favicon.svg", "dist/ssr/favicon.svg");
 await copyFile("src/ui/assets/favicon-dark.svg", "dist/ssr/favicon-dark.svg");
+await cp("src/ui/assets/hypercerts", "dist/ssr/hypercerts", {
+  recursive: true,
+});

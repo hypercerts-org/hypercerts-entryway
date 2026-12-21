@@ -34,7 +34,7 @@ export function createAccountSettingsActions({
           challengeId: issued.challengeId ?? "",
         }).body,
         200,
-        { layout: "standalone" },
+        { layout: "standalone", theme: "hypercerts" },
       );
     },
     "backup-confirm": async ({ principal, value, token }) => {
@@ -63,7 +63,7 @@ export function createAccountSettingsActions({
           challengeId: issued.challengeId ?? "",
         }).body,
         200,
-        { layout: "standalone" },
+        { layout: "standalone", theme: "hypercerts" },
       );
     },
     "email-update": async ({
@@ -91,7 +91,7 @@ export function createAccountSettingsActions({
           challengeId: issued.challengeId ?? "",
         }).body,
         200,
-        { layout: "standalone" },
+        { layout: "standalone", theme: "hypercerts" },
       );
     },
     "email-confirm": async ({

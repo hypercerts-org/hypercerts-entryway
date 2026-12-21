@@ -167,6 +167,21 @@ export async function createApp({
   app.get("/favicon.ico", sendFavicon(faviconLight));
   app.get("/favicon.svg", sendFavicon(faviconLight));
   app.get("/favicon-dark.svg", sendFavicon(faviconDark));
+  for (const [file, type] of [
+    ["logo.svg", "image/svg+xml"],
+    ["logo-inverted.svg", "image/svg+xml"],
+    ["favicon.svg", "image/svg+xml"],
+    ["favicon-dark.svg", "image/svg+xml"],
+    ["instrument-serif.woff2", "font/woff2"],
+    ["hanken-grotesk.woff2", "font/woff2"],
+  ]) {
+    const asset = readFileSync(
+      new URL(import.meta.resolve(`#entryway-hypercerts/${file}`)),
+    );
+    app.get(`/hypercerts/${file}`, (_req, res) =>
+      res.set("Cache-Control", "public, max-age=86400").type(type).send(asset),
+    );
+  }
   const oauth = await createOAuth({
     app,
     db,

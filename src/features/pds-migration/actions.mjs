@@ -62,7 +62,7 @@ export function createMigrationActions({ migration, console, accounts }) {
             challengeId: issued.challengeId ?? "",
           }).body,
           200,
-          { layout: "standalone" },
+          { layout: "standalone", theme: "hypercerts" },
         );
       }
       const operationId = value("operationId");

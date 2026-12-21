@@ -89,6 +89,7 @@
 {/snippet}
 <div class="account-shell">
   <aside class="account-sidebar">
+    <span class="hc-lockup" role="img" aria-label="Hypercerts"></span>
     <strong class="account-brand">Entryway</strong>
     {@render navigation()}
     <div class="sidebar-footer">
@@ -130,7 +131,10 @@
           </div>
         </details>{/if}
       <h1>{links.find((link) => link.view === view)?.label}</h1>
-      <strong>Entryway</strong>
+      <strong>
+        <span class="hc-mark" role="img" aria-label="Hypercerts"></span>
+        Entryway
+      </strong>
     </header>
     {#if view !== "home"}<p class="mobile-identity">
         {handle} · <code>{did}</code>

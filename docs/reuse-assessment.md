@@ -121,3 +121,7 @@ Operational probes enforce consumer-owned guards, locks, and cleanup. The raw in
 ### Certified sign-in assets
 
 Entryway uses the Certified brandmark and monochrome wordmark copied unchanged from ePDS auth-service public assets at revision `e84da4d5e2d0c1950e14a4e362734ee28b2faab7` (`packages/auth-service/public/certified-brandmark.svg` and `packages/auth-service/public/certified-text-monochrome.svg`) into `src/ui/assets`. They are used under the ePDS MIT license, reproduced alongside the assets. Packaging these assets locally does not alter trusted-client branding policy.
+
+### Hypercerts console assets
+
+`src/ui/assets/hypercerts` holds the horizontal lockup pair, the favicon pair, Instrument Serif and Hanken Grotesk, copied unchanged (renamed only) from [`hypercerts-design`](https://github.com/hypercerts-org/hypercerts-design) at revision `9c6bf8b65ba129cde71145ef57e05b456008e178` (`assets/logo` and `assets/fonts`). The fonts are under the SIL Open Font License 1.1, reproduced alongside them. The lockup and favicon are Hypercerts Foundation marks: the `LICENSE` copied with them grants no right to use them for anything else, so a white-label deployment must replace them.

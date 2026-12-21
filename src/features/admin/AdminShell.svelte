@@ -82,6 +82,7 @@
 
 <div class="account-shell admin-shell">
   <aside class="account-sidebar">
+    <span class="hc-lockup" role="img" aria-label="Hypercerts"></span>
     <div class="admin-brand-block">
       <strong class="account-brand">Entryway Admin</strong>
       <span
@@ -128,7 +129,10 @@
         </details>
       {/if}
       <h1>{heading}</h1>
-      <strong>Entryway Admin</strong>
+      <strong>
+        <span class="hc-mark" role="img" aria-label="Hypercerts"></span>
+        Admin
+      </strong>
     </header>
 
     <div class="admin-content">

@@ -82,7 +82,7 @@ export function createAccountConsole({
         action: { href: "/login", label: "Sign in to another account" },
       }).body,
       404,
-      { layout: "standalone" },
+      { layout: "standalone", theme: "hypercerts" },
     );
     return null;
   };
@@ -117,7 +117,7 @@ export function createAccountConsole({
           "Choose an account",
           selectionForm(browser, resolution.accounts),
           200,
-          { layout: "standalone" },
+          { layout: "standalone", theme: "hypercerts" },
         );
         return null;
       }
