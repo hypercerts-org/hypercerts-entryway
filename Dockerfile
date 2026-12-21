@@ -16,9 +16,13 @@ COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/scripts/generate-secrets.mjs /app/scripts/container-entrypoint.sh ./scripts/
+# The source commit, passed as --build-arg ENTRYWAY_REVISION=<40-hex commit>;
+# empty when not passed, so fingerprint.application then has no revision.
+ARG ENTRYWAY_REVISION=
 ENV NODE_ENV=production \
     PORT=3000 \
-    STATE_DIRECTORY=/data
+    STATE_DIRECTORY=/data \
+    ENTRYWAY_REVISION=$ENTRYWAY_REVISION
 # The entrypoint writes document-shaped variables here; the state directory is
 # only used by the SQLite backend.
 RUN mkdir -p /data /run/entryway && chown node:node /data /run/entryway && chmod 700 /run/entryway
