@@ -13,6 +13,7 @@ import type {
 import { equalSecret } from "../../secret-equality.js";
 import {
   assertFreshPdsEnrollment,
+  assertNoUnfinishedImport,
   assertNoUnfinishedModeWork,
   sameHostInboundDigest,
   unfinishedModeWork,
@@ -470,7 +471,9 @@ export function createPdsEnrollment(
     /**
      * Read-only operator view: the pending candidate and what it changes, plus
      * the unfinished saved work a mode change would strand. Operators check it
-     * before promoting; credential-only promotions do not refuse on it.
+     * before promoting. Only an unfinished import (`unfinished.import`)
+     * refuses a credential-only promotion; the other counts refuse mode
+     * changes alone.
      */
     async successor(hostId: string) {
       return db.transact(async () => {
@@ -712,9 +715,12 @@ export function createPdsEnrollment(
         if (!changes.length) throw new Error("PdsEnrollmentConflict");
         if ((input.modeDeclared === true) !== changes.includes("mode"))
           throw new Error("PdsModeDeclarationMismatch");
-        // Authoritative: claims or reservations may have committed since staging.
+        // Authoritative: claims, reservations or an import may have committed
+        // since staging. An unfinished import blocks every successor, because
+        // its session is pinned to the revision being replaced.
         if (changes.includes("mode"))
           await assertNoUnfinishedModeWork(db, hostId);
+        else await assertNoUnfinishedImport(db, hostId);
         const promoted = await db.update(
           "pds_hosts",
           { active_revision: revision },

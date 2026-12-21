@@ -3,6 +3,7 @@ import type { createPdsPlacement } from "../database/drizzle/pds-placement.js";
 import { HttpError } from "../http/http-error.mjs";
 import { registryXrpc } from "./client.mjs";
 import {
+  adminReadFailure,
   invalidAdminResponse,
   isRecord,
   rejectAdminCredentials,
@@ -79,7 +80,7 @@ export async function readDepartureSourceAccountInfo({
   } catch (error: unknown) {
     if (isAbsentAccountError(error))
       return { requestOrigin, deactivatedAt: null };
-    throw error;
+    throw adminReadFailure(error, getAccountInfoMethod);
   }
 
   rejectAdminCredentials(raw, getAccountInfoMethod);

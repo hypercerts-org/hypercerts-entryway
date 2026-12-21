@@ -875,3 +875,51 @@ test("10. ineligible or missing hosts reject with PdsImportConflict before any a
     assert.equal(resolved, 0);
   }
 });
+
+test("11. non-success admin statuses fail closed as AccountUnavailable without upstream text", async () => {
+  const did = didFor("a");
+  const privateMessage = "private@example.test";
+  const privateCode = "PrivateUpstreamCode";
+  const account = {
+    did,
+    handle: "active.example.test",
+    email: "active@example.test",
+    emailConfirmedAt: null,
+    status: "active",
+  };
+  const replies = [
+    () =>
+      jsonResponse({ error: "UpstreamError", message: privateMessage }, 500),
+    () => jsonResponse({ error: privateCode, message: privateMessage }, 400),
+    () => jsonResponse({ error: "AuthRequired", message: privateMessage }, 401),
+    () => jsonResponse({ message: privateMessage }, 404),
+    () => new Response(`${privateMessage} not json`, { status: 503 }),
+    () => jsonResponse({ infos: [] }, 500),
+  ];
+  for (const reply of replies) {
+    const { transport } = makeTransport(reply);
+    await assert.rejects(
+      readImportAccountInfos({
+        placement: makePlacement(),
+        registryVerifier,
+        registryTransport: transport,
+        ...host,
+        accounts: [account],
+      }),
+      (error) => {
+        assert.ok(error instanceof DomainError);
+        assert.equal(error.code, "AccountUnavailable");
+        assert.equal(error.status, 502);
+        const surfaced = JSON.stringify({
+          message: error.message,
+          code: error.code,
+          error: error.error,
+        });
+        assert.ok(!surfaced.includes(privateMessage));
+        assert.ok(!surfaced.includes(privateCode));
+        assert.ok(!surfaced.includes(adminPassword));
+        return true;
+      },
+    );
+  }
+});

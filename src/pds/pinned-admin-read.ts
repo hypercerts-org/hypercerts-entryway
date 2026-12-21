@@ -1,4 +1,5 @@
 import { DomainError } from "../accounts/errors.js";
+import { HttpError } from "../http/http-error.mjs";
 import type { createPdsPlacement } from "../database/drizzle/pds-placement.js";
 import { authorizeRegistryTarget } from "./registry-policy.mjs";
 import type { snapshotPdsRegistryVerifier } from "./registry-targets.mjs";
@@ -37,6 +38,21 @@ export const invalidAdminResponse = (method: string): DomainError =>
     502,
     `The source PDS returned an invalid ${method} response`,
   );
+
+/** The error a failed pinned admin read surfaces. The shared XRPC reader
+ * copies an upstream failure's status, code and message into an `HttpError`
+ * without the response validation a success reply gets, so an operator-run PDS
+ * could place private text there. Every such failure becomes one stable
+ * `AccountUnavailable` carrying no upstream text; transport failures that are
+ * not `HttpError`s pass through unchanged. */
+export function adminReadFailure(error: unknown, method: string): unknown {
+  if (!(error instanceof HttpError)) return error;
+  return new DomainError(
+    "AccountUnavailable",
+    502,
+    `The source PDS could not complete ${method}`,
+  );
+}
 
 /** Admin observations must not carry credentials, including in nested records.
  * Stock public additive fields remain allowed; this is not a content scanner. */
