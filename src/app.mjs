@@ -5,7 +5,6 @@ import { HttpError } from "./http/http-error.mjs";
 import { mountChangePasswordRoute } from "./features/account-settings/change-password-route.js";
 import { mountOperationRecoveryRoutes } from "./features/account-settings/operation-recovery-routes.js";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import express from "express";
 import { createAccounts } from "./compose-accounts.mjs";
 import { createAccountAccess } from "./accounts/account-access.mjs";
@@ -32,6 +31,7 @@ import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
 import { pdsPublicTrust } from "./features/pds-registry/trust.mjs";
 import { createHostDrainer } from "./features/pds-registry/drain-hosts.js";
 import { mountAdminFeature } from "./features/admin/index.js";
+import { mountBrandAssets } from "./ui/brand-assets.js";
 import { mountPreviewRoutes } from "./features/preview/routes.js";
 import { mountResendWebhook } from "./mail/resend-webhook.js";
 import { renderCodeForm, renderEmailForm } from "#entryway-ssr/email-login";
@@ -151,37 +151,7 @@ export async function createApp({
     sender: config.mail.sender,
     readSecret: () => resendWebhook.readActiveSecret(),
   });
-  const faviconLight = readFileSync(
-    new URL(import.meta.resolve("#entryway-favicon")),
-    "utf8",
-  );
-  const faviconDark = readFileSync(
-    new URL(import.meta.resolve("#entryway-favicon-dark")),
-    "utf8",
-  );
-  const sendFavicon = (svg) => (_req, res) =>
-    res
-      .set("Cache-Control", "public, max-age=86400")
-      .type("image/svg+xml")
-      .send(svg);
-  app.get("/favicon.ico", sendFavicon(faviconLight));
-  app.get("/favicon.svg", sendFavicon(faviconLight));
-  app.get("/favicon-dark.svg", sendFavicon(faviconDark));
-  for (const [file, type] of [
-    ["logo.svg", "image/svg+xml"],
-    ["logo-inverted.svg", "image/svg+xml"],
-    ["favicon.svg", "image/svg+xml"],
-    ["favicon-dark.svg", "image/svg+xml"],
-    ["instrument-serif.woff2", "font/woff2"],
-    ["hanken-grotesk.woff2", "font/woff2"],
-  ]) {
-    const asset = readFileSync(
-      new URL(import.meta.resolve(`#entryway-hypercerts/${file}`)),
-    );
-    app.get(`/hypercerts/${file}`, (_req, res) =>
-      res.set("Cache-Control", "public, max-age=86400").type(type).send(asset),
-    );
-  }
+  mountBrandAssets(app);
   const oauth = await createOAuth({
     app,
     db,
