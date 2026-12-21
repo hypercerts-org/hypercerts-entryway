@@ -171,6 +171,8 @@ try {
     association: "associated",
     lifecycle: "disabled",
     inbound: "unproven",
+    onboardingMode: "empty-stock",
+    importState: "none",
   });
 
   const callbackAuth = adminAuthorization(inboundToken);

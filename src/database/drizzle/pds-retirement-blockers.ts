@@ -311,6 +311,7 @@ export async function readRetirementState(
           outboundMoves: moves.open,
           uncertainAttempts: await countUncertainAttempts(db, revisions),
           drain: await readDrain(db, hostId),
+          import: work.import,
         },
         retention: {
           retainedSources: counts.retainedSources,
@@ -343,6 +344,7 @@ export function hasOpenWork(report: PdsRetirementBlockers): boolean {
   const { operations } = report;
   return (
     operations.drain !== "none" ||
+    operations.import !== "none" ||
     [
       ...Object.values(report.placements),
       report.departureHolds,

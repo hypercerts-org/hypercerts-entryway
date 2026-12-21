@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
-import { hasPdsPolicyEvidence } from "./pds-registry-enrollment.js";
+import {
+  hasPdsPolicyEvidence,
+  replaySavedHost,
+} from "./pds-registry-enrollment.js";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import type { PdsLifecycleStore } from "../pds-lifecycle.port.js";
 import type { PdsHealthStore } from "../pds-health.port.js";
@@ -126,7 +129,10 @@ export function createPdsLifecycle(
         limit: 1,
       });
       if (running) throw new Error("PdsDrainConflict");
-      if (!idle || !(await eligible(host, true)))
+      if (!idle) throw new Error("PdsLifecycleIneligible");
+      if (host.import_state === "pending")
+        throw new Error("PdsImportIncomplete");
+      if (!(await eligible(host, true)))
         throw new Error("PdsLifecycleIneligible");
       return "enabled";
     }
@@ -220,7 +226,7 @@ export function createPdsLifecycle(
         if (prior) {
           if (prior.request !== request)
             throw new Error("PdsLifecycleConflict");
-          return JSON.parse(prior.result) as PdsHost;
+          return replaySavedHost(prior.result);
         }
         const [host] = await db.read("pds_hosts", {
           where: eq(hosts.id, hostId),

@@ -116,15 +116,148 @@ export async function hasPdsPolicyEvidence(
   }
 }
 
-type AttestInput = {
+type BaseAttestInput = {
   revision: number;
   receiptId: string;
   idempotencyKey: string;
-  emptyStock: true;
   manifestApplied: true;
   callbackCredentialApplied: true;
   restartedBeforeCheck: true;
 };
+type EmptyStockAttestInput = BaseAttestInput & {
+  onboardingMode?: "empty-stock";
+  emptyStock: true;
+};
+type ExistingStockAttestInput = BaseAttestInput & {
+  onboardingMode: "existing-stock";
+  emptyStock?: false;
+  exportDigest: string;
+  expectedAccountCount: number;
+  trustUnconfirmedEmails?: boolean;
+};
+export type AttestInput = EmptyStockAttestInput | ExistingStockAttestInput;
+/** What an attestation confirms about the host's stock; saved in its result. */
+type AttestationFields =
+  | { onboardingMode: "empty-stock" }
+  | {
+      onboardingMode: "existing-stock";
+      exportDigest: string;
+      expectedAccountCount: number;
+      trustUnconfirmedEmails: boolean;
+    };
+type ValidatedAttest = { request: string; fields: AttestationFields };
+/**
+ * The existing-stock fields of a request or of a saved result. A request may
+ * omit `trustUnconfirmedEmails`; a saved result always carries it.
+ */
+function existingStockFields(
+  raw: Record<string, unknown>,
+  trustOptional: boolean,
+): Extract<AttestationFields, { onboardingMode: "existing-stock" }> {
+  if (
+    typeof raw.exportDigest !== "string" ||
+    !/^[0-9a-f]{64}$/.test(raw.exportDigest) ||
+    typeof raw.expectedAccountCount !== "number" ||
+    !Number.isSafeInteger(raw.expectedAccountCount) ||
+    raw.expectedAccountCount < 1 ||
+    (raw.trustUnconfirmedEmails === undefined
+      ? !trustOptional
+      : typeof raw.trustUnconfirmedEmails !== "boolean")
+  )
+    throw new Error("PdsEnrollmentConflict");
+  return {
+    onboardingMode: "existing-stock",
+    exportDigest: raw.exportDigest,
+    expectedAccountCount: raw.expectedAccountCount,
+    trustUnconfirmedEmails: raw.trustUnconfirmedEmails === true,
+  };
+}
+function validateEmptyStockAttest(
+  raw: Record<string, unknown>,
+  revision: number,
+  receiptId: string,
+): ValidatedAttest {
+  if (
+    raw.emptyStock !== true ||
+    raw.exportDigest !== undefined ||
+    raw.expectedAccountCount !== undefined ||
+    raw.trustUnconfirmedEmails !== undefined
+  )
+    throw new Error("PdsEnrollmentConflict");
+  return {
+    request: JSON.stringify([revision, receiptId, true, true, true, true]),
+    fields: { onboardingMode: "empty-stock" },
+  };
+}
+function validateExistingStockAttest(
+  raw: Record<string, unknown>,
+  revision: number,
+  receiptId: string,
+): ValidatedAttest {
+  if (raw.emptyStock !== undefined && raw.emptyStock !== false)
+    throw new Error("PdsEnrollmentConflict");
+  const fields = existingStockFields(raw, true);
+  return {
+    request: JSON.stringify([
+      revision,
+      receiptId,
+      "existing-stock",
+      fields.exportDigest,
+      fields.expectedAccountCount,
+      fields.trustUnconfirmedEmails,
+      true,
+      true,
+      true,
+    ]),
+    fields,
+  };
+}
+function validateAndCanonicalizeAttest(input: AttestInput): ValidatedAttest {
+  if (!input || typeof input !== "object" || Array.isArray(input))
+    throw new Error("PdsEnrollmentConflict");
+  const raw = input as Record<string, unknown>;
+  if (
+    raw.manifestApplied !== true ||
+    raw.callbackCredentialApplied !== true ||
+    raw.restartedBeforeCheck !== true
+  )
+    throw new Error("PdsEnrollmentConflict");
+  if (raw.onboardingMode === undefined || raw.onboardingMode === "empty-stock")
+    return validateEmptyStockAttest(raw, input.revision, input.receiptId);
+  if (raw.onboardingMode === "existing-stock")
+    return validateExistingStockAttest(raw, input.revision, input.receiptId);
+  throw new Error("PdsEnrollmentConflict");
+}
+function parseAttestationResult(raw: string): AttestationFields {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("PdsEnrollmentConflict");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    throw new Error("PdsEnrollmentConflict");
+  const record = parsed as Record<string, unknown>;
+  if (
+    record.onboardingMode === undefined ||
+    record.onboardingMode === "empty-stock"
+  )
+    return { onboardingMode: "empty-stock" };
+  if (record.onboardingMode === "existing-stock")
+    return existingStockFields(record, false);
+  throw new Error("PdsEnrollmentConflict");
+}
+/**
+ * A saved lifecycle result as it is replayed. Results saved before onboarding
+ * modes existed carry neither field; every such host was an empty-stock one.
+ */
+export function replaySavedHost(result: string): PdsHost {
+  return {
+    onboardingMode: "empty-stock",
+    importState: "none",
+    ...JSON.parse(result),
+  } as PdsHost;
+}
 type AssociateInput = {
   revision: number;
   attestationId: string;
@@ -168,7 +301,13 @@ export function createPdsEnrollment(
     });
     if (!row) return undefined;
     if (row.request !== request) throw new Error("PdsEnrollmentConflict");
-    return JSON.parse(row.result) as Record<string, unknown>;
+    const saved = JSON.parse(row.result) as Record<string, unknown>;
+    // Attestation and association results saved before onboarding modes
+    // existed name neither; the host was an empty-stock one.
+    if (kind === "attest") return { onboardingMode: "empty-stock", ...saved };
+    if (kind === "associate")
+      return { onboardingMode: "empty-stock", importState: "none", ...saved };
+    return saved;
   }
   /** What a successor revision changes against the revision it would replace. */
   async function revisionChanges(
@@ -290,11 +429,24 @@ export function createPdsEnrollment(
             eq(events.kind, "associate"),
           ),
         });
+        const parsedAttestation = parseAttestationResult(attestation.result);
         return {
           attestationId: attestation.id,
           revision: attestation.revision,
           receiptId: attestation.receipt_id,
-          confirmed: "empty-stock-configuration",
+          onboardingMode: parsedAttestation.onboardingMode,
+          confirmed:
+            parsedAttestation.onboardingMode === "existing-stock"
+              ? "existing-stock-configuration"
+              : "empty-stock-configuration",
+          ...(parsedAttestation.onboardingMode === "existing-stock"
+            ? {
+                exportDigest: parsedAttestation.exportDigest,
+                expectedAccountCount: parsedAttestation.expectedAccountCount,
+                trustUnconfirmedEmails:
+                  parsedAttestation.trustUnconfirmedEmails,
+              }
+            : {}),
           associationReceipt: association
             ? JSON.parse(association.receipt_snapshot)
             : null,
@@ -346,14 +498,7 @@ export function createPdsEnrollment(
       });
     },
     async attest(hostId: string, input: AttestInput) {
-      const request = JSON.stringify([
-        input.revision,
-        input.receiptId,
-        input.emptyStock,
-        input.manifestApplied,
-        input.callbackCredentialApplied,
-        input.restartedBeforeCheck,
-      ]);
+      const { request, fields } = validateAndCanonicalizeAttest(input);
       return db.transact(async () => {
         const previous = await replay(
           hostId,
@@ -362,13 +507,6 @@ export function createPdsEnrollment(
           request,
         );
         if (previous) return previous;
-        if (
-          input.emptyStock !== true ||
-          input.manifestApplied !== true ||
-          input.callbackCredentialApplied !== true ||
-          input.restartedBeforeCheck !== true
-        )
-          throw new Error("PdsEnrollmentConflict");
         const { receipt, now } = await current(
           hostId,
           input.revision,
@@ -383,6 +521,7 @@ export function createPdsEnrollment(
           expiresAt: receipt.expiresAt,
           association: "unassociated",
           inbound: "unproven",
+          ...fields,
         };
         await db.insert("pds_host_enrollment_events", {
           id,
@@ -662,9 +801,18 @@ export function createPdsEnrollment(
           attestation.manifest_fingerprint !== receipt.manifestFingerprint
         )
           throw new Error("PdsEnrollmentConflict");
+        const parsedAttestation = parseAttestationResult(attestation.result);
+        const onboardingMode = parsedAttestation.onboardingMode;
+        const importState =
+          onboardingMode === "existing-stock" ? "pending" : "none";
         const changed = await db.update(
           "pds_hosts",
-          { association: "associated", active_revision: input.revision },
+          {
+            association: "associated",
+            active_revision: input.revision,
+            onboarding_mode: onboardingMode,
+            import_state: importState,
+          },
           and(
             eq(hosts.id, hostId),
             eq(hosts.revision, input.revision),
@@ -679,6 +827,8 @@ export function createPdsEnrollment(
           association: "associated",
           lifecycle: "disabled",
           inbound: "unproven",
+          onboardingMode,
+          importState,
         };
         await db.insert("pds_host_enrollment_events", {
           id: randomUUID(),
@@ -731,7 +881,7 @@ export function createPdsEnrollment(
         if (prior) {
           if (prior.request !== request)
             throw new Error("PdsLifecycleConflict");
-          return JSON.parse(prior.result) as PdsHost;
+          return replaySavedHost(prior.result);
         }
         const [host] = await db.read("pds_hosts", {
           where: eq(hosts.id, hostId),

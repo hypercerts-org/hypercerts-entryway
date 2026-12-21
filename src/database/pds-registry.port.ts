@@ -21,6 +21,11 @@ export interface PdsHostRevision extends PdsHostConfiguration {
   stagedIncomingMigration: boolean;
 }
 
+export type PdsOnboardingMode = "empty-stock" | "existing-stock";
+export type PdsImportState = "none" | "pending" | "complete";
+/** An open import row outranks a pending host state; `none` is neither. */
+export type PdsImportWork = "none" | "pending" | "open";
+
 export interface PdsHost {
   hostId: string;
   revision: number;
@@ -30,6 +35,8 @@ export interface PdsHost {
   lifecycleVersion: number;
   activeRevision: number | null;
   stagedRevision: number;
+  onboardingMode: PdsOnboardingMode;
+  importState: PdsImportState;
 }
 
 export interface PdsRegistryStore {
@@ -82,6 +89,7 @@ export interface PdsRetirementBlockers {
     /** Dispatched or recovery-approved attempts aimed at any URL of the host. */
     uncertainAttempts: number;
     drain: "none" | "active";
+    import: PdsImportWork;
   };
   retention: {
     retainedSources: number;

@@ -10,6 +10,7 @@ import { pdsModeWorkPurposes } from "../pds-registry.port.js";
 import type {
   PdsHostConfiguration,
   PdsHostRevision,
+  PdsImportWork,
   PdsModeWorkPurpose,
 } from "../pds-registry.port.js";
 
@@ -62,6 +63,8 @@ const productTables: TableName[] = [
   "custody_observations",
   "custody_history",
   "pds_placement_reservations",
+  "pds_host_imports",
+  "pds_host_import_items",
   "authority_operations",
   "operation_admissions",
   "external_operation_attempts",
@@ -197,6 +200,12 @@ export async function assertNoPdsAuthorityReferences(
     ).length
   )
     throw new Error("PdsEnrollmentReferencesExist");
+  for (const host of await db.read("pds_hosts")) {
+    if (host.import_state === "pending")
+      throw new Error("PdsEnrollmentReferencesExist");
+    if (!["none", "pending", "complete"].includes(host.import_state))
+      throw new Error("PdsEnrollmentReferencesUnmapped");
+  }
 }
 
 /** Must be called within the transaction that records attestation or association. */
@@ -368,6 +377,8 @@ const decodedProductTables = new Set<TableName>([
   "backup_emails",
   "key_value_state",
   "pds_placement_reservations",
+  "pds_host_imports",
+  "pds_host_import_items",
   "authority_operations",
   "operation_admissions",
   "external_operation_attempts",
@@ -376,6 +387,31 @@ const decodedProductTables = new Set<TableName>([
   "custody_observations",
   "migration_custody_inventory",
 ]);
+
+async function assertImportHostReferences(
+  db: DatabaseExecutor,
+  hostId: string,
+  refusing: ReadonlySet<ReferenceKind> | undefined,
+): Promise<void> {
+  const effectiveRefusing = refusing ?? allReferenceKinds;
+  const [host] = await db.read("pds_hosts", {
+    where: eq(db.tables.pds_hosts.id, hostId),
+  });
+  if (!host || !["none", "pending", "complete"].includes(host.import_state))
+    throw new Error("PdsEnrollmentReferencesUnmapped");
+  if (host.import_state === "pending" && effectiveRefusing.has("placement"))
+    throw new Error("PdsEnrollmentReferencesExist");
+  // Items need no scan: a foreign key ties each to an import row and CHECK
+  // constraints bound its outcome and account status.
+  for (const row of await db.read("pds_host_imports")) {
+    if (!["open", "completed", "cancelled"].includes(row.state))
+      throw new Error("PdsEnrollmentReferencesUnmapped");
+    if (row.host_id !== hostId) continue;
+    const kind: ReferenceKind = row.state === "open" ? "placement" : "history";
+    if (effectiveRefusing.has(kind))
+      throw new Error("PdsEnrollmentReferencesExist");
+  }
+}
 
 async function assertNoUndecodedProductRows(db: DatabaseExecutor) {
   for (const table of productTables) {
@@ -431,6 +467,7 @@ export async function assertNoPdsHostReferences(
     canonicalEndpoint,
     refusing,
   );
+  await assertImportHostReferences(db, hostId, refusing);
   await assertNoUndecodedProductRows(db);
 }
 
@@ -443,6 +480,11 @@ export interface PdsUnfinishedModeWork {
    * managed moves into the host, signups and standalone signing keys.
    */
   reservations: Record<PdsModeWorkPurpose, number>;
+  /**
+   * An import that has not finished: `open` is an import row still taking
+   * accounts, `pending` a host whose import has not completed.
+   */
+  import: PdsImportWork;
 }
 
 /**
@@ -496,15 +538,44 @@ export async function unfinishedModeWork(
   for (const reservation of held)
     if (!finished.has(reservation.operation_id))
       counts[reservation.purpose as PdsModeWorkPurpose] += 1;
-  return { claimedArrivals, reservations: counts };
+  return {
+    claimedArrivals,
+    reservations: counts,
+    import: await readImportWork(db, hostId),
+  };
 }
 
-/** Refuses a mode change while any work counted by unfinishedModeWork remains. */
+async function readImportWork(
+  db: DatabaseExecutor,
+  hostId: string,
+): Promise<PdsImportWork> {
+  const imports = db.tables.pds_host_imports;
+  const [openImport] = await db.read("pds_host_imports", {
+    where: and(eq(imports.host_id, hostId), eq(imports.state, "open")),
+    limit: 1,
+  });
+  if (openImport) return "open";
+  const [host] = await db.read("pds_hosts", {
+    where: eq(db.tables.pds_hosts.id, hostId),
+    limit: 1,
+  });
+  return host?.import_state === "pending" ? "pending" : "none";
+}
+
+/**
+ * Refuses a mode change while any work counted by unfinishedModeWork remains.
+ * It refuses from that one result, so the operator report cannot drift from
+ * the guard.
+ */
 export async function assertNoUnfinishedModeWork(
   db: DatabaseExecutor,
   hostId: string,
 ): Promise<void> {
   const work = await unfinishedModeWork(db, hostId);
-  if (work.claimedArrivals || Object.values(work.reservations).some(Boolean))
+  if (
+    work.claimedArrivals ||
+    Object.values(work.reservations).some(Boolean) ||
+    work.import !== "none"
+  )
     throw new Error("PdsModeChangeBlocked");
 }

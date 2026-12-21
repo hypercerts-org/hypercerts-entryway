@@ -180,6 +180,7 @@ test("an unfinished claimed arrival blocks a mode change", async (t) => {
   assert.deepEqual(await unfinishedModeWork(fixture.db, "host"), {
     claimedArrivals: 1,
     reservations: none,
+    import: "none",
   });
   await assert.rejects(
     fixture.db.transact(() => assertNoUnfinishedModeWork(fixture.db, "host")),
@@ -196,6 +197,7 @@ for (const purpose of purposes)
         assert.deepEqual(await unfinishedModeWork(fixture.db, "host"), {
           claimedArrivals: 0,
           reservations: { ...none, [purpose]: 1 },
+          import: "none",
         });
         await assert.rejects(
           fixture.db.transact(() =>
@@ -235,6 +237,7 @@ test("finished, unclaimed, refused, released and foreign work does not block", a
   assert.deepEqual(await unfinishedModeWork(fixture.db, "host"), {
     claimedArrivals: 0,
     reservations: none,
+    import: "none",
   });
   await fixture.db.transact(() =>
     assertNoUnfinishedModeWork(fixture.db, "host"),
@@ -255,6 +258,7 @@ test("each kind of unfinished work is counted separately", async (t) => {
   assert.deepEqual(await unfinishedModeWork(fixture.db, "host"), {
     claimedArrivals: 2,
     reservations: { ...none, "managed-migration": 1, registration: 2 },
+    import: "none",
   });
 });
 

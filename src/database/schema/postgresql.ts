@@ -630,16 +630,35 @@ export const mail_outbox = table(
   ],
 );
 
-export const pds_hosts = table("pds_hosts", {
-  id: text("id").primaryKey(),
-  revision: count("revision").notNull(),
-  configured_order: count("configured_order").notNull(),
-  association: text("association").notNull(),
-  lifecycle: text("lifecycle").notNull(),
-  lifecycle_version: count("lifecycle_version").notNull().default(0),
-  active_revision: count("active_revision"),
-  staged_revision: count("staged_revision"),
-});
+export const pds_hosts = table(
+  "pds_hosts",
+  {
+    id: text("id").primaryKey(),
+    revision: count("revision").notNull(),
+    configured_order: count("configured_order").notNull(),
+    association: text("association").notNull(),
+    lifecycle: text("lifecycle").notNull(),
+    lifecycle_version: count("lifecycle_version").notNull().default(0),
+    active_revision: count("active_revision"),
+    staged_revision: count("staged_revision"),
+    onboarding_mode: text("onboarding_mode").notNull().default("empty-stock"),
+    import_state: text("import_state").notNull().default("none"),
+  },
+  (t) => [
+    check(
+      "pds_host_onboarding_mode",
+      sql`${t.onboarding_mode} IN ('empty-stock', 'existing-stock')`,
+    ),
+    check(
+      "pds_host_import_state",
+      sql`${t.import_state} IN ('none', 'pending', 'complete')`,
+    ),
+    check(
+      "pds_host_import_requires_existing_stock",
+      sql`${t.onboarding_mode} = 'existing-stock' OR ${t.import_state} = 'none'`,
+    ),
+  ],
+);
 export const pds_host_revisions = table(
   "pds_host_revisions",
   {
@@ -777,6 +796,82 @@ export const pds_host_enrollment_events = table(
       t.kind,
       t.idempotency_key,
     ),
+  ],
+);
+
+export const pds_host_imports = table(
+  "pds_host_imports",
+  {
+    id: text("id").primaryKey(),
+    host_id: text("host_id")
+      .notNull()
+      .references(() => pds_hosts.id),
+    revision: count("revision").notNull(),
+    export_digest: text("export_digest").notNull(),
+    expected_count: count("expected_count").notNull(),
+    imported_count: count("imported_count").notNull().default(0),
+    trust_unconfirmed_emails: boolean("trust_unconfirmed_emails")
+      .notNull()
+      .default(false),
+    state: text("state").notNull(),
+    command_key: text("command_key").notNull(),
+    request: text("request").notNull(),
+    created_at: count("created_at").notNull(),
+    updated_at: count("updated_at").notNull(),
+    completed_at: count("completed_at"),
+  },
+  (t) => [
+    uniqueIndex("pds_host_import_command").on(t.host_id, t.command_key),
+    uniqueIndex("pds_host_import_open")
+      .on(t.host_id)
+      .where(sql`${t.state} = 'open'`),
+    foreignKey({
+      name: "pds_host_imports_revision_fk",
+      columns: [t.host_id, t.revision],
+      foreignColumns: [pds_host_revisions.host_id, pds_host_revisions.revision],
+    }),
+    check("pds_host_import_digest", sql`length(${t.export_digest}) = 64`),
+    check("pds_host_import_expected_count", sql`${t.expected_count} >= 0`),
+    check(
+      "pds_host_import_imported_count",
+      sql`${t.imported_count} >= 0 AND ${t.imported_count} <= ${t.expected_count}`,
+    ),
+    check(
+      "pds_host_import_state_check",
+      sql`${t.state} IN ('open', 'completed', 'cancelled')`,
+    ),
+  ],
+);
+
+export const pds_host_import_items = table(
+  "pds_host_import_items",
+  {
+    import_id: text("import_id")
+      .notNull()
+      .references(() => pds_host_imports.id),
+    did: text("did").notNull(),
+    handle: text("handle").notNull(),
+    email: text("email").notNull(),
+    email_confirmed: boolean("email_confirmed").notNull(),
+    browser_bound: boolean("browser_bound").notNull(),
+    account_status: text("account_status").notNull(),
+    outcome: text("outcome").notNull(),
+    error_code: text("error_code"),
+    payload_digest: text("payload_digest").notNull(),
+    created_at: count("created_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.import_id, t.did] }),
+    index("pds_host_import_items_outcome").on(t.import_id, t.outcome),
+    check(
+      "pds_host_import_item_account_status",
+      sql`${t.account_status} IN ('active', 'deactivated')`,
+    ),
+    check(
+      "pds_host_import_item_outcome",
+      sql`${t.outcome} IN ('imported', 'conflict', 'invalid')`,
+    ),
+    check("pds_host_import_item_digest", sql`length(${t.payload_digest}) = 64`),
   ],
 );
 
