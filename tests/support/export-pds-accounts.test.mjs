@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -111,6 +119,19 @@ function runNodeCli(args, env = process.env) {
       resolvePromise({ status, stdout, stderr });
     });
   });
+}
+
+/** Reads a file through one descriptor so mode and content describe the same file. */
+function readPrivateFile(path) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    return {
+      mode: fstatSync(fd).mode & 0o777,
+      text: readFileSync(fd, "utf8"),
+    };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 test("canonicalJson and computeManifestDigest sort keys and ignore extra Plan 004 fields", () => {
@@ -266,10 +287,9 @@ test("SQLite export includes confirmed, unconfirmed, deactivated, shared-email a
     assert.equal(result.stdout.includes("@example.test"), false);
     assert.equal(result.stdout.includes("alice.example.test"), false);
 
-    const fileMode = statSync(outPath).mode & 0o777;
+    const { mode: fileMode, text: rawFile } = readPrivateFile(outPath);
     assert.equal(fileMode, 0o600);
 
-    const rawFile = readFileSync(outPath, "utf8");
     assert.equal(rawFile.includes("SCRYPT-DO-NOT-EXPORT"), false);
     assert.equal(rawFile.includes("passwordScrypt"), false);
 
@@ -433,7 +453,7 @@ test("HTTP --pds-url export paginates listRepos, chunks getAccountInfos by 100, 
     assert.equal(stdoutSummary.summary.total, 104);
     assert.equal(stdoutSummary.summary.skippedTakedown, 1);
     assert.equal(stdoutSummary.summary.skippedDeleting, 2);
-    assert.equal(statSync(outPath).mode & 0o777, 0o600);
+    assert.equal(readPrivateFile(outPath).mode, 0o600);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     await server.close();
@@ -529,7 +549,7 @@ test("parseExportArgs and writeExportFileAtomic enforce required flags and mode 
   try {
     const outPath = join(dir, "out.json");
     writeExportFileAtomic(outPath, { ok: true });
-    assert.equal(statSync(outPath).mode & 0o777, 0o600);
+    assert.equal(readPrivateFile(outPath).mode, 0o600);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
