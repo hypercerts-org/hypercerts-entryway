@@ -752,14 +752,10 @@ async function enableHealthyHosts(issuer, auth) {
     new URL("/.well-known/oauth-authorization-server", issuer).href,
   );
   assert.equal(metadata.status, 200);
-  assert.ok(
-    metadata.body.protected_resources.includes("https://pds3.atmosbox.test"),
-  );
-  assert.ok(
-    metadata.body.protected_resources.includes(
-      "https://cluster2.atmosbox.test",
-    ),
-  );
+  assert.ok(Array.isArray(metadata.body.protected_resources));
+  const protectedResources = new Set(metadata.body.protected_resources);
+  assert.ok(protectedResources.has("https://pds3.atmosbox.test"));
+  assert.ok(protectedResources.has("https://cluster2.atmosbox.test"));
 }
 
 async function enterOtp(page, email) {
