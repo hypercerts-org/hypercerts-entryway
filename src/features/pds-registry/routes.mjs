@@ -19,6 +19,98 @@ const releaseAcknowledgements = [
   "operatorOwnsPdsDataAndBackups",
   "spacesDataNotCarried",
 ];
+const attestEmptyStockKeys = [
+  "revision",
+  "receiptId",
+  "idempotencyKey",
+  "emptyStock",
+  "manifestApplied",
+  "callbackCredentialApplied",
+  "restartedBeforeCheck",
+];
+const attestExistingStockKeys = [
+  "revision",
+  "receiptId",
+  "idempotencyKey",
+  "onboardingMode",
+  "exportDigest",
+  "expectedAccountCount",
+  "manifestApplied",
+  "callbackCredentialApplied",
+  "restartedBeforeCheck",
+];
+const attestExistingStockOptionalKeys = [
+  "emptyStock",
+  "trustUnconfirmedEmails",
+];
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasKeysIn(value, required, optional = []) {
+  if (!isPlainObject(value)) return false;
+  if (!required.every((key) => Object.hasOwn(value, key))) return false;
+  const allowed = new Set([...required, ...optional]);
+  return Object.keys(value).every((key) => allowed.has(key));
+}
+
+function hasValidAttestBase(body) {
+  return (
+    Number.isSafeInteger(body.revision) &&
+    body.revision >= 1 &&
+    typeof body.idempotencyKey === "string" &&
+    body.idempotencyKey.length > 0 &&
+    body.idempotencyKey.length <= 128 &&
+    typeof body.receiptId === "string" &&
+    /^[0-9a-f-]{36}$/.test(body.receiptId) &&
+    body.manifestApplied === true &&
+    body.callbackCredentialApplied === true &&
+    body.restartedBeforeCheck === true
+  );
+}
+
+function parseEmptyStockAttest(body) {
+  const optional =
+    body.onboardingMode === "empty-stock" ? ["onboardingMode"] : [];
+  if (!hasKeysIn(body, attestEmptyStockKeys, optional)) throw invalid();
+  if (body.emptyStock !== true) throw invalid();
+  return body;
+}
+
+function parseExistingStockAttest(body) {
+  if (
+    !hasKeysIn(body, attestExistingStockKeys, attestExistingStockOptionalKeys)
+  )
+    throw invalid();
+  if (Object.hasOwn(body, "emptyStock") && body.emptyStock !== false)
+    throw invalid();
+  if (
+    Object.hasOwn(body, "trustUnconfirmedEmails") &&
+    typeof body.trustUnconfirmedEmails !== "boolean"
+  )
+    throw invalid();
+  if (
+    typeof body.exportDigest !== "string" ||
+    !/^[a-f0-9]{64}$/.test(body.exportDigest) ||
+    !Number.isSafeInteger(body.expectedAccountCount) ||
+    body.expectedAccountCount < 1
+  )
+    throw invalid();
+  return body;
+}
+
+function parseAttestBody(body) {
+  if (!isPlainObject(body) || !hasValidAttestBase(body)) throw invalid();
+  if (
+    body.onboardingMode === undefined ||
+    body.onboardingMode === "empty-stock"
+  )
+    return parseEmptyStockAttest(body);
+  if (body.onboardingMode === "existing-stock")
+    return parseExistingStockAttest(body);
+  throw invalid();
+}
 const releaseNote =
   "Released by the operator. Nothing was removed from any PDS; the retained copies and their backups stay with the operator.";
 /** A retention release request: exactly its four fields, the counts safe
@@ -379,54 +471,43 @@ export function mountPdsRegistryRoutes({
       }),
     );
   }
-  for (const kind of ["attest", "associate"]) {
-    app.post(
-      `/admin/pds-registry/hosts/:hostId/${kind}`,
-      guarded(async (req, res) => {
-        if (!enrollment)
-          throw new HttpError(
-            409,
-            "OperationConflict",
-            "Registry enrollment is not available in this authority mode",
-          );
-        const body = req.body;
-        const keys =
-          kind === "attest"
-            ? [
-                "revision",
-                "receiptId",
-                "idempotencyKey",
-                "emptyStock",
-                "manifestApplied",
-                "callbackCredentialApplied",
-                "restartedBeforeCheck",
-              ]
-            : ["revision", "attestationId", "idempotencyKey"];
-        if (
-          !record(body, keys) ||
-          !Number.isSafeInteger(body.revision) ||
-          body.revision < 1 ||
-          typeof body.idempotencyKey !== "string" ||
-          !body.idempotencyKey ||
-          body.idempotencyKey.length > 128 ||
-          typeof body[kind === "attest" ? "receiptId" : "attestationId"] !==
-            "string" ||
-          !/^[0-9a-f-]{36}$/.test(
-            body[kind === "attest" ? "receiptId" : "attestationId"],
-          ) ||
-          (kind === "attest" &&
-            ![
-              body.emptyStock,
-              body.manifestApplied,
-              body.callbackCredentialApplied,
-              body.restartedBeforeCheck,
-            ].every((value) => value === true))
-        )
-          throw invalid();
-        res.json(await enrollment[kind](req.params.hostId, body));
-      }),
-    );
-  }
+  app.post(
+    "/admin/pds-registry/hosts/:hostId/attest",
+    guarded(async (req, res) => {
+      if (!enrollment)
+        throw new HttpError(
+          409,
+          "OperationConflict",
+          "Registry enrollment is not available in this authority mode",
+        );
+      const body = parseAttestBody(req.body);
+      res.json(await enrollment.attest(req.params.hostId, body));
+    }),
+  );
+  app.post(
+    "/admin/pds-registry/hosts/:hostId/associate",
+    guarded(async (req, res) => {
+      if (!enrollment)
+        throw new HttpError(
+          409,
+          "OperationConflict",
+          "Registry enrollment is not available in this authority mode",
+        );
+      const body = req.body;
+      if (
+        !record(body, ["revision", "attestationId", "idempotencyKey"]) ||
+        !Number.isSafeInteger(body.revision) ||
+        body.revision < 1 ||
+        typeof body.idempotencyKey !== "string" ||
+        !body.idempotencyKey ||
+        body.idempotencyKey.length > 128 ||
+        typeof body.attestationId !== "string" ||
+        !/^[0-9a-f-]{36}$/.test(body.attestationId)
+      )
+        throw invalid();
+      res.json(await enrollment.associate(req.params.hostId, body));
+    }),
+  );
   app.post(
     "/admin/pds-registry/hosts/:hostId/promote",
     guarded(async (req, res) => {

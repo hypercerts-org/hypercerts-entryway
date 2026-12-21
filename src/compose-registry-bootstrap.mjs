@@ -22,6 +22,11 @@ import { createPdsLifecycle } from "./database/drizzle/pds-lifecycle.js";
 import { createAuthorityPhase } from "./database/drizzle/authority-phase.js";
 import { snapshotPdsRegistryVerifier } from "./pds/registry-targets.mjs";
 import { createPdsEnrollment } from "./database/drizzle/pds-registry-enrollment.js";
+import {
+  createPdsImportStore,
+  importHostAdmitsAccount,
+} from "./database/drizzle/pds-import.js";
+import { createAccountStorage } from "./database/drizzle/account-storage.js";
 import { createPdsRegistry } from "./database/drizzle/pds-registry.js";
 import { readRetirementBlockers } from "./database/drizzle/pds-retirement-blockers.js";
 import { createPdsOutboundCheckStore } from "./database/drizzle/pds-registry-checks.js";
@@ -33,6 +38,7 @@ import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
 import { createResendWebhookSettings } from "./database/drizzle/resend-webhook-settings.js";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
+import { readImportAccountInfos } from "./pds/import-account-infos.js";
 import { validateRegistryServingConfiguration } from "./pds/registry-serving-config.mjs";
 import {
   createConfigFingerprint,
@@ -234,6 +240,29 @@ export function createRegistryBootstrap({
   });
   const adminStore = createAdminStore(db);
   const runtimeSettingsStore = createRuntimeSettingsStore(db);
+  const pdsImport = createPdsImportStore(
+    db,
+    createAccountStorage(db, importHostAdmitsAccount(db)),
+  );
+  const verifyPdsImportBatch = ({
+    hostId,
+    revision,
+    serviceDid,
+    publicUrl,
+    internalUrl,
+    accounts,
+  }) =>
+    readImportAccountInfos({
+      placement,
+      registryVerifier: registryTargets,
+      readHostEligibility: () => registry.readHost(hostId),
+      hostId,
+      revision,
+      serviceDid,
+      publicUrl,
+      internalUrl,
+      accounts,
+    });
   const seedAdmin = async () => {
     if (config.adminSeedDid)
       await adminStore.seedInitialAdmin(config.adminSeedDid);
@@ -253,6 +282,8 @@ export function createRegistryBootstrap({
     phase,
     keyStatus: () => pdsRegistryKeyStatus(db, registryKeyring),
     checks,
+    pdsImport,
+    verifyPdsImportBatch,
     outboundCheck: (revision, password) =>
       checkPdsOutbound(revision, config.issuer, password, registryTargets),
     ...(adminOAuthAdapter ? { oauthAdapter: adminOAuthAdapter } : {}),
@@ -310,6 +341,8 @@ export function createRegistryBootstrap({
     registryTargets,
     configFingerprint,
     adminStore,
+    pdsImport,
+    verifyPdsImportBatch,
     seedAdmin,
   };
 }

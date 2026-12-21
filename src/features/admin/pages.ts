@@ -475,6 +475,7 @@ export function mountAdminPages(options: {
         drain: detail.drain,
         retention: detail.retention,
         drainTargets,
+        importStatus: detail.importStatus,
       }).body;
       await renderShell(req, res, session, {
         title: `${detail.host.hostId} · Admin`,
@@ -546,16 +547,33 @@ export function mountAdminPages(options: {
     formParser,
     requireAdminPost(hostRedirect, async (req, _res, _session, body) => {
       const hostId = hostParam(req);
-      await operations.attestPdsHost({
+      const onboardingMode =
+        stringField(body, "onboardingMode") || "empty-stock";
+      const shared = {
         hostId,
         revision: intField(body, "revision"),
         receiptId: stringField(body, "receiptId"),
         idempotencyKey: randomUUID(),
-        emptyStock: boolField(body, "emptyStock"),
         manifestApplied: boolField(body, "manifestApplied"),
         callbackCredentialApplied: boolField(body, "callbackCredentialApplied"),
         restartedBeforeCheck: boolField(body, "restartedBeforeCheck"),
-      });
+      };
+      if (onboardingMode === "empty-stock") {
+        await operations.attestPdsHost({
+          ...shared,
+          emptyStock: boolField(body, "emptyStock"),
+        });
+      } else if (onboardingMode === "existing-stock") {
+        await operations.attestPdsHost({
+          ...shared,
+          onboardingMode: "existing-stock",
+          exportDigest: stringField(body, "exportDigest"),
+          expectedAccountCount: intField(body, "expectedAccountCount"),
+          trustUnconfirmedEmails: boolField(body, "trustUnconfirmedEmails"),
+        });
+      } else {
+        throw new HttpError(400, "InvalidRequest", "Invalid onboarding mode");
+      }
       return `Attestation recorded for ${hostId}.`;
     }),
   );

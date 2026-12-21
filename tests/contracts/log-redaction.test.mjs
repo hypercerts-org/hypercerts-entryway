@@ -88,6 +88,31 @@ test("registry and arrival refusal codes reach the log event, unknown codes do n
   );
 });
 
+test("PDS import and authority-phase import pending codes reach the log event, unknown import codes do not", () => {
+  const operationId = "2d00ada4-5c26-4a8b-844d-47d221768e47";
+  for (const code of [
+    "PdsImportConflict",
+    "PdsImportDigestMismatch",
+    "PdsImportBatchConflict",
+    "PdsImportVerificationFailed",
+    "PdsImportIncomplete",
+    "PdsImportCancelRefused",
+    "PdsImportCountExceeded",
+    "AuthorityPhaseImportPending",
+    "PdsVerifierPolicyConflict",
+  ]) {
+    assert.deepEqual(
+      requestFailureEvent(409, { error: code, message: "m" }, operationId),
+      { event: "request.failed", status: 409, code, operationId },
+      code,
+    );
+  }
+  assert.equal(
+    requestFailureEvent(409, { error: "PdsImportUnknown" }, operationId).code,
+    "RequestFailed",
+  );
+});
+
 test("managed createAccount custody refusal uses the application sanitizer without sensitive fields", async (t) => {
   const { randomBytes, generateKeyPairSync } = await import("node:crypto");
   const { Secp256k1Keypair } = await import("@atproto/crypto");

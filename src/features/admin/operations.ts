@@ -12,6 +12,15 @@ import type {
   PdsOutboundReceipt,
   PdsVerifierPolicyStatus,
 } from "../../database/pds-registry-checks.port.js";
+import {
+  PdsImportError,
+  type PdsImportAccountInput,
+  type PdsImportStore,
+} from "../../database/pds-import.port.js";
+import type {
+  ImportAccountVerifyItem,
+  ReadImportAccountInfosResult,
+} from "../../pds/import-account-infos.js";
 import { isHandleMode } from "../../accounts/handle-mode.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { createRegistryErrorMapper } from "../../http/registry-errors.js";
@@ -37,8 +46,80 @@ const RELEASE_NOTE =
 const HOST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const UUID_PATTERN = /^[0-9a-f-]{36}$/;
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
+const MAX_IMPORT_BATCH_SIZE = 50;
 
-export const mapAdminHttpError = createRegistryErrorMapper({
+const EMPTY_STOCK_ATTEST_KEYS = [
+  "hostId",
+  "revision",
+  "receiptId",
+  "idempotencyKey",
+  "emptyStock",
+  "manifestApplied",
+  "callbackCredentialApplied",
+  "restartedBeforeCheck",
+] as const;
+
+const EXISTING_STOCK_ATTEST_KEYS = [
+  "hostId",
+  "revision",
+  "receiptId",
+  "idempotencyKey",
+  "onboardingMode",
+  "exportDigest",
+  "expectedAccountCount",
+  "manifestApplied",
+  "callbackCredentialApplied",
+  "restartedBeforeCheck",
+] as const;
+
+const START_IMPORT_KEYS = [
+  "hostId",
+  "revision",
+  "exportDigest",
+  "expectedAccountCount",
+  "commandKey",
+] as const;
+
+const IMPORT_ACCOUNT_KEYS = [
+  "did",
+  "handle",
+  "email",
+  "emailConfirmedAt",
+  "status",
+  "createdAt",
+] as const;
+
+export interface PdsImportDiagnosticItem {
+  /** Null when the submitted item has no syntactically valid DID. */
+  did: string | null;
+  code: string;
+  /** Position within the submitted batch; absent for live-verification mismatches. */
+  index?: number | undefined;
+}
+
+class PdsImportConflictHttpError extends HttpError {
+  readonly mismatches?: readonly PdsImportDiagnosticItem[] | undefined;
+  readonly conflicts?: readonly PdsImportDiagnosticItem[] | undefined;
+
+  constructor(
+    error: "PdsImportVerificationFailed" | "PdsImportBatchConflict",
+    message: string,
+    extras: {
+      mismatches?: readonly PdsImportDiagnosticItem[] | undefined;
+      conflicts?: readonly PdsImportDiagnosticItem[] | undefined;
+    },
+  ) {
+    super(409, error, message);
+    if (extras.mismatches !== undefined) {
+      this.mismatches = extras.mismatches;
+    }
+    if (extras.conflicts !== undefined) {
+      this.conflicts = extras.conflicts;
+    }
+  }
+}
+
+const baseMapAdminHttpError = createRegistryErrorMapper({
   responses: [
     [
       "PdsRetirementBlocked",
@@ -77,15 +158,80 @@ export const mapAdminHttpError = createRegistryErrorMapper({
       "TrustedClientNotFound",
       [404, "TrustedClientNotFound", "Whitelisted client_id not found"],
     ],
+    [
+      "AuthorityPhaseImportPending",
+      [
+        409,
+        "AuthorityPhaseImportPending",
+        "Complete pending PDS account imports before activating registry serving",
+      ],
+    ],
+    [
+      "PdsImportConflict",
+      [
+        409,
+        "PdsImportConflict",
+        "The PDS account import request conflicts with the host's current state",
+      ],
+    ],
+    [
+      "PdsImportDigestMismatch",
+      [
+        409,
+        "PdsImportDigestMismatch",
+        "The import parameters do not match the host's attested export digest, account count, or email trust policy",
+      ],
+    ],
+    [
+      "PdsImportCountExceeded",
+      [
+        409,
+        "PdsImportCountExceeded",
+        "The batch exceeds the host's attested expected account count",
+      ],
+    ],
+    [
+      "PdsImportIncomplete",
+      [409, "PdsImportIncomplete", "The PDS account import is incomplete"],
+    ],
+    [
+      "PdsImportCancelRefused",
+      [
+        409,
+        "PdsImportCancelRefused",
+        "An import session cannot be cancelled after accounts have been imported",
+      ],
+    ],
   ],
   invalidCodes: [
     "InvalidAdminDid",
     "InvalidTrustedClientUrl",
     "InvalidRuntimeSettingKey",
     "InvalidRuntimeSettingValue",
+    "InvalidPdsImportRequest",
   ],
   invalidMessage: "Invalid admin request",
 });
+
+export function mapAdminHttpError(error: unknown): unknown {
+  if (
+    error instanceof PdsImportError &&
+    error.code === "PdsImportBatchConflict"
+  ) {
+    return new PdsImportConflictHttpError(
+      "PdsImportBatchConflict",
+      "One or more accounts in the batch conflict with existing authority records",
+      {
+        conflicts: (error.conflicts ?? []).map((item) => ({
+          did: item.did,
+          code: item.code,
+          index: item.index,
+        })),
+      },
+    );
+  }
+  return baseMapAdminHttpError(error);
+}
 
 function invalid(message = "Invalid admin request"): HttpError {
   return new HttpError(400, "InvalidRequest", message);
@@ -111,6 +257,203 @@ function assertHostId(value: unknown): string {
   if (typeof value !== "string" || !HOST_ID_PATTERN.test(value))
     throw invalid("Provide a valid hostId");
   return value;
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+function isCommandKey(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 128;
+}
+
+function isUuid(value: unknown): value is string {
+  return typeof value === "string" && UUID_PATTERN.test(value);
+}
+
+function isSha256Hex(value: unknown): value is string {
+  return typeof value === "string" && SHA256_HEX_PATTERN.test(value);
+}
+
+function hasOnlyAllowedKeys(
+  record: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[] = [],
+): boolean {
+  const allowed = new Set([...required, ...optional]);
+  return (
+    required.every((key) => Object.hasOwn(record, key)) &&
+    Object.keys(record).every((key) => allowed.has(key))
+  );
+}
+
+function hasValidAttestSharedFields(body: Record<string, unknown>): boolean {
+  return (
+    isPositiveSafeInt(body.revision) &&
+    isUuid(body.receiptId) &&
+    isCommandKey(body.idempotencyKey) &&
+    body.manifestApplied === true &&
+    body.callbackCredentialApplied === true &&
+    body.restartedBeforeCheck === true
+  );
+}
+
+function isValidEmptyStockAttest(body: Record<string, unknown>): boolean {
+  return (
+    hasOnlyAllowedKeys(body, EMPTY_STOCK_ATTEST_KEYS, ["onboardingMode"]) &&
+    body.emptyStock === true
+  );
+}
+
+function isValidExistingStockAttest(body: Record<string, unknown>): boolean {
+  return (
+    hasOnlyAllowedKeys(body, EXISTING_STOCK_ATTEST_KEYS, [
+      "emptyStock",
+      "trustUnconfirmedEmails",
+    ]) &&
+    (body.emptyStock === undefined || body.emptyStock === false) &&
+    isSha256Hex(body.exportDigest) &&
+    isPositiveSafeInt(body.expectedAccountCount) &&
+    (body.trustUnconfirmedEmails === undefined ||
+      typeof body.trustUnconfirmedEmails === "boolean")
+  );
+}
+
+function parseAttestRequest(body: unknown): {
+  hostId: string;
+  payload: Record<string, unknown>;
+} {
+  if (!isObjectRecord(body) || !hasValidAttestSharedFields(body)) {
+    throw invalid(
+      "All attestation confirmations and a valid receiptId are required",
+    );
+  }
+  const mode = body.onboardingMode;
+  const isLegacy = mode === undefined || mode === "empty-stock";
+  const validMode = isLegacy
+    ? isValidEmptyStockAttest(body)
+    : mode === "existing-stock" && isValidExistingStockAttest(body);
+  if (!validMode) {
+    throw invalid(
+      "All attestation confirmations and a valid receiptId are required",
+    );
+  }
+  const hostId = assertHostId(body.hostId);
+  const { hostId: _ignored, ...payload } = body;
+  return { hostId, payload };
+}
+
+function parseStartPdsImportRequest(body: unknown) {
+  if (
+    !isObjectRecord(body) ||
+    !hasOnlyAllowedKeys(body, START_IMPORT_KEYS, ["trustUnconfirmedEmails"]) ||
+    !isPositiveSafeInt(body.revision) ||
+    !isSha256Hex(body.exportDigest) ||
+    !isPositiveSafeInt(body.expectedAccountCount) ||
+    (body.trustUnconfirmedEmails !== undefined &&
+      typeof body.trustUnconfirmedEmails !== "boolean") ||
+    !isCommandKey(body.commandKey)
+  ) {
+    throw invalid("Provide valid PDS import start parameters");
+  }
+  const hostId = assertHostId(body.hostId);
+  return {
+    hostId,
+    input: {
+      revision: body.revision,
+      exportDigest: body.exportDigest,
+      expectedAccountCount: body.expectedAccountCount,
+      ...(body.trustUnconfirmedEmails !== undefined
+        ? { trustUnconfirmedEmails: body.trustUnconfirmedEmails }
+        : {}),
+      commandKey: body.commandKey,
+    },
+  };
+}
+
+function parseImportAccountItem(
+  item: unknown,
+  seenDids: Set<string>,
+  seenHandles: Set<string>,
+): PdsImportAccountInput {
+  if (
+    !hasExactKeys(item, IMPORT_ACCOUNT_KEYS) ||
+    typeof item.did !== "string" ||
+    typeof item.handle !== "string" ||
+    typeof item.email !== "string" ||
+    (item.emailConfirmedAt !== null &&
+      typeof item.emailConfirmedAt !== "string") ||
+    (item.status !== "active" && item.status !== "deactivated") ||
+    typeof item.createdAt !== "string" ||
+    !isValidDid(item.did)
+  ) {
+    throw invalid("Provide valid account records for import batch");
+  }
+  const normalizedHandle = item.handle.trim().toLowerCase();
+  if (
+    item.did.length === 0 ||
+    seenDids.has(item.did) ||
+    normalizedHandle.length === 0 ||
+    seenHandles.has(normalizedHandle)
+  ) {
+    throw invalid(
+      "Import batch accounts must have unique non-empty DIDs and handles",
+    );
+  }
+  seenDids.add(item.did);
+  seenHandles.add(normalizedHandle);
+  return {
+    did: item.did,
+    handle: item.handle,
+    email: item.email,
+    emailConfirmedAt: item.emailConfirmedAt,
+    status: item.status,
+    createdAt: item.createdAt,
+  };
+}
+
+function parseImportBatchRequest(body: unknown) {
+  if (
+    !hasExactKeys(body, ["hostId", "importId", "dryRun", "accounts"]) ||
+    !isUuid(body.importId) ||
+    typeof body.dryRun !== "boolean" ||
+    !Array.isArray(body.accounts) ||
+    body.accounts.length < 1 ||
+    body.accounts.length > MAX_IMPORT_BATCH_SIZE
+  ) {
+    throw invalid(
+      `Provide hostId, importId, dryRun, and 1..${MAX_IMPORT_BATCH_SIZE} accounts`,
+    );
+  }
+  const hostId = assertHostId(body.hostId);
+  const seenDids = new Set<string>();
+  const seenHandles = new Set<string>();
+  const accounts = body.accounts.map((item) =>
+    parseImportAccountItem(item, seenDids, seenHandles),
+  );
+  return {
+    hostId,
+    importId: body.importId,
+    dryRun: body.dryRun,
+    accounts,
+  };
+}
+
+function parseImportCommandRequest(body: unknown) {
+  if (
+    !hasExactKeys(body, ["hostId", "importId", "commandKey"]) ||
+    !isUuid(body.importId) ||
+    !isCommandKey(body.commandKey)
+  ) {
+    throw invalid("Provide hostId, importId, and commandKey");
+  }
+  return {
+    hostId: assertHostId(body.hostId),
+    input: {
+      importId: body.importId,
+      commandKey: body.commandKey,
+    },
+  };
 }
 
 function validReleasePayload(body: unknown): body is {
@@ -288,6 +631,15 @@ export interface AdminOperationsDependencies {
       commandKey: string,
     ) => Promise<unknown>;
   };
+  pdsImport?: PdsImportStore;
+  verifyPdsImportBatch?: (input: {
+    hostId: string;
+    revision: number;
+    serviceDid: string;
+    publicUrl: string;
+    internalUrl: string;
+    accounts: readonly ImportAccountVerifyItem[];
+  }) => Promise<ReadImportAccountInfosResult>;
 }
 
 // Value rules for runtime settings that features read. Keys without a rule are stored as given.
@@ -317,7 +669,67 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     retention,
     drain,
     phase,
+    pdsImport,
+    verifyPdsImportBatch,
   } = deps;
+
+  function requirePdsImport(): PdsImportStore {
+    if (!pdsImport) {
+      throw new HttpError(
+        503,
+        "InvalidRequest",
+        "PDS account import service is unavailable",
+      );
+    }
+    return pdsImport;
+  }
+
+  async function loadImportBatchTarget(
+    store: PdsImportStore,
+    hostId: string,
+    importId: string,
+  ): Promise<PdsHostRevision> {
+    const host = await registry.readHost(hostId);
+    if (!host) throw new HttpError(404, "NotFound", "Host not found");
+    if (
+      host.association !== "associated" ||
+      host.lifecycle === "retired" ||
+      host.onboardingMode !== "existing-stock" ||
+      host.importState !== "pending" ||
+      host.activeRevision === null
+    ) {
+      throw new HttpError(
+        409,
+        "PdsImportConflict",
+        "The PDS account import request conflicts with the host's current state",
+      );
+    }
+    const status = await store.status(hostId);
+    if (
+      !status.session ||
+      status.session.id !== importId ||
+      status.session.state !== "open" ||
+      status.session.revision !== host.activeRevision
+    ) {
+      throw new HttpError(
+        409,
+        "PdsImportConflict",
+        "The PDS account import request conflicts with the host's current state",
+      );
+    }
+    const hostRevision = await registry.readHostRevision(
+      hostId,
+      status.session.revision,
+    );
+    if (!hostRevision) {
+      throw new HttpError(
+        409,
+        "PdsImportConflict",
+        "The PDS account import request conflicts with the host's current state",
+      );
+    }
+    return hostRevision;
+  }
 
   /**
    * Fleet rows tolerate a host restaged after listing, or saved manifests that
@@ -428,9 +840,10 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       const hostId = assertHostId(rawHostId);
       const host = await registry.readHost(hostId);
       if (!host) throw new HttpError(404, "NotFound", "Host not found");
-      const successor = enrollment
-        ? await enrollment.successor(host.hostId)
-        : { candidate: null, unfinished: null };
+      const successor = (await enrollment?.successor(host.hostId)) ?? {
+        candidate: null,
+        unfinished: null,
+      };
       const [
         staged,
         active,
@@ -443,22 +856,23 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         attestation,
         manifest,
         policy,
+        importStatus,
       ] = await Promise.all([
         registry.readHostRevision(host.hostId, host.stagedRevision),
         host.activeRevision === null
           ? Promise.resolve(null)
           : registry.readHostRevision(host.hostId, host.activeRevision),
-        retirement ? retirement(host.hostId) : Promise.resolve(null),
-        retention ? retention.status(host.hostId) : Promise.resolve(null),
-        drain ? drain.status(host.hostId) : Promise.resolve(null),
-        checks
-          ? checks.status(host.hostId)
-          : Promise.resolve({ pending: false, last: null }),
-        health ? health.status(host.hostId) : Promise.resolve(null),
-        incidents ? incidents.status(host.hostId) : Promise.resolve(null),
-        enrollment ? enrollment.status(host.hostId) : Promise.resolve(null),
+        retirement?.(host.hostId) ?? Promise.resolve(null),
+        retention?.status(host.hostId) ?? Promise.resolve(null),
+        drain?.status(host.hostId) ?? Promise.resolve(null),
+        checks?.status(host.hostId) ??
+          Promise.resolve({ pending: false, last: null }),
+        health?.status(host.hostId) ?? Promise.resolve(null),
+        incidents?.status(host.hostId) ?? Promise.resolve(null),
+        enrollment?.status(host.hostId) ?? Promise.resolve(null),
         registry.readManifest(host.hostId, host.stagedRevision),
-        checks ? checks.policyStatus(host.hostId) : Promise.resolve(null),
+        checks?.policyStatus(host.hostId) ?? Promise.resolve(null),
+        pdsImport?.status(host.hostId) ?? Promise.resolve(null),
       ]);
       return {
         host,
@@ -477,6 +891,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         manifest,
         policy,
         policyAction: verifierPolicyAction(host, policy, outbound.last),
+        importStatus,
       };
     },
 
@@ -619,37 +1034,82 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
           "OperationConflict",
           "Registry enrollment is not available in this authority mode",
         );
-      if (
-        !hasExactKeys(body, [
-          "hostId",
-          "revision",
-          "receiptId",
-          "idempotencyKey",
-          "emptyStock",
-          "manifestApplied",
-          "callbackCredentialApplied",
-          "restartedBeforeCheck",
-        ]) ||
-        !Number.isSafeInteger(body.revision) ||
-        (body.revision as number) < 1 ||
-        typeof body.idempotencyKey !== "string" ||
-        !body.idempotencyKey ||
-        body.idempotencyKey.length > 128 ||
-        typeof body.receiptId !== "string" ||
-        !UUID_PATTERN.test(body.receiptId) ||
-        ![
-          body.emptyStock,
-          body.manifestApplied,
-          body.callbackCredentialApplied,
-          body.restartedBeforeCheck,
-        ].every((value) => value === true)
-      )
-        throw invalid(
-          "All attestation confirmations and a valid receiptId are required",
-        );
-      const hostId = assertHostId(body.hostId);
-      const { hostId: _ignored, ...payload } = body;
+      const { hostId, payload } = parseAttestRequest(body);
       return enrollment.attest(hostId, payload);
+    },
+
+    async getPdsImport(rawHostId: unknown) {
+      const store = requirePdsImport();
+      const hostId = assertHostId(rawHostId);
+      const host = await registry.readHost(hostId);
+      if (!host) throw new HttpError(404, "NotFound", "Host not found");
+      return store.status(hostId);
+    },
+
+    async startPdsImport(body: unknown) {
+      const store = requirePdsImport();
+      const { hostId, input } = parseStartPdsImportRequest(body);
+      return store.start(hostId, input);
+    },
+
+    async importPdsAccountBatch(body: unknown) {
+      const store = requirePdsImport();
+      if (!verifyPdsImportBatch) {
+        throw new HttpError(
+          503,
+          "InvalidRequest",
+          "PDS account import verification service is unavailable",
+        );
+      }
+      const { hostId, importId, dryRun, accounts } =
+        parseImportBatchRequest(body);
+      const hostRevision = await loadImportBatchTarget(store, hostId, importId);
+      const verification = await verifyPdsImportBatch({
+        hostId,
+        revision: hostRevision.revision,
+        serviceDid: hostRevision.serviceDid,
+        publicUrl: hostRevision.publicUrl,
+        internalUrl: hostRevision.internalUrl,
+        accounts,
+      });
+      if (!verification.ok) {
+        const mismatches = verification.mismatches.map(({ did, code }) => ({
+          did,
+          code,
+        }));
+        if (dryRun) {
+          return {
+            dryRun: true,
+            verified: false,
+            mismatches,
+            importedCount: 0,
+            results: [],
+          };
+        }
+        throw new PdsImportConflictHttpError(
+          "PdsImportVerificationFailed",
+          "Live PDS account verification failed",
+          { mismatches },
+        );
+      }
+      const result = await store.importBatch(hostId, {
+        importId,
+        dryRun,
+        accounts,
+      });
+      return { ...result, verified: true, mismatches: [] };
+    },
+
+    async completePdsImport(body: unknown) {
+      const store = requirePdsImport();
+      const { hostId, input } = parseImportCommandRequest(body);
+      return store.complete(hostId, input);
+    },
+
+    async cancelPdsImport(body: unknown) {
+      const store = requirePdsImport();
+      const { hostId, input } = parseImportCommandRequest(body);
+      return store.cancel(hostId, input);
     },
 
     async associatePdsHost(body: unknown) {

@@ -1,3 +1,21 @@
+import type {
+  PdsImportState,
+  PdsOnboardingMode,
+} from "../../database/pds-registry.port.js";
+import type {
+  PdsImportCounts,
+  PdsImportSession,
+  PdsImportStatus,
+} from "../../database/pds-import.port.js";
+
+export type {
+  PdsImportCounts,
+  PdsImportSession,
+  PdsImportState,
+  PdsImportStatus,
+  PdsOnboardingMode,
+};
+
 export interface AdminFlashMessage {
   kind: "success" | "error";
   text: string;
@@ -78,6 +96,8 @@ export interface AdminHostListItem {
   incident: AdminIncidentSummary | null;
   drain: AdminDrainStatusView | null;
   policyAction: VerifierPolicyAction | null;
+  onboardingMode?: PdsOnboardingMode;
+  importState?: PdsImportState;
 }
 
 export interface AdminHostRevisionView {
