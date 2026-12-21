@@ -582,11 +582,12 @@ export function mountAdminPages(options: {
         JSON.stringify({ event: "pds.outbound_check_failed", reason }),
       );
       const help = last?.reason && OUTBOUND_CHECK_HELP[last.reason];
+      const detail = help ? ` (${help})` : "";
       redirectWithFlash(
         res,
         hostRedirect(req),
         "error",
-        `Outbound check failed: ${reason}${help ? ` (${help})` : ""}`,
+        `Outbound check failed: ${reason}${detail}`,
       );
     }),
   );
