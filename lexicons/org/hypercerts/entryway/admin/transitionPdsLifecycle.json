@@ -1,0 +1,78 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.transitionPdsLifecycle",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Enable, drain or retire a host. Retirement is refused while anything blocks it.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "hostId",
+            "command",
+            "revision",
+            "expectedLifecycleVersion",
+            "commandKey"
+          ],
+          "properties": {
+            "hostId": {
+              "type": "string",
+              "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "command": {
+              "type": "string",
+              "knownValues": ["enable", "drain", "retire"]
+            },
+            "revision": {
+              "type": "integer",
+              "description": "The host's serving revision.",
+              "minimum": 1
+            },
+            "expectedLifecycleVersion": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "commandKey": {
+              "type": "string",
+              "description": "Caller-chosen idempotency key.",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.hypercerts.entryway.admin.defs#pdsHost"
+        }
+      },
+      "errors": [
+        {
+          "name": "OperationConflict",
+          "description": "The request conflicts with the host's or the registry's current state."
+        },
+        {
+          "name": "PdsRetirementBlocked"
+        },
+        {
+          "name": "PdsDrainConflict",
+          "description": "Enabling is refused while a drain run is active on the host."
+        },
+        {
+          "name": "PdsRetentionConflict",
+          "description": "Enabling is refused once the host's retention has been released."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

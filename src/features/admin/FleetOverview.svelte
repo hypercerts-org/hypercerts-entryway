@@ -175,7 +175,7 @@
                 Candidate rev {host.stagedRevision}
               </span>
             {/if}
-            {#if host.incident?.open || host.incident?.state === "open"}
+            {#if host.incident?.state === "open"}
               <span class="admin-badge admin-badge-error">Open incident</span>
             {/if}
             {#if host.policyAction}

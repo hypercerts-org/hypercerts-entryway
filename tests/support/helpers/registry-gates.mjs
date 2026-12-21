@@ -35,7 +35,7 @@ export async function prepareXrpcSignup(
   const password = `Placement-${randomUUID()}`;
   const since = Date.now();
   const requested = await fetch(
-    new URL("/signup/request-code", config.issuer),
+    new URL("/xrpc/org.hypercerts.entryway.signup.requestCode", config.issuer),
     {
       method: "POST",
       headers: { ...headers, "content-type": "application/json" },

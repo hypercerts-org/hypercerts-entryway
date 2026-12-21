@@ -430,9 +430,9 @@
         policy.
       </div>
     {/if}
-    {#if incident && (incident.open || incident.state === "open")}
+    {#if incident?.state === "open"}
       <div class="admin-flash admin-flash-error" role="status">
-        Open health incident ({incident.cause ?? "unhealthy"}) since {formatTime(
+        Open health incident ({incident.cause}) since {formatTime(
           incident.openedAt,
         )}.
       </div>

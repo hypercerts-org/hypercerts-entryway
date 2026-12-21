@@ -1,0 +1,74 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.startPdsImport",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Open the account import session of an existing-stock host, bound to its attested export digest and count.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "hostId",
+            "revision",
+            "exportDigest",
+            "expectedAccountCount",
+            "commandKey"
+          ],
+          "properties": {
+            "hostId": {
+              "type": "string",
+              "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "exportDigest": {
+              "type": "string",
+              "description": "Lowercase hexadecimal SHA-256 digest.",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "expectedAccountCount": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "trustUnconfirmedEmails": {
+              "type": "boolean"
+            },
+            "commandKey": {
+              "type": "string",
+              "description": "Caller-chosen idempotency key, 1 to 128 characters.",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.hypercerts.entryway.admin.defs#importSession"
+        }
+      },
+      "errors": [
+        {
+          "name": "PdsImportConflict"
+        },
+        {
+          "name": "PdsImportDigestMismatch",
+          "description": "The parameters do not match the host's attested export digest, account count or email trust policy."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

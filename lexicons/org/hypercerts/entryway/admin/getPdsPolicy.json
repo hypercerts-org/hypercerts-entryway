@@ -1,0 +1,35 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.getPdsPolicy",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Read a host's stored verifier policy and the policy this node intends.",
+      "parameters": {
+        "type": "params",
+        "required": ["hostId"],
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.hypercerts.entryway.admin.defs#verifierPolicyStatus"
+        }
+      },
+      "errors": [
+        {
+          "name": "OperationConflict",
+          "description": "No host has this hostId."
+        }
+      ]
+    }
+  }
+}

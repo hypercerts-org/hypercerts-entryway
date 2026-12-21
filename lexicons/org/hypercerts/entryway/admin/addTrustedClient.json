@@ -1,0 +1,45 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.addTrustedClient",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Trust an OAuth client_id URL.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["clientId"],
+          "properties": {
+            "clientId": {
+              "type": "string",
+              "description": "OAuth client_id URL."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["client"],
+          "properties": {
+            "client": {
+              "type": "ref",
+              "ref": "org.hypercerts.entryway.admin.defs#trustedClient"
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "TrustedClientAlreadyExists"
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

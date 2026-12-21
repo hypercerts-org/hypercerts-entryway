@@ -19,8 +19,8 @@
     "test:e2e": "playwright test --config tests/playwright.config.mjs",
     "hooks:install": "node scripts/install-hooks.mjs",
     "test:hooks": "node --test tests/support/hooks.test.mjs",
-    "format": "prettier --plugin prettier-plugin-svelte --write src scripts tests eslint.config.mjs package.json lefthook.yml .github/workflows",
-    "format:check": "prettier --plugin prettier-plugin-svelte --check src scripts tests eslint.config.mjs package.json lefthook.yml .github/workflows",
+    "format": "prettier --plugin prettier-plugin-svelte --write src scripts tests lexicons eslint.config.mjs package.json lefthook.yml .github/workflows",
+    "format:check": "prettier --plugin prettier-plugin-svelte --check src scripts tests lexicons eslint.config.mjs package.json lefthook.yml .github/workflows",
     "test:external": "playwright test --config tests/external.playwright.config.mjs",
     "test:unit": "node tests/support/run-contracts.mjs --unit",
     "test:live-contracts": "node tests/support/run-contracts.mjs --live",
@@ -76,6 +76,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@atproto/lexicon": "0.7.24",
     "@changesets/cli": "3.1.0",
     "@playwright/test": "1.66.0",
     "@sveltejs/vite-plugin-svelte": "7.3.3",

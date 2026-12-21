@@ -1,0 +1,107 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.importPdsAccountBatch",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Verify a batch of accounts against the live PDS and import it, or only verify it when dryRun is true. When dryRun is false, a failed verification or conflicting batch answers 409 with a mismatches or conflicts array of importDiagnostic items beside error and message. When dryRun is true, a failed verification answers 200 with verified false and the mismatches, so callers must inspect verified.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["hostId", "importId", "dryRun", "accounts"],
+          "properties": {
+            "hostId": {
+              "type": "string",
+              "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "importId": {
+              "type": "string",
+              "description": "Id of the open import session.",
+              "minLength": 36,
+              "maxLength": 36
+            },
+            "dryRun": {
+              "type": "boolean"
+            },
+            "accounts": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#importAccount"
+              },
+              "minLength": 1,
+              "maxLength": 50
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "dryRun",
+            "verified",
+            "mismatches",
+            "importedCount",
+            "results"
+          ],
+          "properties": {
+            "dryRun": {
+              "type": "boolean"
+            },
+            "verified": {
+              "type": "boolean"
+            },
+            "mismatches": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#importDiagnostic"
+              },
+              "description": "Live-verification mismatches; empty when verified."
+            },
+            "importedCount": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "results": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#importItemOutcome"
+              }
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "PdsImportConflict"
+        },
+        {
+          "name": "PdsImportDigestMismatch",
+          "description": "The parameters do not match the host's attested export digest, account count or email trust policy."
+        },
+        {
+          "name": "PdsImportCountExceeded"
+        },
+        {
+          "name": "PdsImportVerificationFailed",
+          "description": "Live PDS verification failed; the body carries mismatches."
+        },
+        {
+          "name": "PdsImportBatchConflict",
+          "description": "Accounts conflict with existing authority records; the body carries conflicts."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

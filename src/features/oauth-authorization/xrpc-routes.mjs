@@ -1,7 +1,7 @@
 export function mountOauthAuthorizationXrpc({
-  app,
   protocolOperations,
   route,
+  entrywayRoute,
   admin,
 }) {
   route(
@@ -9,12 +9,8 @@ export function mountOauthAuthorizationXrpc({
     "temp.dereferenceScope",
     async (req) => await protocolOperations.dereferenceScope(req.query.scope),
   );
-  app.post("/admin/scope-reference", async (req, res, next) => {
-    try {
-      await admin(req, undefined, true);
-      res.json(await protocolOperations.registerScope(req.body.scope));
-    } catch (e) {
-      next(e);
-    }
+  entrywayRoute("post", "admin.registerScopeReference", async (req) => {
+    await admin(req);
+    return await protocolOperations.registerScope(req.body.scope);
   });
 }

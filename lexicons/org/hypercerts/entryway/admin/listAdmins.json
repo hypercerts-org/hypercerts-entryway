@@ -1,0 +1,26 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.listAdmins",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "List the administrator roster.",
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["admins"],
+          "properties": {
+            "admins": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#adminEntry"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -343,7 +343,7 @@ An associated host changes only through a successor revision: stage the successo
 Operators manage hosts in two ways:
 
 - **Web admin interface (`/admin`).** Administrators sign in with an AT Protocol handle via OAuth 2.1. Access is checked against the `admins` table, seeded once from `ADMIN_SEED_DID`.
-- **Admin XRPC API (`/xrpc/org.hypercerts.entryway.admin.*`).** Automation and bootstrap scripts can call the same operations with `ADMIN_PASSWORD` HTTP Basic authentication.
+- **Admin XRPC API (`/xrpc/org.hypercerts.entryway.admin.*`).** Automation and bootstrap scripts can call the same operations with `ADMIN_PASSWORD` HTTP Basic authentication. Lexicon schemas for these methods are in [`lexicons/`](../lexicons/README.md).
 
 For full procedures and limits, see [Change an associated host](pds-registry.md#change-an-associated-host).
 

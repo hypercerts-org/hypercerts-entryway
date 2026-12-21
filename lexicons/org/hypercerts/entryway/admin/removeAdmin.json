@@ -1,0 +1,52 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.removeAdmin",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Remove an administrator. The last remaining administrator cannot be removed.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["did"],
+          "properties": {
+            "did": {
+              "type": "string",
+              "format": "did"
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["removed", "remaining"],
+          "properties": {
+            "removed": {
+              "type": "boolean"
+            },
+            "remaining": {
+              "type": "integer",
+              "description": "Administrators left.",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "AdminNotFound"
+        },
+        {
+          "name": "LastAdminCannotBeRemoved"
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

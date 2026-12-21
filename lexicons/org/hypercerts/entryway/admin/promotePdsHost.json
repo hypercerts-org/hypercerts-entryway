@@ -1,0 +1,117 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.promotePdsHost",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Promote a staged successor revision to serving, after the operator applied it, restarted the PDS and a passing check receipt exists.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "hostId",
+            "revision",
+            "receiptId",
+            "idempotencyKey",
+            "configurationApplied",
+            "restartedBeforeCheck"
+          ],
+          "properties": {
+            "hostId": {
+              "type": "string",
+              "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "revision": {
+              "type": "integer",
+              "description": "The staged successor revision.",
+              "minimum": 2
+            },
+            "receiptId": {
+              "type": "string",
+              "description": "Id of the passing outbound check receipt.",
+              "minLength": 36,
+              "maxLength": 36
+            },
+            "idempotencyKey": {
+              "type": "string",
+              "description": "Caller-chosen idempotency key, 1 to 128 characters.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "configurationApplied": {
+              "type": "boolean",
+              "description": "Operator confirms the successor's configuration is applied.",
+              "const": true
+            },
+            "restartedBeforeCheck": {
+              "type": "boolean",
+              "description": "Operator confirms the PDS restarted before the check.",
+              "const": true
+            },
+            "modeDeclared": {
+              "type": "boolean",
+              "description": "Present, and true, exactly when the successor changes the staged incoming migration capability.",
+              "const": true
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "hostId",
+            "revision",
+            "previousRevision",
+            "changes",
+            "lifecycle"
+          ],
+          "properties": {
+            "hostId": {
+              "type": "string",
+              "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 2
+            },
+            "previousRevision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "changes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "What the promotion changed."
+            },
+            "lifecycle": {
+              "type": "string",
+              "knownValues": ["disabled", "enabled", "draining", "retired"]
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "OperationConflict",
+          "description": "The request conflicts with the host's or the registry's current state."
+        },
+        {
+          "name": "PdsModeChangeBlocked"
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

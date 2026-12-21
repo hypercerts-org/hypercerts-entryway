@@ -1,0 +1,49 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.activateAuthority",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Move the deployment from bootstrap to registry-serving. Refused while a PDS account import is pending. Account and mail routes start only after the node restarts.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["expectedGeneration", "commandKey"],
+          "properties": {
+            "expectedGeneration": {
+              "type": "integer",
+              "description": "The phase generation the caller read.",
+              "minimum": 1
+            },
+            "commandKey": {
+              "type": "string",
+              "description": "Caller-chosen idempotency key."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.hypercerts.entryway.admin.defs#authorityPhase"
+        }
+      },
+      "errors": [
+        {
+          "name": "OperationConflict",
+          "description": "The request conflicts with the host's or the registry's current state."
+        },
+        {
+          "name": "AuthorityPhaseImportPending",
+          "description": "Complete pending PDS account imports first."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

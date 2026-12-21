@@ -36,7 +36,13 @@ function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "entryway-hooks-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   execFileSync("git", ["init", "-q", dir]);
-  for (const name of ["src", "scripts", "tests", ".github/workflows"])
+  for (const name of [
+    "src",
+    "scripts",
+    "tests",
+    "lexicons",
+    ".github/workflows",
+  ])
     mkdirSync(join(dir, name), { recursive: true });
   for (const name of [
     "package.json",
@@ -55,6 +61,7 @@ function fixture(t) {
   );
   writeFileSync(join(dir, "tests/example.mjs"), "export const test = true;\n");
   writeFileSync(join(dir, "src/example.mjs"), "export const value = 1;\n");
+  writeFileSync(join(dir, "lexicons/example.json"), '{ "lexicon": 1 }\n');
   return dir;
 }
 

@@ -1,0 +1,123 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.stagePdsHost",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Stage a host revision with its credentials. A new host needs both credentials; a successor of an associated host may omit a credential to carry the active one forward. The request is replayable under idempotencyKey.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "host",
+            "credentials",
+            "expectedRevision",
+            "idempotencyKey"
+          ],
+          "properties": {
+            "host": {
+              "type": "ref",
+              "ref": "#host"
+            },
+            "credentials": {
+              "type": "ref",
+              "ref": "#credentials"
+            },
+            "expectedRevision": {
+              "type": "integer",
+              "description": "The host's current revision, or 0 for a new host.",
+              "minimum": 0
+            },
+            "idempotencyKey": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["staged"],
+          "properties": {
+            "staged": {
+              "type": "ref",
+              "ref": "org.hypercerts.entryway.admin.defs#pdsHostRevision"
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "OperationConflict",
+          "description": "The request conflicts with the host's or the registry's current state."
+        },
+        {
+          "name": "PdsRegistryKeyUnavailable"
+        },
+        {
+          "name": "PdsSuccessorIdentityChanged"
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    },
+    "host": {
+      "type": "object",
+      "required": ["hostId", "serviceDid", "publicUrl", "internalUrl", "order"],
+      "properties": {
+        "hostId": {
+          "type": "string",
+          "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "serviceDid": {
+          "type": "string",
+          "format": "did"
+        },
+        "publicUrl": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "internalUrl": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "order": {
+          "type": "integer",
+          "description": "Placement order."
+        },
+        "stagedIncomingMigration": {
+          "type": "boolean",
+          "description": "Whether the revision accepts staged incoming migrations."
+        }
+      }
+    },
+    "credentials": {
+      "type": "object",
+      "description": "Secrets; never returned and never logged.",
+      "properties": {
+        "outboundPassword": {
+          "type": "string",
+          "description": "Admin password Entryway presents to the PDS.",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "inboundToken": {
+          "type": "string",
+          "description": "Callback token the PDS presents to Entryway: the unpadded base64url encoding of 32 random bytes (43 characters). Omit it to carry the existing token forward on an associated host.",
+          "minLength": 43,
+          "maxLength": 43
+        }
+      }
+    }
+  }
+}

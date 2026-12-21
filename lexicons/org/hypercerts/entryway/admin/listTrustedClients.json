@@ -1,0 +1,26 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.listTrustedClients",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "List the OAuth client_id URLs that are trusted.",
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["clients"],
+          "properties": {
+            "clients": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#trustedClient"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

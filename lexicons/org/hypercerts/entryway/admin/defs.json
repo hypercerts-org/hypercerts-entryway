@@ -1,0 +1,1676 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.defs",
+  "description": "Shared object definitions for the Entryway administrator API.",
+  "defs": {
+    "authorityPhase": {
+      "type": "object",
+      "required": ["phase", "generation"],
+      "properties": {
+        "phase": {
+          "type": "string",
+          "description": "bootstrap serves only the admin surface; registry-serving also serves account and mail routes.",
+          "knownValues": ["bootstrap", "registry-serving"]
+        },
+        "generation": {
+          "type": "integer",
+          "description": "Phase generation: 1 for bootstrap, 2 for registry-serving.",
+          "minimum": 1
+        }
+      }
+    },
+    "publicTrust": {
+      "type": "object",
+      "description": "The public values a PDS must be configured with to trust this Entryway.",
+      "required": [
+        "issuer",
+        "serviceDid",
+        "jwtPublicKeyHex",
+        "plcRotationKeyDid"
+      ],
+      "properties": {
+        "issuer": {
+          "type": "string",
+          "description": "Entryway issuer origin.",
+          "format": "uri"
+        },
+        "serviceDid": {
+          "type": "string",
+          "description": "Entryway service DID.",
+          "format": "did"
+        },
+        "jwtPublicKeyHex": {
+          "type": "string",
+          "description": "Hex-encoded secp256k1 public key that verifies Entryway-issued JWTs."
+        },
+        "plcRotationKeyDid": {
+          "type": "string",
+          "description": "did:key of the PLC rotation key Entryway signs with."
+        }
+      }
+    },
+    "keyringStatus": {
+      "type": "object",
+      "required": [
+        "configured",
+        "ready",
+        "missingCount",
+        "activeKeyId",
+        "referencedKeyIds"
+      ],
+      "nullable": ["activeKeyId"],
+      "properties": {
+        "configured": {
+          "type": "boolean"
+        },
+        "ready": {
+          "type": "boolean",
+          "description": "Configured and no referenced key is missing."
+        },
+        "missingCount": {
+          "type": "integer",
+          "description": "Referenced registry keys absent from this node's keyring.",
+          "minimum": 0
+        },
+        "activeKeyId": {
+          "type": "string"
+        },
+        "referencedKeyIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Key ids that stored credentials or the webhook secret reference, sorted."
+        }
+      }
+    },
+    "pdsHost": {
+      "type": "object",
+      "required": [
+        "hostId",
+        "revision",
+        "order",
+        "association",
+        "lifecycle",
+        "lifecycleVersion",
+        "activeRevision",
+        "stagedRevision",
+        "onboardingMode",
+        "importState"
+      ],
+      "nullable": ["activeRevision"],
+      "properties": {
+        "hostId": {
+          "type": "string",
+          "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "revision": {
+          "type": "integer",
+          "description": "Latest revision number of the host record.",
+          "minimum": 0
+        },
+        "order": {
+          "type": "integer",
+          "description": "Placement order among hosts."
+        },
+        "association": {
+          "type": "string",
+          "knownValues": ["unassociated", "associated"]
+        },
+        "lifecycle": {
+          "type": "string",
+          "knownValues": ["disabled", "enabled", "draining", "retired"]
+        },
+        "lifecycleVersion": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "activeRevision": {
+          "type": "integer",
+          "description": "Revision currently serving, or null before association.",
+          "minimum": 1
+        },
+        "stagedRevision": {
+          "type": "integer",
+          "description": "Revision most recently staged; differs from activeRevision while a successor is pending.",
+          "minimum": 1
+        },
+        "onboardingMode": {
+          "type": "string",
+          "knownValues": ["empty-stock", "existing-stock"]
+        },
+        "importState": {
+          "type": "string",
+          "knownValues": ["none", "pending", "complete"]
+        }
+      }
+    },
+    "pdsHostRevision": {
+      "type": "object",
+      "required": [
+        "hostId",
+        "revision",
+        "serviceDid",
+        "publicUrl",
+        "internalUrl",
+        "stagedIncomingMigration",
+        "order"
+      ],
+      "properties": {
+        "hostId": {
+          "type": "string",
+          "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "serviceDid": {
+          "type": "string",
+          "format": "did"
+        },
+        "publicUrl": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "internalUrl": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "stagedIncomingMigration": {
+          "type": "boolean",
+          "description": "Whether this revision accepts staged incoming migrations."
+        },
+        "order": {
+          "type": "integer"
+        }
+      }
+    },
+    "healthStatus": {
+      "type": "object",
+      "required": [
+        "revision",
+        "state",
+        "fresh",
+        "split",
+        "publicOk",
+        "internalOk",
+        "failures",
+        "successes",
+        "observedAt",
+        "completedAt"
+      ],
+      "nullable": ["publicOk", "internalOk", "observedAt", "completedAt"],
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "state": {
+          "type": "string",
+          "knownValues": ["unknown", "healthy", "unhealthy"]
+        },
+        "fresh": {
+          "type": "boolean",
+          "description": "The latest observation is recent enough to count."
+        },
+        "split": {
+          "type": "boolean",
+          "description": "The public and internal URLs disagree."
+        },
+        "publicOk": {
+          "type": "boolean"
+        },
+        "internalOk": {
+          "type": "boolean"
+        },
+        "failures": {
+          "type": "integer",
+          "description": "Consecutive failures.",
+          "minimum": 0
+        },
+        "successes": {
+          "type": "integer",
+          "description": "Consecutive successes.",
+          "minimum": 0
+        },
+        "observedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "completedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        }
+      }
+    },
+    "incident": {
+      "type": "object",
+      "description": "The most recent health incident of a host.",
+      "required": ["id", "state", "cause", "openedAt", "closedAt", "notices"],
+      "nullable": ["closedAt"],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "description": "open while unresolved.",
+          "knownValues": ["open", "closed"]
+        },
+        "cause": {
+          "type": "string",
+          "description": "Machine-readable incident cause."
+        },
+        "openedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "closedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds, or null while the incident is open.",
+          "minimum": 0
+        },
+        "notices": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#incidentNotice"
+          },
+          "description": "Operator notification state per phase and role."
+        }
+      }
+    },
+    "outboundReceipt": {
+      "type": "object",
+      "description": "Result of an Entryway-to-PDS outbound check.",
+      "required": [
+        "revision",
+        "direction",
+        "receiptId",
+        "generation",
+        "manifestFingerprint",
+        "verifierVersion",
+        "verifierPolicyFingerprint",
+        "verifierPolicyGeneration",
+        "observedAt",
+        "completedAt",
+        "expiresAt",
+        "expired",
+        "publicDidOk",
+        "internalDidOk",
+        "publicMetadataOk",
+        "internalMetadataOk",
+        "adminAttempted",
+        "adminOk",
+        "reason"
+      ],
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "direction": {
+          "type": "string",
+          "knownValues": ["entryway-to-pds"]
+        },
+        "receiptId": {
+          "type": "string",
+          "description": "Lowercase UUID.",
+          "minLength": 36,
+          "maxLength": 36
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "manifestFingerprint": {
+          "type": "string",
+          "description": "Lowercase hexadecimal SHA-256 digest.",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "verifierVersion": {
+          "type": "integer"
+        },
+        "verifierPolicyFingerprint": {
+          "type": "string",
+          "description": "Lowercase hexadecimal SHA-256 digest.",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "verifierPolicyGeneration": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "observedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "completedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "expiresAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "expired": {
+          "type": "boolean"
+        },
+        "publicDidOk": {
+          "type": "boolean"
+        },
+        "internalDidOk": {
+          "type": "boolean"
+        },
+        "publicMetadataOk": {
+          "type": "boolean"
+        },
+        "internalMetadataOk": {
+          "type": "boolean"
+        },
+        "adminAttempted": {
+          "type": "boolean"
+        },
+        "adminOk": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string",
+          "description": "ok when every check passed; otherwise the first failing check.",
+          "knownValues": [
+            "ok",
+            "target-not-allowed",
+            "network-error",
+            "unexpected-status",
+            "invalid-response",
+            "did-mismatch",
+            "metadata-mismatch",
+            "admin-rejected",
+            "unsupported-stock-endpoint"
+          ]
+        }
+      }
+    },
+    "outboundStatus": {
+      "type": "object",
+      "required": ["pending", "last"],
+      "nullable": ["last"],
+      "properties": {
+        "pending": {
+          "type": "boolean",
+          "description": "A check attempt has started and not completed."
+        },
+        "last": {
+          "type": "ref",
+          "ref": "#outboundReceipt",
+          "description": "Latest completed receipt, or null."
+        }
+      }
+    },
+    "verifierPolicy": {
+      "type": "object",
+      "required": ["revision", "generation", "fingerprint"],
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fingerprint": {
+          "type": "string",
+          "description": "Lowercase hexadecimal SHA-256 digest.",
+          "minLength": 64,
+          "maxLength": 64
+        }
+      }
+    },
+    "verifierPolicyStatus": {
+      "type": "object",
+      "required": ["current", "intended", "authorized"],
+      "nullable": ["current", "intended", "authorized"],
+      "properties": {
+        "current": {
+          "type": "ref",
+          "ref": "#verifierPolicy",
+          "description": "Stored policy, or null before the first transition."
+        },
+        "intended": {
+          "type": "ref",
+          "ref": "#verifierPolicyStatusIntended"
+        },
+        "authorized": {
+          "type": "boolean",
+          "description": "Whether the serving revision holds association, promotion or reauthorization evidence under the stored generation; null for an unassociated host."
+        }
+      }
+    },
+    "policyAction": {
+      "type": "string",
+      "description": "The next operator step after this node's verifier policy diverges from the stored one.",
+      "knownValues": ["resolve-successor", "advance", "check", "reauthorize"]
+    },
+    "manifestEnvelope": {
+      "type": "object",
+      "required": ["manifest", "fingerprint"],
+      "properties": {
+        "manifest": {
+          "type": "ref",
+          "ref": "#manifestEnvelopeManifest"
+        },
+        "fingerprint": {
+          "type": "string",
+          "description": "SHA-256 fingerprint of the canonical manifest.",
+          "minLength": 64,
+          "maxLength": 64
+        }
+      }
+    },
+    "attestationStatus": {
+      "type": "object",
+      "description": "The latest operator attestation of a host.",
+      "required": [
+        "attestationId",
+        "revision",
+        "receiptId",
+        "onboardingMode",
+        "confirmed",
+        "associationReceipt",
+        "createdAt",
+        "expiresAt",
+        "usable"
+      ],
+      "nullable": ["associationReceipt"],
+      "properties": {
+        "attestationId": {
+          "type": "string",
+          "description": "Lowercase UUID.",
+          "minLength": 36,
+          "maxLength": 36
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "receiptId": {
+          "type": "string",
+          "description": "Lowercase UUID.",
+          "minLength": 36,
+          "maxLength": 36
+        },
+        "onboardingMode": {
+          "type": "string",
+          "knownValues": ["empty-stock", "existing-stock"]
+        },
+        "confirmed": {
+          "type": "string",
+          "knownValues": [
+            "empty-stock-configuration",
+            "existing-stock-configuration"
+          ]
+        },
+        "exportDigest": {
+          "type": "string",
+          "description": "Present for existing-stock attestations.",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "expectedAccountCount": {
+          "type": "integer",
+          "description": "Present for existing-stock attestations.",
+          "minimum": 1
+        },
+        "trustUnconfirmedEmails": {
+          "type": "boolean",
+          "description": "Present for existing-stock attestations."
+        },
+        "associationReceipt": {
+          "type": "ref",
+          "ref": "#outboundReceipt",
+          "description": "Receipt snapshot saved by association, or null before association."
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "expiresAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "usable": {
+          "type": "boolean",
+          "description": "The attestation can still be consumed by association."
+        }
+      }
+    },
+    "successorCandidate": {
+      "type": "object",
+      "required": ["revision", "changes"],
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "changes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "What the successor changes against the active revision."
+        }
+      }
+    },
+    "unfinishedModeWork": {
+      "type": "object",
+      "description": "Saved work that a mode change would strand.",
+      "required": ["claimedArrivals", "reservations", "import"],
+      "properties": {
+        "claimedArrivals": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reservations": {
+          "type": "ref",
+          "ref": "#modeWorkReservations"
+        },
+        "import": {
+          "type": "string",
+          "description": "open: an import row is still taking accounts; pending: the host's import has not completed.",
+          "knownValues": ["none", "pending", "open"]
+        }
+      }
+    },
+    "modeWorkReservations": {
+      "type": "object",
+      "description": "Open destination reservations by purpose.",
+      "required": [
+        "incoming-arrival",
+        "external-migration",
+        "managed-migration",
+        "registration",
+        "unbound-key"
+      ],
+      "properties": {
+        "incoming-arrival": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "external-migration": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "managed-migration": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "registration": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unbound-key": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "retentionCounts": {
+      "type": "object",
+      "required": ["retainedSources", "reservedKeys", "deletedAccounts"],
+      "properties": {
+        "retainedSources": {
+          "type": "integer",
+          "description": "DIDs with a retained copy on the host.",
+          "minimum": 0
+        },
+        "reservedKeys": {
+          "type": "integer",
+          "description": "Reserved keys that no account uses.",
+          "minimum": 0
+        },
+        "deletedAccounts": {
+          "type": "integer",
+          "description": "Deleted accounts' rows.",
+          "minimum": 0
+        }
+      }
+    },
+    "retirementBlockers": {
+      "type": "object",
+      "description": "What stands in the way of retiring a host. Counts and DIDs only.",
+      "required": [
+        "placements",
+        "deletedAccounts",
+        "departureHolds",
+        "operations",
+        "retention",
+        "samples"
+      ],
+      "properties": {
+        "placements": {
+          "type": "ref",
+          "ref": "#retirementBlockersPlacements"
+        },
+        "deletedAccounts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "departureHolds": {
+          "type": "integer",
+          "description": "Distinct DIDs under an active departure hold on the host.",
+          "minimum": 0
+        },
+        "operations": {
+          "type": "ref",
+          "ref": "#retirementBlockersOperations"
+        },
+        "retention": {
+          "type": "ref",
+          "ref": "#retirementBlockersRetention"
+        },
+        "samples": {
+          "type": "ref",
+          "ref": "#retirementBlockersSamples"
+        }
+      }
+    },
+    "retirementStatus": {
+      "type": "object",
+      "required": ["report", "references"],
+      "properties": {
+        "report": {
+          "type": "ref",
+          "ref": "#retirementBlockers"
+        },
+        "references": {
+          "type": "string",
+          "description": "mapped: the reference proof for retirement passes; blocked: a reference refuses; unmapped: the authority cannot be read.",
+          "knownValues": ["mapped", "blocked", "unmapped"]
+        }
+      }
+    },
+    "retentionRelease": {
+      "type": "object",
+      "required": ["hostId", "releasedBy", "releasedAt", "obligations", "note"],
+      "properties": {
+        "hostId": {
+          "type": "string",
+          "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "releasedBy": {
+          "type": "string",
+          "knownValues": ["operator"]
+        },
+        "releasedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "obligations": {
+          "type": "ref",
+          "ref": "#retentionCounts"
+        },
+        "note": {
+          "type": "string",
+          "description": "States that nothing was removed from any PDS."
+        }
+      }
+    },
+    "drainRun": {
+      "type": "object",
+      "required": [
+        "id",
+        "hostId",
+        "targetHostId",
+        "state",
+        "version",
+        "createdAt",
+        "updatedAt",
+        "endedAt",
+        "counts",
+        "finishing"
+      ],
+      "nullable": ["targetHostId", "endedAt"],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "hostId": {
+          "type": "string",
+          "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "targetHostId": {
+          "type": "string",
+          "description": "Destination host, or null."
+        },
+        "state": {
+          "type": "string",
+          "knownValues": ["active", "cancelled", "complete"]
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "endedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds, or null while the run is active.",
+          "minimum": 0
+        },
+        "counts": {
+          "type": "ref",
+          "ref": "#drainRunCounts"
+        },
+        "finishing": {
+          "type": "integer",
+          "description": "Admitted items of a cancelled run whose moves were left to finish; 0 otherwise.",
+          "minimum": 0
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#drainError"
+          },
+          "maxLength": 50,
+          "description": "At most 50 items that carry an error code, ordered by DID. Present when the run is read; absent from start and cancel answers."
+        }
+      }
+    },
+    "drainStatus": {
+      "type": "object",
+      "required": ["drain", "gate"],
+      "nullable": ["drain", "gate"],
+      "properties": {
+        "drain": {
+          "type": "ref",
+          "ref": "#drainRun",
+          "description": "The host's active run, else its latest; null when none."
+        },
+        "gate": {
+          "type": "ref",
+          "ref": "#drainStatusGate"
+        }
+      }
+    },
+    "importSession": {
+      "type": "object",
+      "required": [
+        "id",
+        "hostId",
+        "revision",
+        "exportDigest",
+        "expectedCount",
+        "importedCount",
+        "trustUnconfirmedEmails",
+        "state",
+        "createdAt",
+        "updatedAt",
+        "completedAt"
+      ],
+      "nullable": ["completedAt"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Lowercase UUID.",
+          "minLength": 36,
+          "maxLength": 36
+        },
+        "hostId": {
+          "type": "string",
+          "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "exportDigest": {
+          "type": "string",
+          "description": "Lowercase hexadecimal SHA-256 digest.",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "expectedCount": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "importedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "trustUnconfirmedEmails": {
+          "type": "boolean"
+        },
+        "state": {
+          "type": "string",
+          "knownValues": ["open", "completed", "cancelled"]
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "completedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds, or null until completion.",
+          "minimum": 0
+        }
+      }
+    },
+    "importCounts": {
+      "type": "object",
+      "required": ["imported", "confirmed", "unconfirmed", "bound", "unbound"],
+      "properties": {
+        "imported": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "confirmed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unconfirmed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bound": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unbound": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "importStatus": {
+      "type": "object",
+      "required": ["session", "counts"],
+      "nullable": ["session"],
+      "properties": {
+        "session": {
+          "type": "ref",
+          "ref": "#importSession",
+          "description": "The host's import session, or null."
+        },
+        "counts": {
+          "type": "ref",
+          "ref": "#importCounts"
+        }
+      }
+    },
+    "importAppPassword": {
+      "type": "object",
+      "required": ["name", "passwordScrypt", "createdAt", "privileged"],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "passwordScrypt": {
+          "type": "string",
+          "description": "AT Protocol scrypt hash of the app password."
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "Timestamp text; the store reports an invalid value per item."
+        },
+        "privileged": {
+          "type": "boolean"
+        }
+      }
+    },
+    "importAccount": {
+      "type": "object",
+      "required": [
+        "did",
+        "handle",
+        "email",
+        "emailConfirmedAt",
+        "status",
+        "createdAt"
+      ],
+      "nullable": ["emailConfirmedAt"],
+      "properties": {
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "handle": {
+          "type": "string",
+          "description": "Account handle; trimmed and lowercased to detect duplicates within a batch."
+        },
+        "email": {
+          "type": "string"
+        },
+        "emailConfirmedAt": {
+          "type": "string",
+          "description": "Timestamp text, or null when the email is unconfirmed."
+        },
+        "status": {
+          "type": "string",
+          "knownValues": ["active", "deactivated"]
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "Timestamp text; the store reports an invalid value per item."
+        },
+        "passwordScrypt": {
+          "type": "string",
+          "description": "AT Protocol scrypt hash of the account password."
+        },
+        "appPasswords": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#importAppPassword"
+          },
+          "maxLength": 50
+        }
+      }
+    },
+    "importItemOutcome": {
+      "type": "object",
+      "required": [
+        "index",
+        "did",
+        "outcome",
+        "emailConfirmed",
+        "browserBound",
+        "errorCode"
+      ],
+      "nullable": ["did", "errorCode"],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "description": "Position of the item within the submitted batch.",
+          "minimum": 0
+        },
+        "did": {
+          "type": "string",
+          "description": "Null when the submitted item has no syntactically valid DID."
+        },
+        "outcome": {
+          "type": "string",
+          "knownValues": ["imported", "already-imported", "conflict", "invalid"]
+        },
+        "emailConfirmed": {
+          "type": "boolean"
+        },
+        "browserBound": {
+          "type": "boolean"
+        },
+        "errorCode": {
+          "type": "string",
+          "knownValues": [
+            "IdentityConflict",
+            "HandleNotAvailable",
+            "EmailNotAvailable",
+            "PdsImportPayloadMismatch",
+            "InvalidAccount"
+          ]
+        }
+      }
+    },
+    "importDiagnostic": {
+      "type": "object",
+      "required": ["did", "code"],
+      "nullable": ["did"],
+      "properties": {
+        "did": {
+          "type": "string",
+          "description": "Null when the submitted item has no syntactically valid DID."
+        },
+        "code": {
+          "type": "string"
+        },
+        "index": {
+          "type": "integer",
+          "description": "Position within the submitted batch; absent for live-verification mismatches.",
+          "minimum": 0
+        }
+      }
+    },
+    "adminEntry": {
+      "type": "object",
+      "required": ["did", "addedByDid", "createdAt"],
+      "nullable": ["addedByDid"],
+      "properties": {
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "addedByDid": {
+          "type": "string",
+          "description": "DID of the administrator who added this one, or null for the seed administrator."
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        }
+      }
+    },
+    "trustedClient": {
+      "type": "object",
+      "required": ["clientId", "addedByDid", "createdAt"],
+      "nullable": ["addedByDid"],
+      "properties": {
+        "clientId": {
+          "type": "string",
+          "description": "OAuth client_id URL.",
+          "format": "uri"
+        },
+        "addedByDid": {
+          "type": "string",
+          "description": "DID of the administrator who added it, or null."
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        }
+      }
+    },
+    "runtimeSetting": {
+      "type": "object",
+      "description": "One stored setting. The value property carries any JSON value and is not typed here because Lexicon has no type for an arbitrary value.",
+      "required": ["key", "updatedByDid", "updatedAt"],
+      "nullable": ["updatedByDid"],
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "updatedByDid": {
+          "type": "string",
+          "description": "DID of the administrator who last changed it, or null."
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        }
+      }
+    },
+    "resendWebhookStatus": {
+      "type": "object",
+      "required": ["enabled", "configured"],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "configured": {
+          "type": "boolean",
+          "description": "A signing secret is stored. The secret itself is never returned."
+        }
+      }
+    },
+    "hostListItem": {
+      "type": "object",
+      "description": "A fleet row: the host record plus the facts of its serving revision.",
+      "required": [
+        "hostId",
+        "revision",
+        "order",
+        "association",
+        "lifecycle",
+        "lifecycleVersion",
+        "activeRevision",
+        "stagedRevision",
+        "onboardingMode",
+        "importState",
+        "serviceDid",
+        "publicUrl",
+        "internalUrl",
+        "stagedIncomingMigration",
+        "hasPendingSuccessor",
+        "health",
+        "incident",
+        "drain",
+        "policyAction"
+      ],
+      "nullable": [
+        "activeRevision",
+        "serviceDid",
+        "publicUrl",
+        "internalUrl",
+        "health",
+        "incident",
+        "drain",
+        "policyAction"
+      ],
+      "properties": {
+        "hostId": {
+          "type": "string",
+          "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "order": {
+          "type": "integer"
+        },
+        "association": {
+          "type": "string",
+          "knownValues": ["unassociated", "associated"]
+        },
+        "lifecycle": {
+          "type": "string",
+          "knownValues": ["disabled", "enabled", "draining", "retired"]
+        },
+        "lifecycleVersion": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "activeRevision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "stagedRevision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "onboardingMode": {
+          "type": "string",
+          "knownValues": ["empty-stock", "existing-stock"]
+        },
+        "importState": {
+          "type": "string",
+          "knownValues": ["none", "pending", "complete"]
+        },
+        "serviceDid": {
+          "type": "string",
+          "description": "Service DID of the serving (else staged) revision, or null.",
+          "format": "did"
+        },
+        "publicUrl": {
+          "type": "string",
+          "format": "uri"
+        },
+        "internalUrl": {
+          "type": "string",
+          "format": "uri"
+        },
+        "stagedIncomingMigration": {
+          "type": "boolean"
+        },
+        "hasPendingSuccessor": {
+          "type": "boolean"
+        },
+        "health": {
+          "type": "ref",
+          "ref": "#healthStatus",
+          "description": "Latest health status, or null."
+        },
+        "incident": {
+          "type": "ref",
+          "ref": "#incident",
+          "description": "Latest health incident, or null."
+        },
+        "drain": {
+          "type": "ref",
+          "ref": "#drainStatus",
+          "description": "Drain view, or null where draining is unavailable."
+        },
+        "policyAction": {
+          "type": "ref",
+          "ref": "#policyAction",
+          "description": "Next verifier-policy step, or null."
+        }
+      }
+    },
+    "hostDetail": {
+      "type": "object",
+      "description": "Everything an operator needs to decide the next step for one host.",
+      "required": [
+        "host",
+        "staged",
+        "active",
+        "candidate",
+        "unfinished",
+        "retirement",
+        "retention",
+        "drain",
+        "outbound",
+        "inbound",
+        "health",
+        "incident",
+        "attestation",
+        "policy",
+        "policyAction",
+        "importStatus"
+      ],
+      "nullable": [
+        "staged",
+        "active",
+        "candidate",
+        "unfinished",
+        "retirement",
+        "retention",
+        "drain",
+        "health",
+        "incident",
+        "attestation",
+        "policy",
+        "policyAction",
+        "importStatus"
+      ],
+      "properties": {
+        "host": {
+          "type": "ref",
+          "ref": "#pdsHost"
+        },
+        "staged": {
+          "type": "ref",
+          "ref": "#pdsHostRevision",
+          "description": "The staged revision, or null."
+        },
+        "active": {
+          "type": "ref",
+          "ref": "#pdsHostRevision",
+          "description": "The serving revision, or null before association."
+        },
+        "candidate": {
+          "type": "ref",
+          "ref": "#successorCandidate",
+          "description": "Pending successor revision, or null."
+        },
+        "unfinished": {
+          "type": "ref",
+          "ref": "#unfinishedModeWork",
+          "description": "Saved work a mode change would strand, or null."
+        },
+        "retirement": {
+          "type": "ref",
+          "ref": "#retirementBlockers",
+          "description": "Retirement blockers, or null where unavailable."
+        },
+        "retention": {
+          "type": "ref",
+          "ref": "#retirementStatus",
+          "description": "Retention status and reference proof, or null where unavailable."
+        },
+        "drain": {
+          "type": "ref",
+          "ref": "#drainStatus",
+          "description": "Drain view, or null where draining is unavailable."
+        },
+        "outbound": {
+          "type": "ref",
+          "ref": "#outboundStatus"
+        },
+        "inbound": {
+          "type": "string",
+          "description": "Inbound callbacks are never proven by an outbound check.",
+          "knownValues": ["unproven"]
+        },
+        "health": {
+          "type": "ref",
+          "ref": "#healthStatus",
+          "description": "Latest health status, or null."
+        },
+        "incident": {
+          "type": "ref",
+          "ref": "#incident",
+          "description": "Latest health incident, or null."
+        },
+        "attestation": {
+          "type": "ref",
+          "ref": "#attestationStatus",
+          "description": "Latest attestation, or null."
+        },
+        "manifest": {
+          "type": "ref",
+          "ref": "#manifestEnvelope",
+          "description": "Manifest of the staged revision; absent when it cannot be built."
+        },
+        "policy": {
+          "type": "ref",
+          "ref": "#verifierPolicyStatus",
+          "description": "Verifier policy status, or null where checking is unavailable."
+        },
+        "policyAction": {
+          "type": "ref",
+          "ref": "#policyAction",
+          "description": "Next verifier-policy step, or null."
+        },
+        "importStatus": {
+          "type": "ref",
+          "ref": "#importStatus",
+          "description": "Account import status, or null where unavailable."
+        }
+      }
+    },
+    "incidentNotice": {
+      "type": "object",
+      "required": ["phase", "role", "state"],
+      "properties": {
+        "phase": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      }
+    },
+    "verifierPolicyStatusIntended": {
+      "type": "object",
+      "description": "Policy this node's configuration intends, or null.",
+      "required": ["revision", "fingerprint"],
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "fingerprint": {
+          "type": "string",
+          "description": "Lowercase hexadecimal SHA-256 digest.",
+          "minLength": 64,
+          "maxLength": 64
+        }
+      }
+    },
+    "manifestEnvelopeManifest": {
+      "type": "object",
+      "description": "The configuration the operator applies to the PDS host.",
+      "required": [
+        "version",
+        "hostId",
+        "revision",
+        "serviceDid",
+        "publicUrl",
+        "internalUrl",
+        "order",
+        "stagedIncomingMigration",
+        "outboundCredentialVersion",
+        "inboundCredentialVersion",
+        "trust"
+      ],
+      "properties": {
+        "version": {
+          "type": "integer"
+        },
+        "hostId": {
+          "type": "string",
+          "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "serviceDid": {
+          "type": "string",
+          "format": "did"
+        },
+        "publicUrl": {
+          "type": "string",
+          "format": "uri"
+        },
+        "internalUrl": {
+          "type": "string",
+          "format": "uri"
+        },
+        "order": {
+          "type": "integer"
+        },
+        "stagedIncomingMigration": {
+          "type": "boolean"
+        },
+        "outboundCredentialVersion": {
+          "type": "integer"
+        },
+        "inboundCredentialVersion": {
+          "type": "integer"
+        },
+        "trust": {
+          "type": "ref",
+          "ref": "#publicTrust"
+        }
+      }
+    },
+    "retirementBlockersPlacements": {
+      "type": "object",
+      "required": ["active", "deactivated", "provisioning", "other"],
+      "properties": {
+        "active": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "deactivated": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "provisioning": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "other": {
+          "type": "integer",
+          "description": "Rows whose status the report does not name.",
+          "minimum": 0
+        }
+      }
+    },
+    "retirementBlockersOperations": {
+      "type": "object",
+      "required": [
+        "claimedArrivals",
+        "reservations",
+        "outboundMoves",
+        "uncertainAttempts",
+        "drain",
+        "import"
+      ],
+      "properties": {
+        "claimedArrivals": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reservations": {
+          "type": "ref",
+          "ref": "#modeWorkReservations"
+        },
+        "outboundMoves": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "uncertainAttempts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "drain": {
+          "type": "string",
+          "knownValues": ["none", "active"]
+        },
+        "import": {
+          "type": "string",
+          "knownValues": ["none", "pending", "open"]
+        }
+      }
+    },
+    "retirementBlockersRetentionReleased": {
+      "type": "object",
+      "description": "The host's latest retention release, or null.",
+      "required": ["releasedBy", "releasedAt", "obligations", "current"],
+      "properties": {
+        "releasedBy": {
+          "type": "string",
+          "knownValues": ["operator"]
+        },
+        "releasedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "obligations": {
+          "type": "ref",
+          "ref": "#retentionCounts"
+        },
+        "current": {
+          "type": "boolean",
+          "description": "The release's digest still matches the obligations that exist now."
+        }
+      }
+    },
+    "retirementBlockersRetention": {
+      "type": "object",
+      "required": ["retainedSources", "reservedKeys", "released"],
+      "nullable": ["released"],
+      "properties": {
+        "retainedSources": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reservedKeys": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "released": {
+          "type": "ref",
+          "ref": "#retirementBlockersRetentionReleased"
+        }
+      }
+    },
+    "retirementBlockersSamples": {
+      "type": "object",
+      "description": "At most 20 DIDs each, ordered.",
+      "required": [
+        "placements",
+        "outboundMoves",
+        "retainedSources",
+        "departureHolds"
+      ],
+      "properties": {
+        "placements": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "did"
+          },
+          "maxLength": 20
+        },
+        "outboundMoves": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "did"
+          },
+          "maxLength": 20
+        },
+        "retainedSources": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "did"
+          },
+          "maxLength": 20
+        },
+        "departureHolds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "did"
+          },
+          "maxLength": 20
+        }
+      }
+    },
+    "drainRunCounts": {
+      "type": "object",
+      "description": "Items per state, including states with none.",
+      "required": ["pending", "admitted", "complete", "cancelled", "abandoned"],
+      "properties": {
+        "pending": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "admitted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "complete": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cancelled": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "abandoned": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "drainError": {
+      "type": "object",
+      "required": ["did", "errorCode"],
+      "properties": {
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "errorCode": {
+          "type": "string"
+        }
+      }
+    },
+    "drainStatusGate": {
+      "type": "object",
+      "description": "For an active run: whether moves can start right now. Null otherwise.",
+      "required": ["sourceReadable", "destinationEligible"],
+      "properties": {
+        "sourceReadable": {
+          "type": "boolean"
+        },
+        "destinationEligible": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

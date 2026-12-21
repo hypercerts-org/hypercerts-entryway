@@ -1,0 +1,17 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.getPublicTrust",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Read the public trust values a PDS must be configured with to trust this Entryway.",
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.hypercerts.entryway.admin.defs#publicTrust"
+        }
+      }
+    }
+  }
+}

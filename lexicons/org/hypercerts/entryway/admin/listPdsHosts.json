@@ -1,0 +1,26 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.listPdsHosts",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "List every registered PDS host with its serving-revision facts, health, incident, drain view and next policy step.",
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["hosts"],
+          "properties": {
+            "hosts": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#hostListItem"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
