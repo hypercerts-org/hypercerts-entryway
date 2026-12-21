@@ -20,10 +20,16 @@ import {
 import { resolveOtpPolicy } from "../../accounts/otp-policy.js";
 import type { AdminSession } from "../../database/admin-store.port.js";
 import { HttpError } from "../../http/http-error.mjs";
+import { requestFailureEvent } from "../../logging/request-event.js";
 import { page } from "../../ui/html.mjs";
+import { newScriptNonce, scriptTag } from "../../ui/page-script.js";
 import type { createAdminAuth } from "./auth.js";
 import { mapAdminHttpError, type createAdminOperations } from "./operations.js";
 import type { AdminFlashMessage } from "./types.js";
+
+/** Copies the error banner into the browser console. Static: it reads the
+ * escaped banner text, so nothing from the request is put into the script. */
+const LOG_ERROR_BANNER = `const banner=document.querySelector(".admin-flash-error");if(banner)console.error("Admin request failed:",banner.textContent.trim())`;
 
 type AdminAuth = ReturnType<typeof createAdminAuth>;
 type AdminOperations = ReturnType<typeof createAdminOperations>;
@@ -52,6 +58,24 @@ function errorText(error: unknown): string {
   if (mapped instanceof HttpError) return mapped.message;
   if (mapped instanceof Error && mapped.message) return mapped.message;
   return "The admin action could not be completed.";
+}
+
+/** The redirect hides a rejected form from the error middleware, so log it here.
+ * Only an identifier-shaped code is logged, never a message or request value. */
+function logRejectedPost(res: Response, error: unknown): void {
+  const mapped = mapAdminHttpError(error);
+  const operationId: unknown = res.locals.operationId;
+  const reason = error instanceof Error ? error.message : "";
+  console.error(
+    JSON.stringify({
+      ...requestFailureEvent(
+        mapped instanceof HttpError ? mapped.status : 500,
+        mapped,
+        typeof operationId === "string" ? operationId : "",
+      ),
+      ...(/^[A-Z][A-Za-z]{2,63}$/.test(reason) ? { reason } : {}),
+    }),
+  );
 }
 
 function stringField(body: Record<string, unknown>, name: string): string {
@@ -151,6 +175,8 @@ export function mountAdminPages(options: {
     },
   ) => {
     const phaseInfo = await currentPhase();
+    const flash = opts.flash !== undefined ? opts.flash : readFlash(req);
+    const nonce = flash?.kind === "error" ? newScriptNonce() : null;
     const html = renderAdminShell({
       section: opts.section,
       heading: opts.heading,
@@ -158,14 +184,18 @@ export function mountAdminPages(options: {
       adminDid: session.did,
       adminHandle: session.handle,
       csrf: session.csrf,
-      flash: opts.flash !== undefined ? opts.flash : readFlash(req),
+      flash,
       backHref: opts.backHref ?? null,
       backLabel: opts.backLabel ?? "PDS Fleet",
       content: opts.content,
     }).body;
-    return page(res, opts.title, html, opts.status ?? 200, {
-      layout: "account",
-    });
+    return page(
+      res,
+      opts.title,
+      nonce ? html + scriptTag(nonce, LOG_ERROR_BANNER) : html,
+      opts.status ?? 200,
+      { layout: "account", ...(nonce ? { scriptNonce: nonce } : {}) },
+    );
   };
 
   const asyncRoute = (
@@ -236,6 +266,7 @@ export function mountAdminPages(options: {
           );
         }
       } catch (error) {
+        logRejectedPost(res, error);
         if (!res.headersSent) {
           redirectWithFlash(
             res,

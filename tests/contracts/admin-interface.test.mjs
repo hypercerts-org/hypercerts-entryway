@@ -726,6 +726,90 @@ test("policy steps record a first policy, resolve a pending successor first, and
   assert.doesNotMatch(await page("/admin"), /pds-policy-badge-pds-b/);
 });
 
+test("a refused PDS stage names the fault on the page, in the browser console and in the log", async (t) => {
+  const { origin, loginAs } = await createAdminHarness(t);
+  const { jar } = await loginAs("alice.example.test");
+  const get = (path) =>
+    fetch(`${origin}${path}`, { headers: { cookie: cookieHeader(jar) } });
+  const form = await (await get("/admin/pds/new")).text();
+  // The panel is pasted into the PDS environment, so it must use the names the
+  // PDS reads; a wrong one stops the PDS from starting.
+  assert.match(form, /^PDS_ENTRYWAY_PLC_ROTATION_KEY=did:key:/m);
+  const fields = {
+    csrf: extractHiddenInput(form, "csrf"),
+    expectedRevision: "0",
+    hostId: "pds-a",
+    serviceDid: "did:web:pds-a.example",
+    publicUrl: "https://pds-a.example",
+    internalUrl: "https://pds-a.internal.example",
+    order: "10",
+    outboundPassword: "pds-a-outbound-super-secret",
+    inboundToken: randomBytes(32).toString("hex"),
+  };
+  const logged = [];
+  t.mock.method(console, "error", (line) => logged.push(line));
+  const refuse = async (overrides) => {
+    const response = await fetch(`${origin}/admin/pds/stage`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: cookieHeader(jar),
+      },
+      body: new URLSearchParams({ ...fields, ...overrides }),
+      redirect: "manual",
+    });
+    assert.equal(response.status, 303);
+    return response.headers.get("location");
+  };
+  const message = (location) =>
+    new URL(location, origin).searchParams.get("error");
+
+  const location = await refuse({});
+  assert.match(message(location), /inbound callback token .*43 characters/);
+  assert.match(
+    message(await refuse({ serviceDid: "pds-a.example" })),
+    /service DID is not a valid DID/,
+  );
+  assert.match(
+    message(await refuse({ publicUrl: "ftp://pds-a.example" })),
+    /URLs must be http or https/,
+  );
+
+  // Activating before any host is associated says what is missing.
+  const activation = await fetch(`${origin}/admin/authority/activate`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      cookie: cookieHeader(jar),
+    },
+    body: new URLSearchParams({ csrf: fields.csrf, expectedGeneration: "1" }),
+    redirect: "manual",
+  });
+  assert.match(
+    message(activation.headers.get("location")),
+    /Associate at least one PDS host/,
+  );
+
+  const reasons = logged.map((line) => JSON.parse(line).reason);
+  assert.ok(reasons.includes("InvalidPdsRegistryCredential"));
+  const output = logged.join("\n");
+  assert.doesNotMatch(output, new RegExp(fields.inboundToken));
+  assert.doesNotMatch(output, new RegExp(fields.outboundPassword));
+
+  // The page's own policy must allow the script that reports the banner.
+  const failed = await get(location);
+  const nonce = /script-src 'nonce-([^']+)'/.exec(
+    failed.headers.get("content-security-policy"),
+  )?.[1];
+  assert.ok(nonce);
+  assert.ok((await failed.text()).includes(`<script nonce="${nonce}">`));
+  const clean = await get("/admin/pds/new");
+  assert.doesNotMatch(
+    clean.headers.get("content-security-policy"),
+    /script-src/,
+  );
+});
+
 test("full PDS onboarding, activation, successor staging, lifecycle, and keyring rewrap via structured UI and XRPC", async (t) => {
   const { origin, loginAs } = await createAdminHarness(t);
   const { jar } = await loginAs("alice.example.test");

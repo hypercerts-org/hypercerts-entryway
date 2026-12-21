@@ -135,6 +135,110 @@ class PdsImportConflictHttpError extends HttpError {
 const baseMapAdminHttpError = createRegistryErrorMapper({
   responses: [
     [
+      "InvalidPdsRegistryCredential",
+      [
+        400,
+        "InvalidRequest",
+        "Invalid registry credential: the inbound callback token must be 32 random bytes in base64url (43 characters, no padding), and a host that is not yet associated needs both the outbound password and the inbound token",
+      ],
+    ],
+    [
+      "InvalidPdsHost",
+      [
+        400,
+        "InvalidRequest",
+        "Provide a host ID, a service DID and a whole-number placement order",
+      ],
+    ],
+    [
+      "InvalidPdsHostUrl",
+      [
+        400,
+        "InvalidRequest",
+        "The public and internal URLs must be http or https URLs without a username, password, query or fragment",
+      ],
+    ],
+    [
+      "PdsHostRevisionUnchanged",
+      [
+        400,
+        "InvalidRequest",
+        "Nothing differs from the active revision; change the configuration or supply a new credential",
+      ],
+    ],
+    [
+      "PdsModeDeclarationMismatch",
+      [
+        400,
+        "InvalidRequest",
+        "Declare an incoming migration mode change only when the staged revision changes the mode",
+      ],
+    ],
+    [
+      "PdsInboundCredentialConflict",
+      [
+        409,
+        "OperationConflict",
+        "The inbound token or outbound password is already used by a stored registry credential, or the token was revoked for this host; use newly generated values",
+      ],
+    ],
+    [
+      "AuthorityPhaseEnrollmentRequired",
+      [
+        409,
+        "OperationConflict",
+        "Associate at least one PDS host (outbound check, attest, associate) before activating registry serving",
+      ],
+    ],
+    [
+      "AuthorityPhaseConflict",
+      [
+        409,
+        "OperationConflict",
+        "The authority phase changed or is already active; reload the page",
+      ],
+    ],
+    [
+      "RegistryServingUnavailable",
+      [
+        409,
+        "OperationConflict",
+        "Registry serving cannot start with this node's configuration: check that PDS_REGISTRY_TARGETS and PDS_REGISTRY_CA_FILE are set, and check the signing, PLC, DPoP and session settings",
+      ],
+    ],
+    [
+      "RegistrySigningKeyConflict",
+      [
+        409,
+        "OperationConflict",
+        "JWT_SIGNING_KEY_JWK and JWT_PUBLIC_KEY_HEX are not a usable matching secp256k1 key pair",
+      ],
+    ],
+    [
+      "PdsLifecycleIneligible",
+      [
+        409,
+        "OperationConflict",
+        "This host is not eligible for placement: it needs a current association and recent healthy samples",
+      ],
+    ],
+    [
+      "PdsLifecycleModeConflict",
+      [
+        409,
+        "OperationConflict",
+        "Activate registry serving before changing a host's lifecycle",
+      ],
+    ],
+    [
+      "PdsHostRevisionConflict",
+      [
+        409,
+        "OperationConflict",
+        "This host changed since the page was loaded; reload it and try again",
+      ],
+    ],
+    [
       "PdsRetirementBlocked",
       [
         409,
@@ -974,6 +1078,24 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       )
         throw invalid("Invalid stage host payload");
       const hostInput = body.host;
+      if (isObjectRecord(hostInput)) {
+        if (
+          typeof hostInput.hostId !== "string" ||
+          !HOST_ID_PATTERN.test(hostInput.hostId)
+        )
+          throw invalid(
+            "The host ID may contain only letters, digits, dots, underscores and hyphens",
+          );
+        if (
+          typeof hostInput.serviceDid !== "string" ||
+          !isValidDid(hostInput.serviceDid)
+        )
+          throw invalid(
+            "The PDS service DID is not a valid DID, for example did:web:pds.example.org",
+          );
+        if (!Number.isSafeInteger(hostInput.order))
+          throw invalid("The placement order must be a whole number");
+      }
       const credentialsInput = body.credentials;
       if (
         !(
@@ -1012,9 +1134,6 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
             value.length > 0 &&
             value.length <= 2048,
         ) ||
-        !HOST_ID_PATTERN.test(hostInput.hostId as string) ||
-        !isValidDid(hostInput.serviceDid as string) ||
-        !Number.isSafeInteger(hostInput.order) ||
         !Number.isSafeInteger(body.expectedRevision) ||
         (body.expectedRevision as number) < 0
       )
@@ -1056,7 +1175,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         throw new HttpError(
           503,
           "InvalidRequest",
-          "Registry checking is not configured",
+          "Registry checking is not configured: set PDS_REGISTRY_TARGETS and PDS_REGISTRY_CA_FILE on every Entryway node and restart them",
         );
       if (
         !hasExactKeys(body, ["hostId", "expectedRevision"]) ||

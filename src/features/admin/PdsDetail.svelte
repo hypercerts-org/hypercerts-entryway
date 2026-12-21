@@ -593,6 +593,8 @@
           </div>
         </div>
         <small class="muted">
+          The inbound callback token is 32 random bytes in base64url: 43
+          characters, no padding.
           {#if host.association === "associated"}
             Leave credential fields blank to keep the active revision's stored
             secrets unchanged.
@@ -714,7 +716,7 @@
       <pre class="admin-code-block">{`PDS_ENTRYWAY_URL=${trust.issuer}
 PDS_ENTRYWAY_DID=${trust.serviceDid}
 PDS_ENTRYWAY_JWT_VERIFY_KEY_K256_PUBLIC_KEY_HEX=${trust.jwtPublicKeyHex}
-PDS_ENTRYWAY_PLC_ROTATION_KEY_K256_PUBLIC_KEY_DID=${trust.plcRotationKeyDid}`}</pre>
+PDS_ENTRYWAY_PLC_ROTATION_KEY=${trust.plcRotationKeyDid}`}</pre>
     </details>
   {/if}
 

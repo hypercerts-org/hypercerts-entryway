@@ -151,5 +151,5 @@
   <pre class="admin-code-block">{`PDS_ENTRYWAY_URL=${trust.issuer}
 PDS_ENTRYWAY_DID=${trust.serviceDid}
 PDS_ENTRYWAY_JWT_VERIFY_KEY_K256_PUBLIC_KEY_HEX=${trust.jwtPublicKeyHex}
-PDS_ENTRYWAY_PLC_ROTATION_KEY_K256_PUBLIC_KEY_DID=${trust.plcRotationKeyDid}`}</pre>
+PDS_ENTRYWAY_PLC_ROTATION_KEY=${trust.plcRotationKeyDid}`}</pre>
 </details>
