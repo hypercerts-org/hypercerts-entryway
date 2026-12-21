@@ -20,12 +20,14 @@ import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/o
 import { createAccountAuthority } from "../../dist/src/database/drizzle/account-authority.mjs";
 import { createProtocolChallenges } from "../../dist/src/accounts/challenges.mjs";
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, scrypt } from "node:crypto";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { promisify } from "node:util";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createServiceJwt } from "@atproto/xrpc-server";
 import { eq } from "drizzle-orm";
 import express from "express";
 import { exportJWK, generateKeyPair } from "jose";
@@ -36,9 +38,19 @@ import {
   seedRegistry,
 } from "../support/registry-fixture.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
+import {
+  ATPROTO_APP_SCRYPT_FORMAT,
+  ATPROTO_SCRYPT_FORMAT,
+  expectedAtprotoAppSalt,
+} from "../../dist/src/authentication/password-crypto.mjs";
 import { createOAuth } from "../../dist/src/features/oauth-authorization/provider.mjs";
-import { createLegacy } from "../../dist/src/oauth/legacy-credentials.mjs";
+import {
+  createLegacy,
+  LEGACY_SCOPES,
+} from "../../dist/src/oauth/legacy-credentials.mjs";
 import { createAccountSecurity } from "../../dist/src/compose-account-security.mjs";
+import { createProtocolRouting } from "../../dist/src/http/protocol-authentication.mjs";
+import { mountAccountSettingsXrpc } from "../../dist/src/features/account-settings/xrpc-routes.mjs";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { createMailFeature } from "../../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
@@ -3160,4 +3172,566 @@ test("consumeChallenge fails closed on mismatched stored hash length", async (t)
     (await f.db.get("security:challenges", "sec-chal-1")).attempts,
     1,
   );
+});
+
+const rawScrypt = promisify(scrypt);
+async function makeAtprotoScryptHash(
+  password,
+  saltHex = randomBytes(16).toString("hex"),
+) {
+  const key = await rawScrypt(password, saltHex, 64, { N: 16384, r: 8, p: 1 });
+  return `${saltHex}:${key.toString("hex")}`;
+}
+
+async function seedUnconfirmedImportedAccount(
+  f,
+  { did, email, handle, password, appPassword },
+) {
+  const row = {
+    ...f.alice,
+    did,
+    email,
+    handle,
+    emailVerified: false,
+    importedFromHost: true,
+  };
+  await f.insertPlaced(row);
+  await f.db.set("legacy:passwords", did, {
+    hash: await makeAtprotoScryptHash(password),
+    format: ATPROTO_SCRYPT_FORMAT,
+    revision: `rev-${randomBytes(8).toString("hex")}`,
+    updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+  });
+  if (appPassword) {
+    await f.db.set("legacy:apps", `atproto-app:${did}:imported`, {
+      id: `app-${randomBytes(8).toString("hex")}`,
+      did,
+      name: appPassword.name,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      privileged: Boolean(appPassword.privileged),
+      format: ATPROTO_APP_SCRYPT_FORMAT,
+      hash: await makeAtprotoScryptHash(
+        appPassword.password,
+        expectedAtprotoAppSalt(did),
+      ),
+    });
+  }
+  return row;
+}
+
+test("unbound imported account with emailVerified: false and atproto-scrypt-v1 self-confirms email and binds account_bindings (Path A)", async (t) => {
+  const f = await fixture(t, { initialLogin: false });
+  const password = "imported-unconfirmed-pw";
+  const unconfirmed = await seedUnconfirmedImportedAccount(f, {
+    did: "did:plc:patha1111111111111111111",
+    email: "patha-unconfirmed@example.com",
+    handle: "patha.entryway.atmosbox.test",
+    password,
+  });
+
+  assert.equal(
+    await f.accounts.storage.getVerifiedBinding(unconfirmed.did),
+    null,
+  );
+  const session = await f.legacy.createSession({
+    identifier: unconfirmed.handle,
+    password,
+  });
+  assert.equal(session.emailConfirmed, false);
+
+  const upgraded = await f.db.get("legacy:passwords", unconfirmed.did);
+  assert.equal(upgraded.format, undefined);
+  assert.ok(upgraded.upgradedAt instanceof Date);
+
+  const legacyActor = {
+    did: unconfirmed.did,
+    kind: "legacy",
+    scope: LEGACY_SCOPES.access,
+    authenticatedAt: new Date(),
+  };
+  await f.security.requestEmailConfirmation(legacyActor);
+  const confirmToken = await f.token(unconfirmed.email);
+  await f.security.confirmEmail(legacyActor, {
+    email: unconfirmed.email,
+    token: confirmToken,
+  });
+
+  const saved = await f.accounts.get(unconfirmed.did);
+  assert.equal(saved.emailVerified, true);
+  const binding = await f.accounts.storage.getVerifiedBinding(unconfirmed.did);
+  assert.ok(binding);
+  assert.equal(binding.did, unconfirmed.did);
+  assert.equal(binding.email, unconfirmed.email);
+  const userRow = await query(
+    f.db,
+    'SELECT * FROM "user" WHERE id=?',
+    [binding.userId],
+    "get",
+  );
+  assert.equal(userRow.email, unconfirmed.email);
+  assert.equal(userRow.emailVerified, f.db.backend === "sqlite" ? 1 : true);
+
+  const browserLogin = await f.signIn(unconfirmed.email);
+  assert.equal(browserLogin.user.id, binding.userId);
+});
+
+test("unbound imported account fixes typo'd email without old-email token via direct main-password and PDS service auth (Path B)", async (t) => {
+  const scenarios = [
+    {
+      name: "direct main-password legacy session",
+      did: "did:plc:pathb1111111111111111111",
+      typoEmail: "typo-direct@example.com",
+      fixedEmail: "fixed-direct@example.com",
+      handle: "pathb-direct.entryway.atmosbox.test",
+      actorFor: (did) => ({
+        did,
+        kind: "legacy",
+        scope: LEGACY_SCOPES.access,
+        authenticatedAt: new Date(),
+      }),
+    },
+    {
+      name: "PDS-proxied service auth",
+      did: "did:plc:pathb2222222222222222222",
+      typoEmail: "typo-service@example.com",
+      fixedEmail: "fixed-service@example.com",
+      handle: "pathb-service.entryway.atmosbox.test",
+      actorFor: (did) => ({
+        did,
+        kind: "legacy",
+        service: true,
+        authenticatedAt: new Date(),
+      }),
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    await t.test(scenario.name, async (t) => {
+      const f = await fixture(t, { initialLogin: false });
+      const password = "imported-typo-password";
+      const account = await seedUnconfirmedImportedAccount(f, {
+        did: scenario.did,
+        email: scenario.typoEmail,
+        handle: scenario.handle,
+        password,
+      });
+
+      const session = await f.legacy.createSession({
+        identifier: account.handle,
+        password,
+      });
+      assert.equal(session.emailConfirmed, false);
+
+      const actor = scenario.actorFor(account.did);
+      assert.deepEqual(await f.security.requestEmailUpdate(actor), {
+        tokenRequired: false,
+      });
+      assert.equal(await f.db.get("outbox", scenario.typoEmail), null);
+      assert.equal(
+        (await f.db.list("security:challenges")).filter(
+          ({ value }) =>
+            value.did === account.did && value.purpose === "email-old",
+        ).length,
+        0,
+      );
+
+      assert.deepEqual(
+        await f.security.updateEmail(actor, { email: scenario.fixedEmail }),
+        { pending: true },
+      );
+      assert.equal(
+        (await f.security.summary(actor)).pendingEmail,
+        scenario.fixedEmail,
+      );
+      assert.equal(await f.db.get("outbox", scenario.typoEmail), null);
+
+      const newToken = await f.token(scenario.fixedEmail);
+      await f.security.confirmEmail(actor, {
+        email: scenario.fixedEmail,
+        token: newToken,
+      });
+
+      const updated = await f.accounts.get(account.did);
+      assert.equal(updated.email, scenario.fixedEmail);
+      assert.equal(updated.emailVerified, true);
+
+      const binding = await f.accounts.storage.getVerifiedBinding(account.did);
+      assert.ok(binding);
+      assert.equal(binding.email, scenario.fixedEmail);
+      const userRow = await query(
+        f.db,
+        'SELECT * FROM "user" WHERE id=?',
+        [binding.userId],
+        "get",
+      );
+      assert.equal(userRow.email, scenario.fixedEmail);
+      assert.equal(userRow.emailVerified, f.db.backend === "sqlite" ? 1 : true);
+
+      assert.deepEqual(
+        await f.accounts.storage.listEmailClaims(scenario.typoEmail),
+        [],
+      );
+      assert.deepEqual(
+        await f.accounts.storage.listEmailClaims(scenario.fixedEmail),
+        [{ did: account.did, purpose: "primary" }],
+      );
+      await assert.rejects(f.legacy.refreshSession(session.refreshJwt), {
+        error: "ExpiredToken",
+      });
+
+      const browserLogin = await f.signIn(scenario.fixedEmail);
+      assert.equal(browserLogin.user.id, binding.userId);
+    });
+  }
+});
+
+test("tokenless unconfirmed email-update guards refuse app passwords, confirmed accounts, browser/OAuth, retainedSource, and bare legacy actors", async (t) => {
+  const f = await fixture(t, { initialLogin: false });
+  const unconfirmed = await seedUnconfirmedImportedAccount(f, {
+    did: "did:plc:guard1111111111111111111",
+    email: "guard-unconfirmed@example.com",
+    handle: "guard-unconfirmed.entryway.atmosbox.test",
+    password: "guard-main-password",
+  });
+  await f.accounts.save({ ...f.alice, emailVerified: true });
+
+  // Bound account whose accounts.data.emailVerified is false (trustUnconfirmedEmails: true state).
+  const boundUnconfirmed = await seedUnconfirmedImportedAccount(f, {
+    did: "did:plc:guard2222222222222222222",
+    email: "guard-bound-unconfirmed@example.com",
+    handle: "guard-bound.entryway.atmosbox.test",
+    password: "guard-bound-password",
+  });
+  const boundLogin = await f.signIn(boundUnconfirmed.email);
+
+  // App-password sessions are strictly refused with 403 InsufficientScope.
+  for (const scope of [LEGACY_SCOPES.app, LEGACY_SCOPES.privilegedApp]) {
+    const appActor = {
+      did: unconfirmed.did,
+      kind: "legacy",
+      scope,
+      authenticatedAt: new Date(),
+    };
+    await assert.rejects(f.security.requestEmailUpdate(appActor), {
+      status: 403,
+      error: "InsufficientScope",
+    });
+    await assert.rejects(
+      f.security.updateEmail(appActor, { email: "blocked-app@example.com" }),
+      { status: 403, error: "InsufficientScope" },
+    );
+  }
+  assert.equal(await f.db.get("outbox", unconfirmed.email), null);
+
+  // Confirmed accounts still require old-email token even for main-password or service actors.
+  for (const confirmedActor of [
+    {
+      did: f.alice.did,
+      kind: "legacy",
+      scope: LEGACY_SCOPES.access,
+      authenticatedAt: new Date(),
+    },
+    {
+      did: f.alice.did,
+      kind: "legacy",
+      service: true,
+      authenticatedAt: new Date(),
+    },
+  ]) {
+    assert.deepEqual(await f.security.requestEmailUpdate(confirmedActor), {
+      tokenRequired: true,
+    });
+    await assert.rejects(
+      f.security.updateEmail(confirmedActor, {
+        email: "blocked-confirmed@example.com",
+      }),
+      { status: 400, error: "TokenRequired" },
+    );
+  }
+
+  // Non-eligible actors cannot bypass old-email verification even when emailVerified === false.
+  for (const ineligibleActor of [
+    boundLogin.actor,
+    {
+      did: unconfirmed.did,
+      kind: "oauth",
+      authenticatedAt: new Date(),
+    },
+    {
+      did: unconfirmed.did,
+      kind: "legacy",
+      service: true,
+      retainedSource: "did:key:zQ3shretainedSourceKey",
+      authenticatedAt: new Date(),
+    },
+    {
+      did: unconfirmed.did,
+      kind: "legacy",
+      authenticatedAt: new Date(),
+    },
+  ]) {
+    assert.deepEqual(await f.security.requestEmailUpdate(ineligibleActor), {
+      tokenRequired: true,
+    });
+    await assert.rejects(
+      f.security.updateEmail(ineligibleActor, {
+        email: "blocked-ineligible@example.com",
+      }),
+      { status: 400, error: "TokenRequired" },
+    );
+  }
+});
+
+test("HTTP createProtocolRouting + mountAccountSettingsXrpc supports unconfirmed recovery and enforces scope/confirmed guards", async (t) => {
+  const f = await fixture(t, { initialLogin: false });
+  const keypairs = new Map();
+  const docs = new Map();
+
+  async function createPlcAccount({
+    email,
+    handle,
+    emailVerified,
+    password,
+    appPassword,
+  }) {
+    const keypair = await Secp256k1Keypair.create();
+    const { did, op } = await plc.createOp({
+      signingKey: keypair.did(),
+      rotationKeys: [keypair.did()],
+      handle,
+      pds: f.hosts[0].url,
+      signer: keypair,
+    });
+    keypairs.set(did, keypair);
+    docs.set(did, plc.formatDidDoc({ did, ...op }));
+    await f.insertPlaced({
+      ...f.alice,
+      did,
+      email,
+      handle,
+      emailVerified,
+      importedFromHost: true,
+    });
+    await f.db.set("legacy:passwords", did, {
+      hash: await makeAtprotoScryptHash(password),
+      format: ATPROTO_SCRYPT_FORMAT,
+      revision: `rev-${randomBytes(8).toString("hex")}`,
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    });
+    if (appPassword) {
+      await f.db.set("legacy:apps", `atproto-app:${did}:http`, {
+        id: `app-${randomBytes(8).toString("hex")}`,
+        did,
+        name: "http-app",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        privileged: false,
+        format: ATPROTO_APP_SCRYPT_FORMAT,
+        hash: await makeAtprotoScryptHash(
+          appPassword,
+          expectedAtprotoAppSalt(did),
+        ),
+      });
+    }
+    return did;
+  }
+
+  f.accounts.plcClient = {
+    async getDocument(did) {
+      return docs.get(did) ?? { id: did };
+    },
+  };
+
+  const directDid = await createPlcAccount({
+    email: "http-typo-direct@example.com",
+    handle: "http-direct.entryway.atmosbox.test",
+    emailVerified: false,
+    password: "http-direct-password",
+    appPassword: "abcd-ef23-gh45-jk67",
+  });
+  const serviceDid = await createPlcAccount({
+    email: "http-typo-service@example.com",
+    handle: "http-service.entryway.atmosbox.test",
+    emailVerified: false,
+    password: "http-service-password",
+  });
+  const confirmedDid = await createPlcAccount({
+    email: "http-confirmed@example.com",
+    handle: "http-confirmed.entryway.atmosbox.test",
+    emailVerified: true,
+    password: "http-confirmed-password",
+  });
+
+  const app = express();
+  app.use(express.json({ limit: "64kb" }));
+  const routing = await createProtocolRouting({
+    app,
+    db: f.db,
+    config: f.config,
+    accounts: f.accounts,
+    accountAccess: createAccountAccess(f.accounts.storage),
+    oauth: f.oauth,
+    legacy: f.legacy,
+  });
+  mountAccountSettingsXrpc({
+    accounts: f.accounts,
+    security: f.security,
+    protocolOperations: { checkAccountStatus: async () => ({}) },
+    ...routing,
+  });
+  // eslint-disable-next-line no-unused-vars -- Express requires 4 args.
+  app.use((error, _req, res, _next) => {
+    const status = Number(error?.status ?? 500);
+    res.status(status).json({
+      error: error?.error ?? error?.code ?? "InternalServerError",
+      message: error?.message ?? "Internal error",
+    });
+  });
+
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+
+  async function postXrpc(method, token, body = {}) {
+    const res = await fetch(`${origin}/xrpc/com.atproto.${method}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, json: await res.json() };
+  }
+
+  // 1. App-password accessJwt is rejected with 403 InsufficientScope.
+  const appSession = await f.legacy.createSession({
+    identifier: directDid,
+    password: "abcd-ef23-gh45-jk67",
+  });
+  assert.deepEqual(
+    await postXrpc("server.requestEmailUpdate", appSession.accessJwt),
+    {
+      status: 403,
+      json: {
+        error: "InsufficientScope",
+        message: "A main-password session is required",
+      },
+    },
+  );
+  assert.deepEqual(
+    await postXrpc("server.updateEmail", appSession.accessJwt, {
+      email: "app-blocked@example.com",
+    }),
+    {
+      status: 403,
+      json: {
+        error: "InsufficientScope",
+        message: "A main-password session is required",
+      },
+    },
+  );
+
+  // 2. Direct main-password accessJwt completes tokenless email typo fix + binding.
+  const directSession = await f.legacy.createSession({
+    identifier: directDid,
+    password: "http-direct-password",
+  });
+  assert.deepEqual(
+    await postXrpc("server.requestEmailUpdate", directSession.accessJwt),
+    { status: 200, json: { tokenRequired: false } },
+  );
+  assert.equal(await f.db.get("outbox", "http-typo-direct@example.com"), null);
+  assert.deepEqual(
+    await postXrpc("server.updateEmail", directSession.accessJwt, {
+      email: "http-fixed-direct@example.com",
+    }),
+    { status: 200, json: { pending: true } },
+  );
+  assert.deepEqual(
+    await postXrpc("server.confirmEmail", directSession.accessJwt, {
+      email: "http-fixed-direct@example.com",
+      token: await f.token("http-fixed-direct@example.com"),
+    }),
+    {
+      status: 200,
+      json: {
+        did: directDid,
+        email: "http-fixed-direct@example.com",
+        reauthenticationRequired: true,
+      },
+    },
+  );
+  assert.equal(
+    (await f.accounts.get(directDid)).email,
+    "http-fixed-direct@example.com",
+  );
+  assert.equal((await f.accounts.get(directDid)).emailVerified, true);
+  assert.ok(await f.accounts.storage.getVerifiedBinding(directDid));
+
+  // 3. PDS-proxied service JWT completes tokenless email typo fix + binding.
+  const serviceToken = (method) =>
+    createServiceJwt({
+      iss: serviceDid,
+      aud: f.config.serviceDid,
+      lxm: `com.atproto.${method}`,
+      keypair: keypairs.get(serviceDid),
+    });
+  assert.deepEqual(
+    await postXrpc(
+      "server.requestEmailUpdate",
+      await serviceToken("server.requestEmailUpdate"),
+    ),
+    { status: 200, json: { tokenRequired: false } },
+  );
+  assert.equal(await f.db.get("outbox", "http-typo-service@example.com"), null);
+  assert.deepEqual(
+    await postXrpc(
+      "server.updateEmail",
+      await serviceToken("server.updateEmail"),
+      { email: "http-fixed-service@example.com" },
+    ),
+    { status: 200, json: { pending: true } },
+  );
+  assert.deepEqual(
+    await postXrpc(
+      "server.confirmEmail",
+      await serviceToken("server.confirmEmail"),
+      {
+        email: "http-fixed-service@example.com",
+        token: await f.token("http-fixed-service@example.com"),
+      },
+    ),
+    {
+      status: 200,
+      json: {
+        did: serviceDid,
+        email: "http-fixed-service@example.com",
+        reauthenticationRequired: true,
+      },
+    },
+  );
+  assert.equal(
+    (await f.accounts.get(serviceDid)).email,
+    "http-fixed-service@example.com",
+  );
+  assert.equal((await f.accounts.get(serviceDid)).emailVerified, true);
+  assert.ok(await f.accounts.storage.getVerifiedBinding(serviceDid));
+
+  // 4. Confirmed account still gets tokenRequired: true and 400 TokenRequired without token.
+  const confirmedSession = await f.legacy.createSession({
+    identifier: confirmedDid,
+    password: "http-confirmed-password",
+  });
+  assert.deepEqual(
+    await postXrpc("server.requestEmailUpdate", confirmedSession.accessJwt),
+    { status: 200, json: { tokenRequired: true } },
+  );
+  const missingTokenRes = await postXrpc(
+    "server.updateEmail",
+    confirmedSession.accessJwt,
+    { email: "confirmed-change@example.com" },
+  );
+  assert.equal(missingTokenRes.status, 400);
+  assert.equal(missingTokenRes.json.error, "TokenRequired");
 });

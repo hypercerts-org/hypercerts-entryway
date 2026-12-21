@@ -5,6 +5,10 @@ import { pathToFileURL } from "node:url";
 import {
   MANIFEST_FORMAT_VERSION,
   computeManifestDigest,
+  expectedAppPasswordSalt,
+  isValidAtprotoScryptHash,
+  isValidIsoDatetime,
+  normalizeAppPasswordName,
   projectCanonicalAccount,
   sha256Hex,
   validateHttpUrl,
@@ -15,6 +19,7 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_BATCH_SIZE = 50;
 const MAX_BATCH_BYTES = 56 * 1024;
+const MAX_APP_PASSWORDS = 50;
 const MAX_COMMAND_KEY_LENGTH = 128;
 const MAX_RETRIES = 5;
 const MIN_RETRY_SECONDS = 1;
@@ -103,6 +108,64 @@ function isValidProjectedAccount(item) {
   );
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function projectAppPasswordEntry(entry, did, expectedSalt, seenNames) {
+  if (!isPlainObject(entry)) {
+    throw new Error(`Invalid appPasswords entry for account ${did}`);
+  }
+  const name = normalizeAppPasswordName(entry.name, seenNames, did);
+  if (!isValidIsoDatetime(entry.createdAt)) {
+    throw new Error(`Invalid appPasswords createdAt for account ${did}`);
+  }
+  if (typeof entry.privileged !== "boolean") {
+    throw new Error(`Invalid appPasswords privileged flag for account ${did}`);
+  }
+  if (
+    !isValidAtprotoScryptHash(entry.passwordScrypt) ||
+    !entry.passwordScrypt.startsWith(`${expectedSalt}:`)
+  ) {
+    throw new Error(`Invalid appPasswords passwordScrypt for account ${did}`);
+  }
+  return {
+    name,
+    passwordScrypt: entry.passwordScrypt,
+    createdAt: entry.createdAt,
+    privileged: entry.privileged,
+  };
+}
+
+export function projectImportAccount(item) {
+  const projected = projectCanonicalAccount(item);
+  if (!isValidProjectedAccount(projected)) {
+    throw new Error("Export file contains an invalid account record");
+  }
+  if (item.passwordScrypt !== undefined) {
+    if (!isValidAtprotoScryptHash(item.passwordScrypt)) {
+      throw new Error(
+        `Invalid passwordScrypt hash for account ${projected.did}`,
+      );
+    }
+    projected.passwordScrypt = item.passwordScrypt;
+  }
+  if (item.appPasswords !== undefined) {
+    if (
+      !Array.isArray(item.appPasswords) ||
+      item.appPasswords.length > MAX_APP_PASSWORDS
+    ) {
+      throw new Error(`Invalid appPasswords list for account ${projected.did}`);
+    }
+    const expectedSalt = expectedAppPasswordSalt(projected.did);
+    const seenNames = new Set();
+    projected.appPasswords = item.appPasswords.map((entry) =>
+      projectAppPasswordEntry(entry, projected.did, expectedSalt, seenNames),
+    );
+  }
+  return projected;
+}
+
 export function validateManifestPayload(rawJson) {
   let parsed;
   try {
@@ -128,7 +191,7 @@ export function validateManifestPayload(rawJson) {
     );
   }
   const accounts = parsed.accounts.map((item) => {
-    const projected = projectCanonicalAccount(item);
+    const projected = projectImportAccount(item);
     if (!isValidProjectedAccount(projected)) {
       throw new Error("Export file contains an invalid account record");
     }

@@ -1,5 +1,9 @@
 import { isValidDid } from "@atproto/syntax";
 import type { AdminStore } from "../../database/admin-store.port.js";
+import {
+  MAX_APP_PASSWORDS,
+  normalizeImportedAppPassword,
+} from "../../accounts/app-password-rules.js";
 import { isOtpCharset, isOtpLength } from "../../accounts/otp-policy.js";
 import type { RuntimeSettingsStore } from "../../database/runtime-settings.port.js";
 import type { ResendWebhookSettingsStore } from "../../database/resend-webhook-settings.port.js";
@@ -15,8 +19,10 @@ import type {
 import {
   PdsImportError,
   type PdsImportAccountInput,
+  type PdsImportAppPasswordInput,
   type PdsImportStore,
 } from "../../database/pds-import.port.js";
+import { isValidAtprotoScryptHash } from "../../authentication/password-crypto.mjs";
 import type {
   ImportAccountVerifyItem,
   ReadImportAccountInfosResult,
@@ -87,6 +93,13 @@ const IMPORT_ACCOUNT_KEYS = [
   "emailConfirmedAt",
   "status",
   "createdAt",
+] as const;
+
+const IMPORT_APP_PASSWORD_KEYS = [
+  "name",
+  "passwordScrypt",
+  "createdAt",
+  "privileged",
 ] as const;
 
 export interface PdsImportDiagnosticItem {
@@ -371,13 +384,58 @@ function parseStartPdsImportRequest(body: unknown) {
   };
 }
 
+function parseOptionalPasswordScrypt(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !isValidAtprotoScryptHash(value)) {
+    throw invalid("Provide valid account records for import batch");
+  }
+  return value;
+}
+
+function parseImportAppPasswordItem(
+  did: string,
+  app: unknown,
+  seenNames: Set<string>,
+): PdsImportAppPasswordInput {
+  // The store validates `createdAt` as a timestamp and reports a bad one per
+  // item; here it only has to be text.
+  const parsed = hasExactKeys(app, IMPORT_APP_PASSWORD_KEYS)
+    ? normalizeImportedAppPassword(
+        did,
+        app,
+        seenNames,
+        (value): value is string => typeof value === "string",
+      )
+    : null;
+  if (!parsed) {
+    throw invalid("Provide valid account records for import batch");
+  }
+  return parsed;
+}
+
+function parseOptionalAppPasswords(
+  did: string,
+  value: unknown,
+): PdsImportAppPasswordInput[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > MAX_APP_PASSWORDS) {
+    throw invalid("Provide valid account records for import batch");
+  }
+  const seenNames = new Set<string>();
+  return value.map((app) => parseImportAppPasswordItem(did, app, seenNames));
+}
+
 function parseImportAccountItem(
   item: unknown,
   seenDids: Set<string>,
   seenHandles: Set<string>,
 ): PdsImportAccountInput {
   if (
-    !hasExactKeys(item, IMPORT_ACCOUNT_KEYS) ||
+    !isObjectRecord(item) ||
+    !hasOnlyAllowedKeys(item, IMPORT_ACCOUNT_KEYS, [
+      "passwordScrypt",
+      "appPasswords",
+    ]) ||
     typeof item.did !== "string" ||
     typeof item.handle !== "string" ||
     typeof item.email !== "string" ||
@@ -402,6 +460,8 @@ function parseImportAccountItem(
   }
   seenDids.add(item.did);
   seenHandles.add(normalizedHandle);
+  const passwordScrypt = parseOptionalPasswordScrypt(item.passwordScrypt);
+  const appPasswords = parseOptionalAppPasswords(item.did, item.appPasswords);
   return {
     did: item.did,
     handle: item.handle,
@@ -409,6 +469,8 @@ function parseImportAccountItem(
     emailConfirmedAt: item.emailConfirmedAt,
     status: item.status,
     createdAt: item.createdAt,
+    ...(passwordScrypt !== undefined ? { passwordScrypt } : {}),
+    ...(appPasswords !== undefined ? { appPasswords } : {}),
   };
 }
 
@@ -1070,7 +1132,15 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         serviceDid: hostRevision.serviceDid,
         publicUrl: hostRevision.publicUrl,
         internalUrl: hostRevision.internalUrl,
-        accounts,
+        accounts: accounts.map(
+          ({ did, handle, email, emailConfirmedAt, status }) => ({
+            did,
+            handle,
+            email,
+            emailConfirmedAt,
+            status,
+          }),
+        ),
       });
       if (!verification.ok) {
         const mismatches = verification.mismatches.map(({ did, code }) => ({

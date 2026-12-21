@@ -1,5 +1,20 @@
 import { fail, normalizeEmail } from "../../accounts/security-primitives.mjs";
 
+const assertLegacyMainScope = (actor) => {
+  if (
+    actor.kind === "legacy" &&
+    actor.scope !== undefined &&
+    actor.scope !== "com.atproto.access"
+  )
+    throw fail(403, "InsufficientScope", "A main-password session is required");
+};
+
+const isEligibleTokenlessUnconfirmed = (row, actor) =>
+  row.emailVerified === false &&
+  actor.kind === "legacy" &&
+  !actor.retainedSource &&
+  (actor.scope === "com.atproto.access" || actor.service === true);
+
 export function createAccountSettingsSecurity({
   db,
   proofs,
@@ -30,6 +45,9 @@ export function createAccountSettingsSecurity({
     { exposeChallengeId = false } = {},
   ) => {
     const row = await principal(actor);
+    assertLegacyMainScope(actor);
+    if (isEligibleTokenlessUnconfirmed(row, actor))
+      return { tokenRequired: false };
     const issued = await issue(
       "email-old",
       row,
@@ -44,6 +62,32 @@ export function createAccountSettingsSecurity({
       ...(issued.challengeId ? { challengeId: issued.challengeId } : {}),
     };
   };
+  const reserveEmailUpdatePending = async (actor, row, email, token) => {
+    if (token)
+      return commitProof(
+        token,
+        "email-old",
+        { did: row.did, email: row.email },
+        () =>
+          authority.reservePendingEmail({
+            did: row.did,
+            email,
+            recovery: false,
+            expiresAt: Date.now() + 600_000,
+          }),
+      );
+    return db.transact(async () => {
+      const current = await principal(actor);
+      if (!isEligibleTokenlessUnconfirmed(current, actor))
+        throw fail(400, "TokenRequired", "Verify the current email first");
+      return authority.reservePendingEmail({
+        did: row.did,
+        email,
+        recovery: false,
+        expiresAt: Date.now() + 600_000,
+      });
+    });
+  };
   const performEmailUpdate = async (
     actor,
     { email, token, emailAuthFactor },
@@ -56,24 +100,18 @@ export function createAccountSettingsSecurity({
         "InvalidRequest",
         "Email authentication cannot be disabled for an email-based account",
       );
-    if (!token)
+    assertLegacyMainScope(actor);
+    const allowTokenlessUnconfirmed = isEligibleTokenlessUnconfirmed(
+      row,
+      actor,
+    );
+    if (!token && !allowTokenlessUnconfirmed)
       throw fail(400, "TokenRequired", "Verify the current email first");
     email = await assertEmailAvailable(email, row.did, {
       purpose: "pending",
       allowSameOwnerActiveMigrationReservation: true,
     });
-    const proof = await commitProof(
-      token,
-      "email-old",
-      { did: row.did, email: row.email },
-      () =>
-        authority.reservePendingEmail({
-          did: row.did,
-          email,
-          recovery: false,
-          expiresAt: Date.now() + 600_000,
-        }),
-    );
+    const proof = await reserveEmailUpdatePending(actor, row, email, token);
     const issued = await issue(
       "email-new",
       proof.row,

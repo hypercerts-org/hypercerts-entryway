@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { eq } from "drizzle-orm";
 import { openDatabase } from "../../dist/src/database/connection.js";
+import {
+  ATPROTO_APP_SCRYPT_FORMAT,
+  ATPROTO_SCRYPT_FORMAT,
+} from "../../dist/src/authentication/password-crypto.mjs";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
+import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
 import { createAuthorityPhase } from "../../dist/src/database/drizzle/authority-phase.js";
 import { createPdsHealthStore } from "../../dist/src/database/drizzle/pds-health.js";
 import { createPdsImportStore } from "../../dist/src/database/drizzle/pds-import.js";
@@ -17,6 +22,12 @@ import { createPdsEnrollment } from "../../dist/src/database/drizzle/pds-registr
 import { assertNoPdsHostReferences } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
 import { PdsImportError } from "../../dist/src/database/pds-import.port.js";
 import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
+import {
+  createAdminOperations,
+  mapAdminHttpError,
+} from "../../dist/src/features/admin/operations.js";
+import { HttpError } from "../../dist/src/http/http-error.mjs";
+import { canonicalJson } from "../../dist/src/plc/canonical.js";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 
 const BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
@@ -1115,7 +1126,760 @@ test("5. multi-host reference proof compatibility & lifecycle integration after 
   assert.equal(hostBAssociation.importState, "none");
 });
 
-test("6. shared verified email: imported DID reuses the existing user and listBoundAccounts returns both DIDs", async (t) => {
+function appSaltForDid(did) {
+  return createHash("sha256")
+    .update(did, "utf8")
+    .digest()
+    .subarray(0, 16)
+    .toString("hex");
+}
+
+function makeWireScryptHash(saltHex = randomBytes(16).toString("hex")) {
+  return `${saltHex}:${randomBytes(64).toString("hex")}`;
+}
+
+test("6. atomic passwordScrypt + appPasswords persistence, secret-free import items, and conflict rollback", async (t) => {
+  const fixture = await openFixture(t);
+  const { db, importStore } = fixture;
+
+  await enrollExistingStockHost(fixture, {
+    hostId: "host-cred",
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+  });
+  const session = await importStore.start("host-cred", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+    commandKey: "start-cred",
+  });
+
+  const didA = plcDid(501);
+  const didB = plcDid(502);
+  const mainHash = makeWireScryptHash();
+  const appHash1 = makeWireScryptHash(appSaltForDid(didA));
+  const appHash2 = makeWireScryptHash(appSaltForDid(didA));
+  const appHash3 = makeWireScryptHash(appSaltForDid(didB));
+
+  const acctWithCreds = makeAccount(501, {
+    did: didA,
+    handle: "Cred-User.Example.Test",
+    email: "Cred-User@Example.Test",
+    passwordScrypt: mainHash,
+    appPasswords: [
+      {
+        name: "  trimmed-bot  ",
+        passwordScrypt: appHash1,
+        createdAt: CREATED_AT,
+        privileged: false,
+      },
+      {
+        name: "priv-bot",
+        passwordScrypt: appHash2,
+        createdAt: CONFIRMED_AT,
+        privileged: true,
+      },
+    ],
+  });
+  const acctOnlyApp = makeAccount(502, {
+    did: didB,
+    emailConfirmedAt: null,
+    appPasswords: [
+      {
+        name: "only-app",
+        passwordScrypt: appHash3,
+        createdAt: CREATED_AT,
+        privileged: false,
+      },
+    ],
+  });
+
+  // Mixed batch with valid credential-bearing account + conflicting invalid account rolls back legacy:* atomically.
+  await assert.rejects(
+    importStore.importBatch("host-cred", {
+      importId: session.id,
+      dryRun: false,
+      accounts: [acctWithCreds, makeAccount(503, { handle: "handle.invalid" })],
+    }),
+    (err) =>
+      err instanceof PdsImportError &&
+      err.code === "PdsImportBatchConflict" &&
+      err.conflicts?.length === 1 &&
+      err.conflicts[0].code === "InvalidAccount",
+  );
+  assert.equal((await db.list("legacy:passwords")).length, 0);
+  assert.equal((await db.list("legacy:apps")).length, 0);
+  assert.equal((await db.read("accounts")).length, 0);
+  assert.equal((await db.read("pds_host_import_items")).length, 0);
+
+  // Clean commit writes legacy:passwords and legacy:apps atomically without storing hashes in pds_host_import_items.
+  const committed = await importStore.importBatch("host-cred", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [acctWithCreds, acctOnlyApp],
+  });
+  assert.equal(committed.importedCount, 2);
+
+  const storedPw = await db.get("legacy:passwords", didA);
+  assert.equal(storedPw.hash, mainHash);
+  assert.equal(storedPw.format, ATPROTO_SCRYPT_FORMAT);
+  assert.equal(typeof storedPw.revision, "string");
+  assert.ok(storedPw.revision.length > 0);
+  assert.equal(storedPw.updatedAt, CREATED_AT);
+  assert.equal(await db.get("legacy:passwords", didB), null);
+
+  const storedApps = await db.list("legacy:apps");
+  assert.equal(storedApps.length, 3);
+  const byKey = new Map(storedApps.map((entry) => [entry.key, entry.value]));
+  const appKey1 = `atproto-app:${didA}:${createHash("sha256").update("trimmed-bot", "utf8").digest("hex")}`;
+  const appKey2 = `atproto-app:${didA}:${createHash("sha256").update("priv-bot", "utf8").digest("hex")}`;
+  const appKey3 = `atproto-app:${didB}:${createHash("sha256").update("only-app", "utf8").digest("hex")}`;
+
+  assert.equal(byKey.get(appKey1).name, "trimmed-bot");
+  assert.equal(byKey.get(appKey1).privileged, false);
+  assert.equal(byKey.get(appKey1).format, ATPROTO_APP_SCRYPT_FORMAT);
+  assert.equal(byKey.get(appKey1).hash, appHash1);
+  assert.equal(byKey.get(appKey1).did, didA);
+  assert.ok(byKey.get(appKey1).id.length > 0);
+
+  assert.equal(byKey.get(appKey2).name, "priv-bot");
+  assert.equal(byKey.get(appKey2).privileged, true);
+  assert.equal(byKey.get(appKey2).hash, appHash2);
+
+  assert.equal(byKey.get(appKey3).name, "only-app");
+  assert.equal(byKey.get(appKey3).privileged, false);
+  assert.equal(byKey.get(appKey3).hash, appHash3);
+  assert.equal(byKey.get(appKey3).did, didB);
+
+  const importItems = await db.read("pds_host_import_items");
+  assert.equal(importItems.length, 2);
+  const serializedItems = JSON.stringify(importItems);
+  for (const secret of [
+    mainHash,
+    appHash1,
+    appHash2,
+    appHash3,
+    "trimmed-bot",
+    "priv-bot",
+    "only-app",
+  ]) {
+    assert.equal(serializedItems.includes(secret), false);
+  }
+  const expectedDigest = createHash("sha256")
+    .update(
+      canonicalJson({
+        did: didA,
+        handle: "cred-user.example.test",
+        email: "cred-user@example.test",
+        emailConfirmedAt: CONFIRMED_AT,
+        status: "active",
+        createdAt: CREATED_AT,
+        // Credential presence and count only; no hash or name feeds the digest.
+        hasPassword: true,
+        appPasswordCount: 2,
+      }),
+    )
+    .digest("hex");
+  const itemA = importItems.find((row) => row.did === didA);
+  assert.equal(itemA.payload_digest, expectedDigest);
+});
+
+test("7. credential validation rejections, legacy:* key collision PdsImportConflict, and idempotent replay preservation", async (t) => {
+  const fixture = await openFixture(t);
+  const { db, importStore } = fixture;
+
+  await enrollExistingStockHost(fixture, {
+    hostId: "host-cred-val",
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+  });
+  const session = await importStore.start("host-cred-val", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+    commandKey: "start-cred-val",
+  });
+
+  const targetDid = plcDid(600);
+  const otherDid = plcDid(999);
+  const wrongSaltHash = makeWireScryptHash(appSaltForDid(otherDid));
+  const validAppSalt = appSaltForDid(targetDid);
+  const validAppHash = makeWireScryptHash(validAppSalt);
+  const badScrypt = "NOT-VALID-SCRYPT-HASH";
+
+  const invalidCases = [
+    {
+      label: "malformed passwordScrypt",
+      item: makeAccount(600, { passwordScrypt: badScrypt }),
+      secrets: [badScrypt],
+    },
+    {
+      label: "uppercase hex passwordScrypt",
+      item: makeAccount(600, {
+        passwordScrypt: `${"A".repeat(32)}:${"0".repeat(128)}`,
+      }),
+      secrets: [`${"A".repeat(32)}:${"0".repeat(128)}`],
+    },
+    {
+      label: "wrong-DID appPassword salt",
+      item: makeAccount(600, {
+        appPasswords: [
+          {
+            name: "wrong-salt",
+            passwordScrypt: wrongSaltHash,
+            createdAt: CREATED_AT,
+            privileged: false,
+          },
+        ],
+      }),
+      secrets: [wrongSaltHash],
+    },
+    {
+      label: "duplicate trimmed appPassword names",
+      item: makeAccount(600, {
+        appPasswords: [
+          {
+            name: "cli",
+            passwordScrypt: validAppHash,
+            createdAt: CREATED_AT,
+            privileged: false,
+          },
+          {
+            name: "  cli  ",
+            passwordScrypt: makeWireScryptHash(validAppSalt),
+            createdAt: CREATED_AT,
+            privileged: true,
+          },
+        ],
+      }),
+      secrets: [validAppHash],
+    },
+    {
+      label: "control-char appPassword name",
+      item: makeAccount(600, {
+        appPasswords: [
+          {
+            name: "bad\nname",
+            passwordScrypt: validAppHash,
+            createdAt: CREATED_AT,
+            privileged: false,
+          },
+        ],
+      }),
+      secrets: [validAppHash],
+    },
+    {
+      label: "empty trimmed appPassword name",
+      item: makeAccount(600, {
+        appPasswords: [
+          {
+            name: "   ",
+            passwordScrypt: validAppHash,
+            createdAt: CREATED_AT,
+            privileged: false,
+          },
+        ],
+      }),
+      secrets: [validAppHash],
+    },
+    {
+      label: "over-64 char appPassword name",
+      item: makeAccount(600, {
+        appPasswords: [
+          {
+            name: "a".repeat(65),
+            passwordScrypt: validAppHash,
+            createdAt: CREATED_AT,
+            privileged: false,
+          },
+        ],
+      }),
+      secrets: [validAppHash],
+    },
+    {
+      label: "> 50 appPasswords",
+      item: makeAccount(600, {
+        appPasswords: Array.from({ length: 51 }, (_, index) => ({
+          name: `app-${index}`,
+          passwordScrypt: makeWireScryptHash(validAppSalt),
+          createdAt: CREATED_AT,
+          privileged: false,
+        })),
+      }),
+      secrets: [validAppSalt],
+    },
+  ];
+
+  for (const invalidCase of invalidCases) {
+    const dry = await importStore.importBatch("host-cred-val", {
+      importId: session.id,
+      dryRun: true,
+      accounts: [invalidCase.item],
+    });
+    assert.deepEqual(
+      dry.results,
+      [
+        {
+          index: 0,
+          did: targetDid,
+          outcome: "invalid",
+          emailConfirmed: false,
+          browserBound: false,
+          errorCode: "InvalidAccount",
+        },
+      ],
+      `dryRun expected InvalidAccount for ${invalidCase.label}`,
+    );
+    await assert.rejects(
+      importStore.importBatch("host-cred-val", {
+        importId: session.id,
+        dryRun: false,
+        accounts: [invalidCase.item],
+      }),
+      (err) => {
+        assert.ok(err instanceof PdsImportError);
+        assert.equal(err.code, "PdsImportBatchConflict");
+        assert.deepEqual(err.conflicts, [
+          { index: 0, did: targetDid, code: "InvalidAccount" },
+        ]);
+        assertNoSensitiveLeak(err, [
+          invalidCase.item.email,
+          invalidCase.item.handle,
+          ...invalidCase.secrets,
+        ]);
+        return true;
+      },
+    );
+  }
+
+  // Pre-existing legacy:passwords collision throws PdsImportConflict and rolls back the batch.
+  const collisionDidA = plcDid(610);
+  await db.set("legacy:passwords", collisionDidA, {
+    hash: "preexisting-hash",
+    revision: "rev-existing",
+    updatedAt: CREATED_AT,
+  });
+  await assert.rejects(
+    importStore.importBatch("host-cred-val", {
+      importId: session.id,
+      dryRun: false,
+      accounts: [
+        makeAccount(609),
+        makeAccount(610, {
+          did: collisionDidA,
+          passwordScrypt: makeWireScryptHash(),
+        }),
+      ],
+    }),
+    (err) => err instanceof PdsImportError && err.code === "PdsImportConflict",
+  );
+  assert.equal((await db.read("accounts")).length, 0);
+  assert.equal((await db.read("pds_host_import_items")).length, 0);
+  assert.equal(
+    (await db.get("legacy:passwords", collisionDidA)).hash,
+    "preexisting-hash",
+  );
+
+  // Pre-existing legacy:apps collision throws PdsImportConflict and rolls back the batch.
+  const collisionDidB = plcDid(611);
+  const collidingAppKey = `atproto-app:${collisionDidB}:${createHash("sha256").update("taken-app", "utf8").digest("hex")}`;
+  await db.set("legacy:apps", collidingAppKey, {
+    id: "existing-app-id",
+    did: collisionDidB,
+    name: "taken-app",
+    createdAt: CREATED_AT,
+    privileged: false,
+  });
+  await assert.rejects(
+    importStore.importBatch("host-cred-val", {
+      importId: session.id,
+      dryRun: false,
+      accounts: [
+        makeAccount(611, {
+          did: collisionDidB,
+          appPasswords: [
+            {
+              name: "taken-app",
+              passwordScrypt: makeWireScryptHash(appSaltForDid(collisionDidB)),
+              createdAt: CREATED_AT,
+              privileged: false,
+            },
+          ],
+        }),
+      ],
+    }),
+    (err) => err instanceof PdsImportError && err.code === "PdsImportConflict",
+  );
+  assert.equal((await db.read("accounts")).length, 0);
+
+  // Idempotent replay returns already-imported without overwriting an upgraded legacy:passwords row.
+  const replayDid = plcDid(620);
+  const importedAccount = makeAccount(620, {
+    did: replayDid,
+    passwordScrypt: makeWireScryptHash(),
+    appPasswords: [
+      {
+        name: "replay-app",
+        passwordScrypt: makeWireScryptHash(appSaltForDid(replayDid)),
+        createdAt: CREATED_AT,
+        privileged: false,
+      },
+    ],
+  });
+  const initialCommit = await importStore.importBatch("host-cred-val", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [importedAccount],
+  });
+  assert.equal(initialCommit.importedCount, 1);
+
+  const upgradedRecord = {
+    hash: "$scrypt$upgraded-better-auth-hash",
+    revision: (await db.get("legacy:passwords", replayDid)).revision,
+    updatedAt: CREATED_AT,
+    upgradedAt: new Date("2026-02-01T00:00:00.000Z"),
+  };
+  await db.set("legacy:passwords", replayDid, upgradedRecord);
+
+  const replayResult = await importStore.importBatch("host-cred-val", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [importedAccount],
+  });
+  assert.equal(replayResult.importedCount, 0);
+  assert.equal(replayResult.results[0].outcome, "already-imported");
+  const preserved = await db.get("legacy:passwords", replayDid);
+  assert.equal(preserved.hash, upgradedRecord.hash);
+  assert.equal(preserved.format, undefined);
+  assert.ok(preserved.upgradedAt instanceof Date);
+});
+
+test("8. assertNoPdsHostReferences allows imported legacy:* state and admin/operations importPdsAccountBatch strips/validates without leakage", async (t) => {
+  const fixture = await openFixture(t);
+  const { db, registry, checks, enrollment, authorityPhase, importStore } =
+    fixture;
+
+  await enrollExistingStockHost(fixture, {
+    hostId: "host-a",
+    order: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+  });
+  const session = await importStore.start("host-a", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+    commandKey: "start-host-a-cred",
+  });
+
+  const verifiedBatches = [];
+  const adminOps = createAdminOperations({
+    config: {
+      issuer: "https://entryway.example",
+      serviceDid: "did:web:entryway.example",
+      jwtPublicHex: `02${"a".repeat(64)}`,
+      plcRotationKeyDid: "did:key:fixture",
+      adminPassword: "admin-password",
+    },
+    adminStore: createAdminStore(db),
+    resolveHandle: async (handle) => ({
+      handle: String(handle),
+      did: plcDid(1),
+    }),
+    trust: () => ({
+      issuer: "https://entryway.example",
+      serviceDid: "did:web:entryway.example",
+      jwtPublicKeyHex: "key",
+      plcRotationKeyDid: "did:key:fixture",
+    }),
+    keyStatus: async () => ({}),
+    registry,
+    checks,
+    enrollment,
+    pdsImport: importStore,
+    verifyPdsImportBatch: async (input) => {
+      verifiedBatches.push(input);
+      return { ok: true, mismatches: [] };
+    },
+  });
+
+  const opsDid = plcDid(701);
+  const opsMainHash = makeWireScryptHash();
+  const opsAppHash = makeWireScryptHash(appSaltForDid(opsDid));
+  const validOpsAccount = makeAccount(701, {
+    did: opsDid,
+    passwordScrypt: opsMainHash,
+    appPasswords: [
+      {
+        name: "  ops-bot  ",
+        passwordScrypt: opsAppHash,
+        createdAt: CREATED_AT,
+        privileged: true,
+      },
+    ],
+  });
+
+  const opsResult = await adminOps.importPdsAccountBatch({
+    hostId: "host-a",
+    importId: session.id,
+    dryRun: false,
+    accounts: [validOpsAccount],
+  });
+  assert.equal(opsResult.importedCount, 1);
+  assert.equal(opsResult.verified, true);
+  assert.equal(verifiedBatches.length, 1);
+  assert.deepEqual(verifiedBatches[0].accounts, [
+    {
+      did: validOpsAccount.did,
+      handle: validOpsAccount.handle,
+      email: validOpsAccount.email,
+      emailConfirmedAt: validOpsAccount.emailConfirmedAt,
+      status: validOpsAccount.status,
+    },
+  ]);
+  const serializedVerifyCall = JSON.stringify(verifiedBatches[0]);
+  assert.equal(serializedVerifyCall.includes(opsMainHash), false);
+  assert.equal(serializedVerifyCall.includes(opsAppHash), false);
+  assert.equal(serializedVerifyCall.includes("ops-bot"), false);
+  assert.equal((await db.get("legacy:passwords", opsDid)).hash, opsMainHash);
+  const opsApps = (await db.list("legacy:apps")).filter(
+    ({ value }) => value.did === opsDid,
+  );
+  assert.equal(opsApps.length, 1);
+  assert.equal(opsApps[0].value.name, "ops-bot");
+
+  // Invalid credential payloads fail at parseImportBatchRequest before verifyPdsImportBatch and without secret leakage.
+  const verifyCallsBeforeInvalid = verifiedBatches.length;
+  const badHash = "bad-secret-hash-never-leak";
+  const otherSaltHash = makeWireScryptHash(appSaltForDid(plcDid(799)));
+  for (const invalidAccount of [
+    makeAccount(702, { passwordScrypt: badHash }),
+    makeAccount(702, { extraField: "unexpected" }),
+    makeAccount(702, {
+      appPasswords: [
+        {
+          name: "wrong-salt",
+          passwordScrypt: otherSaltHash,
+          createdAt: CREATED_AT,
+          privileged: false,
+        },
+      ],
+    }),
+    makeAccount(702, {
+      appPasswords: [
+        {
+          name: "dup",
+          passwordScrypt: makeWireScryptHash(appSaltForDid(plcDid(702))),
+          createdAt: CREATED_AT,
+          privileged: false,
+        },
+        {
+          name: "  dup  ",
+          passwordScrypt: makeWireScryptHash(appSaltForDid(plcDid(702))),
+          createdAt: CREATED_AT,
+          privileged: true,
+        },
+      ],
+    }),
+  ]) {
+    await assert.rejects(
+      adminOps.importPdsAccountBatch({
+        hostId: "host-a",
+        importId: session.id,
+        dryRun: false,
+        accounts: [invalidAccount],
+      }),
+      (err) => {
+        assert.ok(err instanceof HttpError);
+        assert.equal(err.status, 400);
+        assert.equal(err.error, "InvalidRequest");
+        assertNoSensitiveLeak(err, [
+          badHash,
+          otherSaltHash,
+          invalidAccount.email,
+        ]);
+        return true;
+      },
+    );
+  }
+  assert.equal(verifiedBatches.length, verifyCallsBeforeInvalid);
+
+  // Batch conflict in adminOps maps cleanly via mapAdminHttpError without leaking hashes.
+  const conflictHash = makeWireScryptHash();
+  const conflictItem = makeAccount(703, {
+    handle: validOpsAccount.handle,
+    passwordScrypt: conflictHash,
+  });
+  await assert.rejects(
+    adminOps.importPdsAccountBatch({
+      hostId: "host-a",
+      importId: session.id,
+      dryRun: false,
+      accounts: [conflictItem],
+    }),
+    (err) => {
+      const mapped = mapAdminHttpError(err);
+      assert.equal(mapped.status, 409);
+      assert.equal(mapped.error, "PdsImportBatchConflict");
+      assert.deepEqual(mapped.conflicts, [
+        { index: 0, did: conflictItem.did, code: "HandleNotAvailable" },
+      ]);
+      assertNoSensitiveLeak(mapped, [
+        conflictHash,
+        conflictItem.email,
+        conflictItem.handle,
+      ]);
+      return true;
+    },
+  );
+
+  // Finish Host A import with a second account carrying credentials, activate registry-serving, and enroll Host B.
+  const secondDid = plcDid(704);
+  await adminOps.importPdsAccountBatch({
+    hostId: "host-a",
+    importId: session.id,
+    dryRun: false,
+    accounts: [
+      makeAccount(704, {
+        did: secondDid,
+        emailConfirmedAt: null,
+        passwordScrypt: makeWireScryptHash(),
+        appPasswords: [
+          {
+            name: "second-app",
+            passwordScrypt: makeWireScryptHash(appSaltForDid(secondDid)),
+            createdAt: CREATED_AT,
+            privileged: false,
+          },
+        ],
+      }),
+    ],
+  });
+  await importStore.complete("host-a", {
+    importId: session.id,
+    commandKey: "complete-host-a-cred",
+  });
+  await authorityPhase.activate(1, "activate-serving-cred");
+
+  const { receipt: hostBReceipt } = await stageAndPassCheck(
+    fixture,
+    "host-b",
+    2,
+  );
+  await db.transact(() => assertNoPdsHostReferences(db, "host-b"));
+
+  const hostBAttestation = await enrollment.attest("host-b", {
+    revision: 1,
+    receiptId: hostBReceipt.receiptId,
+    idempotencyKey: "attest-host-b-cred",
+    emptyStock: true,
+    manifestApplied: true,
+    callbackCredentialApplied: true,
+    restartedBeforeCheck: true,
+  });
+  const hostBAssociation = await enrollment.associate("host-b", {
+    revision: 1,
+    attestationId: hostBAttestation.attestationId,
+    idempotencyKey: "associate-host-b-cred",
+  });
+  assert.equal(hostBAssociation.association, "associated");
+});
+
+test("9. a replay that adds, drops, or resizes credentials is a payload mismatch and writes nothing", async (t) => {
+  const fixture = await openFixture(t);
+  const { db, importStore } = fixture;
+  await enrollExistingStockHost(fixture, {
+    hostId: "host-replay-cred",
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+  });
+  const session = await importStore.start("host-replay-cred", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+    commandKey: "start-replay-cred",
+  });
+  const appFor = (did, name) => ({
+    name,
+    passwordScrypt: makeWireScryptHash(appSaltForDid(did)),
+    createdAt: CREATED_AT,
+    privileged: false,
+  });
+  const expectMismatch = async (account) => {
+    const dryRun = await importStore.importBatch("host-replay-cred", {
+      importId: session.id,
+      dryRun: true,
+      accounts: [account],
+    });
+    assert.equal(dryRun.results[0].outcome, "conflict");
+    assert.equal(dryRun.results[0].errorCode, "PdsImportPayloadMismatch");
+    await assert.rejects(
+      importStore.importBatch("host-replay-cred", {
+        importId: session.id,
+        dryRun: false,
+        accounts: [account],
+      }),
+      (err) =>
+        err instanceof PdsImportError &&
+        err.code === "PdsImportBatchConflict" &&
+        err.conflicts?.length === 1 &&
+        err.conflicts[0].code === "PdsImportPayloadMismatch",
+    );
+  };
+
+  const bare = makeAccount(900);
+  await importStore.importBatch("host-replay-cred", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [bare],
+  });
+  await expectMismatch({ ...bare, passwordScrypt: makeWireScryptHash() });
+  await expectMismatch({
+    ...bare,
+    appPasswords: [appFor(bare.did, "added-later")],
+  });
+  assert.equal(await db.get("legacy:passwords", bare.did), null);
+  assert.deepEqual(
+    (await db.list("legacy:apps")).filter(
+      ({ value }) => value.did === bare.did,
+    ),
+    [],
+  );
+
+  const credentialed = makeAccount(901, {
+    passwordScrypt: makeWireScryptHash(),
+    appPasswords: [appFor(plcDid(901), "first")],
+  });
+  await importStore.importBatch("host-replay-cred", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [credentialed],
+  });
+  const { passwordScrypt: _dropped, ...withoutPassword } = credentialed;
+  await expectMismatch(withoutPassword);
+  await expectMismatch({ ...credentialed, appPasswords: [] });
+  await expectMismatch({
+    ...credentialed,
+    appPasswords: [
+      ...credentialed.appPasswords,
+      appFor(credentialed.did, "second"),
+    ],
+  });
+  const replay = await importStore.importBatch("host-replay-cred", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [credentialed],
+  });
+  assert.equal(replay.results[0].outcome, "already-imported");
+  assert.equal(
+    (await db.list("legacy:apps")).filter(
+      ({ value }) => value.did === credentialed.did,
+    ).length,
+    1,
+  );
+});
+
+test("10. shared verified email: imported DID reuses the existing user and listBoundAccounts returns both DIDs", async (t) => {
   const fixture = await openFixture(t);
   const { db, importStore, accountStorage } = fixture;
   const sharedEmail = "shared-owner@example.test";
@@ -1171,7 +1935,7 @@ test("6. shared verified email: imported DID reuses the existing user and listBo
   );
 });
 
-test("7. dry run enforces the expected account count like a real run", async (t) => {
+test("11. dry run enforces the expected account count like a real run", async (t) => {
   const fixture = await openFixture(t);
   const { db, importStore } = fixture;
   await enrollExistingStockHost(fixture, {
@@ -1197,7 +1961,7 @@ test("7. dry run enforces the expected account count like a real run", async (t)
   assert.equal((await readAuthorityTables(db)).accounts.length, 0);
 });
 
-test("8. invalid items report their batch index and never echo non-DID input", async (t) => {
+test("12. invalid items report their batch index and never echo non-DID input", async (t) => {
   const fixture = await openFixture(t);
   const { importStore } = fixture;
   await enrollExistingStockHost(fixture, {

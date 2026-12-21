@@ -6,11 +6,17 @@ import { openDatabase as openRegistryDatabase } from "../../dist/src/database/co
 import { testDatabaseConfiguration as registryDatabaseConfiguration } from "../support/database-fixture.mjs";
 import { query } from "../support/database-fixture.mjs";
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
+import {
+  createHash,
+  generateKeyPairSync,
+  randomBytes,
+  scrypt,
+} from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { promisify } from "node:util";
 import {
   decodeJwt,
   decodeProtectedHeader,
@@ -19,9 +25,30 @@ import {
   SignJWT,
 } from "jose";
 import {
+  ATPROTO_APP_SCRYPT_FORMAT,
+  ATPROTO_SCRYPT_FORMAT,
+  expectedAtprotoAppSalt,
+  matchAtprotoAppPassword,
+  verifyAtprotoScryptPassword,
+  verifyPassword,
+} from "../../dist/src/authentication/password-crypto.mjs";
+import {
+  listImportedLegacyApps,
+  listLegacyApps,
+} from "../../dist/src/database/drizzle/legacy-authority.js";
+import {
   createLegacy,
   LEGACY_SCOPES,
 } from "../../dist/src/oauth/legacy-credentials.mjs";
+
+const rawScrypt = promisify(scrypt);
+async function makeAtprotoScryptHash(
+  password,
+  saltHex = randomBytes(16).toString("hex"),
+) {
+  const key = await rawScrypt(password, saltHex, 64, { N: 16384, r: 8, p: 1 });
+  return `${saltHex}:${key.toString("hex")}`;
+}
 
 const PASSWORD = "safely-test-the-password";
 async function fixture(t, { persistent = false } = {}) {
@@ -659,4 +686,538 @@ test("revokeAppPassword trims name to match createAppPassword normalization", as
   await assert.rejects(() => f.legacy.refreshSession(session.refreshJwt), {
     error: "ExpiredToken",
   });
+});
+
+test("imported atproto-scrypt-v1 passwords log in, transparently rehash to Better Auth, and support short, 300..512 char, and NFKC-sensitive UTF-8 passwords", async (t) => {
+  const cases = [
+    { label: "short (<12 chars)", password: "short6" },
+    { label: "long (300 chars)", password: "L".repeat(300) },
+    { label: "max (512 chars)", password: "M".repeat(512) },
+    {
+      label: "NFKC-sensitive UTF-8",
+      password: "\ufb01anc\u00e9e-\u2460-\u212b-secret",
+      rejectNfkcPreRehash: true,
+    },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.label, async (t) => {
+      const f = await fixture(t);
+      const rawHash = await makeAtprotoScryptHash(scenario.password);
+      const initialRevision = `rev-${randomBytes(8).toString("hex")}`;
+      const updatedAt = new Date("2026-01-01T00:00:00.000Z");
+      await f.db.set("legacy:passwords", f.alice.did, {
+        hash: rawHash,
+        format: ATPROTO_SCRYPT_FORMAT,
+        revision: initialRevision,
+        updatedAt,
+      });
+
+      assert.equal(await f.legacy.hasPassword(f.alice.did), true);
+      if (scenario.rejectNfkcPreRehash) {
+        const normalized = scenario.password.normalize("NFKC");
+        assert.notEqual(normalized, scenario.password);
+        await assert.rejects(
+          f.legacy.createSession({
+            identifier: f.alice.handle,
+            password: normalized,
+          }),
+          { status: 401, error: "AuthenticationRequired" },
+        );
+      }
+      await assert.rejects(
+        f.legacy.createSession({
+          identifier: f.alice.handle,
+          password: "X".repeat(513),
+        }),
+        { status: 401, error: "AuthenticationRequired" },
+      );
+
+      const first = await f.legacy.createSession({
+        identifier: f.alice.handle,
+        password: scenario.password,
+      });
+      assert.equal(first.did, f.alice.did);
+      assert.equal(decodeJwt(first.accessJwt).scope, LEGACY_SCOPES.access);
+
+      const rehashed = await f.db.get("legacy:passwords", f.alice.did);
+      assert.equal(rehashed.format, undefined);
+      assert.equal(rehashed.revision, initialRevision);
+      assert.ok(rehashed.upgradedAt instanceof Date);
+      assert.notEqual(rehashed.hash, rawHash);
+      assert.equal(
+        await verifyPassword({
+          hash: rehashed.hash,
+          password: scenario.password,
+        }),
+        true,
+      );
+
+      const second = await f.legacy.createSession({
+        identifier: f.alice.email,
+        password: scenario.password,
+      });
+      assert.equal(second.did, f.alice.did);
+      assert.equal(
+        await f.legacy.verifyPassword(f.alice.did, scenario.password),
+        true,
+      );
+      assert.equal(
+        await f.legacy.verifyPassword(f.alice.did, "wrong-password"),
+        false,
+      );
+    });
+  }
+
+  // Native Better Auth credentials without upgradedAt still enforce <= 256 chars.
+  const nativeFixture = await fixture(t);
+  await nativeFixture.legacy.setPassword(nativeFixture.alice.did, PASSWORD);
+  assert.equal(
+    await nativeFixture.legacy.verifyPassword(
+      nativeFixture.alice.did,
+      "L".repeat(300),
+    ),
+    false,
+  );
+});
+
+test("concurrent revision change rejects stale atproto-scrypt-v1 login without overwriting the new password", async (t) => {
+  // Race 1: revision rotates before atprotoPasswordMatches completes rehash.
+  {
+    const f = await fixture(t);
+    const oldPassword = "legacy-short-pw";
+    const newPassword = "replacement-native-password";
+    await f.db.set("legacy:passwords", f.alice.did, {
+      hash: await makeAtprotoScryptHash(oldPassword),
+      format: ATPROTO_SCRYPT_FORMAT,
+      revision: "rev-race-1",
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    });
+
+    const originalGet = f.db.get.bind(f.db);
+    let reads = 0;
+    let enteredResolve;
+    let releaseResolve;
+    const entered = new Promise((resolve) => {
+      enteredResolve = resolve;
+    });
+    const release = new Promise((resolve) => {
+      releaseResolve = resolve;
+    });
+    f.db.get = async (namespace, key) => {
+      if (namespace === "legacy:passwords" && key === f.alice.did) {
+        reads += 1;
+        if (reads === 2) {
+          enteredResolve();
+          await release;
+        }
+      }
+      return originalGet(namespace, key);
+    };
+
+    const login = f.legacy.createSession({
+      identifier: f.alice.did,
+      password: oldPassword,
+    });
+    await entered;
+    await f.legacy.setPassword(f.alice.did, newPassword);
+    const replacementRecord = await originalGet(
+      "legacy:passwords",
+      f.alice.did,
+    );
+    releaseResolve();
+    await assert.rejects(login, {
+      status: 401,
+      error: "AuthenticationRequired",
+    });
+    assert.deepEqual(
+      await originalGet("legacy:passwords", f.alice.did),
+      replacementRecord,
+    );
+    assert.equal(await f.legacy.verifyPassword(f.alice.did, newPassword), true);
+    assert.equal((await f.legacy.listSessions(f.alice.did)).length, 0);
+  }
+
+  // Race 2: revision rotates during session preparation after rehash.
+  {
+    const f = await fixture(t);
+    const oldPassword = "legacy-race-pw";
+    await f.db.set("legacy:passwords", f.alice.did, {
+      hash: await makeAtprotoScryptHash(oldPassword),
+      format: ATPROTO_SCRYPT_FORMAT,
+      revision: "rev-race-2",
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    });
+    let release;
+    let entered;
+    const reached = new Promise((resolve) => {
+      entered = resolve;
+    });
+    f.accounts.plcClient.getDocument = () =>
+      new Promise((resolve) => {
+        release = resolve;
+        entered();
+      });
+    const login = f.legacy.createSession({
+      identifier: f.alice.did,
+      password: oldPassword,
+    });
+    await reached;
+    await f.legacy.setPassword(f.alice.did, "replacement-after-rehash");
+    release({ id: f.alice.did });
+    await assert.rejects(login, {
+      status: 401,
+      error: "AuthenticationRequired",
+    });
+    assert.equal((await f.legacy.listSessions(f.alice.did)).length, 0);
+  }
+});
+
+test("imported atproto-app-scrypt-v1 base32 app passwords log in across hyphenation/casing, list safely, revoke, and clean up on removePassword", async (t) => {
+  const f = await fixture(t);
+  const appSalt = createHash("sha256")
+    .update(f.alice.did, "utf8")
+    .digest()
+    .subarray(0, 16)
+    .toString("hex");
+  assert.equal(appSalt, expectedAtprotoAppSalt(f.alice.did));
+
+  const regularPw = "abcd-ef23-gh45-jk67";
+  const privilegedPw = "7654-32ab-cdef-ghij";
+  const regularCreatedAt = "2026-01-02T00:00:00.000Z";
+  const privCreatedAt = "2026-01-03T00:00:00.000Z";
+  const regularHash = await makeAtprotoScryptHash(regularPw, appSalt);
+  const privHash = await makeAtprotoScryptHash(privilegedPw, appSalt);
+
+  await f.db.set("legacy:passwords", f.alice.did, {
+    hash: await makeAtprotoScryptHash("main-password-1"),
+    format: ATPROTO_SCRYPT_FORMAT,
+    revision: "rev-main",
+    updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+  });
+  await f.db.set(
+    "legacy:apps",
+    `atproto-app:${f.alice.did}:${createHash("sha256").update("bot-regular", "utf8").digest("hex")}`,
+    {
+      id: "imported-app-id-1",
+      did: f.alice.did,
+      name: "bot-regular",
+      createdAt: regularCreatedAt,
+      privileged: false,
+      format: ATPROTO_APP_SCRYPT_FORMAT,
+      hash: regularHash,
+    },
+  );
+  await f.db.set(
+    "legacy:apps",
+    `atproto-app:${f.alice.did}:${createHash("sha256").update("bot-priv", "utf8").digest("hex")}`,
+    {
+      id: "imported-app-id-2",
+      did: f.alice.did,
+      name: "bot-priv",
+      createdAt: privCreatedAt,
+      privileged: true,
+      format: ATPROTO_APP_SCRYPT_FORMAT,
+      hash: privHash,
+    },
+  );
+
+  const listed = await f.legacy.listAppPasswords(f.alice.did);
+  assert.equal(listed.passwords.length, 2);
+  const byName = new Map(listed.passwords.map((item) => [item.name, item]));
+  assert.deepEqual(byName.get("bot-regular"), {
+    name: "bot-regular",
+    createdAt: regularCreatedAt,
+    privileged: false,
+  });
+  assert.deepEqual(byName.get("bot-priv"), {
+    name: "bot-priv",
+    createdAt: privCreatedAt,
+    privileged: true,
+  });
+  const listedJson = JSON.stringify(listed);
+  assert.equal(listedJson.includes(regularHash), false);
+  assert.equal(listedJson.includes(privHash), false);
+  assert.equal(listedJson.includes("atproto-app-scrypt-v1"), false);
+  assert.equal(listedJson.includes("imported-app-id-"), false);
+
+  assert.equal(await f.legacy.verifyPassword(f.alice.did, regularPw), false);
+
+  for (const variant of [
+    "abcd-ef23-gh45-jk67",
+    "abcdef23gh45jk67",
+    "ABCD-EF23-GH45-JK67",
+    "AbCdEf23Gh45Jk67",
+  ]) {
+    const session = await f.legacy.createSession({
+      identifier: f.alice.handle,
+      password: variant,
+    });
+    assert.equal(decodeJwt(session.accessJwt).scope, LEGACY_SCOPES.app);
+    assert.equal(
+      (await f.legacy.verifyAccess(session.accessJwt)).appPasswordName,
+      "bot-regular",
+    );
+    await assert.rejects(
+      f.legacy.verifyAccess(session.accessJwt, { full: true }),
+      { status: 403, error: "InsufficientScope" },
+    );
+    const refreshed = await f.legacy.refreshSession(session.refreshJwt);
+    assert.equal(decodeJwt(refreshed.accessJwt).scope, LEGACY_SCOPES.app);
+  }
+
+  let latestPrivSession;
+  for (const variant of ["7654-32ab-cdef-ghij", "765432ABCDEFGHIJ"]) {
+    latestPrivSession = await f.legacy.createSession({
+      identifier: f.alice.did,
+      password: variant,
+    });
+    assert.equal(
+      decodeJwt(latestPrivSession.accessJwt).scope,
+      LEGACY_SCOPES.privilegedApp,
+    );
+    await assert.rejects(
+      f.legacy.verifyAccess(latestPrivSession.accessJwt, { full: true }),
+      { status: 403, error: "InsufficientScope" },
+    );
+    const refreshed = await f.legacy.refreshSession(
+      latestPrivSession.refreshJwt,
+    );
+    assert.equal(
+      decodeJwt(refreshed.accessJwt).scope,
+      LEGACY_SCOPES.privilegedApp,
+    );
+    latestPrivSession = refreshed;
+  }
+
+  // App password for Alice does not authenticate Bob.
+  await assert.rejects(f.legacy.authenticate(f.bob.did, regularPw), {
+    status: 401,
+    error: "AuthenticationRequired",
+  });
+
+  // Revoke one imported app password and verify its sessions & credentials stop working.
+  const regularSession = await f.legacy.createSession({
+    identifier: f.alice.did,
+    password: regularPw,
+  });
+  await f.legacy.revokeAppPassword(f.alice.did, "bot-regular");
+  await assert.rejects(f.legacy.authenticate(f.alice.did, regularPw), {
+    status: 401,
+    error: "AuthenticationRequired",
+  });
+  await assert.rejects(f.legacy.refreshSession(regularSession.refreshJwt), {
+    error: "ExpiredToken",
+  });
+  assert.deepEqual(await f.legacy.listAppPasswords(f.alice.did), {
+    passwords: [
+      {
+        name: "bot-priv",
+        createdAt: privCreatedAt,
+        privileged: true,
+      },
+    ],
+  });
+
+  // removePassword calls removeLegacyPasswordAuthority, cleaning up remaining imported app passwords & sessions.
+  await f.legacy.removePassword(f.alice.did);
+  assert.equal(await f.legacy.hasPassword(f.alice.did), false);
+  assert.deepEqual(await f.legacy.listAppPasswords(f.alice.did), {
+    passwords: [],
+  });
+  assert.equal(
+    (await f.db.list("legacy:apps")).filter(
+      ({ value }) => value.did === f.alice.did,
+    ).length,
+    0,
+  );
+  await assert.rejects(f.legacy.authenticate(f.alice.did, privilegedPw), {
+    status: 401,
+    error: "AuthenticationRequired",
+  });
+  await assert.rejects(f.legacy.refreshSession(latestPrivSession.refreshJwt), {
+    error: "ExpiredToken",
+  });
+});
+
+test("imported atproto-scrypt-v1 and atproto-app-scrypt-v1 reject wrong passwords with 401 and enforce durable rate limiting", async (t) => {
+  const f = await fixture(t, { persistent: true });
+  const mainPassword = "imported-main-password";
+  const appPassword = "abcd-ef23-gh45-jk67";
+  const appSalt = expectedAtprotoAppSalt(f.alice.did);
+  await f.db.set("legacy:passwords", f.alice.did, {
+    hash: await makeAtprotoScryptHash(mainPassword),
+    format: ATPROTO_SCRYPT_FORMAT,
+    revision: "rev-ratelimit",
+    updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+  });
+  await f.db.set("legacy:apps", `atproto-app:${f.alice.did}:rl`, {
+    id: "imported-rl-app",
+    did: f.alice.did,
+    name: "rl-app",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    privileged: false,
+    format: ATPROTO_APP_SCRYPT_FORMAT,
+    hash: await makeAtprotoScryptHash(appPassword, appSalt),
+  });
+
+  for (let i = 0; i < 5; i += 1) {
+    await assert.rejects(f.legacy.authenticate(f.alice.email, "wrong-pw"), {
+      status: 401,
+      error: "AuthenticationRequired",
+    });
+  }
+  await f.reopen();
+  for (let i = 0; i < 5; i += 1) {
+    await assert.rejects(
+      f.legacy.authenticate(f.alice.handle, "zz22-3344-5566-77aa"),
+      {
+        status: 401,
+        error: "AuthenticationRequired",
+      },
+    );
+  }
+  await assert.rejects(f.legacy.authenticate(f.alice.did, mainPassword), {
+    status: 429,
+    error: "RateLimitExceeded",
+  });
+  await assert.rejects(f.legacy.authenticate(f.alice.did, appPassword), {
+    status: 429,
+    error: "RateLimitExceeded",
+  });
+});
+
+test("every failed sign-in runs the same credential derivations for unknown, native and imported accounts", async (t) => {
+  const f = await fixture(t);
+  await f.db.set("legacy:passwords", f.alice.did, {
+    hash: await makeAtprotoScryptHash("imported-main-password"),
+    format: ATPROTO_SCRYPT_FORMAT,
+    revision: "rev-constant-work",
+    updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+  });
+  await f.db.set("legacy:apps", `atproto-app:${f.alice.did}:constant-work`, {
+    id: "imported-constant-work",
+    did: f.alice.did,
+    name: "constant-work",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    privileged: false,
+    format: ATPROTO_APP_SCRYPT_FORMAT,
+    hash: await makeAtprotoScryptHash(
+      "abcd-ef23-gh45-jk67",
+      expectedAtprotoAppSalt(f.alice.did),
+    ),
+  });
+  await f.legacy.setPassword(f.bob.did, PASSWORD);
+
+  const accounts = [
+    { label: "unknown identifier", identifier: "nobody-here@example.com" },
+    { label: "native Better Auth account", identifier: f.bob.did },
+    { label: "imported account", identifier: f.alice.did },
+  ];
+  const inputs = [
+    {
+      label: "ordinary password",
+      password: "definitely-not-the-password",
+      app: 0,
+    },
+    { label: "app-password-shaped", password: "zz22-3344-5566-77aa", app: 1 },
+  ];
+  for (const account of accounts) {
+    for (const input of inputs) {
+      const calls = { betterAuth: 0, atprotoMain: 0, atprotoApp: 0 };
+      const legacy = await createLegacy({
+        db: f.db,
+        config: f.config,
+        accounts: f.accounts,
+        checks: {
+          betterAuthPassword(...args) {
+            calls.betterAuth += 1;
+            return verifyPassword(...args);
+          },
+          atprotoPassword(...args) {
+            calls.atprotoMain += 1;
+            return verifyAtprotoScryptPassword(...args);
+          },
+          atprotoAppPassword(...args) {
+            calls.atprotoApp += 1;
+            return matchAtprotoAppPassword(...args);
+          },
+        },
+      });
+      await assert.rejects(
+        legacy.authenticate(account.identifier, input.password),
+        { status: 401, error: "AuthenticationRequired" },
+        `${account.label} with ${input.label}`,
+      );
+      assert.deepEqual(
+        calls,
+        { betterAuth: 1, atprotoMain: 1, atprotoApp: input.app },
+        `${account.label} with ${input.label}`,
+      );
+    }
+  }
+});
+
+test("app-password listings read imported rows by exact DID prefix and merge them with native rows", async (t) => {
+  const f = await fixture(t);
+  const imported = (did, label) => ({
+    key: `atproto-app:${did}:${label}`,
+    value: {
+      id: `id-${label}`,
+      did,
+      name: label,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      privileged: false,
+      format: ATPROTO_APP_SCRYPT_FORMAT,
+      hash: "unused",
+    },
+  });
+  // One DID is a prefix of another; wildcard characters and case differ only by a character.
+  const dids = [
+    "did:web:a.example",
+    "did:web:a.example:b",
+    "did:web:A.example",
+    "did:web:a_example",
+    "did:web:aXexample",
+  ];
+  for (const did of dids) {
+    const { key, value } = imported(did, `app-${dids.indexOf(did)}`);
+    await f.db.set("legacy:apps", key, value);
+  }
+  await f.db.set("legacy:apps", "0nativedigest", {
+    id: "native-id",
+    did: "did:web:a.example",
+    name: "native-app",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    privileged: true,
+  });
+  await f.db.set("legacy:apps", "fnativeother", {
+    id: "native-other",
+    did: "did:web:a.example:b",
+    name: "native-other",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    privileged: false,
+  });
+
+  const names = (rows) => rows.map(({ value }) => value.name);
+  assert.deepEqual(
+    names(await listImportedLegacyApps(f.db, "did:web:a.example")),
+    ["app-0"],
+  );
+  assert.deepEqual(
+    names(await listImportedLegacyApps(f.db, "did:web:a.example:b")),
+    ["app-1"],
+  );
+  assert.deepEqual(
+    names(await listImportedLegacyApps(f.db, "did:web:a_example")),
+    ["app-3"],
+  );
+  assert.deepEqual(names(await listLegacyApps(f.db, "did:web:a.example")), [
+    "native-app",
+    "app-0",
+  ]);
+  assert.deepEqual(names(await listLegacyApps(f.db, "did:web:a.example:b")), [
+    "app-1",
+    "native-other",
+  ]);
+  assert.deepEqual(await listLegacyApps(f.db, "did:web:unknown.example"), []);
 });

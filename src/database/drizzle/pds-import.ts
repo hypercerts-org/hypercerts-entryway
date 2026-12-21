@@ -1,6 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { isValidDid, isValidHandle } from "@atproto/syntax";
-import { and, desc, eq, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
+import {
+  MAX_APP_PASSWORDS,
+  normalizeImportedAppPassword,
+} from "../../accounts/app-password-rules.js";
 import { DomainError } from "../../accounts/errors.js";
 import {
   isValidIsoDatetime,
@@ -8,8 +12,15 @@ import {
 } from "../../accounts/identity-validation.js";
 import { assertAccountShape, normalizeEmail } from "../../accounts/rules.js";
 import type { AccountRow } from "../../accounts/types.js";
+import {
+  ATPROTO_APP_SCRYPT_FORMAT,
+  ATPROTO_SCRYPT_FORMAT,
+  isValidAtprotoScryptHash,
+} from "../../authentication/password-crypto.mjs";
 import { canonicalJson } from "../../plc/canonical.js";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
+import { serialize } from "../serialization.js";
+import { importedLegacyAppKey } from "./legacy-authority.js";
 import {
   assertNoActiveArrival,
   hasForeignDepartedPrimary,
@@ -19,6 +30,7 @@ import {
   type PdsImportAccountInput,
   type PdsImportAccountWriter,
   type PdsImportAccountStatus,
+  type PdsImportAppPasswordInput,
   type PdsImportBatchInput,
   type PdsImportBatchResult,
   type PdsImportCommandInput,
@@ -66,6 +78,8 @@ interface ValidatedImportItem {
   status: PdsImportAccountStatus;
   createdAt: string;
   payloadDigest: string;
+  passwordScrypt?: string | undefined;
+  appPasswords?: readonly PdsImportAppPasswordInput[] | undefined;
 }
 
 interface QueuedImportWrite extends ValidatedImportItem {
@@ -306,6 +320,43 @@ function validateBatchInput(hostId: string, input: PdsImportBatchInput): void {
   }
 }
 
+function validateOptionalPasswordScrypt(
+  value: unknown,
+): { valid: true; value: string | undefined } | { valid: false } {
+  if (value === undefined) {
+    return { valid: true, value: undefined };
+  }
+  if (typeof value !== "string" || !isValidAtprotoScryptHash(value)) {
+    return { valid: false };
+  }
+  return { valid: true, value };
+}
+
+function validateOptionalAppPasswords(
+  did: string,
+  value: unknown,
+):
+  | { valid: true; value: readonly PdsImportAppPasswordInput[] | undefined }
+  | { valid: false } {
+  if (value === undefined) {
+    return { valid: true, value: undefined };
+  }
+  if (!Array.isArray(value) || value.length > MAX_APP_PASSWORDS) {
+    return { valid: false };
+  }
+  const seenNames = new Set<string>();
+  const normalized: PdsImportAppPasswordInput[] = [];
+  for (const app of value) {
+    const parsed = isPlainObject(app)
+      ? normalizeImportedAppPassword(did, app, seenNames, isValidIsoDatetime)
+      : null;
+    if (!parsed) {
+      return { valid: false };
+    }
+    normalized.push(parsed);
+  }
+  return { valid: true, value: normalized };
+}
 function validateImportItem(item: unknown): ValidatedImportItem | null {
   if (
     !isPlainObject(item) ||
@@ -338,6 +389,17 @@ function validateImportItem(item: unknown): ValidatedImportItem | null {
   } catch {
     return null;
   }
+  const passwordScrypt = validateOptionalPasswordScrypt(item.passwordScrypt);
+  if (!passwordScrypt.valid) {
+    return null;
+  }
+  const appPasswords = validateOptionalAppPasswords(
+    item.did,
+    item.appPasswords,
+  );
+  if (!appPasswords.valid) {
+    return null;
+  }
   const payloadDigest = createHash("sha256")
     .update(
       canonicalJson({
@@ -347,6 +409,10 @@ function validateImportItem(item: unknown): ValidatedImportItem | null {
         emailConfirmedAt: item.emailConfirmedAt,
         status: item.status,
         createdAt: item.createdAt,
+        // Credential presence and count, never credential bytes: a replay that
+        // adds or drops credentials must not look like the original import.
+        hasPassword: passwordScrypt.value !== undefined,
+        appPasswordCount: appPasswords.value?.length ?? 0,
       }),
     )
     .digest("hex");
@@ -358,6 +424,12 @@ function validateImportItem(item: unknown): ValidatedImportItem | null {
     status: item.status,
     createdAt: item.createdAt,
     payloadDigest,
+    ...(passwordScrypt.value !== undefined
+      ? { passwordScrypt: passwordScrypt.value }
+      : {}),
+    ...(appPasswords.value !== undefined
+      ? { appPasswords: appPasswords.value }
+      : {}),
   };
 }
 
@@ -738,6 +810,69 @@ function assertWithinExpectedCount(
   }
 }
 
+async function writeImportedCredentials(
+  db: DatabaseExecutor,
+  entry: QueuedImportWrite,
+): Promise<void> {
+  const appEntries = (entry.appPasswords ?? []).map((app) => ({
+    namespace: "legacy:apps",
+    key: importedLegacyAppKey(entry.did, app.name),
+    value: serialize({
+      id: randomBytes(32).toString("base64url"),
+      did: entry.did,
+      name: app.name,
+      createdAt: app.createdAt,
+      privileged: app.privileged,
+      format: ATPROTO_APP_SCRYPT_FORMAT,
+      hash: app.passwordScrypt,
+    }),
+  }));
+  if (entry.passwordScrypt === undefined && appEntries.length === 0) {
+    return;
+  }
+  const existingPasswords =
+    entry.passwordScrypt !== undefined
+      ? await db.read("key_value_state", {
+          where: and(
+            eq(db.tables.key_value_state.namespace, "legacy:passwords"),
+            eq(db.tables.key_value_state.key, entry.did),
+          ),
+          limit: 1,
+        })
+      : [];
+  const existingApps =
+    appEntries.length > 0
+      ? await db.read("key_value_state", {
+          where: and(
+            eq(db.tables.key_value_state.namespace, "legacy:apps"),
+            inArray(
+              db.tables.key_value_state.key,
+              appEntries.map((row) => row.key),
+            ),
+          ),
+          limit: 1,
+        })
+      : [];
+  if (existingPasswords.length > 0 || existingApps.length > 0) {
+    throw new PdsImportError("PdsImportConflict");
+  }
+  if (entry.passwordScrypt !== undefined) {
+    await db.insert("key_value_state", {
+      namespace: "legacy:passwords",
+      key: entry.did,
+      value: serialize({
+        hash: entry.passwordScrypt,
+        format: ATPROTO_SCRYPT_FORMAT,
+        revision: randomBytes(32).toString("base64url"),
+        updatedAt: entry.createdAt,
+      }),
+    });
+  }
+  if (appEntries.length > 0) {
+    await db.insert("key_value_state", appEntries);
+  }
+}
+
 async function writeImportedItem(
   db: DatabaseExecutor,
   accounts: PdsImportAccountWriter,
@@ -780,6 +915,7 @@ async function writeImportedItem(
     payload_digest: entry.payloadDigest,
     created_at: context.now,
   });
+  await writeImportedCredentials(db, entry);
 }
 
 async function commitBatchWrites(

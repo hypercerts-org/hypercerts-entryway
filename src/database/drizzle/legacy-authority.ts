@@ -1,4 +1,21 @@
+import { createHash } from "node:crypto";
+import { and, asc, eq, ne, sql, type SQL } from "drizzle-orm";
 import type { AuthorityDatabase } from "../connection.js";
+import { deserialize } from "../serialization.js";
+
+const APPS_NAMESPACE = "legacy:apps";
+const IMPORTED_APP_KEY_PREFIX = "atproto-app:";
+
+function importedAppKeyPrefix(did: string): string {
+  return `${IMPORTED_APP_KEY_PREFIX}${did}:`;
+}
+
+/** Key of an app password imported from a stock PDS. Native app passwords are
+ * keyed by an HMAC digest, so the `atproto-app:<did>:` prefix is what lets one
+ * account's imported rows be read without scanning every account's. */
+export function importedLegacyAppKey(did: string, name: string): string {
+  return `${importedAppKeyPrefix(did)}${createHash("sha256").update(name, "utf8").digest("hex")}`;
+}
 
 function belongsToDid(
   value: unknown,
@@ -12,9 +29,49 @@ function belongsToDid(
   );
 }
 
+// Matches by exact substring, so no LIKE wildcard in a DID can widen the match.
+// Callers still filter on the stored `did`, because one DID can be a prefix of
+// another (`did:web:a` and `did:web:a:b`).
+function keyStart(db: AuthorityDatabase, prefix: string): SQL {
+  return sql`substr(${db.tables.key_value_state.key}, 1, ${sql.raw(String(prefix.length))})`;
+}
+
+async function readOwnedApps(
+  db: AuthorityDatabase,
+  did: string,
+  keyFilter: SQL,
+) {
+  const state = db.tables.key_value_state;
+  const rows = await db.read("key_value_state", {
+    where: and(eq(state.namespace, APPS_NAMESPACE), keyFilter),
+    orderBy: [asc(state.key)],
+  });
+  return rows
+    .map((row) => ({ key: row.key, value: deserialize(row.value) }))
+    .filter(({ value }) => belongsToDid(value, did));
+}
+
+/** One account's imported app passwords, read by DID prefix. */
+export async function listImportedLegacyApps(
+  db: AuthorityDatabase,
+  did: string,
+) {
+  const prefix = importedAppKeyPrefix(did);
+  return await readOwnedApps(db, did, eq(keyStart(db, prefix), prefix));
+}
+
+/** Every app password of one account: its imported rows by DID prefix, and the
+ * native rows from the remainder of the namespace. Imported rows of other
+ * accounts are neither read nor decoded. */
 export async function listLegacyApps(db: AuthorityDatabase, did: string) {
-  return (await db.list("legacy:apps")).filter(({ value }) =>
-    belongsToDid(value, did),
+  const imported = await listImportedLegacyApps(db, did);
+  const native = await readOwnedApps(
+    db,
+    did,
+    ne(keyStart(db, IMPORTED_APP_KEY_PREFIX), IMPORTED_APP_KEY_PREFIX),
+  );
+  return [...native, ...imported].sort((left, right) =>
+    left.key < right.key ? -1 : left.key > right.key ? 1 : 0,
   );
 }
 

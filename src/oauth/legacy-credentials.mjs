@@ -1,13 +1,25 @@
 import { createHmac, randomBytes, randomInt } from "node:crypto";
 import {
+  ATPROTO_APP_SCRYPT_FORMAT,
+  ATPROTO_SCRYPT_FORMAT,
+  deriveAtprotoScryptKey,
+  formatAtprotoAppPassword,
   hashPassword,
+  isValidAtprotoScryptHash,
+  matchAtprotoAppPassword,
+  verifyAtprotoScryptPassword,
   verifyPassword as checkPassword,
 } from "../authentication/password-crypto.mjs";
+import {
+  isStorableAppPasswordName,
+  MAX_APP_PASSWORDS,
+} from "../accounts/app-password-rules.js";
 import { importJWK, jwtVerify, SignJWT } from "jose";
 import { HttpError } from "../http/http-error.mjs";
 import {
   invalidateLegacyFamilies,
   invalidateLegacyFamily,
+  listImportedLegacyApps,
   listLegacyApps,
   removeLegacyApps,
   removeLegacyPasswordAuthority,
@@ -25,7 +37,6 @@ const ACCESS_SECONDS = 5 * 60;
 const REFRESH_SECONDS = 90 * 24 * 60 * 60;
 const AUTH_WINDOW = 5 * 60;
 const AUTH_ATTEMPTS = 10;
-const APP_LIMIT = 50;
 const now = () => Math.floor(Date.now() / 1000);
 const identifier = () => randomBytes(32).toString("base64url");
 const invalid = () =>
@@ -43,7 +54,18 @@ const denied = () =>
  * Refresh tokens contain random IDs, never passwords; only their IDs/history are stored.
  * Access is stateless at stock PDS, but account operations here also require a live family.
  */
-export async function createLegacy({ db, config, accounts }) {
+export async function createLegacy({
+  db,
+  config,
+  accounts,
+  // Overridable only so tests can observe that every sign-in path runs the same
+  // derivations; production always uses the defaults.
+  checks = {
+    betterAuthPassword: checkPassword,
+    atprotoPassword: verifyAtprotoScryptPassword,
+    atprotoAppPassword: matchAtprotoAppPassword,
+  },
+}) {
   const signingKey = await importJWK(config.jwtJwk, "ES256K");
   const { d, ...publicJwk } = config.jwtJwk;
   const verificationKey = await importJWK(publicJwk, "ES256K");
@@ -53,6 +75,13 @@ export async function createLegacy({ db, config, accounts }) {
     .update("legacy-app-password/v1")
     .digest();
   const dummyPasswordHash = await hashPassword(randomBytes(32).toString("hex"));
+  const dummyAtprotoSalt = randomBytes(16).toString("hex");
+  const dummyAtprotoHash = `${dummyAtprotoSalt}:${(
+    await deriveAtprotoScryptKey(
+      randomBytes(32).toString("hex"),
+      dummyAtprotoSalt,
+    )
+  ).toString("hex")}`;
   const get = async (namespace, key) =>
     await db.get(`legacy:${namespace}`, key);
   const set = async (namespace, key, value) =>
@@ -188,12 +217,46 @@ export async function createLegacy({ db, config, accounts }) {
         );
       await set("auth-limits", key, { ...limit, attempts: limit.attempts + 1 });
     });
-  const passwordMatches = async (did, password, credential) => {
+  // `credential` is an imported atproto-scrypt-v1 credential, or null when the
+  // account has none; null still derives against a throwaway hash.
+  const atprotoPasswordMatches = async (did, password, credential) => {
     const validInput =
       typeof password === "string" &&
       password.length > 0 &&
-      password.length <= 256;
-    const valid = await checkPassword({
+      password.length <= 512;
+    const valid = await checks.atprotoPassword(
+      validInput ? password : "invalid-password",
+      isValidAtprotoScryptHash(credential?.hash)
+        ? credential.hash
+        : dummyAtprotoHash,
+    );
+    if (!(credential && validInput && valid)) return false;
+    const current = await get("passwords", did);
+    if (current?.revision !== credential.revision) return false;
+    const upgradedHash = await hashPassword(password);
+    return await transaction(async () => {
+      const latest = await get("passwords", did);
+      if (!latest || latest.revision !== credential.revision) return false;
+      if (latest.format === ATPROTO_SCRYPT_FORMAT) {
+        await set("passwords", did, {
+          hash: upgradedHash,
+          revision: credential.revision,
+          updatedAt: latest.updatedAt,
+          upgradedAt: new Date(),
+        });
+      }
+      return true;
+    });
+  };
+  // `credential` is a Better Auth credential, or null when the account has none;
+  // null still verifies against a throwaway hash.
+  const betterAuthPasswordMatches = async (did, password, credential) => {
+    const maxLength = credential?.upgradedAt !== undefined ? 512 : 256;
+    const validInput =
+      typeof password === "string" &&
+      password.length > 0 &&
+      password.length <= maxLength;
+    const valid = await checks.betterAuthPassword({
       hash: credential?.hash ?? dummyPasswordHash,
       password: validInput ? password : "invalid-password",
     });
@@ -203,6 +266,40 @@ export async function createLegacy({ db, config, accounts }) {
       credential &&
       (await get("passwords", did))?.revision === credential.revision,
     );
+  };
+  // Every attempt, for any identifier and whichever kind of credential the
+  // account holds, runs one Better Auth verification and one atproto-scrypt
+  // derivation (each against a throwaway hash where the account has no such
+  // credential), so the work does not reveal whether or how an account exists.
+  const passwordMatches = async (did, password, credential) => {
+    const imported = credential?.format === ATPROTO_SCRYPT_FORMAT;
+    const nativeMatch = await betterAuthPasswordMatches(
+      did,
+      password,
+      imported ? null : credential,
+    );
+    const importedMatch = await atprotoPasswordMatches(
+      did,
+      password,
+      imported ? credential : null,
+    );
+    return imported ? importedMatch : nativeMatch;
+  };
+  // An app-password-shaped input always costs one scrypt derivation, whatever
+  // the account and however many imported app passwords it holds.
+  const findImportedAppPassword = async (did, password) => {
+    if (formatAtprotoAppPassword(password) === null) return null;
+    const importedApps = did
+      ? (await listImportedLegacyApps(db, did)).filter(
+          ({ value }) => value?.format === ATPROTO_APP_SCRYPT_FORMAT,
+        )
+      : [];
+    const index = await checks.atprotoAppPassword(
+      did,
+      password,
+      importedApps.map(({ value }) => value.hash),
+    );
+    return index === -1 ? null : importedApps[index].value;
   };
   const verifyPassword = async (did, password) => {
     await countAttempt(did);
@@ -235,10 +332,11 @@ export async function createLegacy({ db, config, accounts }) {
     const credential = did ? await get("passwords", did) : null;
     const mainPassword = await passwordMatches(did, password, credential);
     const appPassword = canonicalAppPassword(password);
-    const app =
+    const hmacApp =
       did && appPassword
         ? await get("apps", appDigest(did, appPassword))
         : null;
+    const app = hmacApp ?? (await findImportedAppPassword(did, password));
     if (!mainPassword && !app) throw denied();
     const account = await accountFor(did, options);
     return {
@@ -543,13 +641,7 @@ export async function createLegacy({ db, config, accounts }) {
   };
   const createAppPassword = async (did, { name, privileged = false } = {}) => {
     await accountFor(did);
-    if (
-      typeof name !== "string" ||
-      !name.trim() ||
-      name.length > 64 ||
-      // eslint-disable-next-line no-control-regex -- Reject control characters in user-visible password names.
-      /[\x00-\x1f\x7f]/.test(name)
-    )
+    if (!isStorableAppPasswordName(name))
       throw new HttpError(
         400,
         "InvalidRequest",
@@ -575,7 +667,7 @@ export async function createLegacy({ db, config, accounts }) {
           "AppPasswordAlreadyExists",
           "An app password already uses this name",
         );
-      if (existing.length >= APP_LIMIT)
+      if (existing.length >= MAX_APP_PASSWORDS)
         throw new HttpError(
           400,
           "AppPasswordLimit",
