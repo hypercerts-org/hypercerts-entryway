@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 
 // Tag the checked-out Changesets version once its version declarations agree.
-// The Release workflow runs this as the Changesets publish script; it tags only
-// the runner's checkout, and the workflow pushes the tag after re-checking it.
+// The Release workflow runs this on a merged version pull request, and as the
+// Changesets publish script on a manual run; it tags only the runner's checkout,
+// and the workflow pushes the tag after re-checking it.
 
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";

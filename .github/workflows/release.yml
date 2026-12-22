@@ -99,6 +99,7 @@ jobs:
         run: npm ci --ignore-scripts
       - name: Create release pull request or tag release
         id: changesets
+        if: github.event_name == 'workflow_dispatch'
         uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           publish-script: npm run release
@@ -108,14 +109,23 @@ jobs:
           create-github-releases: "false"
           push-git-tags: "false"
           github-token: ${{ steps.generate-token.outputs.token }}
+      # changesets/action only publishes when no notes are pending, and notes
+      # may reach main before the version pull request merges. A merged version
+      # pull request is therefore tagged directly.
+      - name: Tag merged release commit
+        if: github.event_name == 'pull_request'
+        env:
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: npm run release
       - name: Validate release tag
-        if: steps.changesets.outputs.published == 'true'
+        if: github.event_name == 'pull_request' || steps.changesets.outputs.published == 'true'
         run: npm run release:check -- --require-tag
       # Changesets tags only the runner's checkout. Publish the validated tag,
       # refusing one that does not resolve to the checked-out release commit; a
       # plain push never moves an existing tag.
       - name: Push validated release tag
-        if: steps.changesets.outputs.published == 'true'
+        if: github.event_name == 'pull_request' || steps.changesets.outputs.published == 'true'
         run: |
           set -euo pipefail
           tag="v$(node -p "require('./package.json').version")"

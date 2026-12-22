@@ -38,11 +38,15 @@ The `Release` workflow (`.github/workflows/release.yml`) uses the standard Hyper
 
 1. Open **Actions → Release → Run workflow** on `main`.
 2. The workflow verifies the commit, then opens or updates a `prepare for release vX.Y.Z` pull request. That pull request updates `package.json`, both root versions in `package-lock.json`, and `CHANGELOG.md`, and removes the consumed notes.
-3. Review and merge the version pull request normally. Check that the lockfile diff changes only the root versions.
+3. Review and merge the version pull request normally, with its `CI Gate` passing. Check that the lockfile diff changes only the root versions.
 4. The merge triggers the workflow again. It verifies the merged commit, checks that `package.json` and `package-lock.json` declare the same version, creates `vX.Y.Z`, confirms the tag resolves to the merged release commit, and pushes the tag.
-5. Use the [hypercerts-github-release skill](.agents/skills/hypercerts-github-release/SKILL.md) to create the GitHub Release from that validated tag with GitHub CLI generated notes. Once the staging deployment workflow is live, do this only after the staging receipt for the tagged commit exists (see [Candidate images](#candidate-images)). Review the generated notes for accurate operator impact before creating the release.
+5. Use the [releasing-entryway skill](.agents/skills/releasing-entryway/SKILL.md) to create the GitHub Release from that validated tag with GitHub CLI generated notes. Do this only after the staging receipt for the tagged commit exists (see [Candidate images](#candidate-images)). Review the generated notes for accurate operator impact before creating the release.
 
-The workflow refuses a dispatch from any branch other than `main`. A run with no pending Changesets and an existing tag for the current version makes no changes.
+Other work can keep merging to `main` during a release: the merged version pull request is tagged even when new notes are pending, and the next version pull request consumes them. A change that lands after the version pull request was last updated, but before it merges, is part of the tag while its note is listed in the next version. To list it in this one, run **Release** again before merging.
+
+The workflow refuses a dispatch from any branch other than `main`. A dispatch with pending notes opens or updates the version pull request. A dispatch with none tags the `main` head if the current version has no tag, and otherwise changes nothing.
+
+If the merge-triggered run fails before pushing the tag, re-run its failed jobs when the failure was transient. A re-run uses the same commit, so when that commit itself is broken, leave the version untagged: fix `main`, release the next version, and say in its GitHub Release that the earlier changelog section was never released.
 
 Verification runs in a separate job without the release bot token: the native static checks, the build, and the unit contracts. Live Atmosphere in a Box suites run in CI on the pull requests, not in the Release workflow.
 
@@ -70,10 +74,11 @@ The `Candidate images` workflow (`.github/workflows/candidate.yml`) runs on each
 To release:
 
 1. Merge the version pull request (commit M).
-2. Wait for the `vX.Y.Z` tag on M and its `Candidate images` run.
+2. Wait for the `vX.Y.Z` tag on M, its `Candidate images` run, and `CI Gate` on M.
 3. Fast-forward `staging` to M. The run for that push reuses the images the tag run built.
+4. Continue in the private infrastructure repository. No workflow in this repository starts a deployment, so a fast-forward alone does not show that staging changed.
 
-A `vX.Y.Z` image tag means the images of that source tag, not that they were approved. Deploying and promoting are done by workflows in the private infrastructure repository, not by this repository. Once the staging deployment workflow is live: staging deploys the images of the `staging` head, only a tagged commit that passed staging can be promoted to production by an approved person, and the release is promoted as a frozen artifact (the exact images staging tested, with no rebuild and no tag moved). From then on, create the GitHub Release only after the staging receipt for the tagged commit exists; it is then the record of what was promoted. Promote a release before fast-forwarding `staging` past it.
+A `vX.Y.Z` image tag means the images of that source tag, not that they were approved. Deploying and promoting are done by workflows in the private infrastructure repository, not by this repository. Staging deploys the images of the `staging` head, only a tagged commit that passed staging can be promoted to production by an approved person, and the release is promoted as a frozen artifact (the exact images staging tested, with no rebuild and no tag moved). Create the GitHub Release only after the staging receipt for the tagged commit exists; it is then the record of what was promoted. Promote a release before fast-forwarding `staging` past it.
 
 If staging fails for a tagged commit, do not move the tag: add a withdrawal notice if a GitHub Release exists and release a corrective version.
 
