@@ -59,7 +59,7 @@ export function createBrowser(world) {
       },
       body: form ? formBody(form) : undefined,
     });
-    for (const header of [].concat(response.headers["set-cookie"] ?? [])) {
+    for (const header of response.headers["set-cookie"] ?? []) {
       const pair = header.split(";")[0];
       const at = pair.indexOf("=");
       cookies.set(pair.slice(0, at), pair.slice(at + 1));

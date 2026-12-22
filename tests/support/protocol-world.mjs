@@ -18,8 +18,10 @@ import { loadProtocolLexicons } from "./lexicons.mjs";
 export const protocol = await loadProtocolLexicons();
 
 const issuer = applicationIssuer;
-const adminBasic = (secret) =>
-  `Basic ${Buffer.from(`admin:${secret}`).toString("base64")}`;
+const adminBasic = (secret) => {
+  const credentials = Buffer.from(`admin:${secret}`).toString("base64");
+  return `Basic ${credentials}`;
+};
 
 export const bearer = (token) => `Bearer ${token}`;
 export const password = "correct horse battery staple";
