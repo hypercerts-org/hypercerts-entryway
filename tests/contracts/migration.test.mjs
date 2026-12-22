@@ -5,10 +5,46 @@ import * as plc from "@did-plc/lib";
 import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import { cidForCbor } from "@atproto/common";
 import { eq } from "drizzle-orm";
+import { decodeJwt } from "jose";
 import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/migration-custody.js";
 import { createActiveDidTransferStore } from "../../dist/src/database/drizzle/active-did-transfer.js";
 import { publishRetainedReturn } from "../../dist/src/features/pds-migration/publish-retained-return.mjs";
 import { fixture, importAccountTo } from "../support/migration-fixture.mjs";
+
+test("managed move bearer tokens last exactly 60 seconds even when the clock crosses a second between reads", async (t) => {
+  const f = await fixture(t);
+  const inner = globalThis.fetch;
+  const RealDate = Date;
+  let now = 1700000000999;
+  const tokens = [];
+  // Each read moves the clock one second, so every second read crosses a boundary.
+  // The fixture's own fetch stub verifies each bearer's signature, issuer, audience and subject.
+  globalThis.fetch = (input, init = {}) => {
+    const authorization = init.headers?.authorization;
+    if (authorization?.startsWith("Bearer "))
+      tokens.push(authorization.slice(7));
+    return inner(input, init);
+  };
+  globalThis.Date = class extends RealDate {
+    constructor(...args) {
+      super(...(args.length ? args : [(now += 1000)]));
+    }
+    static now() {
+      return (now += 1000);
+    }
+  };
+  try {
+    await importAccountTo(f, "pds2");
+  } finally {
+    globalThis.Date = RealDate;
+    globalThis.fetch = inner;
+  }
+  assert.ok(tokens.length > 0);
+  for (const token of tokens) {
+    const { exp, iat } = decodeJwt(token);
+    assert.equal(exp - iat, 60);
+  }
+});
 
 for (const fault of [
   "target-changed-after-verification",
