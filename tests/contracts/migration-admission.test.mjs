@@ -514,13 +514,10 @@ test("browser panel resumes the exact interrupted second move and rejects stale 
   const { createMigrationActions } =
     await import("../../dist/src/features/pds-migration/actions.mjs");
   const panel = renderMigrationPanel({
-    servers: f.hosts,
-    pdsId: f.row.pdsId,
     csrf: "csrf-value",
     did: f.row.did,
     migrationState: current,
     recoveryRequired: false,
-    registry: true,
   }).body;
   assert.match(panel, /action="\/account\/migration-confirm"/);
   assert.match(panel, /name="csrf" value="csrf-value"/);
@@ -529,9 +526,7 @@ test("browser panel resumes the exact interrupted second move and rejects stale 
   assert.doesNotMatch(panel, /migration-proof|challengeId|name="token"/);
   const selection = panel.match(/name="operationId" value="([^"]+)"/)[1];
   const actions = createMigrationActions({
-    config: f.config,
     migration: f.migration,
-    accounts: { ...f.accounts, placement: { choices: async () => f.hosts } },
     console: { needed() {} },
   });
   const res = {
@@ -552,11 +547,7 @@ test("browser panel resumes the exact interrupted second move and rejects stale 
       account: f.row,
       browser: { csrf: "csrf-value" },
       principal,
-      accountContext: { did: f.row.did },
-      value: (key) => ({ pdsId: "pds2", operationId })[key] ?? "",
-      token: () => {
-        throw Error("OTP must not be read");
-      },
+      value: (key) => ({ operationId })[key] ?? "",
     });
   const before = await f.db.read("authority_operations");
   const calls = [...f.state.calls];

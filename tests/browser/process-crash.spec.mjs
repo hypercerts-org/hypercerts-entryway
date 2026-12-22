@@ -38,7 +38,6 @@ test("real HTTP signup survives SIGKILL before or after PDS commit", async ({
       page.getByRole("heading", { name: "Create your account" }),
     ).toBeVisible();
     await page.getByLabel("Handle", { exact: true }).fill(identity.handle);
-    await page.getByLabel("Personal data server").selectOption("pds1");
     await page
       .getByRole("button", { name: "Create account" })
       .click({ noWaitAfter: true });
@@ -80,7 +79,6 @@ test("real HTTP signup survives SIGKILL before or after PDS commit", async ({
     await expect(page.getByLabel("Handle", { exact: true })).toHaveValue(
       identity.handle,
     );
-    await expect(page.getByLabel("Personal data server")).toHaveValue("pds1");
     await expect(
       page.getByRole("button", { name: "Waiting for operator recovery" }),
     ).toBeDisabled();

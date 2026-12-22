@@ -31,6 +31,7 @@ import {
 } from "../support/helpers/incoming-failures.mjs";
 import { expectSourceCutover } from "../support/helpers/incoming-post-move.mjs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
+import { createAccountOnHost } from "../support/helpers/xrpc-account.mjs";
 import { openRegistryCli } from "../support/registry-cli.mjs";
 import {
   openAccountSection,
@@ -280,14 +281,26 @@ async function createAndDepartAccount(
   const initialPassword = `Initial-${randomUUID()}`;
   const returnPassword = `Return-${randomUUID()}`;
 
-  const initial = await signUpOrdinary(page, {
-    access,
-    config,
-    email: initialEmail,
-    handle: initialHandle,
-    pdsId: initialPdsId,
-  });
-  const { did } = initial;
+  // The signup form places an account on the registry default host, the first
+  // configured one. An account on another host is created through XRPC and the
+  // browser then signs in to it.
+  let did;
+  if (initialPdsId === config.pds[0].id)
+    ({ did } = await signUpOrdinary(page, {
+      access,
+      config,
+      email: initialEmail,
+      handle: initialHandle,
+    }));
+  else {
+    ({ did } = await createAccountOnHost(config, access, {
+      email: initialEmail,
+      handle: initialHandle,
+      pdsId: initialPdsId,
+    }));
+    const shown = await signInByEmail(page, config, initialEmail);
+    await expect(shown.heading).toHaveText("Home");
+  }
   const initialPlc = await plcData(access, did);
   expect(initialPlc.services.atproto_pds.endpoint).toBe(initialEndpoint);
   const initialAtprotoKey = initialPlc.verificationMethods.atproto;

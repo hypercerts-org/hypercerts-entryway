@@ -368,11 +368,9 @@ test("a browser-authorized managed move excludes a later move to another destina
     globalThis.fetch = originalFetch;
   });
 
-  const first = await migration.requestMigrationForBrowser(f.actor, {
-    pdsId: "pds2",
-  });
+  await migration.requestMigration(f.actor, { pdsId: "pds2" });
   const firstToken = await f.token(f.alice.email);
-  assert.ok(firstToken.startsWith(`${first.challengeId}.`));
+  const [firstChallengeId] = firstToken.split(".");
   await assert.rejects(
     migration.importAccount(f.actor, {
       did: f.alice.did,
@@ -389,7 +387,7 @@ test("a browser-authorized managed move excludes a later move to another destina
   assert.equal(winner.targetPdsId, "pds2");
   const firstChallenge = await f.db.get(
     "security:challenges",
-    first.challengeId,
+    firstChallengeId,
   );
   assert.equal(winner.id, firstChallenge.data.operationId);
   assert.ok(firstChallenge.consumedAt);
@@ -400,14 +398,12 @@ test("a browser-authorized managed move excludes a later move to another destina
     /^https:\/\/pds2\.entryway\.atmosbox\.test\//,
   );
 
-  const second = await migration.requestMigrationForBrowser(f.actor, {
-    pdsId: "pds3",
-  });
+  await migration.requestMigration(f.actor, { pdsId: "pds3" });
   const secondToken = await f.token(f.alice.email);
-  assert.ok(secondToken.startsWith(`${second.challengeId}.`));
+  const [secondChallengeId] = secondToken.split(".");
   const secondChallenge = await f.db.get(
     "security:challenges",
-    second.challengeId,
+    secondChallengeId,
   );
   assert.notEqual(secondChallenge.data.operationId, winner.id);
   await assert.rejects(
@@ -419,7 +415,7 @@ test("a browser-authorized managed move excludes a later move to another destina
     { code: "OperationPending" },
   );
   assert.equal(
-    (await f.db.get("security:challenges", second.challengeId)).consumedAt,
+    (await f.db.get("security:challenges", secondChallengeId)).consumedAt,
     undefined,
   );
   assert.deepEqual(calls, callsAfterWinner);

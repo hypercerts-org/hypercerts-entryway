@@ -31,7 +31,6 @@ export async function createAccount(page, label = "browser") {
     page.getByRole("heading", { name: "Create your account" }),
   ).toBeVisible();
   await page.getByLabel("Handle", { exact: true }).fill(handle);
-  await page.getByLabel("Personal data server").selectOption(config.pds[0].id);
   await page.getByRole("button", { name: "Create account" }).click();
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
   const did = await page.getByTestId("account-did").textContent();

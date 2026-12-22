@@ -27,9 +27,8 @@ export async function creationFailure(accounts, email, error) {
 
 /** Creates the account of a verified, unregistered email with a generated
  * handle when the signup needs no input from the user: the handle mode is
- * `random`, no invite code is required, and the data server is not a choice
- * (exactly one is eligible). Returns `null` when the signup form must be shown
- * instead, `{ row }` for the created account, or `{ error, status, unassigned }` when
+ * `random`, no invite code is required, and a data server is eligible.
+ * Returns `null` when the signup form must be shown instead, `{ row }` for the created account, or `{ error, status, unassigned }` when
  * creation failed. Creation is the ordinary `accounts.create` path, so custody
  * and transaction invariants are the form's own. */
 export function createRandomHandleProvisioner({
@@ -56,10 +55,8 @@ export function createRandomHandleProvisioner({
       (await accounts.pendingRegistration(email))
     )
       return null;
-    const choices = await accounts.placement.choices();
-    const pdsId = choices.length === 1 ? choices[0].id : undefined;
-    if (!pdsId || (await accounts.selectRegistrationPds()) !== pdsId)
-      return null;
+    const pdsId = await accounts.selectRegistrationPds();
+    if (!pdsId) return null;
     // An application asking for a particular account can only get that one.
     if (flowLoginHints(flow).length > 0) return null;
     const inviteCode =

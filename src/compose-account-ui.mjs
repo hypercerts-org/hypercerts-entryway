@@ -67,26 +67,17 @@ export function mountAccountUi(context) {
       renderLifecyclePanel({ csrf, did: accountContext.did, status: a.status })
         .body,
     renderMigration: ({
-      a,
       csrf,
       accountContext,
       migrationState,
-      migrationRecovery,
-      migration,
-      destinations,
-      registry,
+      recoveryRequired,
     }) =>
-      migration
-        ? renderMigrationPanel({
-            servers: destinations,
-            registry,
-            pdsId: a.pdsId,
-            csrf,
-            did: accountContext.did,
-            migrationState,
-            recoveryRequired: migrationRecovery?.state === "dispatched",
-          }).body
-        : "",
+      renderMigrationPanel({
+        csrf,
+        did: accountContext.did,
+        migrationState,
+        recoveryRequired,
+      }).body,
   });
   console.mountActions(
     createAccountSettingsActions({
@@ -121,7 +112,6 @@ export function mountAccountUi(context) {
     "delete-confirm": "&view=account#lifecycle",
   });
   console.mountActions(createMigrationActions(dependencies), {
-    "migration-request": "&view=account#migration",
     "migration-confirm": "&view=account#migration",
   });
   console.mountActions(createHandleActions(dependencies), {

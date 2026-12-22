@@ -14,8 +14,7 @@ const taken = () =>
 function accountsFixture({
   rows = [],
   pending = null,
-  choices = [{ id: "pds-a", url: "https://pds-a.example.test" }],
-  selected = choices[0]?.id,
+  selected = "pds-a",
   create,
   validate,
   dispatched = false,
@@ -34,11 +33,6 @@ function accountsFixture({
       },
       async pendingRegistration() {
         return pending;
-      },
-      placement: {
-        async choices() {
-          return choices;
-        },
       },
       async selectRegistrationPds() {
         return selected;
@@ -183,10 +177,6 @@ test("the Admin default decides a flow with no stored mode, and a stored mode be
 });
 
 test("a signup that needs the user is left to the form", async () => {
-  const two = [
-    { id: "pds-a", url: "https://a.example.test" },
-    { id: "pds-b", url: "https://b.example.test" },
-  ];
   const cases = [
     [
       "a required invite code",
@@ -194,14 +184,7 @@ test("a signup that needs the user is left to the form", async () => {
       { config: { ...config, inviteCodeRequired: true } },
       {},
     ],
-    ["two eligible servers", { choices: two }, {}, {}],
-    ["no eligible server", { choices: [], selected: undefined }, {}, {}],
-    [
-      "automatic placement picking another server",
-      { selected: "pds-z" },
-      {},
-      {},
-    ],
+    ["no eligible server", { selected: null }, {}, {}],
     [
       "an existing account for the email",
       { rows: [{ status: "departed" }] },
@@ -381,13 +364,7 @@ test("any other creation failure stops at once and is reported for the form", as
 });
 
 function signupFixture({ adminMode, overrides = {}, ...options } = {}) {
-  const { accounts } = accountsFixture({
-    choices: [
-      { id: "pds-a", url: "https://a.example.test" },
-      { id: "pds-b", url: "https://b.example.test" },
-    ],
-    ...options,
-  });
+  const { accounts } = accountsFixture(options);
   const { stored, db, flows } = flowStore();
   const form = createSignupForm({
     db,
@@ -571,11 +548,16 @@ test("the Admin default applies to a flow that stores no mode", async () => {
   assert.doesNotMatch(markup(picker), /random-handle/);
 });
 
-test("a generated handle prefills the field, and a chosen server stays chosen", async () => {
+test("the form offers no data server choice", async () => {
   const page = await signupFixture()(
     { handleMode: "picker-with-random" },
     { handle: "abcdefghijkl" },
   );
   assert.match(handleInput(page.body), /value="abcdefghijkl"/);
   assert.doesNotMatch(handleInput(page.body), /readonly/);
+  assert.doesNotMatch(page.body, /pdsId|No data server is currently/);
+
+  const unavailable = await signupFixture({ selected: null })({});
+  assert.match(unavailable.body, /No data server is currently available/);
+  assert.match(unavailable.body, /<button[^>]*type="submit"[^>]*disabled/);
 });

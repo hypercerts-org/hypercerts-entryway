@@ -16,13 +16,12 @@ const signupState = (recoveryRequired, retry, assigned, unassigned) => {
   if (recoveryRequired)
     return {
       intro:
-        "Your account setup is saved and waiting for operator recovery. Contact the service operator; retrying alone cannot resolve an uncertain server request. Your saved identity and data server will be preserved.",
+        "Your account setup is saved and waiting for operator recovery. Contact the service operator; retrying alone cannot resolve an uncertain server request. Your saved identity will be preserved.",
       button: "Waiting for operator recovery",
     };
   if (retry)
     return {
-      intro:
-        "Your account setup is unfinished. Retry the saved handle and data server.",
+      intro: "Your account setup is unfinished. Retry the saved handle.",
       button: "Retry account setup",
     };
   if (unassigned)
@@ -33,12 +32,11 @@ const signupState = (recoveryRequired, retry, assigned, unassigned) => {
     };
   if (assigned)
     return {
-      intro:
-        "Your email is verified. A handle was picked for you. Choose where your data will live.",
+      intro: "Your email is verified. A handle was picked for you.",
       button: "Create account",
     };
   return {
-    intro: "Your email is verified. Choose where your data will live.",
+    intro: "Your email is verified. Choose your handle.",
     button: "Create account",
   };
 };
@@ -148,10 +146,9 @@ export function createSignupForm({
             readonly: Boolean(reservedInvite),
           }
         : null;
-    const choices = retry
-      ? [{ id: pending.pdsId, url: pending.pdsUrl }]
-      : await accounts.placement.choices();
-    const serversUnavailable = !retry && !choices.length;
+    // Entryway places the account; an unfinished setup keeps its saved server.
+    const serversUnavailable =
+      !retry && !(await accounts.selectRegistrationPds());
     const { intro, button } = signupState(
       recoveryRequired,
       retry,
@@ -203,13 +200,6 @@ export function createSignupForm({
         hint,
         suggestions: config.publicHandles ? available : null,
       },
-      servers: choices.map((p) => ({
-        id: p.id,
-        url: p.url,
-        selected: retry && p.id === pending.pdsId,
-      })),
-      serverLocked: retry,
-      chooseServer: !retry && choices.length > 0,
       serversUnavailable,
       invite,
     }).body;

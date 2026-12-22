@@ -73,7 +73,7 @@
           {
             key: "migration",
             label: "Data server",
-            value: "Manage your data server",
+            value: "Unfinished move",
             icon: Database,
             content: migration,
           },

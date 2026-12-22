@@ -325,9 +325,6 @@ test("resend invalidates the previous OTP and email correction binds the same fl
 
     const handle = `exp-${runId}.entryway.atmosbox.test`;
     await page.getByLabel("Handle", { exact: true }).fill(handle);
-    await page
-      .getByLabel("Personal data server")
-      .selectOption(config.pds[0].id);
     await page.getByRole("button", { name: "Create account" }).click();
     await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
     await expect(page.getByTestId("primary-email")).toContainText(

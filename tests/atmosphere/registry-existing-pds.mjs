@@ -1439,7 +1439,6 @@ async function verifyNewSignupPlacement({ browser, config }) {
     await page.getByRole("button", { name: "Verify code" }).click();
     await page.getByRole("heading", { name: "Create your account" }).waitFor();
     await page.getByLabel("Handle", { exact: true }).fill(handle);
-    await page.getByLabel("Personal data server").selectOption("pds3");
     await page.getByRole("button", { name: "Create account" }).click();
     await page.getByRole("heading", { name: "Home" }).waitFor();
     const did = await page.getByTestId("account-did").textContent();
@@ -1449,11 +1448,13 @@ async function verifyNewSignupPlacement({ browser, config }) {
         db.prepare("SELECT pds_id FROM accounts WHERE did = ?").get(did)
           ?.pds_id,
     );
-    assert.equal(placed, "pds3", "new account is placed on the chosen host");
+    // pds3 is configured first (order 1, pds2 is order 2), so the registry
+    // default places a browser signup there.
+    assert.equal(placed, "pds3", "new account is placed on the default host");
   } finally {
     await context.close();
   }
-  console.log("verify: new signup after enabling hosts placed on pds3");
+  console.log("verify: new signup after enabling hosts placed on default pds3");
 }
 
 async function runVerify() {

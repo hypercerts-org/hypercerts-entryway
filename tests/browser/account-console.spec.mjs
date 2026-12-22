@@ -27,7 +27,6 @@ const alice = {
 const bob = {
   email: `console-other-${run}@example.com`,
   handle: `other-${run}.entryway.atmosbox.test`,
-  pdsId: "pds2",
 };
 const backup = `backup-${run}@example.com`;
 const password = `Console spike ${run} password!`;
@@ -76,7 +75,6 @@ async function signIn(p, identity, create = false) {
       p.getByRole("heading", { name: "Create your account" }),
     ).toBeVisible();
     await p.getByLabel("Handle", { exact: true }).fill(identity.handle);
-    await p.getByLabel("Personal data server").selectOption(identity.pdsId);
     await p
       .getByRole("button", { name: "Create account", exact: true })
       .click();

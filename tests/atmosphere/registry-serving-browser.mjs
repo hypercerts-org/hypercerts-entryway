@@ -34,8 +34,8 @@ try {
   await page.getByRole("button", { name: "Verify code" }).click();
   await page.getByRole("heading", { name: "Create your account" }).waitFor();
   await page.getByLabel("Handle", { exact: true }).fill(handle);
-  assert.equal(await page.getByLabel("Personal data server").inputValue(), "");
-  await page.getByLabel("Personal data server").selectOption("pds-serving");
+  // The form has no host choice; pds-serving is the only enrolled host.
+  assert.equal(await page.getByLabel("Personal data server").count(), 0);
   await page.getByRole("button", { name: "Create account" }).click();
   await page
     .getByRole("heading", { name: "Home", exact: true })

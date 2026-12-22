@@ -20,7 +20,6 @@
     canSwitchAccount,
     csrf,
     content,
-    migrationAvailable,
   }: {
     did: string;
     handle: string;
@@ -30,7 +29,6 @@
     canSwitchAccount: boolean;
     csrf: string;
     content: Snippet;
-    migrationAvailable: boolean;
   } = $props();
   const base = $derived(`/account?did=${encodeURIComponent(did)}`);
   const links: {
@@ -48,7 +46,7 @@
     {
       view: "account",
       label: "Account",
-      description: "Identity, sign-in, recovery and data server",
+      description: "Identity, sign-in and recovery",
       icon: User,
     },
     {
@@ -176,12 +174,7 @@
           Account password
         </a><a id="lifecycle" href={`${url("account")}#lifecycle`}>
           Account lifecycle
-        </a>{#if migrationAvailable}<a
-            id="migration"
-            href={`${url("account")}#migration`}
-          >
-            Data server
-          </a>{/if}
+        </a>
       </div>
     {:else if view === "about"}
       <h2>About your account</h2>
@@ -195,13 +188,6 @@
         </strong>. Entryway manages your sign-in and account settings. Connected
         applications receive only the access you authorize.
       </p>
-      {#if migrationAvailable}<p>
-          Review data-server migration in <a
-            href={`${url("account")}#migration`}
-          >
-            Account settings
-          </a>.
-        </p>{/if}
     {:else}
       {@render content()}
     {/if}

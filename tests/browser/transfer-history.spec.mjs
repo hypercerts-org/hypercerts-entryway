@@ -6,7 +6,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { readManagedReturnProjection } from "../support/managed-return-projection.mjs";
 import { observeManagedReturnDisconnect } from "../support/managed-return-browser-cut.mjs";
-import { fillManagedReturnSecret } from "../support/managed-return-secret-input.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { verifyRepoCar } from "@atproto/repo";
 import {
@@ -21,6 +20,10 @@ import {
 } from "./support/account-navigation.mjs";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
+import {
+  confirmMoveByXrpc,
+  requestMoveByXrpc,
+} from "../support/helpers/xrpc-account.mjs";
 
 const config = await readSandboxConfig();
 const hosts = ["pds1", "pds2", "pds-history-c"].map((id) =>
@@ -46,7 +49,6 @@ async function signIn(page, email, create, handle, pending = false) {
   await page.getByRole("button", { name: "Verify code" }).click();
   if (create) {
     await page.getByLabel("Handle", { exact: true }).fill(handle);
-    await page.getByLabel("Personal data server").selectOption(hosts[0].id);
     const creation = page.waitForResponse(
       (response) =>
         response.request().method() === "POST" &&
@@ -84,32 +86,20 @@ async function verifyPlacement(page, did, host) {
     document.service.some((service) => service.serviceEndpoint === host.url),
   ).toBeTruthy();
 }
+// The console cannot start a move, so the move is requested and confirmed
+// through XRPC as the signed-in browser session.
 async function move(page, email, did, host) {
   await openAccountView(page, "Account");
-  await openAccountSection(page, "Data server");
-  await form(page, "migration-request")
-    .getByLabel("Destination data server")
-    .selectOption(host.id);
-  const since = Date.now();
-  await form(page, "migration-request").getByRole("button").click();
-  await expect(
-    page.getByRole("heading", { name: "Confirm data server migration" }),
-  ).toBeVisible();
-  const { code } = await waitForMailpitCode({ recipient: email, since });
-  await page.getByLabel("Migration code").evaluate((input, value) => {
-    input.value = value;
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  }, code);
-  const confirmation = page.waitForResponse(
-    (response) =>
-      new URL(response.url()).pathname === "/account/migration-confirm" &&
-      response.request().method() === "POST",
-  );
-  await form(page, "migration-confirm").getByRole("button").click();
-  expect((await confirmation).status(), `migration to ${host.id}`).toBe(200);
-  await expect(
-    page.getByRole("heading", { name: "Data server migration complete" }),
-  ).toBeVisible();
+  const proof = await requestMoveByXrpc(page, config, undefined, {
+    email,
+    pdsId: host.id,
+  });
+  const confirmation = await confirmMoveByXrpc(page, config, {
+    did,
+    pdsId: host.id,
+    ...proof,
+  });
+  expect(confirmation.status(), `migration to ${host.id}`).toBe(200);
   await signIn(page, email, false);
   await verifyPlacement(page, did, host);
   const status = await page.request.post(
@@ -581,18 +571,17 @@ if (process.env.MANAGED_RETURN_RESTART === "1")
       armed: true,
     });
     await openAccountView(page, "Account");
-    await openAccountSection(page, "Data server");
-    await form(page, "migration-request")
-      .getByLabel("Destination data server")
-      .selectOption(a.id);
-    const since = Date.now();
-    await form(page, "migration-request").getByRole("button").click();
-    const { code } = await waitForMailpitCode({ recipient: email, since });
-    await fillManagedReturnSecret(page.getByLabel("Migration code"), code);
-    await observeManagedReturnDisconnect(page, config.issuer, () =>
-      form(page, "migration-confirm").evaluate((element) =>
-        element.requestSubmit(),
-      ),
+    const proof = await requestMoveByXrpc(page, config, undefined, {
+      email,
+      pdsId: a.id,
+    });
+    await observeManagedReturnDisconnect(() =>
+      confirmMoveByXrpc(page, config, {
+        did,
+        pdsId: a.id,
+        ...proof,
+        timeout: 180_000,
+      }),
     );
     const restarted = await wait("restarted");
     expect(restarted).toMatchObject({

@@ -86,8 +86,6 @@ async function signUp(target, client, account) {
     target.getByRole("heading", { name: "Create your account" }),
   ).toBeVisible();
   await target.getByLabel("Handle", { exact: true }).fill(account.handle);
-  // A registry signup form requires an explicit data server choice.
-  await target.getByLabel("Personal data server").selectOption("pds1");
   await target.getByRole("button", { name: "Create account" }).click();
 }
 
