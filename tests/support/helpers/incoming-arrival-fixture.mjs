@@ -488,10 +488,14 @@ export async function fixture(
       },
       sendOperation: async (subject, operation) => {
         assert.equal(subject, did);
-        const admissions = await query(db, "SELECT * FROM arrival_replay");
+        // A released arrival keeps its rows as history; only the active one counts.
+        const admissions = await query(
+          db,
+          "SELECT r.* FROM arrival_replay r JOIN arrivals a ON a.operation_id = r.operation_id WHERE a.active = 1",
+        );
         const signed = await query(
           db,
-          "SELECT * FROM arrival_signed_operations",
+          "SELECT s.* FROM arrival_signed_operations s JOIN arrivals a ON a.operation_id = s.operation_id WHERE a.active = 1",
         );
         assert.equal(
           admissions.filter((item) => item.method === incomingHandoffMethod)
@@ -648,6 +652,7 @@ export async function fixture(
     predecessor,
     head,
     source,
+    recovery,
     hot,
     repository,
     composed,

@@ -700,7 +700,7 @@ test("reconciliation publishes the accepted unpublished handoff before admitted 
 });
 
 for (const state of ["divergent", "tombstone", "unavailable"]) {
-  test(`reconciliation with both admissions retains unpublished work when identity is ${state}`, async (t) => {
+  test(`reconciliation with both admissions ${state === "unavailable" ? "retains unpublished work" : "releases the superseded handoff"} when identity is ${state}`, async (t) => {
     const f = await fixture(t);
     const prepared = await admitProvisioning(f, true);
     const before = await f.arrivals.readArrivalAggregate(
@@ -726,16 +726,31 @@ for (const state of ["divergent", "tombstone", "unavailable"]) {
         createdAt: new Date().toISOString(),
       });
     }
-    await assert.rejects(
-      f.composed.reconcileArrival(f.request, prepared.operationId),
-    );
-    assert.deepEqual(
-      await f.arrivals.readArrivalAggregate(
-        prepared.operationId,
-        f.principal.userId,
-      ),
-      before,
-    );
+    if (state === "unavailable") {
+      await assert.rejects(
+        f.composed.reconcileArrival(f.request, prepared.operationId),
+      );
+      assert.deepEqual(
+        await f.arrivals.readArrivalAggregate(
+          prepared.operationId,
+          f.principal.userId,
+        ),
+        before,
+      );
+    } else {
+      await assert.rejects(
+        f.composed.reconcileArrival(f.request, prepared.operationId),
+        { code: "IdentityConflict" },
+      );
+      assert.equal(
+        await f.arrivals.readArrival(prepared.operationId, f.principal.userId),
+        null,
+      );
+      assert.equal(
+        (await query(f.db, "SELECT * FROM arrivals"))[0].did_root,
+        null,
+      );
+    }
     assert.equal(f.backendState.creates, 0);
     assert.equal(f.backendState.pauses, 0);
     assert.equal(f.publicationAttempts.length, 0);

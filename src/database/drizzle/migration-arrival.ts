@@ -1101,6 +1101,78 @@ export function createArrivalStorage(
         }),
       );
     },
+    async releaseUnpublishedHandoff(owner, expectedVersion, input) {
+      assertClaim(owner);
+      return db.transact(async () =>
+        db.withOperationFence(owner, async () => {
+          await db.assertOperationFence(owner);
+          const saved = await current(input.operationId, expectedVersion);
+          await assertArrivalOwnership(owner, saved);
+          if (saved.did !== input.did || saved.active === 0)
+            throw notActionable();
+          const [signed, attempts, receipts] = await Promise.all([
+            db.read("arrival_signed_operations", {
+              where: eq(signedTable.operation_id, saved.operation_id),
+            }),
+            db.read("arrival_attempts", {
+              where: eq(
+                db.tables.arrival_attempts.operation_id,
+                saved.operation_id,
+              ),
+            }),
+            db.read("external_operation_attempts", {
+              where: eq(
+                db.tables.external_operation_attempts.operation_id,
+                owner.operationId,
+              ),
+            }),
+          ]);
+          if (
+            readCustody(saved.approved_rotation_keys).staged ||
+            saved.canonical_handoff_cid !== null ||
+            saved.provisioned_at !== null ||
+            (await reservation(saved.operation_id)) ||
+            attempts.length ||
+            signed.length !== 1 ||
+            signed[0]!.kind !== "handoff" ||
+            signed[0]!.cid !== input.cid ||
+            receipts.some((item) => item.step !== "incoming-handoff")
+          )
+            throw recoveryRequired();
+          const now = await db.databaseTime();
+          for (const receipt of receipts)
+            if (["dispatched", "recovery-approved"].includes(receipt.state))
+              await db.update(
+                "external_operation_attempts",
+                {
+                  state: "acknowledged",
+                  result: JSON.stringify({
+                    recovery: "superseded",
+                    intentDigest: receipt.intent_digest,
+                  }),
+                  updated_at: now,
+                },
+                eq(db.tables.external_operation_attempts.id, receipt.id),
+              );
+          if (
+            !(await transfers.release({
+              did: saved.did,
+              operationId: saved.operation_id,
+              transferKind: "incoming",
+            }))
+          )
+            throw versionConflict();
+          return {
+            kind: "applied" as const,
+            version: await advance(saved, {
+              active: 0,
+              did_root: null,
+              cancelled_at: now,
+            }),
+          };
+        }),
+      );
+    },
     async createArrival(input) {
       const email = normalizeEmail(input.email);
       const custody = input.staged
