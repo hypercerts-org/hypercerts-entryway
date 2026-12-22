@@ -16,10 +16,11 @@ function textPosition(db: DatabaseExecutor, text: string): SQL {
 /** The stored authorization request that carries `code`. */
 export async function findRequestByCode(db: DatabaseExecutor, code: string) {
   const table = db.tables.key_value_state;
+  const codeField = `"code":${serialize(code)}`;
   const rows = await db.read("key_value_state", {
     where: and(
       eq(table.namespace, "oauth:requests"),
-      sql`${textPosition(db, `"code":${serialize(code)}`)} > 0`,
+      sql`${textPosition(db, codeField)} > 0`,
     ),
   });
   return rows
