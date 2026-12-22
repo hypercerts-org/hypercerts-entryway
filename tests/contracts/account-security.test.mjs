@@ -65,6 +65,10 @@ import { installProtocolConformance } from "../support/protocol-differences.mjs"
 // The HTTP test below mounts the real security operations behind these three
 // methods, so their answers must conform to the reference lexicons. The mount
 // also holds a stand-in for checkAccountStatus, which is not checked.
+const appPasswordRefusal = {
+  "InsufficientScope 403":
+    "an app-password session is refused with 403 InsufficientScope; a stock server answers 400 InvalidToken",
+};
 const conformance = await installProtocolConformance(
   express,
   [
@@ -73,16 +77,10 @@ const conformance = await installProtocolConformance(
     "com.atproto.server.confirmEmail",
   ],
   {
-    differences: new Map([
-      [
-        "com.atproto.server.requestEmailUpdate: undeclared error InsufficientScope (HTTP 403)",
-        "an app-password session is refused with 403 InsufficientScope; a stock server answers 400 InvalidToken",
-      ],
-      [
-        "com.atproto.server.updateEmail: undeclared error InsufficientScope (HTTP 403)",
-        "an app-password session is refused with 403 InsufficientScope; a stock server answers 400 InvalidToken",
-      ],
-    ]),
+    differences: {
+      "com.atproto.server.requestEmailUpdate": appPasswordRefusal,
+      "com.atproto.server.updateEmail": appPasswordRefusal,
+    },
   },
 );
 after(() => {

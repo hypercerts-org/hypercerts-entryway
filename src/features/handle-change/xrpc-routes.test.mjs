@@ -12,12 +12,12 @@ const conformance = await installProtocolConformance(
   express,
   "com.atproto.identity.resolveHandle",
   {
-    differences: new Map([
-      [
-        "com.atproto.identity.resolveHandle: undeclared error RequestFailed (HTTP 500)",
-        "an unexpected failure is reported as RequestFailed without its cause; a stock server answers InternalServerError",
-      ],
-    ]),
+    differences: {
+      "com.atproto.identity.resolveHandle": {
+        "RequestFailed 500":
+          "an unexpected failure is reported as RequestFailed without its cause; a stock server answers InternalServerError",
+      },
+    },
   },
 );
 after(() => {

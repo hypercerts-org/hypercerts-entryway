@@ -1,24 +1,18 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { once } from "node:events";
+import { randomBytes } from "node:crypto";
 import http from "node:http";
 import test from "node:test";
 import { SignJWT, importJWK } from "jose";
-import { Secp256k1Keypair } from "@atproto/crypto";
-import { testDatabaseConfiguration } from "../tests/support/database-fixture.mjs";
-import { openDatabase } from "../dist/src/database/connection.js";
-import { seedRegistry } from "../tests/support/registry-fixture.mjs";
-import { createRegistryBootstrap } from "../dist/src/compose-registry-bootstrap.mjs";
-import { pdsPublicTrust } from "../dist/src/features/pds-registry/trust.mjs";
-import { createLifecycle } from "../dist/src/http/lifecycle.js";
+import {
+  applicationIssuer,
+  assembleApplication,
+} from "../tests/support/application-fixture.mjs";
 import {
   keyringCheckValue,
   secretCheckValue,
 } from "../dist/src/http/config-fingerprint.js";
-import { createApp } from "../dist/src/app.mjs";
-import { createMailFeature } from "../dist/src/mail/create-mail.js";
-import { createMailOutbox } from "../dist/src/database/drizzle/mail-outbox.js";
 import { eq } from "drizzle-orm";
+import { pdsPublicTrust } from "../dist/src/features/pds-registry/trust.mjs";
 import {
   insertPlacedAccount,
   placementClaimVerifier,
@@ -36,82 +30,19 @@ async function application(
   seedOptions = {},
   instanceLocator,
 ) {
-  const issuer = "https://entryway.example.test";
-  const rotation = await Secp256k1Keypair.create({ exportable: true });
-  const offline = await Secp256k1Keypair.create();
-  const jwtJwk = {
-    ...generateKeyPairSync("ec", { namedCurve: "secp256k1" }).privateKey.export(
-      { format: "jwk" },
-    ),
-    alg: "ES256K",
-  };
-  const pds = (id) => ({
-    id,
-    url: `https://${id}.example.test/`,
-    internalUrl: `https://${id}.example.test/`,
-    did: `did:web:${id}.example.test`,
-    adminPassword: randomBytes(16).toString("hex"),
-  });
-  const hosts = [pds("pds1"), pds("pds2")];
-  const config = {
-    issuer,
-    serviceDid: "did:web:entryway.example.test",
-    clientUrl: "https://client.example.test",
-    handleDomains: [".example.test"],
-    plcUrl: "http://plc.invalid:2582",
-    jwtJwk,
-    jwtPublicHex: `04${Buffer.from(jwtJwk.x, "base64url").toString("hex")}${Buffer.from(jwtJwk.y, "base64url").toString("hex")}`,
-    plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
-    plcRotationKeyDid: rotation.did(),
-    plcRecoveryKeyDid: offline.did(),
-    dpopSecret: randomBytes(32).toString("hex"),
-    betterAuthSecret: randomBytes(32).toString("hex"),
-    adminPassword: randomBytes(16).toString("hex"),
-    mail: { host: "mail.invalid", port: 25 },
-    pdsHealth: { intervalMs: 30000, timeoutMs: 3000 },
-    database: { backend: "sqlite", mode: "multi-node" },
-  };
-  const db = await openDatabase(await testDatabaseConfiguration());
-  t.after(() => db.close());
-  const seeded = await seedRegistry(db, hosts, {
-    trust: pdsPublicTrust(config),
-    ...seedOptions,
-  });
-  const mail = createMailFeature({
-    outbox: createMailOutbox(db),
-    transport: { send: async () => {} },
-  });
-  const lifecycle = createLifecycle({
-    probe: async (timeout) =>
-      (!authorityState || authorityState.available) &&
-      (await db.probe(timeout)),
-    configuration: { probeTimeoutMs: 100, shutdownTimeoutMs: 1000 },
-  });
-  lifecycle.initialize();
-  const runtime = createRegistryBootstrap({
-    config,
-    db,
-    lifecycle,
-    registryKeyring: seeded.keyring,
-    registryTargets: seeded.verifier,
-    instanceLocator,
-  });
-  const { app } = await createApp({
-    registryKeyring: seeded.keyring,
-    registryTargets: seeded.verifier,
-    registryRuntime: runtime,
-    config,
-    db,
-    mail,
-    ...(lifecycle ? { lifecycle } : {}),
-    instanceLocator,
-  });
-  const server = app.listen(0, "127.0.0.1");
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-  await once(server, "listening");
-  const bootstrapServer = runtime.app.listen(0, "127.0.0.1");
-  t.after(() => new Promise((resolve) => bootstrapServer.close(resolve)));
-  await once(bootstrapServer, "listening");
+  const issuer = applicationIssuer;
+  const { runtime, config, hosts, db, seeded, listen, ...built } =
+    await assembleApplication({
+      cleanup: (close) => t.after(close),
+      transport: { send: async () => {} },
+      probe: async (timeout, open) =>
+        (!authorityState || authorityState.available) &&
+        (await open.probe(timeout)),
+      seedOptions,
+      instanceLocator,
+    });
+  const server = await listen(built.app);
+  const bootstrapServer = await listen(runtime.app);
   const call = (
     path,
     { method = "POST", headers = {}, json, port = server.address().port } = {},
@@ -168,7 +99,7 @@ async function application(
       .setJti(randomBytes(32).toString("base64url"))
       .setIssuedAt(issuedAt)
       .setExpirationTime(issuedAt + (typ === "at+jwt" ? 300 : 3600))
-      .sign(await importJWK(jwtJwk, "ES256K"));
+      .sign(await importJWK(config.jwtJwk, "ES256K"));
   return { call, bootstrapCall, config, hosts, sign, db, seeded, runtime };
 }
 

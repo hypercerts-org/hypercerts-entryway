@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { EventEmitter, once } from "node:events";
+import { EventEmitter } from "node:events";
 import http from "node:http";
 import https from "node:https";
 import { Readable } from "node:stream";
@@ -10,16 +9,11 @@ import * as plc from "@did-plc/lib";
 import { cidForCbor } from "@atproto/common";
 import express from "express";
 import { decodeJwt } from "jose";
-import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
-import { openDatabase } from "../../dist/src/database/connection.js";
-import { seedRegistry } from "../support/registry-fixture.mjs";
-import { createRegistryBootstrap } from "../../dist/src/compose-registry-bootstrap.mjs";
-import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
-import { createLifecycle } from "../../dist/src/http/lifecycle.js";
-import { createApp } from "../../dist/src/app.mjs";
-import { createMailFeature } from "../../dist/src/mail/create-mail.js";
-import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
 import { CustodyPlcClient } from "../../dist/src/plc/observations.js";
+import {
+  applicationIssuer,
+  assembleApplication,
+} from "../support/application-fixture.mjs";
 import { loadProtocolLexicons } from "../support/lexicons.mjs";
 import {
   differentErrors,
@@ -30,7 +24,7 @@ import {
 const protocol = await loadProtocolLexicons();
 const conformance = await installProtocolConformance(express, "com.atproto.");
 
-const issuer = "https://entryway.example.test";
+const issuer = applicationIssuer;
 const adminBasic = (password) =>
   `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`;
 
@@ -75,56 +69,17 @@ async function createWorld() {
 }
 
 async function assembleWorld(closers, closeAll) {
-  const rotation = await Secp256k1Keypair.create({ exportable: true });
-  const offline = await Secp256k1Keypair.create();
-  const jwtJwk = {
-    ...generateKeyPairSync("ec", { namedCurve: "secp256k1" }).privateKey.export(
-      { format: "jwk" },
-    ),
-    alg: "ES256K",
-  };
-  const pds = (id) => ({
-    id,
-    url: `https://${id}.example.test/`,
-    internalUrl: `https://${id}.example.test/`,
-    did: `did:web:${id}.example.test`,
-    adminPassword: randomBytes(16).toString("hex"),
-  });
-  const hosts = [pds("pds1"), pds("pds2")];
-  const config = {
-    issuer,
-    serviceDid: "did:web:entryway.example.test",
-    clientUrl: "https://client.example.test",
-    handleDomains: [".example.test"],
-    plcUrl: "http://plc.invalid:2582",
-    jwtJwk,
-    jwtPublicHex: `04${Buffer.from(jwtJwk.x, "base64url").toString("hex")}${Buffer.from(jwtJwk.y, "base64url").toString("hex")}`,
-    plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
-    plcRotationKeyDid: rotation.did(),
-    plcRecoveryKeyDid: offline.did(),
-    dpopSecret: randomBytes(32).toString("hex"),
-    betterAuthSecret: randomBytes(32).toString("hex"),
-    adminPassword: randomBytes(16).toString("hex"),
-    mail: { host: "mail.invalid", port: 25 },
-    pdsHealth: { intervalMs: 30000, timeoutMs: 3000 },
-    database: { backend: "sqlite", mode: "multi-node" },
-  };
-  const db = await openDatabase(await testDatabaseConfiguration());
-  closers.push(() => db.close());
-  const seeded = await seedRegistry(db, hosts, {
-    trust: pdsPublicTrust(config),
-  });
-
   // Outbound mail: every message is kept so a test can read its code.
   const mails = [];
-  const mail = createMailFeature({
-    outbox: createMailOutbox(db),
+  const { app, config, hosts, db, mail, listen } = await assembleApplication({
+    cleanup: (close) => closers.push(close),
     transport: {
       async deliver(message) {
         mails.push(message);
       },
     },
   });
+  const server = await listen(app);
 
   const directory = new Map();
 
@@ -199,31 +154,6 @@ async function assembleWorld(closers, closeAll) {
     },
   });
   closers.push(() => Object.assign(CustodyPlcClient.prototype, originals));
-
-  const lifecycle = createLifecycle({
-    probe: async (timeout) => db.probe(timeout),
-    configuration: { probeTimeoutMs: 100, shutdownTimeoutMs: 1000 },
-  });
-  lifecycle.initialize();
-  const runtime = createRegistryBootstrap({
-    config,
-    db,
-    lifecycle,
-    registryKeyring: seeded.keyring,
-    registryTargets: seeded.verifier,
-  });
-  const { app } = await createApp({
-    registryKeyring: seeded.keyring,
-    registryTargets: seeded.verifier,
-    registryRuntime: runtime,
-    config,
-    db,
-    mail,
-    lifecycle,
-  });
-  const server = app.listen(0, "127.0.0.1");
-  closers.push(() => new Promise((resolve) => server.close(resolve)));
-  await once(server, "listening");
 
   const call = (
     nsid,

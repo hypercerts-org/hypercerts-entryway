@@ -93,7 +93,6 @@ export async function loadProtocolLexicons() {
   };
   return {
     version,
-    nsids: [...methods.keys()].sort(),
     getDef(nsid) {
       const main = methods.get(nsid);
       return (
