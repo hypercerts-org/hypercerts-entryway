@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Store runtime settings. defaultHandleMode, otpLength and otpCharset are validated; other keys are stored as given. A null value deletes the setting: it is stored nowhere and appears in neither result array.",
+      "description": "Store runtime settings. defaultHandleMode, otpLength, otpCharset and serviceHandleDomains are validated (serviceHandleDomains is an array of 1 to 20 lowercase domains, each with a leading dot); other keys are stored as given. A null value deletes the setting: it is stored nowhere and appears in neither result array.",
       "input": {
         "encoding": "application/json",
         "schema": {

@@ -18,6 +18,7 @@ import {
 } from "../../../tests/support/account-fixture.mjs";
 import { seedRegistry } from "../../../tests/support/registry-fixture.mjs";
 import { createAccountAccess } from "../../../dist/src/accounts/account-access.mjs";
+import { createRuntimeSettingsStore } from "../../../dist/src/database/drizzle/runtime-settings-store.js";
 import { createSignupForm } from "../../../dist/src/features/account-registration/page.mjs";
 import {
   failureTrigger,
@@ -63,6 +64,23 @@ test("verified registration activates and binds the original browser user", asyn
       .userId,
     userId,
   );
+});
+
+test("a handle domain stored in settings applies without rebuilding accounts", async (t) => {
+  const { db, accounts } = await fixture(t);
+  await createRuntimeSettingsStore(db).updateSettings(
+    { serviceHandleDomains: [".new.example.org"] },
+    null,
+  );
+  await assert.rejects(accounts.validateHandle(alice.handle), {
+    error: "InvalidHandle",
+  });
+  await accounts.validateHandle("alice.new.example.org");
+  const row = await accounts.create({
+    ...alice,
+    handle: "alice.new.example.org",
+  });
+  assert.equal(row.handle, "alice.new.example.org");
 });
 
 test("registration rereads an account whose arrival activation completes during the pending check", async (t) => {

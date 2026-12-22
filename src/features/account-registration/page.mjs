@@ -4,6 +4,7 @@ import { registrationAccountForEmail } from "./create-account.js";
 import {
   assignHandle,
   effectiveHandleMode,
+  hostedHandleDomain,
   hintedHandle,
   isHandleGenerationFailure,
 } from "./handle-selection.mjs";
@@ -105,7 +106,12 @@ export function createSignupForm({
     const locked = retry || Boolean(requestedHandle);
     const mode = locked
       ? "picker"
-      : await effectiveHandleMode({ flow, config, defaultHandleMode });
+      : await effectiveHandleMode({
+          flow,
+          config,
+          accounts,
+          defaultHandleMode,
+        });
     // In `random` mode the handle is assigned, never typed: it is generated
     // once, stored on the flow, and shown read-only. When no free handle turns
     // up, the form offers to try again instead of a field to type in.
@@ -157,10 +163,8 @@ export function createSignupForm({
     );
     // An editable hosted handle takes only the name; the server appends this
     // domain (see withHandleDomain in signup-routes.mjs).
-    const suffix =
-      !locked && !config.publicHandles && config.handleDomains?.[0]
-        ? `.${config.handleDomains[0].replace(/^\./, "")}`
-        : "";
+    const hostedDomain = await hostedHandleDomain({ config, accounts });
+    const suffix = !locked && hostedDomain ? `.${hostedDomain}` : "";
     const placeholder =
       config.publicHandles?.[0] ?? (suffix ? "alice" : "alice.entryway.test");
     const hint = assigned
@@ -169,7 +173,7 @@ export function createSignupForm({
         ? `Enter a name and ${suffix} is added for you. A full handle containing a dot is used as typed.`
         : config.publicHandles
           ? `Available public test handles: ${available.join(", ") || "all current handles are reserved; sign in to an existing account"}.`
-          : `Use a name ending in ${config.handleDomains?.[0] ?? ".entryway.test"}.`;
+          : `Use a name ending in ${hostedDomain ? `.${hostedDomain}` : ".entryway.test"}.`;
     // The live availability check needs the page's own script: nothing to
     // check when the handle is fixed, assigned or limited to public handles.
     const live =

@@ -211,6 +211,24 @@ export async function readAuditedCustodyObservation(
   );
 }
 
+/** The validated signed operation at the head of a DID's directory log. */
+export async function readSignedHead(
+  client: plc.Client,
+  did: string,
+): Promise<plc.CompatibleOpOrTombstone> {
+  const { observation, signedOperations } = await readAuditedCustodyObservation(
+    client,
+    did,
+  );
+  const head = signedOperations.get(observation.snapshot.headCid);
+  if (!head)
+    throw new PlcError(
+      "UnexpectedPlcHead",
+      "The directory head is not in its log",
+    );
+  return head;
+}
+
 /** Read one DID audit from the configured directory and validate public history.
  * Classified transport outages throw CustodyEvidenceUnavailable; malformed or
  * contradictory history throws InvalidCustodyObservation. No state is persisted

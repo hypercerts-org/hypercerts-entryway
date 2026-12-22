@@ -370,6 +370,7 @@ test("the signup form never offers to retry or complete a pending arrival", asyn
     db: f.db,
     config: f.config,
     accounts: {
+      handleDomains: async () => f.config.handleDomains,
       storage: f.storage,
       ownership: f.ownership,
       placement: f.placement,

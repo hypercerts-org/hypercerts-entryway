@@ -27,6 +27,7 @@ The following table maps each admin area to its web page and XRPC endpoints unde
 | PDS fleet and staging | `/admin`, `/admin/pds/new` | `listPdsHosts`, `getPdsHost`, `stagePdsHost` |
 | Onboarding and updates | `/admin/pds/<hostId>` | `checkPdsHost`, `attestPdsHost`, `associatePdsHost`, `promotePdsHost`, `withdrawPdsHost`, `reauthorizePdsHost` |
 | Existing-stock account import | `/admin/pds/<hostId>` | `getPdsImport`, `startPdsImport`, `importPdsAccountBatch`, `completePdsImport`, `cancelPdsImport` |
+| PLC key rotation | `/admin/pds/<hostId>` | `getPdsKeyRotation`, `setPdsRotationKey`, `discardPdsRotationKey` |
 | Policy and credentials | `/admin/pds/<hostId>` | `getPdsPolicy`, `transitionPdsPolicy`, `revokePdsCallback` |
 | Lifecycle, drain, and retirement | `/admin/pds/<hostId>` | `transitionPdsLifecycle`, `getPdsDrain`, `startPdsDrain`, `cancelPdsDrain`, `getPdsRetirement`, `releasePdsRetention` |
 | Administrators | `/admin/admins` | `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle` |
@@ -290,14 +291,14 @@ An already-populated Bluesky reference PDS can join Entryway in place without mo
 ### Prerequisites and trust model
 
 - **Pinned stock PDS contract.** The joining PDS runs the unmodified reference PDS build and switches to Entryway delegation (`PDS_ENTRYWAY_*`) at cutover.
-- **Schema cutover on multi-node PostgreSQL.** Existing-stock import uses `pds_host_imports`, `pds_host_import_items`, and new columns on `pds_hosts`, which advances `schema_identity`. Multi-node deployments must perform a [coordinated cutover](deployment.md#upgrade-several-nodes) before onboarding an existing host.
+- **Schema cutover on multi-node PostgreSQL.** Existing-stock import uses `pds_host_imports`, `pds_host_import_items`, `pds_host_key_rotations`, `pds_host_key_rotation_items`, and new columns on `pds_hosts`, which advances `schema_identity`. Multi-node deployments must perform a [coordinated cutover](deployment.md#upgrade-several-nodes) before onboarding an existing host.
 - **Confirmed emails bind automatically.** Accounts with a non-null `emailConfirmedAt` on the PDS receive an `account_bindings` row on import for browser Email OTP login, preserving shared-email multi-DID accounts in the account chooser without merging accounts.
 - **Unconfirmed emails stay unbound by default.** Accounts with `emailConfirmedAt: null` are imported into `accounts` and `email_claims` without an `account_bindings` row when `trustUnconfirmedEmails` is `false` (the default). Email OTP sign-in denies those addresses (`409` "Account requires repair") so an unverified address cannot hijack an account. Users with an imported main password can sign in via `com.atproto.server.createSession`, call `com.atproto.server.updateEmail` without an old-email token, and complete `com.atproto.server.confirmEmail` to bind browser login. Like any email change, this revokes the account's sessions and app passwords, so the user signs in again afterwards. Operators who have verified email ownership out of band may explicitly opt in with `trustUnconfirmedEmails: true` on `attestPdsHost` (and `--trust-unconfirmed-emails` on `scripts/import-pds-accounts.mjs`) to bind unconfirmed accounts immediately on import.
 - **Opt-in password and app-password migration.** Exporting from a stopped PDS SQLite snapshot with `--include-passwords` imports `atproto-scrypt-v1` main password hashes (transparently rehashed to Better Auth scrypt on first `createSession`); `--include-app-passwords` imports `atproto-app-scrypt-v1` base32 app passwords (`com.atproto.appPass` / `com.atproto.appPassPrivileged` scope, visible in `listAppPasswords` and revocable via `revokeAppPassword`). HTTP export (`--pds-url`) omits passwords and app passwords. The export refuses an account with more than 50 app passwords, or with an app-password name Entryway cannot store (longer than 64 characters, containing control characters, or identical to another name after trimming); remove the app password on the stock PDS and export again.
 
 ### Step-by-step runbook
 
-1. **Export accounts from the stock PDS.** Stop the stock PDS cleanly so SQLite WAL state checkpoints completely, copy `account.sqlite` together with any `account.sqlite-wal` and `account.sqlite-shm` beside it (confirm they are absent after a clean stop) to a `0700` directory, and run `scripts/export-pds-accounts.mjs` in `--sqlite` mode (or use `--pds-url` over HTTP when password hashes are not needed; `--pds-url` also requires `--public-url`, the PDS's public origin rather than its internal address, and the PDS admin password in the environment variable named by `--admin-password-env`, `PDS_ADMIN_PASSWORD` by default. The admin API does not expose `takedownRef` or `deleteAfter`, so prefer `--sqlite` when the takedown and pending-deletion exclusions must be exact):
+1. **Export accounts from the stock PDS.** Stop the stock PDS cleanly so SQLite WAL state checkpoints completely, copy `account.sqlite` together with any `account.sqlite-wal` and `account.sqlite-shm` beside it (confirm they are absent after a clean stop) to a `0700` directory, and run `scripts/export-pds-accounts.mjs` in `--sqlite` mode (or use `--pds-url` over HTTP when password hashes are not needed; `--pds-url` also requires `--public-url`, the PDS's public origin rather than its internal address, and the PDS admin password in the environment variable named by `--admin-password-env`, `PDS_ADMIN_PASSWORD` by default. The admin API does not expose `takedownRef` or `deleteAfter`, so prefer `--sqlite` when password hashes are needed):
 
    ```sh
    node scripts/export-pds-accounts.mjs \
@@ -309,7 +310,7 @@ An already-populated Bluesky reference PDS can join Entryway in place without mo
      --include-app-passwords
    ```
 
-   Record `manifestDigest` and `summary.total` from stdout. The exporter writes `/secure/export.json` atomically with mode `0600` and skips takedown (`skippedTakedown`), deleting (`skippedDeleting`), and invalid (`skippedInvalid`) records.
+   Record `manifestDigest` and `summary.total` from stdout. The exporter writes `/secure/export.json` atomically with mode `0600`. It exports every account, whatever its state. If any account cannot be imported (no usable DID, handle, email or timestamp, or no account information), it writes nothing and lists those DIDs with the failing fields; repair them on the PDS and export again.
 
 2. **Stage the PDS, apply Entryway trust settings, and run the outbound check.** Stage the host with `stagePdsHost` (and add its origins to `PDS_REGISTRY_TARGETS`), export Entryway's public trust settings via `getPublicTrust`, configure `PDS_ENTRYWAY_URL`, `PDS_ENTRYWAY_DID`, `PDS_ENTRYWAY_JWT_VERIFY_KEY_K256_PUBLIC_KEY_HEX`, and `PDS_ENTRYWAY_PLC_ROTATION_KEY` on the PDS, restart the PDS, and run `checkPdsHost` to obtain `receiptId`.
 
@@ -359,10 +360,40 @@ An already-populated Bluesky reference PDS can join Entryway in place without mo
 
 7. **Activate authority (if in `bootstrap`) and enable placement.** Confirm `getPdsImport` shows `session.state: "completed"` and `getPdsHost` shows `importState: "complete"`. If the registry is in `bootstrap`, run `activateAuthority` and restart all Entryway nodes into `registry-serving` as described below. Once `getPdsHost` reports fresh healthy samples (`health.state: "healthy"`, `health.fresh: true`), enable placement with `transitionPdsLifecycle` (`command: "enable"`).
 
+8. **Enter the PDS rotation key.** On `/admin/pds/<hostId>` the **PLC Key Rotation** card takes the PDS's PLC rotation private key (`PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX`). It can be entered any time after association, even while the registry is in `bootstrap`; rotation starts once the nodes serve the registry. Entryway stores the key encrypted under the registry keyring, adds its own hot key and the offline recovery key to every imported `did:plc` (existing keys, handles and services are kept, and the new keys follow the existing ones), checks each account against the PLC directory, and deletes the stored key in the same transaction that settles the last account. Backups of the database taken while a rotation is open contain the encrypted key.
+
+   Use the page, or keep the key out of shell history by sending it from a file that only you can read, then delete the file:
+
+   ```sh
+   umask 077
+   printf '{"hostId":"<hostId>","privateKeyHex":"<64 hexadecimal characters>"}' > /secure/rotation-key.json
+   curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+     --data @/secure/rotation-key.json \
+     https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.setPdsRotationKey
+   shred -u /secure/rotation-key.json
+   ```
+
+   Read progress with `getPdsKeyRotation` or the card. The response never contains the key, only whether one is stored, its `did:key`, per-account counts and the accounts left unaltered. Each account ends in one state:
+
+   | State      | Reason                    | Meaning                                                                   |
+   | ---------- | ------------------------- | ------------------------------------------------------------------------- |
+   | `verified` | none                      | Both Entryway keys are listed in the PLC directory                        |
+   | `excluded` | `not-did-plc`             | A `did:web` identity has no PLC log                                       |
+   | `excluded` | `account-left-host`       | Deleted, departed or moved to another host since the import               |
+   | `excluded` | `points-elsewhere`        | The PLC head names another PDS                                            |
+   | `excluded` | `tombstoned`              | The identity is tombstoned                                                |
+   | `excluded` | `too-many-rotation-keys`  | Adding the keys would exceed five                                         |
+   | `excluded` | `unsupported-identity`    | The head fails Entryway's own signing rules, for example it has no handle |
+   | `blocked`  | `rotation-key-missing`    | No key is stored                                                          |
+   | `blocked`  | `rotation-key-not-listed` | The stored key is not one of the account's rotation keys                  |
+   | `blocked`  | `rotation-discarded`      | The key was discarded first                                               |
+
+   Excluded accounts are never signed for. The rotation completes, and the key is deleted, when no account is `pending` or `blocked`. A wrong key leaves the account `blocked` and the key stored until you replace or discard it. Entering a key again replaces it and retries every account that is not `verified`, even after completion (`getPdsKeyRotation` then reports `open` again). `discardPdsRotationKey` deletes the key at once and ends the rotation, listing the unfinished accounts as `blocked`. Entryway needs no restart for either.
+
 ### Documented limits
 
-- **Pre-existing PLC `rotationKeys` are preserved.** Entryway does not overwrite existing DID rotation keys during import. Entryway-signed PLC operations (`updateHandle`, `signPlcOperation`) fail closed for imported DIDs until the user or operator adds Entryway's hot PLC rotation key using an existing rotation or recovery key. `updateHandle` refuses with `409 AuthorityNotDelegated` and leaves the PLC log unchanged.
-- **Takedown and deleting accounts are excluded.** Accounts with `takedownRef` or `deleteAfter` set on the PDS are skipped during export.
+- **Pre-existing PLC `rotationKeys` are preserved, and Entryway's keys are added.** Rotation never removes or reorders an existing key, so the old PDS key stays listed and outranks Entryway's keys; whoever holds the PDS configuration can still change those identities. Until an account is rotated (no key entered, or the account is blocked or excluded), Entryway-signed PLC operations (`updateHandle`, `signPlcOperation`) fail closed for that DID. `updateHandle` refuses with `409 AuthorityNotDelegated` and leaves the PLC log unchanged.
+- **Takedowns and scheduled deletions stay on the PDS.** Taken-down and pending-deletion accounts are imported as active or deactivated, following `deactivatedAt`. Entryway keeps no takedown state, so a taken-down user can sign in there while the PDS goes on refusing their writes.
 - **Pre-existing PDS refresh sessions expire.** Existing PDS JWT refresh sessions are not exported and stop refreshing at cutover; users sign in again via Email OTP or imported passwords.
 - **Independent departures create departure holds.** Because imported accounts have no Entryway genesis custody baseline, a later independent departure records an `account_departure_holds` hold for operator reconciliation rather than automatic settlement.
 - **Existing ePDS conversion is separate.** Converting an existing ePDS deployment (its existing user database and custom settings) remains tracked separately (TECH-697).
@@ -776,7 +807,7 @@ To retire an old registry encryption key without disrupting health, lifecycle, o
 
 1. Add the new 32-byte base64 key to the keyring file (or `PDS_REGISTRY_KEYRING` variable) on every Entryway node, keep the old key in `keys`, set `activeKeyId` to the new key ID, and restart the nodes one at a time. **While nodes differ, do not stage hosts or successor revisions and do not run `rewrapKeyring`.** A credential written by a restarted node is encrypted under the new key, and a node that does not hold that key yet then takes itself out of service (see [If a node is left behind](#if-a-node-is-left-behind)). Continue only when every node reports the new `fingerprint.keyring.activeKeyId`, both key IDs in `keyIds`, and the same `keyChecks` value for each key (see [Compare what each node loaded](deployment.md#compare-what-each-node-loaded)). Equal key IDs with different `keyChecks` mean two nodes hold different keys under one name, for example two keyrings generated separately: give every node the same keyring file before you go on.
 
-2. Run `rewrapKeyring` once against any node from `/admin/authority` or via XRPC (it re-encrypts the shared authority rows across every host and revision, and the Resend webhook signing secret if one is stored):
+2. Run `rewrapKeyring` once against any node from `/admin/authority` or via XRPC (it re-encrypts the shared authority rows across every host and revision, the Resend webhook signing secret if one is stored, and a PDS rotation key held while a PLC key rotation is open):
 
    ```sh
    curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \

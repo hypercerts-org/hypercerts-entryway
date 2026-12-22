@@ -29,10 +29,10 @@ docker --context "$context" exec -i "${project}-entryway-1" sh -c 'cd /app && xa
 cmp "$barrier/expected" "$barrier/browser"
 cmp "$barrier/expected" "$barrier/entryway"
 echo 'candidate-source-parity=verified'
-staged_image_ref=$(node -p 'require(process.argv[1]).stagedImage' "$root/tests/atmosphere/pds-release.json")
-pds_image=$(docker --context "$context" image inspect "$staged_image_ref" --format '{{.Id}}')
-[[ "$(docker --context "$context" inspect "${project}-pds1-1" --format '{{.Image}}')" == "$pds_image" ]] || { echo 'staged PDS image mismatch' >&2; exit 1; }
-printf 'staged-pds-image=%s staged-image-ref=%s\n' "$pds_image" "$staged_image_ref"
+pds_image_ref=$(node -p 'require(process.argv[1]).image' "$root/tests/atmosphere/pds-release.json")
+pds_image=$(docker --context "$context" image inspect "$pds_image_ref" --format '{{.Id}}')
+[[ "$(docker --context "$context" inspect "${project}-pds1-1" --format '{{.Image}}')" == "$pds_image" ]] || { echo 'PDS image mismatch' >&2; exit 1; }
+printf 'pds-image=%s pds-image-ref=%s\n' "$pds_image" "$pds_image_ref"
 compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" \
   --volume "$barrier:$marker" -e INCOMING_ACCESS_PATH=/run/incoming-access.json \
   -e "INCOMING_PROJECT=$project" -e INCOMING_LATE_CUTOVER=1 -e "$selector=1" \

@@ -445,6 +445,15 @@ test("1. happy path (trustUnconfirmedEmails: false): dryRun, single, shared-emai
   const finalStatus = await importStore.status("host-a");
   assert.equal(finalStatus.session?.state, "completed");
   assert.deepEqual(finalStatus.counts, midStatus.counts);
+
+  // Completing opened the PLC key rotation: one pending item for each imported
+  // account, and replaying the command added none.
+  const rotationItems = await db.read("pds_host_key_rotation_items");
+  assert.deepEqual(
+    rotationItems.map((item) => [item.did, item.state]).sort(),
+    batch.map((account) => [account.did, "pending"]).sort(),
+  );
+  assert.equal((await db.read("pds_host_key_rotations")).length, 1);
 });
 
 test("2. opt-in path (trustUnconfirmedEmails: true): unconfirmed account creates user and account_bindings while keeping accounts.data.emailVerified false", async (t) => {

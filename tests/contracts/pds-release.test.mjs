@@ -34,14 +34,10 @@ test("release record names the pinned AiaB revision and CLI release", () => {
   assert.ok(guide.includes(`\`${pin}\``), "docs/testing.md names the pin");
 });
 
-test("release record stock and staged images are digest-pinned references", () => {
+test("release record image is a digest-pinned reference", () => {
   assert.match(
     record.image,
     /^ghcr\.io\/bluesky-social\/pds:[^@\s]+@sha256:[0-9a-f]{64}$/,
-  );
-  assert.match(
-    record.stagedImage,
-    /^ghcr\.io\/ashex\/atproto-containers\/pds:[^@\s]+@sha256:[0-9a-f]{64}$/,
   );
   assert.match(record.atprotoPdsVersion, /^\d+\.\d+\.\d+$/);
   assert.equal(record.imageEnv.PDS_SPACES_MIGRATION_JITTER_WINDOW_MS, "0");

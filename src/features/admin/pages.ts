@@ -17,6 +17,12 @@ import {
   VALID_HANDLE_MODES,
   isHandleMode,
 } from "../../accounts/handle-mode.js";
+import {
+  HANDLE_DOMAINS_SETTING,
+  isHandleDomains,
+  parseHandleDomains,
+  resolveHandleDomains,
+} from "../../accounts/handle-domains.js";
 import { resolveOtpPolicy } from "../../accounts/otp-policy.js";
 import type { AdminSession } from "../../database/admin-store.port.js";
 import type { PdsCheckReason } from "../../database/pds-registry-checks.port.js";
@@ -491,11 +497,16 @@ export function mountAdminPages(options: {
     adminPageRateLimit,
     requireAdminPage(async (req, res, session) => {
       const hostId = hostParam(req);
-      const [detail, { hosts }, phaseInfo] = await Promise.all([
+      const [detail, { hosts }, phaseInfo, { settings }] = await Promise.all([
         operations.getPdsHost(hostId),
         operations.listPdsHosts(),
         currentPhase(),
+        operations.getRuntimeSettings(),
       ]);
+      const { rotation: keyRotation } =
+        detail.host.onboardingMode === "existing-stock"
+          ? await operations.getPdsKeyRotation(hostId)
+          : { rotation: null };
       const drainTargets = hosts.filter(
         (candidate) =>
           candidate.hostId !== hostId &&
@@ -505,7 +516,13 @@ export function mountAdminPages(options: {
       const content = renderPdsDetail({
         csrf: session.csrf,
         phase: phaseInfo.phase,
-        handleDomains,
+        handleDomains: [
+          ...resolveHandleDomains(
+            settings.find((entry) => entry.key === HANDLE_DOMAINS_SETTING)
+              ?.value,
+            handleDomains,
+          ),
+        ],
         trust: operations.getPublicTrust(),
         host: detail.host,
         staged: detail.staged,
@@ -522,6 +539,7 @@ export function mountAdminPages(options: {
         retention: detail.retention,
         drainTargets,
         importStatus: detail.importStatus,
+        keyRotation,
       }).body;
       await renderShell(req, res, session, {
         title: `${detail.host.hostId} · Admin`,
@@ -777,6 +795,31 @@ export function mountAdminPages(options: {
   );
 
   app.post(
+    "/admin/pds/:hostId/rotation-key",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(hostRedirect, async (req, _res, session, body) => {
+      const hostId = hostParam(req);
+      await operations.setPdsRotationKey(
+        { hostId, privateKeyHex: stringField(body, "privateKeyHex") },
+        session.did,
+      );
+      return `Stored the rotation key for ${hostId}. Entryway adds its keys to the imported accounts and then deletes it.`;
+    }),
+  );
+
+  app.post(
+    "/admin/pds/:hostId/rotation-key-discard",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(hostRedirect, async (req, _res, session) => {
+      const hostId = hostParam(req);
+      await operations.discardPdsRotationKey({ hostId }, session.did);
+      return `Discarded the rotation key for ${hostId}.`;
+    }),
+  );
+
+  app.post(
     "/admin/pds/:hostId/reauthorize",
     adminPageRateLimit,
     formParser,
@@ -991,6 +1034,9 @@ export function mountAdminPages(options: {
       const defaultHandleMode = isHandleMode(handleModeValue)
         ? handleModeValue
         : DEFAULT_HANDLE_MODE;
+      const storedHandleDomains = settings.find(
+        (entry) => entry.key === HANDLE_DOMAINS_SETTING,
+      )?.value;
       const otpPolicy = resolveOtpPolicy(
         Object.fromEntries(settings.map(({ key, value }) => [key, value])),
       );
@@ -1003,6 +1049,11 @@ export function mountAdminPages(options: {
         resendWebhook,
         handleModes: VALID_HANDLE_MODES,
         defaultHandleMode,
+        handleDomains: [
+          ...resolveHandleDomains(storedHandleDomains, handleDomains),
+        ],
+        configuredHandleDomains: handleDomains,
+        handleDomainsStored: isHandleDomains(storedHandleDomains),
         otpLength: otpPolicy.length,
         otpCharset: otpPolicy.charset,
       }).body;
@@ -1075,6 +1126,36 @@ export function mountAdminPages(options: {
         return domains.length
           ? `Updated allowed email template domains (${domains.length}).`
           : "Cleared allowed email template domain restriction.";
+      },
+    ),
+  );
+
+  app.post(
+    "/admin/clients/handle-domains",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      () => "/admin/clients",
+      async (_req, _res, session, body) => {
+        const domains = parseHandleDomains(stringField(body, "domains"));
+        if (!domains.length) {
+          await operations.updateRuntimeSettings(
+            { settings: { [HANDLE_DOMAINS_SETTING]: null } },
+            session.did,
+          );
+          return "Handle domains reset to the configured default.";
+        }
+        if (!isHandleDomains(domains))
+          throw new HttpError(
+            400,
+            "InvalidRequest",
+            "Enter one to 20 domains such as .users.example.org",
+          );
+        await operations.updateRuntimeSettings(
+          { settings: { [HANDLE_DOMAINS_SETTING]: domains } },
+          session.did,
+        );
+        return `Updated handle domains (${domains.length}). The first is the default for new accounts.`;
       },
     ),
   );

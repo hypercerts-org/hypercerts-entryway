@@ -21,6 +21,7 @@ import { canonicalJson } from "../../plc/canonical.js";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import { serialize } from "../serialization.js";
 import { importedLegacyAppKey } from "./legacy-authority.js";
+import { openKeyRotation } from "./pds-key-rotation.js";
 import {
   assertNoActiveArrival,
   hasForeignDepartedPrimary,
@@ -1180,6 +1181,9 @@ export function createPdsImportStore(
         if (updatedImport !== 1 || updatedHost !== 1) {
           throw new PdsImportError("PdsImportConflict");
         }
+        // The same transaction records the trigger, so a crash right after the
+        // import cannot lose it.
+        await openKeyRotation(db, hostId, now);
         return toSession({
           ...session,
           state: "completed",

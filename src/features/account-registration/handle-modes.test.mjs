@@ -18,11 +18,13 @@ function accountsFixture({
   create,
   validate,
   dispatched = false,
+  handleDomains = config.handleDomains,
 } = {}) {
   const created = [];
   return {
     created,
     accounts: {
+      handleDomains: async () => handleDomains,
       storage: {
         async listByEmail() {
           return rows;
@@ -87,7 +89,10 @@ function flowStore(reservation) {
 const browser = { deviceId: "device", csrf: "csrf" };
 
 function provisioner(options = {}, overrides = {}) {
-  const { created, accounts } = accountsFixture(options);
+  const { created, accounts } = accountsFixture({
+    handleDomains: overrides.config?.handleDomains,
+    ...options,
+  });
   const store = flowStore(
     overrides.reservedInvite ? { code: overrides.reservedInvite } : undefined,
   );
@@ -364,7 +369,10 @@ test("any other creation failure stops at once and is reported for the form", as
 });
 
 function signupFixture({ adminMode, overrides = {}, ...options } = {}) {
-  const { accounts } = accountsFixture(options);
+  const { accounts } = accountsFixture({
+    handleDomains: overrides.config?.handleDomains,
+    ...options,
+  });
   const { stored, db, flows } = flowStore();
   const form = createSignupForm({
     db,

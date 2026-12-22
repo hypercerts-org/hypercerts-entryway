@@ -1,5 +1,6 @@
 import { readProtectedJson } from "../protected-json.js";
 import type { DatabaseExecutor } from "./executor.js";
+import { createPdsKeyRotationStore } from "./drizzle/pds-key-rotation.js";
 import { createResendWebhookSettings } from "./drizzle/resend-webhook-settings.js";
 import {
   parsePdsRegistryKeyring,
@@ -13,7 +14,7 @@ export interface PdsRegistryKeyStatus {
   missingCount: number;
   /** Key ids are identifiers, not secrets. */
   activeKeyId: string | null;
-  /** Sorted ids of every key a stored credential, replay row or webhook secret still needs. */
+  /** Sorted ids of every key a stored credential, replay row webhook secret or PDS rotation key still needs. */
   referencedKeyIds: string[];
 }
 
@@ -31,15 +32,18 @@ export async function pdsRegistryKeyStatus(
   db: DatabaseExecutor,
   keyring: PdsRegistryKeyring | undefined,
 ): Promise<PdsRegistryKeyStatus> {
-  const [credentials, requests, webhookKeyId] = await Promise.all([
-    db.read("pds_host_credentials"),
-    db.read("pds_host_credential_requests"),
-    createResendWebhookSettings(db, keyring).referencedKeyId(),
-  ]);
+  const [credentials, requests, webhookKeyId, rotationKeyIds] =
+    await Promise.all([
+      db.read("pds_host_credentials"),
+      db.read("pds_host_credential_requests"),
+      createResendWebhookSettings(db, keyring).referencedKeyId(),
+      createPdsKeyRotationStore(db, keyring).referencedKeyIds(),
+    ]);
   const referenced = new Set([
     ...credentials.map((row) => row.key_id),
     ...requests.map((row) => row.key_id),
     ...(webhookKeyId === undefined ? [] : [webhookKeyId]),
+    ...rotationKeyIds,
   ]);
   const missingCount = [...referenced].filter(
     (id) => !keyring?.keys.has(id),

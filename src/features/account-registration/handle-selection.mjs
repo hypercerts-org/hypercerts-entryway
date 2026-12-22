@@ -17,10 +17,10 @@ export const isHandleGenerationFailure = (error) =>
 
 /** The hosted domain new handles are created under, without a leading dot.
  * Sandbox deployments that list fixed public handles host no domain. */
-export function hostedHandleDomain(config) {
+export async function hostedHandleDomain({ config, accounts }) {
   return config.publicHandles
     ? undefined
-    : config.handleDomains?.[0]?.replace(/^\./, "");
+    : (await accounts.handleDomains())[0]?.replace(/^\./, "");
 }
 
 /** The handle the application asked for with a handle login_hint (not a DID). */
@@ -35,8 +35,14 @@ export function hintedHandle(flow) {
  * resolved; a standalone flow, or one stored before modes existed, follows the
  * live Admin default. A signup that cannot offer a choice of handle (fixed
  * public handles, or a handle the application asked for) is always a picker. */
-export async function effectiveHandleMode({ flow, config, defaultHandleMode }) {
-  if (!hostedHandleDomain(config) || hintedHandle(flow)) return "picker";
+export async function effectiveHandleMode({
+  flow,
+  config,
+  accounts,
+  defaultHandleMode,
+}) {
+  if (!(await hostedHandleDomain({ config, accounts })) || hintedHandle(flow))
+    return "picker";
   return isHandleMode(flow.handleMode)
     ? flow.handleMode
     : resolveHandleMode({ configDefault: await defaultHandleMode?.() });
@@ -46,7 +52,7 @@ export async function effectiveHandleMode({ flow, config, defaultHandleMode }) {
  * Returns the bare label and the full handle. A handle another request claims
  * before the account is created is still caught by creation itself. */
 export async function generateAvailableHandle({ accounts, config }) {
-  const domain = hostedHandleDomain(config);
+  const domain = await hostedHandleDomain({ config, accounts });
   if (!domain)
     throw new HttpError(
       409,

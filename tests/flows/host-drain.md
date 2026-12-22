@@ -63,7 +63,7 @@ token or email code appears in the log.
 
 ## `incoming-staged-drain`
 
-Runs on the pinned staged capability build (`ENTRYWAY_LATE_CUTOVER=1`), alone in
+Runs with the staged profile (`ENTRYWAY_LATE_CUTOVER=1`), alone in
 its own disposable `fresh-group` project:
 
 1. Switch `pds1` to `staged` mode (`activeRevision=2`, `staged=true`).

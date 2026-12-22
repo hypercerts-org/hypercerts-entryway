@@ -176,6 +176,22 @@ export class Secp256k1MigrationPlcSigner {
       persist,
     );
   }
+  /** Adds rotation keys to an imported identity; every other fact is preserved. */
+  public async signKeyAddition(
+    current: unknown,
+    rotationKeys: readonly string[],
+    persist: (
+      operation: Readonly<plc.Operation>,
+      facts: Readonly<plc.UnsignedOperation>,
+      cid: string,
+    ) => Promise<void>,
+  ): Promise<plc.Operation> {
+    return this.#signAuthorizedUpdate(
+      this.#previous(current),
+      { rotationKeys: [...rotationKeys] },
+      persist,
+    );
+  }
   public async signManagedRepair(
     current: unknown,
     destination: DestinationKeys,

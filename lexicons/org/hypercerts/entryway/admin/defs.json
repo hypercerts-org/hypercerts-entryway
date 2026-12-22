@@ -1671,6 +1671,111 @@
           "type": "boolean"
         }
       }
+    },
+    "keyRotationCounts": {
+      "type": "object",
+      "required": ["pending", "verified", "excluded", "blocked"],
+      "properties": {
+        "pending": {
+          "type": "integer"
+        },
+        "verified": {
+          "type": "integer"
+        },
+        "excluded": {
+          "type": "integer"
+        },
+        "blocked": {
+          "type": "integer"
+        }
+      }
+    },
+    "keyRotationException": {
+      "type": "object",
+      "required": ["did", "state", "reason", "lastError"],
+      "nullable": ["reason", "lastError"],
+      "properties": {
+        "did": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "knownValues": ["pending", "excluded", "blocked"]
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why the account was left unaltered or is blocked, such as not-did-plc, rotation-key-missing or rotation-key-not-listed."
+        },
+        "lastError": {
+          "type": "string",
+          "description": "Stable code of the last failed attempt, never a message."
+        }
+      }
+    },
+    "keyRotationStatus": {
+      "type": "object",
+      "required": [
+        "state",
+        "keyStored",
+        "publicKey",
+        "counts",
+        "exceptions",
+        "createdAt",
+        "updatedAt",
+        "completedAt"
+      ],
+      "nullable": ["publicKey", "completedAt"],
+      "properties": {
+        "state": {
+          "type": "string",
+          "knownValues": ["open", "complete", "discarded"]
+        },
+        "keyStored": {
+          "type": "boolean",
+          "description": "A private key is stored. The key itself is never returned."
+        },
+        "publicKey": {
+          "type": "string",
+          "description": "did:key of the last key entered; kept after the private key is deleted."
+        },
+        "counts": {
+          "type": "ref",
+          "ref": "#keyRotationCounts"
+        },
+        "exceptions": {
+          "type": "array",
+          "maxLength": 500,
+          "description": "Accounts not verified that carry a reason or an error, by DID.",
+          "items": {
+            "type": "ref",
+            "ref": "#keyRotationException"
+          }
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Milliseconds since the Unix epoch."
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "Milliseconds since the Unix epoch."
+        },
+        "completedAt": {
+          "type": "integer",
+          "description": "Milliseconds since the Unix epoch."
+        }
+      }
+    },
+    "keyRotationResult": {
+      "type": "object",
+      "required": ["rotation"],
+      "nullable": ["rotation"],
+      "properties": {
+        "rotation": {
+          "type": "ref",
+          "ref": "#keyRotationStatus",
+          "description": "The host's PLC key rotation, or null when no key was entered and the import has not completed."
+        }
+      }
     }
   }
 }

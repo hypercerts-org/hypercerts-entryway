@@ -1,8 +1,0 @@
-# Prebuilt staged-incoming PDS image (atproto #5831 on @atproto/pds 0.6.0).
-# install.py renders the digest-pinned image reference from pds-release.json.
-image: "@STAGED_IMAGE@"
-# The sandbox configurator owns the mode-0600 service configuration.
-user: "0:0"
-init: true
-networks: [atmosinabox]
-command: node /app/services/pds/start-pds.mjs

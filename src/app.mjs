@@ -30,6 +30,11 @@ import { pdsRegistryKeyStatus } from "./database/pds-registry-bootstrap.js";
 import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
 import { pdsPublicTrust } from "./features/pds-registry/trust.mjs";
 import { createHostDrainer } from "./features/pds-registry/drain-hosts.js";
+import { createKeyRotator } from "./features/pds-registry/rotate-keys.js";
+import { PlcError } from "./plc/errors.js";
+import { readSignedHead } from "./plc/observations.js";
+import { registryPlcEndpoint } from "./plc/policy.js";
+import { Secp256k1MigrationPlcSigner } from "./plc/signing.js";
 import { mountAdminFeature } from "./features/admin/index.js";
 import { mountBrandAssets } from "./ui/brand-assets.js";
 import { mountPreviewRoutes } from "./features/preview/routes.js";
@@ -237,6 +242,69 @@ export async function createApp({
     destinationEligible,
     observeDeparture: (did, options) => accounts.observeDeparture(did, options),
   });
+  // The library sets no timeout, and a hung send would hold the worker forever.
+  const PLC_SEND_TIMEOUT_MS = 15_000;
+  const rotateKeys = createKeyRotator({
+    rotations: registryRuntime.keyRotation,
+    async endpointOf(hostId) {
+      const host = await registryRuntime.registry.readHost(hostId);
+      const revision =
+        host?.activeRevision == null
+          ? undefined
+          : await registryRuntime.registry.readHostRevision(
+              hostId,
+              host.activeRevision,
+            );
+      if (!revision) throw new Error("PdsHostRevisionUnavailable");
+      return registryPlcEndpoint(
+        revision.publicUrl,
+        revision.stagedIncomingMigration,
+      );
+    },
+    async pdsSigner(hostId, keyVersion) {
+      const hex = await registryRuntime.keyRotation.readKey(hostId, keyVersion);
+      return hex
+        ? Secp256k1MigrationPlcSigner.fromHex(hex, "pds-plc-rotation")
+        : undefined;
+    },
+    hotSigner: accounts.plcSigner,
+    recoveryKey: config.plcRecoveryKeyDid,
+    async isOnHost(did, hostId) {
+      const row = await accounts.get(did);
+      return (
+        row?.pdsId === hostId &&
+        (row.status === "active" || row.status === "deactivated")
+      );
+    },
+    assertNoMigration: (did) => accounts.assertNoMigration(did),
+    readHead: (did) => readSignedHead(accounts.plcClient, did),
+    async send(did, operation) {
+      let timer;
+      try {
+        await Promise.race([
+          accounts.plcClient.sendOperation(did, operation),
+          new Promise((_resolve, reject) => {
+            timer = setTimeout(
+              () =>
+                reject(
+                  new PlcError(
+                    "CustodyEvidenceUnavailable",
+                    "The PLC directory did not answer in time",
+                  ),
+                ),
+              PLC_SEND_TIMEOUT_MS,
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    serialized: (did, perform, intent) =>
+      accounts.serialized(did, perform, intent),
+    assertActive: () => accounts.ownership.assertActive(),
+    shouldStop: () => lifecycle?.isLeaving() ?? false,
+  });
   app.get("/_ready", operatorStatusRateLimit(), async (req, res, next) => {
     try {
       if (
@@ -363,6 +431,7 @@ export async function createApp({
     checks: registryRuntime.checks,
     retention,
     pdsImport: registryRuntime.pdsImport,
+    keyRotation: registryRuntime.keyRotation,
     verifyPdsImportBatch: registryRuntime.verifyPdsImportBatch,
     outboundCheck: (revision, password) =>
       checkPdsOutbound(revision, config.issuer, password, registryTargets),
@@ -434,5 +503,5 @@ export async function createApp({
           : "The operation could not be completed. Retry or inspect service logs.",
     });
   });
-  return { app, reconcile, drainHosts };
+  return { app, reconcile, drainHosts, rotateKeys };
 }

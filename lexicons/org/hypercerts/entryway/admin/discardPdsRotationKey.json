@@ -1,0 +1,42 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.discardPdsRotationKey",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Delete the stored rotation key and end the rotation. Accounts not yet verified are listed as blocked; entering a key again retries them.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["hostId"],
+          "properties": {
+            "hostId": {
+              "type": "string",
+              "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.hypercerts.entryway.admin.defs#keyRotationResult"
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        },
+        {
+          "name": "PdsKeyRotationConflict",
+          "description": "The host has no rotation."
+        }
+      ]
+    }
+  }
+}

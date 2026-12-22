@@ -53,7 +53,7 @@ The following table lists the core identity, signing, and administrator environm
 | `OAUTH_ISSUER_URL` | yes | no | `https://entryway.example.org` | `https` only. Never change it. |
 | `SERVICE_DID` | yes | no | `did:web:entryway.example.org` | Never change it. |
 | `OAUTH_CLIENT_URL` | yes | no | `https://app.example.org` | Must be a different host from the issuer. |
-| `SERVICE_HANDLE_DOMAINS` | yes | no | `.users.example.org` | Comma-separated. |
+| `SERVICE_HANDLE_DOMAINS` | yes | no | `.users.example.org` | Comma-separated. The default list: an administrator can replace it at runtime on `/admin/clients`, and clearing that field returns to this value. |
 | `PLC_DIRECTORY_URL` | yes | no | `https://plc.directory` | Production PLC creates permanent DIDs; use a test directory for disposable environments. |
 | `JWT_SIGNING_KEY_JWK` | yes | yes | from the generator | One-line secp256k1 JWK. |
 | `JWT_PUBLIC_KEY_HEX` | yes | no | from the generator | |
@@ -374,7 +374,7 @@ Sign in at `https://entryway.example.org/admin` with your AT Protocol handle. Lo
 
 4. **Stage the PDS host.** Open **Add PDS** (`/admin/pds/new`) and fill in the host ID, service DID, public and internal URLs, placement order, outbound PDS admin password, and generated inbound callback token:
 
-   - Leave **Staged incoming migration** unchecked for initial empty-stock association, even when running the staged `#5831` PDS image. Enable it afterward by staging and promoting a successor revision on `/admin/pds/<hostId>`.
+   - Leave **Staged incoming migration** unchecked for initial empty-stock association, even when the PDS supports it. Enable it afterward by staging and promoting a successor revision on `/admin/pds/<hostId>`.
    - Copy the generated 32-byte base64url `inboundToken` to the PDS operator for `PDS_ENTRYWAY_ADMIN_TOKEN` before submitting. Entryway encrypts it on save and never displays it again.
 
 5. **Verify, attest, and associate.** Wait for confirmation that the host is empty, the trust settings and inbound token were applied, and the PDS restarted. On `/admin/pds/<hostId>`:
@@ -636,7 +636,7 @@ Use these endpoints, admin pages, and structured logs to monitor a running deplo
   - `clients.trustedDigest`: the trusted-client list as resolved, including the default built from `OAUTH_CLIENT_URL`.
   - `healthContacts.digest`: a plain SHA-256 of the contact list. It shows a difference between nodes; someone who can read it could confirm a guessed list.
 
-  Nodes that report the same `fingerprint.digest` loaded the same values for these inputs. Other settings are not covered: `ADMIN_PASSWORD`, the private signing keys, SMTP, `SERVICE_HANDLE_DOMAINS`, `PLC_DIRECTORY_URL` and the tuning variables. The fingerprint holds identifiers, digests and check values only. `authorityPhase` is read from the database on every request and is not part of the digest; a node whose `fingerprint.authority` differs from `authorityPhase.phase` needs a restart.
+  Nodes that report the same `fingerprint.digest` loaded the same values for these inputs. Other settings are not covered: `ADMIN_PASSWORD`, the private signing keys, SMTP, `SERVICE_HANDLE_DOMAINS` (nor the list an administrator stores, which nodes share through the database), `PLC_DIRECTORY_URL` and the tuning variables. The fingerprint holds identifiers, digests and check values only. `authorityPhase` is read from the database on every request and is not part of the digest; a node whose `fingerprint.authority` differs from `authorityPhase.phase` needs a restart.
 
 - **Which node answered.** The `x-entryway-instance` response header carries the same `instanceId`; `/_readyz` sends it as well.
 - **Admin interface and XRPC.** Inspect fleet health, per-host details, active drains, and retirement blockers at `/admin` and `/admin/pds/<hostId>`, or query `/xrpc/org.hypercerts.entryway.admin.*` from scripts.

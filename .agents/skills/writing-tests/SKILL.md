@@ -35,7 +35,7 @@ Default to the top-most applicable row. Never add a Playwright browser spec for 
 
 ### Atmosphere in a Box (AiaB), staged PDS, and snapshots
 - **Use the pinned `aiab` Go CLI (`tests/atmosphere/aiab-bin.sh`), never Deno or `git clone`.** Honor `AIAB_BIN` in test stubs and CI.
-- **Use the digest-pinned `stagedImage` in `tests/atmosphere/pds-release.json` for `ENTRYWAY_LATE_CUTOVER=1`.** Never add local PDS Dockerfiles or `docker export` patch builders; keep stock PDS hosts on the unmodified reference `image`.
+- **Run every PDS on the single image recorded in `tests/atmosphere/pds-release.json`.** Never add local PDS Dockerfiles or `docker export` patch builders, and never add a second image.
 - **Wait for `profile-ingress` readiness after restarting Entryway in profile stacks.** `profile-ingress` polls `/_readyz` on a 1-second interval, so Docker's `entryway` healthcheck can pass before `profile-ingress` marks the node ready. Query `/__profile/nodes` (as `wait_profile_ingress_ready` in `tests/local.sh` does) before sending traffic through the ingress.
 - **Keep Golden Base Snapshots (`tests/support/sandbox-snapshot.mjs`) strictly local-only.** Never cache or upload sandbox `state/`, Docker volumes, or private CA keys in CI caches or artifacts. When testing snapshot restore, verify zero project containers remain before modifying volumes and rebind run-specific report mounts (`ACCEPTANCE_REPORT_DIR`).
 - **Scope shared Docker image tags to the invocation (`run_id`)** in parallel runners so concurrent worktrees never overwrite each other's images.

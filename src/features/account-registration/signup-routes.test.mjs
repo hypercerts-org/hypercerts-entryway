@@ -14,7 +14,6 @@ const row = {
 function fixture({
   existing,
   createError,
-  handleDomain,
   loginHint,
   savedIntent,
   // `random`-mode tests: the flow's stored mode, what handle validation says,
@@ -53,6 +52,7 @@ function fixture({
     config: { handleDomains: ["entryway.example.test"] },
     defaultHandleMode: async () => undefined,
     accounts: {
+      handleDomains: async () => ["entryway.example.test"],
       storage: {
         async listByEmail() {
           return existing ? [existing] : [];
@@ -116,7 +116,6 @@ function fixture({
     async authenticated(_req, _res, _flow, _browser, account, options) {
       authenticatedCalls.push({ account, options });
     },
-    handleDomain,
   });
   return {
     authenticatedCalls,
@@ -159,7 +158,7 @@ test("the form cannot choose the data server", async () => {
 });
 
 test("a bare signup name gets the hosted handle domain; a full handle is kept", async () => {
-  const f = fixture({ handleDomain: ".entryway.example.test" });
+  const f = fixture();
 
   await f.submit(" Karma ");
   await f.submit("other.elsewhere.test");
@@ -238,6 +237,7 @@ function lookupFixture({
     db: {},
     config: { handleDomains: ["entryway.example.test"] },
     accounts: {
+      handleDomains: async () => ["entryway.example.test"],
       async validateHandle(handle) {
         validated.push(handle);
         await validate?.(handle, validated.length);
@@ -276,7 +276,6 @@ function lookupFixture({
       };
     },
     async authenticated() {},
-    handleDomain: "entryway.example.test",
     defaultHandleMode: async () => adminMode,
   });
   return {

@@ -17,6 +17,7 @@ import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-cr
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
 import { createRuntimeSettingsStore } from "../../dist/src/database/drizzle/runtime-settings-store.js";
 import { createResendWebhookSettings } from "../../dist/src/database/drizzle/resend-webhook-settings.js";
+import { createPdsKeyRotationStore } from "../../dist/src/database/drizzle/pds-key-rotation.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
 import { createPdsOutboundCheckStore } from "../../dist/src/database/drizzle/pds-registry-checks.js";
 import { createPdsEnrollment } from "../../dist/src/database/drizzle/pds-registry-enrollment.js";
@@ -211,6 +212,7 @@ async function createAdminHarness(
     adminStore,
     runtimeSettingsStore,
     resendWebhook: createResendWebhookSettings(db, keyring),
+    keyRotation: createPdsKeyRotationStore(db, keyring),
     oauthAdapter,
     handleResolver,
     trust,
@@ -1463,6 +1465,50 @@ test("admin interface validates and applies the sign-in code policy", async (t) 
   assert.match(updated, /<option value="numeric" selected/);
 });
 
+test("admin interface edits the handle domains and shows them on every page", async (t) => {
+  const { origin, config, xrpc, stage, page, submit } =
+    await createPolicyHarness(t);
+  const basic = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+  await stage("pds-a");
+  const csrf = extractHiddenInput(await page("/admin/clients"), "csrf");
+  const status = async () =>
+    (await page("/admin/clients")).match(
+      /data-testid="handle-domains-status"[^>]*>\s*([^<]*?)\s*</,
+    )?.[1];
+  assert.equal(await status(), ".certified.test");
+
+  for (const domains of [["users.example.org"], []]) {
+    const response = await fetch(
+      `${origin}/xrpc/org.hypercerts.entryway.admin.updateRuntimeSettings`,
+      {
+        method: "POST",
+        headers: { authorization: basic, "content-type": "application/json" },
+        body: JSON.stringify({ settings: { serviceHandleDomains: domains } }),
+      },
+    );
+    assert.equal(response.status, 400, JSON.stringify(domains));
+  }
+  assert.equal(await status(), ".certified.test");
+
+  await submit("/admin/clients/handle-domains", {
+    csrf,
+    domains: "Users.example.org, .b.example.org",
+  });
+  assert.equal(await status(), ".users.example.org, .b.example.org");
+  assert.match(
+    await page("/admin/pds/pds-a"),
+    /Entryway domains: \.users\.example\.org, \.b\.example\.org/,
+  );
+
+  await submit("/admin/clients/handle-domains", { csrf, domains: " " });
+  assert.equal(await status(), ".certified.test");
+  const { settings } = await xrpc("getRuntimeSettings");
+  assert.equal(
+    settings.some((entry) => entry.key === "serviceHandleDomains"),
+    false,
+  );
+});
+
 const IMPORT_BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
 
 function importDid(seed) {
@@ -1794,7 +1840,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     activeKeyId: "test",
     keys: { test: randomBytes(32).toString("base64") },
   });
-  const hosts = ["pds-a", "pds-b"];
+  const hosts = ["pds-a", "pds-b", "pds-c"];
   const verifierTargets = new Map(
     hosts.flatMap((id) => [
       [`https://${id}.example`, ["127.0.0.1"]],
@@ -2123,6 +2169,64 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   const aAccounts = [aConfirmed, aUnconfirmed];
   const aDigest = manifestDigestFor(aAccounts);
 
+  // An empty host is enrolled first: once accounts exist, empty enrollment is refused.
+  const emptyStaged = await xrpcCall(bootstrapServer, "POST", "stagePdsHost", {
+    auth: basic,
+    body: {
+      host: {
+        hostId: "pds-c",
+        serviceDid: "did:web:pds-c.example",
+        publicUrl: "https://pds-c.example",
+        internalUrl: "https://pds-c.internal.example",
+        order: 3,
+      },
+      credentials: {
+        outboundPassword: randomBytes(24).toString("base64url"),
+        inboundToken: randomBytes(32).toString("base64url"),
+      },
+      expectedRevision: 0,
+      idempotencyKey: "stage-pds-c",
+    },
+  });
+  assert.equal(emptyStaged.status, 200);
+  const emptyChecked = await xrpcCall(bootstrapServer, "POST", "checkPdsHost", {
+    auth: basic,
+    body: { hostId: "pds-c", expectedRevision: 1 },
+  });
+  const emptyAttested = await xrpcCall(
+    bootstrapServer,
+    "POST",
+    "attestPdsHost",
+    {
+      auth: basic,
+      body: {
+        hostId: "pds-c",
+        revision: 1,
+        receiptId: emptyChecked.json().outbound.last.receiptId,
+        idempotencyKey: "attest-pds-c",
+        emptyStock: true,
+        manifestApplied: true,
+        callbackCredentialApplied: true,
+        restartedBeforeCheck: true,
+      },
+    },
+  );
+  assert.equal(emptyAttested.status, 200, emptyAttested.text);
+  const emptyAssociated = await xrpcCall(
+    bootstrapServer,
+    "POST",
+    "associatePdsHost",
+    {
+      auth: basic,
+      body: {
+        hostId: "pds-c",
+        revision: 1,
+        attestationId: emptyAttested.json().attestationId,
+        idempotencyKey: "associate-pds-c",
+      },
+    },
+  );
+  assert.equal(emptyAssociated.status, 200, emptyAssociated.text);
   await enrollExistingStock(bootstrapServer, "pds-a", 1, aDigest, 2, false);
   await verifyAuthAndCsrf(bootstrapServer, bootstrapSession, "pds-a");
 
@@ -2138,6 +2242,48 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   assert.match(aCardBefore, /Not started/);
   assert.match(aCardBefore, /Not trusted/);
   assert.match(aCardBefore, /scripts\/import-pds-accounts\.mjs/);
+
+  // Before the import completes the page still takes a key, replaces it, and
+  // takes one again after a discard.
+  {
+    const early = await Secp256k1Keypair.create({ exportable: true });
+    const earlyHex = Buffer.from(await early.export()).toString("hex");
+    const earlyCard = async () =>
+      sectionByTestId(
+        (
+          await requestHost(bootstrapServer, {
+            path: "/admin/pds/pds-a",
+            headers: { cookie: cookieHeader(bootstrapSession.jar) },
+          })
+        ).text,
+        "pds-key-rotation-card",
+      );
+    assert.match(await earlyCard(), /type="password"/);
+    const storedEarly = await xrpcCall(
+      bootstrapServer,
+      "POST",
+      "setPdsRotationKey",
+      {
+        auth: basic,
+        body: { hostId: "pds-a", privateKeyHex: earlyHex },
+      },
+    );
+    assert.equal(storedEarly.status, 200, storedEarly.text);
+    let card = await earlyCard();
+    assert.match(card, /Stored/);
+    assert.match(card, /type="password"/);
+    assert.match(card, /Replace rotation key/);
+    const discardedEarly = await xrpcCall(
+      bootstrapServer,
+      "POST",
+      "discardPdsRotationKey",
+      { auth: basic, body: { hostId: "pds-a" } },
+    );
+    assert.equal(discardedEarly.status, 200, discardedEarly.text);
+    card = await earlyCard();
+    assert.match(card, /Not stored/);
+    assert.match(card, /type="password"/);
+  }
 
   // activateAuthority is refused with 409 AuthorityPhaseImportPending while import is pending
   const earlyActivate = await xrpcCall(
@@ -2490,6 +2636,148 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     bound: 1,
     unbound: 1,
   });
+
+  // --- PLC key rotation: the key is accepted, shown only as stored, and never echoed ---
+  const logged = [];
+  for (const level of ["log", "error", "warn"])
+    t.mock.method(console, level, (...args) => logged.push(args.join(" ")));
+  const pdsKey = await Secp256k1Keypair.create({ exportable: true });
+  const pdsKeyHex = Buffer.from(await pdsKey.export()).toString("hex");
+  const observed = [];
+  const rotationCall = async (method, name, options) => {
+    const response = await xrpcCall(bootstrapServer, method, name, options);
+    observed.push(response.text, JSON.stringify(response.headers));
+    return response;
+  };
+  const browser = {
+    cookie: cookieHeader(bootstrapSession.jar),
+    csrf: bootstrapSession.csrf,
+  };
+  const rotationBody = { hostId: "pds-a", privateKeyHex: pdsKeyHex };
+  assert.equal(
+    (
+      await rotationCall("GET", "getPdsKeyRotation", {
+        query: { hostId: "pds-a" },
+      })
+    ).status,
+    401,
+  );
+  for (const name of ["setPdsRotationKey", "discardPdsRotationKey"]) {
+    assert.equal(
+      (await rotationCall("POST", name, { body: rotationBody })).status,
+      401,
+      `${name} unauthenticated`,
+    );
+    assert.equal(
+      (
+        await rotationCall("POST", name, {
+          cookie: browser.cookie,
+          body: rotationBody,
+        })
+      ).status,
+      403,
+      `${name} missing csrf`,
+    );
+  }
+  const unrotated = await rotationCall("GET", "getPdsKeyRotation", {
+    auth: basic,
+    query: { hostId: "pds-a" },
+  });
+  assert.equal(unrotated.status, 200);
+  assert.deepEqual(
+    [
+      unrotated.json().rotation.state,
+      unrotated.json().rotation.keyStored,
+      unrotated.json().rotation.counts.pending,
+    ],
+    ["open", false, 2],
+  );
+  for (const privateKeyHex of [
+    "not-hex",
+    "0".repeat(64),
+    config.plcRotationKeyHex,
+  ]) {
+    const refused = await rotationCall("POST", "setPdsRotationKey", {
+      ...browser,
+      body: { hostId: "pds-a", privateKeyHex },
+    });
+    assert.equal(refused.status, 400, privateKeyHex.slice(0, 8));
+    assert.equal(refused.json().error, "InvalidRequest");
+  }
+  const stored = await rotationCall("POST", "setPdsRotationKey", {
+    ...browser,
+    body: rotationBody,
+  });
+  assert.equal(stored.status, 200);
+  assert.deepEqual(
+    [stored.json().rotation.keyStored, stored.json().rotation.publicKey],
+    [true, pdsKey.did()],
+  );
+  const rotationPage = async () =>
+    requestHost(bootstrapServer, {
+      path: "/admin/pds/pds-a",
+      headers: { cookie: browser.cookie },
+    });
+  let card = sectionByTestId(
+    (await rotationPage()).text,
+    "pds-key-rotation-card",
+  );
+  assert.match(card, /Stored/);
+  assert.ok(card.includes(pdsKey.did()));
+  assert.match(card, /type="password"/);
+
+  // The same operations through the page's forms redirect without the key.
+  const rotationForm = (path, fields) =>
+    requestHost(bootstrapServer, {
+      method: "POST",
+      path,
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: browser.cookie,
+      },
+      body: new URLSearchParams({ csrf: browser.csrf, ...fields }).toString(),
+    });
+  const discarded = await rotationForm(
+    "/admin/pds/pds-a/rotation-key-discard",
+    {},
+  );
+  assert.equal(discarded.status, 303);
+  observed.push(discarded.headers.location);
+  assert.match(discarded.headers.location, /[?&]notice=/);
+  card = sectionByTestId((await rotationPage()).text, "pds-key-rotation-card");
+  assert.match(card, /Not stored/);
+  assert.match(card, /discarded/);
+  const refusedForm = await rotationForm("/admin/pds/pds-a/rotation-key", {
+    privateKeyHex: "0".repeat(64),
+  });
+  observed.push(refusedForm.headers.location);
+  assert.match(refusedForm.headers.location, /[?&]error=/);
+  const storedForm = await rotationForm("/admin/pds/pds-a/rotation-key", {
+    privateKeyHex: pdsKeyHex,
+  });
+  observed.push(storedForm.headers.location);
+  assert.equal(storedForm.status, 303);
+  assert.match(storedForm.headers.location, /[?&]notice=/);
+  observed.push((await rotationPage()).text);
+  assert.match(
+    sectionByTestId(observed.at(-1), "pds-key-rotation-card"),
+    /Stored/,
+  );
+
+  // A host that was not imported has no rotation to take a key.
+  const wrongMode = await rotationCall("POST", "setPdsRotationKey", {
+    ...browser,
+    body: { hostId: "pds-c", privateKeyHex: pdsKeyHex },
+  });
+  assert.deepEqual(
+    [wrongMode.status, wrongMode.json().error],
+    [409, "PdsKeyRotationConflict"],
+  );
+  assert.ok(
+    !observed.some((text) => text.includes(pdsKeyHex)) &&
+      !logged.some((line) => line.includes(pdsKeyHex)),
+    "the submitted key appears in no response, page, redirect or log",
+  );
 
   const activated = await xrpcCall(
     bootstrapServer,

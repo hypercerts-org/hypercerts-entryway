@@ -38,6 +38,7 @@ import { mountBrandAssets } from "./ui/brand-assets.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
 import { createResendWebhookSettings } from "./database/drizzle/resend-webhook-settings.js";
+import { createPdsKeyRotationStore } from "./database/drizzle/pds-key-rotation.js";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
 import { readImportAccountInfos } from "./pds/import-account-infos.js";
 import { validateRegistryServingConfiguration } from "./pds/registry-serving-config.mjs";
@@ -265,6 +266,7 @@ export function createRegistryBootstrap({
       internalUrl,
       accounts,
     });
+  const keyRotation = createPdsKeyRotationStore(db, registryKeyring);
   const seedAdmin = async () => {
     if (config.adminSeedDid)
       await adminStore.seedInitialAdmin(config.adminSeedDid);
@@ -285,6 +287,7 @@ export function createRegistryBootstrap({
     keyStatus: () => pdsRegistryKeyStatus(db, registryKeyring),
     checks,
     pdsImport,
+    keyRotation,
     verifyPdsImportBatch,
     outboundCheck: (revision, password) =>
       checkPdsOutbound(revision, config.issuer, password, registryTargets),
@@ -344,6 +347,7 @@ export function createRegistryBootstrap({
     configFingerprint,
     adminStore,
     pdsImport,
+    keyRotation,
     verifyPdsImportBatch,
     seedAdmin,
   };

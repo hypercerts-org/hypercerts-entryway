@@ -71,6 +71,7 @@ const safeCodes = new Set([
   "PdsImportBatchConflict",
   "PdsImportCancelRefused",
   "PdsImportConflict",
+  "PdsKeyRotationConflict",
   "PdsImportCountExceeded",
   "PdsImportDigestMismatch",
   "PdsImportIncomplete",

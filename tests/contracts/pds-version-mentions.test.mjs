@@ -62,11 +62,6 @@ const allowed = [
     reason: "fixture: a drifted library version the drift check must reject",
   },
   {
-    file: "tests/contracts/pds-release-drift.test.mjs",
-    version: "0.4.601",
-    reason: "fixture: a bumped image tag the drift check must reject",
-  },
-  {
     file: "tests/support/incoming-isolation.test.mjs",
     version: "0.0.0",
     reason:
@@ -76,7 +71,7 @@ const allowed = [
     file: "tests/support/pds-image-profile.test.mjs",
     version: "0.0.0",
     reason:
-      "stub: a deliberately drifted staged library version the launcher must refuse",
+      "stub: a deliberately drifted library version the launcher must refuse",
   },
   {
     file: "docs/testing.md",
@@ -93,6 +88,108 @@ const allowed = [
     file: "docs/reuse-assessment.md",
     version: "0.5.34",
     reason: "the separately pinned standalone qualification image",
+  },
+  {
+    file: "src/features/account-settings/change-password-route.ts",
+    version: "0.6.0",
+    reason:
+      "behaviour of a 0.6.0 PDS host, which Entryway still serves; not a claim about the recorded release",
+  },
+  {
+    file: "src/features/external-migration/activate-arrival.ts",
+    version: "0.6.0",
+    reason:
+      "behaviour of a 0.6.0 PDS host, which Entryway still serves; not a claim about the recorded release",
+  },
+  {
+    file: "src/features/external-migration/provision-arrival.ts",
+    version: "0.6.0",
+    reason:
+      "behaviour of a 0.6.0 PDS host, which Entryway still serves; not a claim about the recorded release",
+  },
+  {
+    file: "src/pds/xrpc-response.ts",
+    version: "0.6.0",
+    reason:
+      "behaviour of a 0.6.0 PDS host, which Entryway still serves; not a claim about the recorded release",
+  },
+  {
+    file: "tests/contracts/kem-signed-moves.test.mjs",
+    version: "0.6.0",
+    reason:
+      "a fixture modelling a 0.6.0 PDS host's answer; not a claim about the recorded release",
+  },
+  {
+    file: "tests/contracts/public-return.test.mjs",
+    version: "0.6.0",
+    reason:
+      "a fixture modelling a 0.6.0 PDS host's answer; not a claim about the recorded release",
+  },
+  {
+    file: "tests/support/account-fixture.mjs",
+    version: "0.6.0",
+    reason:
+      "a fixture modelling a 0.6.0 PDS host's answer; not a claim about the recorded release",
+  },
+  {
+    file: "tests/support/helpers/incoming-arrival-fixture.mjs",
+    version: "0.6.0",
+    reason:
+      "a fixture modelling a 0.6.0 PDS host's answer; not a claim about the recorded release",
+  },
+  {
+    file: "tests/support/migration-fixture.mjs",
+    version: "0.6.0",
+    reason:
+      "a fixture modelling a 0.6.0 PDS host's answer; not a claim about the recorded release",
+  },
+  {
+    file: "tests/support/pds-reference-proof-fixture.mjs",
+    version: "0.6.0",
+    reason:
+      "a fixture modelling a 0.6.0 PDS host's answer; not a claim about the recorded release",
+  },
+  {
+    file: "tests/support/outgoing-moover-drivers.mjs",
+    version: "0.6.0",
+    reason:
+      "the outward MOOver preflight's managed-platform answers were recorded against 0.6.0 and are not re-recorded for the recorded release",
+  },
+  {
+    file: "tests/support/outgoing-moover-fork-surface.mjs",
+    version: "0.6.0",
+    reason:
+      "the outward MOOver preflight's managed-platform answers were recorded against 0.6.0 and are not re-recorded for the recorded release",
+  },
+  {
+    file: "tests/support/outgoing-moover-fork-surface.test.mjs",
+    version: "0.6.0",
+    reason:
+      "the outward MOOver preflight's managed-platform answers were recorded against 0.6.0 and are not re-recorded for the recorded release",
+  },
+  {
+    file: "tests/support/outgoing-moover-legs.test.mjs",
+    version: "0.6.0",
+    reason:
+      "the outward MOOver preflight's managed-platform answers were recorded against 0.6.0 and are not re-recorded for the recorded release",
+  },
+  {
+    file: "docs/incoming-migration.md",
+    version: "0.6.0",
+    reason:
+      "a statement about the 0.6.0 platform the described test or analysis ran on; not re-verified for the recorded release",
+  },
+  {
+    file: "docs/reuse-assessment.md",
+    version: "0.6.0",
+    reason:
+      "a statement about the 0.6.0 platform the described test or analysis ran on; not re-verified for the recorded release",
+  },
+  {
+    file: "docs/testing.md",
+    version: "0.6.0",
+    reason:
+      "a statement about the 0.6.0 platform the described test or analysis ran on; not re-verified for the recorded release",
   },
   ...kemFakeFiles.map((file) => ({
     file,

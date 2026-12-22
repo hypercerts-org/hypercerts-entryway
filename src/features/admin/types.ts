@@ -8,7 +8,14 @@ import type {
   PdsImportStatus,
 } from "../../database/pds-import.port.js";
 
+import type {
+  KeyRotationException,
+  PdsKeyRotationStatus,
+} from "../../database/pds-key-rotation.port.js";
+
 export type {
+  KeyRotationException,
+  PdsKeyRotationStatus,
   PdsImportCounts,
   PdsImportSession,
   PdsImportState,

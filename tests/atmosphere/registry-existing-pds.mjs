@@ -485,9 +485,6 @@ async function runOnboardStage() {
     deactivated: 1,
     confirmed: 3,
     unconfirmed: 1,
-    skippedTakedown: 0,
-    skippedDeleting: 0,
-    skippedInvalid: 0,
   });
   await verifyExportArtifact("pds2", {
     total: 2,
@@ -495,9 +492,6 @@ async function runOnboardStage() {
     deactivated: 0,
     confirmed: 1,
     unconfirmed: 1,
-    skippedTakedown: 0,
-    skippedDeleting: 0,
-    skippedInvalid: 0,
   });
 
   await onboardSingleExistingHost({
@@ -1457,6 +1451,95 @@ async function verifyNewSignupPlacement({ browser, config }) {
   console.log("verify: new signup after enabling hosts placed on default pds3");
 }
 
+// Enters pds2's PLC rotation key and waits for Entryway to add its own keys to
+// every imported account. pds3 is given no key, so alice keeps being refused
+// (see verifyAlice).
+async function verifyPds2KeyRotation({ config, hostsMeta, seed }) {
+  const auth = adminAuthHeader(config.adminPassword);
+  const stored = await adminXrpc(config.issuer, auth, "setPdsRotationKey", {
+    body: {
+      hostId: "pds2",
+      privateKeyHex: hostsMeta.pds2.rotationKeyHex,
+    },
+  });
+  assert.equal(stored.status, 200, `setPdsRotationKey: ${stored.status}`);
+  assert.equal(
+    stored.text.includes(hostsMeta.pds2.rotationKeyHex),
+    false,
+    "the rotation key must never be echoed",
+  );
+  assert.equal(stored.body.rotation.keyStored, true);
+
+  const deadline = Date.now() + 120_000;
+  let rotation;
+  for (;;) {
+    const status = await adminXrpc(config.issuer, auth, "getPdsKeyRotation", {
+      method: "GET",
+      params: { hostId: "pds2" },
+    });
+    assert.equal(status.status, 200);
+    rotation = status.body.rotation;
+    if (rotation.state === "complete") break;
+    assert.ok(
+      Date.now() < deadline,
+      `pds2 key rotation did not complete: ${JSON.stringify({ counts: rotation.counts, exceptions: rotation.exceptions })}`,
+    );
+    await delay(2_000);
+  }
+  assert.equal(rotation.keyStored, false, "the key is deleted on completion");
+  assert.deepEqual(rotation.counts, {
+    pending: 0,
+    verified: 2,
+    excluded: 0,
+    blocked: 0,
+  });
+
+  assert.ok(config.plcRecoveryKeyDid && config.plcRotationKeyDid);
+  for (const account of [seed.bob2, seed.eve]) {
+    const log = await fetchJson(
+      new URL(`/${account.did}/log`, config.plcUrl).href,
+    );
+    assert.equal(log.status, 200);
+    const original = log.body[0].rotationKeys;
+    assert.deepEqual(log.body.at(-1).rotationKeys, [
+      ...original,
+      config.plcRecoveryKeyDid,
+      config.plcRotationKeyDid,
+    ]);
+  }
+
+  // Entryway can now sign for a rotated account.
+  const session = await xrpcCall(
+    config.issuer,
+    "com.atproto.server.createSession",
+    {
+      method: "POST",
+      body: { identifier: seed.bob2.handle, password: seed.bob2.password },
+    },
+  );
+  assert.equal(session.status, 200, `createSession: ${session.status}`);
+  const renamed = `br${seed.runTag}.entryway.atmosbox.test`;
+  const update = await xrpcCall(
+    config.issuer,
+    "com.atproto.identity.updateHandle",
+    {
+      method: "POST",
+      token: session.body.accessJwt,
+      body: { handle: renamed },
+    },
+  );
+  assert.equal(
+    update.status,
+    200,
+    `updateHandle: ${JSON.stringify(update.body)}`,
+  );
+  const doc = await fetchJson(new URL(`/${seed.bob2.did}`, config.plcUrl).href);
+  assert.ok(doc.body.alsoKnownAs.includes(`at://${renamed}`));
+  console.log(
+    "verify: pds2 PLC key rotation completed and handle change signed",
+  );
+}
+
 async function runVerify() {
   const config = await readJson(SERVICE_CONFIG_PATH);
   const hostsMeta = await readJson(join(STATE_DIR, "hosts-meta.json"));
@@ -1473,6 +1556,7 @@ async function runVerify() {
     await verifyCarol({ browser, config, hostsMeta, seed });
     await verifyDave({ browser, config, hostsMeta, seed });
     await verifyEve({ browser, config, hostsMeta, seed });
+    await verifyPds2KeyRotation({ config, hostsMeta, seed });
     await verifyNewSignupPlacement({ browser, config });
   } finally {
     await browser.close();

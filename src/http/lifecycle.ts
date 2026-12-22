@@ -158,6 +158,8 @@ export function createLifecycle({
     initialize() {
       initialized = true;
     },
+    /** Whether this process is stopping or withdrawing: long work should end between steps. */
+    isLeaving: leaving,
     beginDrain() {
       draining = true;
     },

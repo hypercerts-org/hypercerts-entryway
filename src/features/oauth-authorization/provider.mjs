@@ -145,7 +145,6 @@ export async function createOAuth({
     },
     metadata: { protected_resources: [] },
     inviteCodeRequired: Boolean(config.inviteCodeRequired),
-    availableUserDomains: config.handleDomains,
     safeFetch: clientFetch,
     async getClientInfo(clientId) {
       return { isTrusted: await isTrustedClient(clientId) };

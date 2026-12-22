@@ -21,6 +21,11 @@ import {
 import { createRetainedSourceKeyLookup } from "./plc/retained-source-key.js";
 import { createCustodyInventoryStorage } from "./database/drizzle/migration-custody.js";
 import { Secp256k1MigrationPlcSigner } from "./plc/signing.js";
+import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
+import {
+  HANDLE_DOMAINS_SETTING,
+  resolveHandleDomains,
+} from "./accounts/handle-domains.js";
 import { createAccountStorage } from "./database/drizzle/account-storage.js";
 import { createAccountPrimitives } from "./accounts/primitives.mjs";
 import { createRegistration } from "./features/account-registration/create-account.js";
@@ -70,6 +75,13 @@ export async function createAccounts({
     placementClaimVerifier(placement, ownership),
   );
   const custody = createCustodyInventoryStorage(db);
+  const settings = createRuntimeSettingsStore(db);
+  // Read on each use so an Admin change applies on every node without a restart.
+  const handleDomains = async () =>
+    resolveHandleDomains(
+      await settings.getSetting(HANDLE_DOMAINS_SETTING),
+      config.handleDomains,
+    );
   const shared = createAccountPrimitives({
     db,
     config,
@@ -78,6 +90,7 @@ export async function createAccounts({
     placement,
     registryVerifier,
     registryTransport,
+    handleDomains,
   });
   const observeCustody = async (did) => {
     const observation = await readCustodyObservation(

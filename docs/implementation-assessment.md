@@ -68,4 +68,4 @@ Local checks do not qualify full disaster recovery, throughput limits, zero-down
 
 ## Preserved protocol contracts
 
-Existing password APIs, app-password APIs, and email proofs remain active protocol behavior. The reference PDS and upstream OAuth provider implementations remain unchanged outside the staged test-profile port of upstream PDS PR #5831.
+Existing password APIs, app-password APIs, and email proofs remain active protocol behavior. The reference PDS and upstream OAuth provider implementations remain unchanged.

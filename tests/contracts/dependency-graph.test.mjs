@@ -18,8 +18,12 @@ const lock = read("package-lock.json");
 const reviewedDuplicates = {
   "@atproto/common": "pre-existing; under @did-plc/* only",
   "@atproto/crypto": "pre-existing; under @did-plc/* only",
-  "@atproto/lex-json":
-    "one version nested under each consumer because @atproto/pds holds the root slot; JSON values only, no class crosses",
+  "@atproto/jwk":
+    "oauth-types nests a newer copy beside the root one because the recorded @atproto/pds needs the newer oauth-types; it validates JSON key objects, and no class instance crosses",
+  "@atproto/lex-cbor":
+    "lex-resolver and its siblings nest a newer copy beside the root one because the recorded @atproto/pds needs it; they encode and decode bytes, and no class instance crosses",
+  "@atproto/repo":
+    "lex-resolver nests a newer copy beside the root one because the recorded @atproto/pds needs it; Entryway's own repository code uses only the root copy",
   "@atproto/oauth-resolver":
     "one version nested under oauth-client and oauth-provider; each resolves internally, no instance crosses",
   jose: "pre-existing nested copy",

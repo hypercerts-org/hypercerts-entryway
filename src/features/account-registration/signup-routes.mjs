@@ -8,6 +8,7 @@ import {
   HANDLE_GENERATION_FAILED_MESSAGE,
   assignHandle,
   effectiveHandleMode,
+  hostedHandleDomain,
   generateAvailableHandle,
   isHandleGenerationFailure,
 } from "./handle-selection.mjs";
@@ -112,7 +113,6 @@ export function mountSignupRoutes({
   flows,
   signupForm,
   authenticated,
-  handleDomain,
   defaultHandleMode,
 }) {
   const { getFlow, pageForFlow, guarded, form, loadBrowser, readFlow } = flows;
@@ -171,8 +171,12 @@ export function mountSignupRoutes({
     }
     // Nobody types a handle in `random` mode, so there is nothing to look up.
     if (
-      (await effectiveHandleMode({ flow, config, defaultHandleMode })) ===
-      "random"
+      (await effectiveHandleMode({
+        flow,
+        config,
+        accounts,
+        defaultHandleMode,
+      })) === "random"
     )
       return res.status(403).json({ error: "HandleChoiceNotOffered" });
     const handle =
@@ -182,7 +186,12 @@ export function mountSignupRoutes({
     if (!HANDLE_QUERY.test(handle))
       return res.status(400).json({ error: "InvalidHandle" });
     try {
-      await accounts.validateHandle(withHandleDomain(handle, handleDomain));
+      await accounts.validateHandle(
+        withHandleDomain(
+          handle,
+          await hostedHandleDomain({ config, accounts }),
+        ),
+      );
       return res.json({ available: true });
     } catch (error) {
       // Taken, claimed and reserved handles all answer the same way, so the
@@ -204,8 +213,12 @@ export function mountSignupRoutes({
       const { flow, browser } = await getFlow(req, res);
       await assertVerifiedSignup(req, flow);
       if (
-        (await effectiveHandleMode({ flow, config, defaultHandleMode })) !==
-        "picker-with-random"
+        (await effectiveHandleMode({
+          flow,
+          config,
+          accounts,
+          defaultHandleMode,
+        })) !== "picker-with-random"
       )
         throw new InvalidRequestError(
           "Random handles are not offered for this sign-in",
@@ -269,8 +282,12 @@ export function mountSignupRoutes({
       if (
         !existing &&
         !savedIntent &&
-        (await effectiveHandleMode({ flow, config, defaultHandleMode })) ===
-          "random"
+        (await effectiveHandleMode({
+          flow,
+          config,
+          accounts,
+          defaultHandleMode,
+        })) === "random"
       ) {
         try {
           assignedHandle = await assignHandle(assignment);
@@ -287,7 +304,7 @@ export function mountSignupRoutes({
         body: req.body,
         accounts,
         registrationIdentity,
-        handleDomain,
+        handleDomain: await hostedHandleDomain({ config, accounts }),
         assignedHandle,
       });
       if (!input.pdsId) {

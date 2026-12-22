@@ -16,6 +16,9 @@
     resendWebhook?: AdminResendWebhookStatus;
     handleModes: readonly HandleMode[];
     defaultHandleMode: HandleMode;
+    handleDomains?: string[];
+    configuredHandleDomains?: string[];
+    handleDomainsStored?: boolean;
     otpLength?: number;
     otpCharset?: "numeric" | "alphanumeric";
   }
@@ -29,6 +32,9 @@
     resendWebhook = { enabled: false, configured: false },
     handleModes,
     defaultHandleMode,
+    handleDomains = [],
+    configuredHandleDomains = [],
+    handleDomainsStored = false,
     otpLength = 8,
     otpCharset = "numeric",
   }: Props = $props();
@@ -120,6 +126,41 @@
     />
     <div class="admin-form-actions">
       <Button type="submit">Save allowed domains</Button>
+    </div>
+  </form>
+</section>
+
+<section class="admin-card" aria-labelledby="handle-domains-heading">
+  <h2 id="handle-domains-heading">Handle Domains</h2>
+  <p class="muted">
+    New accounts and handle changes may use these domains; the first is the
+    default at sign-up. Point wildcard DNS and TLS for a new domain at Entryway
+    before adding it. Removing a domain does not change handles already in use.
+    Leave blank to use the configured default.
+  </p>
+  <p>
+    Current domains:
+    <strong data-testid="handle-domains-status">
+      {handleDomains.join(", ")}
+    </strong>
+    {#if !handleDomainsStored}
+      (configured default)
+    {:else}
+      (configured default: {configuredHandleDomains.join(", ")})
+    {/if}
+  </p>
+  <form method="post" action="/admin/clients/handle-domains" class="admin-form">
+    <input type="hidden" name="csrf" value={csrf} />
+    <label for="handle-domains">Handle domains</label>
+    <Input
+      id="handle-domains"
+      name="domains"
+      type="text"
+      value={handleDomains.join(", ")}
+      placeholder=".users.example.org"
+    />
+    <div class="admin-form-actions">
+      <Button type="submit">Save handle domains</Button>
     </div>
   </form>
 </section>

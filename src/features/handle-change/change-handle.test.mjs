@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fixture, alice } from "../../../tests/support/account-fixture.mjs";
 import { PlcError } from "../../../dist/src/plc/errors.js";
+import { createRuntimeSettingsStore } from "../../../dist/src/database/drizzle/runtime-settings-store.js";
 
 test("handle callback failure is journaled and reconciliation completes without a second PLC mutation", async (t) => {
   let fail = true,
@@ -44,6 +45,34 @@ test("handle callback failure is journaled and reconciliation completes without 
       "get",
     ),
     undefined,
+  );
+});
+test("replacing the handle domains does not strand a pending handle change", async (t) => {
+  let fail = true;
+  const { accounts, db, recover } = await fixture(t, ({ method }) => {
+    if (method === "com.atproto.admin.updateAccountHandle" && fail)
+      return { status: 503, body: { error: "Unavailable" } };
+  });
+  const a = await accounts.create(alice);
+  accounts.plcClient.sendOperation = async () => {};
+  await assert.rejects(
+    accounts.updateHandle(a.did, "renamed.entryway.atmosbox.test"),
+  );
+  await createRuntimeSettingsStore(db).updateSettings(
+    { serviceHandleDomains: [".other.example.org"] },
+    null,
+  );
+  fail = false;
+  await recover(a.did);
+  assert.equal((await accounts.reconcile())[0].status, "complete");
+  assert.equal(
+    (await accounts.get(a.did)).handle,
+    "renamed.entryway.atmosbox.test",
+  );
+  // The removed domain no longer admits new handles.
+  await assert.rejects(
+    accounts.updateHandle(a.did, "again.entryway.atmosbox.test"),
+    { error: "InvalidHandle" },
   );
 });
 test("pending handle claims prevent two users publishing the same hosted handle", async (t) => {
