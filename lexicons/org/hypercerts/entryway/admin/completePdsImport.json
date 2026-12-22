@@ -47,6 +47,10 @@
           "name": "PdsImportIncomplete"
         },
         {
+          "name": "PdsRotationKeyRequired",
+          "description": "No PLC rotation key is stored for the host. Store one with setPdsRotationKey, then complete the import again."
+        },
+        {
           "name": "InvalidCsrf",
           "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
         }

@@ -10,6 +10,7 @@ import {
   effectiveHandleMode,
   generateAvailableHandle,
   isHandleGenerationFailure,
+  submittedHandleDomain,
 } from "./handle-selection.mjs";
 
 // A handle taken between assigning and creating is replaced this many times.
@@ -112,7 +113,6 @@ export function mountSignupRoutes({
   flows,
   signupForm,
   authenticated,
-  handleDomain,
   defaultHandleMode,
 }) {
   const { getFlow, pageForFlow, guarded, form, loadBrowser, readFlow } = flows;
@@ -171,8 +171,12 @@ export function mountSignupRoutes({
     }
     // Nobody types a handle in `random` mode, so there is nothing to look up.
     if (
-      (await effectiveHandleMode({ flow, config, defaultHandleMode })) ===
-      "random"
+      (await effectiveHandleMode({
+        flow,
+        config,
+        accounts,
+        defaultHandleMode,
+      })) === "random"
     )
       return res.status(403).json({ error: "HandleChoiceNotOffered" });
     const handle =
@@ -181,8 +185,15 @@ export function mountSignupRoutes({
         : "";
     if (!HANDLE_QUERY.test(handle))
       return res.status(400).json({ error: "InvalidHandle" });
+    const domain = await submittedHandleDomain({
+      submitted: req.query.domain,
+      config,
+      accounts,
+    });
+    if (domain === null)
+      return res.json({ available: false, reason: "invalid" });
     try {
-      await accounts.validateHandle(withHandleDomain(handle, handleDomain));
+      await accounts.validateHandle(withHandleDomain(handle, domain));
       return res.json({ available: true });
     } catch (error) {
       // Taken, claimed and reserved handles all answer the same way, so the
@@ -204,8 +215,12 @@ export function mountSignupRoutes({
       const { flow, browser } = await getFlow(req, res);
       await assertVerifiedSignup(req, flow);
       if (
-        (await effectiveHandleMode({ flow, config, defaultHandleMode })) !==
-        "picker-with-random"
+        (await effectiveHandleMode({
+          flow,
+          config,
+          accounts,
+          defaultHandleMode,
+        })) !== "picker-with-random"
       )
         throw new InvalidRequestError(
           "Random handles are not offered for this sign-in",
@@ -269,8 +284,12 @@ export function mountSignupRoutes({
       if (
         !existing &&
         !savedIntent &&
-        (await effectiveHandleMode({ flow, config, defaultHandleMode })) ===
-          "random"
+        (await effectiveHandleMode({
+          flow,
+          config,
+          accounts,
+          defaultHandleMode,
+        })) === "random"
       ) {
         try {
           assignedHandle = await assignHandle(assignment);
@@ -278,6 +297,23 @@ export function mountSignupRoutes({
           if (!isHandleGenerationFailure(error)) throw error;
           return await retryPage(res, flow, browser, error.status);
         }
+      }
+      const handleDomain = await submittedHandleDomain({
+        submitted: req.body.handleDomain,
+        config,
+        accounts,
+      });
+      // The page being submitted showed a domain that is no longer hosted.
+      if (
+        handleDomain === null &&
+        !existing &&
+        !savedIntent &&
+        !assignedHandle
+      ) {
+        const { title, body, policy } = await signupForm(flow, browser, {
+          error: "The handle domain changed. Check the handle and try again.",
+        });
+        return pageForFlow(res, title, body, flow, 409, policy);
       }
       const input = await registrationInput({
         db,
@@ -307,7 +343,17 @@ export function mountSignupRoutes({
         try {
           row = await accounts.create(input);
         } catch (error) {
-          if (
+          // The domain list changed after the page showed this handle: it is
+          // replaced, and the form shows the replacement before anything is
+          // created under it.
+          if (assignedHandle && error?.error === "InvalidHandle") {
+            try {
+              await assignHandle({ ...assignment, replacing: assignedHandle });
+            } catch (failure) {
+              if (!isHandleGenerationFailure(failure)) throw failure;
+              return await retryPage(res, flow, browser, failure.status);
+            }
+          } else if (
             assignedHandle &&
             error?.error === "HandleNotAvailable" &&
             attempt < ASSIGNED_HANDLE_ATTEMPTS

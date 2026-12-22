@@ -7,47 +7,6 @@ import { pathToFileURL } from "node:url";
 const DIGEST_REFERENCE = /^[^@\s]+@(sha256:[0-9a-f]{64})$/;
 const EXACT_VERSION = /^\d+\.\d+\.\d+$/;
 
-/** The `image:` of one service in an AiaB compose file, without a YAML parser. */
-export function parseComposeImage(composeText, service = "pds") {
-  let servicesIndent = -1;
-  let serviceIndent = -1;
-  for (const line of composeText.split(/\r?\n/)) {
-    if (/^\s*(#.*)?$/.test(line)) continue;
-    const indent = line.length - line.trimStart().length;
-    const body = line.trim();
-    if (servicesIndent < 0) {
-      if (indent === 0 && body === "services:") servicesIndent = 0;
-      continue;
-    }
-    if (indent <= servicesIndent) break;
-    if (serviceIndent < 0) {
-      if (body === `${service}:`) serviceIndent = indent;
-      continue;
-    }
-    if (indent <= serviceIndent) {
-      if (body !== `${service}:`) break;
-      continue;
-    }
-    const match =
-      /^image:\s*(?:"([^"]+)"|'([^']+)'|([^\s#]+))\s*(?:#.*)?$/.exec(body);
-    if (match) return match[1] ?? match[2] ?? match[3];
-  }
-  throw new Error(`No image for service ${service} in the compose file`);
-}
-
-/** Fails unless the record's image is exactly the pinned checkout's image. */
-export function assertRecordMatchesCompose(record, composeText) {
-  if (!DIGEST_REFERENCE.test(record.image ?? "")) {
-    throw new Error("Release record image is not a digest-pinned reference");
-  }
-  const pinned = parseComposeImage(composeText);
-  if (pinned !== record.image) {
-    throw new Error(
-      `Release record image ${record.image} differs from the pinned AiaB compose/pds.yaml image ${pinned}`,
-    );
-  }
-}
-
 /**
  * The @atproto/pds version the image's service wrapper depends on, from its
  * /app/package.json. The wrapper pins it exactly.
@@ -70,24 +29,18 @@ export function assertImageVersionMatchesRecord(record, packageText) {
 }
 
 /**
- * Whether a container was created from its expected image. A daemon reports
- * either the image ID or, with the containerd image store, its digest. The
- * recorded image's digest is accepted only for hosts that run the recorded
- * image; the staged pds1 must run the staged image's own ID, so a container
- * still on the recorded image cannot pass for it.
+ * Whether a container was created from the recorded image. A daemon reports
+ * either the image ID or, with the containerd image store, its digest.
  */
 export function assertContainerUsesImage(
   record,
-  { name, containerImage, imageId, staged = false },
+  { name, containerImage, imageId },
 ) {
-  const reference = staged ? record.stagedImage : record.image;
-  const digest = DIGEST_REFERENCE.exec(reference ?? "")?.[1];
+  const digest = DIGEST_REFERENCE.exec(record.image ?? "")?.[1];
   const accepted = new Set([imageId, digest].filter(Boolean));
   if (!containerImage || !accepted.has(containerImage)) {
     throw new Error(
-      staged
-        ? `${name} runs image ${containerImage || "(unknown)"}, not the staged image ${imageId}`
-        : `${name} runs image ${containerImage || "(unknown)"}, not the recorded ${record.image}`,
+      `${name} runs image ${containerImage || "(unknown)"}, not the recorded ${record.image}`,
     );
   }
 }
@@ -112,9 +65,8 @@ const read = (path) => readFileSync(path, "utf8");
 const readRecord = (path) => JSON.parse(read(path));
 
 // Commands (arguments after the record path):
-//   record-vs-pin <compose/pds.yaml>
 //   image-version <package.json>
-//   container <name> <container-image> <image-id> [staged]
+//   container <name> <container-image> <image-id>
 //   same-version <name>=<package.json> ...
 // The entry check compares real paths so a symlinked or percent-encoded path
 // cannot skip the checks and exit 0.
@@ -124,18 +76,11 @@ if (
 ) {
   const [command, recordPath, ...rest] = process.argv.slice(2);
   const record = readRecord(recordPath);
-  if (command === "record-vs-pin") {
-    assertRecordMatchesCompose(record, read(rest[0]));
-  } else if (command === "image-version") {
+  if (command === "image-version") {
     assertImageVersionMatchesRecord(record, read(rest[0]));
   } else if (command === "container") {
-    const [name, containerImage, imageId, role] = rest;
-    assertContainerUsesImage(record, {
-      name,
-      containerImage,
-      imageId,
-      staged: role === "staged",
-    });
+    const [name, containerImage, imageId] = rest;
+    assertContainerUsesImage(record, { name, containerImage, imageId });
   } else if (command === "same-version") {
     const versions = Object.fromEntries(
       rest.map((pair) => {

@@ -4,7 +4,7 @@ Lexicon schemas for the XRPC methods that Entryway itself defines. Each file's p
 
 | Namespace                             | Methods                                                          | Served by                                                                                                                                                      |
 | ------------------------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `org.hypercerts.entryway.admin.*`     | 13 queries and 27 procedures, plus shared objects in `defs.json` | `src/features/admin/xrpc-routes.ts`; `reconcile` in `src/http/xrpc-routes.mjs`; `registerScopeReference` in `src/features/oauth-authorization/xrpc-routes.mjs` |
+| `org.hypercerts.entryway.admin.*`     | 14 queries and 29 procedures, plus shared objects in `defs.json` | `src/features/admin/xrpc-routes.ts`; `reconcile` in `src/http/xrpc-routes.mjs`; `registerScopeReference` in `src/features/oauth-authorization/xrpc-routes.mjs` |
 | `org.hypercerts.entryway.signup.*`    | `requestCode`                                                    | `src/features/account-registration/xrpc-routes.mjs`                                                                                                            |
 | `org.hypercerts.entryway.migration.*` | `requestMigration`, `getStatus`                                  | `src/features/pds-migration/xrpc-routes.mjs`                                                                                                                   |
 
@@ -28,6 +28,7 @@ Conventions:
 - **Optional versus nullable.** A property the server always sends is `required`; one that may have no value is also in `nullable` and is sent as `null`. A property that is only sometimes sent (for example `errors` on a drain run, which start and cancel answers omit) is neither.
 - **Enumerations** use `knownValues`, so a new value does not break an existing client.
 - **Open objects.** Lexicon objects accept undeclared properties, so these schemas do not replace the strict validation in `src/features/admin/operations.ts` (exact key sets, identifier patterns, `const true` confirmations).
+- **No private signing keys in requests.** `setPdsRotationKey` takes a `keyRef` that names a server-side file, never the private key. (Other methods do take secrets, such as host credentials and the webhook signing secret; those are never returned or logged.)
 - **Patterns Lexicon cannot express** are stated in descriptions: `hostId` is `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`; digests are 64 lowercase hexadecimal characters; ids are lowercase UUIDs.
 - **Runtime settings.** A `runtimeSetting`'s `value` can be any JSON value and is not declared, because Lexicon has no type for one; `updateRuntimeSettings` takes `settings` as `unknown`.
 - **Import conflicts.** `importPdsAccountBatch` answers `PdsImportVerificationFailed` and `PdsImportBatchConflict` with a `mismatches` or `conflicts` array of `importDiagnostic` items next to `error` and `message`.
@@ -41,6 +42,6 @@ Conventions:
 The documents are hand-maintained; nothing generates TypeScript types from them, and `src/features/admin/types.ts` remains separate.
 
 - `tests/contracts/lexicons.test.mjs` parses every document with `@atproto/lexicon`'s strict `parseLexiconDoc` (the grammar its own tools apply, which `Lexicons.add` does not enforce; for example, no inline objects as properties or array items), checks each path against its id, checks that the documents describe exactly the `org.hypercerts.entryway.*` routes the application mounts (name and query or procedure), and checks that every named error reaches clients under that name (`src/logging/request-event.ts` replaces any code it does not list with `RequestFailed`).
-- `tests/contracts/admin-interface.test.mjs` checks the parameters, input and output of every successful administrator XRPC call, and the error name of every failed one, against these documents. It exercises 38 of the 40 `admin` methods; `reconcile` and `registerScopeReference` are called by the live contract suites.
+- `tests/contracts/admin-interface.test.mjs` checks the parameters, input and output of every successful administrator XRPC call, and the error name of every failed one, against these documents. It exercises 41 of the 43 `admin` methods; `reconcile` and `registerScopeReference` are called by the live contract suites.
 
 To add or change a method, edit its document, change the route, and make sure a test in that file calls it. A route with no document, or an answer that does not match its document, fails that file.

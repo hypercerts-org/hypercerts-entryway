@@ -31,6 +31,7 @@ async function admissionFixture(required = true) {
     ...registryAccountResources(f.registryFixture.placement),
     registryVerifier: f.registryFixture.seeded.verifier,
     get: (value) => f.accounts.get(value),
+    assertHandleNotReserved: async () => {},
     plcSigner: { publicKey: () => hotKey.did() },
   };
   const invites = await createInvites({ db: f.db, config, accounts });

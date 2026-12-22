@@ -164,8 +164,9 @@ require_state() {
   test -f state/manifest.json && test -f compose.yaml || { echo 'Run ./tests/local.sh prepare first' >&2; exit 2; }
   guard_project
 }
-# Reference PDS drift checks (layers 2 and 3); the pure rules live in
-# tests/atmosphere/pds-release.mjs. Under ENTRYWAY_LATE_CUTOVER=1 pds1 is checked against the staged build instead.
+# Reference PDS drift checks: the pulled images and the running containers are
+# compared with the record (install.py has already put the recorded image into
+# the stack files); the pure rules live in tests/atmosphere/pds-release.mjs.
 pds_release_record="$root/tests/atmosphere/pds-release.json"
 pds_release() { node "$root/tests/atmosphere/pds-release.mjs" "$1" "$pds_release_record" "${@:2}"; }
 pds_release_hosts() {
@@ -188,43 +189,14 @@ verify_pds_release_image() {
   rm -rf "$scratch"
   return $result
 }
-# The late-cutover profile's pds1 image: the prebuilt, digest-pinned staged PDS
-# image recorded in pds-release.json (carrying the #5831 port on 0.6.0).
-staged_pds_image() { node -p 'require(process.argv[1]).stagedImage' "$pds_release_record"; }
-verify_staged_pds_image() {
-  local staged scratch container copied result
-  staged=$(staged_pds_image) || return 1
-  docker --context "$DOCKER_CONTEXT" image inspect "$staged" > /dev/null 2>&1 || docker --context "$DOCKER_CONTEXT" pull --quiet "$staged" > /dev/null || return 1
-  scratch=$(mktemp -d) || return 1
-  container=$(docker --context "$DOCKER_CONTEXT" create "$staged" true) || { rm -rf "$scratch"; return 1; }
-  copied=0
-  docker --context "$DOCKER_CONTEXT" cp "$container:/app/package.json" "$scratch/package.json" > /dev/null || copied=1
-  docker --context "$DOCKER_CONTEXT" rm "$container" > /dev/null || copied=1
-  result=1
-  [[ $copied == 0 ]] && { pds_release image-version "$scratch/package.json" && result=0; }
-  rm -rf "$scratch"
-  return $result
-}
-# Every PDS container resolves to its expected image (pds1 in the late-cutover
-# profile runs the prebuilt staged image) and reports the recorded library version.
+# Every PDS container resolves to the recorded image and reports the recorded library version.
 verify_pds_release_running() {
-  local image image_id staged staged_id='' host expected role scratch result=0 pairs=()
+  local image image_id host scratch result=0 pairs=()
   image=$(node -p 'require(process.argv[1]).image' "$pds_release_record") || return 1
   image_id=$(docker --context "$DOCKER_CONTEXT" image inspect "$image" --format '{{.Id}}') || return 1
-  # Only the late-cutover profile runs the staged image; other profiles never inspect it.
-  if [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 ]]; then
-    staged=$(staged_pds_image) || return 1
-    staged_id=$(docker --context "$DOCKER_CONTEXT" image inspect "$staged" --format '{{.Id}}') || return 1
-  fi
   scratch=$(mktemp -d) || return 1
   while IFS= read -r host; do
-    expected=$image_id
-    role=recorded
-    if [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 && "$host" == pds1 ]]; then
-      expected=$staged_id
-      role=staged
-    fi
-    pds_release container "$host" "$(docker --context "$DOCKER_CONTEXT" inspect "${project}-${host}-1" --format '{{.Image}}')" "$expected" "$role" || result=1
+    pds_release container "$host" "$(docker --context "$DOCKER_CONTEXT" inspect "${project}-${host}-1" --format '{{.Image}}')" "$image_id" || result=1
     # _health.version is the image wrapper's distribution string, so read the library from each container.
     docker --context "$DOCKER_CONTEXT" cp "${project}-${host}-1:/app/package.json" "$scratch/$host.json" > /dev/null || result=1
     pairs+=("$host=$scratch/$host.json")
@@ -317,7 +289,7 @@ assert_entryway_ready() {
   compose exec -T entryway node -e 'fetch("http://localhost:3000/_readyz",{signal:AbortSignal.timeout(10000)}).then((r)=>{console.log("readyz="+r.status);process.exit(r.status===200?0:1)}).catch(()=>{console.log("readyz=unreachable");process.exit(1)})'
 }
 migration_command() { compose exec -T entryway node tests/support/external-migration.mjs "$@"; }
-# Test operators promote the pinned staged image through the registry successor flow.
+# Test operators promote the host through the registry successor flow.
 promote_staged_incoming_host() {
   if [[ "${ENTRYWAY_INCOMING_RESTART:-0}" == 1 ]]; then
     guard_incoming_owner state || return 75
@@ -437,7 +409,7 @@ case "$command" in
     sweep_departure_helpers || sweep_status=$?
     (( sweep_status != 2 )) || { echo "A helper container survived; preserved $release_owner" >&2; exit 1; }
     (( sweep_status == 0 )) || { echo "A helper container leaked and was removed; preserved $release_owner" >&2; exit 1; }
-    for tag in "$project:local" "$project-late-cutover-pds:local" "$project-browser:local" "$project-pds-moover:local" "$project-entryway-browser-client:latest" "$project-entryway-oauth-web-app:latest"; do
+    for tag in "$project:local" "$project-browser:local" "$project-pds-moover:local" "$project-entryway-browser-client:latest" "$project-entryway-oauth-web-app:latest"; do
       existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { echo "Image query failed: $tag; preserved $release_owner" >&2; exit 1; }
       if [[ -n "$existing" ]]; then docker --context "$DOCKER_CONTEXT" image rm "$tag" || { echo "Image tag could not be removed: $tag; preserved $release_owner" >&2; exit 1; }; fi
       existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { echo "Image query failed: $tag; preserved $release_owner" >&2; exit 1; }
@@ -742,7 +714,7 @@ JS
         existing=$(docker --context "$DOCKER_CONTEXT" "$resource" ls "${args[@]}" -q --filter "label=com.docker.compose.project=$SANDBOX_PROJECT") || { rm -rf -- "$temp"; exit 1; }
         [[ -z "$existing" ]] || { echo 'Fresh managed-return project already has resources' >&2; rm -rf -- "$temp"; exit 1; }
       done
-      for tag in "$SANDBOX_PROJECT:local" "$SANDBOX_PROJECT-late-cutover-pds:local" "$SANDBOX_PROJECT-browser:local" "$SANDBOX_PROJECT-pds-moover:local" "$SANDBOX_PROJECT-entryway-browser-client:latest" "$SANDBOX_PROJECT-entryway-oauth-web-app:latest"; do
+      for tag in "$SANDBOX_PROJECT:local" "$SANDBOX_PROJECT-browser:local" "$SANDBOX_PROJECT-pds-moover:local" "$SANDBOX_PROJECT-entryway-browser-client:latest" "$SANDBOX_PROJECT-entryway-oauth-web-app:latest"; do
         existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { rm -rf -- "$temp"; exit 1; }
         [[ -z "$existing" ]] || { echo 'Fresh managed-return image tag already exists' >&2; rm -rf -- "$temp"; exit 1; }
       done
@@ -767,7 +739,7 @@ JS
         existing=$(docker --context "$DOCKER_CONTEXT" "$resource" ls "${args[@]}" -q --filter "label=com.docker.compose.project=$SANDBOX_PROJECT") || { rm -rf -- "$temp"; exit 1; }
         [[ -z "$existing" ]] || { echo 'Fresh project already has resources' >&2; rm -rf -- "$temp"; exit 1; }
       done
-      for tag in "$SANDBOX_PROJECT:local" "$SANDBOX_PROJECT-late-cutover-pds:local" "$SANDBOX_PROJECT-browser:local" "$SANDBOX_PROJECT-pds-moover:local" "$SANDBOX_PROJECT-entryway-browser-client:latest" "$SANDBOX_PROJECT-entryway-oauth-web-app:latest"; do
+      for tag in "$SANDBOX_PROJECT:local" "$SANDBOX_PROJECT-browser:local" "$SANDBOX_PROJECT-pds-moover:local" "$SANDBOX_PROJECT-entryway-browser-client:latest" "$SANDBOX_PROJECT-entryway-oauth-web-app:latest"; do
         existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { rm -rf -- "$temp"; exit 1; }
         [[ -z "$existing" ]] || { echo 'Fresh project already has an image tag' >&2; rm -rf -- "$temp"; exit 1; }
       done
@@ -795,7 +767,7 @@ JS
         existing=$(docker --context "$DOCKER_CONTEXT" "$resource" ls "${args[@]}" -q --filter "label=com.docker.compose.project=$SANDBOX_PROJECT") || { rm -rf -- "$temp"; exit 1; }
         [[ -z "$existing" ]] || { echo 'Fresh project already has resources' >&2; rm -rf -- "$temp"; exit 1; }
       done
-      for tag in "$SANDBOX_PROJECT:local" "$SANDBOX_PROJECT-late-cutover-pds:local" "$SANDBOX_PROJECT-browser:local" "$SANDBOX_PROJECT-pds-moover:local" "$SANDBOX_PROJECT-entryway-browser-client:latest" "$SANDBOX_PROJECT-entryway-oauth-web-app:latest"; do
+      for tag in "$SANDBOX_PROJECT:local" "$SANDBOX_PROJECT-browser:local" "$SANDBOX_PROJECT-pds-moover:local" "$SANDBOX_PROJECT-entryway-browser-client:latest" "$SANDBOX_PROJECT-entryway-oauth-web-app:latest"; do
         existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { rm -rf -- "$temp"; exit 1; }
         [[ -z "$existing" ]] || { echo 'Fresh project already has an image tag' >&2; rm -rf -- "$temp"; exit 1; }
       done
@@ -888,7 +860,7 @@ JS
         fi
         if [[ "${ENTRYWAY_TRANSFER_HISTORY:-0}" == 1 ]] || (( incoming_owned )) || (( departure_owned )); then
           tags_absent=1
-          for tag in "$SANDBOX_PROJECT:local" "$SANDBOX_PROJECT-late-cutover-pds:local" "$SANDBOX_PROJECT-browser:local" "$SANDBOX_PROJECT-pds-moover:local" "$SANDBOX_PROJECT-entryway-browser-client:latest" "$SANDBOX_PROJECT-entryway-oauth-web-app:latest"; do
+          for tag in "$SANDBOX_PROJECT:local" "$SANDBOX_PROJECT-browser:local" "$SANDBOX_PROJECT-pds-moover:local" "$SANDBOX_PROJECT-entryway-browser-client:latest" "$SANDBOX_PROJECT-entryway-oauth-web-app:latest"; do
             existing=$(docker --context "$DOCKER_CONTEXT" image ls -q --filter "reference=$tag") || { result=1; tags_absent=0; continue; }
             if [[ -n "$existing" ]]; then
               docker --context "$DOCKER_CONTEXT" image rm "$tag" || { result=1; tags_absent=0; }
@@ -997,9 +969,6 @@ JS
       aiab_cmd check
     fi
     verify_pds_release_image
-    if [[ "${ENTRYWAY_LATE_CUTOVER:-0}" == 1 ]]; then
-      verify_staged_pds_image || exit 1
-    fi
     ;;
   snapshot-capture)
     require_state
@@ -1499,7 +1468,7 @@ JS
     prepare_incoming_access
     existing_pds_tmp=$(mktemp -d "$sandbox/.registry-existing-pds.XXXXXX")
     chmod 700 "$existing_pds_tmp"
-    mkdir -m 700 "$existing_pds_tmp/exports" "$existing_pds_tmp/pds3-db" "$existing_pds_tmp/pds2-db"
+    mkdir -m 700 "$existing_pds_tmp/rotation-keys" "$existing_pds_tmp/exports" "$existing_pds_tmp/pds3-db" "$existing_pds_tmp/pds2-db"
     cleanup_existing_pds() {
       rm -rf -- "$existing_pds_tmp"
     }
@@ -1524,6 +1493,11 @@ const entrypoint = Array.isArray(imageConfig.Entrypoint) ? imageConfig.Entrypoin
 const cmd = Array.isArray(imageConfig.Cmd) ? imageConfig.Cmd : [];
 
 const pds2RotationKeyHex = randomBytes(32).toString("hex");
+// pds3 is entered with a key that is NOT the PDS's own: Entryway then cannot sign
+// for its accounts (verifyAlice), and the key fits none of them.
+const pds3RotationKeyHex = randomBytes(32).toString("hex");
+writeFileSync(join(tmpDir,"rotation-keys/pds2.onboard.key"),pds2RotationKeyHex,{mode:0o600});
+writeFileSync(join(tmpDir,"rotation-keys/pds3.onboard.key"),pds3RotationKeyHex,{mode:0o600});
 const pds2JwtSecret = randomBytes(32).toString("hex");
 const pds2AdminPassword = randomBytes(24).toString("hex");
 const pds3InboundToken = randomBytes(32).toString("base64url");
@@ -1590,11 +1564,13 @@ const overrideLines = [
   "  entryway:",
   "    environment:",
   "      STATE_DIRECTORY: /data/existing-pds",
+  "      PDS_ROTATION_KEY_DIR: /run/rotation-keys",
   '      ENTRYWAY_TEST_CLIENT: "${EXISTING_PDS_TEST_CLIENT:-0}"',
   "      PDS_REGISTRY_TARGETS_FILE: /run/existing-pds/registry-targets.json",
   "      MAIL_SMTP_HOST: mail-capture",
   '      MAIL_SMTP_PORT: "2525"',
   "    volumes:",
+  `      - ${JSON.stringify(`${tmpDir}/rotation-keys:/run/rotation-keys:ro`)}`,
   `      - ${JSON.stringify(`${tmpDir}/registry-targets.json:/run/existing-pds/registry-targets.json:ro`)}`,
   "  pds3:",
   "    env_file:",

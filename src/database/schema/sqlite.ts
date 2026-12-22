@@ -869,6 +869,67 @@ export const pds_host_import_items = table(
   ],
 );
 
+/** One PLC key rotation per existing-stock host. The PDS's rotation key is
+ * sealed under the registry keyring and present only while the state is open. */
+export const pds_host_key_rotations = table(
+  "pds_host_key_rotations",
+  {
+    host_id: text("host_id")
+      .primaryKey()
+      .references(() => pds_hosts.id),
+    state: text("state").notNull(),
+    key_version: count("key_version").notNull(),
+    public_key: text("public_key"),
+    key_id: text("key_id"),
+    nonce: text("nonce"),
+    ciphertext: text("ciphertext"),
+    tag: text("tag"),
+    updated_by_did: text("updated_by_did"),
+    created_at: count("created_at").notNull(),
+    updated_at: count("updated_at").notNull(),
+    completed_at: count("completed_at"),
+  },
+  (t) => [
+    check(
+      "pds_host_key_rotation_state",
+      sql`${t.state} IN ('open', 'complete', 'discarded')`,
+    ),
+    check(
+      "pds_host_key_rotation_sealed",
+      sql`(${t.key_id} IS NULL AND ${t.nonce} IS NULL AND ${t.ciphertext} IS NULL AND ${t.tag} IS NULL) OR (${t.state} = 'open' AND ${t.key_id} IS NOT NULL AND ${t.nonce} IS NOT NULL AND ${t.ciphertext} IS NOT NULL AND ${t.tag} IS NOT NULL)`,
+    ),
+  ],
+);
+
+export const pds_host_key_rotation_items = table(
+  "pds_host_key_rotation_items",
+  {
+    host_id: text("host_id")
+      .notNull()
+      .references(() => pds_host_key_rotations.host_id),
+    did: text("did").notNull(),
+    state: text("state").notNull(),
+    reason: text("reason"),
+    signed_cid: text("signed_cid"),
+    attempts: count("attempts").notNull(),
+    next_attempt_at: count("next_attempt_at").notNull(),
+    last_error: text("last_error"),
+    updated_at: count("updated_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.host_id, t.did] }),
+    index("pds_host_key_rotation_items_due").on(
+      t.host_id,
+      t.state,
+      t.next_attempt_at,
+    ),
+    check(
+      "pds_host_key_rotation_item_state",
+      sql`${t.state} IN ('pending', 'verified', 'excluded', 'blocked')`,
+    ),
+  ],
+);
+
 export const pds_host_health = table("pds_host_health", {
   host_id: text("host_id")
     .primaryKey()

@@ -1,12 +1,16 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { createIncomingPublicIo } from "./incoming-public-io.mjs";
 
-const subject = "PLC Update Operation Requested";
+// "Your <service name> PLC update code is <code>"; the code is also in the body.
+const isPlcSubject = (value) =>
+  typeof value === "string" &&
+  /^Your .+ PLC update code is [A-Z2-7]{5}-[A-Z2-7]{5}$/.test(value);
 const phrase =
   "We received a request to update your PLC identity. Your confirmation code is:";
 
 export function parseStockPlcMessage(message) {
-  if (message?.Subject !== subject) throw new Error("Not a stock PLC message");
+  if (!isPlcSubject(message?.Subject))
+    throw new Error("Not a stock PLC message");
   const tokens = [];
   if (message.Text) {
     const text = message.Text.replace(/\s+/g, " ");
@@ -108,7 +112,7 @@ export async function waitForStockPlcMessage({
           !excludeIds.includes(message.ID) &&
           hasRecipient(message) &&
           Date.parse(message.Created) >= since &&
-          message.Subject === subject,
+          isPlcSubject(message.Subject),
       );
       if (candidates.length > 1)
         throw new Error("Ambiguous stock PLC messages");

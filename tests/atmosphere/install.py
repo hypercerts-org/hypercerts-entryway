@@ -5,12 +5,17 @@ import pathlib
 import re
 import shutil
 import sys
-from textwrap import indent
 root, sandbox = map(pathlib.Path, sys.argv[1:])
 source = root / 'tests/atmosphere'
 release = json.loads((source / 'pds-release.json').read_text())
 release_image = release['image']
-staged_image = release['stagedImage']
+# AiaB's own PDS service (pds3 and any other it adds) runs the recorded image too.
+pds_compose = sandbox / 'compose/pds.yaml'
+pds_compose_text = pds_compose.read_text()
+pds_image_line = re.compile(r'^(    image: )ghcr\.io/bluesky-social/pds:\S+$', re.M)
+if len(pds_image_line.findall(pds_compose_text)) != 1:
+    raise SystemExit('Unexpected AiaB compose/pds.yaml image line')
+pds_compose.write_text(pds_image_line.sub(lambda match: match.group(1) + release_image, pds_compose_text))
 registry_path = sandbox / 'stacks/components.json'
 registry = json.loads(registry_path.read_text())
 for app in ['hypercerts-entryway','entryway-fixtures','entryway-oauth-web-app','entryway-browser-client']:
@@ -22,33 +27,14 @@ for app in ['hypercerts-entryway','entryway-fixtures','entryway-oauth-web-app','
         registry.append(entry)
     for suffix in ['.yaml','.definition.json']:
         text = (source / 'stacks' / (app + suffix)).read_text()
-        if app == 'hypercerts-entryway' and suffix == '.yaml' and os.environ.get('ENTRYWAY_LATE_CUTOVER') == '1':
-            start = text.index('  pds1:\n')
-            end = text.index('  pds2:\n', start)
-            service = text[start:end]
-            launcher = root / 'tests/support/start-pds.mjs'
-            staged = (source / 'stacks/late-cutover-pds.yaml').read_text().rstrip()
-            placeholder = 'image: "@STAGED_IMAGE@"'
-            if staged.count(placeholder) != 1:
-                raise SystemExit('Unexpected staged PDS image template')
-            image = indent(staged.replace(placeholder, f'image: {staged_image}'), '    ')
-            template_marker = '    <<: *runtime\n    command: node tests/support/start-pds.mjs'
-            volumes_marker = '    volumes:\n'
-            if service.count(template_marker) != 1 or service.count(volumes_marker) != 1:
-                raise SystemExit('Unexpected staged PDS template')
-            service = service.replace(template_marker, image)
-            service = service.replace(volumes_marker, f'    volumes:\n      - {launcher}:/app/services/pds/start-pds.mjs:ro,z\n')
-            text = text[:start] + service + text[end:]
         if app == 'hypercerts-entryway' and suffix == '.yaml':
-            # Managed PDSes run the image AiaB ships, with the launcher mounted so it
-            # imports that image's own @atproto/pds. The staged late-cutover pds1
-            # above runs the staged image built on that same image.
+            # Managed PDSes run the recorded image, with the launcher mounted so it
+            # imports that image's own @atproto/pds.
             template = '    <<: *runtime\n    command: node tests/support/start-pds.mjs\n'
             stock = (
                 f'    image: {release_image}\n'
                 # The image declares no USER and the sandbox configurator writes the
-                # mode-0600 service config as root; root keeps it readable, as in
-                # late-cutover-pds.yaml.
+                # mode-0600 service config as root; root keeps it readable.
                 '    user: "0:0"\n'
                 '    init: true\n'
                 '    networks: [atmosinabox]\n'
@@ -59,8 +45,6 @@ for app in ['hypercerts-entryway','entryway-fixtures','entryway-oauth-web-app','
                 start = text.index(f'  {host}:\n')
                 end = re.compile(r'\n  [a-z]').search(text, text.index('    healthcheck:', start)).start() + 1
                 service = text[start:end]
-                if host == 'pds1' and os.environ.get('ENTRYWAY_LATE_CUTOVER') == '1':
-                    continue
                 if service.count(template) != 1 or service.count('    volumes:\n') != 1:
                     raise SystemExit(f'Unexpected {host} template')
                 service = service.replace(template, stock).replace('    volumes:\n', mount)

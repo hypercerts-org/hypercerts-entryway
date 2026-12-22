@@ -128,7 +128,7 @@
 
   <div class="admin-checkbox-row">
     <Checkbox
-      label="Opt in to staged incoming migration (requires #5831 staged PDS image)"
+      label="Opt in to staged incoming migration (requires a PDS that supports it, 0.7.1 or later)"
       name="stagedIncomingMigration"
       value="true"
       checked={defaults.stagedIncomingMigration === true}

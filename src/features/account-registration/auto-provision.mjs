@@ -40,8 +40,12 @@ export function createRandomHandleProvisioner({
 }) {
   return async function provision({ flow, browser, identity }) {
     if (
-      (await effectiveHandleMode({ flow, config, defaultHandleMode })) !==
-        "random" ||
+      (await effectiveHandleMode({
+        flow,
+        config,
+        accounts,
+        defaultHandleMode,
+      })) !== "random" ||
       config.inviteCodeRequired ||
       !flow.authEmail
     )

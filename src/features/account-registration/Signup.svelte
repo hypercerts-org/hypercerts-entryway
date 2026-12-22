@@ -74,7 +74,16 @@
           spellcheck="false"
           required
         />
-        {#if handle.suffix}<span id="handle-suffix">{handle.suffix}</span>{/if}
+        {#if handle.suffix}
+          <span id="handle-suffix">{handle.suffix}</span>
+          <!-- The domain this page displays: the server accepts it only while
+             it is still hosted, so a stale page cannot create another handle. -->
+          <input
+            type="hidden"
+            name="handleDomain"
+            value={handle.suffix.slice(1)}
+          />
+        {/if}
       </div>
       {#if handleMode === "picker-with-random" && !handle.readonly}
         <!-- Owned by the form below so that Enter in the handle field still

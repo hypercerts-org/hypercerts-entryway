@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import {
   closeSync,
   constants,
+  existsSync,
   fstatSync,
   mkdtempSync,
   openSync,
@@ -38,7 +39,6 @@ const DID_TAKEDOWN = "did:plc:fghijklmnopqrstuvwxyzabc";
 const DID_DELETING = "did:plc:ghijklmnopqrstuvwxyzabcd";
 const DID_INVALID_EMAIL = "did:plc:hijklmnopqrstuvwxyzabcde";
 const DID_INVALID_HANDLE = "did:plc:ijklmnopqrstuvwxyzabcdef";
-const DID_EMPTY_CONFIRMED = "did:plc:jklmnopqrstuvwxyzabcdefg";
 const DID_KEY_UNSUPPORTED =
   "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
 const DID_WEB_VALID = "did:web:pds.example.test";
@@ -181,7 +181,7 @@ test("normalizeEmail and isValidImportDid match Entryway rules", () => {
   assert.equal(isValidImportDid("did:web:example.test:.."), false);
 });
 
-test("SQLite export includes confirmed, unconfirmed, deactivated, shared-email and excludes secrets/takedowns/deleting/invalid", async () => {
+test("SQLite export includes every account state, including taken-down and pending-deletion, without secrets", async () => {
   const dir = mkdtempSync(join(tmpdir(), "export-sqlite-test-"));
   try {
     const sqlitePath = join(dir, "account.sqlite");
@@ -230,31 +230,8 @@ test("SQLite export includes confirmed, unconfirmed, deactivated, shared-email a
         handle: "deleting.example.test",
         email: "deleting@example.test",
         emailConfirmedAt: CONFIRMED_AT,
+        deactivatedAt: DEACTIVATED_AT,
         deleteAfter: "2026-12-31T00:00:00.000Z",
-      },
-      {
-        did: DID_INVALID_EMAIL,
-        handle: "badmail.example.test",
-        email: "not-an-email",
-        emailConfirmedAt: CONFIRMED_AT,
-      },
-      {
-        did: DID_INVALID_HANDLE,
-        handle: "handle.invalid",
-        email: "badhandle@example.test",
-        emailConfirmedAt: CONFIRMED_AT,
-      },
-      {
-        did: DID_EMPTY_CONFIRMED,
-        handle: "emptyconfirmed.example.test",
-        email: "emptyconfirmed@example.test",
-        emailConfirmedAt: "",
-      },
-      {
-        did: DID_KEY_UNSUPPORTED,
-        handle: "didkey.example.test",
-        email: "didkey@example.test",
-        emailConfirmedAt: CONFIRMED_AT,
       },
     ]);
 
@@ -275,14 +252,11 @@ test("SQLite export includes confirmed, unconfirmed, deactivated, shared-email a
     assert.equal(stdoutSummary.serviceDid, DID_WEB_VALID);
     assert.equal(stdoutSummary.publicUrl, "https://pds.example.test");
     assert.deepEqual(stdoutSummary.summary, {
-      total: 5,
-      active: 4,
-      deactivated: 1,
-      confirmed: 4,
+      total: 7,
+      active: 5,
+      deactivated: 2,
+      confirmed: 6,
       unconfirmed: 1,
-      skippedTakedown: 1,
-      skippedDeleting: 1,
-      skippedInvalid: 4,
     });
 
     assert.equal(result.stdout.includes("SCRYPT-DO-NOT-EXPORT"), false);
@@ -303,7 +277,15 @@ test("SQLite export includes confirmed, unconfirmed, deactivated, shared-email a
     );
     assert.deepEqual(
       exported.accounts.map((a) => a.did),
-      [DID_ALICE, DID_BOB_1, DID_BOB_2, DID_CAROL, DID_DAVE],
+      [
+        DID_ALICE,
+        DID_BOB_1,
+        DID_BOB_2,
+        DID_CAROL,
+        DID_DAVE,
+        DID_TAKEDOWN,
+        DID_DELETING,
+      ].sort(),
     );
     assert.deepEqual(Object.keys(exported.accounts[0]).sort(), [
       "createdAt",
@@ -321,6 +303,58 @@ test("SQLite export includes confirmed, unconfirmed, deactivated, shared-email a
 
     const carol = exported.accounts.find((a) => a.did === DID_CAROL);
     assert.equal(carol.status, "deactivated");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SQLite export refuses to drop an account Entryway cannot store and names it without its values", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "export-unexportable-"));
+  try {
+    const sqlitePath = join(dir, "account.sqlite");
+    const outPath = join(dir, "export.json");
+    createStockPdsSqlite(sqlitePath, [
+      {
+        did: DID_ALICE,
+        handle: "alice.example.test",
+        email: "alice@example.test",
+        emailConfirmedAt: CONFIRMED_AT,
+      },
+      {
+        did: DID_INVALID_EMAIL,
+        handle: "badmail.example.test",
+        email: "not-an-email",
+        emailConfirmedAt: CONFIRMED_AT,
+      },
+      {
+        did: DID_INVALID_HANDLE,
+        handle: "handle.invalid",
+        email: "badhandle@example.test",
+        emailConfirmedAt: "",
+      },
+    ]);
+
+    const result = await runNodeCli([
+      EXPORT_SCRIPT,
+      "--sqlite",
+      sqlitePath,
+      "--service-did",
+      DID_WEB_VALID,
+      "--public-url",
+      "https://pds.example.test",
+      "--out",
+      outPath,
+    ]);
+
+    assert.equal(result.status, 1);
+    const { message } = JSON.parse(result.stderr);
+    assert.ok(message.includes(`${DID_INVALID_EMAIL} (email)`));
+    assert.ok(
+      message.includes(`${DID_INVALID_HANDLE} (handle, emailConfirmedAt)`),
+    );
+    assert.equal(message.includes("@"), false);
+    assert.equal(message.includes(DID_ALICE), false);
+    assert.equal(existsSync(outPath), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -353,12 +387,11 @@ function makePlcDid(index) {
   return `did:plc:${suffix}`;
 }
 
-test("HTTP --pds-url export paginates listRepos, chunks getAccountInfos by 100, and handles concurrent deletions", async () => {
+test("HTTP --pds-url export paginates listRepos, chunks getAccountInfos by 100, and keeps taken-down accounts", async () => {
   const totalAccounts = 105;
   const generatedDids = Array.from({ length: totalAccounts }, (_, i) =>
     makePlcDid(i),
   );
-  const missingInfoDid = generatedDids[104];
   const getAccountInfoBatchSizes = [];
   const authHeaders = [];
 
@@ -381,7 +414,6 @@ test("HTTP --pds-url export paginates listRepos, chunks getAccountInfos by 100, 
                 .slice(0, 60)
                 .map((did) => ({ did, active: true })),
               { did: DID_TAKEDOWN, active: false, status: "takendown" },
-              { did: DID_DELETING, active: false, status: "deleted" },
             ],
           }),
         );
@@ -403,16 +435,14 @@ test("HTTP --pds-url export paginates listRepos, chunks getAccountInfos by 100, 
       authHeaders.push(req.headers.authorization);
       const dids = reqUrl.searchParams.getAll("dids");
       getAccountInfoBatchSizes.push(dids.length);
-      const infos = dids
-        .filter((did) => did !== missingInfoDid)
-        .map((did, idx) => ({
-          did,
-          handle: `user-${did.slice(-6)}.example.test`,
-          email: `user-${did.slice(-6)}@example.test`,
-          emailConfirmedAt: idx % 2 === 0 ? CONFIRMED_AT : null,
-          indexedAt: CREATED_AT,
-          deactivatedAt: idx === 0 ? DEACTIVATED_AT : null,
-        }));
+      const infos = dids.map((did, idx) => ({
+        did,
+        handle: `user-${did.slice(-6)}.example.test`,
+        email: `user-${did.slice(-6)}@example.test`,
+        emailConfirmedAt: idx % 2 === 0 ? CONFIRMED_AT : null,
+        indexedAt: CREATED_AT,
+        deactivatedAt: idx === 0 ? DEACTIVATED_AT : null,
+      }));
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ infos }));
       return;
@@ -442,19 +472,21 @@ test("HTTP --pds-url export paginates listRepos, chunks getAccountInfos by 100, 
     const stdoutSummary = JSON.parse(result.stdout);
     assert.equal(stdoutSummary.serviceDid, DID_WEB_VALID);
     assert.equal(stdoutSummary.publicUrl, "https://pds.example.test");
-    assert.match(result.stderr, /best-effort/);
     assert.equal(
       JSON.parse(readFileSync(outPath, "utf8")).manifestVersion,
       MANIFEST_FORMAT_VERSION,
     );
-    assert.deepEqual(getAccountInfoBatchSizes, [100, 5]);
+    assert.deepEqual(getAccountInfoBatchSizes, [100, 6]);
     assert.equal(
       authHeaders[0],
       `Basic ${Buffer.from("admin:pds-secret-pw").toString("base64")}`,
     );
-    assert.equal(stdoutSummary.summary.total, 104);
-    assert.equal(stdoutSummary.summary.skippedTakedown, 1);
-    assert.equal(stdoutSummary.summary.skippedDeleting, 2);
+    assert.equal(stdoutSummary.summary.total, 106);
+    assert.ok(
+      JSON.parse(readFileSync(outPath, "utf8")).accounts.some(
+        (account) => account.did === DID_TAKEDOWN,
+      ),
+    );
     assert.equal(readPrivateFile(outPath).mode, 0o600);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -462,57 +494,44 @@ test("HTTP --pds-url export paginates listRepos, chunks getAccountInfos by 100, 
   }
 });
 
-test("HTTP export terminates safely on repeating cursor and requires an explicit public URL", async () => {
-  let listReposCalls = 0;
-  const exported = await exportAccountsFromPdsHttp({
-    pdsUrl: "https://pds-internal.example.test",
-    adminPassword: "pw",
-    publicUrl: "https://public.example.test",
-    fetchImpl: async (url) => {
-      const parsed = new URL(url);
-      if (parsed.pathname === "/xrpc/com.atproto.server.describeServer") {
-        return new Response(
-          JSON.stringify({
-            did: DID_WEB_VALID,
-            publicUrl: "https://public.example.test",
-          }),
-          { status: 200 },
-        );
-      }
-      if (parsed.pathname === "/xrpc/com.atproto.sync.listRepos") {
-        listReposCalls += 1;
-        return new Response(
-          JSON.stringify({
-            cursor: "same-cursor",
-            repos: [{ did: DID_ALICE, active: true }],
-          }),
-          { status: 200 },
-        );
-      }
-      if (parsed.pathname === "/xrpc/com.atproto.admin.getAccountInfos") {
-        return new Response(
-          JSON.stringify({
-            infos: [
-              {
-                did: DID_ALICE,
-                handle: "alice.example.test",
-                email: "alice@example.test",
-                createdAt: CREATED_AT,
-                takedownRef: "td-on-info",
-              },
-            ],
-          }),
-          { status: 200 },
-        );
-      }
-      return new Response(null, { status: 404 });
-    },
-  });
+test("HTTP export fails on a repeated cursor, a missing repos array or a repository without a DID", async () => {
+  const exportWith = (listing) =>
+    exportAccountsFromPdsHttp({
+      pdsUrl: "https://pds-internal.example.test",
+      adminPassword: "pw",
+      serviceDid: DID_WEB_VALID,
+      publicUrl: "https://public.example.test",
+      fetchImpl: async (url) =>
+        new URL(url).pathname === "/xrpc/com.atproto.sync.listRepos"
+          ? Response.json(listing)
+          : Response.json({ infos: [] }),
+    });
+  await assert.rejects(
+    exportWith({ cursor: "same-cursor", repos: [{ did: DID_ALICE }] }),
+    /repeated a cursor/,
+  );
+  await assert.rejects(exportWith({}), /no repos array/);
+  await assert.rejects(exportWith({ repos: "nope" }), /no repos array/);
+  await assert.rejects(
+    exportWith({ repos: [{ did: DID_ALICE }, { active: true }] }),
+    /without a DID/,
+  );
+});
 
-  assert.equal(listReposCalls, 2);
-  assert.equal(exported.publicUrl, "https://public.example.test");
-  assert.equal(exported.summary.total, 0);
-  assert.equal(exported.summary.skippedTakedown, 1);
+test("HTTP export fails when a listed repository has no account info", async () => {
+  await assert.rejects(
+    exportAccountsFromPdsHttp({
+      pdsUrl: "https://pds-internal.example.test",
+      adminPassword: "pw",
+      serviceDid: DID_WEB_VALID,
+      publicUrl: "https://public.example.test",
+      fetchImpl: async (url) =>
+        new URL(url).pathname === "/xrpc/com.atproto.sync.listRepos"
+          ? Response.json({ repos: [{ did: DID_ALICE, active: true }] })
+          : Response.json({ infos: [] }),
+    }),
+    new RegExp(`${DID_ALICE} \\(no account info\\)`),
+  );
 });
 
 test("parseExportArgs and writeExportFileAtomic enforce required flags and mode 0600", () => {

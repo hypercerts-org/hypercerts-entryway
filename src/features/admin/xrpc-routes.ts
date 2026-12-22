@@ -178,6 +178,15 @@ export function mountAdminXrpcRoutes(options: {
   procedure("attestPdsHost", (body) => operations.attestPdsHost(body));
   procedure("associatePdsHost", (body) => operations.associatePdsHost(body));
   query("getPdsImport", (req) => operations.getPdsImport(req.query.hostId));
+  query("getPdsKeyRotation", (req) =>
+    operations.getPdsKeyRotation(req.query.hostId),
+  );
+  procedure("setPdsRotationKey", (body, principal) =>
+    operations.setPdsRotationKey(body, principal.did),
+  );
+  procedure("discardPdsRotationKey", (body, principal) =>
+    operations.discardPdsRotationKey(body, principal.did),
+  );
   procedure("startPdsImport", (body) => operations.startPdsImport(body));
   procedure("importPdsAccountBatch", (body) =>
     operations.importPdsAccountBatch(body),

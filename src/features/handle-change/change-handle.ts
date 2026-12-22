@@ -24,7 +24,7 @@ interface HandleOperation {
 interface Context {
   db: AuthorityDatabase;
   custody: CustodyInventoryTransactor;
-  config: { handleDomains: string[]; plcUrl: string };
+  config: { plcUrl: string };
   storage: AccountTransactor;
   get(did: string): Promise<AccountRow | null>;
   save(row: AccountRow): Promise<void>;

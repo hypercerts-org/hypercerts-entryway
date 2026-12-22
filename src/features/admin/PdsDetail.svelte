@@ -13,6 +13,7 @@
     AdminRetentionStatusView,
     PdsImportState,
     PdsImportStatus,
+    PdsKeyRotationStatus,
     PdsOnboardingMode,
     VerifierPolicyAction,
   } from "./types.js";
@@ -75,6 +76,7 @@
     retention: AdminRetentionStatusView | null;
     drainTargets: AdminHostListItem[];
     importStatus?: PdsImportStatus | null;
+    keyRotation?: PdsKeyRotationStatus | null;
   }
 
   let {
@@ -97,6 +99,7 @@
     retention,
     drainTargets,
     importStatus = null,
+    keyRotation = null,
   }: Props = $props();
 
   const currentRevision = $derived(active ?? staged);
@@ -466,7 +469,7 @@
       <dt>Staged incoming migration</dt>
       <dd>
         {currentRevision.stagedIncomingMigration
-          ? "Enabled (#5831)"
+          ? "Enabled"
           : "Disabled (stock)"}
       </dd>
       <dt>Inbound callback status</dt>
@@ -477,8 +480,8 @@
   <div class="admin-subnote">
     <strong>Handle domains</strong>
     <p class="muted">
-      Entryway domains: {handleDomains.join(", ")}. Per-PDS custom handle domain
-      pinning for app-hinted signups will be configured in this section.
+      Entryway domains: {handleDomains.join(", ")}. Change them under
+      <a href="/admin/clients">Clients &amp; Settings</a>.
     </p>
   </div>
 
@@ -555,7 +558,7 @@
 
         <div class="admin-checkbox-row">
           <Checkbox
-            label="Staged incoming migration (#5831 image)"
+            label="Staged incoming migration"
             name="stagedIncomingMigration"
             value="true"
             checked={staged?.stagedIncomingMigration ??
@@ -968,9 +971,126 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY=${trust.plcRotationKeyDid}`}</pre>
         </dd>
       {/if}
     </dl>
+    {#if host.importState === "pending" && keyRotation?.keyStored !== true}
+      <p class="muted" data-testid="import-needs-rotation-key">
+        Set the PLC rotation key reference below. The import cannot complete
+        without it.
+      </p>
+    {/if}
     <p class="muted">Import exported accounts using the operator CLI:</p>
     <pre
       class="admin-code-block">{`node scripts/import-pds-accounts.mjs --entryway-url <ENTRYWAY_URL> --host-id ${host.hostId} --revision ${host.activeRevision ?? host.stagedRevision} --file <export.json>`}</pre>
+  </section>
+{/if}
+
+<!-- 4c. PLC Key Rotation (Existing-Stock PDS) -->
+{#if host.association === "associated" && host.onboardingMode === "existing-stock"}
+  {@const rotationCounts = keyRotation?.counts ?? null}
+  {@const rotationDone =
+    rotationCounts !== null &&
+    rotationCounts.verified > 0 &&
+    rotationCounts.pending +
+      rotationCounts.excluded +
+      rotationCounts.blocked ===
+      0}
+  <section
+    class="admin-card"
+    aria-labelledby="key-rotation-heading"
+    data-testid="pds-key-rotation-card"
+  >
+    <h3 id="key-rotation-heading">PLC Key Rotation</h3>
+    <p class="muted">
+      Provide the key on the server as <code>
+        {host.hostId}.&lt;reference&gt;.key
+      </code>
+      in <code>PDS_ROTATION_KEY_DIR</code>, or as a
+      <code>PDS_ROTATION_KEYS</code>
+      line in the container image. Enter only the reference, never the private key.
+      After it is stored, remove the file or variable from every node: Entryway deletes
+      only its own encrypted copy, when rotation completes or you discard it.
+    </p>
+    {#if phase === "bootstrap"}
+      <p class="muted">
+        Rotation starts after registry serving is activated and the nodes are
+        restarted.
+      </p>
+    {/if}
+    <dl class="identity">
+      <dt>Rotation state</dt>
+      <dd data-testid="key-rotation-state">
+        {keyRotation ? keyRotation.state : "Not started"}
+      </dd>
+      <dt>Rotation key</dt>
+      <dd data-testid="key-rotation-key-status">
+        {keyRotation?.keyStored ? "Stored" : "Not stored"}
+      </dd>
+      {#if keyRotation?.publicKey}
+        <dt>Last key entered</dt>
+        <dd><code>{keyRotation.publicKey}</code></dd>
+      {/if}
+      {#if rotationCounts}
+        <dt>Accounts</dt>
+        <dd data-testid="key-rotation-counts">
+          Verified: {rotationCounts.verified} · Pending: {rotationCounts.pending}
+          · Blocked: {rotationCounts.blocked} · Excluded: {rotationCounts.excluded}
+        </dd>
+      {/if}
+    </dl>
+    {#if keyRotation && keyRotation.exceptions.length > 0}
+      <table class="admin-table" data-testid="key-rotation-exceptions">
+        <thead>
+          <tr><th>DID</th><th>State</th><th>Reason</th><th>Last error</th></tr>
+        </thead>
+        <tbody>
+          {#each keyRotation.exceptions as exception (exception.did)}
+            <tr>
+              <td><code>{exception.did}</code></td>
+              <td>{exception.state}</td>
+              <td>{exception.reason ?? ""}</td>
+              <td>{exception.lastError ?? ""}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    {/if}
+    {#if rotationCounts && rotationCounts.pending + rotationCounts.excluded + rotationCounts.blocked > 0}
+      <p>
+        <a href={`${hostPath}/key-rotation.csv`} data-testid="key-rotation-csv">
+          Download all accounts without Entryway keys (CSV)
+        </a>
+      </p>
+    {/if}
+    {#if !rotationDone}
+      <form
+        method="post"
+        action={`${hostPath}/rotation-key`}
+        class="admin-form"
+      >
+        <input type="hidden" name="csrf" value={csrf} />
+        <label for="rotation-key-input">PDS rotation key reference</label>
+        <Input
+          id="rotation-key-input"
+          name="keyRef"
+          type="text"
+          maxlength={32}
+          pattern={"[A-Za-z0-9][A-Za-z0-9_\\-]{0,31}"}
+          autocomplete="off"
+          spellcheck={false}
+          required
+        />
+        <Button type="submit">
+          {keyRotation?.keyStored || keyRotation?.state === "discarded"
+            ? "Replace rotation key"
+            : "Store rotation key"}
+        </Button>
+      </form>
+    {/if}
+    {#if keyRotation?.state === "open" && (keyRotation.keyStored || keyRotation.counts.blocked > 0)}
+      <form method="post" action={`${hostPath}/rotation-key-discard`}>
+        <input type="hidden" name="csrf" value={csrf} />
+        <button type="submit" class="admin-danger">Discard rotation key</button>
+      </form>
+    {/if}
   </section>
 {/if}
 

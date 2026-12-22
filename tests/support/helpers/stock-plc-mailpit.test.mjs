@@ -8,7 +8,7 @@ import {
 const phrase =
   "We received a request to update your PLC identity. Your confirmation code is:";
 const message = {
-  Subject: "PLC Update Operation Requested",
+  Subject: "Your Entryway spike pds3 PLC update code is ABCDE-FG234",
   Text: `${phrase}\nABCDE-FG234`,
   HTML: `<p>${phrase}</p><code>ABCDE-FG234</code>`,
 };

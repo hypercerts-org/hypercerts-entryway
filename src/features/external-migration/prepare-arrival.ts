@@ -55,6 +55,7 @@ export function createIncomingPreparation({
   loadBrowser,
   rateLimit,
   offerPds,
+  assertHandleNotReserved,
   plcClient,
   entrywayKey,
   entrywayDid,
@@ -68,6 +69,7 @@ export function createIncomingPreparation({
   loadBrowser: (request: BrowserRequest) => Promise<unknown>;
   rateLimit: (subject: string) => Promise<void>;
   offerPds: () => Promise<Placement>;
+  assertHandleNotReserved: (handle: string, did: string) => Promise<void>;
   plcClient: plc.Client;
   entrywayKey: string;
   entrywayDid: string;
@@ -87,6 +89,9 @@ export function createIncomingPreparation({
     if (!/^did:plc:[a-z2-7]{24}$/.test(input.did))
       throw new HttpError(400, "InvalidRequest", "A PLC DID is required");
     ensureValidHandle(input.handle);
+    // Not checked again when the arrival is claimed: a code lives 24 hours, and
+    // a list changed in between applies to the next preparation.
+    await assertHandleNotReserved(input.handle, input.did);
     try {
       const pds = await offerPds();
       return await prepareOwned(identity, input, pds);

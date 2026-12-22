@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fixture, alice } from "../../../tests/support/account-fixture.mjs";
 import { PlcError } from "../../../dist/src/plc/errors.js";
+import { createRuntimeSettingsStore } from "../../../dist/src/database/drizzle/runtime-settings-store.js";
 
 test("handle callback failure is journaled and reconciliation completes without a second PLC mutation", async (t) => {
   let fail = true,
@@ -44,6 +45,34 @@ test("handle callback failure is journaled and reconciliation completes without 
       "get",
     ),
     undefined,
+  );
+});
+test("replacing the handle domains does not strand a pending handle change", async (t) => {
+  let fail = true;
+  const { accounts, db, recover } = await fixture(t, ({ method }) => {
+    if (method === "com.atproto.admin.updateAccountHandle" && fail)
+      return { status: 503, body: { error: "Unavailable" } };
+  });
+  const a = await accounts.create(alice);
+  accounts.plcClient.sendOperation = async () => {};
+  await assert.rejects(
+    accounts.updateHandle(a.did, "renamed.entryway.atmosbox.test"),
+  );
+  await createRuntimeSettingsStore(db).updateSettings(
+    { serviceHandleDomains: [".other.example.org"] },
+    null,
+  );
+  fail = false;
+  await recover(a.did);
+  assert.equal((await accounts.reconcile())[0].status, "complete");
+  assert.equal(
+    (await accounts.get(a.did)).handle,
+    "renamed.entryway.atmosbox.test",
+  );
+  // The removed domain no longer admits new handles.
+  await assert.rejects(
+    accounts.updateHandle(a.did, "again.entryway.atmosbox.test"),
+    { error: "InvalidHandle" },
   );
 });
 test("pending handle claims prevent two users publishing the same hosted handle", async (t) => {
@@ -152,7 +181,6 @@ test("handle policy failures and conflicts cause no signing or remote mutation",
     email: "bob@example.com",
     handle: "bob.entryway.atmosbox.test",
   });
-  f.config.handleDomains.push(".entryway.test", ".test");
   let signatures = 0;
   f.accounts.plcSigner.signHandleUpdate = async () => {
     signatures++;
@@ -165,10 +193,6 @@ test("handle policy failures and conflicts cause no signing or remote mutation",
     "Alice.entryway.atmosbox.test",
     "-alice.entryway.atmosbox.test",
     "alice.other.test",
-    "entryway.test",
-    "client.entryway.test",
-    "pds1.entryway.test",
-    "pds2.entryway.test",
   ]) {
     await assert.rejects(f.accounts.updateHandle(account.did, handle), {
       status: 400,
@@ -192,16 +216,83 @@ test("handle policy failures and conflicts cause no signing or remote mutation",
   assert.equal(f.calls.length, before);
 });
 
-test("handle updates do not add domain-wide or PDS reserved-label restrictions", async (t) => {
+test("handle updates reserve only the administrator's list, not other labels", async (t) => {
   const f = await fixture(t);
   const account = await f.accounts.create(alice);
-  for (const label of ["entryway", "client", "pds1", "pds2", "admin"]) {
+  for (const label of ["entryway", "client", "pds1", "pds2"]) {
     const handle = `${label}.entryway.atmosbox.test`;
     assert.equal(
       (await f.accounts.updateHandle(account.did, handle)).handle,
       handle,
     );
   }
+});
+
+test("a change to a reserved handle is refused before signing", async (t) => {
+  const f = await fixture(t);
+  const account = await f.accounts.create(alice);
+  let signatures = 0;
+  f.accounts.plcSigner.signHandleUpdate = async () => {
+    signatures++;
+    throw Error("Unexpected signing");
+  };
+  const before = f.calls.length;
+  await assert.rejects(
+    f.accounts.updateHandle(account.did, "admin.entryway.atmosbox.test"),
+    { status: 409, error: "HandleNotAvailable" },
+  );
+  await createRuntimeSettingsStore(f.db).updateSettings(
+    { reservedHandles: ["support"] },
+    null,
+  );
+  await assert.rejects(
+    f.accounts.updateHandle(account.did, "support.entryway.atmosbox.test"),
+    { status: 409, error: "HandleNotAvailable" },
+  );
+  assert.equal(signatures, 0);
+  assert.equal(f.calls.length, before);
+  assert.equal((await f.accounts.get(account.did)).handle, alice.handle);
+});
+
+test("a change that claimed its handle before it was reserved completes on resume", async (t) => {
+  let fail = true;
+  const { accounts, db, recover } = await fixture(t, ({ method }) => {
+    if (method === "com.atproto.admin.updateAccountHandle" && fail)
+      return { status: 503, body: { error: "Unavailable" } };
+  });
+  const a = await accounts.create(alice);
+  accounts.plcClient.sendOperation = async () => {};
+  await assert.rejects(
+    accounts.updateHandle(a.did, "support.entryway.atmosbox.test"),
+  );
+  await createRuntimeSettingsStore(db).updateSettings(
+    { reservedHandles: ["support"] },
+    null,
+  );
+  fail = false;
+  await recover(a.did);
+  assert.equal((await accounts.reconcile())[0].status, "complete");
+  assert.equal(
+    (await accounts.get(a.did)).handle,
+    "support.entryway.atmosbox.test",
+  );
+});
+
+test("an account that holds a handle can repeat it after the handle is reserved", async (t) => {
+  const f = await fixture(t);
+  const account = await f.accounts.create(alice);
+  const label = alice.handle.split(".")[0];
+  await createRuntimeSettingsStore(f.db).updateSettings(
+    { reservedHandles: [label] },
+    null,
+  );
+  f.accounts.plcClient.sendOperation = async () => {
+    throw new Error("Unexpected PLC change");
+  };
+  assert.equal(
+    (await f.accounts.updateHandle(account.did, alice.handle)).handle,
+    alice.handle,
+  );
 });
 
 test("repeating an existing valid handle with no pending change remains a no-op", async (t) => {

@@ -46,6 +46,7 @@ let fingerprint;
 let app,
   reconcile,
   drainHosts,
+  rotateKeys,
   mail,
   sampleHealth,
   processHealthNotices,
@@ -77,7 +78,7 @@ let app,
       outbox: createMailOutbox(db),
       transport: createSmtpMailTransport(config.mail),
     });
-    ({ app, reconcile, drainHosts } = await createApp({
+    ({ app, reconcile, drainHosts, rotateKeys } = await createApp({
       config,
       db,
       mail,
@@ -121,6 +122,7 @@ const runWorker = (name, work) => {
 // scheduling and lets shutdown wait for admitted work, including SMTP delivery.
 let repairTimer,
   drainTimer,
+  rotationTimer,
   mailTimer,
   healthTimer,
   healthNoticeTimer,
@@ -167,6 +169,11 @@ if (mail) {
     () => runWorker("pds-drain", drainHosts),
     30_000,
   ).unref();
+  runWorker("plc-key-rotation", rotateKeys);
+  rotationTimer = setInterval(
+    () => runWorker("plc-key-rotation", rotateKeys),
+    30_000,
+  ).unref();
   mailTimer = setInterval(
     () => runWorker("mail", () => mail.retryPending()),
     30_000,
@@ -181,6 +188,7 @@ for (const signal of ["SIGTERM", "SIGINT"])
     // SHUTDOWN_WITHDRAWAL_MS; workers stop being scheduled below.
     clearInterval(repairTimer);
     clearInterval(drainTimer);
+    clearInterval(rotationTimer);
     clearInterval(mailTimer);
     clearInterval(healthTimer);
     clearInterval(healthNoticeTimer);

@@ -62,21 +62,16 @@ const allowed = [
     reason: "fixture: a drifted library version the drift check must reject",
   },
   {
-    file: "tests/contracts/pds-release-drift.test.mjs",
-    version: "0.4.601",
-    reason: "fixture: a bumped image tag the drift check must reject",
-  },
-  {
     file: "tests/support/incoming-isolation.test.mjs",
     version: "0.0.0",
     reason:
-      "stub: a deliberately drifted image tag or library version the launcher must refuse",
+      "stub: a deliberately drifted library version the launcher must refuse",
   },
   {
     file: "tests/support/pds-image-profile.test.mjs",
     version: "0.0.0",
     reason:
-      "stub: a deliberately drifted staged library version the launcher must refuse",
+      "stub: a deliberately drifted library version the launcher must refuse",
   },
   {
     file: "docs/testing.md",
@@ -94,17 +89,123 @@ const allowed = [
     version: "0.5.34",
     reason: "the separately pinned standalone qualification image",
   },
+  {
+    file: "src/features/account-settings/change-password-route.ts",
+    version: "0.6.0",
+    reason:
+      "behaviour of a 0.6.0 PDS host, which Entryway still serves; not a claim about the recorded release",
+  },
+  {
+    file: "src/features/external-migration/activate-arrival.ts",
+    version: "0.6.0",
+    reason:
+      "behaviour of a 0.6.0 PDS host, which Entryway still serves; not a claim about the recorded release",
+  },
+  {
+    file: "src/features/external-migration/provision-arrival.ts",
+    version: "0.6.0",
+    reason:
+      "behaviour of a 0.6.0 PDS host, which Entryway still serves; not a claim about the recorded release",
+  },
+  {
+    file: "src/pds/xrpc-response.ts",
+    version: "0.6.0",
+    reason:
+      "behaviour of a 0.6.0 PDS host, which Entryway still serves; not a claim about the recorded release",
+  },
+  {
+    file: "tests/contracts/kem-signed-moves.test.mjs",
+    version: "0.6.0",
+    reason:
+      "a fixture modelling a 0.6.0 PDS host's answer; not a claim about the recorded release",
+  },
+  {
+    file: "tests/contracts/public-return.test.mjs",
+    version: "0.6.0",
+    reason:
+      "a fixture modelling a 0.6.0 PDS host's answer; not a claim about the recorded release",
+  },
+  {
+    file: "tests/support/account-fixture.mjs",
+    version: "0.6.0",
+    reason:
+      "a fixture modelling a 0.6.0 PDS host's answer; not a claim about the recorded release",
+  },
+  {
+    file: "tests/support/helpers/incoming-arrival-fixture.mjs",
+    version: "0.6.0",
+    reason:
+      "a fixture modelling a 0.6.0 PDS host's answer; not a claim about the recorded release",
+  },
+  {
+    file: "tests/support/migration-fixture.mjs",
+    version: "0.6.0",
+    reason:
+      "a fixture modelling a 0.6.0 PDS host's answer; not a claim about the recorded release",
+  },
+  {
+    file: "tests/support/pds-reference-proof-fixture.mjs",
+    version: "0.6.0",
+    reason:
+      "a fixture modelling a 0.6.0 PDS host's answer; not a claim about the recorded release",
+  },
+  {
+    file: "tests/support/outgoing-moover-drivers.mjs",
+    version: "0.6.0",
+    reason:
+      "the outward MOOver preflight's managed-platform answers were recorded against 0.6.0 and are not re-recorded for the recorded release",
+  },
+  {
+    file: "tests/support/outgoing-moover-fork-surface.mjs",
+    version: "0.6.0",
+    reason:
+      "the outward MOOver preflight's managed-platform answers were recorded against 0.6.0 and are not re-recorded for the recorded release",
+  },
+  {
+    file: "tests/support/outgoing-moover-fork-surface.test.mjs",
+    version: "0.6.0",
+    reason:
+      "the outward MOOver preflight's managed-platform answers were recorded against 0.6.0 and are not re-recorded for the recorded release",
+  },
+  {
+    file: "tests/support/outgoing-moover-legs.test.mjs",
+    version: "0.6.0",
+    reason:
+      "the outward MOOver preflight's managed-platform answers were recorded against 0.6.0 and are not re-recorded for the recorded release",
+  },
+  {
+    file: "docs/reuse-assessment.md",
+    version: "0.6.0",
+    line: "as read at 0.6.0",
+    reason:
+      "an observation recorded on a 0.6.0 platform and not re-verified for the recorded release; the sentence says so",
+  },
+  {
+    file: "docs/reuse-assessment.md",
+    version: "0.6.0",
+    line: "as recorded on 0.6.0",
+    reason:
+      "an observation recorded on a 0.6.0 platform and not re-verified for the recorded release; the sentence says so",
+  },
+  {
+    file: "docs/reuse-assessment.md",
+    version: "0.6.0",
+    line: "In stock `@atproto/pds` 0.6.0",
+    reason:
+      "an observation recorded on a 0.6.0 platform and not re-verified for the recorded release; the sentence says so",
+  },
+  {
+    file: "docs/testing.md",
+    version: "0.6.0",
+    line: "recorded on `0.6.0`",
+    reason:
+      "an observation recorded on a 0.6.0 platform and not re-verified for the recorded release; the sentence says so",
+  },
   ...kemFakeFiles.map((file) => ({
     file,
     version: "0.5.36",
     reason: KEM_FAKE,
   })),
-  {
-    file: "tests/support/outgoing-moover-fork-surface.mjs",
-    version: "0.10.0",
-    reason:
-      "provenance table: the @atproto/oauth-client version the fork's lockfile or this repository resolves, a different package from @atproto/pds",
-  },
   {
     file: "tests/support/outgoing-moover-fork-surface.mjs",
     version: "0.4.12",

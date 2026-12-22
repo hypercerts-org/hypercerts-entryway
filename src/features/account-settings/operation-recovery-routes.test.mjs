@@ -134,6 +134,7 @@ test("operator recovery requires Entryway authorization and exact nonreplayable 
   const form = createSignupForm({
     db,
     accounts: {
+      handleDomains: async () => [".example.test"],
       placement,
       ownership,
       storage: {

@@ -340,6 +340,7 @@ const fixtureAccounts = {
   ownership,
   storage,
   get: (did) => storage.getByDid(did),
+  assertHandleNotReserved: async () => {},
   plcClient: client,
   plcSigner: signer,
 };

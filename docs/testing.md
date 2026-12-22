@@ -94,7 +94,7 @@ Run all commands from the repository root. `npm run test:e2e:atmosphere` is an o
 | `./tests/local.sh fresh-group registry-skew` | Configuration skew between two serving PostgreSQL nodes: activation, verifier-target and health-contact changes with one node not restarted (CI job `registry-skew`) |
 | `./tests/local.sh fresh-group registry-drain` | Full drain `pds1` -> `pds2`, restart, retention release, and retire (local) |
 | `./tests/local.sh fresh-group registry-drain-cancel` | Stopped source, `drain-cancel`, `enable`, and second drain run (local) |
-| `./tests/local.sh fresh-group registry-existing-pds` | Existing stock PDS onboarding: export, dry run, batched import and completed re-run, activation, host enablement, and a new signup placed on an enabled host (local) |
+| `./tests/local.sh fresh-group registry-existing-pds` | Existing stock PDS onboarding: export, dry run, batched import and completed re-run, PLC key rotation, activation, host enablement, and a new signup placed on an enabled host (local) |
 | `./tests/local.sh incoming-mode-change` | Mode change with an active staged migration across restart (local) |
 | `./tests/local.sh incoming-staged-drain` | Drain a staged destination holding an unfinished incoming transfer (local) |
 | `./tests/local.sh incoming-public-mechanisms` | Bounded stock PDS mechanism checks (`node --test`, not Playwright) |
@@ -102,8 +102,8 @@ Run all commands from the repository root. `npm run test:e2e:atmosphere` is an o
 | `./tests/local.sh fresh-group incoming-public-shapes` | Public incoming journey across all four repository shapes (local) |
 | `./tests/local.sh incoming-public-failures` | Public incoming failure, identity, and restart cases (CI) |
 | `./tests/local.sh fresh-group incoming-two-node` | Public incoming journey on two-node PostgreSQL in both node orders (local) |
-| `./tests/local.sh incoming-late-cutover` | Staged incoming migration on the `#5831` capability build (local) |
-| `./tests/local.sh public-return-roundtrip` | Staged public return round-trip (same-host reuse and different-host return) on the `#5831` build (CI) |
+| `./tests/local.sh incoming-late-cutover` | Staged incoming migration (local) |
+| `./tests/local.sh public-return-roundtrip` | Staged public return round-trip (same-host reuse and different-host return) (CI) |
 | `./tests/local.sh incoming-goat-journey` | Public incoming journey using patched `goat` CLI client (local) |
 | `./tests/local.sh incoming-moover-journey` | Public incoming journey using forked PDS MOOver web UI (local) |
 | `./tests/local.sh incoming-arrival-live` | Internal arrival provisioning and lost-response recovery drill (local) |
@@ -134,10 +134,10 @@ Per-PR CI job `registry-skew` runs one gate on its own sandbox:
 Local and release acceptance targets (not run in per-PR CI; run one at a time in a fresh project):
 
 - **`fresh-group registry-placement-two-node`**: runs concurrent implicit and explicit signups across two PostgreSQL nodes alongside a concurrent `drain`, asserting consistent outcomes against ingress receipts. Stale-health exclusion is covered by `DATABASE_DOMAIN=registry ./tests/local.sh fresh-group database-contracts`.
-- **`incoming-mode-change`**: runs mode changes in both directions on the pinned staged capability build while a staged migration is claimed across an Entryway restart.
-- **`incoming-staged-drain`**: drains `pds1` on the pinned staged capability build while it holds a claimed, deactivated incoming transfer, verifying new-placement exclusion, pinned recovery completion across restart, and retirement refusal while arrival obligations remain (see [Host drain flow](../tests/flows/host-drain.md)).
+- **`incoming-mode-change`**: runs mode changes in both directions on the recorded image while a staged migration is claimed across an Entryway restart.
+- **`incoming-staged-drain`**: drains `pds1` on the recorded image while it holds a claimed, deactivated incoming transfer, verifying new-placement exclusion, pinned recovery completion across restart, and retirement refusal while arrival obligations remain (see [Host drain flow](../tests/flows/host-drain.md)).
 - **`fresh-group registry-drain`** and **`fresh-group registry-drain-cancel`**: verify active host draining (`pds1` -> `pds2`), Entryway restart continuity, stopped-source pause (`sourceReadable=false` over 70 seconds), forward-only `drain-cancel`, `enable` refusal (`PdsDrainConflict`), `release-retention`, and guarded `retire` (for the full walkthrough, see [Host drain flow](../tests/flows/host-drain.md)). Leave `SANDBOX_PROJECT` unset; both default to single-node SQLite, or accept the two-node PostgreSQL env vars (`DATABASE_BACKEND=postgresql DEPLOYMENT_MODE=multi-node ENTRYWAY_PROFILE_NODE_COUNT=2 DATABASE_URL=postgresql://authority_owner@entryway-postgres/account_authority`). Because the drain worker moves one account every 30 seconds per node, expect roughly 15 minutes for `registry-drain` and 25 minutes for `registry-drain-cancel` after startup.
-- **`fresh-group registry-existing-pds`**: onboards two stock PDS hosts (`pds3`, `pds2`). It starts with the authority in `bootstrap`, exports from stopped SQLite snapshots, checks a dry run writes nothing, imports `pds3` in batches of two, and asserts that re-running the finished import sends no batches (`alreadyCompleted: true`) and leaves the session completed with its counts unchanged. It then activates the authority into `registry-serving`, imports `pds2` with `--trust-unconfirmed-emails`, enables both hosts, and runs the sign-in and write journeys for each imported account class. Finally it creates one new account through Entryway and asserts it is placed on `pds3`. Like the drain steps it runs alone, in a project the run creates (leave `SANDBOX_PROJECT` unset), and is single-node SQLite only.
+- **`fresh-group registry-existing-pds`**: onboards two stock PDS hosts (`pds3`, `pds2`), on the recorded image. It starts with the authority in `bootstrap`, exports from stopped SQLite snapshots, checks a dry run writes nothing, imports `pds3` in batches of two, and asserts that re-running the finished import sends no batches (`alreadyCompleted: true`) and leaves the session completed with its counts unchanged. It then activates the authority into `registry-serving`, imports `pds2` with `--trust-unconfirmed-emails`, enables both hosts, and runs the sign-in and write journeys for each imported account class. Finally it creates one new account through Entryway and asserts it is placed on `pds3`. Like the drain steps it runs alone, in a project the run creates (leave `SANDBOX_PROJECT` unset), and is single-node SQLite only.
 - **Registry fixture profiles**: run isolated bootstrap and operator profiles via `./tests/local.sh fresh-group registry-bootstrap` (two bootstrap nodes on a disposable PostgreSQL database verifying `main-keyring=unchanged`; never target a shared sandbox), `fresh-group registry-stock-check`, and `fresh-group registry-operator`. Note that stock PDS containers receive distinct inbound callback tokens and never mount Entryway's global admin password; the pinned PDS does not initiate admin callbacks.
 
 Native registry checks run in CI `checks`: `npm run test:registry-transport` exercises pinned TLS targets, post-drain historical routing, and stock incoming claims over TLS (requires `openssl`), and `tests/support/registry-admin.test.mjs` runs inside `npm run test:incoming-helpers`.
@@ -229,7 +229,7 @@ INCOMING_PUBLIC_FAILURES=1 INCOMING_FAILURES_PHASE=after-restart npx playwright 
 
 The following local targets exercise staged mode, external client stacks, visual states, cross-node policies, and managed transfer history:
 
-- **Staged incoming migration and public return:** `./tests/local.sh incoming-late-cutover` runs on the prebuilt `#5831` staged capability image (`stagedImage` in `tests/atmosphere/pds-release.json`), verifying deferred cutover, mid-transfer handle change and `/incoming/reapprove`, source-key retirement, and direct PDS submission. `./tests/local.sh public-return-roundtrip` (`PUBLIC_RETURN_ROUNDTRIP=1`, run in the `public-return` CI job) verifies same-host retained-actor reuse (including changed-handle synchronization after cutover) and different-host public return with `retainedSources` preservation. `./tests/local.sh incoming-before-signed-submit` and `./tests/local.sh incoming-after-signed-publication` test restart continuity around staged publication.
+- **Staged incoming migration and public return:** `./tests/local.sh incoming-late-cutover` runs on the recorded reference image, verifying deferred cutover, mid-transfer handle change and `/incoming/reapprove`, source-key retirement, and direct PDS submission. `./tests/local.sh public-return-roundtrip` (`PUBLIC_RETURN_ROUNDTRIP=1`, run in the `public-return` CI job) verifies same-host retained-actor reuse (including changed-handle synchronization after cutover) and different-host public return with `retainedSources` preservation. `./tests/local.sh incoming-before-signed-submit` and `./tests/local.sh incoming-after-signed-publication` test restart continuity around staged publication.
 - **Patched `goat` client (`INCOMING_GOAT_JOURNEY=1`):** `./tests/local.sh incoming-goat-journey` builds the pinned `goat` binary with `tests/support/goat/entryway-incoming.patch`, passes `--skip-preferences` (no AppView in sandbox) and `--pause-after-import 320s` to force a tracked token refresh after the 300-second access token expires (takes ~6 minutes), redacts secrets from output, and verifies the migrated account and deactivated source.
 - **Forked PDS MOOver UI:** `./tests/local.sh incoming-moover-journey` starts the `pds-moover` compose profile at `https://moover.atmosbox.internal`, drives Chromium through the Entryway migration mode and password-based source deactivation (stock PDS returns 403 for OAuth `deactivateAccount`), routes `plc.directory`, slingshot, and Cloudflare DNS-over-HTTPS (DoH) to sandbox hosts, and removes the `pds-moover` container on exit.
 - **Internal arrival provisioning drill:** `./tests/local.sh incoming-arrival-live` exercises internal preparation/admission/provisioning and applied-but-lost creation/deactivation recovery by restarting both owned destination PDS containers (run alone; keep private artifacts unpublished).
@@ -419,28 +419,26 @@ PostgreSQL cases skipped natively unless `CONTRACT_DATABASE_BACKEND=postgresql` 
 
 ## Bumping the reference PDS
 
-Every sandbox PDS runs the unmodified AiaB image recorded in `tests/atmosphere/pds-release.json`, except the staged profile's `pds1`, which runs the prebuilt digest-pinned `#5831` `stagedImage` recorded in `tests/atmosphere/pds-release.json` (see [PROVENANCE](../tests/atmosphere/PROVENANCE.md)). Every PDS mounts `tests/support/start-pds.mjs` at `/app/services/pds/start-pds.mjs` so it loads the image's own `@atproto/pds` from `/app/node_modules`, and runs as `0:0` because the base image sets no `USER` and the sandbox configurator writes mode-`0600` configs as root. A maintainer bumps the record when a new AiaB release ships; no scheduled job updates it.
+Every sandbox PDS runs the one unmodified stock image recorded in `tests/atmosphere/pds-release.json` (see [PROVENANCE](../tests/atmosphere/PROVENANCE.md)). Every PDS mounts `tests/support/start-pds.mjs` at `/app/services/pds/start-pds.mjs` so it loads the image's own `@atproto/pds` from `/app/node_modules`, and runs as `0:0` because the base image sets no `USER` and the sandbox configurator writes mode-`0600` configs as root. A maintainer bumps the record when a new AiaB release ships; no scheduled job updates it.
 
-Four fail-closed drift checks guard the recorded PDS release (`tests/atmosphere/pds-release.mjs`):
+Three fail-closed drift checks guard the recorded PDS release (`tests/atmosphere/pds-release.mjs`):
 
-1. `tests/atmosphere/prepare.sh` verifies that `pds-release.json`'s image equals the initialized AiaB workspace's `compose/pds.yaml` image.
-2. `./tests/local.sh prepare` verifies that the pulled stock image's `/app/package.json` pins the recorded `@atproto/pds` version.
-3. With `ENTRYWAY_LATE_CUTOVER=1`, `./tests/local.sh prepare` pulls the digest-pinned `stagedImage` from `pds-release.json` and verifies that its `/app/package.json` pins the identical `@atproto/pds` version.
-4. `./tests/local.sh up` verifies that every running PDS container (`pds1`, `pds2`, `pds3`, and `pds-history-c` when present) runs the expected image and identical recorded `@atproto/pds` version in `/app/package.json` (`/xrpc/_health` is ignored because it reports the wrapper's distribution string).
+1. `tests/atmosphere/prepare.sh` runs `install.py`, which replaces the PDS image in the initialized AiaB workspace's `compose/pds.yaml` (the image AiaB runs for `pds3`) and in the managed `pds1` and `pds2` services with the one recorded image, and stops if `compose/pds.yaml` no longer has exactly one such image line.
+2. `./tests/local.sh prepare` verifies that the pulled image's `/app/package.json` pins the recorded `@atproto/pds` version.
+3. `./tests/local.sh up` verifies that every running PDS container (`pds1`, `pds2`, `pds3`, and `pds-history-c` when present) runs the recorded image and identical recorded `@atproto/pds` version in `/app/package.json` (`/xrpc/_health` is ignored because it reports the wrapper's distribution string).
 
-Native unit tests in `tests/contracts/pds-release-drift.test.mjs` cover the pure parsing and comparison logic; the four checks need Docker and the pinned `aiab` binary.
+Native unit tests in `tests/contracts/pds-release-drift.test.mjs` cover the pure comparison logic; the checks need Docker and the pinned `aiab` binary.
 
 Follow this checklist when bumping the AiaB and PDS release:
 
 1. Update `tests/atmosphere/PIN` to the new release commit, update `tests/atmosphere/aiab-release.json` with the new version and archive SHA-256 checksums, and update the revision and version in `tests/atmosphere/PROVENANCE.md` and this guide.
-2. Update `tests/atmosphere/pds-release.json` with the exact digest-pinned stock `image` from `compose/pds.yaml`, the `@atproto/pds` version from `/app/package.json`, and its `ENV` facts.
+2. Update `tests/atmosphere/pds-release.json` with the exact digest-pinned stock `image`, the `@atproto/pds` version from its `/app/package.json`, and its `ENV` facts. `install.py` applies the image to AiaB's own `compose/pds.yaml`, so the release's own PDS image may differ.
 3. Set `@atproto/pds` in `package.json` to the recorded version (`tests/contracts/pds-release.test.mjs` asserts parity), and re-check the `@atproto/jwk-jose` pin (`tests/contracts/dependency-graph.test.mjs`).
-4. Update `stagedImage` in `tests/atmosphere/pds-release.json` to the digest-pinned `#5831` staged image built against the new `@atproto/pds` release, and update `PROVENANCE.md`.
-5. Re-derive version-dependent facts (environment defaults, helper names, KEM key behavior).
-6. From 0.6.2 on, check the PDS `dns.Resolver` handling before relying on it.
-7. Run all five live groups (`journeys`, `migration`, `incoming`, `registry`, `faults`) and the staged profile.
-8. Keep `tests/contracts/pds-version-mentions.test.mjs` passing by updating or removing allow-list entries affected by the bump.
-9. Re-verify AiaB's backup/restore rule used by `tests/support/departure-facts-snapshot.mjs` (`state/` archived together with volumes while stopped, restored together) and confirm `sandbox up` keeps the registry verifier policy unchanged on restore.
+4. Re-derive version-dependent facts (environment defaults, helper names, KEM key behavior).
+5. From 0.6.2 on, check the PDS `dns.Resolver` handling before relying on it.
+6. Run all five live groups (`journeys`, `migration`, `incoming`, `registry`, `faults`).
+7. Keep `tests/contracts/pds-version-mentions.test.mjs` passing by updating or removing allow-list entries affected by the bump.
+8. Re-verify AiaB's backup/restore rule used by `tests/support/departure-facts-snapshot.mjs` (`state/` archived together with volumes while stopped, restored together) and confirm `sandbox up` keeps the registry verifier policy unchanged on restore.
 
 ## Test scope, operational evidence, and reporting
 
@@ -524,7 +522,7 @@ The following local-only diagnostics are excluded from `fresh`, `all`, and CI. B
 
 ### Outward no-move preflight
 
-The outward preflight drives the pinned PDS MOOver fork UI (commit recorded in [Outward preflight fork pin](reuse-assessment.md#outward-preflight-fork-pin)) from an Entryway sign-in through the move wizard's review screen on the managed `0.6.0` platform, inspecting every page request without pressing the signing control.
+The outward preflight drives the pinned PDS MOOver fork UI (commit recorded in [Outward preflight fork pin](reuse-assessment.md#outward-preflight-fork-pin)) from an Entryway sign-in through the move wizard's review screen on the managed platform (its answers were recorded on `0.6.0` and not re-recorded for the recorded release), inspecting every page request without pressing the signing control.
 
 Run a preflight from a clean committed checkout:
 
@@ -576,7 +574,7 @@ The launcher exits `0` only when `runner-exit=0`, `receipt-set=complete`, `scope
 
 Requests are classified on arrival from `forkSurface` in `tests/support/outgoing-moover-fork-surface.mjs` (re-derive whenever the fork pin changes). Fixed unrouted foreign page assets are ignored only if unanswered; unexpected foreign responses, non-GET XRPC, unallowlisted issuer writes, and extra PLC reads fail closed.
 
-Because the managed `0.6.0` platform does not auto-advance Spaces sign-in, the driver clicks `#continue-without-spaces` (never `#spaces-sign-in-again`) and admits only three exact Spaces probes per session-holding document load:
+Because the managed platform, as recorded on `0.6.0`, does not auto-advance Spaces sign-in, the driver clicks `#continue-without-spaces` (never `#spaces-sign-in-again`) and admits only three exact Spaces probes per session-holding document load:
 
 - One `POST com.atproto.space.authorizeSpaceSync` (`{}`) to the managed origin returning 400.
 - One logical `GET com.atproto.space.listSpaces?limit=1` to the managed origin returning 403 (optionally preceded by one 401 `use_dpop_nonce`; a 200 fails the run).

@@ -11,11 +11,11 @@ import { join, relative, sep } from "node:path";
 export const VERSION =
   /(?:(?<![\w.@/-])|(?<=\bv)|(?<=\w@))0\.\d+\.\d+(?!\w|\.\d)/g;
 
-// The @atproto/pds library releases are 0.5.x and 0.6.x and the image tags are
+// The @atproto/pds library releases are 0.5.x to 0.7.x and the image tags are
 // 0.4.x, so a version in those series is read as a PDS version wherever it
 // appears. Any other version counts only when a PDS is named on its line or an
 // adjacent one.
-const PDS_SERIES = /^0\.[456]\./;
+const PDS_SERIES = /^0\.[4567]\./;
 const PDS_WORD = /pds/i;
 
 /**

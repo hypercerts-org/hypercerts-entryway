@@ -460,6 +460,17 @@ async function onboardSingleExistingHost({
   assert.equal(associated.body.lifecycle, "disabled");
   assert.equal(associated.body.onboardingMode, "existing-stock");
   assert.equal(associated.body.importState, "pending");
+
+  // The import cannot complete without a rotation key.
+  const keyed = await adminXrpc(issuer, auth, "setPdsRotationKey", {
+    body: { hostId: hostMeta.hostId, keyRef: "onboard" },
+  });
+  assert.equal(
+    keyed.status,
+    200,
+    `setPdsRotationKey ${hostMeta.hostId} failed: ${keyed.status}`,
+  );
+  assert.equal(keyed.body.rotation.keyStored, true);
 }
 
 async function assertActivateBlockedPending(issuer, auth, commandKey) {
@@ -485,9 +496,6 @@ async function runOnboardStage() {
     deactivated: 1,
     confirmed: 3,
     unconfirmed: 1,
-    skippedTakedown: 0,
-    skippedDeleting: 0,
-    skippedInvalid: 0,
   });
   await verifyExportArtifact("pds2", {
     total: 2,
@@ -495,9 +503,6 @@ async function runOnboardStage() {
     deactivated: 0,
     confirmed: 1,
     unconfirmed: 1,
-    skippedTakedown: 0,
-    skippedDeleting: 0,
-    skippedInvalid: 0,
   });
 
   await onboardSingleExistingHost({
@@ -1457,6 +1462,111 @@ async function verifyNewSignupPlacement({ browser, config }) {
   console.log("verify: new signup after enabling hosts placed on default pds3");
 }
 
+// Both hosts were given a rotation key before their import completed. Waits
+// until no account of either is pending. pds2's key is the PDS's own, so
+// Entryway adds its keys to both accounts and deletes the key. pds3's key fits
+// no account, so it is kept and every account is blocked, which is why alice
+// keeps being refused (see verifyAlice).
+async function waitForKeyRotations({ config }) {
+  const auth = adminAuthHeader(config.adminPassword);
+  const deadline = Date.now() + 120_000;
+  const rotations = {};
+  for (const hostId of ["pds2", "pds3"]) {
+    for (;;) {
+      const status = await adminXrpc(config.issuer, auth, "getPdsKeyRotation", {
+        method: "GET",
+        params: { hostId },
+      });
+      assert.equal(status.status, 200);
+      const rotation = status.body.rotation;
+      assert.ok(rotation, `${hostId} has a key rotation`);
+      if (rotation.counts.pending === 0) {
+        rotations[hostId] = rotation;
+        break;
+      }
+      assert.ok(
+        Date.now() < deadline,
+        `${hostId} key rotation still has pending accounts: ${JSON.stringify({ counts: rotation.counts, exceptions: rotation.exceptions })}`,
+      );
+      await delay(2_000);
+    }
+  }
+  assert.equal(rotations.pds2.state, "complete");
+  assert.equal(
+    rotations.pds2.keyStored,
+    false,
+    "the key is deleted on completion",
+  );
+  assert.deepEqual(rotations.pds2.counts, {
+    pending: 0,
+    verified: 2,
+    excluded: 0,
+    blocked: 0,
+  });
+  assert.equal(rotations.pds3.state, "open");
+  assert.equal(
+    rotations.pds3.keyStored,
+    true,
+    "a key that fits no account is kept",
+  );
+  const { counts, exceptions } = rotations.pds3;
+  assert.equal(counts.verified + counts.excluded, 0);
+  assert.ok(counts.blocked > 0);
+  assert.equal(exceptions.length, counts.blocked);
+  for (const exception of exceptions) {
+    assert.equal(exception.state, "blocked");
+    assert.equal(exception.reason, "rotation-key-not-listed");
+  }
+}
+
+// Entryway can sign for a rotated pds2 account.
+async function verifyPds2KeyRotation({ config, seed }) {
+  assert.ok(config.plcRecoveryKeyDid && config.plcRotationKeyDid);
+  for (const account of [seed.bob2, seed.eve]) {
+    const log = await fetchJson(
+      new URL(`/${account.did}/log`, config.plcUrl).href,
+    );
+    assert.equal(log.status, 200);
+    const original = log.body[0].rotationKeys;
+    assert.deepEqual(log.body.at(-1).rotationKeys, [
+      ...original,
+      config.plcRecoveryKeyDid,
+      config.plcRotationKeyDid,
+    ]);
+  }
+
+  // Entryway can now sign for a rotated account.
+  const session = await xrpcCall(
+    config.issuer,
+    "com.atproto.server.createSession",
+    {
+      method: "POST",
+      body: { identifier: seed.bob2.handle, password: seed.bob2.password },
+    },
+  );
+  assert.equal(session.status, 200, `createSession: ${session.status}`);
+  const renamed = `br${seed.runTag}.entryway.atmosbox.test`;
+  const update = await xrpcCall(
+    config.issuer,
+    "com.atproto.identity.updateHandle",
+    {
+      method: "POST",
+      token: session.body.accessJwt,
+      body: { handle: renamed },
+    },
+  );
+  assert.equal(
+    update.status,
+    200,
+    `updateHandle: ${JSON.stringify(update.body)}`,
+  );
+  const doc = await fetchJson(new URL(`/${seed.bob2.did}`, config.plcUrl).href);
+  assert.ok(doc.body.alsoKnownAs.includes(`at://${renamed}`));
+  console.log(
+    "verify: pds2 PLC key rotation completed and handle change signed",
+  );
+}
+
 async function runVerify() {
   const config = await readJson(SERVICE_CONFIG_PATH);
   const hostsMeta = await readJson(join(STATE_DIR, "hosts-meta.json"));
@@ -1465,6 +1575,7 @@ async function runVerify() {
 
   await assertPds2Imported(config.issuer, auth);
   await enableHealthyHosts(config.issuer, auth);
+  await waitForKeyRotations({ config });
 
   const browser = await chromium.launch({ headless: true });
   try {
@@ -1473,6 +1584,7 @@ async function runVerify() {
     await verifyCarol({ browser, config, hostsMeta, seed });
     await verifyDave({ browser, config, hostsMeta, seed });
     await verifyEve({ browser, config, hostsMeta, seed });
+    await verifyPds2KeyRotation({ config, seed });
     await verifyNewSignupPlacement({ browser, config });
   } finally {
     await browser.close();

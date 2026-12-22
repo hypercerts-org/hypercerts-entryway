@@ -1,5 +1,6 @@
-// The pinned fork's request and UI surface on the managed @atproto/pds 0.6.0
-// platform, as data. The A0' recorder, legs and drivers read their rules and
+// The pinned fork's request and UI surface as recorded against the managed
+// @atproto/pds 0.6.0 platform (not re-recorded for the release in
+// tests/atmosphere/pds-release.json), as data. The A0' recorder, legs and drivers read their rules and
 // selectors from here; none of them may hard-code a selector, a tolerated
 // foreign request or a Spaces rule of their own.
 //
@@ -7,8 +8,8 @@
 // the tree the file belongs to:
 //   fork            the MOOver fork at `forkRevision` (paths relative to its
 //                   root)
-//   pds             @atproto/pds@0.6.0 by tag (the image recorded in
-//                   tests/atmosphere/pds-release.json runs this version)
+//   pds             @atproto/pds@0.6.0 by tag, the release the answers were
+//                   recorded against (the recorded image now runs a later one)
 //   oauth-client    @atproto/oauth-client@0.10.0, as the fork's lockfile
 //                   resolves it (paths relative to the package)
 //   oauth-resolver  @atproto/oauth-resolver@0.0.6, likewise

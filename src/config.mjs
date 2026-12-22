@@ -67,6 +67,8 @@ export function loadServiceConfiguration(env, file) {
   const config = { ...file };
   for (const [name, key] of Object.entries(serviceVariables))
     if (env[name] !== undefined) config[key] = env[name];
+  if (env.PDS_ROTATION_KEY_DIR !== undefined)
+    config.pdsRotationKeyDir = env.PDS_ROTATION_KEY_DIR;
   if (env.SERVICE_HANDLE_DOMAINS !== undefined)
     config.handleDomains = parseCommaSeparated(env.SERVICE_HANDLE_DOMAINS);
   if (env.HISTORICAL_PLC_ROTATION_KEY_DIDS !== undefined)

@@ -4,8 +4,20 @@ import {
   MAX_APP_PASSWORDS,
   normalizeImportedAppPassword,
 } from "../../accounts/app-password-rules.js";
+import {
+  HANDLE_DOMAINS_SETTING,
+  isHandleDomains,
+  removedHandleDomains,
+  resolveHandleDomains,
+} from "../../accounts/handle-domains.js";
+import {
+  RESERVED_HANDLES_SETTING,
+  isReservedHandles,
+} from "../../accounts/reserved-handles.js";
 import { isOtpCharset, isOtpLength } from "../../accounts/otp-policy.js";
 import type { RuntimeSettingsStore } from "../../database/runtime-settings.port.js";
+import type { PdsKeyRotationStore } from "../../database/pds-key-rotation.port.js";
+import { storeOnboardingKey } from "../../plc/onboarding-key.js";
 import type { ResendWebhookSettingsStore } from "../../database/resend-webhook-settings.port.js";
 import type {
   PdsHost,
@@ -27,6 +39,7 @@ import type {
   ImportAccountVerifyItem,
   ReadImportAccountInfosResult,
 } from "../../pds/import-account-infos.js";
+import type { HandleDomainUsage } from "../../database/handle-domain-usage.port.js";
 import { isHandleMode } from "../../accounts/handle-mode.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { createRegistryErrorMapper } from "../../http/registry-errors.js";
@@ -101,6 +114,9 @@ const IMPORT_APP_PASSWORD_KEYS = [
   "createdAt",
   "privileged",
 ] as const;
+
+const ROTATION_KEY_MESSAGE =
+  "Provide a valid rotation key reference for this host. Check the server key directory and file permissions.";
 
 export interface PdsImportDiagnosticItem {
   /** Null when the submitted item has no syntactically valid DID. */
@@ -257,6 +273,22 @@ const baseMapAdminHttpError = createRegistryErrorMapper({
     [
       "PdsImportIncomplete",
       [409, "PdsImportIncomplete", "The PDS account import is incomplete"],
+    ],
+    [
+      "PdsRotationKeyRequired",
+      [
+        409,
+        "PdsRotationKeyRequired",
+        "Set the PDS rotation key reference on its host page, then run the import again to complete it",
+      ],
+    ],
+    [
+      "PdsKeyRotationConflict",
+      [
+        409,
+        "PdsKeyRotationConflict",
+        "The host has no rotation to change: a key is accepted only for an associated existing-stock host with accounts still to rotate",
+      ],
     ],
     [
       "PdsImportCancelRefused",
@@ -646,10 +678,15 @@ export interface AdminOperationsDependencies {
     plcRotationKeyDid: string;
     adminPassword: string;
     adminSeedDid?: string;
+    plcRecoveryKeyDid?: string;
+    pdsRotationKeyDir?: string;
+    handleDomains?: string[];
   };
+  handleDomainUsage?: HandleDomainUsage;
   adminStore: AdminStore;
   runtimeSettingsStore?: RuntimeSettingsStore;
   resendWebhook?: ResendWebhookSettingsStore;
+  keyRotation?: PdsKeyRotationStore;
   resolveHandle: (raw: unknown) => Promise<{ handle: string; did: string }>;
   trust: () => {
     issuer: string;
@@ -755,11 +792,16 @@ export interface AdminOperationsDependencies {
   }) => Promise<ReadImportAccountInfosResult>;
 }
 
+// Below this many accounts the refusal to remove a handle domain lists handles.
+const HANDLE_LIST_BELOW = 5;
+
 // Value rules for runtime settings that features read. Keys without a rule are stored as given.
 const RUNTIME_SETTING_RULES: Record<string, (value: unknown) => boolean> = {
   defaultHandleMode: isHandleMode,
   otpLength: isOtpLength,
   otpCharset: isOtpCharset,
+  [HANDLE_DOMAINS_SETTING]: isHandleDomains,
+  [RESERVED_HANDLES_SETTING]: isReservedHandles,
 };
 
 export function createAdminOperations(deps: AdminOperationsDependencies) {
@@ -768,6 +810,8 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     adminStore,
     runtimeSettingsStore,
     resendWebhook,
+    keyRotation,
+    handleDomainUsage,
     resolveHandle,
     trust,
     keyring,
@@ -786,6 +830,16 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     verifyPdsImportBatch,
   } = deps;
 
+  function requireKeyRotation(): PdsKeyRotationStore {
+    if (!keyRotation)
+      throw new HttpError(
+        503,
+        "InvalidRequest",
+        "PDS key rotation service is unavailable",
+      );
+    return keyRotation;
+  }
+
   function requirePdsImport(): PdsImportStore {
     if (!pdsImport) {
       throw new HttpError(
@@ -795,6 +849,41 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       );
     }
     return pdsImport;
+  }
+
+  // Runs just before the write, not in its transaction: sign-up reads the list
+  // before it claims a handle, so one transaction would not close that gap.
+  async function refuseRemovalOfDomainsInUse(
+    settings: RuntimeSettingsStore,
+    next: unknown,
+  ): Promise<void> {
+    const configured = config.handleDomains ?? [];
+    const removed = removedHandleDomains(
+      resolveHandleDomains(
+        await settings.getSetting(HANDLE_DOMAINS_SETTING),
+        configured,
+      ),
+      resolveHandleDomains(next, configured),
+    );
+    if (!removed.length) return;
+    if (!handleDomainUsage)
+      throw new HttpError(
+        503,
+        "InvalidRequest",
+        "Handle domain usage is unavailable",
+      );
+    for (const domain of removed) {
+      const usage = await handleDomainUsage.read(domain, HANDLE_LIST_BELOW);
+      if (!usage.total) continue;
+      const where = `${usage.total} account(s) on ${usage.hostIds.join(", ")}`;
+      throw new HttpError(
+        409,
+        "HandleDomainInUse",
+        usage.total < HANDLE_LIST_BELOW
+          ? `${domain} is used by ${where}: ${usage.handles.join(", ")}. Change those handles first.`
+          : `${domain} is used by ${where}. Change those handles first.`,
+      );
+    }
   }
 
   async function loadImportBatchTarget(
@@ -1172,6 +1261,67 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       const host = await registry.readHost(hostId);
       if (!host) throw new HttpError(404, "NotFound", "Host not found");
       return store.status(hostId);
+    },
+
+    async getPdsKeyRotation(rawHostId: unknown) {
+      const store = requireKeyRotation();
+      const hostId = assertHostId(rawHostId);
+      if (!(await registry.readHost(hostId)))
+        throw new HttpError(404, "NotFound", "Host not found");
+      return { rotation: await store.status(hostId) };
+    },
+
+    async listPdsKeyRotationExceptions(rawHostId: unknown) {
+      const store = requireKeyRotation();
+      const hostId = assertHostId(rawHostId);
+      if (!(await registry.readHost(hostId)))
+        throw new HttpError(404, "NotFound", "Host not found");
+      return store.listUnverified(hostId);
+    },
+
+    /** Never echoes the key, in the result or in an error. */
+    async setPdsRotationKey(body: unknown, actorDid: string | null) {
+      const store = requireKeyRotation();
+      if (
+        !isObjectRecord(body) ||
+        Object.keys(body).length !== 2 ||
+        !("hostId" in body) ||
+        !("keyRef" in body)
+      )
+        throw invalid(ROTATION_KEY_MESSAGE);
+      const hostId = assertHostId(body.hostId);
+      if (!keyring)
+        throw new HttpError(
+          503,
+          "InvalidRequest",
+          "Registry keyring is not configured",
+        );
+      const stored = await storeOnboardingKey(
+        store,
+        config,
+        hostId,
+        body.keyRef,
+        actorDid,
+      );
+      if (stored.outcome === "own-key")
+        throw invalid(
+          "This is Entryway's own key; provide the PDS's rotation key",
+        );
+      if (stored.outcome === "invalid") throw invalid(ROTATION_KEY_MESSAGE);
+      return { rotation: stored.rotation };
+    },
+
+    async discardPdsRotationKey(body: unknown, actorDid: string | null) {
+      const store = requireKeyRotation();
+      if (
+        !isObjectRecord(body) ||
+        Object.keys(body).length !== 1 ||
+        !("hostId" in body)
+      )
+        throw invalid("Provide a hostId");
+      return {
+        rotation: await store.discard(assertHostId(body.hostId), actorDid),
+      };
     },
 
     async startPdsImport(body: unknown) {
@@ -1700,8 +1850,14 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         throw invalid("Provide a settings object");
       for (const [key, value] of Object.entries(body.settings)) {
         const rule = RUNTIME_SETTING_RULES[key];
-        if (rule && !rule(value)) throw invalid(`Invalid value for ${key}`);
+        if (rule && value !== null && !rule(value))
+          throw invalid(`Invalid value for ${key}`);
       }
+      if (HANDLE_DOMAINS_SETTING in body.settings)
+        await refuseRemovalOfDomainsInUse(
+          runtimeSettingsStore,
+          body.settings[HANDLE_DOMAINS_SETTING],
+        );
       return runtimeSettingsStore.updateSettings(body.settings, actorDid);
     },
   };

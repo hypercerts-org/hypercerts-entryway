@@ -8,16 +8,23 @@ export function mountHttpXrpc({
   admin,
   entrywayRoute,
 }) {
-  app.get("/xrpc/com.atproto.server.describeServer", (_req, res) =>
-    res.json({
-      did: config.serviceDid,
-      availableUserDomains: config.handleDomains,
-      inviteCodeRequired: Boolean(config.inviteCodeRequired),
-      links: {
-        privacyPolicy: `${config.issuer}/`,
-        termsOfService: `${config.issuer}/`,
-      },
-    }),
+  app.get(
+    "/xrpc/com.atproto.server.describeServer",
+    async (_req, res, next) => {
+      try {
+        res.json({
+          did: config.serviceDid,
+          availableUserDomains: await accounts.handleDomains(),
+          inviteCodeRequired: Boolean(config.inviteCodeRequired),
+          links: {
+            privacyPolicy: `${config.issuer}/`,
+            termsOfService: `${config.issuer}/`,
+          },
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
   );
   entrywayRoute("post", "admin.reconcile", async (req) => {
     await admin(req);

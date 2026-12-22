@@ -1,0 +1,35 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.getPdsKeyRotation",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Read a host's PLC key rotation: whether a rotation key is stored, the per-account counts and the accounts left unaltered. The key is never returned.",
+      "parameters": {
+        "type": "params",
+        "required": ["hostId"],
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.hypercerts.entryway.admin.defs#keyRotationResult"
+        }
+      },
+      "errors": [
+        {
+          "name": "NotFound",
+          "description": "No such host."
+        }
+      ]
+    }
+  }
+}

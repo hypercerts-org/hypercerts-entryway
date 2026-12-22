@@ -311,7 +311,7 @@ export async function cutover({
  * managed PDS: it forwards `requestPlcOperationSignature` to Entryway, which
  * mails its own eight-digit code ("Your Entryway verification code") and
  * consumes it as the `token` of `signPlcOperation`. The stock PDS message
- * ("PLC Update Operation Requested") never arrives. The message is bound to
+ * ("Your <service> PLC update code is <code>") never arrives. The message is bound to
  * the request by uniqueness, not by wording: it must be for the recipient,
  * newer than `since`, not one this reader returned before, and the only such
  * message. Otherwise the read is ambiguous and fails without a code, so a

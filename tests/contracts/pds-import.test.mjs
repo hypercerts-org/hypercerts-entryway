@@ -14,6 +14,8 @@ import { createAccountStorage } from "../../dist/src/database/drizzle/account-st
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
 import { createAuthorityPhase } from "../../dist/src/database/drizzle/authority-phase.js";
 import { createPdsHealthStore } from "../../dist/src/database/drizzle/pds-health.js";
+import { Secp256k1Keypair } from "@atproto/crypto";
+import { createPdsKeyRotationStore } from "../../dist/src/database/drizzle/pds-key-rotation.js";
 import { createPdsImportStore } from "../../dist/src/database/drizzle/pds-import.js";
 import { createPdsLifecycle } from "../../dist/src/database/drizzle/pds-lifecycle.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
@@ -96,7 +98,22 @@ async function openFixture(t) {
   const authorityPhase = createAuthorityPhase(db, lifecycle, async () => {});
   const accountStorage = createAccountStorage(db, async () => true);
   const importStore = createPdsImportStore(db, accountStorage);
+  const rotations = createPdsKeyRotationStore(db, keys);
+  // An import cannot complete until a rotation key is stored for its host.
+  const storeRotationKey = async (hostId) => {
+    const pair = await Secp256k1Keypair.create({ exportable: true });
+    return rotations.setKey(
+      hostId,
+      {
+        privateKeyHex: Buffer.from(await pair.export()).toString("hex"),
+        publicKey: pair.did(),
+      },
+      null,
+    );
+  };
   return {
+    rotations,
+    storeRotationKey,
     db,
     registry,
     checks,
@@ -417,6 +434,7 @@ test("1. happy path (trustUnconfirmedEmails: false): dryRun, single, shared-emai
     unbound: 1,
   });
 
+  await fixture.storeRotationKey("host-a");
   const completed = await importStore.complete("host-a", {
     importId: session.id,
     commandKey: "complete-happy",
@@ -445,6 +463,15 @@ test("1. happy path (trustUnconfirmedEmails: false): dryRun, single, shared-emai
   const finalStatus = await importStore.status("host-a");
   assert.equal(finalStatus.session?.state, "completed");
   assert.deepEqual(finalStatus.counts, midStatus.counts);
+
+  // Completing opened the PLC key rotation: one pending item for each imported
+  // account, and replaying the command added none.
+  const rotationItems = await db.read("pds_host_key_rotation_items");
+  assert.deepEqual(
+    rotationItems.map((item) => [item.did, item.state]).sort(),
+    batch.map((account) => [account.did, "pending"]).sort(),
+  );
+  assert.equal((await db.read("pds_host_key_rotations")).length, 1);
 });
 
 test("2. opt-in path (trustUnconfirmedEmails: true): unconfirmed account creates user and account_bindings while keeping accounts.data.emailVerified false", async (t) => {
@@ -514,6 +541,7 @@ test("2. opt-in path (trustUnconfirmedEmails: true): unconfirmed account creates
     bound: 1,
     unbound: 0,
   });
+  await fixture.storeRotationKey("host-opt-in");
   await importStore.complete("host-opt-in", {
     importId: session.id,
     commandKey: "complete-opt-in",
@@ -1092,6 +1120,7 @@ test("5. multi-host reference proof compatibility & lifecycle integration after 
       makeAccount(402, { emailConfirmedAt: null, status: "deactivated" }),
     ],
   });
+  await fixture.storeRotationKey("host-a");
   await importStore.complete("host-a", {
     importId: session.id,
     commandKey: "complete-host-a",
@@ -1755,6 +1784,7 @@ test("8. assertNoPdsHostReferences allows imported legacy:* state and admin/oper
       }),
     ],
   });
+  await fixture.storeRotationKey("host-a");
   await importStore.complete("host-a", {
     importId: session.id,
     commandKey: "complete-host-a-cred",
@@ -2109,6 +2139,7 @@ test("9. an unfinished import refuses a credential-only successor, stays complet
     dryRun: false,
     accounts: [makeAccount(701)],
   });
+  await fixture.storeRotationKey("host-gate");
   await importStore.complete("host-gate", {
     importId: session.id,
     commandKey: "complete-gate",
@@ -2153,6 +2184,7 @@ test("10. cancelling an import before any commit leaves the host pending, so suc
     dryRun: false,
     accounts: [makeAccount(710)],
   });
+  await fixture.storeRotationKey("host-cancel-gate");
   await importStore.complete("host-cancel-gate", {
     importId: restarted.id,
     commandKey: "complete-cancel-gate",
@@ -2165,4 +2197,64 @@ test("10. cancelling an import before any commit leaves the host pending, so suc
   );
   assert.equal(staged.revision, 2);
   assert.equal((await registry.readHost("host-cancel-gate")).activeRevision, 1);
+});
+
+test("13. an import completes only once a rotation key is stored, and importing a reserved handle is allowed", async (t) => {
+  const fixture = await openFixture(t);
+  const { db, importStore, rotations } = fixture;
+  await enrollExistingStockHost(fixture, {
+    hostId: "host-key",
+    order: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+    trustUnconfirmedEmails: false,
+  });
+  const session = await importStore.start("host-key", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+    commandKey: "start-host-key",
+  });
+  await importStore.importBatch("host-key", {
+    importId: session.id,
+    dryRun: false,
+    accounts: [
+      makeAccount(801, { handle: "admin.example.test" }),
+      makeAccount(802),
+    ],
+  });
+  const complete = (commandKey) =>
+    importStore.complete("host-key", { importId: session.id, commandKey });
+  const refused = (err) =>
+    err instanceof PdsImportError && err.code === "PdsRotationKeyRequired";
+  const assertStillPending = async () => {
+    assert.equal((await importStore.status("host-key")).session?.state, "open");
+    const [host] = await db.read("pds_hosts", {
+      where: eq(db.tables.pds_hosts.id, "host-key"),
+    });
+    assert.equal(host.import_state, "pending");
+  };
+
+  await assert.rejects(complete("no-key"), refused);
+  await assertStillPending();
+
+  await fixture.storeRotationKey("host-key");
+  assert.equal((await rotations.status("host-key")).keyStored, true);
+  await rotations.discard("host-key", null);
+  await assert.rejects(complete("discarded-key"), refused);
+  await assertStillPending();
+
+  // A key that fits no account still satisfies the rule and is kept.
+  await fixture.storeRotationKey("host-key");
+  const completed = await complete("with-key");
+  assert.equal(completed.state, "completed");
+  const status = await rotations.status("host-key");
+  assert.equal(status.keyStored, true);
+  assert.equal(status.state, "open");
+  assert.deepEqual(status.counts, {
+    pending: 2,
+    verified: 0,
+    excluded: 0,
+    blocked: 0,
+  });
 });

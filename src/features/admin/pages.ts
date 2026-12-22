@@ -17,6 +17,18 @@ import {
   VALID_HANDLE_MODES,
   isHandleMode,
 } from "../../accounts/handle-mode.js";
+import {
+  HANDLE_DOMAINS_SETTING,
+  isHandleDomains,
+  parseHandleDomains,
+  resolveHandleDomains,
+} from "../../accounts/handle-domains.js";
+import {
+  RESERVED_HANDLES_SETTING,
+  isReservedHandles,
+  parseReservedHandles,
+  resolveReservedHandles,
+} from "../../accounts/reserved-handles.js";
 import { resolveOtpPolicy } from "../../accounts/otp-policy.js";
 import type { AdminSession } from "../../database/admin-store.port.js";
 import type { PdsCheckReason } from "../../database/pds-registry-checks.port.js";
@@ -491,11 +503,16 @@ export function mountAdminPages(options: {
     adminPageRateLimit,
     requireAdminPage(async (req, res, session) => {
       const hostId = hostParam(req);
-      const [detail, { hosts }, phaseInfo] = await Promise.all([
+      const [detail, { hosts }, phaseInfo, { settings }] = await Promise.all([
         operations.getPdsHost(hostId),
         operations.listPdsHosts(),
         currentPhase(),
+        operations.getRuntimeSettings(),
       ]);
+      const { rotation: keyRotation } =
+        detail.host.onboardingMode === "existing-stock"
+          ? await operations.getPdsKeyRotation(hostId)
+          : { rotation: null };
       const drainTargets = hosts.filter(
         (candidate) =>
           candidate.hostId !== hostId &&
@@ -505,7 +522,13 @@ export function mountAdminPages(options: {
       const content = renderPdsDetail({
         csrf: session.csrf,
         phase: phaseInfo.phase,
-        handleDomains,
+        handleDomains: [
+          ...resolveHandleDomains(
+            settings.find((entry) => entry.key === HANDLE_DOMAINS_SETTING)
+              ?.value,
+            handleDomains,
+          ),
+        ],
         trust: operations.getPublicTrust(),
         host: detail.host,
         staged: detail.staged,
@@ -522,6 +545,7 @@ export function mountAdminPages(options: {
         retention: detail.retention,
         drainTargets,
         importStatus: detail.importStatus,
+        keyRotation,
       }).body;
       await renderShell(req, res, session, {
         title: `${detail.host.hostId} · Admin`,
@@ -776,6 +800,53 @@ export function mountAdminPages(options: {
     }),
   );
 
+  app.get(
+    "/admin/pds/:hostId/key-rotation.csv",
+    adminPageRateLimit,
+    requireAdminPage(async (req, res) => {
+      const hostId = hostParam(req);
+      const rows = await operations.listPdsKeyRotationExceptions(hostId);
+      // Every value is a DID or a stable code, so nothing needs quoting.
+      const lines = rows.map((row) =>
+        [row.did, row.state, row.reason ?? "", row.lastError ?? ""].join(","),
+      );
+      res
+        .status(200)
+        .type("text/csv; charset=utf-8")
+        .set("Cache-Control", "no-store")
+        .set(
+          "Content-Disposition",
+          `attachment; filename="${hostId}-key-rotation.csv"`,
+        )
+        .send(`${["did,state,reason,last_error", ...lines].join("\n")}\n`);
+    }),
+  );
+
+  app.post(
+    "/admin/pds/:hostId/rotation-key",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(hostRedirect, async (req, _res, session, body) => {
+      const hostId = hostParam(req);
+      await operations.setPdsRotationKey(
+        { hostId, keyRef: stringField(body, "keyRef") },
+        session.did,
+      );
+      return `Stored the rotation key for ${hostId}. Remove the key file (or the PDS_ROTATION_KEYS variable) from every node. Entryway deletes only its own encrypted copy, when rotation completes.`;
+    }),
+  );
+
+  app.post(
+    "/admin/pds/:hostId/rotation-key-discard",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(hostRedirect, async (req, _res, session) => {
+      const hostId = hostParam(req);
+      await operations.discardPdsRotationKey({ hostId }, session.did);
+      return `Discarded the rotation key for ${hostId}.`;
+    }),
+  );
+
   app.post(
     "/admin/pds/:hostId/reauthorize",
     adminPageRateLimit,
@@ -991,6 +1062,12 @@ export function mountAdminPages(options: {
       const defaultHandleMode = isHandleMode(handleModeValue)
         ? handleModeValue
         : DEFAULT_HANDLE_MODE;
+      const storedHandleDomains = settings.find(
+        (entry) => entry.key === HANDLE_DOMAINS_SETTING,
+      )?.value;
+      const storedReservedHandles = settings.find(
+        (entry) => entry.key === RESERVED_HANDLES_SETTING,
+      )?.value;
       const otpPolicy = resolveOtpPolicy(
         Object.fromEntries(settings.map(({ key, value }) => [key, value])),
       );
@@ -1003,6 +1080,12 @@ export function mountAdminPages(options: {
         resendWebhook,
         handleModes: VALID_HANDLE_MODES,
         defaultHandleMode,
+        handleDomains: [
+          ...resolveHandleDomains(storedHandleDomains, handleDomains),
+        ],
+        configuredHandleDomains: handleDomains,
+        handleDomainsStored: isHandleDomains(storedHandleDomains),
+        reservedHandles: [...resolveReservedHandles(storedReservedHandles)],
         otpLength: otpPolicy.length,
         otpCharset: otpPolicy.charset,
       }).body;
@@ -1075,6 +1158,66 @@ export function mountAdminPages(options: {
         return domains.length
           ? `Updated allowed email template domains (${domains.length}).`
           : "Cleared allowed email template domain restriction.";
+      },
+    ),
+  );
+
+  app.post(
+    "/admin/clients/handle-domains",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      () => "/admin/clients",
+      async (_req, _res, session, body) => {
+        const domains = parseHandleDomains(stringField(body, "domains"));
+        if (!domains.length) {
+          await operations.updateRuntimeSettings(
+            { settings: { [HANDLE_DOMAINS_SETTING]: null } },
+            session.did,
+          );
+          return "Handle domains reset to the configured default.";
+        }
+        if (!isHandleDomains(domains))
+          throw new HttpError(
+            400,
+            "InvalidRequest",
+            "Enter one to 20 domains such as .users.example.org",
+          );
+        await operations.updateRuntimeSettings(
+          { settings: { [HANDLE_DOMAINS_SETTING]: domains } },
+          session.did,
+        );
+        return `Updated handle domains (${domains.length}). The first is the default for new accounts.`;
+      },
+    ),
+  );
+
+  app.post(
+    "/admin/clients/reserved-handles",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      () => "/admin/clients",
+      async (_req, _res, session, body) => {
+        const names = parseReservedHandles(stringField(body, "names"));
+        if (!names.length) {
+          await operations.updateRuntimeSettings(
+            { settings: { [RESERVED_HANDLES_SETTING]: null } },
+            session.did,
+          );
+          return "Reserved handles reset to the default.";
+        }
+        if (!isReservedHandles(names))
+          throw new HttpError(
+            400,
+            "InvalidRequest",
+            "Enter up to 500 names of letters, digits and hyphens, such as admin",
+          );
+        await operations.updateRuntimeSettings(
+          { settings: { [RESERVED_HANDLES_SETTING]: names } },
+          session.did,
+        );
+        return `Updated reserved handles (${names.length}).`;
       },
     ),
   );

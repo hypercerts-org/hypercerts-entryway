@@ -1,0 +1,48 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.setPdsRotationKey",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Load the host’s PLC rotation key from an operator-provisioned server-side source (a file in PDS_ROTATION_KEY_DIR) and store it encrypted. The request carries only a reference, never key material. Entryway deletes its encrypted copy after verification or discard; the operator removes the source from every node.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["hostId", "keyRef"],
+          "properties": {
+            "hostId": {
+              "type": "string",
+              "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "keyRef": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "description": "Server-side reference matching ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$. Identifies <hostId>.<keyRef>.key in PDS_ROTATION_KEY_DIR. Never send private key material."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.hypercerts.entryway.admin.defs#keyRotationResult"
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        },
+        {
+          "name": "PdsKeyRotationConflict",
+          "description": "The host is not an associated existing-stock host with accounts still to rotate."
+        }
+      ]
+    }
+  }
+}

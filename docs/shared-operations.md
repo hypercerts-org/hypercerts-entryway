@@ -197,6 +197,20 @@ Claim release depends on how far the move progressed:
 
 Destination reads, directory reads, and the custody observation recorded by the move do not block abandon. Abandoning the move leaves every custody row unchanged.
 
+## PLC key rotation of imported accounts
+
+The worker that adds Entryway's keys to imported accounts (see [Onboard an existing stock PDS](pds-registry.md#onboard-an-existing-stock-pds)) takes the same per-account admission as handle changes and moves, so one owner acts for a DID across nodes. It records no custody history and no external attempt: its journal is `pds_host_key_rotation_items`, and the directory is the authority on what happened.
+
+### Why a late or repeated send is safe
+
+The directory accepts an operation whose `prev` is not the head only when its signer outranks the signer of the operation it displaces.
+
+- **Repeating a rotation.** The same signer never outranks itself, so a duplicate is refused.
+- **A delayed rotation signed with the PDS key.** Until it lands, Entryway's keys are not listed, so no Entryway operation exists for it to displace.
+- **An account that already lists Entryway's hot key.** A delayed rotation signed with the PDS key could displace a later handle change, so the worker signs with the hot key whenever it is listed.
+
+A timed-out send therefore needs no operator recovery: the worker reads the head again and acts on what it finds. It does not use the dispatched-attempt recovery that handle changes use, because a lost reply would then leave the account pending until an operator approves recovery.
+
 ## Verification and limits
 
 Focused database and live recovery checks exercise these coordination guarantees across both supported database dialects.

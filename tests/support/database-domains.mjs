@@ -80,6 +80,7 @@ export const databaseDomains = {
     "pds-registry-routes",
     "pds-registry-targets",
     "pds-import",
+    "pds-key-rotation",
   ],
   routes: [
     "log-redaction",

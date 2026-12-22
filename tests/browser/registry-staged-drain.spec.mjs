@@ -16,7 +16,7 @@ import {
 
 // Host drain on a staged destination holding a deactivated account with an
 // unfinished incoming transfer, run by `./tests/local.sh incoming-staged-drain`,
-// one phase at a time on the pinned staged capability build. Cross-phase state
+// one phase at a time on the recorded image. Cross-phase state
 // lives in one private file outside the artifact directory and is never printed.
 const phase = process.env.REGISTRY_STAGED_DRAIN_PHASE;
 const statePath = process.env.REGISTRY_STAGED_DRAIN_STATE;

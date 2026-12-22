@@ -9,8 +9,8 @@ const aiab = JSON.parse(read("tests/atmosphere/aiab-release.json"));
 const pin = read("tests/atmosphere/PIN").trim();
 
 // The record is validated here against data committed in this repository. Live
-// preparation compares it with the pinned AiaB binary's compose/pds.yaml and
-// the pulled PDS images (tests/atmosphere/pds-release.mjs; see docs/testing.md).
+// preparation writes it into the AiaB compose/pds.yaml (install.py) and compares
+// it with the pulled PDS images and the running containers (tests/atmosphere/pds-release.mjs; see docs/testing.md).
 test("release record names the pinned AiaB revision and CLI release", () => {
   assert.match(pin, /^[0-9a-f]{40}$/);
   assert.equal(record.aiabRevision, pin);
@@ -34,14 +34,10 @@ test("release record names the pinned AiaB revision and CLI release", () => {
   assert.ok(guide.includes(`\`${pin}\``), "docs/testing.md names the pin");
 });
 
-test("release record stock and staged images are digest-pinned references", () => {
+test("release record image is a digest-pinned reference", () => {
   assert.match(
     record.image,
     /^ghcr\.io\/bluesky-social\/pds:[^@\s]+@sha256:[0-9a-f]{64}$/,
-  );
-  assert.match(
-    record.stagedImage,
-    /^ghcr\.io\/ashex\/atproto-containers\/pds:[^@\s]+@sha256:[0-9a-f]{64}$/,
   );
   assert.match(record.atprotoPdsVersion, /^\d+\.\d+\.\d+$/);
   assert.equal(record.imageEnv.PDS_SPACES_MIGRATION_JITTER_WINDOW_MS, "0");

@@ -53,7 +53,7 @@ The following table lists the core identity, signing, and administrator environm
 | `OAUTH_ISSUER_URL` | yes | no | `https://entryway.example.org` | `https` only. Never change it. |
 | `SERVICE_DID` | yes | no | `did:web:entryway.example.org` | Never change it. |
 | `OAUTH_CLIENT_URL` | yes | no | `https://app.example.org` | Must be a different host from the issuer. |
-| `SERVICE_HANDLE_DOMAINS` | yes | no | `.users.example.org` | Comma-separated. |
+| `SERVICE_HANDLE_DOMAINS` | yes | no | `.users.example.org` | Comma-separated. The default list: an administrator can replace it at runtime on `/admin/clients`, and clearing that field returns to this value. The stored list cannot drop a domain that accounts use; changing this variable is not checked. |
 | `PLC_DIRECTORY_URL` | yes | no | `https://plc.directory` | Production PLC creates permanent DIDs; use a test directory for disposable environments. |
 | `JWT_SIGNING_KEY_JWK` | yes | yes | from the generator | One-line secp256k1 JWK. |
 | `JWT_PUBLIC_KEY_HEX` | yes | no | from the generator | |
@@ -61,6 +61,8 @@ The following table lists the core identity, signing, and administrator environm
 | `PLC_ROTATION_KEY_DID` | yes | no | from the generator | |
 | `PLC_RECOVERY_KEY_DID` | yes | no | from the generator | Keep the private key offline. |
 | `HISTORICAL_PLC_ROTATION_KEY_DIDS` | no | no | `did:key:…` | Comma-separated retired Entryway hot PLC rotation keys (`historicalPlcRotationKeyDids`). Excluded from user-key departure attribution. |
+| `PDS_ROTATION_KEY_DIR` | no | no | `/run/rotation-keys` | Absolute directory of operator-provisioned PDS rotation key files, `<hostId>.<keyRef>.key`, each `0600`. Read when an administrator names a reference on the host page. Remove a file after its key is stored; see [PDS registry operations](pds-registry.md#onboard-an-existing-stock-pds). |
+| `PDS_ROTATION_KEYS` | no | yes | `pds-a.primary=<64 hex>` | Container image only, for platforms without file mounts. One `<hostId>.<keyRef>=<64 hexadecimal characters>` per line, written as `0600` files in a key directory that `PDS_ROTATION_KEY_DIR` then names; unset before the service starts. Refused together with `PDS_ROTATION_KEY_DIR`. Delete it from every node after the key is stored. |
 | `HISTORICAL_PLC_RECOVERY_KEY_DIDS` | no | no | `did:key:…` | Comma-separated retired operator offline PLC recovery keys (`historicalPlcRecoveryKeyDids`). Excluded from user-key departure attribution. |
 | `OAUTH_DPOP_SECRET` | yes | yes | from the generator | |
 | `BETTER_AUTH_SECRET` | yes | yes | from the generator | |
@@ -117,6 +119,9 @@ Four settings accept JSON or PEM documents. Set each either as inline content or
 | `PDS_HEALTH_CONTACTS` | `PDS_HEALTH_CONTACTS_FILE` | `{"fleet":"ops@example.org","hosts":{}}` |
 
 In the container image, each content variable is written to a `0600` file under `/run/entryway` before the service starts. Keyring, targets, and health-contacts file variables must reference a file unreadable and unwritable by group and others (`0600`); `PDS_REGISTRY_CA_FILE` has no file-permission check.
+
+The image also reads `PDS_ROTATION_KEYS`, one `<hostId>.<keyRef>=<64 hex>` line per PDS rotation key, for platforms such as Railway that mount no files. The entrypoint writes each line to a `0600` key file, points `PDS_ROTATION_KEY_DIR` at the directory and unsets the variable; it exits `1` when `PDS_ROTATION_KEY_DIR` is also set. Remove the variable (or the files) from every node once an administrator has stored the key.
+
 
 Set `PDS_REGISTRY_TARGETS` and `PDS_REGISTRY_CA` together (either both or neither). Because the container image includes the system root bundle, `PDS_REGISTRY_CA_FILE=/etc/ssl/certs/ca-certificates.crt` is sufficient for public CAs.
 
@@ -374,7 +379,7 @@ Sign in at `https://entryway.example.org/admin` with your AT Protocol handle. Lo
 
 4. **Stage the PDS host.** Open **Add PDS** (`/admin/pds/new`) and fill in the host ID, service DID, public and internal URLs, placement order, outbound PDS admin password, and generated inbound callback token:
 
-   - Leave **Staged incoming migration** unchecked for initial empty-stock association, even when running the staged `#5831` PDS image. Enable it afterward by staging and promoting a successor revision on `/admin/pds/<hostId>`.
+   - Leave **Staged incoming migration** unchecked for initial empty-stock association, even when the PDS supports it. Enable it afterward by staging and promoting a successor revision on `/admin/pds/<hostId>`.
    - Copy the generated 32-byte base64url `inboundToken` to the PDS operator for `PDS_ENTRYWAY_ADMIN_TOKEN` before submitting. Entryway encrypts it on save and never displays it again.
 
 5. **Verify, attest, and associate.** Wait for confirmation that the host is empty, the trust settings and inbound token were applied, and the PDS restarted. On `/admin/pds/<hostId>`:
@@ -636,7 +641,7 @@ Use these endpoints, admin pages, and structured logs to monitor a running deplo
   - `clients.trustedDigest`: the trusted-client list as resolved, including the default built from `OAUTH_CLIENT_URL`.
   - `healthContacts.digest`: a plain SHA-256 of the contact list. It shows a difference between nodes; someone who can read it could confirm a guessed list.
 
-  Nodes that report the same `fingerprint.digest` loaded the same values for these inputs. Other settings are not covered: `ADMIN_PASSWORD`, the private signing keys, SMTP, `SERVICE_HANDLE_DOMAINS`, `PLC_DIRECTORY_URL` and the tuning variables. The fingerprint holds identifiers, digests and check values only. `authorityPhase` is read from the database on every request and is not part of the digest; a node whose `fingerprint.authority` differs from `authorityPhase.phase` needs a restart.
+  Nodes that report the same `fingerprint.digest` loaded the same values for these inputs. Other settings are not covered: `ADMIN_PASSWORD`, the private signing keys, SMTP, `SERVICE_HANDLE_DOMAINS` (nor the list an administrator stores, which nodes share through the database), `PLC_DIRECTORY_URL` and the tuning variables. The fingerprint holds identifiers, digests and check values only. `authorityPhase` is read from the database on every request and is not part of the digest; a node whose `fingerprint.authority` differs from `authorityPhase.phase` needs a restart.
 
 - **Which node answered.** The `x-entryway-instance` response header carries the same `instanceId`; `/_readyz` sends it as well.
 - **Admin interface and XRPC.** Inspect fleet health, per-host details, active drains, and retirement blockers at `/admin` and `/admin/pds/<hostId>`, or query `/xrpc/org.hypercerts.entryway.admin.*` from scripts.

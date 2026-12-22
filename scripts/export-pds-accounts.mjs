@@ -30,18 +30,20 @@ const MAX_APP_PASSWORDS = 50;
 const ATPROTO_SCRYPT_HASH_RE = /^[0-9a-f]{32}:[0-9a-f]{128}$/;
 const isoDatetimeSchema = z.iso.datetime({ offset: true });
 
+// Every account is exported, whatever its state. LEFT JOIN keeps an actor
+// without a login row visible, so it is reported instead of silently dropped.
 const SQLITE_EXPORT_QUERY = `
-  SELECT a.did, act.handle, a.email, a.emailConfirmedAt, act.createdAt, act.deactivatedAt, act.takedownRef, act.deleteAfter
-  FROM account a
-  INNER JOIN actor act ON act.did = a.did
-  ORDER BY a.did ASC
+  SELECT act.did, act.handle, a.email, a.emailConfirmedAt, act.createdAt, act.deactivatedAt
+  FROM actor act
+  LEFT JOIN account a ON a.did = act.did
+  ORDER BY act.did ASC
 `;
 
 const SQLITE_EXPORT_WITH_PASSWORDS_QUERY = `
-  SELECT a.did, act.handle, a.email, a.emailConfirmedAt, a.passwordScrypt, act.createdAt, act.deactivatedAt, act.takedownRef, act.deleteAfter
-  FROM account a
-  INNER JOIN actor act ON act.did = a.did
-  ORDER BY a.did ASC
+  SELECT act.did, act.handle, a.email, a.emailConfirmedAt, a.passwordScrypt, act.createdAt, act.deactivatedAt
+  FROM actor act
+  LEFT JOIN account a ON a.did = act.did
+  ORDER BY act.did ASC
 `;
 
 const SQLITE_APP_PASSWORD_QUERY = `
@@ -282,44 +284,45 @@ function createEmptySummary() {
     deactivated: 0,
     confirmed: 0,
     unconfirmed: 0,
-    skippedTakedown: 0,
-    skippedDeleting: 0,
-    skippedInvalid: 0,
   };
 }
 
-function evaluateCandidateRow(row, summary) {
-  if (row.takedownRef != null) {
-    summary.skippedTakedown += 1;
-    return null;
-  }
-  if (row.deleteAfter != null) {
-    summary.skippedDeleting += 1;
-    return null;
-  }
+/** Returns the manifest record, or the names of the fields Entryway cannot store. */
+function evaluateCandidateRow(row) {
   const handle = normalizeHandle(row.handle);
   const email = tryNormalizeEmail(row.email);
   const confirmed = normalizeConfirmationTimestamp(row.emailConfirmedAt);
   const statusResult = normalizeAccountStatus(row.deactivatedAt);
-  if (
-    !isValidImportDid(row.did) ||
-    !handle ||
-    !email ||
-    !confirmed.valid ||
-    !statusResult.valid ||
-    !isValidIsoDatetime(row.createdAt)
-  ) {
-    summary.skippedInvalid += 1;
-    return null;
-  }
+  const invalid = [
+    !isValidImportDid(row.did) && "did",
+    !handle && "handle",
+    !email && "email",
+    !confirmed.valid && "emailConfirmedAt",
+    !statusResult.valid && "deactivatedAt",
+    !isValidIsoDatetime(row.createdAt) && "createdAt",
+  ].filter(Boolean);
+  if (invalid.length > 0) return { invalid };
   return {
-    did: row.did,
-    handle,
-    email,
-    emailConfirmedAt: confirmed.value,
-    status: statusResult.status,
-    createdAt: row.createdAt,
+    record: {
+      did: row.did,
+      handle,
+      email,
+      emailConfirmedAt: confirmed.value,
+      status: statusResult.status,
+      createdAt: row.createdAt,
+    },
   };
+}
+
+/** DIDs and field names only: the values are personal data. */
+function assertEveryAccountExportable(unexportable) {
+  if (unexportable.length === 0) return;
+  const listed = unexportable
+    .map(({ did, invalid }) => `${did} (${invalid.join(", ")})`)
+    .join("; ");
+  throw new Error(
+    `${unexportable.length} account(s) cannot be imported, so nothing was exported. Repair them on the PDS, then export again: ${listed}`,
+  );
 }
 
 function compareDidAscending(left, right) {
@@ -404,16 +407,20 @@ function finalizeExport({
   publicUrl,
   source,
   candidateRows,
-  initialSummary,
+  unexportable = [],
   includePasswords = false,
   includeAppPasswords = false,
   appPasswordsByDid = new Map(),
 }) {
-  const summary = { ...initialSummary };
+  const summary = createEmptySummary();
   const accounts = [];
+  const rejected = [...unexportable];
   for (const row of candidateRows) {
-    const record = evaluateCandidateRow(row, summary);
-    if (!record) continue;
+    const { record, invalid } = evaluateCandidateRow(row);
+    if (!record) {
+      rejected.push({ did: row.did, invalid });
+      continue;
+    }
     attachSqliteCredentials(record, row, {
       includePasswords,
       includeAppPasswords,
@@ -425,6 +432,7 @@ function finalizeExport({
     if (record.emailConfirmedAt !== null) summary.confirmed += 1;
     else summary.unconfirmed += 1;
   }
+  assertEveryAccountExportable(rejected);
   accounts.sort(compareDidAscending);
   summary.total = accounts.length;
   const manifestDigest = computeManifestDigest(accounts);
@@ -476,7 +484,6 @@ export function exportAccountsFromSqlite({
     publicUrl: normalizedPublicUrl,
     source: "sqlite",
     candidateRows: rows,
-    initialSummary: createEmptySummary(),
     includePasswords,
     includeAppPasswords,
     appPasswordsByDid: indexAppPasswordsByDid(appPasswordRows),
@@ -509,52 +516,41 @@ function buildUrlWithPath(baseUrl, pathnameAndQuery) {
   return new URL(relative, baseWithSlash);
 }
 
-function recordRepoPage(repos, seenDids, activeDids, summary) {
-  for (const repo of repos) {
-    if (!repo || typeof repo.did !== "string" || seenDids.has(repo.did)) {
-      continue;
-    }
-    seenDids.add(repo.did);
-    if (repo.status === "takendown") {
-      summary.skippedTakedown += 1;
-    } else if (repo.status === "deleted") {
-      summary.skippedDeleting += 1;
-    } else {
-      activeDids.push(repo.did);
-    }
-  }
-}
-
-async function fetchAllRepoDids(fetchImpl, baseUrl, summary) {
+async function fetchAllRepoDids(fetchImpl, baseUrl) {
   const seenDids = new Set();
   const seenCursors = new Set();
-  const activeDids = [];
   let cursor;
 
   while (true) {
     const query = new URLSearchParams({ limit: String(LIST_REPOS_LIMIT) });
-    if (cursor) {
-      seenCursors.add(cursor);
-      query.set("cursor", cursor);
-    }
+    if (cursor) query.set("cursor", cursor);
     const url = buildUrlWithPath(
       baseUrl,
       `xrpc/com.atproto.sync.listRepos?${query.toString()}`,
     );
     const data = await fetchJson(fetchImpl, url);
-    const repos = Array.isArray(data?.repos) ? data.repos : [];
-    recordRepoPage(repos, seenDids, activeDids, summary);
+    if (!Array.isArray(data?.repos)) {
+      throw new Error("listRepos returned no repos array");
+    }
+    for (const repo of data.repos) {
+      if (typeof repo?.did !== "string") {
+        throw new Error("listRepos returned a repository without a DID");
+      }
+      seenDids.add(repo.did);
+    }
     const nextCursor =
-      typeof data?.cursor === "string" && data.cursor.length > 0
+      typeof data.cursor === "string" && data.cursor.length > 0
         ? data.cursor
         : undefined;
-    if (!nextCursor || repos.length === 0 || seenCursors.has(nextCursor)) {
-      break;
+    if (!nextCursor || data.repos.length === 0) break;
+    if (seenCursors.has(nextCursor)) {
+      throw new Error("listRepos repeated a cursor");
     }
+    seenCursors.add(nextCursor);
     cursor = nextCursor;
   }
 
-  return activeDids;
+  return [...seenDids];
 }
 
 function indexAccountInfosByDid(infos) {
@@ -570,12 +566,12 @@ function indexAccountInfosByDid(infos) {
   return byDid;
 }
 
-function mapChunkToCandidateRows(chunk, byDid, summary) {
+function mapChunkToCandidateRows(chunk, byDid, unexportable) {
   const rows = [];
   for (const did of chunk) {
     const info = byDid.get(did);
     if (!info) {
-      summary.skippedDeleting += 1;
+      unexportable.push({ did, invalid: ["no account info"] });
       continue;
     }
     rows.push({
@@ -585,8 +581,6 @@ function mapChunkToCandidateRows(chunk, byDid, summary) {
       emailConfirmedAt: info.emailConfirmedAt ?? null,
       createdAt: info.indexedAt ?? info.createdAt,
       deactivatedAt: info.deactivatedAt ?? null,
-      takedownRef: info.takedownRef ?? null,
-      deleteAfter: info.deleteAfter ?? null,
     });
   }
   return rows;
@@ -597,7 +591,7 @@ async function fetchAccountInfosChunk({
   baseUrl,
   authorization,
   chunk,
-  summary,
+  unexportable,
 }) {
   const query = new URLSearchParams();
   for (const did of chunk) {
@@ -609,7 +603,7 @@ async function fetchAccountInfosChunk({
   );
   const data = await fetchJson(fetchImpl, url, { authorization });
   const byDid = indexAccountInfosByDid(data?.infos);
-  return mapChunkToCandidateRows(chunk, byDid, summary);
+  return mapChunkToCandidateRows(chunk, byDid, unexportable);
 }
 
 async function fetchAccountInfosChunked({
@@ -617,7 +611,7 @@ async function fetchAccountInfosChunked({
   baseUrl,
   authorization,
   dids,
-  summary,
+  unexportable,
 }) {
   const candidateRows = [];
   for (let i = 0; i < dids.length; i += ACCOUNT_INFO_CHUNK_SIZE) {
@@ -627,7 +621,7 @@ async function fetchAccountInfosChunked({
       baseUrl,
       authorization,
       chunk,
-      summary,
+      unexportable,
     });
     candidateRows.push(...rows);
   }
@@ -670,14 +664,14 @@ export async function exportAccountsFromPdsHttp({
       ? parsedPublicUrl.origin
       : parsedPublicUrl.toString();
 
-  const summary = createEmptySummary();
-  const repoDids = await fetchAllRepoDids(fetchImpl, parsedPdsUrl, summary);
+  const unexportable = [];
+  const repoDids = await fetchAllRepoDids(fetchImpl, parsedPdsUrl);
   const candidateRows = await fetchAccountInfosChunked({
     fetchImpl,
     baseUrl: parsedPdsUrl,
     authorization,
     dids: repoDids,
-    summary,
+    unexportable,
   });
 
   return finalizeExport({
@@ -685,7 +679,7 @@ export async function exportAccountsFromPdsHttp({
     publicUrl: resolvedPublicUrl,
     source: "pds-http",
     candidateRows,
-    initialSummary: summary,
+    unexportable,
   });
 }
 
@@ -856,9 +850,8 @@ function printExportUsage() {
       "  node scripts/export-pds-accounts.mjs --sqlite <path> --service-did <did> --public-url <url> --out <path> [--include-passwords] [--include-app-passwords]",
       "  node scripts/export-pds-accounts.mjs --pds-url <url> --public-url <url> [--admin-password-env PDS_ADMIN_PASSWORD] [--service-did <did>] --out <path>",
       "",
-      "Prefer --sqlite: it applies the takedown and pending-deletion exclusions exactly.",
-      "--pds-url cannot see takedownRef/deleteAfter (the admin API does not expose them), so",
-      "takedown/deleting accounts are excluded only when listRepos reports them as such.",
+      "Every account is exported, including deactivated, taken-down, pending-deletion and",
+      "unconfirmed ones. If any account cannot be imported, the export fails and lists it.",
       "Review the export before importing.",
       "",
     ].join("\n"),
@@ -898,11 +891,6 @@ async function runCli(argv) {
     });
   }
 
-  if (result.source === "pds-http") {
-    process.stderr.write(
-      "warning: HTTP export cannot see takedownRef/deleteAfter; exclusions are best-effort. Use --sqlite for exact exclusions.\n",
-    );
-  }
   const out = writeExportFileAtomic(options.outPath, result);
   if (options.includePasswords || options.includeAppPasswords) {
     process.stderr.write(

@@ -21,6 +21,7 @@ import { canonicalJson } from "../../plc/canonical.js";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import { serialize } from "../serialization.js";
 import { importedLegacyAppKey } from "./legacy-authority.js";
+import { openKeyRotation } from "./pds-key-rotation.js";
 import {
   assertNoActiveArrival,
   hasForeignDepartedPrimary,
@@ -1153,6 +1154,14 @@ export function createPdsImportStore(
         ) {
           throw new PdsImportError("PdsImportIncomplete");
         }
+        // The accounts are imported without Entryway's keys until a rotation
+        // key is stored, and nothing would remind the operator afterwards.
+        const [rotation] = await db.read("pds_host_key_rotations", {
+          where: eq(t.pds_host_key_rotations.host_id, hostId),
+          limit: 1,
+        });
+        if (!rotation || rotation.key_id === null)
+          throw new PdsImportError("PdsRotationKeyRequired");
         const now = await db.databaseTime();
         const request = serializeStoredImportRequest({
           revision: parsedRequest.revision,
@@ -1180,6 +1189,9 @@ export function createPdsImportStore(
         if (updatedImport !== 1 || updatedHost !== 1) {
           throw new PdsImportError("PdsImportConflict");
         }
+        // The same transaction records the trigger, so a crash right after the
+        // import cannot lose it.
+        await openKeyRotation(db, hostId, now);
         return toSession({
           ...session,
           state: "completed",

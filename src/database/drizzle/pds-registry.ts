@@ -1,5 +1,6 @@
 import { and, asc, eq, isNull } from "drizzle-orm";
 import { equalSecret } from "../../secret-equality.js";
+import { createPdsKeyRotationStore } from "./pds-key-rotation.js";
 import { createResendWebhookSettings } from "./resend-webhook-settings.js";
 import {
   assertNoAssociatedPdsAlias,
@@ -692,6 +693,11 @@ export function createPdsRegistry(
       counts.rewrapped += webhook.rewrapped;
       counts.alreadyCurrent += webhook.alreadyCurrent;
       counts.conflicts += webhook.conflicts;
+      // So is the PDS rotation key held while a PLC key rotation is open.
+      const rotation = await createPdsKeyRotationStore(db, keys).rewrap();
+      counts.rewrapped += rotation.rewrapped;
+      counts.alreadyCurrent += rotation.alreadyCurrent;
+      counts.conflicts += rotation.conflicts;
       for (const row of await db.read("pds_host_credential_requests")) {
         if (row.key_id === keys.activeKeyId) continue;
         // The inbound token is not stored, so the original request digest
