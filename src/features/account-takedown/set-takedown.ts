@@ -56,9 +56,13 @@ export interface TakedownRepairItem {
   error?: string;
 }
 
-// Each attempt adds a row to authority_operations, so a failing account is left
-// alone for a while on this node.
+// Each attempt that reaches the PDS adds a row to authority_operations, so a
+// failing account is left alone for a while on this node.
 const RETRY_AFTER_MS = 5 * 60_000;
+
+// A move or another account operation in progress is not a failure of the PDS:
+// the next pass retries, and refusing it adds no row.
+const WAITING = new Set(["MigrationPending", "OperationPending"]);
 
 const stateOf = (row: AccountRow): TakedownState => ({
   did: row.did,
@@ -90,6 +94,8 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
   const now = deps.now ?? (() => new Date());
 
   async function sync(did: string): Promise<void> {
+    // Checked before admission so waiting out a move adds no operation row.
+    await deps.assertNoMigration(did);
     await deps.serialized(
       did,
       async () => {
@@ -136,6 +142,8 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
       );
       if (applied && !taken) await deps.revokeAccount(did);
     });
+    // A new state is a new intent: an earlier failure's pause no longer applies.
+    retryAfter.delete(did);
     let failure: string | undefined;
     try {
       await sync(did);
@@ -171,8 +179,10 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
         retryAfter.delete(did);
         items.push({ id, status: "complete" });
       } catch (error) {
-        retryAfter.set(did, Date.now() + RETRY_AFTER_MS);
-        items.push({ id, status: "pending", error: failureCode(error) });
+        const code = failureCode(error);
+        if (!WAITING.has(code))
+          retryAfter.set(did, Date.now() + RETRY_AFTER_MS);
+        items.push({ id, status: "pending", error: code });
       }
     }
     return items;

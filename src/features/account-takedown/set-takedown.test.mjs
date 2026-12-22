@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import express from "express";
+import { query } from "../../../tests/support/database-fixture.mjs";
 import { fixture, alice } from "../../../tests/support/account-fixture.mjs";
 import { createAccountTakedown } from "../../../dist/src/features/account-takedown/set-takedown.js";
 import { mountAccountTakedownXrpc } from "../../../dist/src/features/account-takedown/xrpc-routes.mjs";
@@ -228,6 +229,72 @@ test("a failing repair is left alone for a while instead of adding an operation 
   assert.equal(writeCalls, before + 1);
   assert.deepEqual(await takedown.reconcile(), []);
   assert.equal(writeCalls, before + 1);
+});
+
+test("a takedown set during a move reaches the PDS on the first pass after it ends, without a row per pass", async (t) => {
+  const f = await fixture(t);
+  const account = await f.accounts.create(alice);
+  const { takedown } = operation(f);
+  const key = `migrate:${account.did}`;
+  await f.db.set("migration:operations", key, { phase: "running" });
+  const rows = async () =>
+    Number(
+      (await query(f.db, "SELECT count(*) AS n FROM authority_operations"))[0]
+        .n,
+    );
+
+  const result = await takedown.set(account.did, { applied: true });
+  assert.equal(result.confirmed, false);
+  assert.equal(result.error, "MigrationPending");
+  const before = await rows();
+  for (let pass = 0; pass < 3; pass += 1)
+    assert.equal((await takedown.reconcile())[0].error, "MigrationPending");
+  assert.equal(await rows(), before);
+  assert.equal(f.remote.get(account.did).takedown, undefined);
+
+  await f.db.set("migration:operations", key, { phase: "complete" });
+  assert.equal((await takedown.reconcile())[0].status, "complete");
+  assert.equal(f.remote.get(account.did).takedown, true);
+});
+
+test("a repair pass refused for another account operation adds no pause and confirms once it ends", async (t) => {
+  let fail = true;
+  const f = await fixture(t, ({ method }) => {
+    if (method === "com.atproto.admin.updateSubjectStatus" && fail) {
+      fail = false;
+      return { status: 503, body: { error: "Unavailable" } };
+    }
+  });
+  const account = await f.accounts.create(alice);
+  const { takedown } = operation(f);
+  await assert.rejects(f.accounts.setStatus(account.did, "deactivated"));
+  await takedown.set(account.did, { applied: true });
+  for (let pass = 0; pass < 2; pass += 1)
+    assert.equal((await takedown.reconcile())[0].error, "OperationPending");
+  await f.recover(account.did);
+  await f.accounts.reconcile();
+  assert.equal((await takedown.reconcile())[0].status, "complete");
+  assert.equal(f.remote.get(account.did).takedown, true);
+});
+
+test("a takedown set after an earlier failure is not held back by its pause", async (t) => {
+  let down = true;
+  const f = await fixture(t, ({ method }) => {
+    if (down && writes(method))
+      return { status: 503, body: { error: "Unavailable" } };
+  });
+  const account = await f.accounts.create(alice);
+  const { takedown } = operation(f);
+  await takedown.set(account.did, { applied: true });
+  assert.equal((await takedown.reconcile())[0].status, "pending");
+  down = false;
+  await takedown.set(account.did, { applied: false });
+  const key = `migrate:${account.did}`;
+  await f.db.set("migration:operations", key, { phase: "running" });
+  await takedown.set(account.did, { applied: true });
+  await f.db.set("migration:operations", key, { phase: "complete" });
+  assert.equal((await takedown.reconcile())[0].status, "complete");
+  assert.equal(f.remote.get(account.did).takedown, true);
 });
 
 test("a reply lost after the PDS applied the change is confirmed by the next pass", async (t) => {
