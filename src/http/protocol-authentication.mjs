@@ -4,6 +4,7 @@ import { getVerificationMaterial } from "@atproto/common";
 import { getDidKeyFromMultibase } from "@atproto/identity";
 import { ScopePermissionsTransition } from "@atproto/oauth-scopes";
 import { HttpError } from "./http-error.mjs";
+import { isDirectoryOutage } from "../plc/observations.js";
 import { canonicalBasic, schemeCredential } from "./authorization-scheme.js";
 import { equalSecret } from "../secret-equality.js";
 import { accountTakenDown, isTakenDown } from "../accounts/takedown.js";
@@ -239,7 +240,16 @@ export async function createProtocolRouting({
             async (iss) => {
               if (iss.includes("#"))
                 throw new Error("Unsupported signing identity");
-              const doc = await accounts.plcClient.getDocument(iss);
+              const doc = await accounts.plcClient
+                .getDocument(iss)
+                .catch((error) => {
+                  if (!isDirectoryOutage(error)) throw error;
+                  throw new HttpError(
+                    503,
+                    "UpstreamUnavailable",
+                    "The identity directory is unavailable",
+                  );
+                });
               const material = getVerificationMaterial(doc, "atproto");
               if (!material) throw new Error("Missing signing key");
               return getDidKeyFromMultibase(material);
@@ -251,7 +261,11 @@ export async function createProtocolRouting({
           // the moved DID document no longer names. Only that deactivation
           // may verify against the key of the last operation on the managed
           // host; every other method still needs the current key.
-          if (method !== "deactivateAccount") throw error;
+          if (
+            method !== "deactivateAccount" ||
+            error.error === "UpstreamUnavailable"
+          )
+            throw error;
           // Read the directory only for a token that could otherwise pass:
           // right audience and method, not yet expired.
           const { iss, aud, lxm, exp } = decodeJwt(token);
@@ -301,7 +315,7 @@ export async function createProtocolRouting({
         if (!admitted) throw new Error("Replayed service credential");
       }
     } catch (e) {
-      if (e.status === 403) throw e;
+      if (e.status === 403 || e.error === "UpstreamUnavailable") throw e;
       throw new HttpError(
         401,
         "InvalidToken",

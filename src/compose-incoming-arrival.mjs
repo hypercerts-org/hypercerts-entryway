@@ -1,3 +1,4 @@
+import { didDocForSession } from "./plc/session-document.js";
 import { createServiceJwt } from "@atproto/xrpc-server";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import { createDurableArrivalProvisioning } from "./features/external-migration/provision-arrival.js";
@@ -358,7 +359,7 @@ export async function composeIncomingArrival({
     signer: legacy.arrivalSessions,
     readAccount: (did) => accounts.storage.getByDid(did),
     readBinding: (did) => accounts.storage.getVerifiedBinding(did),
-    readDocument: (did) => accounts.plcClient.getDocument(did),
+    readDocument: (did) => didDocForSession(accounts.plcClient, did),
     placement,
     authentication,
     checkCsrf: browserFlow.checkCsrf,

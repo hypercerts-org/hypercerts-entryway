@@ -815,3 +815,20 @@ test("refresh refuses a drifted destination DID without consuming the credential
     (await f.composed.refreshArrivalSession(session.refreshJwt)).accessJwt,
   );
 });
+
+test("tracked credentials are issued, refreshed and recovered without didDoc while the document cannot be read", async (t) => {
+  const { f, op } = await bound(t);
+  t.mock.method(console, "warn", () => {});
+  f.setDirectoryFault("document");
+  const issued = await issue(f, op);
+  const refreshed = await f.composed.refreshArrivalSession(issued.refreshJwt);
+  const recovered = await recover(f, op);
+  for (const session of [issued, refreshed, recovered]) {
+    assert.equal(session.did, f.did);
+    assert.equal(session.status, "deactivated");
+    assert.equal(session.didDoc, undefined);
+  }
+  f.setDirectoryFault("");
+  const later = await f.composed.refreshArrivalSession(recovered.refreshJwt);
+  assert.equal(later.didDoc.id, f.did);
+});

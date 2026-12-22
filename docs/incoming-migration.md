@@ -257,7 +257,7 @@ A stock destination without entryway migration support publishes a PLC move at c
 
 On the default path, Entryway observes the destination via administrator `com.atproto.admin.getAccountInfo` (only authenticated `NotFound` means absent) and pauses it via `com.atproto.admin.updateSubjectStatus` (`repoRef` with `deactivated: {applied: true}`). Once provisioning and deactivation are observed, Entryway atomically commits the local `provisioning` account, saved-user binding, email authority, placement, invitation completion, and migration-pending checkpoint.
 
-Entryway then returns tracked legacy credentials (`did`, `handle`, `email`, `emailConfirmed`, `didDoc`, `accessJwt`, `refreshJwt`, `active: false`, `status: "deactivated"`). The access token is an `at+jwt` with audience equal to the destination PDS DID and scope `com.atproto.access`; the refresh token is a `refresh+jwt` with audience equal to Entryway's service DID and scope `com.atproto.refresh`.
+Entryway then returns tracked legacy credentials (`did`, `handle`, `email`, `emailConfirmed`, `didDoc` (omitted while the directory cannot be read), `accessJwt`, `refreshJwt`, `active: false`, `status: "deactivated"`). The access token is an `at+jwt` with audience equal to the destination PDS DID and scope `com.atproto.access`; the refresh token is a `refresh+jwt` with audience equal to Entryway's service DID and scope `com.atproto.refresh`.
 
 Credential lifecycle rules:
 
