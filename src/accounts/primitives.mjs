@@ -1,6 +1,10 @@
 import { noExternalResult } from "./operation-ownership.js";
 import { ensureValidHandle, isValidDid, isValidHandle } from "@atproto/syntax";
 import { validateHostedHandle } from "./input-schema.js";
+import {
+  DEFAULT_RESERVED_HANDLES,
+  isReservedHandle,
+} from "./reserved-handles.js";
 import { HttpError } from "../http/http-error.mjs";
 import { registryXrpc } from "../pds/client.mjs";
 import { authorizeRegistryAttempt } from "../pds/registry-policy.mjs";
@@ -19,6 +23,7 @@ export function createAccountPrimitives({
   registryVerifier,
   registryTransport = registryPdsFetch,
   handleDomains = async () => config.handleDomains,
+  reservedHandles = async () => DEFAULT_RESERVED_HANDLES,
 }) {
   const claimHandle = async (handle, did) =>
     await storage.reserveHandle(handle, did);
@@ -171,6 +176,19 @@ export function createAccountPrimitives({
         "Finish the pending PDS migration before changing this account",
       );
   };
+  // A reserved label cannot be newly taken; a handle its DID already holds or
+  // has claimed stays valid, and import never calls this.
+  const assertHandleNotReserved = async (handle, did, knownClaim) => {
+    const claim =
+      knownClaim === undefined
+        ? await storage.getHandleClaim(handle)
+        : knownClaim;
+    if (did && claim === did) return;
+    if (
+      isReservedHandle(handle, await reservedHandles(), await handleDomains())
+    )
+      throw new HttpError(409, "HandleNotAvailable", "This handle is reserved");
+  };
   const validateHandle = async (handle, did) => {
     if (typeof handle !== "string")
       throw new HttpError(400, "InvalidHandle", "Invalid handle");
@@ -202,16 +220,7 @@ export function createAccountPrimitives({
         );
       }
     }
-    // Entryway callbacks bypass the PDS reserved list; retain our exact-host policy.
-    if (
-      [
-        "entryway.test",
-        "client.entryway.test",
-        "pds1.entryway.test",
-        "pds2.entryway.test",
-      ].includes(handle)
-    )
-      throw new HttpError(400, "InvalidHandle", "This handle is reserved");
+    await assertHandleNotReserved(handle, did, claim);
     if (claim && claim !== did)
       throw new HttpError(
         409,
@@ -243,6 +252,7 @@ export function createAccountPrimitives({
     journal,
     assertNoMigration,
     validateHandle,
+    assertHandleNotReserved,
     serialized,
     storage,
   };

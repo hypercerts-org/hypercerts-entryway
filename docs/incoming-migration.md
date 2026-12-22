@@ -143,7 +143,7 @@ The following table lists each participant's role in incoming migration:
 | Source PDS | Authenticate the source account, authorize PLC signing, and serve source exports |
 | Destination PDS | Store the repository and blobs, keep its private repository signing key, and apply lifecycle actions |
 
-Compatibility depends on following this public sequence rather than a specific tool name. Repository acceptance tests run Entryway's public-endpoint client against an independent stock source PDS (the separately pinned `0.5.34` standalone qualification image, distinct from the recorded `0.6.0` destination image). No unmodified third-party migration tool has been qualified against this flow yet.
+Compatibility depends on following this public sequence rather than a specific tool name. Repository acceptance tests run Entryway's public-endpoint client against an independent stock source PDS (the separately pinned `0.5.34` standalone qualification image, distinct from the recorded destination image, `@atproto/pds` 0.7.1). No unmodified third-party migration tool has been qualified against this flow yet.
 
 ## Admission proofs and credentials
 

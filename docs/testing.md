@@ -522,7 +522,7 @@ The following local-only diagnostics are excluded from `fresh`, `all`, and CI. B
 
 ### Outward no-move preflight
 
-The outward preflight drives the pinned PDS MOOver fork UI (commit recorded in [Outward preflight fork pin](reuse-assessment.md#outward-preflight-fork-pin)) from an Entryway sign-in through the move wizard's review screen on the managed `0.6.0` platform, inspecting every page request without pressing the signing control.
+The outward preflight drives the pinned PDS MOOver fork UI (commit recorded in [Outward preflight fork pin](reuse-assessment.md#outward-preflight-fork-pin)) from an Entryway sign-in through the move wizard's review screen on the managed platform (its answers were recorded on `0.6.0` and not re-recorded for the recorded release), inspecting every page request without pressing the signing control.
 
 Run a preflight from a clean committed checkout:
 
@@ -574,7 +574,7 @@ The launcher exits `0` only when `runner-exit=0`, `receipt-set=complete`, `scope
 
 Requests are classified on arrival from `forkSurface` in `tests/support/outgoing-moover-fork-surface.mjs` (re-derive whenever the fork pin changes). Fixed unrouted foreign page assets are ignored only if unanswered; unexpected foreign responses, non-GET XRPC, unallowlisted issuer writes, and extra PLC reads fail closed.
 
-Because the managed `0.6.0` platform does not auto-advance Spaces sign-in, the driver clicks `#continue-without-spaces` (never `#spaces-sign-in-again`) and admits only three exact Spaces probes per session-holding document load:
+Because the managed platform, as recorded on `0.6.0`, does not auto-advance Spaces sign-in, the driver clicks `#continue-without-spaces` (never `#spaces-sign-in-again`) and admits only three exact Spaces probes per session-holding document load:
 
 - One `POST com.atproto.space.authorizeSpaceSync` (`{}`) to the managed origin returning 400.
 - One logical `GET com.atproto.space.listSpaces?limit=1` to the managed origin returning 403 (optionally preceded by one 401 `use_dpop_nonce`; a 200 fails the run).

@@ -1154,6 +1154,14 @@ export function createPdsImportStore(
         ) {
           throw new PdsImportError("PdsImportIncomplete");
         }
+        // The accounts are imported without Entryway's keys until a rotation
+        // key is stored, and nothing would remind the operator afterwards.
+        const [rotation] = await db.read("pds_host_key_rotations", {
+          where: eq(t.pds_host_key_rotations.host_id, hostId),
+          limit: 1,
+        });
+        if (!rotation || rotation.key_id === null)
+          throw new PdsImportError("PdsRotationKeyRequired");
         const now = await db.databaseTime();
         const request = serializeStoredImportRequest({
           revision: parsedRequest.revision,

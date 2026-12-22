@@ -335,32 +335,7 @@ An already-populated Bluesky reference PDS can join Entryway in place without mo
 
 4. **Associate the host.** Call `associatePdsHost`. Entryway saves the association with `onboardingMode: "existing-stock"`, `importState: "pending"`, and `lifecycle: "disabled"`. If the authority is still in `bootstrap`, `activateAuthority` fails closed with HTTP `409` (`AuthorityPhaseImportPending`) until every associated host's `importState` is `"complete"` (or `"none"`).
 
-5. **Dry-run and run the live account import.** Execute `scripts/import-pds-accounts.mjs` first with `--dry-run`, then live without `--dry-run` (include `--trust-unconfirmed-emails` if and only if the attestation set `trustUnconfirmedEmails: true`):
-
-   ```sh
-   node scripts/import-pds-accounts.mjs \
-     --entryway-url https://entryway.example.org \
-     --host-id pds-existing \
-     --revision 1 \
-     --file /secure/export.json \
-     --admin-password-env ADMIN_PASSWORD \
-     --dry-run
-
-   node scripts/import-pds-accounts.mjs \
-     --entryway-url https://entryway.example.org \
-     --host-id pds-existing \
-     --revision 1 \
-     --file /secure/export.json \
-     --admin-password-env ADMIN_PASSWORD
-   ```
-
-   The script calls `startPdsImport`, streams batches of up to 50 accounts (56 KiB payload limit) to `importPdsAccountBatch`—where Entryway verifies every batch live against the PDS via `com.atproto.admin.getAccountInfos` and commits DID, email/handle claims, bindings, and legacy credentials atomically—and finishes with `completePdsImport` (omitted on `--dry-run`). Inspect session state and item counts anytime via `getPdsImport`, or abort an open session with `cancelPdsImport`; cancelling does not release the host, so run the import again to completion before enabling placement or activating the authority. Re-running an import that already completed sends no batches and reports `alreadyCompleted: true`.
-
-6. **Securely delete password-bearing exports.** Once the import completes, securely delete `/secure/export.json` and any copied `account.sqlite` snapshot so exported password hashes do not linger on disk.
-
-7. **Activate authority (if in `bootstrap`) and enable placement.** Confirm `getPdsImport` shows `session.state: "completed"` and `getPdsHost` shows `importState: "complete"`. If the registry is in `bootstrap`, run `activateAuthority` and restart all Entryway nodes into `registry-serving` as described below. Once `getPdsHost` reports fresh healthy samples (`health.state: "healthy"`, `health.fresh: true`), enable placement with `transitionPdsLifecycle` (`command: "enable"`).
-
-8. **Enter the PDS rotation key.** On `/admin/pds/<hostId>` the **PLC Key Rotation** card takes the PDS's PLC rotation private key (`PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX`). It can be entered any time after association, even while the registry is in `bootstrap`; rotation starts once the nodes serve the registry. Entryway stores the key encrypted under the registry keyring, adds its own hot key and the offline recovery key to every imported `did:plc` (existing keys, handles and services are kept, and the new keys follow the existing ones), checks each account against the PLC directory, and deletes the stored key in the same transaction that settles the last account. Backups of the database taken while a rotation is open contain the encrypted key.
+5. **Enter the PDS rotation key.** On `/admin/pds/<hostId>` the **PLC Key Rotation** card takes the PDS's PLC rotation private key (`PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX`). Enter it after associating the host and before running the import, even while the registry is in `bootstrap`: `completePdsImport` answers `409 PdsRotationKeyRequired` until a key is stored, and the import script then stops with that error, so run it again after entering the key to resume the same session. Rotation starts once the import has completed and the nodes serve the registry. A key that fits no account still lets the import complete and stays stored. Entryway stores the key encrypted under the registry keyring, adds its own hot key and the offline recovery key to every imported `did:plc` (existing keys, handles and services are kept, and the new keys follow the existing ones), checks each account against the PLC directory, and deletes the stored key in the same transaction that settles the last account. Backups of the database taken while a rotation is open contain the encrypted key.
 
    Use the page, or keep the key out of shell history by sending it from a file that only you can read, then delete the file:
 
@@ -388,11 +363,36 @@ An already-populated Bluesky reference PDS can join Entryway in place without mo
    | `blocked`  | `rotation-key-not-listed` | The stored key is not one of the account's rotation keys                  |
    | `blocked`  | `rotation-discarded`      | The key was discarded first                                               |
 
-   Excluded accounts are never signed for. The rotation completes, and the key is deleted, when no account is `pending` or `blocked`. A wrong key leaves the account `blocked` and the key stored until you replace or discard it. Entering a key again replaces it and retries every account that is not `verified`, even after completion (`getPdsKeyRotation` then reports `open` again). `discardPdsRotationKey` deletes the key at once and ends the rotation, listing the unfinished accounts as `blocked`. Entryway needs no restart for either.
+   Excluded accounts are never signed for. Each one is written to the node's log as a single line, `{"event":"pds-key-rotation.excluded","hostId":…,"did":…,"reason":…}`, and the card offers every account that is not `verified` as a CSV download (`/admin/pds/<hostId>/key-rotation.csv`, columns `did,state,reason,last_error`) because the page shows at most 500. A `did:web` identity is not rotated; its holder changes the DID document. The rotation completes, and the key is deleted, when no account is `pending` or `blocked`. A wrong key leaves the account `blocked` and the key stored until you replace or discard it. Entering a key again replaces it and retries every account that is not `verified`, even after completion (`getPdsKeyRotation` then reports `open` again). `discardPdsRotationKey` deletes the key at once and ends the rotation, listing the unfinished accounts as `blocked`. Entryway needs no restart for either.
+
+6. **Dry-run and run the live account import.** Execute `scripts/import-pds-accounts.mjs` first with `--dry-run`, then live without `--dry-run` (include `--trust-unconfirmed-emails` if and only if the attestation set `trustUnconfirmedEmails: true`):
+
+   ```sh
+   node scripts/import-pds-accounts.mjs \
+     --entryway-url https://entryway.example.org \
+     --host-id pds-existing \
+     --revision 1 \
+     --file /secure/export.json \
+     --admin-password-env ADMIN_PASSWORD \
+     --dry-run
+
+   node scripts/import-pds-accounts.mjs \
+     --entryway-url https://entryway.example.org \
+     --host-id pds-existing \
+     --revision 1 \
+     --file /secure/export.json \
+     --admin-password-env ADMIN_PASSWORD
+   ```
+
+   The script calls `startPdsImport`, streams batches of up to 50 accounts (56 KiB payload limit) to `importPdsAccountBatch`—where Entryway verifies every batch live against the PDS via `com.atproto.admin.getAccountInfos` and commits DID, email/handle claims, bindings, and legacy credentials atomically—and finishes with `completePdsImport` (omitted on `--dry-run`). Inspect session state and item counts anytime via `getPdsImport`, or abort an open session with `cancelPdsImport`; cancelling does not release the host, so run the import again to completion before enabling placement or activating the authority. Re-running an import that already completed sends no batches and reports `alreadyCompleted: true`.
+
+7. **Securely delete password-bearing exports.** Once the import completes, securely delete `/secure/export.json` and any copied `account.sqlite` snapshot so exported password hashes do not linger on disk.
+
+8. **Activate authority (if in `bootstrap`) and enable placement.** Confirm `getPdsImport` shows `session.state: "completed"` and `getPdsHost` shows `importState: "complete"`. If the registry is in `bootstrap`, run `activateAuthority` and restart all Entryway nodes into `registry-serving` as described below. Once `getPdsHost` reports fresh healthy samples (`health.state: "healthy"`, `health.fresh: true`), enable placement with `transitionPdsLifecycle` (`command: "enable"`).
 
 ### Documented limits
 
-- **Pre-existing PLC `rotationKeys` are preserved, and Entryway's keys are added.** Rotation never removes or reorders an existing key, so the old PDS key stays listed and outranks Entryway's keys; whoever holds the PDS configuration can still change those identities. Until an account is rotated (no key entered, or the account is blocked or excluded), Entryway-signed PLC operations (`updateHandle`, `signPlcOperation`) fail closed for that DID. `updateHandle` refuses with `409 AuthorityNotDelegated` and leaves the PLC log unchanged.
+- **Pre-existing PLC `rotationKeys` are preserved, and Entryway's keys are added.** Rotation never removes or reorders an existing key, so the old PDS key stays listed and outranks Entryway's keys; whoever holds the PDS configuration can still change those identities. Until an account is rotated (it is blocked or excluded), Entryway-signed PLC operations (`updateHandle`, `signPlcOperation`) fail closed for that DID. `updateHandle` refuses with `409 AuthorityNotDelegated` and leaves the PLC log unchanged.
 - **Takedowns and scheduled deletions stay on the PDS.** Taken-down and pending-deletion accounts are imported as active or deactivated, following `deactivatedAt`. Entryway keeps no takedown state, so a taken-down user can sign in there while the PDS goes on refusing their writes.
 - **Pre-existing PDS refresh sessions expire.** Existing PDS JWT refresh sessions are not exported and stop refreshing at cutover; users sign in again via Email OTP or imported passwords.
 - **Independent departures create departure holds.** Because imported accounts have no Entryway genesis custody baseline, a later independent departure records an `account_departure_holds` hold for operator reconciliation rather than automatic settlement.

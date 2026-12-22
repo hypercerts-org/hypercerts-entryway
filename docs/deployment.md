@@ -53,7 +53,7 @@ The following table lists the core identity, signing, and administrator environm
 | `OAUTH_ISSUER_URL` | yes | no | `https://entryway.example.org` | `https` only. Never change it. |
 | `SERVICE_DID` | yes | no | `did:web:entryway.example.org` | Never change it. |
 | `OAUTH_CLIENT_URL` | yes | no | `https://app.example.org` | Must be a different host from the issuer. |
-| `SERVICE_HANDLE_DOMAINS` | yes | no | `.users.example.org` | Comma-separated. The default list: an administrator can replace it at runtime on `/admin/clients`, and clearing that field returns to this value. |
+| `SERVICE_HANDLE_DOMAINS` | yes | no | `.users.example.org` | Comma-separated. The default list: an administrator can replace it at runtime on `/admin/clients`, and clearing that field returns to this value. The stored list cannot drop a domain that accounts use; changing this variable is not checked. |
 | `PLC_DIRECTORY_URL` | yes | no | `https://plc.directory` | Production PLC creates permanent DIDs; use a test directory for disposable environments. |
 | `JWT_SIGNING_KEY_JWK` | yes | yes | from the generator | One-line secp256k1 JWK. |
 | `JWT_PUBLIC_KEY_HEX` | yes | no | from the generator | |

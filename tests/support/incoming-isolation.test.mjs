@@ -267,7 +267,8 @@ function lifecycle(command, mode) {
     });
   script(
     "python3",
-    `if [[ "$1" == */tests/atmosphere/install.py ]]; then exit 0; fi
+    `# These two modes run the real install.py, which reads compose/pds.yaml first.
+if [[ "$1" == */tests/atmosphere/install.py && "$MODE" != pds-compose-* ]]; then exit 0; fi
 exec "${realPython}" "$@"`,
   );
   script(
@@ -282,7 +283,7 @@ exec "${realNode}" "$@"`,
   # The launcher's layer-2 drift check reads the pinned checkout's compose/pds.yaml.
   case "$MODE" in
     pds-compose-missing) ;;
-    pds-compose-mismatch) printf 'services:\\n  pds:\\n    image: ghcr.io/bluesky-social/pds:0.0.0@sha256:%064d\\n' 0 > "$2/compose/pds.yaml" ;;
+    pds-compose-mismatch) printf 'services:\\n  pds:\\n    image: ghcr.io/bluesky-social/pds:latest\\n  other:\\n    image: ghcr.io/bluesky-social/pds:latest\\n' > "$2/compose/pds.yaml" ;;
     *) printf 'services:\\n  pds:\\n    image: ${pdsReleaseImage}\\n' > "$2/compose/pds.yaml" ;;
   esac
   exit 0
@@ -392,7 +393,7 @@ test("owned launchers reject owner and Compose failures before lifecycle actions
   }
 });
 
-test("a missing or mismatched AiaB compose/pds.yaml fails preparation closed", () => {
+test("a missing AiaB compose/pds.yaml or one without exactly one PDS image line fails preparation closed", () => {
   for (const mode of ["pds-compose-missing", "pds-compose-mismatch"]) {
     const { result, calls } = lifecycle("incoming-before-signed-submit", mode);
     assert.notEqual(result.status, 0, mode);

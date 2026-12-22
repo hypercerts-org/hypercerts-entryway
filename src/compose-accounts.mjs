@@ -26,6 +26,10 @@ import {
   HANDLE_DOMAINS_SETTING,
   resolveHandleDomains,
 } from "./accounts/handle-domains.js";
+import {
+  RESERVED_HANDLES_SETTING,
+  resolveReservedHandles,
+} from "./accounts/reserved-handles.js";
 import { createAccountStorage } from "./database/drizzle/account-storage.js";
 import { createAccountPrimitives } from "./accounts/primitives.mjs";
 import { createRegistration } from "./features/account-registration/create-account.js";
@@ -82,6 +86,8 @@ export async function createAccounts({
       await settings.getSetting(HANDLE_DOMAINS_SETTING),
       config.handleDomains,
     );
+  const reservedHandles = async () =>
+    resolveReservedHandles(await settings.getSetting(RESERVED_HANDLES_SETTING));
   const shared = createAccountPrimitives({
     db,
     config,
@@ -91,6 +97,7 @@ export async function createAccounts({
     registryVerifier,
     registryTransport,
     handleDomains,
+    reservedHandles,
   });
   const observeCustody = async (did) => {
     const observation = await readCustodyObservation(

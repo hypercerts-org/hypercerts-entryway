@@ -23,6 +23,12 @@ import {
   parseHandleDomains,
   resolveHandleDomains,
 } from "../../accounts/handle-domains.js";
+import {
+  RESERVED_HANDLES_SETTING,
+  isReservedHandles,
+  parseReservedHandles,
+  resolveReservedHandles,
+} from "../../accounts/reserved-handles.js";
 import { resolveOtpPolicy } from "../../accounts/otp-policy.js";
 import type { AdminSession } from "../../database/admin-store.port.js";
 import type { PdsCheckReason } from "../../database/pds-registry-checks.port.js";
@@ -794,6 +800,28 @@ export function mountAdminPages(options: {
     }),
   );
 
+  app.get(
+    "/admin/pds/:hostId/key-rotation.csv",
+    adminPageRateLimit,
+    requireAdminPage(async (req, res) => {
+      const hostId = hostParam(req);
+      const rows = await operations.listPdsKeyRotationExceptions(hostId);
+      // Every value is a DID or a stable code, so nothing needs quoting.
+      const lines = rows.map((row) =>
+        [row.did, row.state, row.reason ?? "", row.lastError ?? ""].join(","),
+      );
+      res
+        .status(200)
+        .type("text/csv; charset=utf-8")
+        .set("Cache-Control", "no-store")
+        .set(
+          "Content-Disposition",
+          `attachment; filename="${hostId}-key-rotation.csv"`,
+        )
+        .send(`${["did,state,reason,last_error", ...lines].join("\n")}\n`);
+    }),
+  );
+
   app.post(
     "/admin/pds/:hostId/rotation-key",
     adminPageRateLimit,
@@ -1037,6 +1065,9 @@ export function mountAdminPages(options: {
       const storedHandleDomains = settings.find(
         (entry) => entry.key === HANDLE_DOMAINS_SETTING,
       )?.value;
+      const storedReservedHandles = settings.find(
+        (entry) => entry.key === RESERVED_HANDLES_SETTING,
+      )?.value;
       const otpPolicy = resolveOtpPolicy(
         Object.fromEntries(settings.map(({ key, value }) => [key, value])),
       );
@@ -1054,6 +1085,7 @@ export function mountAdminPages(options: {
         ],
         configuredHandleDomains: handleDomains,
         handleDomainsStored: isHandleDomains(storedHandleDomains),
+        reservedHandles: [...resolveReservedHandles(storedReservedHandles)],
         otpLength: otpPolicy.length,
         otpCharset: otpPolicy.charset,
       }).body;
@@ -1156,6 +1188,36 @@ export function mountAdminPages(options: {
           session.did,
         );
         return `Updated handle domains (${domains.length}). The first is the default for new accounts.`;
+      },
+    ),
+  );
+
+  app.post(
+    "/admin/clients/reserved-handles",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      () => "/admin/clients",
+      async (_req, _res, session, body) => {
+        const names = parseReservedHandles(stringField(body, "names"));
+        if (!names.length) {
+          await operations.updateRuntimeSettings(
+            { settings: { [RESERVED_HANDLES_SETTING]: null } },
+            session.did,
+          );
+          return "Reserved handles reset to the default.";
+        }
+        if (!isReservedHandles(names))
+          throw new HttpError(
+            400,
+            "InvalidRequest",
+            "Enter up to 500 names of letters, digits and hyphens, such as admin",
+          );
+        await operations.updateRuntimeSettings(
+          { settings: { [RESERVED_HANDLES_SETTING]: names } },
+          session.did,
+        );
+        return `Updated reserved handles (${names.length}).`;
       },
     ),
   );

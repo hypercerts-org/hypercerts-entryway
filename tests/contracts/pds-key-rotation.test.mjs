@@ -353,15 +353,20 @@ test("accounts that must not change are excluded and left as they were", async (
   ]);
   f.left.add(gone);
   const web = "did:web:legacy.example.test";
+  const fine = await f.directory.seed([
+    await genesis({ rotationKeys: [pds.did()], signer: pds }),
+  ]);
+  const warn = t.mock.method(console, "warn", () => {});
   const lengths = new Map(
     [elsewhere, crowded, tombstoned, gone].map((did) => [
       did,
       f.directory.length(did),
     ]),
   );
-  await f.importAccounts([elsewhere, crowded, tombstoned, gone, web]);
+  await f.importAccounts([elsewhere, crowded, tombstoned, gone, web, fine]);
   const { rotations, rotate } = f.rotatorFor("worker-1");
   await setKey(rotations, pds);
+  await rotate();
   await rotate();
 
   const items = await f.items();
@@ -375,6 +380,7 @@ test("accounts that must not change are excluded and left as they were", async (
       [tombstoned]: "tombstoned",
       [gone]: "account-left-host",
       [web]: "not-did-plc",
+      [fine]: null,
     },
   );
   for (const [did, length] of lengths)
@@ -382,7 +388,38 @@ test("accounts that must not change are excluded and left as they were", async (
   const status = await rotations.status(HOST);
   assert.equal(status.state, "complete");
   assert.equal(status.counts.excluded, 5);
+  assert.equal(status.counts.verified, 1);
   assert.equal(status.exceptions.length, 5);
+  // One line per excluded account, none for the verified one, and none again
+  // for a second pass.
+  const logged = warn.mock.calls.map(({ arguments: [line] }) =>
+    JSON.parse(line),
+  );
+  assert.deepEqual(
+    logged.map(({ did, reason }) => [did, reason]).sort(),
+    [
+      [elsewhere, "points-elsewhere"],
+      [crowded, "too-many-rotation-keys"],
+      [tombstoned, "tombstoned"],
+      [gone, "account-left-host"],
+      [web, "not-did-plc"],
+    ].sort(),
+  );
+  for (const line of logged) {
+    assert.deepEqual(Object.keys(line).sort(), [
+      "did",
+      "event",
+      "hostId",
+      "reason",
+    ]);
+    assert.equal(line.event, "pds-key-rotation.excluded");
+    assert.equal(line.hostId, HOST);
+  }
+  // The file behind the page's download lists them all, not only 500.
+  assert.deepEqual(
+    (await rotations.listUnverified(HOST)).map(({ did }) => did),
+    [elsewhere, crowded, tombstoned, gone, web].sort(),
+  );
 });
 
 test("a key that is not listed blocks and is kept; the right key finishes only what was blocked", async (t) => {

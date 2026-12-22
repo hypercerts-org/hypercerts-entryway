@@ -971,6 +971,11 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY=${trust.plcRotationKeyDid}`}</pre>
         </dd>
       {/if}
     </dl>
+    {#if host.importState === "pending" && keyRotation?.keyStored !== true}
+      <p class="muted" data-testid="import-needs-rotation-key">
+        Enter the PLC rotation key below. The import cannot complete without it.
+      </p>
+    {/if}
     <p class="muted">Import exported accounts using the operator CLI:</p>
     <pre
       class="admin-code-block">{`node scripts/import-pds-accounts.mjs --entryway-url <ENTRYWAY_URL> --host-id ${host.hostId} --revision ${host.activeRevision ?? host.stagedRevision} --file <export.json>`}</pre>
@@ -1043,6 +1048,13 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY=${trust.plcRotationKeyDid}`}</pre>
           {/each}
         </tbody>
       </table>
+    {/if}
+    {#if rotationCounts && rotationCounts.pending + rotationCounts.excluded + rotationCounts.blocked > 0}
+      <p>
+        <a href={`${hostPath}/key-rotation.csv`} data-testid="key-rotation-csv">
+          Download all accounts without Entryway keys (CSV)
+        </a>
+      </p>
     {/if}
     {#if !rotationDone}
       <form

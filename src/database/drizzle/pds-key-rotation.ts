@@ -170,6 +170,24 @@ export function createPdsKeyRotationStore(
       return db.snapshot(async () => status(await readRotation(hostId)));
     },
 
+    async listUnverified(hostId) {
+      const rows = await db.snapshot(() =>
+        db.read("pds_host_key_rotation_items", {
+          where: and(
+            eq(items.host_id, hostId),
+            inArray(items.state, ["pending", "excluded", "blocked"]),
+          ),
+          orderBy: [asc(items.did)],
+        }),
+      );
+      return rows.map((item) => ({
+        did: item.did,
+        state: item.state as KeyRotationItemState,
+        reason: item.reason,
+        lastError: item.last_error,
+      }));
+    },
+
     async setKey(hostId, key, actorDid) {
       const keys = requireKeyring();
       return db.transact(async () => {

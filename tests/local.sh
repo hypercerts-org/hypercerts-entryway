@@ -164,8 +164,9 @@ require_state() {
   test -f state/manifest.json && test -f compose.yaml || { echo 'Run ./tests/local.sh prepare first' >&2; exit 2; }
   guard_project
 }
-# Reference PDS drift checks (layers 2 and 3); the pure rules live in
-# tests/atmosphere/pds-release.mjs. Under ENTRYWAY_LATE_CUTOVER=1 pds1 is checked against the staged build instead.
+# Reference PDS drift checks: the pulled images and the running containers are
+# compared with the record (install.py has already put the recorded image into
+# the stack files); the pure rules live in tests/atmosphere/pds-release.mjs.
 pds_release_record="$root/tests/atmosphere/pds-release.json"
 pds_release() { node "$root/tests/atmosphere/pds-release.mjs" "$1" "$pds_release_record" "${@:2}"; }
 pds_release_hosts() {
@@ -1492,6 +1493,9 @@ const entrypoint = Array.isArray(imageConfig.Entrypoint) ? imageConfig.Entrypoin
 const cmd = Array.isArray(imageConfig.Cmd) ? imageConfig.Cmd : [];
 
 const pds2RotationKeyHex = randomBytes(32).toString("hex");
+// pds3 is entered with a key that is NOT the PDS's own: Entryway then cannot sign
+// for its accounts (verifyAlice), and the key fits none of them.
+const pds3RotationKeyHex = randomBytes(32).toString("hex");
 const pds2JwtSecret = randomBytes(32).toString("hex");
 const pds2AdminPassword = randomBytes(24).toString("hex");
 const pds3InboundToken = randomBytes(32).toString("base64url");
@@ -1540,6 +1544,7 @@ writeFileSync(
       handleDomain: ".pds3.atmosbox.test",
       adminPassword: pds3AdminPassword,
       inboundToken: pds3InboundToken,
+      rotationKeyHex: pds3RotationKeyHex,
     },
     pds2: {
       hostId: "pds2",

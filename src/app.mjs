@@ -43,6 +43,7 @@ import { renderCodeForm, renderEmailForm } from "#entryway-ssr/email-login";
 import { renderSignup } from "#entryway-ssr/account-registration";
 import { renderRecovery } from "#entryway-ssr/account-recovery";
 import { renderConsent } from "#entryway-ssr/oauth-authorization";
+import { createHandleDomainUsage } from "./database/drizzle/handle-domain-usage.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
 import { createResendWebhookSettings } from "./database/drizzle/resend-webhook-settings.js";
@@ -432,6 +433,7 @@ export async function createApp({
     retention,
     pdsImport: registryRuntime.pdsImport,
     keyRotation: registryRuntime.keyRotation,
+    handleDomainUsage: createHandleDomainUsage(db),
     verifyPdsImportBatch: registryRuntime.verifyPdsImportBatch,
     outboundCheck: (revision, password) =>
       checkPdsOutbound(revision, config.issuer, password, registryTargets),

@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Store runtime settings. defaultHandleMode, otpLength, otpCharset and serviceHandleDomains are validated (serviceHandleDomains is an array of 1 to 20 lowercase domains, each with a leading dot); other keys are stored as given. A null value deletes the setting: it is stored nowhere and appears in neither result array.",
+      "description": "Store runtime settings. defaultHandleMode, otpLength, otpCharset, serviceHandleDomains and reservedHandles are validated (serviceHandleDomains is an array of 1 to 20 lowercase domains, each with a leading dot, and none that accounts use may be removed; reservedHandles is an array of up to 500 lowercase labels that nobody may newly take under any handle domain, where unset means admin and auth and an empty array reserves nothing); other keys are stored as given. A null value deletes the setting: it is stored nowhere and appears in neither result array.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -42,6 +42,10 @@
         }
       },
       "errors": [
+        {
+          "name": "HandleDomainInUse",
+          "description": "The change removes a handle domain that accounts use. The message names their PDSes, and their handles when fewer than 5 accounts use it."
+        },
         {
           "name": "InvalidCsrf",
           "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."

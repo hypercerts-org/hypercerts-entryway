@@ -42,3 +42,15 @@ export function resolveHandleDomains(
 ): readonly string[] {
   return isHandleDomains(stored) ? stored : configured;
 }
+
+const withDot = (domain: string) =>
+  domain.startsWith(".") ? domain : `.${domain}`;
+
+/** The domains of `before` that `after` no longer lists, in `before` order. */
+export function removedHandleDomains(
+  before: readonly string[],
+  after: readonly string[],
+): string[] {
+  const kept = new Set(after.map(withDot));
+  return before.map(withDot).filter((domain) => !kept.has(domain));
+}

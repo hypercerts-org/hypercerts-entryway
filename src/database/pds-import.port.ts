@@ -112,6 +112,7 @@ export type PdsImportErrorCode =
   | "PdsImportBatchConflict"
   | "PdsImportCountExceeded"
   | "PdsImportIncomplete"
+  | "PdsRotationKeyRequired"
   | "PdsImportCancelRefused";
 
 export class PdsImportError extends Error {

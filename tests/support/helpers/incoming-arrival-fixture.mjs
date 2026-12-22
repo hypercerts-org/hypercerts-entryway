@@ -22,6 +22,11 @@ import {
   composeIncomingArrival,
   createIncomingArrivalStorage,
 } from "../../../dist/src/compose-incoming-arrival.mjs";
+import {
+  DEFAULT_RESERVED_HANDLES,
+  isReservedHandle,
+} from "../../../dist/src/accounts/reserved-handles.js";
+import { HttpError } from "../../../dist/src/http/http-error.mjs";
 import { createBrowserFlow } from "../../../dist/src/http/browser-flow.mjs";
 import { createOperationOwnership } from "../../../dist/src/accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "../../../dist/src/database/drizzle/operation-ownership.js";
@@ -445,6 +450,16 @@ export async function fixture(
     ownership,
     storage,
     get: (value) => storage.getByDid(value),
+    assertHandleNotReserved: async (candidate) => {
+      if (
+        isReservedHandle(candidate, DEFAULT_RESERVED_HANDLES, [".example.test"])
+      )
+        throw new HttpError(
+          409,
+          "HandleNotAvailable",
+          "This handle is reserved",
+        );
+    },
     plcSigner: await Secp256k1MigrationPlcSigner.fromHex(
       Buffer.from(await hot.export()).toString("hex"),
     ),

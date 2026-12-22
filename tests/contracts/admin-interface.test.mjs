@@ -17,6 +17,7 @@ import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-cr
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
 import { createRuntimeSettingsStore } from "../../dist/src/database/drizzle/runtime-settings-store.js";
 import { createResendWebhookSettings } from "../../dist/src/database/drizzle/resend-webhook-settings.js";
+import { createHandleDomainUsage } from "../../dist/src/database/drizzle/handle-domain-usage.js";
 import { createPdsKeyRotationStore } from "../../dist/src/database/drizzle/pds-key-rotation.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
 import { createPdsOutboundCheckStore } from "../../dist/src/database/drizzle/pds-registry-checks.js";
@@ -213,6 +214,7 @@ async function createAdminHarness(
     runtimeSettingsStore,
     resendWebhook: createResendWebhookSettings(db, keyring),
     keyRotation: createPdsKeyRotationStore(db, keyring),
+    handleDomainUsage: createHandleDomainUsage(db),
     oauthAdapter,
     handleResolver,
     trust,
@@ -383,7 +385,8 @@ async function createPolicyHarness(t) {
         headers: { cookie: cookieHeader(jar) },
       })
     ).text();
-  const submit = async (path, fields) => {
+  // The redirect target of a form post, whether it carries a notice or an error.
+  const post = async (path, fields) => {
     const response = await fetch(`${origin}${path}`, {
       method: "POST",
       headers: {
@@ -394,9 +397,23 @@ async function createPolicyHarness(t) {
       redirect: "manual",
     });
     assert.equal(response.status, 303);
-    assert.match(response.headers.get("location"), /[?&]notice=/);
+    return new URL(response.headers.get("location"), origin);
   };
-  return { ...harness, xrpc, policyAction, stage, associate, page, submit };
+  const submit = async (path, fields) => {
+    const location = await post(path, fields);
+    assert.match(location.search, /[?&]notice=/);
+  };
+  return {
+    ...harness,
+    jar,
+    xrpc,
+    policyAction,
+    stage,
+    associate,
+    page,
+    post,
+    submit,
+  };
 }
 
 test("ADMIN_SEED_DID validates syntax in loadServiceConfiguration", () => {
@@ -1509,6 +1526,186 @@ test("admin interface edits the handle domains and shows them on every page", as
   );
 });
 
+test("admin interface edits the reserved handles and rejects unusable lists", async (t) => {
+  const { origin, config, page, submit, post } = await createPolicyHarness(t);
+  const basic = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+  const csrf = extractHiddenInput(await page("/admin/clients"), "csrf");
+  const status = async () =>
+    (await page("/admin/clients")).match(
+      /data-testid="reserved-handles-status"[^>]*>\s*([^<]*?)\s*</,
+    )?.[1];
+  const update = (settings) =>
+    fetch(
+      `${origin}/xrpc/org.hypercerts.entryway.admin.updateRuntimeSettings`,
+      {
+        method: "POST",
+        headers: { authorization: basic, "content-type": "application/json" },
+        body: JSON.stringify({ settings }),
+      },
+    );
+  assert.equal(await status(), "admin, auth");
+
+  for (const value of ["admin", ["Admin"], ["a.b"], ["admin", "admin"]])
+    assert.equal(
+      (await update({ reservedHandles: value })).status,
+      400,
+      JSON.stringify(value),
+    );
+  const invalid = await post("/admin/clients/reserved-handles", {
+    csrf,
+    names: "ok, not.valid",
+  });
+  assert.match(invalid.searchParams.get("error"), /Enter up to 500 names/);
+  assert.equal(await status(), "admin, auth");
+
+  await submit("/admin/clients/reserved-handles", {
+    csrf,
+    names: "Entryway, support admin",
+  });
+  assert.equal(await status(), "entryway, support, admin");
+
+  // An empty array reserves nothing; a blank field returns to the default.
+  assert.equal((await update({ reservedHandles: [] })).status, 200);
+  assert.equal(await status(), "none");
+  await submit("/admin/clients/reserved-handles", { csrf, names: " " });
+  assert.equal(await status(), "admin, auth");
+});
+
+let nextUsageSequence = 1000;
+async function insertAccountWithClaim(db, { seed, handle, pdsId, status }) {
+  const did = `did:plc:${seed.toString(2).padStart(24, "a").replaceAll("0", "a").replaceAll("1", "b")}`;
+  await db.insert("accounts", {
+    did,
+    email: `usage-${seed}@example.test`,
+    handle,
+    pds_id: pdsId,
+    status,
+    data: "{}",
+    sequence: nextUsageSequence++,
+  });
+  await db.insert("handle_claims", { handle, did });
+  return did;
+}
+
+test("admin interface refuses to remove a handle domain that accounts use", async (t) => {
+  const { origin, config, db, page, post, submit } =
+    await createPolicyHarness(t);
+  const basic = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+  const csrf = extractHiddenInput(await page("/admin/clients"), "csrf");
+  const status = async () =>
+    (await page("/admin/clients")).match(
+      /data-testid="handle-domains-status"[^>]*>\s*([^<]*?)\s*</,
+    )?.[1];
+  const setDomains = (domains) =>
+    post("/admin/clients/handle-domains", { csrf, domains });
+  const refusal = async (domains) => {
+    const location = await setDomains(domains);
+    assert.equal(location.searchParams.has("notice"), false);
+    return location.searchParams.get("error");
+  };
+  const account = (seed, label, domain, pdsId, status = "active") =>
+    insertAccountWithClaim(db, {
+      seed,
+      handle: `${label}${domain}`,
+      pdsId,
+      status,
+    });
+
+  await submit("/admin/clients/handle-domains", {
+    csrf,
+    domains: ".certified.test, .users.example.org, .gone.example.org",
+  });
+
+  // Two accounts on two hosts: both hosts and both handles are named.
+  await account(1, "bob", ".users.example.org", "pds-b");
+  await account(2, "alice", ".users.example.org", "pds-a");
+  assert.equal(
+    await refusal(".certified.test, .gone.example.org"),
+    ".users.example.org is used by 2 account(s) on pds-a, pds-b: alice.users.example.org, bob.users.example.org. Change those handles first.",
+  );
+  assert.equal(
+    await status(),
+    ".certified.test, .users.example.org, .gone.example.org",
+  );
+
+  // Clearing the field returns to the configured list, which drops it too.
+  assert.match(await refusal(" "), /^\.users\.example\.org is used by 2 /);
+
+  // XRPC answers 409 with the stable code.
+  const response = await fetch(
+    `${origin}/xrpc/org.hypercerts.entryway.admin.updateRuntimeSettings`,
+    {
+      method: "POST",
+      headers: { authorization: basic, "content-type": "application/json" },
+      body: JSON.stringify({
+        settings: { serviceHandleDomains: [".certified.test"] },
+      }),
+    },
+  );
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).error, "HandleDomainInUse");
+
+  // From 5 accounts the message names the PDSes and no handle.
+  for (const [seed, label] of [
+    [3, "carol"],
+    [4, "dave"],
+    [5, "erin"],
+  ])
+    await account(seed, label, ".users.example.org", "pds-a");
+  const many = await refusal(".certified.test");
+  assert.equal(
+    many,
+    ".users.example.org is used by 5 account(s) on pds-a, pds-b. Change those handles first.",
+  );
+  assert.doesNotMatch(many, /alice|bob/);
+
+  // A departed account does not block.
+  await account(6, "frank", ".gone.example.org", "pds-a", "departed");
+  await account(7, "gina", ".gone.example.org", "pds-a", "deleted");
+  await submit("/admin/clients/handle-domains", {
+    csrf,
+    domains: ".certified.test, .users.example.org",
+  });
+  assert.equal(await status(), ".certified.test, .users.example.org");
+
+  // Adding and reordering remove nothing.
+  await submit("/admin/clients/handle-domains", {
+    csrf,
+    domains: ".users.example.org, .new.example.org, .certified.test",
+  });
+  assert.equal(
+    await status(),
+    ".users.example.org, .new.example.org, .certified.test",
+  );
+});
+
+test("an account on a nested handle domain does not block removing its parent domain", async (t) => {
+  const { db, page, post, submit } = await createPolicyHarness(t);
+  const csrf = extractHiddenInput(await page("/admin/clients"), "csrf");
+  await submit("/admin/clients/handle-domains", {
+    csrf,
+    domains: ".certified.test, .example.org, .users.example.org",
+  });
+  await insertAccountWithClaim(db, {
+    seed: 20,
+    handle: "bob.users.example.org",
+    pdsId: "pds-a",
+    status: "active",
+  });
+  await submit("/admin/clients/handle-domains", {
+    csrf,
+    domains: ".certified.test, .users.example.org",
+  });
+  const location = await post("/admin/clients/handle-domains", {
+    csrf,
+    domains: ".certified.test",
+  });
+  assert.match(
+    location.searchParams.get("error"),
+    /^\.users\.example\.org is used by 1 account\(s\) on pds-a: bob\.users\.example\.org/,
+  );
+});
+
 const IMPORT_BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
 
 function importDid(seed) {
@@ -2611,6 +2808,59 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     [409, "PdsImportCancelRefused"],
   );
 
+  // --- PLC key rotation: the key is accepted, shown only as stored, and never echoed ---
+  const logged = [];
+  for (const level of ["log", "error", "warn"])
+    t.mock.method(console, level, (...args) => logged.push(args.join(" ")));
+  const pdsKey = await Secp256k1Keypair.create({ exportable: true });
+  const pdsKeyHex = Buffer.from(await pdsKey.export()).toString("hex");
+  const observed = [];
+  const rotationCall = async (method, name, options) => {
+    const response = await xrpcCall(bootstrapServer, method, name, options);
+    observed.push(response.text, JSON.stringify(response.headers));
+    return response;
+  };
+  const browser = {
+    cookie: cookieHeader(bootstrapSession.jar),
+    csrf: bootstrapSession.csrf,
+  };
+  const rotationBody = { hostId: "pds-a", privateKeyHex: pdsKeyHex };
+
+  // The import cannot complete without a stored rotation key.
+  const needsKey = await rotationCall("POST", "completePdsImport", {
+    auth: basic,
+    body: { hostId: "pds-a", importId: aImportId, commandKey: "complete-a-0" },
+  });
+  assert.deepEqual(
+    [needsKey.status, needsKey.json().error],
+    [409, "PdsRotationKeyRequired"],
+  );
+  const pendingPage = (
+    await requestHost(bootstrapServer, {
+      path: "/admin/pds/pds-a",
+      headers: { cookie: browser.cookie },
+    })
+  ).text;
+  assert.match(pendingPage, /data-testid="import-needs-rotation-key"/);
+  assert.equal(
+    (
+      await rotationCall("POST", "setPdsRotationKey", {
+        ...browser,
+        body: rotationBody,
+      })
+    ).status,
+    200,
+  );
+  assert.doesNotMatch(
+    (
+      await requestHost(bootstrapServer, {
+        path: "/admin/pds/pds-a",
+        headers: { cookie: browser.cookie },
+      })
+    ).text,
+    /import-needs-rotation-key/,
+  );
+
   // completePdsImport succeeds and unlocks activateAuthority
   const aCompleted = await xrpcCall(
     bootstrapServer,
@@ -2638,22 +2888,6 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   });
 
   // --- PLC key rotation: the key is accepted, shown only as stored, and never echoed ---
-  const logged = [];
-  for (const level of ["log", "error", "warn"])
-    t.mock.method(console, level, (...args) => logged.push(args.join(" ")));
-  const pdsKey = await Secp256k1Keypair.create({ exportable: true });
-  const pdsKeyHex = Buffer.from(await pdsKey.export()).toString("hex");
-  const observed = [];
-  const rotationCall = async (method, name, options) => {
-    const response = await xrpcCall(bootstrapServer, method, name, options);
-    observed.push(response.text, JSON.stringify(response.headers));
-    return response;
-  };
-  const browser = {
-    cookie: cookieHeader(bootstrapSession.jar),
-    csrf: bootstrapSession.csrf,
-  };
-  const rotationBody = { hostId: "pds-a", privateKeyHex: pdsKeyHex };
   assert.equal(
     (
       await rotationCall("GET", "getPdsKeyRotation", {
@@ -2690,7 +2924,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
       unrotated.json().rotation.keyStored,
       unrotated.json().rotation.counts.pending,
     ],
-    ["open", false, 2],
+    ["open", true, 2],
   );
   for (const privateKeyHex of [
     "not-hex",
@@ -2762,6 +2996,45 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   assert.match(
     sectionByTestId(observed.at(-1), "pds-key-rotation-card"),
     /Stored/,
+  );
+
+  // The list of accounts without Entryway keys needs a session and has no cap.
+  const csvPath = "/admin/pds/pds-a/key-rotation.csv";
+  const anonymousCsv = await requestHost(bootstrapServer, { path: csvPath });
+  assert.deepEqual(
+    [anonymousCsv.status, anonymousCsv.headers.location],
+    [303, "/admin/login"],
+  );
+  const csv = await requestHost(bootstrapServer, {
+    path: csvPath,
+    headers: { cookie: browser.cookie },
+  });
+  assert.equal(csv.status, 200);
+  assert.equal(csv.headers["content-type"], "text/csv; charset=utf-8");
+  assert.equal(csv.headers["cache-control"], "no-store");
+  assert.equal(
+    csv.headers["content-disposition"],
+    'attachment; filename="pds-a-key-rotation.csv"',
+  );
+  assert.equal(
+    csv.text,
+    `did,state,reason,last_error\n${[aConfirmed.did, aUnconfirmed.did]
+      .sort()
+      .map((did) => `${did},pending,,\n`)
+      .join("")}`,
+  );
+  assert.match(
+    (await rotationPage()).text,
+    /Download all accounts without Entryway keys \(CSV\)/,
+  );
+  assert.equal(
+    (
+      await requestHost(bootstrapServer, {
+        path: "/admin/pds/unknown-host/key-rotation.csv",
+        headers: { cookie: browser.cookie },
+      })
+    ).status,
+    404,
   );
 
   // A host that was not imported has no rotation to take a key.
@@ -2998,6 +3271,23 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     [409],
   );
 
+  const bNeedsKey = await xrpcCall(servingServer, "POST", "completePdsImport", {
+    auth: basic,
+    body: { hostId: "pds-b", importId: bImportId, commandKey: "complete-b-0" },
+  });
+  assert.deepEqual(
+    [bNeedsKey.status, bNeedsKey.json().error],
+    [409, "PdsRotationKeyRequired"],
+  );
+  assert.equal(
+    (
+      await xrpcCall(servingServer, "POST", "setPdsRotationKey", {
+        auth: basic,
+        body: { hostId: "pds-b", privateKeyHex: pdsKeyHex },
+      })
+    ).status,
+    200,
+  );
   const bComplete = await xrpcCall(servingServer, "POST", "completePdsImport", {
     cookie: cookieHeader(servingSession.jar),
     csrf: servingSession.csrf,

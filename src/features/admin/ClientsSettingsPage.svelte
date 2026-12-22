@@ -19,6 +19,7 @@
     handleDomains?: string[];
     configuredHandleDomains?: string[];
     handleDomainsStored?: boolean;
+    reservedHandles?: string[];
     otpLength?: number;
     otpCharset?: "numeric" | "alphanumeric";
   }
@@ -35,6 +36,7 @@
     handleDomains = [],
     configuredHandleDomains = [],
     handleDomainsStored = false,
+    reservedHandles = [],
     otpLength = 8,
     otpCharset = "numeric",
   }: Props = $props();
@@ -135,8 +137,8 @@
   <p class="muted">
     New accounts and handle changes may use these domains; the first is the
     default at sign-up. Point wildcard DNS and TLS for a new domain at Entryway
-    before adding it. Removing a domain does not change handles already in use.
-    Leave blank to use the configured default.
+    before adding it. A domain that accounts use cannot be removed. Leave blank
+    to use the configured default.
   </p>
   <p>
     Current domains:
@@ -161,6 +163,41 @@
     />
     <div class="admin-form-actions">
       <Button type="submit">Save handle domains</Button>
+    </div>
+  </form>
+</section>
+
+<section class="admin-card" aria-labelledby="reserved-handles-heading">
+  <h2 id="reserved-handles-heading">Reserved Handles</h2>
+  <p class="muted">
+    Nobody can newly take these names under any handle domain, at sign-up, in a
+    handle change or in an incoming migration. Accounts that already hold one
+    keep it, and imported accounts are never refused. Add the first name of
+    every service host under these domains, such as <code>entryway</code> for
+    <code>entryway.example.org</code>. Leave blank to use the default.
+  </p>
+  <p>
+    Reserved:
+    <strong data-testid="reserved-handles-status">
+      {reservedHandles.length ? reservedHandles.join(", ") : "none"}
+    </strong>
+  </p>
+  <form
+    method="post"
+    action="/admin/clients/reserved-handles"
+    class="admin-form"
+  >
+    <input type="hidden" name="csrf" value={csrf} />
+    <label for="reserved-handles">Reserved handles</label>
+    <Input
+      id="reserved-handles"
+      name="names"
+      type="text"
+      value={reservedHandles.join(", ")}
+      placeholder="admin, auth"
+    />
+    <div class="admin-form-actions">
+      <Button type="submit">Save reserved handles</Button>
     </div>
   </form>
 </section>

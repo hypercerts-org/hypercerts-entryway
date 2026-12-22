@@ -7,7 +7,13 @@ import {
 import {
   HANDLE_DOMAINS_SETTING,
   isHandleDomains,
+  removedHandleDomains,
+  resolveHandleDomains,
 } from "../../accounts/handle-domains.js";
+import {
+  RESERVED_HANDLES_SETTING,
+  isReservedHandles,
+} from "../../accounts/reserved-handles.js";
 import { isOtpCharset, isOtpLength } from "../../accounts/otp-policy.js";
 import type { RuntimeSettingsStore } from "../../database/runtime-settings.port.js";
 import type { PdsKeyRotationStore } from "../../database/pds-key-rotation.port.js";
@@ -33,6 +39,7 @@ import type {
   ImportAccountVerifyItem,
   ReadImportAccountInfosResult,
 } from "../../pds/import-account-infos.js";
+import type { HandleDomainUsage } from "../../database/handle-domain-usage.port.js";
 import { isHandleMode } from "../../accounts/handle-mode.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { createRegistryErrorMapper } from "../../http/registry-errors.js";
@@ -266,6 +273,14 @@ const baseMapAdminHttpError = createRegistryErrorMapper({
     [
       "PdsImportIncomplete",
       [409, "PdsImportIncomplete", "The PDS account import is incomplete"],
+    ],
+    [
+      "PdsRotationKeyRequired",
+      [
+        409,
+        "PdsRotationKeyRequired",
+        "Enter the PDS's PLC rotation key on its host page, then run the import again to complete it",
+      ],
     ],
     [
       "PdsKeyRotationConflict",
@@ -664,7 +679,9 @@ export interface AdminOperationsDependencies {
     adminPassword: string;
     adminSeedDid?: string;
     plcRecoveryKeyDid?: string;
+    handleDomains?: string[];
   };
+  handleDomainUsage?: HandleDomainUsage;
   adminStore: AdminStore;
   runtimeSettingsStore?: RuntimeSettingsStore;
   resendWebhook?: ResendWebhookSettingsStore;
@@ -774,12 +791,16 @@ export interface AdminOperationsDependencies {
   }) => Promise<ReadImportAccountInfosResult>;
 }
 
+// Below this many accounts the refusal to remove a handle domain lists handles.
+const HANDLE_LIST_BELOW = 5;
+
 // Value rules for runtime settings that features read. Keys without a rule are stored as given.
 const RUNTIME_SETTING_RULES: Record<string, (value: unknown) => boolean> = {
   defaultHandleMode: isHandleMode,
   otpLength: isOtpLength,
   otpCharset: isOtpCharset,
   [HANDLE_DOMAINS_SETTING]: isHandleDomains,
+  [RESERVED_HANDLES_SETTING]: isReservedHandles,
 };
 
 export function createAdminOperations(deps: AdminOperationsDependencies) {
@@ -789,6 +810,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     runtimeSettingsStore,
     resendWebhook,
     keyRotation,
+    handleDomainUsage,
     resolveHandle,
     trust,
     keyring,
@@ -826,6 +848,41 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       );
     }
     return pdsImport;
+  }
+
+  // Runs just before the write, not in its transaction: sign-up reads the list
+  // before it claims a handle, so one transaction would not close that gap.
+  async function refuseRemovalOfDomainsInUse(
+    settings: RuntimeSettingsStore,
+    next: unknown,
+  ): Promise<void> {
+    const configured = config.handleDomains ?? [];
+    const removed = removedHandleDomains(
+      resolveHandleDomains(
+        await settings.getSetting(HANDLE_DOMAINS_SETTING),
+        configured,
+      ),
+      resolveHandleDomains(next, configured),
+    );
+    if (!removed.length) return;
+    if (!handleDomainUsage)
+      throw new HttpError(
+        503,
+        "InvalidRequest",
+        "Handle domain usage is unavailable",
+      );
+    for (const domain of removed) {
+      const usage = await handleDomainUsage.read(domain, HANDLE_LIST_BELOW);
+      if (!usage.total) continue;
+      const where = `${usage.total} account(s) on ${usage.hostIds.join(", ")}`;
+      throw new HttpError(
+        409,
+        "HandleDomainInUse",
+        usage.total < HANDLE_LIST_BELOW
+          ? `${domain} is used by ${where}: ${usage.handles.join(", ")}. Change those handles first.`
+          : `${domain} is used by ${where}. Change those handles first.`,
+      );
+    }
   }
 
   async function loadImportBatchTarget(
@@ -1211,6 +1268,14 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       if (!(await registry.readHost(hostId)))
         throw new HttpError(404, "NotFound", "Host not found");
       return { rotation: await store.status(hostId) };
+    },
+
+    async listPdsKeyRotationExceptions(rawHostId: unknown) {
+      const store = requireKeyRotation();
+      const hostId = assertHostId(rawHostId);
+      if (!(await registry.readHost(hostId)))
+        throw new HttpError(404, "NotFound", "Host not found");
+      return store.listUnverified(hostId);
     },
 
     /** Never echoes the key, in the result or in an error. */
@@ -1799,6 +1864,11 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         if (rule && value !== null && !rule(value))
           throw invalid(`Invalid value for ${key}`);
       }
+      if (HANDLE_DOMAINS_SETTING in body.settings)
+        await refuseRemovalOfDomainsInUse(
+          runtimeSettingsStore,
+          body.settings[HANDLE_DOMAINS_SETTING],
+        );
       return runtimeSettingsStore.updateSettings(body.settings, actorDid);
     },
   };

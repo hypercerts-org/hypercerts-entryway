@@ -200,8 +200,17 @@ Administrators set the hosted handle domains on **Clients & Settings** (`/admin/
 
 - **Stored value, then environment.** The effective list is the stored value when it is valid, otherwise `SERVICE_HANDLE_DOMAINS`. Clearing the field deletes the setting and returns to the environment value.
 - **Read on each use.** There is no cache and no polling worker. Every node shares the database, so all nodes agree at once and a change needs no restart.
-- **Removal affects new handles only.** A handle that its DID already holds, or has claimed in a pending change, stays valid whatever the list says; handle resolution reads the account table, not the list.
+- **A domain in use cannot be removed.** A change that drops a domain refuses with `409 HandleDomainInUse` when an account that is not `deleted` or `departed` holds, or has claimed, a handle of exactly one label under it. The message names the PDSes, and the handles when fewer than five accounts use the domain. The check runs just before the write, so a sign-up that already read the old list can still finish just after a removal. Changing `SERVICE_HANDLE_DOMAINS` is not checked. A handle that its DID already holds, or has claimed in a pending change, stays valid whatever the list says, and handle resolution reads the account table, not the list.
 - **First domain is the default.** Sign-up appends it to a bare name.
+
+### Reserved handles
+
+Administrators set the reserved handles on **Clients & Settings** or through `updateRuntimeSettings` under the key `reservedHandles`, an array of up to 500 lowercase labels:
+
+- **Default and override.** Unset means `admin` and `auth`. A stored list replaces the default, a blank field returns to it, and an empty array reserves nothing.
+- **One label, every domain.** An entry is a single label and applies under every hosted handle domain. A handle on someone's own domain, such as `admin.alice.net`, is never affected.
+- **Where it applies.** Sign-up, handle change and incoming migration (at preparation) refuse a reserved handle with `409 HandleNotAvailable`, the answer a stock PDS gives. Import never checks the list, and a handle that its DID already holds or has claimed stays valid.
+- **Service host names.** Add the first label of every service host under a handle domain, such as `entryway` for `entryway.example.org`.
 
 ### Hinted login and code budgets
 

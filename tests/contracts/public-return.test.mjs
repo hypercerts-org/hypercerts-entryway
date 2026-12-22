@@ -271,6 +271,26 @@ async function assertRecoveryRequiredOnReturn(st, { seedOptions, state }) {
   assert.equal((await readAccountRow(f)).status, "departed");
 }
 
+test("preparation refuses a reserved hosted handle without an arrival row, but not the same label on the user's own domain", async (t) => {
+  const f = await fixture(t, "modern", "previous-kem", "", {
+    stagedIncomingMigration: true,
+  });
+  await assert.rejects(
+    f.composed.prepareArrival(f.request, "fresh-otp", {
+      did: f.did,
+      handle: "admin.example.test",
+    }),
+    { status: 409, error: "HandleNotAvailable" },
+  );
+  assert.deepEqual(await f.db.read("arrivals"), []);
+  const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
+    did: f.did,
+    handle: "admin.mine.example.net",
+  });
+  assert.ok(prepared.arrivalCode);
+  assert.equal((await f.db.read("arrivals")).length, 1);
+});
+
 test("same-host staged return reuses retained deactivated actor, increments hosting_generation, handles prior invite, and verifies #atproto_kem before activation", async (t) => {
   const f = await fixture(t, "modern", "previous-kem", "", {
     stagedIncomingMigration: true,

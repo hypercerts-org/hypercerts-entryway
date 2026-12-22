@@ -284,6 +284,7 @@ export async function composeIncomingArrival({
     loadBrowser: browserFlow.loadBrowser,
     rateLimit,
     offerPds: () => accounts.placement.offer(),
+    assertHandleNotReserved: accounts.assertHandleNotReserved,
     plcClient: accounts.plcClient,
     entrywayKey: accounts.plcSigner.publicKey(),
     entrywayDid: config.serviceDid,

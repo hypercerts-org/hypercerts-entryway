@@ -31,6 +31,8 @@ export interface PdsKeyRotationStatus {
 /** Durable journal and sealed key of the PLC key rotation of one existing-stock host. */
 export interface PdsKeyRotationStore {
   status(hostId: string): Promise<PdsKeyRotationStatus | null>;
+  /** Every account not verified, by DID, without the cap of `status`. */
+  listUnverified(hostId: string): Promise<KeyRotationException[]>;
   setKey(
     hostId: string,
     key: { privateKeyHex: string; publicKey: string },

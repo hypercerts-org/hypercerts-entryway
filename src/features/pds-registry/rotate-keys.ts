@@ -103,6 +103,15 @@ export function createKeyRotator(deps: KeyRotatorDeps): KeyRotationPass {
     const record = async (outcome: KeyRotationOutcome) => {
       if (!(await rotations.recordOutcome(hostId, did, keyVersion, outcome)))
         throw staleRotation();
+      if (outcome.state === "excluded")
+        console.warn(
+          JSON.stringify({
+            event: "pds-key-rotation.excluded",
+            hostId,
+            did,
+            reason: outcome.reason,
+          }),
+        );
     };
     if (!did.startsWith("did:plc:"))
       return record({ state: "excluded", reason: "not-did-plc" });

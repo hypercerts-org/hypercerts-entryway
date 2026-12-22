@@ -614,7 +614,6 @@ test("registration distinguishes nonobject details from unsupported fields", asy
 
 test("registration rejects invalid hosted handles before signing or PDS mutation", async (t) => {
   const f = await fixture(t);
-  f.config.handleDomains.push(".entryway.test", ".test");
   let signatures = 0;
   f.accounts.plcSigner.signGenesis = async () => {
     signatures++;
@@ -627,10 +626,6 @@ test("registration rejects invalid hosted handles before signing or PDS mutation
     "Alice.entryway.atmosbox.test",
     "-alice.entryway.atmosbox.test",
     "alice.other.test",
-    "entryway.test",
-    "client.entryway.test",
-    "pds1.entryway.test",
-    "pds2.entryway.test",
   ]) {
     await assert.rejects(f.accounts.create({ ...alice, handle }), {
       status: 400,
@@ -641,7 +636,7 @@ test("registration rejects invalid hosted handles before signing or PDS mutation
   assert.equal(f.calls.length, 0);
 });
 
-test("registration accepts boundary labels and does not reserve labels across domains", async (t) => {
+test("registration accepts boundary labels and reserves only the administrator's list", async (t) => {
   const f = await fixture(t);
   for (const label of [
     "abc",
@@ -650,7 +645,6 @@ test("registration accepts boundary labels and does not reserve labels across do
     "client",
     "pds1",
     "pds2",
-    "admin",
   ]) {
     const handle = `${label}.entryway.atmosbox.test`;
     const row = await f.accounts.create({
@@ -660,6 +654,35 @@ test("registration accepts boundary labels and does not reserve labels across do
     });
     assert.equal(row.handle, handle);
   }
+});
+
+test("a reserved handle answers 409 before signing, and the setting applies without rebuilding accounts", async (t) => {
+  const f = await fixture(t);
+  let signatures = 0;
+  const sign = f.accounts.plcSigner.signGenesis;
+  f.accounts.plcSigner.signGenesis = async (...args) => {
+    signatures++;
+    return sign.apply(f.accounts.plcSigner, args);
+  };
+  const refused = (handle) =>
+    assert.rejects(f.accounts.create({ ...alice, handle }), {
+      status: 409,
+      error: "HandleNotAvailable",
+    });
+  await refused("admin.entryway.atmosbox.test");
+  await refused("auth.entryway.atmosbox.test");
+  assert.equal(signatures, 0);
+  assert.equal(f.calls.length, 0);
+  await createRuntimeSettingsStore(f.db).updateSettings(
+    { reservedHandles: ["support"] },
+    null,
+  );
+  await refused("support.entryway.atmosbox.test");
+  const row = await f.accounts.create({
+    ...alice,
+    handle: "admin.entryway.atmosbox.test",
+  });
+  assert.equal(row.handle, "admin.entryway.atmosbox.test");
 });
 
 for (const domain of [".entryway.atmosbox.test", "entryway.atmosbox.test"]) {
