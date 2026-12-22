@@ -51,7 +51,7 @@ export async function assembleApplication({
     serviceDid: "did:web:entryway.example.test",
     clientUrl: "https://client.example.test",
     handleDomains: [".example.test"],
-    plcUrl: "http://plc.invalid:2582",
+    plcUrl: "https://plc.invalid",
     jwtJwk,
     jwtPublicHex: `04${Buffer.from(jwtJwk.x, "base64url").toString("hex")}${Buffer.from(jwtJwk.y, "base64url").toString("hex")}`,
     plcRotationKeyHex: Buffer.from(await rotation.export()).toString("hex"),
