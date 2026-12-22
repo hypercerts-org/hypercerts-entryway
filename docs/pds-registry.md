@@ -347,18 +347,18 @@ An already-populated Bluesky reference PDS can join Entryway in place without mo
 
    Read progress with `getPdsKeyRotation` or the card. The response never contains the key, only whether one is stored, its `did:key`, per-account counts and the accounts left unaltered. Each account ends in one state:
 
-   | State      | Reason                    | Meaning                                                                   |
-   | ---------- | ------------------------- | ------------------------------------------------------------------------- |
-   | `verified` | none                      | Both Entryway keys are listed in the PLC directory                        |
-   | `excluded` | `not-did-plc`             | A `did:web` identity has no PLC log                                       |
-   | `excluded` | `account-left-host`       | Deleted, departed or moved to another host since the import               |
-   | `excluded` | `points-elsewhere`        | The PLC head names another PDS                                            |
-   | `excluded` | `tombstoned`              | The identity is tombstoned                                                |
-   | `excluded` | `too-many-rotation-keys`  | Adding the keys would exceed five                                         |
-   | `excluded` | `unsupported-identity`    | The head fails Entryway's own signing rules, for example it has no handle |
-   | `blocked`  | `rotation-key-missing`    | No key is stored                                                          |
-   | `blocked`  | `rotation-key-not-listed` | The stored key is not one of the account's rotation keys                  |
-   | `blocked`  | `rotation-discarded`      | The key was discarded first                                               |
+   | State      | Reason                    | Meaning                                                                          |
+   | ---------- | ------------------------- | -------------------------------------------------------------------------------- |
+   | `verified` | none                      | Both Entryway keys are listed in the PLC directory                               |
+   | `excluded` | `not-did-plc`             | A `did:web` identity has no PLC log                                              |
+   | `excluded` | `account-left-host`       | Deleted, departed or moved to another host since the import                      |
+   | `excluded` | `points-elsewhere`        | The PLC head names another PDS; forwarded calls are refused, except deactivation |
+   | `excluded` | `tombstoned`              | The identity is tombstoned                                                       |
+   | `excluded` | `too-many-rotation-keys`  | Adding the keys would exceed five                                                |
+   | `excluded` | `unsupported-identity`    | The head fails Entryway's own signing rules, for example it has no handle        |
+   | `blocked`  | `rotation-key-missing`    | No key is stored                                                                 |
+   | `blocked`  | `rotation-key-not-listed` | The stored key is not one of the account's rotation keys                         |
+   | `blocked`  | `rotation-discarded`      | The key was discarded first                                                      |
 
    Excluded accounts are never signed for. Each one is written to the node's log as a single line, `{"event":"pds-key-rotation.excluded","hostId":…,"did":…,"reason":…}`, and the card offers every account that is not `verified` as a CSV download (`/admin/pds/<hostId>/key-rotation.csv`, columns `did,state,reason,last_error`) because the page shows at most 500. A `did:web` identity is not rotated; its holder changes the DID document. The rotation completes, and the key is deleted, when no account is `pending` or `blocked`. A wrong key leaves the account `blocked` and the key stored until you replace or discard it. Entering a reference again loads the file again, replaces the stored key and retries every account that is not `verified`, even after completion (`getPdsKeyRotation` then reports `open` again). `discardPdsRotationKey` deletes the stored key at once. Before the import completes the rotation stays open without a key; afterwards it ends and the unfinished accounts are listed as `blocked`. Entryway needs no restart for either.
 
