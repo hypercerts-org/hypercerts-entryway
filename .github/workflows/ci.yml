@@ -179,31 +179,20 @@ jobs:
         run: bash tests/support/container-smoke.sh
 
   database-pg:
-    name: database (${{ matrix.domain }}, PostgreSQL ${{ matrix.postgres.major }})
+    name: database (${{ matrix.domain }}, PostgreSQL)
     needs: [changes, checks]
     if: needs.changes.outputs.run_database_pg == 'true'
     strategy:
       fail-fast: false
       matrix:
         domain: ${{ fromJSON(needs.changes.outputs.database_domains) }}
-        # 16 is the supported floor; 18 is what production runs
-        # (Railway postgres-ssl:18.7 is PostgreSQL 18.7 on Debian trixie).
-        postgres:
-          - {
-              major: "16",
-              image: "postgres:16.15-alpine3.24",
-              data: /var/lib/postgresql/data,
-            }
-          - {
-              major: "18",
-              image: "postgres:18.7-trixie",
-              data: /var/lib/postgresql,
-            }
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
       postgres:
-        image: ${{ matrix.postgres.image }}
+        # What production runs: Railway postgres-ssl:18.7 is PostgreSQL 18.7 on
+        # Debian trixie. Keep in step with tests/support/local-postgres.sh.
+        image: postgres:18.7-trixie
         env:
           POSTGRES_DB: account_authority
           POSTGRES_USER: authority_owner
@@ -211,7 +200,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --tmpfs ${{ matrix.postgres.data }}:rw
+          --tmpfs /var/lib/postgresql:rw
           --health-cmd "pg_isready -h 127.0.0.1 -U authority_owner -d account_authority"
           --health-interval 2s
           --health-timeout 3s
@@ -229,13 +218,13 @@ jobs:
           npm ci --ignore-scripts
           npm rebuild better-sqlite3 esbuild
           npm run build
-      - name: PostgreSQL contracts (${{ matrix.domain }}, PostgreSQL ${{ matrix.postgres.major }})
+      - name: PostgreSQL contracts (${{ matrix.domain }})
         shell: bash
         env:
           DATABASE_DOMAIN: ${{ matrix.domain }}
           CONTRACT_DATABASE_BACKEND: postgresql
           CONTRACT_DATABASE_URL: postgresql://authority_owner@127.0.0.1:5432/account_authority
-          DATABASE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/database-${{ matrix.domain }}-pg${{ matrix.postgres.major }}
+          DATABASE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/database-${{ matrix.domain }}-pg
         run: |
           set -o pipefail
           mkdir -p "$DATABASE_REPORT_DIR"

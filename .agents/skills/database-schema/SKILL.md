@@ -70,7 +70,7 @@ Before opening a PR that touches `src/database/`, `drizzle.*.config.ts`, or `scr
    - `npm run check:architecture && npm run test:architecture`
 2. **Dual-dialect test coverage:**
    - SQLite: `npm run test:unit` (or targeted `node --test` during iteration, plus full unit gate before handoff).
-   - PostgreSQL 16: `DATABASE_DOMAIN=protocol npm run test:pg` plus every domain in `tests/support/database-domains.mjs` affected by your schema or adapter changes.
+   - PostgreSQL 18: `DATABASE_DOMAIN=protocol npm run test:pg` plus every domain in `tests/support/database-domains.mjs` affected by your schema or adapter changes.
    - Register every new dual-dialect contract test in **exactly one** domain in `tests/support/database-domains.mjs` (and update `tests/support/database-domains.test.mjs`), following `.agents/skills/writing-tests/SKILL.md`.
 3. **Documentation & Changesets:**
    - Update `docs/database.md` if operational contracts, configuration, or recovery semantics changed.

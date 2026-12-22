@@ -30,7 +30,7 @@ cleanup() {
   status=$?
   printf '%s\n' "$status" > "$ACCEPTANCE_REPORT_DIR/profile.exit"
   if [[ "$reuse_sandbox" == 1 ]]; then echo "Left reused sandbox $SANDBOX_PROJECT to its owner" >&2
-  elif (( status == 0 )); then compose down --volumes --remove-orphans; else echo "Preserved owned PostgreSQL profile $SANDBOX_PROJECT" >&2; fi
+  elif (( status == 0 )); then compose --profile '*' down --volumes --remove-orphans; else echo "Preserved owned PostgreSQL profile $SANDBOX_PROJECT" >&2; fi
 }
 trap cleanup EXIT
 if [[ "$reuse_sandbox" == 1 ]]; then

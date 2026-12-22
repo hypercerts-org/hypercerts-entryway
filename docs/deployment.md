@@ -141,7 +141,7 @@ CREATE ROLE entryway LOGIN PASSWORD '<password>';
 CREATE DATABASE entryway OWNER entryway;
 ```
 
-For a self-managed remote server, append `?sslmode=verify-full` to `DATABASE_URL`. When using a private CA, also append `&sslrootcert=<path-to-CA-bundle>` inside the container. CI runs the database contracts on PostgreSQL 16 and 18; Railway's `${{Postgres.DATABASE_URL}}` needs neither parameter.
+For a self-managed remote server, append `?sslmode=verify-full` to `DATABASE_URL`. When using a private CA, also append `&sslrootcert=<path-to-CA-bundle>` inside the container. CI runs the database contracts on PostgreSQL 18; Railway's `${{Postgres.DATABASE_URL}}` needs neither parameter.
 
 **Schema upgrades.** Startup runs native Drizzle migrations automatically and keeps existing data intact. Releases with schema migrations are a forward cutover: once a new node advances `schema_identity`, older nodes return HTTP 503 on `/_readyz` and stop admitting requests, so take a pre-deploy database backup if you need to roll back. If a database schema is unrecognized, diverged, or newer than the running release, startup stops with `SchemaConflict` without changing application data (it still creates the small `schema_identity_cutover` bookkeeping table); see [When a deploy fails with `SchemaConflict`](#when-a-deploy-fails-with-schemaconflict). For the multi-node procedure, see [Upgrade several nodes](#upgrade-several-nodes).
 
@@ -154,7 +154,7 @@ umask 077
 docker network create entryway
 docker run -d --name entryway-postgres --network entryway \
   -e POSTGRES_USER=entryway -e POSTGRES_PASSWORD=entryway -e POSTGRES_DB=entryway \
-  postgres:16.15-alpine3.24
+  postgres:18.7-trixie
 until docker exec entryway-postgres pg_isready -h 127.0.0.1 --user entryway --dbname entryway; do sleep 1; done
 { cat entryway.env; cat <<'EOF'
 OAUTH_ISSUER_URL=https://entryway.localhost

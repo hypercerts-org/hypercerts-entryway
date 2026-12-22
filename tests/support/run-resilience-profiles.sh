@@ -51,5 +51,5 @@ echo "Deployment profile assertion: exit $result"
 
 while IFS=$'\t' read -r profile directory; do
   mapfile -t identity < "$ACCEPTANCE_REPORT_DIR/$directory/sandbox-identity.txt"
-  SANDBOX_PROJECT="${identity[1]}" docker --context "$DOCKER_CONTEXT" compose --project-name "${identity[1]}" -f "${identity[0]}/compose.yaml" down --volumes --remove-orphans
+  SANDBOX_PROJECT="${identity[1]}" docker --context "$DOCKER_CONTEXT" compose --project-name "${identity[1]}" -f "${identity[0]}/compose.yaml" --profile '*' down --volumes --remove-orphans
 done < "$PROFILE_COLLECTION_INDEX"
