@@ -705,10 +705,11 @@ for (const [label, offsetMs] of [
   });
 }
 
-test("a retained source deactivates its own account with the former repository key only after the DID left the fleet", async (t) => {
-  const f = await fixture(t);
+/** Service-token authentication against a directory whose document already
+ * names the destination's repository key, so only the retained-source lookup
+ * can accept the former key. `last()` is the most recent request. */
+async function serviceAuthentication(f) {
   const serviceDid = "did:web:entryway.example.test";
-  // The directory document already names the destination's repository key.
   f.accounts.plcClient.getDocument = async () =>
     plc.formatDidDoc({
       did: f.did,
@@ -731,16 +732,24 @@ test("a retained source deactivates its own account with the former repository k
     legacy: {},
   });
   let lastRequest;
-  const serviceRequest = async (keypair, lxm) => {
-    const jwt = await createServiceJwt({
-      iss: f.did,
-      aud: serviceDid,
-      lxm,
-      keypair,
-    });
-    lastRequest = { headers: { authorization: `Bearer ${jwt}` }, body: {} };
-    return routing.authenticate(lastRequest, lxm);
+  return {
+    last: () => lastRequest,
+    serviceRequest: async (keypair, lxm) => {
+      const jwt = await createServiceJwt({
+        iss: f.did,
+        aud: serviceDid,
+        lxm,
+        keypair,
+      });
+      lastRequest = { headers: { authorization: `Bearer ${jwt}` }, body: {} };
+      return routing.authenticate(lastRequest, lxm);
+    },
   };
+}
+
+test("a retained source deactivates its own account with the former repository key only after the DID left the fleet", async (t) => {
+  const f = await fixture(t);
+  const { serviceRequest, last } = await serviceAuthentication(f);
   const deactivate = "com.atproto.server.deactivateAccount";
   const refused = { status: 401, error: "InvalidToken" };
 
@@ -755,7 +764,7 @@ test("a retained source deactivates its own account with the former repository k
   assert.equal(account.did, f.did);
   // The route refuses deleteAfter for requests marked as a retained source
   // and re-checks this key under the status lock.
-  assert.equal(lastRequest.auth.retainedSource, f.oldRepo.did());
+  assert.equal(last().auth.retainedSource, f.oldRepo.did());
   await assert.rejects(
     serviceRequest(f.oldRepo, "com.atproto.server.getSession"),
     refused,
@@ -766,7 +775,7 @@ test("a retained source deactivates its own account with the former repository k
   );
   // The destination's current key still verifies through the normal path.
   assert.equal((await serviceRequest(f.newRepo, deactivate)).did, f.did);
-  assert.equal(lastRequest.auth.retainedSource, undefined);
+  assert.equal(last().auth.retainedSource, undefined);
   // A departed account never takes the former key.
   assert.equal((await f.accounts.observeDeparture(f.did)).kind, "applied");
   await assert.rejects(serviceRequest(f.oldRepo, deactivate), refused);
@@ -774,43 +783,9 @@ test("a retained source deactivates its own account with the former repository k
 
 test("a retained-source deactivation is unavailable while the audit log cannot be read, and refused when the log says otherwise", async (t) => {
   const f = await fixture(t);
-  const serviceDid = "did:web:entryway.example.test";
-  // The document is readable and names the destination's key, so only the
-  // retained-source lookup can accept the former key.
-  f.accounts.plcClient.getDocument = async () =>
-    plc.formatDidDoc({
-      did: f.did,
-      alsoKnownAs: [],
-      rotationKeys: [],
-      verificationMethods: { atproto: f.newRepo.did() },
-      services: {},
-    });
-  const routing = await createProtocolRouting({
-    app: {},
-    db: f.db,
-    config: {
-      issuer: "https://entryway.example.test",
-      serviceDid,
-      adminPassword: "admin-password",
-    },
-    accounts: f.accounts,
-    accountAccess: {},
-    oauth: { provider: {}, stores: {} },
-    legacy: {},
-  });
-  const deactivate = "com.atproto.server.deactivateAccount";
-  const request = async () => {
-    const jwt = await createServiceJwt({
-      iss: f.did,
-      aud: serviceDid,
-      lxm: deactivate,
-      keypair: f.oldRepo,
-    });
-    return routing.authenticate(
-      { headers: { authorization: `Bearer ${jwt}` }, body: {} },
-      deactivate,
-    );
-  };
+  const { serviceRequest } = await serviceAuthentication(f);
+  const request = () =>
+    serviceRequest(f.oldRepo, "com.atproto.server.deactivateAccount");
   const unavailable = { status: 503, error: "UpstreamUnavailable" };
   const refused = { status: 401, error: "InvalidToken" };
 

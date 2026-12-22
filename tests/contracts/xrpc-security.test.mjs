@@ -211,6 +211,12 @@ async function directory(t, document) {
   return state;
 }
 
+const getSession = (invoke, token) =>
+  invoke("server.getSession", {
+    method: "get",
+    authorization: `Bearer ${token}`,
+  });
+
 for (const mode of ["failing", "hanging"])
   test(
     `password sessions omit didDoc while the directory is ${mode}, and forwarded tokens are refused as unavailable`,
@@ -234,11 +240,7 @@ for (const mode of ["failing", "hanging"])
         invoke("server.refreshSession", {
           authorization: `Bearer ${refreshJwt}`,
         });
-      const read = (token) =>
-        invoke("server.getSession", {
-          method: "get",
-          authorization: `Bearer ${token}`,
-        });
+      const read = (token) => getSession(invoke, token);
       const before = await signIn();
       assert.equal(before.didDoc.id, alice.did);
 
@@ -291,13 +293,10 @@ test("a directory that does not know the signer still refuses a forwarded token 
   const plcDirectory = await directory(t, {});
   plcDirectory.mode = "absent";
   accounts.plcClient = plcDirectory.client;
-  await assert.rejects(
-    invoke("server.getSession", {
-      method: "get",
-      authorization: `Bearer ${await service("server.getSession")}`,
-    }),
-    { status: 401, error: "InvalidToken" },
-  );
+  await assert.rejects(getSession(invoke, await service("server.getSession")), {
+    status: 401,
+    error: "InvalidToken",
+  });
 });
 
 test("revoked stateless PDS access cannot establish a durable app password through a fresh service JWT", async (t) => {
